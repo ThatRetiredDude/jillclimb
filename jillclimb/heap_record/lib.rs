@@ -8,7 +8,7 @@ use collection::{CollectionId, CollectionIterator};
 use date::Time;
 use disposal::{Action, Stack};
 use intrinsic::Builtin;
-use object_kind::{ArrayIteration, ObjectKind};
+use object_kind::{ArrayIteration, ObjectKind, ProxyKind, ProxySlots};
 use policy::{Fault, Host};
 use private_element::PrivateElement;
 use property::{Descriptor, Kind};
@@ -392,6 +392,24 @@ where
             out.u32(target.index())?;
             out.u32(count)
         }
+        ObjectKind::Proxy { kind, slots } => {
+            out.u8(82)?;
+            out.u8(match kind {
+                ProxyKind::Object => 0,
+                ProxyKind::Function => 1,
+                ProxyKind::Constructor => 2,
+            })?;
+            out.flag(slots.is_some())?;
+            if let Some(slots) = slots {
+                out.u32(slots.target.index())?;
+                out.u32(slots.handler.index())?;
+            }
+            Ok(())
+        }
+        ObjectKind::ProxyRevoker(proxy) => {
+            out.u8(83)?;
+            write_index(out, proxy.map(ObjectId::index))
+        }
         ObjectKind::Boolean(b) => {
             out.u8(4)?;
             out.flag(b)
@@ -581,8 +599,6 @@ where
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
         ObjectKind::ModuleNamespace { .. }
-        | ObjectKind::Proxy { .. }
-        | ObjectKind::ProxyRevoker(_)
         | ObjectKind::Arguments { .. }
         | ObjectKind::Await { .. }
         | ObjectKind::Generator(_) => Err(Fault::Unsupported.into()),
@@ -610,6 +626,23 @@ where
             target: ObjectId::new(input.u32()?),
             count: input.u32()?,
         },
+        82 => ObjectKind::Proxy {
+            kind: match input.u8()? {
+                0 => ProxyKind::Object,
+                1 => ProxyKind::Function,
+                2 => ProxyKind::Constructor,
+                _ => return Err(SnapshotError::Invalid),
+            },
+            slots: if input.flag()? {
+                Some(ProxySlots {
+                    target: ObjectId::new(input.u32()?),
+                    handler: ObjectId::new(input.u32()?),
+                })
+            } else {
+                None
+            },
+        },
+        83 => ObjectKind::ProxyRevoker(read_index(input)?.map(ObjectId::new)),
         4 => ObjectKind::Boolean(input.flag()?),
         5 => ObjectKind::Number(f64::from_bits(input.u64()?)),
         6 => {

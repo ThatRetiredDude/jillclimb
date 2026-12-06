@@ -333,6 +333,64 @@ fn proxy_revocation() {
     }
 }
 
+/// Proxy validation requires an external verifier. A cleared pair still
+/// requires both adjacent records, even when its two-way link is gone.
+#[test]
+fn proxy_snapshot_links() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 3, 0)).unwrap();
+        let target = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let kind = ProxyKind::Object;
+        let active = ObjectKind::Proxy {
+            kind,
+            slots: Some(ProxySlots {
+                target,
+                handler: target,
+            }),
+        };
+        let proxy = heap
+            .create_object(&host, &mut budget, active, None)
+            .unwrap();
+        let linked = ObjectKind::ProxyRevoker(Some(proxy));
+        let revoker = heap
+            .create_object(&host, &mut budget, linked, None)
+            .unwrap();
+        let revoked = ObjectKind::Proxy { kind, slots: None };
+        let cleared = ObjectKind::ProxyRevoker(None);
+        for (first, second, validate) in [
+            (active, linked, false),
+            (revoked, cleared, false),
+            (active, cleared, true),
+            (revoked, linked, true),
+            (revoked, ObjectKind::Ordinary, true),
+            (ObjectKind::Ordinary, cleared, true),
+        ] {
+            heap.set_kind(proxy, first).unwrap();
+            heap.set_kind(revoker, second).unwrap();
+            let (mut records, checkpoint) = Packet::capture(&host, &budget, &heap);
+            let (mut input, mut resumed) =
+                Decoder::new(&host, &mut records, &checkpoint, &policy, 1).unwrap();
+            let result = if validate {
+                finish(Heap::stage_snapshot(
+                    &host,
+                    &mut resumed,
+                    &mut input,
+                    |kind| matches!(kind, ObjectKind::Proxy { .. }),
+                ))
+            } else {
+                finish(Heap::read_snapshot(&host, &mut resumed, &mut input))
+            };
+            assert!(matches!(result, Err(SnapshotError::Invalid)));
+            assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+        }
+    }
+}
+
 /// Object identities, deleted properties, registry symbols and future
 /// growth costs survive restore. Spare host capacity is never disclosed.
 #[test]

@@ -3193,6 +3193,42 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
             }
+            ObjectKind::Proxy { slots, .. } => {
+                // Public properties and ordinary prototype state cannot
+                // belong to the proxy itself. Private elements can.
+                if !external(object.kind)
+                    || object.prototype.is_some()
+                    || object.last.is_some()
+                    || !object.extensible
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                if let Some(slots) = slots {
+                    // The VM checks constructor eligibility against verified
+                    // function metadata, including indirect bound targets.
+                    if slots.target.index() >= index
+                        || slots.handler.index() >= index
+                        || self.kind(slots.target)?.is_callable() != object.kind.is_callable()
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    self.object(slots.handler)?;
+                } else {
+                    let next = index.checked_add(1).ok_or(SnapshotError::Invalid)?;
+                    if self.kind(ObjectId::new(next))? != ObjectKind::ProxyRevoker(None) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+            }
+            ObjectKind::ProxyRevoker(link) => {
+                let proxy = ObjectId::new(index.checked_sub(1).ok_or(SnapshotError::Invalid)?);
+                let ObjectKind::Proxy { slots, .. } = self.kind(proxy)? else {
+                    return Err(SnapshotError::Invalid);
+                };
+                if link != slots.map(|_| proxy) {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
             ObjectKind::String(id) => {
                 self.string(id)?;
             }
@@ -3329,8 +3365,6 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::ModuleNamespace { .. }
             | ObjectKind::Await { .. }
             | ObjectKind::Generator(_)
-            | ObjectKind::Proxy { .. }
-            | ObjectKind::ProxyRevoker(_)
             | ObjectKind::Arguments { .. } => {
                 return Err(SnapshotError::Invalid);
             }

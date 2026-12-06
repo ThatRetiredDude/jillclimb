@@ -16,6 +16,17 @@ interpreter_library(
 )
 
 host_test(
+    name = "snapshot_test",
+    size = "small",
+    src = "snapshot.rs",
+    deps = [
+        "//conformance/host",
+        "//conformance/snapshot_examples",
+        "//jillclimb",
+    ],
+)
+
+host_test(
     name = "proxy_call_test",
     size = "small",
     src = "test.rs",

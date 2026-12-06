@@ -20,7 +20,7 @@ use extension::{ExtensionHost, ExtensionId, HostBinding};
 use frames::{Arguments, Stack, View};
 use functions::Invocation;
 use handler::Handler;
-use heap::{Heap, ObjectKind, PrivateElement};
+use heap::{Heap, ObjectKind, PrivateElement, ProxyKind};
 use intrinsic::{Builtin, JsonMethod};
 use jobs::{JobHost, Jobs};
 use lexical::Bindings;
@@ -856,7 +856,8 @@ impl<H: Runtime> State<H> {
                     } else {
                         matches!(
                             kind,
-                            ObjectKind::Promise(_)
+                            ObjectKind::Proxy { .. }
+                                | ObjectKind::Promise(_)
                                 | ObjectKind::PromiseFunction(_)
                                 | ObjectKind::RegExp { .. }
                         )
@@ -968,6 +969,19 @@ impl<H: Runtime> State<H> {
                         heap.string(flags)?,
                     ))
                     .await?;
+                }
+                if let Some(ObjectKind::Proxy {
+                    kind,
+                    slots: Some(slots),
+                }) = kind
+                {
+                    let constructor =
+                        vm_forward::is_constructor_with(heap, programs, slots.target, || {
+                            input.work(1)
+                        })?;
+                    if constructor != (kind == ProxyKind::Constructor) {
+                        return Err(SnapshotError::Invalid);
+                    }
                 }
                 // Two heap objects cannot share one collection brand.
                 if let Some(ObjectKind::Collection(id)) = kind
