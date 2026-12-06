@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "lexical",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bytecode",
+        "//jillclimb/heap",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "lexical_test",
+    src = "test.rs",
+    deps = [
+        ":lexical",
+        "//jillclimb/bytecode",
+        "//jillclimb/heap",
+        "//jillclimb/policy",
+    ],
+)
