@@ -21,6 +21,27 @@ fn check(source: &str) {
     }
 }
 
+/// Annex B.2.4.1 requires the matcher slot regardless of the constructor.
+/// A Proxy has no such slot and must fail before converting the pattern.
+#[test]
+fn recompile_checks_internal_slot() {
+    check(
+        r#"
+        function Custom() {}
+        Custom.prototype = Object.create(RegExp.prototype);
+        const rx = Reflect.construct(RegExp, ["a", "i"], Custom);
+        rx.lastIndex = 7;
+        const same = RegExp.prototype.compile.call(rx, "z", "y") === rx;
+        const changed = rx.lastIndex === 0 && rx.sticky && !rx.ignoreCase;
+        let caught = false;
+        try {
+            RegExp.prototype.compile.call(new Proxy(rx, {}), { toString() { throw 1; } });
+        } catch (e) { caught = e instanceof TypeError; }
+        same && changed && caught && rx.test("z") && rx.lastIndex === 1
+    "#,
+    );
+}
+
 /// Search restores -0 after custom exec but before reading a raw
 /// object-valued position. An abrupt exec bypasses the restoration.
 #[test]
