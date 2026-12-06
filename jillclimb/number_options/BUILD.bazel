@@ -26,9 +26,11 @@ host_test(
     src = "test.rs",
     deps = [
         ":number_options",
+        "//jillclimb/bootstrap",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
         "//jillclimb/number_format_builtin",
         "//jillclimb/number_style",
         "//jillclimb/policy",

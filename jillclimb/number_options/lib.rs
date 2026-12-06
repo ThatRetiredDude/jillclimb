@@ -13,8 +13,8 @@ use number_style::{
 use number_unit::{Currency, Unit};
 use numbering_system::System;
 use policy::{Budget, Fault, Resource};
-use to_object::to_object;
-use value::{ObjectId, StringId, Value};
+use to_object::to_object_in;
+use value::{ObjectId, Value};
 
 macro_rules! choices {
     ($ty:ident, $($variant:ident = $name:literal),+ $(,)?) => {
@@ -424,24 +424,32 @@ pub async fn resolve<H>(
 where
     H: HeapHost,
 {
-    let tag = match locale_list::first_english(host, budget, heap, locales).await? {
-        Ok(tag) => tag,
+    let request = locale_list::with_english(host, budget, heap, locales, |budget, tag| {
+        extension(host, budget, tag)
+    })
+    .await?;
+    let extension = match request {
+        Ok(extension) => extension,
         Err(error) => return Ok(Err(error)),
     };
-    let extension = extension(host, budget, heap, tag)?;
     let options = if matches!(options, Value::Undefined) {
         Options {
             system: extension.unwrap_or_default(),
             ..Options::default()
         }
     } else {
-        let Some(object) = to_object(host, budget, heap, options).await? else {
+        if !matches!(options, Value::Object(_) | Value::Null) {
+            heap.reserve(host, budget, 1, 0).await?;
+        }
+        // Data-only reads cannot publish a temporary wrapper.
+        let mut scratch = heap.batch();
+        let Some(object) = to_object_in(host, budget, &mut scratch, options)? else {
             return Ok(Err(ErrorKind::Type));
         };
         let mut reader = Reader {
             host,
             budget,
-            heap,
+            heap: &scratch,
             object,
         };
         match reader.read(extension) {
@@ -455,21 +463,21 @@ where
     } else {
         "en"
     };
+    budget.check(host)?;
     Ok(Ok(Resolved { locale, options }))
 }
 
 fn extension<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
-    tag: Option<StringId>,
+    tag: Option<&[u16]>,
 ) -> Result<Option<System>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let Some(tag) = tag else { return Ok(None) };
     let mut step = || budget.charge(host, Resource::Fuel, 1);
-    let parsed = LanguageTag::parse(heap.string(tag)?, &mut step)?.ok_or(Fault::InvalidState)?;
+    let parsed = LanguageTag::parse(tag, &mut step)?.ok_or(Fault::InvalidState)?;
     Ok(parsed
         .keyword(Keyword::NumberingSystem, step)?
         .and_then(System::parse))

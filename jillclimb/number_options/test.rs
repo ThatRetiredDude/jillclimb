@@ -5,9 +5,10 @@
 use call::{BuiltinStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
+use intrinsic::Intrinsic;
 use number_options::Resolved;
 use number_style::{Grouping, Options, Precision, Range};
-use policy::{Budget, Policy};
+use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Descriptor;
 use value::{BigIntId, ObjectId, PropertyKey, Value};
 
@@ -311,4 +312,45 @@ fn numbering_overrides() {
         js.format(&[("numberingSystem", "hanidec")], 120.9),
         "一二〇.九"
     );
+}
+
+/// Temporary wrappers and canonical tags must disappear after every
+/// data-only resolution, including guest errors and terminal failures.
+#[test]
+fn scratch_is_released() {
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let mut realm = Realm { budget, heap };
+        let locales = realm.text("EN-latn-US-u-nu-arab");
+        let primitive = Value::Number(42.0);
+        let used = realm.heap.slot_count().unwrap();
+        assert_eq!(
+            realm.parse(locales, primitive).unwrap().locale,
+            "en-u-nu-arab"
+        );
+        assert_eq!(realm.parse(locales, Value::Null), Err(ErrorKind::Type));
+        assert_eq!(realm.heap.slot_count().unwrap(), used);
+
+        let invalid = realm.text("invalid");
+        let proto = realm.heap.intrinsic(Intrinsic::NumberPrototype).unwrap();
+        realm.set(proto, "style", invalid);
+        let used = realm.heap.slot_count().unwrap();
+        for _ in 0..4 {
+            assert_eq!(realm.parse(locales, primitive), Err(ErrorKind::Range));
+            assert_eq!(realm.heap.slot_count().unwrap(), used);
+        }
+        policy.set(Resource::Fuel, Limit::Finite(2));
+        let mut low = Budget::new(&policy);
+        let fault = ready(number_options::resolve(
+            &Local,
+            &mut low,
+            &mut realm.heap,
+            Value::Undefined,
+            primitive,
+        ))
+        .unwrap_err();
+        assert!(matches!(fault, Fault::Exhausted(Resource::Fuel)));
+        assert_eq!(realm.heap.slot_count().unwrap(), used);
+    }
 }
