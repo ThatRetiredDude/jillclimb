@@ -27,6 +27,21 @@ fn check(source: &str) {
     );
 }
 
+fn check_type_error(realm: &Realm<'_, Local>, source: &str) {
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    let err = run(realm.execute(&code)).unwrap_err();
+    let ExecutionError::Exception(reason) = err else {
+        panic!("{source} {err:?}");
+    };
+    assert_eq!(realm.error_kind(reason).unwrap(), Some(ErrorKind::Type));
+}
+
 /// Starting a generator runs its parameter initializers right away.
 /// Each yield preserves the expression around the sent value.
 #[test]
@@ -100,12 +115,7 @@ fn invalid_resumptions() {
     let realm = Realm::new(&Local, &policy);
     execute(&realm, "function* f(){ g.next(); yield 0 } var g=f();");
     for source in ["g.next()", "g.next.call({})", "new g.next()", "new f()"] {
-        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-        let err = run(realm.execute(&code)).unwrap_err();
-        let ExecutionError::Exception(reason) = err else {
-            panic!("{source} {err:?}");
-        };
-        assert_eq!(realm.error_kind(reason).unwrap(), Some(ErrorKind::Type));
+        check_type_error(&realm, source);
     }
     assert_eq!(execute(&realm, "g.next().done"), Value::Boolean(true));
 }
@@ -166,4 +176,91 @@ fn nested_generators_use_no_native_recursion() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Normal delegation caches next, supplies one initial undefined argument
+/// and exposes the exact yielded result without reading its value.
+#[test]
+fn delegate_results() {
+    check(
+        "var r={get value(){throw 99}}, n=0, args=0;
+        var it={ [Symbol.iterator](){return this},
+                 next(...xs){ if(this!==it)throw 77;
+                    if (!n++){ args=xs.length; return r }
+                    return {value:xs[0], done:true} } };
+        function* f(){ return 2 + (yield* it) }
+        var g=f(), a=g.next(123);
+        it.next=function(){throw 44};
+        var b=g.next(40);
+        a===r && args===1 && b.value===42 && b.done && n===2",
+    );
+}
+
+/// A delegated throw can complete the expression normally. A delegated
+/// return with done false suspends again and can later take a different path.
+#[test]
+fn delegate_abrupt() {
+    check(
+        "var r={ done: false }, seen=0;
+        var it={ [Symbol.iterator](){return this}, next(){return r} };
+        function* f(){try{return 10+(yield* it)}finally{++seen}}
+        var g=f(), a=g.next();
+        it.return=function(v){if(this!==it)throw 77;
+            if(v===3)return r; return {value:v+1,done:true} };
+        it.throw=function(v){return {value:v,done:true}};
+        var b=g.return(3), c=g.throw(5), h=f(); h.next();
+        var d=h.return(8);
+        a===r && b===r && c.done && c.value===15 && d.done && d.value===9 && seen===2",
+    );
+}
+
+/// A missing throw first closes the delegate with no arguments. Failures
+/// from the delegate's own next call bypass this protocol handler.
+#[test]
+fn missing_delegate_throw() {
+    check(
+        "var it={ [Symbol.iterator](){return this}, next(){return {}},
+            return(...xs){throw xs.length+12} };
+        function* f(){yield* it}
+        var g=f(), caught=0; g.next();
+        try{g.throw(99)}catch(e){caught=e}
+        it.next=function(){throw 3};
+        it.throw=function(){throw 8};
+        try{f().next()}catch(e){caught+=e}
+        g.next().done && caught===15",
+    );
+}
+
+/// Abrupt return from a delegated yield in a nested pattern closes live
+/// iterators from the inside out, then runs the surrounding finalizer.
+#[test]
+fn delegated_pattern_cleanup() {
+    check(
+        "var n=0;
+        function* a(){try{yield undefined}finally{n=n*10+1}}
+        function* b(){try{yield a()}finally{n=n*10+2}}
+        function* inner(){yield 4}
+        function* f(){try{let [[x=yield*inner()]]=b()}finally{n=n*10+3}}
+        var g=f(), a1=g.next(), a2=g.return(20);
+        a1.value===4 && a2.value===20 && a2.done && n===123",
+    );
+}
+
+/// Without a delegated return method the sent value returns unchanged.
+/// A missing throw method and non-object steps both produce `TypeError`.
+#[test]
+fn delegate_protocol_errors() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    execute(
+        &realm,
+        "var it={ [Symbol.iterator](){return this}, next(){return {}} };
+        function* f(){return 10+(yield* it)}
+        var g=f(), h=f(); g.next(); h.next();",
+    );
+    assert_eq!(execute(&realm, "g.return(9).value"), Value::Number(9.0));
+    for source in ["h.throw(3)", "it.next=function(){return 2}; f().next()"] {
+        check_type_error(&realm, source);
+    }
+    assert_eq!(execute(&realm, "h.next().done"), Value::Boolean(true));
 }

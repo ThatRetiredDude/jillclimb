@@ -97,8 +97,20 @@ where
             }
             Site::Yield { src, .. } => {
                 let owner = self.executing(cursor)?;
-                let value = read(view.registers, src)?;
-                let result = pin!(self.result(stack.budget(), value, false)).await?;
+                let result = match src {
+                    YieldSource::Value(src) => {
+                        let value = read(view.registers, src)?;
+                        pin!(self.result(stack.budget(), value, false)).await?
+                    }
+                    YieldSource::IteratorResult(src) => {
+                        let result = read(view.registers, src)?;
+                        if !matches!(result, Value::Object(_)) {
+                            return Err(Fault::InvalidState);
+                        }
+                        self.heap.check_value(result)?;
+                        result
+                    }
+                };
                 self.heap
                     .transition(self.host, stack.budget(), owner, |_| {
                         Ok(ObjectKind::Generator(GeneratorState::SuspendedYield))
@@ -222,7 +234,17 @@ where
         if matches!(instruction, Instruction::GeneratorStart) {
             Ok(Site::Start)
         } else if let Instruction::Yield { dst, src, returned } = instruction {
-            Ok(Site::Yield { dst, src, returned })
+            Ok(Site::Yield {
+                dst,
+                src: YieldSource::Value(src),
+                returned,
+            })
+        } else if let Instruction::YieldResult { dst, src, returned } = instruction {
+            Ok(Site::Yield {
+                dst,
+                src: YieldSource::IteratorResult(src),
+                returned,
+            })
         } else {
             Err(Fault::InvalidState)
         }
@@ -250,9 +272,14 @@ enum Site {
     Start,
     Yield {
         dst: Register,
-        src: Register,
+        src: YieldSource,
         returned: Target,
     },
+}
+
+enum YieldSource {
+    Value(Register),
+    IteratorResult(Register),
 }
 
 impl Site {

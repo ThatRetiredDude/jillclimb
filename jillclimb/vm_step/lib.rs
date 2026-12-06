@@ -49,7 +49,9 @@ impl<'a> Action<'a> {
         B: AsRef<[u8]>,
     {
         let action = match instruction {
-            Instruction::GeneratorStart | Instruction::Yield { .. } => Self::Park,
+            Instruction::GeneratorStart
+            | Instruction::Yield { .. }
+            | Instruction::YieldResult { .. } => Self::Park,
             Instruction::EnterScope => Self::Enter,
             Instruction::EnterBody {
                 parameter_expressions,
@@ -58,7 +60,6 @@ impl<'a> Action<'a> {
             Instruction::Handler { .. } => Self::Direct(Step::Next),
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::AsyncFromSync { .. }
-            | Instruction::YieldResult { .. }
             | Instruction::EnterWith { .. }
             | Instruction::AddPrivate { .. }
             | Instruction::SetPrivate { .. }
