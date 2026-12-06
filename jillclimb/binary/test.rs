@@ -5,7 +5,7 @@
 
 use binary::{
     ByteOrder, ElementType, Error, Numeric, f16round, from_int64, fround, to_int32, to_int64,
-    to_uint8_clamp, to_uint32,
+    to_integer_saturating, to_uint8_clamp, to_uint16, to_uint32,
 };
 
 const ELEMENTS: [ElementType; 12] = [
@@ -94,7 +94,31 @@ fn native_conversions() {
         assert_eq!(to_int64(value), integer as i64);
         assert_eq!(to_int32(value), integer as i32);
         assert_eq!(to_uint32(value), integer as u32);
+        assert_eq!(to_uint16(value), integer as u16);
+        assert_eq!(to_integer_saturating(value), value as i64);
     }
+}
+
+/// Saturated indices and modular integers diverge at the exact signed
+/// boundary. NaN and signed zeros are zero in both conversions.
+#[test]
+fn integer_boundaries() {
+    let bound = 2.0_f64.powi(63);
+    for input in [
+        bound.next_down(),
+        bound,
+        bound.next_up(),
+        0.0,
+        1.9,
+        f64::NAN,
+        f64::INFINITY,
+    ] {
+        for value in [input, -input] {
+            assert_eq!(to_integer_saturating(value), value as i64);
+        }
+    }
+    assert_eq!(to_int64(bound), i64::MIN);
+    assert_eq!(to_uint16(-65_537.5), u16::MAX);
 }
 
 /// Clamped conversion saturates and uses ties-to-even throughout the range.

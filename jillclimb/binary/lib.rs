@@ -9,6 +9,7 @@ const NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
 const BIAS: u32 = 1023;
 const FRACTION_BITS: u32 = 52;
 const UNIT_EXPONENT: u32 = BIAS + FRACTION_BITS;
+const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
 const HALF: Format = Format {
     bias: 15,
     fraction_bits: 10,
@@ -240,6 +241,25 @@ pub const fn to_int32(value: f64) -> i32 {
 
 pub const fn to_uint32(value: f64) -> u32 {
     low_word(to_int64(value).cast_unsigned())
+}
+
+/// `ToUint16` after `ToNumber`, including for `String.fromCharCode`.
+pub const fn to_uint16(value: f64) -> u16 {
+    let [a, b, ..] = to_uint32(value).to_le_bytes();
+    u16::from_le_bytes([a, b])
+}
+
+/// `ToIntegerOrInfinity` after `ToNumber`, clamped to the range of i64.
+/// Use only for operations that subsequently bound their operand within
+/// this range, such as indexing a string. NaN becomes zero.
+pub const fn to_integer_saturating(value: f64) -> i64 {
+    if value >= TWO_TO_63 {
+        i64::MAX
+    } else if value <= -TWO_TO_63 {
+        i64::MIN
+    } else {
+        to_int64(value)
+    }
 }
 
 /// Truncate a Number toward zero, then reduce modulo 2^64. Non-finite
