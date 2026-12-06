@@ -181,6 +181,21 @@ fn typed_length_and_indices() {
     );
 }
 
+/// The typed locale method uses the internal length. Borrowing the Array
+/// method reads public length once and includes trailing empty fields.
+#[test]
+fn borrowed_locale_length() {
+    check(
+        r#"
+        const a = new Int8Array([1, 2]);
+        let reads = 0;
+        Object.defineProperty(a, "length", { get() { ++reads; return 4 }});
+        a.toLocaleString() === "1,2" && reads === 0 &&
+            Array.prototype.toLocaleString.call(a) === "1,2,," && reads === 1
+        "#,
+    );
+}
+
 /// Separator conversion can resize or detach a validated view. A second
 /// invocation rejects the now-detached receiver before converting again.
 #[test]
