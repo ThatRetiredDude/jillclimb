@@ -8,9 +8,9 @@ use std::future::{Future, pending};
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
-use intrinsic::{Intrinsic, JsonMethod, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, JsonMethod, WellKnownSymbol};
 use json_builtin::{JsonHost, JsonRecord, call};
 use policy::{Budget, Fault, Host, Policy, Resource};
 use property::{Descriptor, Kind};
@@ -160,6 +160,18 @@ impl Fixture {
             panic!("expected JSON value")
         };
         value
+    }
+
+    fn callable(&mut self) -> ObjectId {
+        ready(self.heap.reserve(&self.host, &mut self.budget, 1, 0)).unwrap();
+        self.heap
+            .create_object(
+                &self.host,
+                &mut self.budget,
+                ObjectKind::Builtin(Builtin::Json(JsonMethod::Parse)),
+                None,
+            )
+            .unwrap()
     }
 
     fn property(&mut self, id: ObjectId, name: &str) -> Descriptor {
@@ -728,4 +740,124 @@ fn inherited_virtual_index() {
             .unwrap()
             .is_none()
     );
+}
+
+/// A refused parse and invalid raw input must not intern temporary
+/// primitive spellings, even with quotas disabled.
+#[test]
+fn input_spelling_is_temporary() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut test = Fixture::new(&policy);
+        test.host.request.set(Request::Refuse);
+        assert_eq!(
+            test.invoke(JsonMethod::Parse, &[Value::Number(123.0)]),
+            Err(Fault::Host(Refusal))
+        );
+        assert!(
+            test.heap
+                .find_index(&test.host, &mut test.budget, 123)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            test.invoke(JsonMethod::RawJson, &[Value::Undefined]),
+            Ok(BuiltinStep::Error(ErrorKind::Syntax))
+        );
+        assert!(
+            test.heap
+                .find(&test.host, &mut test.budget, &b"undefined".map(u16::from))
+                .unwrap()
+                .is_none()
+        );
+        test.host.request.set(Request::Exact);
+        let BuiltinStep::Return(raw) = test
+            .invoke(JsonMethod::RawJson, &[Value::Number(123.0)])
+            .unwrap()
+        else {
+            panic!("expected a raw JSON object")
+        };
+        assert_eq!(stringify(&mut test, &[raw]), [49, 50, 51]);
+    }
+}
+
+/// Object conversion requests the string hint and forwards the original
+/// exception or consumes the returned primitive as JSON text.
+#[test]
+fn conversion_precedes_json_syntax() {
+    let mut test = Fixture::new(&Policy::default());
+    let input = test.parse("{}");
+    let function = test.callable();
+    ready(test.heap.reserve(&test.host, &mut test.budget, 2, 0)).unwrap();
+    let hook = test
+        .heap
+        .create_symbol(&test.host, &mut test.budget, None)
+        .unwrap();
+    test.heap
+        .install_symbol(WellKnownSymbol::ToPrimitive, hook)
+        .unwrap();
+    assert!(
+        test.heap
+            .define(
+                &test.host,
+                &mut test.budget,
+                object(input),
+                PropertyKey::Symbol(hook),
+                Descriptor::data(Value::Object(function)).into()
+            )
+            .unwrap()
+    );
+    let params = [input];
+    for (method, response) in [
+        (JsonMethod::Parse, Err(input)),
+        (JsonMethod::Parse, Ok(Value::Boolean(false))),
+        (JsonMethod::RawJson, Ok(Value::Number(27.0))),
+    ] {
+        let step = ready(json_builtin::begin(
+            &test.host,
+            &mut test.budget,
+            &mut test.heap,
+            method,
+            arguments(&params),
+        ))
+        .unwrap();
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, function);
+        assert_eq!(receiver, input);
+        let [Value::String(hint)] = args.as_ref() else {
+            panic!("missing hint")
+        };
+        assert_eq!(test.heap.string(*hint).unwrap(), b"string".map(u16::from));
+        let step = ready(json_builtin::resume(
+            &test.host,
+            &mut test.budget,
+            &mut test.heap,
+            resume,
+            arguments(&params),
+            response,
+        ))
+        .unwrap();
+        let CallStep::Complete(outcome) = step else {
+            panic!("{step:?}")
+        };
+        match response {
+            Err(thrown) => assert_eq!(outcome, BuiltinStep::Throw(thrown)),
+            Ok(value) if method == JsonMethod::Parse => {
+                assert_eq!(outcome, BuiltinStep::Return(value))
+            }
+            Ok(_) => {
+                let BuiltinStep::Return(raw) = outcome else {
+                    panic!("{outcome:?}")
+                };
+                assert_eq!(stringify(&mut test, &[raw]), [50, 55]);
+            }
+        }
+    }
 }
