@@ -27,6 +27,7 @@ enum Action {
         exit: Target,
     },
     For {
+        per_iteration: bool,
         test: Id,
         update: Id,
         body: Id,
@@ -105,17 +106,22 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
         }
         if node.kind == Kind::For {
             let init = self.pass.node(first)?;
-            // TODO(anp) lower lexical loop heads when per-iteration environments are available.
-            if matches!(
-                init.kind,
-                Kind::Let | Kind::Const | Kind::Using | Kind::AwaitUsing
-            ) {
+            if matches!(init.kind, Kind::Let | Kind::Const) {
+                self.scope()?;
+                lower_binding::declare(self.pass, init)?;
+            } else if matches!(init.kind, Kind::Using | Kind::AwaitUsing) {
+                // TODO(anp) dispose loop-head resources on every exit.
                 return Err(Fault::Unsupported);
             }
             let test = self.sibling(first)?;
             let update = self.sibling(test)?;
             let body = self.sibling(update)?;
-            self.push(Action::For { test, update, body })?;
+            self.push(Action::For {
+                per_iteration: init.kind == Kind::Let,
+                test,
+                update,
+                body,
+            })?;
             return self.pass.push(arg, Task::Node(first));
         }
         if node.kind == Kind::Switch {
@@ -150,12 +156,25 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
                 self.pass.push(self.dst, Task::Node(alternate))
             }
             Action::LabelEnd { exit, .. } => self.pass.patch(exit, self.pass.current()),
-            Action::For { test, update, body } => {
+            Action::For {
+                per_iteration,
+                test,
+                update,
+                body,
+            } => {
+                // Closures in a let initializer capture different cells from
+                // those in the first test. Each update also starts a fresh set.
+                if per_iteration {
+                    self.pass.emit(Instruction::CloneScope)?;
+                }
                 let (entry, exit) = self.trampoline()?;
                 let paths = Loop {
                     exit,
                     repeat: self.pass.current(),
                 };
+                if per_iteration {
+                    self.pass.emit(Instruction::CloneScope)?;
+                }
                 self.push(Action::Updated {
                     test,
                     body,
@@ -199,6 +218,7 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
                 self.pass.patch(paths.exit, self.pass.current())
             }
             Action::Switch(clause) => {
+                self.switch_scope(clause)?;
                 let (entry, exit) = self.trampoline()?;
                 self.pass.patch(entry, self.pass.current())?;
                 self.clause(
@@ -264,6 +284,54 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
         self.pass.push(self.dst, Task::Node(body))
     }
 
+    fn scope(&mut self) -> Result<(), Fault<H::Error>> {
+        self.pass.emit(Instruction::EnterScope)?;
+        self.pass
+            .push(self.dst, Task::Emit(Instruction::LeaveScope))
+    }
+
+    // All clauses share one lexical environment. It begins after the
+    // discriminant, before any selector expression can read these bindings.
+    fn switch_scope(&mut self, first: Id) -> Result<(), Fault<H::Error>> {
+        let mut scoped = false;
+        let mut clause = Some(first);
+        while let Some(id) = clause {
+            self.pass.charge(1)?;
+            let node = self.pass.node(id)?;
+            let mut item = node.first_child;
+            if node.kind == Kind::Case {
+                let test = item.ok_or(Fault::InvalidState)?;
+                item = self.pass.node(test)?.next;
+            }
+            while let Some(id) = item {
+                self.pass.charge(1)?;
+                let stmt = self.pass.node(id)?;
+                if matches!(stmt.kind, Kind::Let | Kind::Const) {
+                    if !scoped {
+                        self.scope()?;
+                        scoped = true;
+                    }
+                    lower_binding::declare(self.pass, stmt)?;
+                } else if matches!(
+                    stmt.kind,
+                    Kind::Using
+                        | Kind::AwaitUsing
+                        | Kind::ClassDeclaration
+                        | Kind::FunctionDeclaration
+                        | Kind::GeneratorDeclaration
+                        | Kind::AsyncFunctionDeclaration
+                        | Kind::AsyncGeneratorDeclaration
+                ) {
+                    // TODO(anp) share declaration instantiation for additional binding kinds.
+                    return Err(Fault::Unsupported);
+                }
+                item = stmt.next;
+            }
+            clause = node.next;
+        }
+        Ok(())
+    }
+
     // Each case has two entries. The previous test's miss enters the
     // selector. A completed body jumps directly to the next body, skipping
     // its selector and any side effects. Default is selected on the last miss.
@@ -303,30 +371,6 @@ impl<H: CodeHost, F: Slot<Task> + Slot<Step>> Flow<'_, '_, H, F> {
     ) -> Result<(), Fault<H::Error>> {
         if let Some(from) = fallthrough {
             self.pass.patch(from, self.pass.current())?;
-        }
-        // TODO(anp) instantiate one lexical scope across the whole case block.
-        let mut item = first;
-        while let Some(id) = item {
-            self.pass.charge(1)?;
-            let stmt = self.pass.node(id)?;
-            if matches!(
-                stmt.kind,
-                Kind::Let
-                    | Kind::Const
-                    | Kind::Using
-                    | Kind::AwaitUsing
-                    | Kind::ClassDeclaration
-                    | Kind::FunctionDeclaration
-                    | Kind::GeneratorDeclaration
-                    | Kind::AsyncFunctionDeclaration
-                    | Kind::AsyncGeneratorDeclaration
-            ) {
-                return Err(Fault::Unsupported);
-            }
-            if stmt.next.is_some_and(|next| next <= id) {
-                return Err(Fault::InvalidState);
-            }
-            item = stmt.next;
         }
         self.push(Action::CaseEnd { next, miss, paths })?;
         if let Some(first) = first {

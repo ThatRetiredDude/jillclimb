@@ -476,3 +476,88 @@ fn block_bindings() {
     ));
     assert_eq!(code(6), Instruction::LeaveScope);
 }
+
+/// A labeled continue leaves the switch but keeps the loop's lexical
+/// environment. A labeled break leaves both. The discriminant is outside
+/// the switch scope, and each for-let iteration starts with fresh bindings.
+#[test]
+fn scope_unwinding() {
+    let source =
+        "outer:for(let i=1;i;){switch(i){case 0:continue outer;default:const i=2;break outer;}}";
+    let mut nodes = Vec::new();
+    let mut add =
+        |kind, token: &str, children: &[usize]| append(&mut nodes, source, kind, token, children);
+    let outer = add(Kind::Identifier, "outer", &[]);
+    let name = add(Kind::BindingIdentifier, "i", &[]);
+    let one = add(Kind::Number, "1", &[]);
+    let binding = add(Kind::Binding, "", &[name, one]);
+    let init = add(Kind::Let, "", &[binding]);
+    let test = add(Kind::Identifier, "i", &[]);
+    let update = add(Kind::Empty, "", &[]);
+    let discr = add(Kind::Identifier, "i", &[]);
+    let zero = add(Kind::Number, "0", &[]);
+    let label = add(Kind::Identifier, "outer", &[]);
+    let repeat = add(Kind::Continue, "", &[label]);
+    let case = add(Kind::Case, "", &[zero, repeat]);
+    let shadow = add(Kind::BindingIdentifier, "i", &[]);
+    let two = add(Kind::Number, "2", &[]);
+    let binding = add(Kind::Binding, "", &[shadow, two]);
+    let local = add(Kind::Const, "", &[binding]);
+    let label = add(Kind::Identifier, "outer", &[]);
+    let stop = add(Kind::Break, "", &[label]);
+    let default = add(Kind::Default, "", &[local, stop]);
+    let switch = add(Kind::Switch, "", &[discr, case, default]);
+    let block = add(Kind::Block, "", &[switch]);
+    let body = add(Kind::For, "", &[init, test, update, block]);
+    let label = add(Kind::Label, "", &[outer, body]);
+    add(Kind::Script, "", &[label]);
+    let mut budget = Budget::new(&Policy::default());
+    let Poll::Ready(Ok(program)) = poll(lower(
+        &Storage::default(),
+        &mut budget,
+        source,
+        CompileOptions::default(),
+        &nodes,
+    )) else {
+        panic!("lowering failed")
+    };
+    let code = |index| program.instruction(Target(index)).unwrap();
+    let mut clones = Vec::new();
+    let mut scoped_case = false;
+    let mut outer_break = false;
+    let mut outer_continue = false;
+    for at in 2..program.layout().instructions {
+        let before = code(at - 1);
+        let earlier = code(at - 2);
+        let op = code(at);
+        if op == Instruction::CloneScope {
+            clones.push(at);
+        }
+        if matches!(
+            op,
+            Instruction::Declare {
+                kind: Declaration::Const,
+                ..
+            }
+        ) {
+            scoped_case = before == Instruction::EnterScope
+                && matches!(earlier, Instruction::LoadName { .. });
+        }
+        if let Instruction::Jump { target } = op
+            && before == Instruction::LeaveScope
+        {
+            if earlier == Instruction::LeaveScope {
+                outer_break = true;
+                assert_eq!(target, Target(1));
+            } else if code(target.0) == Instruction::CloneScope {
+                outer_continue = true;
+            }
+        }
+    }
+    assert_eq!(clones.len(), 2);
+    assert!(matches!(
+        code(clones[0] - 1),
+        Instruction::Initialize { .. }
+    ));
+    assert!(scoped_case && outer_break && outer_continue);
+}
