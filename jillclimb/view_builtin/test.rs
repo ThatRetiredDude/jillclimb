@@ -630,3 +630,111 @@ fn searches() {
         }
     });
 }
+
+/// Overlapping `set` reads stable input even when destination widening
+/// overwrites the source bytes. `copyWithin` handles both directions.
+#[test]
+fn overlapping_ranges() {
+    use TypedArrayMethod as T;
+    realm(|mut v, buffer| {
+        let n = Value::Number;
+        let src = returned(concrete(&mut v, T::Uint8Array, &[buffer, n(1.0), n(3.0)]));
+        let dst = returned(concrete(&mut v, T::Uint16Array, &[buffer, n(0.0), n(5.0)]));
+        let backing = v.inputs().buffer(buffer).unwrap().id;
+        v.buffers.get_mut(backing).unwrap().1[1..4].copy_from_slice(&[22, 33, 44]);
+        assert_eq!(
+            returned(typed(&mut v, T::Set, dst, &[src, n(1.0)])),
+            Value::Undefined
+        );
+        assert_eq!(
+            &v.buffers.get(backing).unwrap().1[..8],
+            &[0, 22, 22, 0, 33, 0, 44, 0]
+        );
+        let sub = returned(concrete(&mut v, T::Uint16Array, &[buffer, n(2.0), n(3.0)]));
+        returned(typed(&mut v, T::Set, dst, &[sub, n(2.0)]));
+        assert_eq!(
+            &v.buffers.get(backing).unwrap().1[2..10],
+            &[22, 0, 22, 0, 33, 0, 44, 0]
+        );
+        for (args, expected) in [
+            ([0.0, -3.0, 5.0], [22, 33, 44, 33, 44]),
+            ([1.0, 0.0, 9.0], [22, 22, 33, 44, 33]),
+        ] {
+            assert_eq!(
+                returned(typed(&mut v, T::CopyWithin, dst, &args.map(n))),
+                dst
+            );
+            for (index, value) in (0..5).zip(expected) {
+                assert_eq!(
+                    returned(typed(&mut v, T::At, dst, &[n(f64::from(index))])),
+                    n(f64::from(value))
+                );
+            }
+        }
+    });
+}
+
+/// Raw range copies preserve NaN payloads and negative zero. Reversal
+/// leaves the center element's bytes intact for an odd length.
+#[test]
+fn raw_range_copies() {
+    use TypedArrayMethod as T;
+    realm(|mut v, buffer| {
+        let n = Value::Number;
+        let data = returned(concrete(&mut v, T::Float32Array, &[buffer, n(0.0), n(3.0)]));
+        let backing = v.inputs().buffer(buffer).unwrap().id;
+        let nan = 0xffa5_872cu32.to_le_bytes();
+        let minus_zero = (-0.0_f32).to_le_bytes();
+        v.buffers.get_mut(backing).unwrap().1[4..8].copy_from_slice(&nan);
+        v.buffers.get_mut(backing).unwrap().1[8..12].copy_from_slice(&minus_zero);
+        assert_eq!(returned(typed(&mut v, T::Reverse, data, &[])), data);
+        assert_eq!(v.buffers.get(backing).unwrap().1[..4], minus_zero);
+        assert_eq!(v.buffers.get(backing).unwrap().1[4..8], nan);
+        returned(typed(&mut v, T::CopyWithin, data, &[n(2.0), n(1.0)]));
+        assert_eq!(v.buffers.get(backing).unwrap().1[8..12], nan);
+    });
+}
+
+/// Guest conversion failures on array-like input expose the completed
+/// prefix. Invalid offsets and target types preserve error ordering.
+#[test]
+fn partial_guest_writes() {
+    use TypedArrayMethod as T;
+    realm(|mut v, buffer| {
+        let n = Value::Number;
+        let type_error = BuiltinStep::Error(ErrorKind::Type);
+        let range_error = BuiltinStep::Error(ErrorKind::Range);
+        let target = returned(concrete(&mut v, T::BigInt64Array, &[buffer]));
+        let backing = v.inputs().buffer(buffer).unwrap().id;
+        let list = array(&mut v, &[Value::Boolean(true), Value::Null]);
+        assert_eq!(typed(&mut v, T::Set, target, &[list]), type_error);
+        assert_eq!(v.buffers.get(backing).unwrap().1[..8], 1_u64.to_le_bytes());
+        assert_eq!(v.buffers.get(backing).unwrap().1[8..], 0_u64.to_le_bytes());
+        assert_eq!(
+            typed(&mut v, T::Fill, target, &[n(0.0), n(1.0), n(0.0)]),
+            type_error
+        );
+        assert_eq!(
+            typed(&mut v, T::Set, target, &[Value::Null, n(f64::INFINITY)]),
+            type_error
+        );
+        assert_eq!(
+            typed(&mut v, T::Set, target, &[Value::Null, n(-1.0)]),
+            range_error
+        );
+        let dst = returned(concrete(
+            &mut v,
+            T::Uint8ClampedArray,
+            &[buffer, n(0.0), n(4.0)],
+        ));
+        assert_eq!(typed(&mut v, T::Set, target, &[dst]), range_error);
+        assert_eq!(typed(&mut v, T::Set, dst, &[target]), type_error);
+        let text = v.heap.intern_str(&Local, v.budget, "37").unwrap();
+        returned(typed(&mut v, T::Set, dst, &[Value::String(text)]));
+        assert_eq!(
+            returned(typed(&mut v, T::Fill, dst, &[n(3.5), n(-2.1), n(8.0)])),
+            dst
+        );
+        assert_eq!(v.buffers.get(backing).unwrap().1[..4], [3, 7, 4, 4]);
+    });
+}

@@ -108,6 +108,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         };
         let bytes = self.buffers.get_mut(indexed.backing.id)?.1;
         let raw = bytes.get_mut(range).ok_or(Fault::Capacity)?;
+        self.budget.check(self.host)?;
         element
             .set(raw, ORDER, numeric)
             .map_err(|_| Fault::InvalidState)?;

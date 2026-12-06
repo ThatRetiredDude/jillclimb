@@ -202,6 +202,7 @@ where
             .1
             .get_mut(span)
             .ok_or(Fault::Capacity)?;
+        state.budget.check(state.host)?;
         element
             .set(bytes, order, value)
             .map_err(|_| Fault::InvalidState)?;
