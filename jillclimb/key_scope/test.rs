@@ -63,6 +63,14 @@ fn lifetime() {
             ));
         }
         let keys = ready(snapshot_keys(&Local, &mut budget, &mut heap, id, &[])).unwrap();
+        // An inner handler that has yet to collect its keys must not
+        // release the caller's live list on an early return or error.
+        let empty = KeyScope::optional(None, &mut budget, &mut heap).unwrap();
+        assert!(matches!(
+            empty.finish::<()>(Err(Fault::Unsupported)),
+            Err(Fault::Unsupported)
+        ));
+        keys.check(&heap).unwrap();
         {
             let mut future = pin!(async {
                 let _scope = KeyScope::new(keys, &mut budget, &mut heap).unwrap();

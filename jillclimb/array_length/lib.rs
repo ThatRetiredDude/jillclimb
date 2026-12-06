@@ -24,6 +24,14 @@ pub enum Step {
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Option<primitive::Resume>);
 
+impl Resume {
+    /// Convert the result of an external [[Get]] of the length,
+    /// including a read intercepted by a proxy.
+    pub const fn getter() -> Self {
+        Self(None)
+    }
+}
+
 pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
@@ -53,9 +61,9 @@ where
             callee,
             receiver: receiver.value(),
             args: Arguments::None,
-            resume: Resume(None),
+            resume: Resume::getter(),
         })),
-        Get::Value(value) => pin!(resume(host, budget, heap, Resume(None), Ok(value))).await,
+        Get::Value(value) => pin!(resume(host, budget, heap, Resume::getter(), Ok(value))).await,
     }
 }
 

@@ -20,12 +20,20 @@ impl<'a, H: HeapHost> KeyScope<'a, H> {
         budget: &'a mut Budget,
         heap: &'a mut Heap<H>,
     ) -> Result<Self, Fault<H::Error>> {
-        keys.check(heap)?;
-        Ok(Self {
-            keys: Some(keys),
-            budget,
-            heap,
-        })
+        Self::optional(Some(keys), budget, heap)
+    }
+
+    /// Take ownership before a native future is first polled. An earlier
+    /// phase of the same operation may have no active scratch frame yet.
+    pub fn optional(
+        keys: Option<Keys>,
+        budget: &'a mut Budget,
+        heap: &'a mut Heap<H>,
+    ) -> Result<Self, Fault<H::Error>> {
+        if let Some(keys) = keys {
+            keys.check(heap)?;
+        }
+        Ok(Self { keys, budget, heap })
     }
 
     pub const fn parts(&mut self) -> (&mut Budget, &mut Heap<H>) {
@@ -41,7 +49,9 @@ impl<'a, H: HeapHost> KeyScope<'a, H> {
     where
         R: Copy,
     {
-        let keys = self.keys.take().ok_or(Fault::InvalidState)?;
+        let Some(keys) = self.keys.take() else {
+            return step;
+        };
         if matches!(step, Ok(CallStep::Call { .. } | CallStep::Forward { .. })) {
             keys.check(self.heap)?;
         } else {
