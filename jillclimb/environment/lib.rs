@@ -7,7 +7,7 @@ use core::future::Future;
 use core::num::NonZeroU32;
 
 use policy::{Budget, Fault, Host, Resource};
-use value::{StringId, Value};
+use value::{ObjectId, StringId, Value};
 
 /// Buffers must be exclusive and both views must expose the same storage.
 pub trait EnvironmentHost: Host {
@@ -34,6 +34,7 @@ impl<H: EnvironmentHost> Environments<H> {
             global: Scope {
                 outer: None,
                 head: None,
+                this: None,
             },
             slots: None,
             len: 0,
@@ -54,7 +55,8 @@ impl<H: EnvironmentHost> Environments<H> {
         if count <= self.capacity {
             return Ok(());
         }
-        u32::try_from(count).map_err(|_| Fault::Overflow)?;
+        let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
+        let count = budget.growth::<EnvironmentSlot, _>(self.capacity, count, bound)?;
         let (mut slots, mut memory) = budget
             .storage(host, count, || host.environment_buffer(count))
             .await?;
@@ -78,13 +80,98 @@ impl<H: EnvironmentHost> Environments<H> {
     }
 
     pub fn nest(&mut self, outer: EnvironmentId) -> Result<EnvironmentId, Fault<H::Error>> {
+        self.push_scope(outer, None)
+    }
+
+    pub fn nest_function(
+        &mut self,
+        outer: EnvironmentId,
+        this: Value,
+        new_target: Option<ObjectId>,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        self.push_scope(outer, Some(FunctionBinding { this, new_target }))
+    }
+
+    fn push_scope(
+        &mut self,
+        outer: EnvironmentId,
+        this: Option<FunctionBinding>,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
         self.scope(outer)?;
         let (index, len) = self.stage(Record::Scope(Scope {
             outer: Some(outer),
+            this,
             head: None,
         }))?;
         self.len = len;
         Ok(EnvironmentId(index.get()))
+    }
+
+    /// Check a closure or snapshot index before using it as a scope.
+    pub fn environment(&self, index: u32) -> Result<EnvironmentId, Fault<H::Error>> {
+        let id = EnvironmentId(index);
+        self.scope(id)?;
+        Ok(id)
+    }
+
+    /// Arrows and blocks inherit both values. The global this is supplied
+    /// by the realm when the entire chain is lexical.
+    pub fn this(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        start: EnvironmentId,
+    ) -> Result<Option<FunctionBinding>, Fault<H::Error>> {
+        let mut next = Some(start);
+        while let Some(id) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let scope = self.scope(id)?;
+            if scope.this.is_some() {
+                return Ok(scope.this);
+            }
+            next = scope.outer;
+        }
+        Ok(None)
+    }
+
+    /// `CreatePerIterationEnvironment` for an initialized for-let scope.
+    /// The caller must also ensure this is inside the active frame.
+    pub async fn clone_scope(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: EnvironmentId,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        let scope = *self.scope(id)?;
+        let outer = scope.outer.ok_or(Fault::InvalidState)?;
+        if scope.this.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        let mut count = 1usize;
+        let mut next = scope.head;
+        while let Some(id) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let b = self.binding(id)?;
+            if b.kind != BindingKind::Mutable || b.value.is_none() {
+                return Err(Fault::InvalidState);
+            }
+            next = b.previous;
+            count = count.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        self.reserve(host, budget, count).await?;
+        let saved = self.len;
+        let sibling = self.nest(outer)?;
+        let mut batch = self.declarations(sibling)?;
+        batch.saved = saved;
+        next = scope.head;
+        while let Some(id) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let b = *batch.env.binding(id)?;
+            batch.append(b.name, b.kind, b.value)?;
+            next = b.previous;
+        }
+        batch.commit()?;
+        Ok(sibling)
     }
 
     pub fn outer(&self, id: EnvironmentId) -> Result<Option<EnvironmentId>, Fault<H::Error>> {
@@ -98,8 +185,17 @@ impl<H: EnvironmentHost> Environments<H> {
         id: EnvironmentId,
         name: StringId,
     ) -> Result<Option<BindingId>, Fault<H::Error>> {
+        self.find(host, budget, self.scope(id)?.head, name)
+    }
+
+    fn find(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        mut next: Option<BindingId>,
+        name: StringId,
+    ) -> Result<Option<BindingId>, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
-        let mut next = self.scope(id)?.head;
         while let Some(index) = next {
             budget.charge(host, Resource::Fuel, 1)?;
             let binding = self.binding(index)?;
@@ -138,31 +234,25 @@ impl<H: EnvironmentHost> Environments<H> {
         name: StringId,
         kind: BindingKind,
     ) -> Result<BindingId, Fault<H::Error>> {
-        if self.own(host, budget, id, name)?.is_some() {
-            return Err(Fault::InvalidState);
-        }
-        if let BindingKind::Import(target) = kind
-            && matches!(self.binding(target)?.kind, BindingKind::Import(_))
-        {
-            return Err(Fault::InvalidState);
-        }
-        let (index, len) = self.stage(Record::Binding(Binding {
-            previous: self.scope(id)?.head,
-            name,
-            kind,
-            value: None,
-        }))?;
-        let binding = BindingId(index);
-        if id == EnvironmentId::GLOBAL {
-            self.global.head = Some(binding);
-        } else {
-            let Record::Scope(scope) = self.record_mut(id.index())? else {
-                return Err(Fault::InvalidState);
-            };
-            scope.head = Some(binding);
-        }
-        self.len = len;
+        let mut declarations = self.declarations(id)?;
+        let binding = declarations
+            .create(host, budget, name, kind, None)?
+            .ok_or(Fault::InvalidState)?;
+        declarations.commit()?;
         Ok(binding)
+    }
+
+    pub fn declarations(
+        &mut self,
+        id: EnvironmentId,
+    ) -> Result<Declarations<'_, H>, Fault<H::Error>> {
+        let head = self.scope(id)?.head;
+        Ok(Declarations {
+            scope: id,
+            saved: self.len,
+            head,
+            env: self,
+        })
     }
 
     pub fn initialize(&mut self, id: BindingId, value: Value) -> Result<(), Fault<H::Error>> {
@@ -271,6 +361,92 @@ impl<H: EnvironmentHost> Default for Environments<H> {
     }
 }
 
+/// Stage a scope's declarations before making any of them visible.
+#[must_use]
+pub struct Declarations<'a, H: EnvironmentHost> {
+    scope: EnvironmentId,
+    saved: usize,
+    head: Option<BindingId>,
+    env: &'a mut Environments<H>,
+}
+
+impl<H: EnvironmentHost> Declarations<'_, H> {
+    pub fn contains(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        name: StringId,
+    ) -> Result<bool, Fault<H::Error>> {
+        Ok(self.env.find(host, budget, self.head, name)?.is_some())
+    }
+
+    /// Return None on a duplicate. A staged ID may only be retained once
+    /// the transaction commits.
+    pub fn create(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        name: StringId,
+        kind: BindingKind,
+        value: Option<Value>,
+    ) -> Result<Option<BindingId>, Fault<H::Error>> {
+        if self.contains(host, budget, name)? {
+            return Ok(None);
+        }
+        if let BindingKind::Import(target) = kind
+            && (value.is_some() || matches!(self.env.binding(target)?.kind, BindingKind::Import(_)))
+        {
+            return Err(Fault::InvalidState);
+        }
+        self.append(name, kind, value).map(Some)
+    }
+
+    fn append(
+        &mut self,
+        name: StringId,
+        kind: BindingKind,
+        value: Option<Value>,
+    ) -> Result<BindingId, Fault<H::Error>> {
+        let (index, len) = self.env.stage(Record::Binding(Binding {
+            previous: self.head,
+            name,
+            kind,
+            value,
+        }))?;
+        self.env.len = len;
+        let id = BindingId(index);
+        self.head = Some(id);
+        Ok(id)
+    }
+
+    /// Publishing the global head cannot fail, so the VM can publish its
+    /// global object properties immediately before these lexical bindings.
+    pub fn commit(mut self) -> Result<(), Fault<H::Error>> {
+        if self.scope == EnvironmentId::GLOBAL {
+            self.env.global.head = self.head;
+        } else {
+            let Record::Scope(scope) = self.env.record_mut(self.scope.index())? else {
+                return Err(Fault::InvalidState);
+            };
+            scope.head = self.head;
+        }
+        self.saved = self.env.len;
+        Ok(())
+    }
+}
+
+impl<H: EnvironmentHost> Drop for Declarations<'_, H> {
+    fn drop(&mut self) {
+        self.env.len = self.saved;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FunctionBinding {
+    pub this: Value,
+    pub new_target: Option<ObjectId>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EnvironmentId(u32);
 
@@ -321,6 +497,7 @@ enum Record {
 
 #[derive(Clone, Copy)]
 struct Scope {
+    this: Option<FunctionBinding>,
     outer: Option<EnvironmentId>,
     head: Option<BindingId>,
 }

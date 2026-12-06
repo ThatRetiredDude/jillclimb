@@ -300,3 +300,68 @@ fn deep_empty_scopes() {
         Err(Fault::Exhausted(Resource::Fuel))
     );
 }
+
+/// Unpublished declarations disappear together. Per-iteration cells
+/// share a parent but preserve independently captured values.
+#[test]
+fn loop_scope() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 3)).unwrap();
+    let first = env.nest(GLOBAL).unwrap();
+    {
+        let mut group = env.declarations(first).unwrap();
+        group
+            .create(&host, &mut budget, Y, BindingKind::Immutable, None)
+            .unwrap();
+        assert!(group.contains(&host, &mut budget, Y).unwrap());
+    }
+    assert_eq!(env.own(&host, &mut budget, first, Y), Ok(None));
+    let old = env
+        .create(&host, &mut budget, first, X, BindingKind::Mutable)
+        .unwrap();
+    assert_eq!(
+        done(env.clone_scope(&host, &mut budget, first)),
+        Err(Fault::InvalidState)
+    );
+    env.initialize(old, Value::Null).unwrap();
+    let next = done(env.clone_scope(&host, &mut budget, first)).unwrap();
+    assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
+    let new = env.own(&host, &mut budget, next, X).unwrap().unwrap();
+    assert_ne!(old, new);
+    assert_eq!(env.get(new), Ok(Some(Value::Null)));
+    assert_eq!(env.set(new, Value::Undefined, true), Ok(Assignment::Done));
+    assert_eq!(env.get(old), Ok(Some(Value::Null)));
+    assert_eq!(env.environment(old.index()), Err(Fault::InvalidState));
+    assert_eq!(env.environment(next.index()), Ok(next));
+}
+
+/// Arrows inherit both this and new.target from the nearest function,
+/// even when it binds this to undefined.
+#[test]
+fn function_scope() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 3)).unwrap();
+    let target = Some(value::ObjectId::new(42));
+    let base = env.nest_function(GLOBAL, Value::Undefined, target).unwrap();
+    let arrow = env.nest(base).unwrap();
+    let nested = env.nest_function(arrow, Value::Null, None).unwrap();
+    assert_eq!(env.this(&host, &mut budget, GLOBAL), Ok(None));
+    assert_eq!(
+        env.this(&host, &mut budget, arrow),
+        Ok(Some(environment::FunctionBinding {
+            this: Value::Undefined,
+            new_target: target
+        }))
+    );
+    assert_eq!(
+        env.this(&host, &mut budget, nested),
+        Ok(Some(environment::FunctionBinding {
+            this: Value::Null,
+            new_target: None
+        }))
+    );
+}
