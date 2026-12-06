@@ -1,0 +1,21 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "math_sum",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/call",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "math_sum_test",
+    src = "test.rs",
+    deps = [
+        ":math_sum",
+        "//jillclimb/call",
+        "//jillclimb/value",
+    ],
+)
