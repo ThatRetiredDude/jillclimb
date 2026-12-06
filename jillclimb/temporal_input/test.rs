@@ -83,6 +83,34 @@ fn brands_and_ordering() {
     }
 }
 
+/// The pinned tzdb gives these four US rule sets their own zone identities.
+/// Equality uses the primary identifier even when current offsets coincide.
+#[test]
+fn distinct_primary_zones() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        check(
+            &realm,
+            "
+            const early = Temporal.Instant.from('1840-01-01T00:00Z');
+            function distinct(id, region, link, historical) {
+                const z = new Temporal.ZonedDateTime(0n, id);
+                const city = z.withTimeZone(region);
+                return z.offset === city.offset && !z.equals(city) &&
+                    city.equals(z.withTimeZone(link)) &&
+                    Temporal.ZonedDateTime.compare(z, city) === 0 &&
+                    early.toZonedDateTimeISO(id).offset === z.offset &&
+                    early.toZonedDateTimeISO(region).offset === historical;
+            }
+            distinct('CST6CDT', 'America/Chicago', 'US/Central', '-05:50:36') &&
+            distinct('EST5EDT', 'America/New_York', 'US/Eastern', '-04:56:02') &&
+            distinct('MST7MDT', 'America/Denver', 'US/Mountain', '-06:59:56') &&
+            distinct('PST8PDT', 'America/Los_Angeles', 'US/Pacific', '-07:52:58')
+        ",
+        );
+    }
+}
+
 /// Updates merge coupled calendar fields and retain omitted clock fields.
 /// The source instance remains unchanged.
 #[test]
