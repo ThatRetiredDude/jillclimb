@@ -86,6 +86,9 @@ impl Span {
         }
         let diff = self.split(unit)?;
         let window = self.window(diff.date, unit, 1)?;
+        if self.destination == window.inner.ns {
+            return Some(from_int64(window.count));
+        }
         // The denominator spans one calendar unit, at most a year. Keep
         // the completed units and signed fractional part exact until division.
         let size = window
@@ -141,11 +144,15 @@ impl Span {
             });
         };
         let end = zone.local(Instant::new(self.destination)?)?;
-        if self.start.date == end.date {
-            return Some(Difference {
-                date: DateDuration::default(),
-                time: elapsed,
-            });
+        let clock_only = Difference {
+            date: DateDuration::default(),
+            time: elapsed,
+        };
+        // A backward offset change across midnight can reverse the local
+        // date ordering. No whole calendar day has elapsed in that case.
+        // TODO(anp) revisit these two fold cases when TC39 resolves #3311.
+        if self.start.date == end.date || (end.date > self.start.date) != (elapsed > 0) {
+            return Some(clock_only);
         }
         // DifferenceZonedDateTime allows up to two corrections going
         // forwards and one going backwards, including a skipped date.
@@ -163,12 +170,17 @@ impl Span {
                 let date = DateDuration::until(self.calendar, self.start.date, date, largest)?;
                 return Some(Difference { date, time });
             }
+            // Compatible disambiguation of the origin picked an earlier
+            // occurrence, overshooting the destination when going backwards.
+            if date == self.start.date {
+                return Some(clock_only);
+            }
         }
         None
     }
 
     /// `ComputeNudgeWindow` preserves larger calendar units. A constrained
-    /// month end or leap day may require shifting the window once.
+    /// month end or a clock change can require shifting the window once.
     fn window(&self, date: DateDuration, unit: Unit, increment: u32) -> Option<Window> {
         let whole = if unit == Unit::Week {
             let months = DateDuration {
@@ -190,9 +202,7 @@ impl Span {
         for shifted in [false, true] {
             let next = count.checked_add(step)?;
             let outer = self.bound(date, unit, next)?;
-            if inner.ns != outer.ns
-                && (inner.ns.min(outer.ns)..=inner.ns.max(outer.ns)).contains(&self.destination)
-            {
+            if (inner.ns.min(outer.ns)..=inner.ns.max(outer.ns)).contains(&self.destination) {
                 return Some(Window {
                     inner,
                     outer,
@@ -200,9 +210,14 @@ impl Span {
                     shifted,
                 });
             }
-            if unit > Unit::Month {
+            // A skipped date can collapse the interval. Non-exact totals
+            // would need a convention for fractions of that missing day.
+            // TODO(anp) revisit when TC39 resolves #3310 and #3336.
+            if inner.ns == outer.ns {
                 return None;
             }
+            // Gaps and folds can put a day or week boundary before the
+            // destination. Use the adjacent interval to contain it.
             count = next;
             inner = outer;
         }
@@ -252,9 +267,11 @@ impl Span {
         let left = self.destination.abs_diff(window.inner.ns);
         let right = self.destination.abs_diff(window.outer.ns);
         let odd = window.count.checked_div(i64::from(rounding.increment))? & 1 != 0;
-        let up = right == 0
-            || (left != 0
-                && rounding
+        // A skipped date can make the two bounds coincide. The exact
+        // inner unit already describes the destination in that case.
+        let up = left != 0
+            && (right == 0
+                || rounding
                     .mode
                     .increase(self.sign() < 0, left.cmp(&right), odd));
         let chosen = if up { window.outer } else { window.inner };
@@ -293,9 +310,10 @@ impl Span {
         let start = self.at(date)?;
         let end = self.at(shift(date, sign)?)?;
         let step = rounding.step()?;
+        let exact = diff.time == 0;
         diff.time = round(diff.time, step, rounding.mode)?;
         let beyond = diff.time.checked_sub(end.checked_sub(start)?)?;
-        let expanded = beyond == 0 || beyond.signum() == i128::from(sign);
+        let expanded = !exact && (beyond == 0 || beyond.signum() == i128::from(sign));
         let ns = if expanded {
             diff.date.days = diff.date.days.checked_add(sign)?;
             // A zone change need not be a multiple of the rounding step.

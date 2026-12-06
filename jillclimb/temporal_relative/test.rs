@@ -273,6 +273,74 @@ fn long_day() {
     );
 }
 
+/// A repeated or missing clock reading can put the target beyond
+/// the first day's or week's endpoint. Measure the adjacent interval.
+#[test]
+fn shifted_zone_boundaries() {
+    let ny = Zone::parse(&b"America/New_York".map(u16::from)).unwrap();
+    let minutes = |n| Duration::new([0., 0., 0., 0., 0., n, 0., 0., 0., 0.]).unwrap();
+    for (origin, delta, expected, lower, upper) in [
+        (at(date(2024, 11, 2), 1, 30), 1470., 1.02, 1, 2),
+        (at(date(2024, 3, 11), 2, 59), -1439., -1499. / 1440., -2, -1),
+    ] {
+        let from = zoned(ny, origin);
+        let amount = minutes(delta);
+        let to = add(from, amount, CONSTRAIN).unwrap();
+        assert_eq!(total(amount, Unit::Day, Some(from)), Some(expected));
+        for (mode, days) in [(RoundingMode::Floor, lower), (RoundingMode::Ceil, upper)] {
+            let r = rounding(Unit::Day, mode);
+            let rounded = Some(span(0, days, 0));
+            assert_eq!(difference(from, to, Unit::Day, r), rounded);
+            assert_eq!(round_duration(amount, Unit::Day, r, Some(from)), rounded);
+        }
+    }
+    let week = zoned(ny, at(date(2024, 10, 27), 1, 30));
+    assert_eq!(
+        total(minutes(10_110.), Unit::Week, Some(week)),
+        Some(339. / 338.)
+    );
+}
+
+/// A fold across midnight can reverse the local dates. Resolving
+/// the starting clock a second time must not reverse elapsed time.
+#[test]
+fn repeated_midnight() {
+    let zone = Zone::parse(&b"America/St_Johns".map(u16::from)).unwrap();
+    let midnight = at(date(2006, 10, 29), 0, 0);
+    for (pass, minutes) in [(Disambiguation::Earlier, 1.), (Disambiguation::Later, -30.)] {
+        let origin = zone.resolve(midnight, pass, Offset::Wall).unwrap();
+        let from = Slots::ZonedDateTime(origin, zone, ISO);
+        let amount = Duration::new([0., 0., 0., 0., 0., minutes, 0., 0., 0., 0.]).unwrap();
+        let to = add(from, amount, CONSTRAIN).unwrap();
+        let exact = rounding(Unit::Nanosecond, RoundingMode::Trunc);
+        assert_eq!(difference(from, to, Unit::Day, exact), Some(amount));
+        assert_eq!(total(amount, Unit::Day, Some(from)), Some(minutes / 1500.));
+    }
+}
+
+/// Coincident endpoints at a skipped date must preserve the exact
+/// inner day, including when the requested precision is finer.
+#[test]
+fn skipped_date_endpoint() {
+    let zone = Zone::parse(&b"Pacific/Apia".map(u16::from)).unwrap();
+    let base = zoned(zone, at(date(2012, 1, 1), 12, 0));
+    let day = span(0, -1, 0);
+    let target = add(base, day, CONSTRAIN).unwrap();
+    assert_eq!(add(base, span(0, -2, 0), CONSTRAIN), Some(target));
+    assert_eq!(total(day, Unit::Day, Some(base)), Some(-1.));
+    for mode in [
+        RoundingMode::Floor,
+        RoundingMode::Ceil,
+        RoundingMode::HalfEven,
+    ] {
+        for unit in [Unit::Day, Unit::Hour] {
+            let r = rounding(unit, mode);
+            assert_eq!(round_duration(day, Unit::Day, r, Some(base)), Some(day));
+            assert_eq!(difference(base, target, Unit::Day, r), Some(day));
+        }
+    }
+}
+
 /// Rounding past a partial-hour clock change rounds the remainder again.
 #[test]
 fn half_hour_change() {
