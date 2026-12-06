@@ -354,3 +354,35 @@ fn drain(realm: &Realm<'_, Local>) {
     }
     panic!("jobs failed to drain")
 }
+
+/// A rejected return at an async yield* is a throw resumption. An array
+/// iterator has no throw method, so the sync adapter rejects with `TypeError`.
+#[test]
+fn rejected_return_to_sync_delegate() {
+    let realm = Realm::new(&Local, &Policy::default());
+    execute(
+        &realm,
+        "let seen=false, it=(async function*(){yield* [1,2]})();
+         it.next();
+         it.return(Promise.reject(3)).then(null,e=>{ seen=e instanceof TypeError; });",
+    );
+    drain(&realm);
+    assert_eq!(execute(&realm, "seen"), Value::Boolean(true));
+}
+
+/// With an async generator delegate the injected throw reaches its body
+/// and preserves the rejection reason by identity.
+#[test]
+fn rejected_return_to_async_delegate() {
+    let realm = Realm::new(&Local, &Policy::default());
+    execute(
+        &realm,
+        "let seen=false, token={};
+         async function* child(){yield 1; return 2}
+         let it=(async function*(){return yield* child()})();
+         it.next();
+         it.return(Promise.reject(token)).then(null,e=>{ seen=e===token; });",
+    );
+    drain(&realm);
+    assert_eq!(execute(&realm, "seen"), Value::Boolean(true));
+}
