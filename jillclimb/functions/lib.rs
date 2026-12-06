@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use bytecode::{Function, FunctionId, FunctionKind, Register};
 use cursor::Cursor;
 use environment::{EnvironmentHost, EnvironmentId, Environments};
@@ -55,7 +57,7 @@ impl Closure {
         } else {
             (METHOD_SLOTS, METHOD_UNITS)
         };
-        heap.reserve(host, budget, slots, units).await?;
+        pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let object = self.create_reserved(host, budget, &mut batch, meta, name)?;
         batch.commit();
@@ -142,7 +144,7 @@ impl Closure {
         {
             return Ok(None);
         }
-        scopes.reserve(host, budget, 1).await?;
+        pin!(scopes.reserve(host, budget, 1)).await?;
         let mut construct = None;
         let base = if meta.kind == FunctionKind::Arrow {
             // Lexical this and new.target resolve through the captured scope.
@@ -156,14 +158,14 @@ impl Closure {
                     target,
                     Intrinsic::ObjectPrototype,
                 )?;
-                heap.reserve(host, budget, 1, 0).await?;
+                pin!(heap.reserve(host, budget, 1, 0)).await?;
                 let instance =
                     heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?;
                 construct = Some(instance);
                 Value::Object(instance)
             } else if meta.strict {
                 call.receiver
-            } else if let Some(object) = to_object(host, budget, heap, call.receiver).await? {
+            } else if let Some(object) = pin!(to_object(host, budget, heap, call.receiver)).await? {
                 Value::Object(object)
             } else {
                 Value::Object(heap.intrinsic(Intrinsic::Global)?)
@@ -214,7 +216,7 @@ where
         .ok_or(Fault::Overflow)?;
     let units = args.len().checked_mul(10).ok_or(Fault::Overflow)?;
     let parent = heap.intrinsic(Intrinsic::ArrayPrototype)?;
-    heap.reserve(host, budget, slots, units).await?;
+    pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
     let object = batch.create_object(
         host,
