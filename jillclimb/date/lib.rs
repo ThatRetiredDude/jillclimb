@@ -5,11 +5,11 @@
 #![forbid(unsafe_code)]
 
 use binary::{from_int64, to_int32, to_int64};
+use gregorian::Date;
 use math::trunc;
 
 const DAY: u32 = 86_400_000;
 const LIMIT: i64 = 8_640_000_000_000_000;
-const EPOCH_DAYS: i32 = 719_162; // Days from 0001-01-01 to 1970-01-01.
 
 /// A finite time value. The day uses floor division even before the epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,16 +53,7 @@ impl Time {
             return None;
         }
         let year = to_int32(year);
-        let before = year.checked_sub(1)?;
-        let mut start = before
-            .checked_mul(365)?
-            .checked_add(before.div_euclid(4))?
-            .checked_sub(before.div_euclid(100))?
-            .checked_add(before.div_euclid(400))?
-            .checked_sub(EPOCH_DAYS)?;
-        for length in months(year).into_iter().take(month) {
-            start = start.checked_add(length)?;
-        }
+        let start = Date::new(year, month.checked_add(1)?, 1)?.epoch_days();
         // The spec requires binary64 operations in this order. In particular,
         // combining products with fused multiply-add can change the result.
         let days = f64::from(start) + trunc(day) - 1.0;
@@ -100,31 +91,12 @@ impl Time {
             .days
             .saturating_add(local.div_euclid(DAY.cast_signed()));
         let millis = local.rem_euclid(DAY.cast_signed()).unsigned_abs();
-        // Gregorian eras start in years 1, 401, ... . The last century
-        // and the last year of a leap cycle may have one extra day.
-        // |days| <= 100,000,023, |era| <= 690 and 0 <= elapsed < 146,097.
-        let ordinal = days.saturating_add(EPOCH_DAYS);
-        let era = ordinal.div_euclid(146_097);
-        let mut elapsed = ordinal.rem_euclid(146_097);
-        let mut year = era.saturating_mul(400).saturating_add(1);
-        for (span, length, max) in [(100, 36_524, 3), (4, 1461, 24), (1, 365, 3)] {
-            let cycles = elapsed.div_euclid(length).min(max);
-            elapsed = elapsed.saturating_sub(cycles.saturating_mul(length));
-            year = year.saturating_add(cycles.saturating_mul(span));
-        }
-        let mut month = 0u32;
-        for length in months(year) {
-            if elapsed < length {
-                break;
-            }
-            elapsed = elapsed.saturating_sub(length);
-            month = month.saturating_add(1);
-        }
+        let fields = Date::from_epoch_days(days).fields();
         Components {
-            year,
-            month,
-            day: elapsed.unsigned_abs().saturating_add(1),
-            weekday: days.saturating_add(4).rem_euclid(7).unsigned_abs(),
+            year: fields.year,
+            month: fields.month.saturating_sub(1),
+            day: fields.day,
+            weekday: fields.day_of_week.rem_euclid(7),
             hour: millis.div_euclid(3_600_000),
             minute: millis.div_euclid(60_000).rem_euclid(60),
             second: millis.div_euclid(1000).rem_euclid(60),
@@ -159,27 +131,9 @@ pub fn full_year(year: f64) -> f64 {
     }
 }
 
-const fn months(year: i32) -> [i32; 12] {
-    let leap = year.rem_euclid(4) == 0 && (year.rem_euclid(100) != 0 || year.rem_euclid(400) == 0);
-    [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ]
-}
-
 // MakeDay floors the *mathematical* quotient before rounding to Number.
 // Dividing in binary64 first can be off by a year for large month arguments.
-fn split_month(month: f64) -> Option<(f64, usize)> {
+fn split_month(month: f64) -> Option<(f64, u32)> {
     if !month.is_finite() {
         return None;
     }
@@ -192,5 +146,5 @@ fn split_month(month: f64) -> Option<(f64, usize)> {
         // cross a rounding midpoint. Keep the exact integer remainder.
         (month / 12.0, to_int64(month % 12.0))
     };
-    Some((years, usize::try_from(month.rem_euclid(12)).ok()?))
+    Some((years, u32::try_from(month.rem_euclid(12)).ok()?))
 }
