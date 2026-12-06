@@ -3,15 +3,15 @@
 #![cfg(test)]
 
 use std::cell::Cell;
-use std::future::poll_fn;
+use std::future::pending;
 use std::io;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Constant, ConstantId, Instruction, Layout,
-    Register, Target, UnaryOp,
+    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Instruction,
+    Layout, Register, Target, UnaryOp,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Reservation, Resource};
 
@@ -69,22 +69,17 @@ impl CodeHost for Storage {
         }
         assert!(bytes <= 1_048_576, "unexpected request of {bytes} bytes");
         let buffer = Buffer {
-            bytes: vec![0xff; bytes + usize::from(self.mode == Mode::Oversized)],
-            mode: self.mode,
+            bytes: vec![
+                0xff;
+                bytes
+                    + usize::from(self.mode == Mode::Oversized || self.mode == Mode::Offset)
+            ],
+            read_start: usize::from(self.mode == Mode::ShortRead || self.mode == Mode::Offset),
+            write_trim: usize::from(self.mode == Mode::ShortWrite || self.mode == Mode::Offset),
             _token: Rc::clone(&self.token),
         };
         if self.mode == Mode::Suspend {
-            let mut pending = true;
-            poll_fn(|cx| {
-                if pending {
-                    pending = false;
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                } else {
-                    Poll::Ready(())
-                }
-            })
-            .await;
+            pending::<()>().await;
         }
         Ok(buffer)
     }
@@ -97,26 +92,27 @@ enum Mode {
     ShortRead,
     ShortWrite,
     Oversized,
+    Offset,
     Refuse,
     Suspend,
 }
 
 struct Buffer {
     bytes: Vec<u8>,
-    mode: Mode,
+    read_start: usize,
+    write_trim: usize,
     _token: Rc<()>,
 }
 
 impl AsRef<[u8]> for Buffer {
     fn as_ref(&self) -> &[u8] {
-        let len = self.bytes.len() - usize::from(self.mode == Mode::ShortRead);
-        &self.bytes[..len]
+        &self.bytes[self.read_start..]
     }
 }
 
 impl AsMut<[u8]> for Buffer {
     fn as_mut(&mut self) -> &mut [u8] {
-        let len = self.bytes.len() - usize::from(self.mode == Mode::ShortWrite);
+        let len = self.bytes.len() - self.write_trim;
         &mut self.bytes[..len]
     }
 }
@@ -164,7 +160,21 @@ fn operand_bounds() {
             binary(operand, zero, zero),
             binary(zero, operand, zero),
             binary(zero, zero, operand),
+            Instruction::Move {
+                dst: operand,
+                src: zero,
+            },
+            Instruction::Move {
+                dst: zero,
+                src: operand,
+            },
+            Instruction::Branch {
+                test: operand,
+                when: Condition::Truthy,
+                target: Target(0),
+            },
             Instruction::Return { src: operand },
+            Instruction::Throw { src: operand },
         ] {
             let mut budget = Budget::new(&Policy::permissive());
             let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
@@ -199,6 +209,14 @@ fn incomplete_programs() {
         (layout(1, 1, 1), RETURN),
         (layout(1, 0, 2), RETURN),
         (TINY, fallthrough),
+        (
+            TINY,
+            Instruction::Branch {
+                test: Register(0),
+                when: Condition::Falsy,
+                target: Target(0),
+            },
+        ),
     ] {
         let mut budget = Budget::new(&Policy::permissive());
         let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
@@ -206,6 +224,23 @@ fn incomplete_programs() {
         assert!(code.finish(&host, &mut guard).is_err());
         drop(guard);
         host.assert_released(&budget);
+    }
+}
+
+/// A self-loop has a valid target. One past the code and the largest possible
+/// ordinal are invalid even if their bytes would fit in non-code storage.
+#[test]
+fn jump_bounds() {
+    let host = Storage::default();
+    for index in [0, 1, u32::MAX] {
+        let mut budget = Budget::new(&Policy::permissive());
+        let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
+        code.emit(Instruction::Jump {
+            target: Target(index),
+        })
+        .unwrap();
+        assert!(code.patch(Target(1), Target(0)).is_none());
+        assert_eq!(code.finish(&host, &mut guard).is_ok(), index == 0);
     }
 }
 
@@ -234,6 +269,7 @@ fn invalid_capacity_and_refusal() {
             Mode::ShortRead,
             Mode::ShortWrite,
             Mode::Oversized,
+            Mode::Offset,
             Mode::Refuse,
         ] {
             host.mode = mode;
@@ -288,7 +324,8 @@ fn verification_limits() {
     ));
 }
 
-/// Dropping a pending request or cancelling before it resumes releases partial storage.
+/// Dropping a pending request or polling it after cancellation releases
+/// partial storage even when the underlying host future never becomes ready.
 #[test]
 fn interrupted_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
