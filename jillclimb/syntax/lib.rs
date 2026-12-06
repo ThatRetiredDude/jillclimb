@@ -1,0 +1,160 @@
+//! Flat ECMAScript syntax in postorder. The root is the last node.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::num::NonZeroU32;
+
+/// Child and sibling links follow source order. Token spans locate operators or
+/// literal spellings, even when the enclosing node covers an entire expression.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Node {
+    pub kind: Kind,
+    pub span: Span,
+    pub token: Span,
+    pub parent: Option<Id>,
+    pub first_child: Option<Id>,
+    pub next: Option<Id>,
+    pub strict: bool,
+    pub legacy: bool,
+    pub trailing_comma: bool,
+    /// Index of the first node in this contiguous subtree.
+    pub subtree_start: u32,
+    /// Temporary name table entry for static semantics. Cleared before lowering.
+    pub scratch: Option<Id>,
+}
+
+/// One-based internally to keep optional syntax links four bytes wide.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Id(NonZeroU32);
+
+impl Id {
+    pub fn new(index: usize) -> Option<Self> {
+        let value = u32::try_from(index).ok()?.checked_add(1)?;
+        Some(Self(NonZeroU32::new(value)?))
+    }
+
+    pub fn index(self) -> usize {
+        usize::try_from(self.0.get().saturating_sub(1)).unwrap_or(usize::MAX)
+    }
+}
+
+/// Half-open source byte offsets.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Span {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Span {
+    pub fn text(self, source: &str) -> Option<&str> {
+        let start = usize::try_from(self.start).ok()?;
+        let end = usize::try_from(self.end).ok()?;
+        source.get(start..end)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum Kind {
+    #[default]
+    Empty,
+    Script,
+    Module,
+    ExpressionStatement,
+    Block,
+    Number,
+    String,
+    Boolean,
+    Null,
+    Identifier,
+    BindingIdentifier,
+    Unary,
+    Binary,
+    Group,
+    Var,
+    Let,
+    Const,
+    Using,
+    AwaitUsing,
+    Binding,
+    If,
+    While,
+    With,
+    DoWhile,
+    For,
+    ForIn,
+    ForOf,
+    ForAwaitOf,
+    Switch,
+    Case,
+    Default,
+    Try,
+    Catch,
+    Label,
+    Break,
+    Continue,
+    Return,
+    Throw,
+    Debugger,
+    PrefixUpdate,
+    PostfixUpdate,
+    Assignment,
+    Sequence,
+    Conditional,
+    Yield,
+    YieldStar,
+    Await,
+    This,
+    Super,
+    BigInt,
+    PrivateIdentifier,
+    RegExp,
+    Member,
+    OptionalMember,
+    Call,
+    OptionalCall,
+    New,
+    NewTarget,
+    ImportMeta,
+    ImportCall,
+    Spread,
+    Template,
+    TemplatePart,
+    TaggedTemplate,
+    Arrow,
+    AsyncArrow,
+    Parameters,
+    FunctionDeclaration,
+    FunctionExpression,
+    GeneratorDeclaration,
+    GeneratorExpression,
+    AsyncFunctionDeclaration,
+    AsyncFunctionExpression,
+    AsyncGeneratorDeclaration,
+    AsyncGeneratorExpression,
+    Array,
+    Object,
+    ArrayPattern,
+    ObjectPattern,
+    ArrayBinding,
+    ObjectBinding,
+    Hole,
+    Rest,
+    DefaultValue,
+    Property,
+    Shorthand,
+    PropertyName,
+    ComputedName,
+    Method,
+    Getter,
+    Setter,
+    ClassDeclaration,
+    ClassExpression,
+    Extends,
+    ClassBody,
+    Constructor,
+    Field,
+    Static,
+    StaticBlock,
+}
