@@ -85,6 +85,46 @@ fn mixed_intl_callbacks() {
     }
 }
 
+/// Alternating cached and ordinary Intl calls keep separate continuations
+/// on the guest stack and cannot catch a frame quota.
+#[test]
+fn nested_names() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = r#"
+                const names = new Intl.DisplayNames("en", { type: "region" });
+                const compare = new Intl.Collator("en").compare;
+                let calls = 0;
+                function name(n) {
+                    return names.of({ toString() {
+                        calls += 1;
+                        if (n > 0 && compare({ toString() { return name(n - 1); } }, "Canada"))
+                            throw 1;
+                        return "CA";
+                    } });
+                }
+                try { name(40) === "Canada" && calls === 41; } catch (e) { false; }
+            "#;
+            let policy = Policy::default();
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            for policy in [policy, Policy::permissive()] {
+                let realm = Realm::new(&Local, &policy);
+                assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+            }
+            let mut limited = Policy::permissive();
+            limited.set(Resource::Frames, Limit::Finite(24));
+            let realm = Realm::new(&Local, &limited);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Fresh regular expression instances preserve captures, update the
 /// global match position and reset it after an unsuccessful match.
 #[test]

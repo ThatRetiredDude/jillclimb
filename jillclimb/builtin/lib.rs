@@ -5,7 +5,7 @@
 use core::pin::pin;
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{Heap, ObjectKind};
+use heap::Heap;
 use intrinsic::{
     ArrayMethod, AsyncIteratorMethod, Builtin, FunctionMethod, IteratorMethod, Key,
     ModuleSourceMethod, Role, WellKnownSymbol,
@@ -99,15 +99,12 @@ enum Next {
     Array(ArrayResume),
     Bind(function_builtin::Bind),
     Boolean(boolean_builtin::Resume),
-    Collator(collator_builtin::Resume),
     Date(date_builtin::Resume),
-    DateTimeFormat(date_format_call::Resume),
     Disposable(disposable_builtin::Resume),
     Error(error_builtin::Resume),
     HasInstance(instanceof::Resume),
-    Intl(intl_builtin::Resume),
+    Intl(intl_dispatch::Resume),
     Iterator(iterator_builtin::Resume),
-    Locale(locale_builtin::Resume),
     Math(math_builtin::Resume),
     Object(object_builtin::Resume),
     Reflect(reflect_builtin::Resume),
@@ -277,29 +274,11 @@ where
     if let Builtin::Uri(method) = builtin {
         return invoke!(Uri, uri_builtin::begin(host, budget, heap, method, call));
     }
-    if matches!(
-        builtin,
-        Builtin::Collator(_) | Builtin::String(intrinsic::StringMethod::LocaleCompare)
-    ) {
-        return invoke!(
-            Collator,
-            collator_builtin::begin(host, budget, heap, builtin, call)
-        );
+    if let Some(method) = intl_dispatch::Method::select(builtin) {
+        return invoke!(Intl, method.begin(host, budget, heap, call));
     }
     if let Builtin::Date(method) = builtin {
         return invoke!(Date, date_builtin::begin(host, budget, heap, method, call));
-    }
-    if let Builtin::DateTimeFormat(method) = builtin {
-        return invoke!(
-            DateTimeFormat,
-            date_format_call::begin(host, budget, heap, method, call)
-        );
-    }
-    if let Some(class) = date_format_call::TemporalClass::date_locale(builtin) {
-        return invoke!(
-            DateTimeFormat,
-            date_format_call::locale(host, budget, heap, class, call)
-        );
     }
     if let Builtin::Error(method) = builtin {
         return invoke!(
@@ -315,15 +294,6 @@ where
     }
     if let Builtin::String(method) = builtin {
         return invoke!(String, string_call::begin(host, budget, heap, method, call));
-    }
-    if let Builtin::Intl(method) = builtin {
-        return invoke!(Intl, intl_builtin::begin(host, budget, heap, method, call));
-    }
-    if let Builtin::Locale(method) = builtin {
-        return invoke!(
-            Locale,
-            locale_builtin::begin(host, budget, heap, method, call)
-        );
     }
     if let Builtin::Boolean(method) = builtin {
         return invoke!(
@@ -425,16 +395,6 @@ where
             Date,
             date_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::DateTimeFormat(next) => invoke!(
-            output,
-            DateTimeFormat,
-            date_format_call::resume(host, budget, heap, next, call, result)
-        ),
-        Next::Collator(next) => invoke!(
-            output,
-            Collator,
-            collator_builtin::resume(host, budget, heap, next, call, result)
-        ),
         Next::Error(next) => invoke!(
             output,
             Error,
@@ -455,16 +415,7 @@ where
             Boolean,
             boolean_builtin::resume(host, budget, heap, next, result)
         ),
-        Next::Intl(next) => invoke!(
-            output,
-            Intl,
-            intl_builtin::resume(host, budget, heap, next, call, result)
-        ),
-        Next::Locale(next) => invoke!(
-            output,
-            Locale,
-            locale_builtin::resume(host, budget, heap, next, result)
-        ),
+        Next::Intl(next) => invoke!(output, Intl, next.resume(host, budget, heap, call, result)),
         Next::Math(next) => invoke!(
             output,
             Math,
@@ -496,20 +447,8 @@ where
     H: BuiltinHost,
 {
     check_call(host, budget, heap, call)?;
-    let kind = heap.kind(formatter)?;
-    if matches!(kind, ObjectKind::Collator { .. }) {
-        return invoke!(
-            Collator,
-            collator_builtin::invoke(host, budget, heap, formatter, call)
-        );
-    }
-    if matches!(kind, ObjectKind::DateTimeFormat { .. }) {
-        return invoke!(
-            DateTimeFormat,
-            date_format_call::invoke(host, budget, heap, formatter, call)
-        );
-    }
-    Err(Fault::InvalidState)
+    let method = intl_dispatch::Method::bound(heap, formatter)?;
+    invoke!(Intl, method.begin(host, budget, heap, call))
 }
 
 /// Validate all incoming handles before a built-in can grow the heap.
