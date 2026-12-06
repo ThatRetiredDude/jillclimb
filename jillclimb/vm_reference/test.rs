@@ -123,3 +123,87 @@ fn deletion() {
         assert_eq!(result, Value::Boolean(true), "{source}");
     }
 }
+
+/// Intercepted references preserve keys, their conversion order and the
+/// actual receiver even if guest code overwrites public Reflect methods.
+#[test]
+fn proxy_references() {
+    for source in [
+        "var key=Symbol(), trace=0, value={}, handler={
+            get(t,k,r){if(k===key&&r===child&&this===handler){trace=1;return value}},
+            set(t,k,v,r){if(k==='9'&&r===child&&v===value)trace=10*trace+2;return true},
+            deleteProperty(t,k){if(k===key)trace=10*trace+3;return true}
+         };
+         var p=new Proxy({},handler), child=Object.create(p);
+         Reflect.get=Reflect.set=Reflect.deleteProperty=function(){throw 8};
+         child[key]===value && (child[9n]=value)===value &&
+             delete child[key] && delete p[key] && trace===123",
+        "var trace=0, p=new Proxy({},{
+             get(t,k,r){if(r===5&&k==='17'){trace=1;return 4}},
+             set(t,k,v,r){if(r===5&&k==='17'&&v===7){trace=trace*10+2} return true},
+             deleteProperty(){throw 3}
+         });
+         Object.setPrototypeOf(Number.prototype,p);
+         var n=5; (n[17]+=3)===7 && delete n[17] && trace===12",
+        "var trace=0, p=Proxy.revocable({},{});
+         var key={toString(){trace=trace*10+2;p.revoke();return 'x'}};
+         try{p.proxy[key]=(trace=1); false}catch(e){trace===12&&e instanceof TypeError}",
+        "var p=new Proxy({}, {set(){return false},deleteProperty(){return false}});
+         (p.x=5)===5 && (delete p.x)===false",
+        "'use strict';var n=0;
+         var p=new Proxy({}, {set(){return false},deleteProperty(){return false}});
+         try{p.x=5}catch(e){if(e instanceof TypeError)n++}
+         try{delete p.x}catch(e){if(e instanceof TypeError)n++} n===2",
+        "var n=0,t={};Object.defineProperty(t,'x',{ value: 4 });
+         var p=new Proxy(t,{get(){return 3},set(){return true},deleteProperty(){return true}});
+         try{p.x}catch(e){if(e instanceof TypeError)n++}
+         try{p.x=9}catch(e){if(e instanceof TypeError)n++}
+         try{delete p.x}catch(e){if(e instanceof TypeError)n++}
+         n===3 && t.x===4",
+    ] {
+        let program = run(compile(
+            &Local,
+            source,
+            CompileOptions::default(),
+            &Policy::default(),
+        ))
+        .unwrap_or_else(|error| panic!("{source} failed compilation with {error}"));
+        for policy in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&Local, &policy);
+            let value = run(realm.execute(&program))
+                .unwrap_or_else(|error| panic!("{source} failed with {error}"));
+            assert_eq!(value, Value::Boolean(true), "{source}");
+        }
+    }
+}
+
+/// Forwarding through many proxies consumes guest frames on a bounded
+/// native stack. A guest catch cannot swallow frame exhaustion.
+#[test]
+fn proxy_frames() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = "var p={ v: 7 }, h={}; for(var i=0;i<240;i++)p=new Proxy(p,h);
+            try{p.v===7}catch(e){false}";
+            let program = run(compile(
+                &Local,
+                source,
+                CompileOptions::default(),
+                &Policy::default(),
+            ))
+            .unwrap();
+            let mut policy = Policy::permissive();
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+            policy.set(Resource::Frames, Limit::Finite(64));
+            let realm = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
