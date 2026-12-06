@@ -7,8 +7,8 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Instruction,
-    Layout, Register, Target, UnaryOp,
+    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Declaration,
+    Instruction, Layout, Register, Target, Text, UnaryOp,
 };
 use policy::{Budget, Fault, Host, Policy, Resource};
 
@@ -147,5 +147,111 @@ fn branch_targets() {
         } else {
             assert!(matches!(result, Err(Fault::InvalidState)));
         }
+    }
+}
+
+/// Source identity and decoded UTF-16 are distinct. Lone surrogates in
+/// constants must survive without conversion through a Rust string.
+#[test]
+fn text_pool() {
+    let source = r#"let a = "\uD812"; a"#;
+    let mut budget = Budget::new(&Policy::default());
+    let layout = Layout {
+        registers: 1,
+        constants: 2,
+        instructions: 5,
+    };
+    let (mut code, mut guard) = ready(Builder::with_text(
+        &Storage,
+        &mut budget,
+        source,
+        CompileOptions::default(),
+        layout,
+        2,
+    ))
+    .unwrap();
+    code.unit(97).unwrap();
+    code.unit(0xd812).unwrap();
+    assert!(code.unit(0).is_none());
+    let name = code
+        .constant(Constant::String(Text { start: 0, len: 1 }))
+        .unwrap();
+    let literal = Text { start: 1, len: 1 };
+    let constant = code.constant(Constant::String(literal)).unwrap();
+    let dst = Register(0);
+    let instructions = [
+        Instruction::Declare {
+            name,
+            kind: Declaration::Let,
+        },
+        Instruction::LoadConstant { dst, constant },
+        Instruction::Initialize { name, src: dst },
+        Instruction::LoadName { dst, name },
+        Instruction::Return { src: dst },
+    ];
+    for instruction in instructions {
+        code.emit(instruction).unwrap();
+    }
+    let program = code.finish(&Storage, &mut guard).unwrap();
+    assert_eq!(program.source(), Some(source));
+    assert_eq!(program.constant(constant), Some(Constant::String(literal)));
+    assert!(program.text(literal).unwrap().eq([0xd812]));
+    assert_eq!(program.text(Text { start: 2, len: 0 }).unwrap().len(), 0);
+    assert!(
+        program
+            .text(Text {
+                start: u32::MAX,
+                len: 1
+            })
+            .is_none()
+    );
+    assert_eq!(Some(program.byte_len()), layout.byte_len(source.len(), 2));
+    for (index, instruction) in (0..).zip(instructions) {
+        assert_eq!(program.instruction(Target(index)), Some(instruction));
+    }
+}
+
+/// Names require valid string constants. Control flow cannot replay or
+/// enter the middle of a scope's declaration prologue.
+#[test]
+fn invalid_declarations() {
+    let valid = Constant::String(Text { start: 0, len: 0 });
+    let invalid = Constant::String(Text { start: 0, len: 1 });
+    let ret = Instruction::Return { src: Register(0) };
+    let declare = Instruction::Declare {
+        name: ConstantId(0),
+        kind: Declaration::Var,
+    };
+    for (constant, instructions) in [
+        (Constant::Null, [declare, ret, ret]),
+        (invalid, [ret, ret, ret]),
+        (valid, [ret, declare, ret]),
+        (
+            valid,
+            [declare, declare, Instruction::Jump { target: Target(1) }],
+        ),
+    ] {
+        let mut budget = Budget::new(&Policy::permissive());
+        let layout = Layout {
+            registers: 1,
+            constants: 1,
+            instructions: 3,
+        };
+        let (mut code, mut guard) = ready(Builder::new(
+            &Storage,
+            &mut budget,
+            "",
+            CompileOptions::default(),
+            layout,
+        ))
+        .unwrap();
+        code.constant(constant).unwrap();
+        for instruction in instructions {
+            code.emit(instruction).unwrap();
+        }
+        assert!(matches!(
+            code.finish(&Storage, &mut guard),
+            Err(Fault::InvalidState)
+        ));
     }
 }
