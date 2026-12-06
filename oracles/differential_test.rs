@@ -15,8 +15,8 @@ use std::task::{Context, Poll, Waker};
 use host::{Local, run};
 use jillclimb::{
     Capability, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault,
-    Host, HostBinding, HostCall, HostResult, ObjectId, Policy, Realm, Resource, Runtime, StringId,
-    Value, compile,
+    Host, HostBinding, HostCall, HostResult, Limit, ObjectId, Policy, Realm, Resource, Runtime,
+    StringId, Value, compile, export_cache, import_cache,
 };
 use snapshot_examples::{Encoding, Output};
 
@@ -634,12 +634,12 @@ fn seeded_expressions() {
     assert_eq!(mismatches, 0, "seed={seed}, {} modes", 2 * sources.len());
 }
 
-/// Checkpoint the host programs between jobs. Both formats must resume
-/// without repeating effects, granting services or replenishing budgets.
+/// Imported programs must honor the receiving host's limits. Checkpoint them
+/// between jobs and compare both restored traces with fresh compilation.
 #[test]
 fn seeded_restores() {
     let seed = seed();
-    let policy = Policy::default();
+    let trusted = Policy::permissive();
     let sources = host_programs(seed);
     let mut schedule = Sequence(seed);
     let mut report = String::from("seed\tstrict\tsource\tprefix_jobs\tcalls\tjob_calls\ttrace\n");
@@ -649,9 +649,32 @@ fn seeded_restores() {
             ..CompileOptions::default()
         };
         for source in &sources {
+            let input = source.clone();
+            let compiled = run(compile(&Local, &input, options, &trusted)).unwrap();
+            drop(input);
+            let program = run(import_cache(
+                &Local,
+                source,
+                options,
+                &trusted,
+                &mut export_cache(&compiled),
+            ))
+            .unwrap();
+            drop(compiled);
+
+            let mut policy = Policy::default();
+            policy.set(Resource::SourceBytes, Limit::Finite(source.len() - 1));
+            let restricted = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(restricted.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(
+                    Resource::SourceBytes
+                )))
+            ));
+            drop(restricted);
+            policy.set(Resource::SourceBytes, Limit::Finite(source.len()));
             let host = Recorder::default();
             let (realm, probe) = host.realm(&policy);
-            let program = run(compile(&Local, source, options, &policy)).unwrap();
             let outcome = completion(&realm, host.drive(realm.execute(&program)));
             host.events.borrow_mut().push(outcome);
             drop(program);
