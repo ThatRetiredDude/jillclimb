@@ -303,3 +303,27 @@ fn failed_prelude() {
     });
     assert!(matches!(run.result, Err(Error::Setup(_))), "{run:?}");
 }
+
+/// Larger reviewed profiles still have a finite fuel ceiling and unchanged
+/// source limits and capabilities. Zero is a real limit during setup.
+#[test]
+fn profile_fuel() {
+    assert!(matches!(
+        Subject::with_fuel(0),
+        Err(Error::Quota(Resource::Fuel))
+    ));
+    assert!(matches!(
+        Subject::with_fuel(50_000_001),
+        Err(Error::Setup(_))
+    ));
+    let subject = Subject::with_fuel(50_000_000).unwrap();
+    assert!(matches!(subject.script("1+2"), Ok(Observed::Number(3.0))));
+    assert!(matches!(
+        subject.script("eval('1')"),
+        Err(Error::Denied(Capability::StringCompilation))
+    ));
+    assert!(matches!(
+        subject.script(&" ".repeat(1_048_577)),
+        Err(Error::Quota(Resource::SourceBytes))
+    ));
+}

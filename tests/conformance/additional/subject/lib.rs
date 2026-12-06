@@ -10,7 +10,7 @@ use fixtures::Fixtures;
 use host::run;
 use jillclimb::{
     CompileError, ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostCall,
-    HostResult, ModuleError, Policy, Pristine, Program, Realm, Value, compile, parse,
+    HostResult, Limit, ModuleError, Policy, Pristine, Program, Realm, Value, compile, parse,
 };
 
 pub use jillclimb::{
@@ -20,6 +20,7 @@ pub use jillclimb::{
 const WRITE: ExtensionId = ExtensionId::new(0);
 const ASSERT: ExtensionId = ExtensionId::new(1);
 const MAX_OUTPUT_UNITS: usize = 1 << 20;
+const MAX_PROFILE_FUEL: usize = 50_000_000;
 
 // Convert each argument in the guest, including observable object coercions.
 // Some shells emit a complete line and others publish each argument.
@@ -41,16 +42,34 @@ const PRINTER: &str = r#"
 /// Immutable, verified code can be reused across fresh sessions.
 pub type Code = Program<Vec<u8>>;
 
-/// Share only pristine intrinsics. All per-compilation and per-realm
-/// interpreter quotas use the finite untrusted-input defaults.
+/// Share only pristine intrinsics. All interpreter quotas are finite.
 pub struct Subject {
     policy: Policy,
     template: Pristine<Services>,
 }
 
 impl Subject {
+    /// Use the interpreter's finite untrusted-input defaults.
     pub fn new() -> Result<Self, Error> {
-        let policy = Policy::default();
+        Self::initialize(Policy::default())
+    }
+
+    /// Set a fixed per-realm instruction and metered work limit for an
+    /// entire profile. Do not retry a failed case under a larger budget.
+    /// The host accepts at most 50 million units. All other limits and
+    /// authorities remain unchanged.
+    pub fn with_fuel(fuel: usize) -> Result<Self, Error> {
+        if fuel > MAX_PROFILE_FUEL {
+            return Err(Error::Setup(
+                "profile fuel exceeds test host maximum".into(),
+            ));
+        }
+        let mut policy = Policy::default();
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        Self::initialize(policy)
+    }
+
+    fn initialize(policy: Policy) -> Result<Self, Error> {
         let template = run(Pristine::new(&Services::default(), &policy))?;
         Ok(Self { policy, template })
     }
