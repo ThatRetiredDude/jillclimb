@@ -424,10 +424,7 @@ fn reentry() {
 /// live methods and padding, including symbol keys and large integers.
 #[test]
 fn snapshots() {
-    let policy = Policy::default();
-    let compile_source =
-        |source: &str| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let setup = compile_source(
+    replay(
         r#"
         const s=Symbol(), tail=[3];
         const n=12345678901234567890123456789n;
@@ -437,28 +434,95 @@ fn snapshots() {
         const row=h.next().value;
         row.a===1 && row[s]===n;
     "#,
-    );
-    let resume = compile_source(
         r#"
         const row2=h.next().value;
         row2.a===2 && row2[s]===n && alias===c && alias.next().value===3 &&
             h.next().done && c.next().done;
     "#,
     );
-    for encoding in [Encoding::Fixed, Encoding::Varint] {
-        let realm = Realm::new(&Local, &policy);
-        assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
-        let mut snapshot = Output::new(encoding);
-        let checkpoint = realm.snapshot(&mut snapshot).unwrap();
-        let other = run(Realm::restore(
+}
+
+/// A revoked source cannot be looked up again. Its previously captured
+/// next method remains callable with the same receiver and closed-over state.
+#[test]
+fn revoked_snapshot() {
+    replay(
+        r#"
+        let n=0, reads=0;
+        const pair=Proxy.revocable({}, {get(t,k){
+            if(k!=='next')throw 1;
+            reads++;
+            return function(){
+                if(this!==pair.proxy)throw 2;
+                return {value:++n};
+            };
+        }});
+        const c=Iterator.concat({[Symbol.iterator](){return pair.proxy}});
+        const h=Iterator.zipKeyed({item:c}), alias=h;
+        const first=h.next();
+        pair.revoke();
+        reads===1 && first.value.item===1;
+    "#,
+        r#"
+        let typed=false;
+        const second=alias.next();
+        try { h.return() } catch(e){ typed=e instanceof TypeError }
+        reads===1 && n===2 && h===alias && second.value.item===2 && typed &&
+            h.next().done && c.next().done;
+    "#,
+    );
+}
+
+fn replay(before: &str, after: &str) {
+    let compile_source = |source: &str| {
+        run(compile(
             &Local,
-            &policy,
-            &checkpoint,
-            &mut snapshot.input(),
+            source,
+            CompileOptions::default(),
+            &Policy::default(),
         ))
-        .unwrap();
-        for r in [&other, &realm] {
-            assert_eq!(run(r.execute(&resume)).unwrap(), Value::Boolean(true));
+        .unwrap()
+    };
+    let setup = compile_source(before);
+    let resume = compile_source(after);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
+            let mut snapshot = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut snapshot).unwrap();
+            assert_eq!(run(realm.execute(&resume)).unwrap(), Value::Boolean(true));
+            let final_state = realm.snapshot(&mut Output::new(encoding)).unwrap();
+            let used = final_state.budget().used(Resource::Fuel);
+            assert!(used > checkpoint.budget().used(Resource::Fuel));
+            let mut ceiling = policy.clone();
+            ceiling.set(Resource::Fuel, Limit::Finite(used));
+            let restored = run(Realm::restore(
+                &Local,
+                &ceiling,
+                &checkpoint,
+                &mut snapshot.input(),
+            ))
+            .unwrap();
+            assert_eq!(
+                run(restored.execute(&resume)).unwrap(),
+                Value::Boolean(true)
+            );
+            let final_state = restored.snapshot(&mut Output::new(encoding)).unwrap();
+            assert_eq!(used, final_state.budget().used(Resource::Fuel));
+
+            ceiling.set(Resource::Fuel, Limit::Finite(used.checked_sub(1).unwrap()));
+            let short = run(Realm::restore(
+                &Local,
+                &ceiling,
+                &checkpoint,
+                &mut snapshot.input(),
+            ))
+            .unwrap();
+            assert!(matches!(
+                run(short.execute(&resume)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
         }
     }
 }
