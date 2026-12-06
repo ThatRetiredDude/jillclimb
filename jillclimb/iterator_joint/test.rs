@@ -496,6 +496,40 @@ fn revoked_snapshot() {
     );
 }
 
+/// A parked generator, a sliding window and a closure over the first row
+/// survive restore. Nested iterator calls keep independent registers and
+/// close the earlier source when the shorter sequence finishes.
+#[test]
+fn parked_window_and_nested_join() {
+    replay(
+        r#"
+        let reads=0, closed=0;
+        function* source(){
+            try {while(reads<9)yield reads++;}
+            finally {closed++;}
+        }
+        const gen=source(), key=Symbol();
+        const input={a:gen.windows(4),[key]:[5,6,7,8].values().chunks(2)};
+        const zipped=Iterator.zipKeyed(new Proxy(input,{}));
+        const outer=Iterator.concat(zipped,[{a:[-1],[key]:[11]}]);
+        const derived=outer.map(row=>({
+            toString(){
+                const pairs=Iterator.zip([row.a,row[key]]).toArray();
+                return pairs[0].values().join(',');
+            }
+        }));
+        const first=derived.next().value;
+        first.toString()==='0,5' && reads===4 && closed===0;
+    "#,
+        r#"
+        const sep={toString(){return Iterator.concat([';']).join('');}};
+        const text=derived.join(sep);
+        text==='1,7;-1,11' && first.toString()==='0,5' &&
+            reads===6 && closed===1 && gen.next().done && zipped.next().done;
+    "#,
+    );
+}
+
 fn replay(before: &str, after: &str) {
     let compile_source = |source: &str| {
         run(compile(
