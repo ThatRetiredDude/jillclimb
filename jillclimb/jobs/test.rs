@@ -277,3 +277,27 @@ fn cancellation_after_storage() {
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
+
+/// A cancelled request must finish when polled again even if the host
+/// future would otherwise stay pending forever.
+#[test]
+fn cancel_while_suspended() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        host.mode.set(Mode::Suspend);
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        {
+            let mut request = pin!(jobs.reserve(&host, &mut budget));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(request.as_mut().poll(&mut context).is_pending());
+            host.cancel.set(true);
+            assert!(matches!(
+                request.as_mut().poll(&mut context),
+                Poll::Ready(Err(Fault::Cancelled))
+            ));
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+}

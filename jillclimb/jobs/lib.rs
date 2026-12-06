@@ -47,25 +47,18 @@ impl<H: JobHost> Jobs<H> {
             return Ok(());
         }
         let old = self.slots.as_ref().map_or(0, |s| s.as_ref().len());
-        let count = old.checked_mul(2).ok_or(Fault::Overflow)?.max(1);
-        u32::try_from(count).map_err(|_| Fault::Overflow)?;
-        let bytes = count
-            .checked_mul(size_of::<JobSlot>())
-            .ok_or(Fault::Overflow)?;
+        let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
+        if old >= bound {
+            return Err(Fault::Overflow);
+        }
+        let count = old.checked_mul(2).ok_or(Fault::Overflow)?.clamp(1, bound);
         let old_bytes = old
             .checked_mul(size_of::<JobSlot>())
             .ok_or(Fault::Overflow)?;
         budget.charge(host, Resource::Fuel, count)?;
-        let mut memory = budget.reserve(host, Resource::MemoryBytes, bytes)?;
-        let mut buffer = {
-            let mut operation = memory.reserve(host, Resource::HostOperations, 1)?;
-            let result = host.job_buffer(count).await;
-            operation.check(host)?;
-            result.map_err(Fault::Host)?
-        };
-        if buffer.as_ref().len() != count || buffer.as_mut().len() != count {
-            return Err(Fault::Capacity);
-        }
+        let (mut buffer, mut memory) = budget
+            .storage(host, count, || host.job_buffer(count))
+            .await?;
         let slots = buffer.as_mut();
         if let Some(previous) = &self.slots {
             for (out, slot) in slots.iter_mut().zip(previous.as_ref()) {
