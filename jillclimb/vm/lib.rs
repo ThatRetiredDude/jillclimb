@@ -664,7 +664,14 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         env: environments,
                         scope: context.current,
                     };
-                    pin!(op.run(bindings, &program, context, arguments, integers, buffers)).await?
+                    // Forward large results here and at the call and suspension
+                    // exits below without extra copies on the native poll stack.
+                    match pin!(op.run(bindings, &program, context, arguments, integers, buffers))
+                        .await
+                    {
+                        Ok(step) => step,
+                        Err(error) => return Err(error),
+                    }
                 }
             };
             budget.check(host)?;
@@ -698,9 +705,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     result
                 }
                 Step::Call(target, args) => {
-                    Flow::call(instruction, target, args, context, slots, heap.as_ref())?
+                    return Flow::call(instruction, target, args, context, slots, heap.as_ref());
                 }
-                Step::Suspend(dst, step) => pin!(vm_call::suspend(host, stack, dst, step)).await?,
+                Step::Suspend(dst, step) => {
+                    return pin!(vm_call::suspend(host, stack, dst, step)).await;
+                }
             });
         }
     }
