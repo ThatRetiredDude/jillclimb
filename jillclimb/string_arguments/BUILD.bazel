@@ -1,0 +1,36 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "string_arguments",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/access",
+        "//jillclimb/array_length",
+        "//jillclimb/call",
+        "//jillclimb/coerce",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/primitive",
+        "//jillclimb/string_builtin",
+        "//jillclimb/to_object",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "string_arguments_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":string_arguments",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/value",
+    ],
+)

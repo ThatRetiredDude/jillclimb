@@ -593,14 +593,15 @@ enum Slice {
     Length,
 }
 
-#[derive(Clone, Copy)]
-enum Codes {
+/// Argument coercion for the two variadic numeric String constructors.
+#[derive(Clone, Copy, Debug)]
+pub enum Codes {
     Units,
     Points,
 }
 
 impl Codes {
-    fn point(self, number: f64) -> Option<CodePoint> {
+    pub fn point(self, number: f64) -> Option<CodePoint> {
         let value = match self {
             Self::Units => u32::from(to_uint16(number)),
             Self::Points => array_length(number)?,

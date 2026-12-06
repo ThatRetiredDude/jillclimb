@@ -1,0 +1,401 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::{Change, Descriptor, Partial};
+use value::{ObjectId, PropertyKey, Value};
+
+const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+struct Realm {
+    heap: Heap<Local>,
+    budget: Budget,
+    convert: ObjectId,
+}
+
+impl Realm {
+    fn new() -> Self {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&Policy::default());
+        let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+        ready(heap.reserve(&Local, &mut budget, roots + 64, 256)).unwrap();
+        heap.initialize_roots(&Local, &mut budget).unwrap();
+        for &name in WellKnownSymbol::ALL {
+            let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
+            heap.install_symbol(name, symbol).unwrap();
+        }
+        let proto = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::StringPrototype, proto)
+            .unwrap();
+        let convert = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Builtin(Builtin::String(StringMethod::Constructor)),
+                None,
+            )
+            .unwrap();
+        Self {
+            heap,
+            budget,
+            convert,
+        }
+    }
+
+    fn object(&mut self) -> Value {
+        let object = self
+            .heap
+            .create_object(&Local, &mut self.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let symbol = self.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap();
+        assert!(
+            self.heap
+                .define(
+                    &Local,
+                    &mut self.budget,
+                    object,
+                    PropertyKey::Symbol(symbol),
+                    Descriptor::data(Value::Object(self.convert)).into(),
+                )
+                .unwrap()
+        );
+        Value::Object(object)
+    }
+
+    fn property(&mut self, object: Value, name: &str, data: Option<Value>) {
+        let Value::Object(object) = object else {
+            panic!()
+        };
+        let key = self
+            .heap
+            .intern_str(&Local, &mut self.budget, name)
+            .unwrap();
+        let desc = if let Some(value) = data {
+            Descriptor::data(value).into()
+        } else {
+            Partial {
+                change: Change::Accessor {
+                    get: Some(Some(self.convert)),
+                    set: None,
+                },
+                ..Partial::default()
+            }
+        };
+        assert!(
+            self.heap
+                .define(
+                    &Local,
+                    &mut self.budget,
+                    object,
+                    PropertyKey::String(key),
+                    desc
+                )
+                .unwrap()
+        );
+    }
+
+    fn text(&mut self, units: &[u16]) -> Value {
+        Value::String(self.heap.intern(&Local, &mut self.budget, units).unwrap())
+    }
+
+    fn drive(
+        &mut self,
+        method: StringMethod,
+        receiver: Value,
+        args: &[Value],
+        trace: &[Effect],
+    ) -> BuiltinStep {
+        let call = Call {
+            receiver,
+            new_target: None,
+            args,
+        };
+        let mut step = ready(string_arguments::begin(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            method,
+            call,
+        ))
+        .unwrap();
+        let mut expected = trace.iter();
+        let mut registers = Vec::new();
+        loop {
+            let (resume, result) = match step {
+                WorkStep::Run(CallStep::Complete(done)) => {
+                    assert!(expected.next().is_none());
+                    return done;
+                }
+                WorkStep::Prepare { slots, resume } => {
+                    assert!(registers.is_empty() && slots > 0);
+                    registers.resize(slots, Value::Boolean(false));
+                    (resume, Ok(Value::Undefined))
+                }
+                WorkStep::Run(CallStep::Call {
+                    callee,
+                    receiver,
+                    args,
+                    resume,
+                }) => {
+                    let Effect(object, hint, outcome) = expected.next().unwrap();
+                    assert_eq!(callee, self.convert);
+                    assert_eq!(*object, receiver);
+                    if hint.is_empty() {
+                        assert!(args.as_ref().is_empty());
+                    } else {
+                        let [Value::String(id)] = args.as_ref() else {
+                            panic!()
+                        };
+                        assert_eq!(
+                            self.heap.string(*id).unwrap(),
+                            hint.encode_utf16().collect::<Vec<_>>()
+                        );
+                    }
+                    (resume, *outcome)
+                }
+                WorkStep::Run(CallStep::Forward { .. }) => panic!(),
+            };
+            step = ready(string_arguments::resume(
+                &Local,
+                &mut self.budget,
+                &mut self.heap,
+                call,
+                &mut registers,
+                resume,
+                result,
+            ))
+            .unwrap();
+        }
+    }
+}
+
+struct Effect(Value, &'static str, Result<Value, Value>);
+
+/// Invalid code points throw before subsequent guest conversions. Valid
+/// supplementary and unpaired surrogate inputs preserve their UTF-16 form.
+#[test]
+fn constructors() {
+    let mut r = Realm::new();
+    let a = r.object();
+    let b = r.object();
+    let expected = r.text(&[0xd83d, 0xde00, 65, 0xdfff]);
+    let method = StringMethod::FromCodePoint;
+    assert_eq!(
+        r.drive(
+            method,
+            Value::Null,
+            &[a, Value::Number(65.0), b],
+            &[
+                Effect(a, "number", Ok(Value::Number(128_512.0))),
+                Effect(b, "number", Ok(Value::Number(57_343.0))),
+            ]
+        ),
+        BuiltinStep::Return(expected)
+    );
+    assert_eq!(
+        r.drive(
+            method,
+            Value::Null,
+            &[a, b],
+            &[Effect(a, "number", Ok(Value::Number(65.1)))]
+        ),
+        BuiltinStep::Error(ErrorKind::Range)
+    );
+    let expected = r.text(&[1, 0xffff]);
+    assert_eq!(
+        r.drive(
+            StringMethod::FromCharCode,
+            Value::Null,
+            &[a, b],
+            &[
+                Effect(a, "number", Ok(Value::Number(65537.5))),
+                Effect(b, "number", Ok(Value::Number(-1.0))),
+            ]
+        ),
+        BuiltinStep::Return(expected)
+    );
+}
+
+/// A late exception must preserve throw identity and leave no partial
+/// concatenation in the heap. A Symbol stops later argument conversion.
+#[test]
+fn abrupt_concat() {
+    let mut r = Realm::new();
+    let subject = r.object();
+    let x = r.object();
+    let y = r.object();
+    let a = r.text(&[97]);
+    let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let method = StringMethod::Concat;
+    assert_eq!(
+        r.drive(
+            method,
+            subject,
+            &[x, y],
+            &[
+                Effect(subject, "string", Ok(a)),
+                Effect(x, "string", Ok(Value::Number(5.0))),
+                Effect(y, "string", Err(symbol)),
+            ]
+        ),
+        BuiltinStep::Throw(symbol)
+    );
+    assert!(
+        r.heap
+            .find(&Local, &mut r.budget, &[97, 53])
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(r.drive(method, a, &[symbol, x], &[]), TYPE);
+    let expected = r.text(&b"aundefinednull".map(u16::from));
+    assert_eq!(
+        r.drive(
+            method,
+            a,
+            &[x, y],
+            &[
+                Effect(x, "string", Ok(Value::Undefined)),
+                Effect(y, "string", Ok(Value::Null)),
+            ]
+        ),
+        BuiltinStep::Return(expected)
+    );
+}
+
+/// Raw getters, an object length, literal conversion and interpolation
+/// happen in order. Extra substitutions are never converted.
+#[test]
+fn raw_getters() {
+    let mut r = Realm::new();
+    let template = r.object();
+    let raw = r.object();
+    let length = r.object();
+    let literal = r.object();
+    let sub = r.object();
+    r.property(template, "raw", None);
+    r.property(raw, "length", None);
+    r.property(raw, "0", None);
+    let tail = r.text(&b"tail".map(u16::from));
+    r.property(raw, "1", Some(tail));
+    let unused = Value::Symbol(r.heap.well_known(WellKnownSymbol::Match).unwrap());
+    let expected = r.text(&b"undefinednulltail".map(u16::from));
+    assert_eq!(
+        r.drive(
+            StringMethod::Raw,
+            Value::Null,
+            &[template, sub, unused],
+            &[
+                Effect(template, "", Ok(raw)),
+                Effect(raw, "", Ok(length)),
+                Effect(length, "number", Ok(Value::Number(2.75))),
+                Effect(raw, "", Ok(literal)),
+                Effect(literal, "string", Ok(Value::Undefined)),
+                Effect(sub, "string", Ok(Value::Null)),
+            ]
+        ),
+        BuiltinStep::Return(expected)
+    );
+}
+
+/// After running out of substitutions, all the remaining raw entries
+/// retain their order, including lone surrogates and missing properties.
+#[test]
+fn raw_trailing_literals() {
+    let mut r = Realm::new();
+    let template = r.object();
+    let raw = r.text(&[0xd800, 0xdc00, 65, 66]);
+    r.property(template, "raw", Some(raw));
+    let method = StringMethod::Raw;
+    let expected = r.text(&[0xd800, 48, 0xdc00, 65, 66]);
+    assert_eq!(
+        r.drive(method, Value::Null, &[template, Value::Number(0.0)], &[]),
+        BuiltinStep::Return(expected)
+    );
+    let raw = r.object();
+    r.property(raw, "length", Some(Value::Number(2.0)));
+    r.property(template, "raw", Some(raw));
+    let expected = r.text(&b"undefinedundefined".map(u16::from));
+    assert_eq!(
+        r.drive(method, Value::Undefined, &[template], &[]),
+        BuiltinStep::Return(expected)
+    );
+    r.property(raw, "length", Some(Value::Number(-1.0)));
+    let expected = r.text(&[]);
+    assert_eq!(
+        r.drive(method, Value::Undefined, &[template, raw], &[]),
+        BuiltinStep::Return(expected)
+    );
+}
+
+/// Reject an invalid or truncated register window. A pending operation
+/// cannot grant additional fuel or translate exhaustion into a guest throw.
+#[test]
+fn prepared_registers() {
+    let mut r = Realm::new();
+    let args = [r.object()];
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &args,
+    };
+    let step = ready(string_arguments::begin(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        StringMethod::FromCodePoint,
+        call,
+    ))
+    .unwrap();
+    let WorkStep::Prepare { slots: 1, resume } = step else {
+        panic!()
+    };
+    for size in [0, 2] {
+        let mut window = vec![Value::Undefined; size];
+        assert!(matches!(
+            ready(string_arguments::resume(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                call,
+                &mut window,
+                resume,
+                Ok(Value::Undefined)
+            )),
+            Err(Fault::Capacity)
+        ));
+    }
+    let mut window = [Value::Undefined];
+    let step = ready(string_arguments::resume(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        call,
+        &mut window,
+        resume,
+        Ok(Value::Undefined),
+    ))
+    .unwrap();
+    let WorkStep::Run(CallStep::Call { resume, .. }) = step else {
+        panic!()
+    };
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    assert!(matches!(
+        ready(string_arguments::resume(
+            &Local,
+            &mut Budget::new(&policy),
+            &mut r.heap,
+            call,
+            &mut window,
+            resume,
+            Err(Value::Null)
+        )),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+}
