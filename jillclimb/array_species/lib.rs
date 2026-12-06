@@ -1,0 +1,198 @@
+//! ECMA-262 `ArrayCreate` and resumable `ArraySpeciesCreate`.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use access::Get;
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source};
+use heap::{Heap, HeapHost, ObjectKind};
+use intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
+use length::Length;
+use policy::{Budget, Fault, Resource};
+use value::{ObjectId, PropertyKey, Value};
+
+const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
+
+/// No borrow of the original array or its descriptors survives a guest call.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Phase);
+
+#[derive(Clone, Copy, Debug)]
+enum Phase {
+    Constructor(Length),
+    Species(Length),
+    Constructed,
+}
+
+/// Create an intrinsic Array with a specified length and optional prototype.
+pub async fn array_create<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    length: usize,
+    prototype: Option<ObjectId>,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let Ok(length) = u32::try_from(length) else {
+        return Ok(BuiltinStep::Error(ErrorKind::Range));
+    };
+    let prototype = if let Some(prototype) = prototype {
+        prototype
+    } else {
+        heap.intrinsic(Intrinsic::ArrayPrototype)?
+    };
+    heap.reserve(host, budget, 1, 0).await?;
+    let mut batch = heap.batch();
+    let array = batch.create_object(
+        host,
+        budget,
+        ObjectKind::Array {
+            length,
+            writable: true,
+        },
+        Some(prototype),
+    )?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(BuiltinStep::Return(Value::Object(array)))
+}
+
+/// Non-arrays never consult their constructor. An array may request a
+/// custom constructor, which can accept even a length above the Array bound.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    original: ObjectId,
+    length: usize,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let length = Length::new(length).ok_or(Fault::Overflow)?;
+    if !matches!(heap.kind(original)?, ObjectKind::Array { .. }) {
+        return Ok(CallStep::Complete(
+            pin!(array_create(host, budget, heap, length.get(), None)).await?,
+        ));
+    }
+    let constructor = access::named(host, budget, heap, original, &b"constructor".map(u16::from))?;
+    match constructor {
+        Get::Getter(callee) => Ok(CallStep::Call {
+            callee,
+            receiver: Value::Object(original),
+            args: Arguments::None,
+            resume: Resume(Phase::Constructor(length)),
+        }),
+        Get::Value(value) => pin!(species(host, budget, heap, length, value)).await,
+    }
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),
+    };
+    match resume.0 {
+        Phase::Constructor(length) => pin!(species(host, budget, heap, length, value)).await,
+        Phase::Species(length) => pin!(construct(host, budget, heap, length, value)).await,
+        Phase::Constructed => {
+            if !matches!(value, Value::Object(_)) {
+                return Err(Fault::InvalidState);
+            }
+            heap.check_value(value)?;
+            Ok(CallStep::Complete(BuiltinStep::Return(value)))
+        }
+    }
+}
+
+async fn species<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    length: Length,
+    constructor: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let species = if let Value::Object(id) = constructor {
+        // TODO(anp) add the foreign intrinsic Array check when objects
+        // can be shared between realms.
+        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Species)?);
+        match access::get(host, budget, heap, id, key)? {
+            Get::Value(value) => value,
+            Get::Getter(callee) => {
+                if !matches!(
+                    heap.kind(callee)?,
+                    ObjectKind::Builtin(Builtin::Array(ArrayMethod::Species))
+                ) {
+                    return Ok(CallStep::Call {
+                        callee,
+                        receiver: constructor,
+                        args: Arguments::None,
+                        resume: Resume(Phase::Species(length)),
+                    });
+                }
+                constructor
+            }
+        }
+    } else if matches!(constructor, Value::Undefined) {
+        Value::Undefined
+    } else {
+        // A null constructor throws. A null species selects the default.
+        return Ok(TYPE_ERROR);
+    };
+    construct(host, budget, heap, length, species).await
+}
+
+async fn construct<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    length: Length,
+    species: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Value::Object(callee) = species {
+        let kind = heap.kind(callee)?;
+        if !kind.is_callable() || matches!(kind, ObjectKind::Builtin(f) if !f.is_constructor()) {
+            return Ok(TYPE_ERROR);
+        }
+        if !matches!(
+            kind,
+            ObjectKind::Builtin(Builtin::Array(ArrayMethod::Constructor))
+        ) {
+            // The VM checks [[Construct]] on guest functions and supplies the
+            // final object, including for constructors that return a primitive.
+            return Ok(CallStep::Forward {
+                callee,
+                receiver: Value::Undefined,
+                new_target: Some(callee),
+                args: Source::Values(Arguments::One(Value::Number(length.number()))),
+                resume: Resume(Phase::Constructed),
+            });
+        }
+    } else if !matches!(species, Value::Null | Value::Undefined) {
+        return Ok(TYPE_ERROR);
+    }
+    Ok(CallStep::Complete(
+        array_create(host, budget, heap, length.get(), None).await?,
+    ))
+}
