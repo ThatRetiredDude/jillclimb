@@ -5,7 +5,9 @@
 #![forbid(unsafe_code)]
 
 use core::mem::{size_of_val, swap};
+use core::pin::pin;
 
+use heap_storage::Storage;
 use policy::{Budget, Fault, Host, Reservation, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use typed_array::{Buffer, Transfer};
@@ -28,17 +30,15 @@ pub trait BufferHost: Host {
 }
 
 pub struct Buffers<H: BufferHost> {
-    slots: Option<H::BufferSlots>,
+    slots: Storage<H::BufferSlots>,
     count: usize,
-    capacity: usize,
 }
 
 impl<H: BufferHost> Buffers<H> {
     pub const fn new() -> Self {
         Self {
-            slots: None,
+            slots: Storage::empty(),
             count: 0,
-            capacity: 0,
         }
     }
 
@@ -52,26 +52,23 @@ impl<H: BufferHost> Buffers<H> {
     ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
         let id = BufferId(u32::try_from(self.count).map_err(|_| Fault::Overflow)?);
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
-        let growth = if self.count == self.capacity {
+        let growth = if self.count == self.slots.capacity() {
             let capacity = self
                 .count
                 .checked_add(1)
                 .and_then(usize::checked_next_power_of_two)
                 .ok_or(Fault::Overflow)?;
             memory.charge(host, Resource::Fuel, capacity)?;
-            let mut slots = memory
-                .extend_storage(host, capacity, || host.buffer_slots(capacity))
-                .await?;
-            for slot in slots.as_mut() {
-                memory.check(host)?;
-                *slot = BufferSlot::default();
-            }
-            Some((capacity, slots))
+            let buffer =
+                pin!(memory.extend_storage(host, capacity, || host.buffer_slots(capacity))).await?;
+            let mut slots = Storage::accepted(buffer, capacity);
+            Self::initialize_slots(host, &mut memory, &mut slots)?;
+            Some(slots)
         } else {
             None
         };
         memory.charge(host, Resource::Fuel, shape.byte_length())?;
-        let mut entry = Self::allocate(host, &mut memory, shape).await?;
+        let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
         copy_and_zero(host, &mut memory, &[], entry.bytes_mut()?)?;
         Ok(Prepared {
             buffers: self,
@@ -107,7 +104,7 @@ impl<H: BufferHost> Buffers<H> {
         }
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
         memory.charge(host, Resource::Fuel, shape.byte_length())?;
-        let mut entry = Self::allocate(host, &mut memory, shape).await?;
+        let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
         let old = self.entry_mut(id)?;
         copy_and_zero(host, &mut memory, old.bytes()?, entry.bytes_mut()?)?;
         memory.check(host)?;
@@ -132,7 +129,7 @@ impl<H: BufferHost> Buffers<H> {
         }
         budget.charge(host, Resource::Fuel, original.byte_length())?;
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
-        let mut replacement = Self::allocate(host, &mut memory, original).await?;
+        let mut replacement = pin!(Self::allocate(host, &mut memory, original)).await?;
         let bytes = replacement.bytes_mut()?;
         copy_and_zero(host, &mut memory, self.get(id)?.1, bytes)?;
         let result = write(self, bytes, &mut memory)?;
@@ -156,7 +153,7 @@ impl<H: BufferHost> Buffers<H> {
 
     pub fn get(&self, id: BufferId) -> Result<(Buffer, &[u8]), Fault<H::Error>> {
         let index = id.slot(self.count)?;
-        let slots = self.slots.as_ref().ok_or(Fault::InvalidState)?.as_ref();
+        let slots = self.slots.read()?;
         let entry = slots
             .get(index)
             .ok_or(Fault::Capacity)?
@@ -224,13 +221,10 @@ impl<H: BufferHost> Buffers<H> {
             .ok_or(Fault::Overflow)?;
         input.require_memory(budget, bytes)?;
         input.work(capacity)?;
-        let (mut slots, mut memory) = budget
-            .storage(host, capacity, || host.buffer_slots(capacity))
-            .await?;
-        for slot in slots.as_mut() {
-            memory.check(host)?;
-            *slot = BufferSlot::default();
-        }
+        let (buffer, mut memory) =
+            pin!(budget.storage(host, capacity, || host.buffer_slots(capacity))).await?;
+        let mut slots = Storage::accepted(buffer, capacity);
+        Self::initialize_slots(host, &mut memory, &mut slots)?;
         for index in 0..count {
             let shape = Buffer::read_snapshot(input)?;
             headers = headers
@@ -242,27 +236,23 @@ impl<H: BufferHost> Buffers<H> {
                     .ok_or(Fault::Overflow)?,
             )?;
             input.require_memory(&memory, shape.byte_length())?;
-            let mut entry = Self::allocate(host, &mut memory, shape).await?;
+            let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
             for byte in entry.bytes_mut()? {
                 *byte = input.u8()?;
             }
-            let slot = slots.as_mut().get_mut(index).ok_or(Fault::Capacity)?;
+            let slot = slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
             slot.0 = Some(entry);
         }
         memory.check(host)?;
         memory.keep();
-        Ok(Self {
-            slots: Some(slots),
-            count,
-            capacity,
-        })
+        Ok(Self { slots, count })
     }
 
     /// No mutable access to a published immutable block. Fresh buffers
     /// and snapshot data are initialized in isolation before publication.
     fn entry_mut(&mut self, id: BufferId) -> Result<&mut Entry<H::BufferBytes>, Fault<H::Error>> {
         let index = id.slot(self.count)?;
-        let slots = self.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
+        let slots = self.slots.write()?;
         let entry = slots
             .get_mut(index)
             .ok_or(Fault::Capacity)?
@@ -275,6 +265,18 @@ impl<H: BufferHost> Buffers<H> {
         Ok(entry)
     }
 
+    fn initialize_slots(
+        host: &H,
+        budget: &mut Budget,
+        slots: &mut Storage<H::BufferSlots>,
+    ) -> Result<(), Fault<H::Error>> {
+        for slot in slots.write()? {
+            budget.check(host)?;
+            *slot = BufferSlot::default();
+        }
+        Ok(())
+    }
+
     async fn allocate(
         host: &H,
         memory: &mut Reservation<'_>,
@@ -284,11 +286,7 @@ impl<H: BufferHost> Buffers<H> {
         let data = if length == 0 {
             None
         } else {
-            Some(
-                memory
-                    .extend_storage(host, length, || host.buffer_bytes(length))
-                    .await?,
-            )
+            Some(pin!(memory.extend_storage(host, length, || host.buffer_bytes(length))).await?)
         };
         Ok(Entry { shape, data })
     }
@@ -329,7 +327,7 @@ pub struct Prepared<'a, H: BufferHost> {
     host: &'a H,
     id: BufferId,
     entry: Entry<H::BufferBytes>,
-    growth: Option<(usize, H::BufferSlots)>,
+    growth: Option<Storage<H::BufferSlots>>,
     memory: Reservation<'a>,
 }
 
@@ -376,19 +374,12 @@ impl<H: BufferHost> Prepared<'_, H> {
 
     fn publish(mut self, detach: Option<BufferId>) -> Result<BufferId, Fault<H::Error>> {
         let count = self.buffers.count.checked_add(1).ok_or(Fault::Overflow)?;
-        let old = match &mut self.buffers.slots {
-            Some(slots) => slots.as_mut(),
-            None => &mut [],
-        };
-        if old.len() != self.buffers.capacity {
-            return Err(Fault::Capacity);
-        }
-        if let Some((capacity, mut replacement)) = self.growth {
-            let slots = replacement.as_mut();
-            if slots.len() != capacity {
-                return Err(Fault::Capacity);
-            }
-            let next = slots.get_mut(..count).ok_or(Fault::Capacity)?;
+        let old = self.buffers.slots.write()?;
+        if let Some(mut replacement) = self.growth {
+            let next = replacement
+                .write()?
+                .get_mut(..count)
+                .ok_or(Fault::Capacity)?;
             // Entries own host buffers. Relocate them without cloning and
             // undo a partial move if cancellation or validation fails.
             let mut moved = 0_usize;
@@ -408,8 +399,7 @@ impl<H: BufferHost> Prepared<'_, H> {
                 }
                 return Err(error);
             }
-            self.buffers.slots = Some(replacement);
-            self.buffers.capacity = capacity;
+            self.buffers.slots = replacement;
         } else {
             let next = old.get_mut(..count).ok_or(Fault::Capacity)?;
             self.memory.check(self.host)?;

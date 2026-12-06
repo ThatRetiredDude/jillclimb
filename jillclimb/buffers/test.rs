@@ -25,6 +25,7 @@ struct TestHost {
     live: Rc<Cell<usize>>,
     action: Cell<Option<(Service, Action)>>,
     target_count: Cell<Option<usize>>,
+    shorten: Rc<Cell<bool>>,
     cancel_after: Cell<Option<usize>>,
 }
 
@@ -57,6 +58,7 @@ impl TestHost {
         self.live.set(self.live.get() + size_of::<T>() * count);
         Ok(Storage {
             data,
+            shorten: (service == Service::Slots).then(|| Rc::clone(&self.shorten)),
             live: Rc::clone(&self.live),
         })
     }
@@ -98,18 +100,26 @@ impl BufferHost for TestHost {
 
 struct Storage<T> {
     data: Vec<T>,
+    shorten: Option<Rc<Cell<bool>>>,
     live: Rc<Cell<usize>>,
+}
+
+impl<T> Storage<T> {
+    fn exposed(&self) -> usize {
+        self.data.len() - usize::from(self.shorten.as_ref().is_some_and(|v| v.get()))
+    }
 }
 
 impl<T> AsRef<[T]> for Storage<T> {
     fn as_ref(&self) -> &[T] {
-        &self.data
+        &self.data[..self.exposed()]
     }
 }
 
 impl<T> AsMut<[T]> for Storage<T> {
     fn as_mut(&mut self) -> &mut [T] {
-        &mut self.data
+        let length = self.exposed();
+        &mut self.data[..length]
     }
 }
 
@@ -900,5 +910,42 @@ fn immutable_storage_survives_restore() {
             assert_eq!(store.get(id).unwrap().1, [9, 8, 0, 0]);
             provider.check(meter, 2 * SLOT + 4);
         }
+    }
+}
+
+/// Losing even a spare table slot rejects all reads and writes. A failed
+/// transfer retains its source, releases staging and can be retried.
+#[test]
+fn later_slot_capacity() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut buffers = Buffers::new();
+        let shape = Buffer::new(1, None).unwrap();
+        for _ in 0..3 {
+            finish(buffers.prepare(&host, &mut budget, shape))
+                .unwrap()
+                .commit()
+                .unwrap();
+        }
+        let id = BufferId::new(0);
+        buffers.get_mut(id).unwrap().1[0] = 17;
+        host.shorten.set(true);
+        assert_eq!(buffers.get(id), Err(Fault::Capacity));
+        assert_eq!(buffers.get_mut(id), Err(Fault::Capacity));
+        assert_eq!(buffers.detach(&host, &mut budget, id), Err(Fault::Capacity));
+        let staged = finish(buffers.prepare(&host, &mut budget, shape)).unwrap();
+        assert_eq!(
+            staged.commit_transfer(id, Transfer::Fixed),
+            Err(Fault::Capacity)
+        );
+        host.check(&budget, 4 * SLOT + 3);
+        host.shorten.set(false);
+        assert_eq!(buffers.get(id).unwrap().1, [17]);
+        let staged = finish(buffers.prepare(&host, &mut budget, shape)).unwrap();
+        let new = staged.commit_transfer(id, Transfer::Fixed).unwrap();
+        assert_eq!(buffers.get(new).unwrap().1, [17]);
+        assert!(buffers.get(id).unwrap().0.is_detached());
+        host.check(&budget, 4 * SLOT + 3);
     }
 }
