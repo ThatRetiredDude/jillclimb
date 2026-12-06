@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use access::Get;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use heap::{ArrayIteration, Heap, HeapHost, ObjectKind};
+use heap::{ArrayIteration, Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::{ArrayMethod, Intrinsic};
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -20,7 +20,7 @@ pub struct Resume(Phase);
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Length(Cursor, array_length::Resume),
-    Element(Option<Length>),
+    Element(Item),
 }
 
 /// The source and position are captured before reading the length.
@@ -51,43 +51,21 @@ impl Cursor {
         };
         // A nested next call while reading the length can change the
         // index or clear the source. Change only the slot the spec sets.
-        let ObjectKind::ArrayIterator { array, index, kind } = heap.kind(self.iterator)? else {
+        let mut advanced = heap.kind(self.iterator)?;
+        let ObjectKind::ArrayIterator { array, kind, .. } = advanced else {
             return Err(Fault::InvalidState);
         };
         if kind != self.kind || array.is_some_and(|id| id != self.source) {
             return Err(Fault::InvalidState);
         }
-        if self.position.get() >= length.get() {
-            let exhausted = ObjectKind::ArrayIterator {
-                array: None,
-                index,
-                kind,
-            };
-            return pin!(publish(
-                host,
-                budget,
-                heap,
-                None,
-                Some((self.iterator, exhausted))
-            ))
-            .await;
-        }
-
-        let advanced = ObjectKind::ArrayIterator {
-            array,
-            index: self.position.get().checked_add(1).ok_or(Fault::Overflow)?,
-            kind,
-        };
-        let entry = (kind == ArrayIteration::Entry).then_some(self.position);
-        let value = if kind == ArrayIteration::Key {
-            Value::Number(self.position.number())
-        } else {
+        let item = Item::advance(&mut advanced, self.position, length)?;
+        let value = if let Some(index) = item.element() {
             let got = pin!(array_like::element_get(
                 host,
                 budget,
                 heap,
                 self.source,
-                self.position.get()
+                index
             ))
             .await?;
             match got {
@@ -102,25 +80,116 @@ impl Cursor {
                         callee,
                         receiver: Value::Object(self.source),
                         args: Arguments::None,
-                        resume: Resume(Phase::Element(entry)),
+                        resume: Resume(Phase::Element(item)),
                     });
                 }
             }
+        } else {
+            Value::Undefined
         };
         pin!(publish(
             host,
             budget,
             heap,
-            Some(Item { entry, value }),
+            item,
+            value,
             Some((self.iterator, advanced))
         ))
         .await
     }
 }
 
-struct Item {
-    entry: Option<Length>,
-    value: Value,
+/// The iterator's result and optional element read. Typed arrays use
+/// the same slot transition with a length from the backing buffer.
+#[derive(Clone, Copy, Debug)]
+pub enum Item {
+    Done,
+    Key(Length),
+    Value(Length),
+    Entry(Length),
+}
+
+impl Item {
+    /// Update a copy of the current slots using the previously captured
+    /// position. The caller publishes the slots with the result or getter.
+    pub fn advance<E>(
+        slots: &mut ObjectKind,
+        position: Length,
+        length: Length,
+    ) -> Result<Self, Fault<E>> {
+        let ObjectKind::ArrayIterator { array, index, kind } = slots else {
+            return Err(Fault::InvalidState);
+        };
+        if position.get() >= length.get() {
+            *array = None;
+            return Ok(Self::Done);
+        }
+        *index = position.get().checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(match kind {
+            ArrayIteration::Key => Self::Key(position),
+            ArrayIteration::Value => Self::Value(position),
+            ArrayIteration::Entry => Self::Entry(position),
+        })
+    }
+
+    pub const fn element(self) -> Option<usize> {
+        match self {
+            Self::Done | Self::Key(_) => None,
+            Self::Value(index) | Self::Entry(index) => Some(index.get()),
+        }
+    }
+
+    pub async fn reserve<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (slots, units) = if matches!(self, Self::Entry(_)) {
+            array_like::list_capacity(2).ok_or(Fault::Overflow)?
+        } else {
+            (0, 0)
+        };
+        heap.reserve(
+            host,
+            budget,
+            slots
+                .checked_add(iterator_result::SLOTS)
+                .ok_or(Fault::Overflow)?,
+            units
+                .checked_add(iterator_result::UNITS)
+                .ok_or(Fault::Overflow)?,
+        )
+        .await
+    }
+
+    /// Stage an optional entry and the result object in a reserved batch.
+    pub fn create<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        batch: &mut Batch<'_, H>,
+        value: Value,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let value = match self {
+            Self::Done => Value::Undefined,
+            Self::Key(index) => Value::Number(index.number()),
+            Self::Value(_) => value,
+            Self::Entry(index) => Value::Object(array_like::array_from_list(
+                host,
+                budget,
+                batch,
+                &[Value::Number(index.number()), value],
+            )?),
+        };
+        iterator_result::create(host, budget, batch, value, matches!(self, Self::Done))
+    }
 }
 
 /// The Array dispatcher routes keys, values, entries and iterator next here.
@@ -146,7 +215,15 @@ where
             return Ok(TYPE_ERROR);
         };
         let Some(source) = array else {
-            return pin!(publish(host, budget, heap, None, None)).await;
+            return pin!(publish(
+                host,
+                budget,
+                heap,
+                Item::Done,
+                Value::Undefined,
+                None
+            ))
+            .await;
         };
         let cursor = Cursor {
             iterator,
@@ -154,7 +231,11 @@ where
             position: Length::new(index).ok_or(Fault::InvalidState)?,
             kind,
         };
-        // TODO(anp) validate typed array bounds when typed arrays have heap slots.
+        // Typed array iteration requires a current buffer witness. Never
+        // substitute the user-visible length property for this check.
+        if matches!(heap.kind(source)?, ObjectKind::TypedArray { .. }) {
+            return Err(Fault::Unsupported);
+        }
         let length = pin!(array_length::begin(host, budget, heap, source)).await?;
         return pin!(cursor.read(host, budget, heap, length)).await;
     }
@@ -214,7 +295,7 @@ where
             let length = pin!(array_length::resume(host, budget, heap, resume, result)).await?;
             pin!(cursor.read(host, budget, heap, length)).await
         }
-        Phase::Element(entry) => {
+        Phase::Element(item) => {
             budget.charge(host, Resource::Fuel, 1)?;
             let value = match result {
                 Ok(value) => value,
@@ -224,14 +305,7 @@ where
                 }
             };
             heap.check_value(value)?;
-            pin!(publish(
-                host,
-                budget,
-                heap,
-                Some(Item { entry, value }),
-                None
-            ))
-            .await
+            pin!(publish(host, budget, heap, item, value, None)).await
         }
     }
 }
@@ -240,43 +314,16 @@ async fn publish<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    item: Option<Item>,
+    item: Item,
+    value: Value,
     update: Option<(ObjectId, ObjectKind)>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let done = item.is_none();
-    let Item { entry, mut value } = item.unwrap_or(Item {
-        entry: None,
-        value: Value::Undefined,
-    });
-    let (slots, units) = if entry.is_some() {
-        array_like::list_capacity(2).ok_or(Fault::Overflow)?
-    } else {
-        (0, 0)
-    };
-    heap.reserve(
-        host,
-        budget,
-        slots
-            .checked_add(iterator_result::SLOTS)
-            .ok_or(Fault::Overflow)?,
-        units
-            .checked_add(iterator_result::UNITS)
-            .ok_or(Fault::Overflow)?,
-    )
-    .await?;
+    pin!(item.reserve(host, budget, heap)).await?;
     let mut batch = heap.batch();
-    if let Some(position) = entry {
-        value = Value::Object(array_like::array_from_list(
-            host,
-            budget,
-            &mut batch,
-            &[Value::Number(position.number()), value],
-        )?);
-    }
-    let result = iterator_result::create(host, budget, &mut batch, value, done)?;
+    let result = item.create(host, budget, &mut batch, value)?;
     if let Some((iterator, kind)) = update {
         batch.commit_kind(host, budget, iterator, kind)?;
     } else {
