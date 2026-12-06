@@ -139,3 +139,61 @@ fn date_property_order() {
     "#,
     );
 }
+
+/// An inherited ISO method receives the original object. A nonfinite
+/// primitive skips the lookup even when its proxy would otherwise throw.
+#[test]
+fn intercepted_iso_method() {
+    exercise(
+        r#"
+        let trace = "", value = 8;
+        const parent = new Proxy({}, {
+            get(t, k, r) {
+                if (r !== object || k !== "toISOString") throw 1;
+                trace += "G";
+                return function() {
+                    if (this !== object || arguments.length !== 0) throw 2;
+                    trace += "I";
+                    return 9;
+                };
+            }
+        });
+        const object = Object.create(parent);
+        Object.defineProperty(object, Symbol.toPrimitive, {
+            value(hint) {
+                if (hint !== "number" || this !== object) throw 3;
+                trace += "N"; return value;
+            }
+        });
+        Object.defineProperty(object, "toJSON", {value: Date.prototype.toJSON});
+        Reflect.get = function() { throw 4; };
+        if (JSON.stringify(object) !== "9") throw 5;
+        value = Infinity;
+        JSON.stringify(object) === "null" && trace === "NGIN";
+    "#,
+    );
+}
+
+/// A constructor revoked by its prototype trap succeeds with an object
+/// prototype and throws only if it must resolve a realm default.
+#[test]
+fn revoked_constructor() {
+    exercise(
+        r#"
+        const proto = {};
+        function make(result) {
+            const pair = Proxy.revocable(function(){}, {
+                get(t, k, r) {
+                    if (k !== 'prototype' || r !== pair.proxy) throw 1;
+                    pair.revoke(); return result;
+                }
+            });
+            return Reflect.construct(Date, [17], pair.proxy);
+        }
+        let rejected = false;
+        try { make(null); } catch(e) { rejected = e instanceof TypeError; }
+        const date = make(proto);
+        rejected && Object.getPrototypeOf(date) === proto && Date.prototype.getTime.call(date) === 17;
+    "#,
+    );
+}
