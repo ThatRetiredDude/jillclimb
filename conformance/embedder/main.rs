@@ -71,6 +71,7 @@ impl fmt::Display for Reply {
 
 /// Decode the harness's decimal part lengths without allocating a
 /// descriptor for every part of an untrusted frame.
+#[derive(Clone)]
 struct Parts<'a> {
     sizes: std::str::Split<'a, char>,
     body: &'a [u8],
@@ -91,6 +92,18 @@ impl<'a> Parts<'a> {
         let (part, tail) = self.body.split_at_checked(size).ok_or_else(invalid)?;
         self.body = tail;
         Ok(Some(part))
+    }
+
+    fn file(&mut self) -> io::Result<Option<(&'a str, &'a [u8])>> {
+        let Some(path) = self.next()? else {
+            return Ok(None);
+        };
+        let path = str::from_utf8(path).map_err(|_| invalid())?;
+        if !path.starts_with("harness/") && !path.starts_with("./") {
+            return Err(invalid());
+        }
+        let content = self.next()?.ok_or_else(invalid)?;
+        Ok(Some((path, content)))
     }
 }
 
@@ -180,20 +193,68 @@ fn request(payload: &[u8], realm: &Realm<'_, Local>, policy: &Policy) -> io::Res
             Ok(syntax(source, goal, policy))
         }
         ("json", Some(bytes), None) => Ok(Reply::execution(realm, run(realm.parse_json(bytes)))),
-        // TODO(anp) Connect these modes to their adapters.
+        // TODO(anp) Drive Promise jobs and the virtual timer loop.
         ("promises", Some(_), None) => Ok(Reply::Unsupported),
-        ("script" | "module" | "async-script" | "async-module", Some(_), Some(_)) => {
-            let can_block = parts.next()?.ok_or_else(invalid)?;
-            if !matches!(can_block, b"default" | b"true" | b"false") {
+        ("script" | "module" | "async-script" | "async-module", Some(code), Some(name)) => {
+            if name.is_empty() || str::from_utf8(name).is_err() {
                 return Err(invalid());
             }
-            while parts.next()?.is_some() {
-                parts.next()?.ok_or_else(invalid)?;
-            }
-            Ok(Reply::Unsupported)
+            let source = str::from_utf8(code).map_err(|_| invalid())?;
+            test262(realm, policy, source, mode, parts)
         }
         _ => Err(invalid()),
     }
+}
+
+fn test262(
+    realm: &Realm<'_, Local>,
+    policy: &Policy,
+    source: &str,
+    mode: &str,
+    mut parts: Parts<'_>,
+) -> io::Result<Reply> {
+    let can_block = parts.next()?.ok_or_else(invalid)?;
+    if !matches!(can_block, b"default" | b"true" | b"false") {
+        return Err(invalid());
+    }
+    // A malformed frame must fail even if the subject has an early error.
+    let mut files = parts.clone();
+    while let Some((path, bytes)) = parts.file()? {
+        if path.starts_with("harness/") && str::from_utf8(bytes).is_err() {
+            return Err(invalid());
+        }
+    }
+    let goal = if matches!(mode, "module" | "async-module") {
+        Goal::Module
+    } else {
+        Goal::Script
+    };
+    let options = CompileOptions {
+        goal,
+        ..CompileOptions::default()
+    };
+    // Parse only the subject in its requested goal. The suite supplies any
+    // strict directive. A prelude error must not satisfy a negative case.
+    let program = match run(compile(&Local, source, options, policy)) {
+        Ok(program) => program,
+        Err(error) => return Ok(Reply::compilation(error)),
+    };
+    // TODO(anp) Link fixtures, install Test262 host capabilities and wait
+    // for the async completion signal when those services are supported.
+    if mode != "script" || can_block == b"true" {
+        return Ok(Reply::Unsupported);
+    }
+    while let Some((path, bytes)) = files.file()? {
+        if path.starts_with("harness/") {
+            let helper = str::from_utf8(bytes).map_err(|_| invalid())?;
+            match script(realm, policy, helper) {
+                Reply::Ok => {}
+                terminal @ Reply::Terminal(_) => return Ok(terminal),
+                _ => return Ok(Reply::Unsupported),
+            }
+        }
+    }
+    Ok(Reply::execution(realm, run(realm.execute(&program))))
 }
 
 fn syntax(source: &str, goal: Goal, policy: &Policy) -> Reply {

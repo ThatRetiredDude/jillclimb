@@ -26,9 +26,20 @@ fn send(bytes: &[u8]) -> Output {
 }
 
 fn request(mode: &str, source: &str) -> String {
-    let payload = format!("{mode} {}\n{source}", source.len());
+    request_parts(mode, &[source])
+}
+
+fn request_parts(mode: &str, parts: &[&str]) -> String {
+    let mut payload = mode.as_bytes().to_vec();
+    for part in parts {
+        write!(payload, " {}", part.len()).unwrap();
+    }
+    payload.push(b'\n');
+    for part in parts {
+        payload.extend_from_slice(part.as_bytes());
+    }
     let mut bytes = u32::try_from(payload.len()).unwrap().to_le_bytes().to_vec();
-    bytes.extend_from_slice(payload.as_bytes());
+    bytes.extend_from_slice(&payload);
     let output = send(&bytes);
     assert!(output.status.success());
     String::from_utf8(output.stdout).unwrap()
@@ -49,6 +60,25 @@ fn script() {
     assert_eq!(request("script", "1 +\n2 * 3"), "ok\n");
     assert_eq!(request("script", "/*"), "parse SyntaxError\n");
     assert_ne!(request("script", "throw 1;"), "ok\n");
+}
+
+/// Only the test source can produce a parse verdict. Invalid or throwing
+/// preludes and an absent completion signal must never count as success.
+#[test]
+fn test_phases() {
+    let context = |mode, source, helper| {
+        request_parts(
+            mode,
+            &[source, "probe.js", "default", "harness/helper.js", helper],
+        )
+    };
+    assert_eq!(context("script", "1;", "2;"), "ok\n");
+    assert_eq!(context("script", "/*", "2;"), "parse SyntaxError\n");
+    assert_eq!(context("module", "/*", "2;"), "parse SyntaxError\n");
+    assert_eq!(context("script", "1;", "/*"), "unsupported\n");
+    assert_eq!(context("script", "1;", "throw 2;"), "unsupported\n");
+    assert_ne!(context("script", "throw 1;", "2;"), "ok\n");
+    assert_ne!(context("async-script", "1;", "2;"), "ok\n");
 }
 
 /// Precedence, operators, literal values and child order are observable.
