@@ -1,0 +1,173 @@
+//! Public collection restore and execution with a single changed host view.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::cell::Cell;
+use std::collections::TryReserveError;
+use std::rc::Rc;
+
+use host::run;
+use jillclimb::{
+    CollectionSlot, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy, Pristine,
+    Realm, SnapshotError, Value, compile,
+};
+use snapshot_examples::{Encoding, Output};
+
+macro_rules! storage {
+    (CollectionBuffer, $request:ident, $ty:ty) => {
+        type CollectionBuffer = Buffer;
+
+        async fn $request(&self, count: usize) -> Result<Buffer, Self::Error> {
+            let slots = host::storage(count + 1)?;
+            self.0.live.set(self.0.live.get() + 1);
+            Ok(Buffer {
+                slots,
+                state: Rc::clone(&self.0),
+            })
+        }
+    };
+    ($buffer:ident, $request:ident, $ty:ty) => {
+        host::implement_storage!($buffer, $request, $ty);
+    };
+}
+
+const SETUP: &str = "
+    const m=new Map([[1,2]]), alias=m, i=m.keys();
+    i.next(); m.clear(); m.set(3,8);
+    const k={}, w=new WeakMap([[k,m]]);
+";
+
+const CHECK: &str = "m===alias && w.get(k)===m && i.next().value===3";
+
+#[derive(Default)]
+struct State {
+    views: Cell<usize>,
+    live: Cell<usize>,
+    alter: Cell<usize>,
+    grow: Cell<bool>,
+}
+
+impl State {
+    /// Perturb one lookup at a time along the preceding successful path.
+    fn check_views(&self, capacity_fault: impl Fn() -> bool) {
+        let count = self.views.get();
+        assert!(count > 2);
+        assert_eq!(self.live.get(), 0);
+        for grow in [false, true] {
+            self.grow.set(grow);
+            for at in 1..=count {
+                self.views.set(0);
+                self.alter.set(at);
+                assert!(capacity_fault(), "view {at}/{count}, grow {grow}");
+                assert_eq!(self.live.get(), 0);
+            }
+        }
+        self.alter.set(0);
+    }
+
+    fn length(&self, slots: usize) -> usize {
+        let n = self.views.get() + 1;
+        self.views.set(n);
+        if n != self.alter.get() {
+            slots
+        } else if self.grow.get() {
+            slots + 1
+        } else {
+            slots - 1
+        }
+    }
+}
+
+struct Buffer {
+    slots: Vec<CollectionSlot>,
+    state: Rc<State>,
+}
+
+impl AsRef<[CollectionSlot]> for Buffer {
+    fn as_ref(&self) -> &[CollectionSlot] {
+        let n = self.state.length(self.slots.len() - 1);
+        &self.slots[..n]
+    }
+}
+
+impl AsMut<[CollectionSlot]> for Buffer {
+    fn as_mut(&mut self) -> &mut [CollectionSlot] {
+        let n = self.state.length(self.slots.len() - 1);
+        &mut self.slots[..n]
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        self.state.live.set(self.state.live.get() - 1);
+    }
+}
+
+#[derive(Default)]
+struct Checked(Rc<State>);
+
+impl Host for Checked {
+    type Error = TryReserveError;
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+impl ExtensionHost for Checked {}
+
+host::implement_storage!(Checked => storage);
+
+/// No guest catch can intercept a capacity fault, including one during
+/// a later lookup or a copy into a replacement buffer.
+#[test]
+fn execution_views() {
+    let host = Checked::default();
+    let source = format!("try {{{SETUP} {CHECK};}} catch(e) {{false;}}");
+    let policy = Policy::default();
+    let program = run(compile(&host, &source, CompileOptions::default(), &policy)).unwrap();
+    let template = run(Pristine::new(&host, &policy)).unwrap();
+    for policy in [policy, Policy::permissive()] {
+        let execute = || {
+            let realm = Realm::from_template(&host, &policy, &template);
+            run(realm.execute(&program))
+        };
+        host.0.views.set(0);
+        assert_eq!(execute().unwrap(), Value::Boolean(true));
+        host.0
+            .check_views(|| matches!(execute(), Err(ExecutionError::Fault(Fault::Capacity))));
+        assert_eq!(execute().unwrap(), Value::Boolean(true));
+    }
+}
+
+/// A single incorrect read or write during restore remains a typed
+/// storage fault, even while matching heap objects to their collection.
+#[test]
+fn restore_views() {
+    let host = Checked::default();
+    let policy = Policy::default();
+    let setup = run(compile(&host, SETUP, CompileOptions::default(), &policy)).unwrap();
+    let check = run(compile(&host, CHECK, CompileOptions::default(), &policy)).unwrap();
+    for policy in [policy, Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let live = Realm::new(&host, &policy);
+            run(live.execute(&setup)).unwrap();
+            let mut out = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut out).unwrap();
+            drop(live);
+            let restore = || {
+                run(Realm::restore(
+                    &host,
+                    &policy,
+                    &checkpoint,
+                    &mut out.input(),
+                ))
+            };
+            host.0.views.set(0);
+            drop(restore().unwrap());
+            host.0
+                .check_views(|| matches!(restore(), Err(SnapshotError::Fault(Fault::Capacity))));
+            let replay = restore().unwrap();
+            assert_eq!(run(replay.execute(&check)).unwrap(), Value::Boolean(true));
+        }
+    }
+}

@@ -455,7 +455,10 @@ fn resume_snapshot() {
     )
     .unwrap();
     input.finish().unwrap();
-    assert!(copy.valid_iterator(restored));
+    assert_eq!(
+        copy.snapshot_iterator_owner::<io::Error>(restored).unwrap(),
+        ObjectId::new(8)
+    );
     assert_eq!(cursor, restored);
     assert_eq!(save(&host, &resumed, &copy, restored).1.atoms, fields.atoms);
     for (tables, budget, cursor) in [
@@ -548,8 +551,12 @@ fn reject_malformed_snapshots() {
         Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
     let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
     let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
-    assert!(!copy.valid_iterator(cursor));
-    assert!(!copy.valid_iterator(CollectionIterator::new(other, Mode::Values)));
+    for bad in [cursor, CollectionIterator::new(other, Mode::Values)] {
+        assert!(matches!(
+            copy.snapshot_iterator_owner::<io::Error>(bad),
+            Err(SnapshotError::Invalid)
+        ));
+    }
     assert!(matches!(
         copy.validate(&mut input, |_, _| true, |_| true, |_| false),
         Err(SnapshotError::Invalid)
@@ -832,7 +839,11 @@ fn restore_extent() {
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
         let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
-        assert!(copy.valid_iterator(CollectionIterator::read_snapshot(&mut input).unwrap()));
+        let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
+        assert_eq!(
+            copy.snapshot_iterator_owner::<io::Error>(cursor).unwrap(),
+            ObjectId::new(0)
+        );
         input.finish().unwrap();
         assert_eq!(copy.size(id).unwrap(), 1);
         assert_eq!(

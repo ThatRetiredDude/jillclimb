@@ -433,11 +433,7 @@ impl<H: CollectionHost> Collections<H> {
             }
             4 | 5 => {
                 let id = CollectionId(owner);
-                let table = match self.table(id) {
-                    Ok(table) => table,
-                    Err(Fault::InvalidState) => return Err(SnapshotError::Invalid),
-                    Err(fault) => return Err(fault.into()),
-                };
+                let table = self.table(id).map_err(link_error)?;
                 if tag == 4 {
                     if table.kind.is_weak() || table.first.is_some() {
                         return Err(SnapshotError::Invalid);
@@ -474,8 +470,8 @@ impl<H: CollectionHost> Collections<H> {
         Ok(())
     }
 
-    /// Check every outgoing heap reference. The realm also checks owner
-    /// equality from each collection object and calls `valid_iterator`.
+    /// Check every outgoing heap reference. The realm checks the reverse
+    /// links from each collection object and iterator before publication.
     pub fn validate<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
@@ -513,21 +509,35 @@ impl<H: CollectionHost> Collections<H> {
         Ok(())
     }
 
-    pub fn valid_iterator(&self, iter: CollectionIterator) -> bool {
-        let Ok(table) = self.table(iter.collection) else {
-            return false;
-        };
+    /// Resolve a serialized collection link for the heap's owner check.
+    pub fn snapshot_owner<C>(
+        &self,
+        id: CollectionId,
+    ) -> Result<ObjectId, SnapshotError<H::Error, C>> {
+        self.owner(id).map_err(link_error)
+    }
+
+    /// Resolve a serialized cursor only if its position and mode belong
+    /// to the referenced table.
+    pub fn snapshot_iterator_owner<C>(
+        &self,
+        iter: CollectionIterator,
+    ) -> Result<ObjectId, SnapshotError<H::Error, C>> {
+        let table = self.table(iter.collection).map_err(link_error)?;
         if table.kind.is_weak() || table.kind.is_set() && iter.mode == Mode::Keys {
-            return false;
+            return Err(SnapshotError::Invalid);
         }
-        match iter.cursor {
-            Cursor::Start | Cursor::Done => true,
-            Cursor::After(index) => match self.slot(index.get()) {
-                Ok(Slot::Item(item)) => item.owner == iter.collection,
-                Ok(Slot::Cleared(owner)) => owner == iter.collection,
-                Ok(Slot::Table(_) | Slot::Empty) | Err(_) => false,
-            },
+        if let Cursor::After(index) = iter.cursor {
+            let owner = match self.slot(index.get()).map_err(link_error)? {
+                Slot::Item(item) => item.owner,
+                Slot::Cleared(id) => id,
+                Slot::Table(_) | Slot::Empty => return Err(SnapshotError::Invalid),
+            };
+            if owner != iter.collection {
+                return Err(SnapshotError::Invalid);
+            }
         }
+        Ok(table.owner)
     }
 
     fn slot(&self, index: u32) -> Result<Slot, Fault<H::Error>> {
@@ -929,6 +939,14 @@ impl Search {
 
 fn offset<E>(n: u32) -> Result<usize, Fault<E>> {
     usize::try_from(n).map_err(|_| Fault::Overflow)
+}
+
+fn link_error<E, C>(fault: Fault<E>) -> SnapshotError<E, C> {
+    if let Fault::InvalidState = fault {
+        SnapshotError::Invalid
+    } else {
+        SnapshotError::Fault(fault)
+    }
 }
 
 /// ECMA-262 `CanonicalizeKeyedCollectionKey`.

@@ -878,17 +878,17 @@ impl<H: Runtime> State<H> {
                     } = kind
                     {
                         programs.valid_function(program, function)
-                    } else if let ObjectKind::Collection(id) = kind {
-                        self.collections.owner(id).is_ok()
-                    } else if let ObjectKind::CollectionIterator(cursor) = kind {
-                        self.collections.valid_iterator(cursor)
                     } else if let ObjectKind::BigInt(id) = kind {
                         valid_bigint(id)
                     } else {
                         matches!(
                             kind,
-                            ObjectKind::Proxy { .. }
-                                | ObjectKind::Generator(_)
+                            // Collection links require fallible reads in the
+                            // metered heap scan before publication.
+                            ObjectKind::Collection(_)
+                                | ObjectKind::CollectionIterator(_)
+                                | ObjectKind::Proxy { .. }
+                    | ObjectKind::Generator(_)
                                 | ObjectKind::Promise(_)
                                 | ObjectKind::PromiseFunction(_)
                                 | ObjectKind::RegExp { .. }
@@ -1018,14 +1018,14 @@ impl<H: Runtime> State<H> {
                 }
                 // Two heap objects cannot share one collection brand.
                 if let Some(ObjectKind::Collection(id)) = kind
-                    && self.collections.owner(id)?.index() != index
+                    && self.collections.snapshot_owner(id)?.index() != index
                 {
                     return Err(SnapshotError::Invalid);
                 }
                 // A cursor can only capture an owner already present in
                 // the heap, even at both endpoints of its traversal.
                 if let Some(ObjectKind::CollectionIterator(cursor)) = kind
-                    && self.collections.owner(cursor.collection())?.index() >= index
+                    && self.collections.snapshot_iterator_owner(cursor)?.index() >= index
                 {
                     return Err(SnapshotError::Invalid);
                 }
