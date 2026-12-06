@@ -427,7 +427,6 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     *dirty = true;
                     pin!(calls.start(&mut stack, target, CallArgs::from(&input))).await?
                 }
-                Flow::Native(step) => vm_call::advance(&mut stack, step)?,
                 Flow::Error(kind) => {
                     let budget = stack.budget();
                     let heap = pin!(self.heap(budget, stores.heap)).await?;

@@ -64,7 +64,6 @@ pub enum Input {
 pub enum Flow {
     Run,
     Invoke(Invocation, Input),
-    Native(CallStep<Resume>),
     /// Deliver a guest completion to the current caller. Terminal faults
     /// never enter this path.
     Complete(Option<Register>, Result<Value, Value>),
@@ -243,7 +242,7 @@ where
         } else {
             return Err(Fault::Unsupported);
         };
-        Ok(Flow::Native(step))
+        advance(self.host, stack, step)
     }
 
     pub async fn job(
@@ -265,7 +264,7 @@ where
         ))
         .await?
         .ok_or(Fault::InvalidState)?;
-        Ok(Flow::Native(step.map_resume(Resume::Promise)))
+        advance(self.host, stack, step.map_resume(Resume::Promise))
     }
 
     pub async fn resume(
@@ -335,7 +334,7 @@ where
             .await?
             .map_resume(Resume::Operand),
         };
-        Ok(Flow::Native(step))
+        advance(self.host, stack, step)
     }
 }
 
@@ -377,16 +376,20 @@ where
         ..Native::new(None)
     };
     pin!(stack.push(host, Activation::Native(native), 0, Arguments::Values(&[]))).await?;
-    Ok(Flow::Native(step))
+    advance(host, stack, step)
 }
 
-pub fn advance<H>(
+/// Save a continuation in its metered frame before returning control to
+/// the VM. Dispatch results never carry a copy of the continuation.
+fn advance<H>(
+    host: &H,
     stack: &mut Stack<'_, H, Activation>,
     step: CallStep<Resume>,
 ) -> Result<Flow, Fault<H::Error>>
 where
     H: FrameHost<Activation>,
 {
+    stack.budget().check(host)?;
     let (target, input, resume) = match step {
         CallStep::Complete(done) => {
             let Activation::Native(native) = stack.pop()? else {
