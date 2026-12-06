@@ -94,6 +94,79 @@ fn mutation() {
     );
 }
 
+/// Intercepted locale presence and value reads occur once in order.
+/// The first matching locale does not suppress later observable reads.
+#[test]
+fn intercepted_lists_and_options() {
+    expect_true(
+        r"
+        var events = '';
+        var locales = new Proxy({length: 3}, {
+            has(target, key) {
+                events += 'h' + key;
+                if (key === '1') return false;
+                target[key] = key === '0' ? 'en-u-nu-mathbold' : 'fr';
+                return 42;
+            },
+            get(target, key, receiver) {
+                if (receiver !== locales || key === '1') throw 1;
+                events += 'g' + key;
+                return target[key];
+            }
+        });
+        var options = Object.create(new Proxy({}, {
+            has() { throw 2; },
+            get(target, key, receiver) {
+                if (receiver !== options) throw 3;
+                if (key === 'localeMatcher') events += 'm';
+                if (key === 'style') { events += 's'; return 'decimal'; }
+                if (key === 'minimumFractionDigits') {
+                    events += 'd';
+                    return {valueOf() { events += 'v'; return 2; }};
+                }
+                if (key === 'roundingMode') { events += 'r'; return 'floor'; }
+            }
+        }));
+        Reflect.get = function() { throw 4; };
+        Reflect.has = function() { throw 5; };
+        var fmt = Intl.NumberFormat(locales, options);
+        events === 'glengthh0g0h1h2g2msdrv' && fmt.format(2) === '𝟐.𝟎𝟎';
+    ",
+    );
+}
+
+/// A failed presence trap, invalid locale or revoked option proxy
+/// stops before the next read and preserves the original thrown value.
+#[test]
+fn intercepted_errors() {
+    expect_true(
+        r"
+        var sentinel = {}, events = '';
+        var locales = new Proxy(['en', 'bad_tag'], {
+            has(target, key) {
+                events += 'h' + key;
+                if (key === '1') throw sentinel;
+                return true;
+            }
+        });
+        var options = new Proxy({}, {get() { throw 1; }});
+        function check() {
+            try { Intl.NumberFormat(locales, options); return false; }
+            catch (e) { if (e !== sentinel || events !== 'h0h1') return false; }
+            try { Intl.NumberFormat(new Proxy(['en', 'bad_tag'], {}), options); return false; }
+            catch (e) { if (!(e instanceof RangeError)) return false; }
+            var p = Proxy.revocable({}, {get(target, key) {
+                events += key; p.revoke();
+            }});
+            events = '';
+            try { Intl.NumberFormat('en', p.proxy); return false; }
+            catch (e) { return e instanceof TypeError && events === 'localeMatcher'; }
+        }
+        check();
+    ",
+    );
+}
+
 /// A primitive option receiver is boxed only for observable getters.
 /// Mutations of the first getter's receiver reach subsequent getters.
 #[test]

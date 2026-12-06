@@ -5,8 +5,7 @@
 
 use core::pin::pin;
 
-use access::Get;
-use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use object_receiver::Receiver;
 use policy::{Budget, Fault, Resource};
@@ -54,17 +53,16 @@ impl Options {
         let Some(target) = &mut self.0 else {
             return Ok(Step::Ready(None));
         };
-        let found = pin!(target.lookup(host, budget, heap, name)).await?;
-        match found {
-            None | Some(Get::Value(Value::Undefined)) => Ok(Step::Ready(None)),
-            Some(Get::Value(value)) => pin!(convert(host, budget, heap, value, kind)).await,
-            Some(Get::Getter(callee)) => Ok(Step::Invoke(CallStep::Call {
-                callee,
-                receiver: target.value(),
-                args: Arguments::None,
-                resume: Resume(Next::Getter(kind)),
-            })),
+        let step = pin!(target.get(host, budget, heap, name)).await?;
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            return Ok(Step::Invoke(
+                step.map_resume(|()| Resume(Next::Getter(kind))),
+            ));
+        };
+        if matches!(value, Value::Undefined) {
+            return Ok(Step::Ready(None));
         }
+        pin!(convert(host, budget, heap, value, kind)).await
     }
 }
 
