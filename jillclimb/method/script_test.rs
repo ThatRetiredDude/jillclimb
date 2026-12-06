@@ -173,3 +173,45 @@ fn static_abrupt() {
     ",
     );
 }
+
+/// Static fields replace methods even when the method appears later in
+/// source. A failed initializer leaves earlier writes on an exposed class.
+#[test]
+fn static_publication() {
+    expect(
+        "
+        let saved, error;
+        try {
+            class C {
+                static x = 1;
+                static x() {}
+                static { saved = this; }
+                static y = missing;
+                static z = 3;
+                static self() { return C; }
+            }
+        } catch(e) { error = e.name; }
+        error === 'ReferenceError' && saved.self() === saved &&
+            saved.x === 1 && saved.y === undefined && saved.z === undefined
+    ",
+    );
+}
+
+/// A nested static initializer creates a guest frame at each level
+/// while the interpreter uses bounded native stack space.
+#[test]
+fn nested_static_fields() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = format!(
+                "let c = {} null {}; let n=0; while (c) {{ n++; c=c.next; }} n===128",
+                "class { static next = ".repeat(128),
+                "; }".repeat(128)
+            );
+            expect(&source);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
