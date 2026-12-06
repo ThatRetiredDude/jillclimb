@@ -6,6 +6,7 @@ use core::cmp::Ordering;
 use core::future::Future;
 use core::iter;
 use core::mem::size_of_val;
+use core::pin::pin;
 
 use bigint::{BigInt, Error};
 use policy::{Budget, Fault, Host, Resource};
@@ -91,13 +92,27 @@ impl<H: BigIntHost> BigInts<H> {
     }
 
     /// Interpret the 64 bits read from an unsigned or signed integer view.
-    pub async fn intern64(
+    pub fn intern64(
         &mut self,
         host: &H,
         budget: &mut Budget,
         bits: u64,
         signed: bool,
-    ) -> Result<BigIntId, Fault<H::Error>> {
+    ) -> impl Future<Output = Result<BigIntId, Fault<H::Error>>> {
+        self.intern64_with(host, budget, bits, signed, |_, id| Ok(id))
+    }
+
+    /// Stage a dependent result while the integer reservation is provisional.
+    /// The callback cannot suspend. It must keep its own writes unpublished
+    /// until this operation returns `Ok`, including when reusing an ID.
+    pub async fn intern64_with<T>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        bits: u64,
+        signed: bool,
+        stage: impl FnOnce(&mut Budget, BigIntId) -> Result<T, Fault<H::Error>>,
+    ) -> Result<T, Fault<H::Error>> {
         let negative = signed && bits >> 63 != 0;
         let magnitude = if negative { bits.wrapping_neg() } else { bits };
         let low = u32::try_from(magnitude & u64::from(u32::MAX)).map_err(|_| Fault::Overflow)?;
@@ -111,7 +126,7 @@ impl<H: BigIntHost> BigInts<H> {
             &[]
         };
         let value = BigInt::new(negative, limbs).ok_or(Fault::InvalidState)?;
-        self.intern(host, budget, value).await
+        pin!(self.intern_with(host, budget, value, stage)).await
     }
 
     /// Reserve a temporary output buffer. Only a completed, canonical
@@ -137,20 +152,34 @@ impl<H: BigIntHost> BigInts<H> {
             .map_err(Error::Interrupted)
     }
 
-    pub async fn intern(
+    pub fn intern(
         &mut self,
         host: &H,
         budget: &mut Budget,
         value: BigInt<'_>,
-    ) -> Result<BigIntId, Fault<H::Error>> {
+    ) -> impl Future<Output = Result<BigIntId, Fault<H::Error>>> {
+        self.intern_with(host, budget, value, |_, id| Ok(id))
+    }
+
+    async fn intern_with<T>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        value: BigInt<'_>,
+        stage: impl FnOnce(&mut Budget, BigIntId) -> Result<T, Fault<H::Error>>,
+    ) -> Result<T, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
-        if value.limbs().is_empty() {
-            return Ok(BigIntId::new(0));
-        }
-        if let Some(id) = self.find(self.last, value, &mut || {
-            budget.charge(host, Resource::Fuel, 1)
-        })? {
-            return Ok(id);
+        let existing = if value.limbs().is_empty() {
+            Some(BigIntId::new(0))
+        } else {
+            self.find(self.last, value, &mut || {
+                budget.charge(host, Resource::Fuel, 1)
+            })?
+        };
+        if let Some(id) = existing {
+            let result = stage(budget, id)?;
+            budget.check(host)?;
+            return Ok(result);
         }
 
         let last = self.last.checked_add(1).ok_or(Fault::Overflow)?;
@@ -181,12 +210,14 @@ impl<H: BigIntHost> BigInts<H> {
             *target.next().ok_or(Fault::Capacity)? = *source;
         }
         guard.check(host)?;
+        let result = stage(&mut guard, BigIntId::new(last))?;
+        guard.check(host)?;
         guard.release(Resource::MemoryBytes, old_bytes)?;
         self.words = Some(replacement);
         self.last = last;
         self.used = used;
         guard.keep();
-        Ok(BigIntId::new(last))
+        Ok(result)
     }
 
     /// Emit all nonzero integers in ID order, without exposing packed offsets.

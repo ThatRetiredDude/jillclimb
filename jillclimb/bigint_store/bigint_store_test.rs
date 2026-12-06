@@ -445,3 +445,63 @@ fn restore_failures() {
         retained(&table, &restored);
     }
 }
+
+/// The dependent write sees a provisional ID and full peak memory. On
+/// failure only work charges survive. Retrying produces the same identity.
+#[test]
+fn dependent_write() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (host, mut budget, mut table) = populated(&policy);
+        for (bits, id, peak) in [(0, 0, 8), (1, 1, 8), (u64::MAX, 2, 24)] {
+            let before = budget.used(Resource::Fuel);
+            let result: Result<(), _> =
+                finish(
+                    table.intern64_with(&host, &mut budget, bits, true, |budget, proposed| {
+                        assert_eq!(proposed.index(), id);
+                        assert_eq!(budget.used(Resource::MemoryBytes), peak);
+                        budget.charge(&host, Resource::Fuel, 7)?;
+                        Err(Fault::Host(fmt::Error))
+                    }),
+                );
+            assert_eq!(result, Err(Fault::Host(fmt::Error)));
+            assert!(budget.used(Resource::Fuel) >= before + 7);
+            retained(&table, &budget);
+            let value =
+                finish(
+                    table.intern64_with(&host, &mut budget, bits, true, |_, proposed| Ok(proposed)),
+                )
+                .unwrap();
+            assert_eq!(value.index(), id);
+            assert_eq!(table.bits64(value).unwrap(), bits);
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), 16);
+        assert_eq!(host.calls.get(), 3);
+    }
+}
+
+/// Cancellation inside staging must abort publication even if the writer
+/// has produced a result, including paths which reuse an existing handle.
+#[test]
+fn cancelled_stage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for bits in [0, 1, 2] {
+            let (host, mut budget, mut table) = populated(&policy);
+            let result = finish(
+                table.intern64_with(&host, &mut budget, bits, false, |_, id| {
+                    host.cancelled.set(true);
+                    Ok(id)
+                }),
+            );
+            assert_eq!(result, Err(Fault::Cancelled));
+            retained(&table, &budget);
+        }
+        let (host, mut budget, mut table) = populated(&policy);
+        host.failure.set(Some((1, Failure::Short)));
+        let result: Result<(), _> =
+            finish(table.intern64_with(&host, &mut budget, 2, false, |_, _| {
+                panic!("invalid buffer reached staging")
+            }));
+        assert_eq!(result, Err(Fault::Capacity));
+        retained(&table, &budget);
+    }
+}
