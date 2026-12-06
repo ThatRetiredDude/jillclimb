@@ -6,8 +6,8 @@ use core::pin::pin;
 
 use builtin::BuiltinHost;
 use bytecode::{
-    BinaryOp, Condition, Constant, ConstantId, FunctionId, Instruction, Program, Register, Text,
-    UnaryOp,
+    BinaryOp, Condition, Constant, ConstantId, FunctionId, Instruction, MethodKind, Program,
+    Register, Text, UnaryOp,
 };
 use call::ErrorKind;
 use cursor::Cursor;
@@ -16,6 +16,7 @@ use functions::{Closure, Invocation};
 use heap::{Heap, HeapHost};
 use intrinsic::{Intrinsic, WellKnownSymbol};
 use lexical::Bindings;
+use method::Definition;
 use operators::{binary, to_boolean, unary};
 use policy::Fault;
 use value::{PropertyKey, Value};
@@ -49,13 +50,18 @@ impl Action {
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::RegExp { .. }
             | Instruction::CopyDataProperties { .. }
-            | Instruction::DefineMethod { .. }
             | Instruction::ForInStart { .. }
             | Instruction::ForInNext { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
             Instruction::Closure { dst, function } => {
                 return Ok(Self::Heap(HeapAction::Closure(dst, function)));
             }
+            Instruction::DefineMethod {
+                object,
+                key,
+                function,
+                kind,
+            } => return Self::method(slots, object, key, function, kind),
             Instruction::Rest { dst, start } => {
                 return Ok(Self::Heap(HeapAction::Rest(dst, start)));
             }
@@ -201,6 +207,20 @@ impl Action {
 
         Ok(Self::Direct(step))
     }
+    fn method<E>(
+        slots: &[Value],
+        object: Register,
+        key: Register,
+        function: FunctionId,
+        kind: MethodKind,
+    ) -> Result<Self, Fault<E>> {
+        let Value::Object(object) = read(slots, object)? else {
+            return Err(Fault::InvalidState);
+        };
+        let key = property_key(read(slots, key)?)?;
+        let definition = Definition { object, key, kind };
+        Ok(Self::Heap(HeapAction::Method(function, definition)))
+    }
 }
 
 pub enum HeapAction {
@@ -213,6 +233,7 @@ pub enum HeapAction {
     This(Register),
     NewTarget(Register),
     Closure(Register, FunctionId),
+    Method(FunctionId, Definition),
     Rest(Register, u32),
     Arguments(Register, bool),
     IteratorKey(Register),
@@ -283,13 +304,18 @@ impl HeapAction {
                 } else {
                     None
                 };
-                let closure = Closure {
-                    code: context.code.ok_or(Fault::InvalidState)?,
-                    function,
-                    environment: bindings.scope,
-                };
+                let closure = capture(context, function)?;
                 let id = pin!(closure.create(host, budget, heap, meta, name)).await?;
                 Step::Write(dst, Value::Object(id))
+            }
+            Self::Method(function, definition) => {
+                let meta = program.function(function).ok_or(Fault::InvalidState)?;
+                let closure = capture(context, function)?;
+                if pin!(definition.install(host, budget, heap, closure, meta)).await? {
+                    Step::Next
+                } else {
+                    Step::Error(ErrorKind::Type)
+                }
             }
             Self::Rest(dst, start) => {
                 let id = pin!(functions::rest(host, budget, heap, args, start)).await?;
@@ -374,6 +400,24 @@ where
         Condition::Nullish => Ok(nullish),
         Condition::NotNullish => Ok(!nullish),
         _ => Err(Fault::Unsupported),
+    }
+}
+
+fn capture<E>(context: &Cursor, function: FunctionId) -> Result<Closure, Fault<E>> {
+    Ok(Closure {
+        code: context.code.ok_or(Fault::InvalidState)?,
+        function,
+        environment: context.current,
+    })
+}
+
+const fn property_key<E>(value: Value) -> Result<PropertyKey, Fault<E>> {
+    if let Value::String(id) = value {
+        Ok(PropertyKey::String(id))
+    } else if let Value::Symbol(id) = value {
+        Ok(PropertyKey::Symbol(id))
+    } else {
+        Err(Fault::InvalidState)
     }
 }
 
