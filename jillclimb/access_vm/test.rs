@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use access_vm::{define, get, new_array, new_object, resolve_key, set};
+use access_vm::{Action, new_array, new_object};
 use call::{BuiltinStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
@@ -35,6 +35,22 @@ fn realm() -> (Budget, Heap<Local>) {
     (budget, heap)
 }
 
+fn direct(
+    budget: &mut Budget,
+    heap: &mut Heap<Local>,
+    receiver: Value,
+    key: Value,
+    action: Action,
+) -> BuiltinStep {
+    let integers = bigint_store::BigInts::new();
+    complete(
+        ready(access_vm::begin(
+            &Local, budget, heap, &integers, receiver, key, action,
+        ))
+        .unwrap(),
+    )
+}
+
 fn result(step: BuiltinStep) -> Value {
     let BuiltinStep::Return(value) = step else {
         panic!("unexpected {step:?}")
@@ -48,43 +64,46 @@ fn result(step: BuiltinStep) -> Value {
 fn arrays() {
     let (mut budget, mut heap) = realm();
     let obj = result(ready(new_array(&Local, &mut budget, &mut heap)).unwrap());
-    let key = result(
-        ready(resolve_key(
-            &Local,
-            &mut budget,
-            &mut heap,
-            obj,
-            Value::Number(-0.0),
-        ))
-        .unwrap(),
-    );
+    let key = result(direct(
+        &mut budget,
+        &mut heap,
+        obj,
+        Value::Number(-0.0),
+        Action::ResolveKey,
+    ));
     let Value::String(id) = key else { panic!() };
     assert_eq!(heap.string(id).unwrap(), [0x30]);
     let value = Value::Boolean(true);
     assert_eq!(
-        result(ready(define(&Local, &mut budget, &mut heap, obj, key, value)).unwrap()),
+        result(direct(
+            &mut budget,
+            &mut heap,
+            obj,
+            key,
+            Action::Define(value)
+        )),
         value
     );
     let length = Value::String(heap.intern_str(&Local, &mut budget, "length").unwrap());
     assert_eq!(
-        ready(set(
-            &Local,
+        direct(
             &mut budget,
             &mut heap,
             obj,
             length,
-            Value::Number(-1.0),
-            false
-        ))
-        .unwrap(),
+            Action::Set {
+                value: Value::Number(-1.0),
+                strict: false
+            }
+        ),
         BuiltinStep::Error(ErrorKind::Range)
     );
     assert_eq!(
-        result(ready(get(&Local, &mut budget, &mut heap, obj, length)).unwrap()),
+        result(direct(&mut budget, &mut heap, obj, length, Action::Get)),
         Value::Number(1.0)
     );
     assert_eq!(
-        result(ready(get(&Local, &mut budget, &mut heap, obj, key)).unwrap()),
+        result(direct(&mut budget, &mut heap, obj, key, Action::Get)),
         value
     );
 }
@@ -121,20 +140,32 @@ fn strict_and_literal() {
         (false, BuiltinStep::Return(val)),
     ] {
         assert_eq!(
-            ready(set(&Local, &mut budget, &mut heap, obj, key, val, strict)).unwrap(),
+            direct(
+                &mut budget,
+                &mut heap,
+                obj,
+                key,
+                Action::Set { value: val, strict }
+            ),
             expected
         );
         assert_eq!(
-            result(ready(get(&Local, &mut budget, &mut heap, obj, key)).unwrap()),
+            result(direct(&mut budget, &mut heap, obj, key, Action::Get)),
             Value::Null
         );
     }
     assert_eq!(
-        result(ready(define(&Local, &mut budget, &mut heap, obj, key, val)).unwrap()),
+        result(direct(
+            &mut budget,
+            &mut heap,
+            obj,
+            key,
+            Action::Define(val)
+        )),
         val
     );
     assert_eq!(
-        result(ready(get(&Local, &mut budget, &mut heap, obj, key)).unwrap()),
+        result(direct(&mut budget, &mut heap, obj, key, Action::Get)),
         val
     );
 }
@@ -147,51 +178,63 @@ fn primitive_references() {
     let obj = result(ready(new_object(&Local, &mut budget, &mut heap)).unwrap());
     for base in [Value::Null, Value::Undefined] {
         assert_eq!(
-            ready(resolve_key(&Local, &mut budget, &mut heap, base, obj)).unwrap(),
-            BuiltinStep::Error(ErrorKind::Type)
-        );
-        assert_eq!(
-            ready(get(&Local, &mut budget, &mut heap, base, obj)).unwrap(),
-            BuiltinStep::Error(ErrorKind::Type)
-        );
-        assert_eq!(
-            ready(set(
-                &Local,
+            direct(
                 &mut budget,
                 &mut heap,
                 base,
                 obj,
-                Value::Null,
-                false
-            ))
-            .unwrap(),
+                Action::Delete { strict: false }
+            ),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert_eq!(
+            direct(&mut budget, &mut heap, base, obj, Action::Get),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert_eq!(
+            direct(
+                &mut budget,
+                &mut heap,
+                base,
+                obj,
+                Action::Set {
+                    value: Value::Null,
+                    strict: false
+                }
+            ),
             BuiltinStep::Error(ErrorKind::Type)
         );
     }
     let text = Value::String(heap.intern(&Local, &mut budget, &[0xd800]).unwrap());
     let key = Value::Number(0.0);
     assert_eq!(
-        result(ready(get(&Local, &mut budget, &mut heap, text, key)).unwrap()),
+        result(direct(&mut budget, &mut heap, text, key, Action::Get)),
         text
     );
     let proto = Value::Object(heap.intrinsic(Intrinsic::NumberPrototype).unwrap());
-    result(ready(define(&Local, &mut budget, &mut heap, proto, key, text)).unwrap());
+    result(direct(
+        &mut budget,
+        &mut heap,
+        proto,
+        key,
+        Action::Define(text),
+    ));
     let receiver = Value::Number(2.0);
     assert_eq!(
-        result(ready(get(&Local, &mut budget, &mut heap, receiver, key)).unwrap()),
+        result(direct(&mut budget, &mut heap, receiver, key, Action::Get)),
         text
     );
     assert_eq!(
-        ready(set(
-            &Local,
+        direct(
             &mut budget,
             &mut heap,
             receiver,
             key,
-            Value::Null,
-            true
-        ))
-        .unwrap(),
+            Action::Set {
+                value: Value::Null,
+                strict: true
+            }
+        ),
         BuiltinStep::Error(ErrorKind::Type)
     );
 }
@@ -207,7 +250,7 @@ fn complete(step: call::CallStep<access_vm::Resume>) -> BuiltinStep {
 /// hint, may install the property, and may produce a symbol as its key.
 #[test]
 fn callbacks() {
-    use access_vm::{Action, begin, resume};
+    use access_vm::{begin, resume};
     use bigint_store::BigInts;
     use call::CallStep;
     use policy::{Fault, Limit, Resource};
@@ -410,7 +453,7 @@ fn callbacks() {
 /// range. Numeric reads of missing properties leave no temporary string.
 #[test]
 fn integer_keys() {
-    use access_vm::{Action, begin};
+    use access_vm::begin;
     use bigint_store::BigInts;
 
     let (mut budget, mut heap) = realm();
@@ -456,16 +499,13 @@ fn integer_keys() {
         BuiltinStep::Return(Value::String(name))
     );
     assert_eq!(
-        result(
-            ready(get(
-                &Local,
-                &mut budget,
-                &mut heap,
-                object,
-                Value::Number(1234.0)
-            ))
-            .unwrap()
-        ),
+        result(direct(
+            &mut budget,
+            &mut heap,
+            object,
+            Value::Number(1234.0),
+            Action::Get
+        )),
         Value::Undefined
     );
     assert!(
@@ -479,7 +519,6 @@ fn integer_keys() {
 /// leave no newly interned key in the realm.
 #[test]
 fn interrupted_inline_key() {
-    use access_vm::Action;
     use bigint_store::BigInts;
     use policy::{Fault, Limit, Resource};
 
@@ -549,7 +588,7 @@ fn interrupted_inline_key() {
 /// original object, and a pre-existing read-only length prevents both calls.
 #[test]
 fn observable_length_assignment() {
-    use access_vm::{Action, resolved, resume_resolved};
+    use access_vm::{resolved, resume_resolved};
     use call::CallStep;
     use property::{Change, Partial};
     let mut budget = Budget::new(&Policy::default());
@@ -661,7 +700,7 @@ fn observable_length_assignment() {
 /// writable inherited data property is assigned on the receiver only.
 #[test]
 fn distinct_base_and_receiver() {
-    use access_vm::{Action, begin};
+    use access_vm::begin;
     use bigint_store::BigInts;
 
     let (mut budget, mut heap) = realm();
@@ -718,7 +757,7 @@ fn distinct_base_and_receiver() {
 /// a distinct base. Without a setter it cannot receive a data property.
 #[test]
 fn nullish_super_receiver() {
-    use access_vm::{Action, begin, resume};
+    use access_vm::{begin, resume};
     use bigint_store::BigInts;
     use call::CallStep;
 

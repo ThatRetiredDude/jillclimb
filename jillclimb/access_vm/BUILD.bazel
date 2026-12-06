@@ -12,11 +12,14 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/length",
         "//jillclimb/policy",
         "//jillclimb/primitive",
         "//jillclimb/property",
         "//jillclimb/property_definition",
+        "//jillclimb/proxy_trap",
         "//jillclimb/to_object",
+        "//jillclimb/typed_index",
         "//jillclimb/value",
     ],
 )
@@ -25,6 +28,24 @@ host_test(
     name = "access_vm_test",
     size = "small",
     src = "test.rs",
+    deps = [
+        ":access_vm",
+        "//jillclimb/bigint_store",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "intercepted_test",
+    size = "small",
+    src = "intercepted_test.rs",
     deps = [
         ":access_vm",
         "//jillclimb/bigint_store",

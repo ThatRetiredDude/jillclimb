@@ -4,16 +4,18 @@
 
 use core::pin::pin;
 
-use access::{Get, Set};
+use access::{Get, Selection, Set};
 use bigint_store::{BigIntHost, BigInts};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::Intrinsic;
+use intrinsic::{Intrinsic, ReflectMethod};
+use length::Length;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
-use property::Descriptor;
+use property::{Descriptor, Partial};
 use to_object::to_object_in;
+use typed_index::Index;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -54,11 +56,24 @@ enum Phase {
     Key(Reference, primitive::Resume),
     Getter,
     Setter(Value),
+    Checked {
+        value: Option<Value>,
+        strict: bool,
+    },
     Define {
         value: Value,
         strict: bool,
         next: property_definition::Resume,
     },
+}
+
+/// Whether a key staged in a heap batch escapes through a guest call
+/// or must be published atomically with an own data property.
+enum Decision {
+    Step(CallStep<Resume>),
+    Publish(CallStep<Resume>),
+    Write(ObjectId, Partial, Value, bool),
+    Delete(ObjectId, bool),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -165,8 +180,26 @@ impl Reference {
         H: HeapHost,
     {
         if matches!(self.action, Action::Get | Action::GetFrom(_)) {
-            let got = pin!(access::named_v(host, budget, heap, self.base(), name)).await?;
-            return Ok(getter(self.receiver, got));
+            let selection = pin!(access::select_named_v(
+                host,
+                budget,
+                heap,
+                self.base(),
+                name
+            ))
+            .await?
+            .ok_or(Fault::InvalidState)?;
+            match selection {
+                Selection::Absent => {
+                    return Ok(getter(self.receiver, Get::Value(Value::Undefined)));
+                }
+                Selection::Own(desc) => {
+                    return Ok(getter(self.receiver, Get::from_descriptor(desc)));
+                }
+                Selection::Indexed(owner, index) => return self.indexed(heap, owner, index),
+                // The trap must see a real string, even for a numeric spelling.
+                Selection::Proxy(_) => {}
+            }
         }
         if let Some(id) = heap.find(host, budget, name)? {
             return pin!(resolved(
@@ -212,89 +245,208 @@ impl Reference {
         let mut batch = heap.batch();
         let name = intern(budget, &mut batch)?;
         let key = PropertyKey::String(name);
-        let (value, strict, decision) = match self.action {
-            Action::ResolveKey => {
-                budget.check(host)?;
-                batch.commit();
-                return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(name))));
-            }
-            Action::Get | Action::GetFrom(_) => {
-                let target = to_object_in(host, budget, &mut batch, self.base())?
-                    .ok_or(Fault::InvalidState)?;
-                let got = access::get(host, budget, &batch, target, key)?;
-                budget.check(host)?;
-                return Ok(getter(self.receiver, Some(got)));
-            }
-            Action::Delete { strict } => {
-                let target = to_object_in(host, budget, &mut batch, self.receiver)?
-                    .ok_or(Fault::InvalidState)?;
-                let own = batch.own(host, budget, target, key)?;
-                budget.check(host)?;
-                let deleted = if let Some(desc) = own {
-                    // The key of a configurable own property already
-                    // exists in the published heap. Release the scratch
-                    // name before changing that property.
-                    if desc.configurable && matches!(self.receiver, Value::Object(_)) {
-                        drop(batch);
-                        heap.delete(host, budget, target, key)?
-                    } else {
-                        desc.configurable
-                    }
-                } else {
-                    true
-                };
-                return Ok(assigned(deleted, Value::Boolean(deleted), strict));
-            }
-            Action::Set { value, strict } | Action::SetFrom { value, strict, .. } => {
-                let target = to_object_in(host, budget, &mut batch, self.base())?
-                    .ok_or(Fault::InvalidState)?;
-                let decision =
-                    access::prepare_set(host, budget, &batch, target, key, value, self.receiver)?;
-                (value, strict, decision)
-            }
-            Action::Define(value) => {
-                let Value::Object(object) = self.receiver else {
-                    return Err(Fault::InvalidState);
-                };
-                let written = batch.commit_define(
-                    host,
-                    budget,
-                    object,
-                    key,
-                    Descriptor::data(value).into(),
-                )?;
-                return Ok(assigned(written, value, true));
-            }
-        };
+        let decision = pin!(self.prepare(host, budget, &mut batch, key)).await?;
         budget.check(host)?;
-        Ok(match decision {
-            Set::Reject => assigned(false, value, strict),
-            Set::Setter(callee) => setter(callee, self.receiver, value),
-            Set::Define {
-                object, descriptor, ..
-            } => {
+        let step = match decision {
+            Decision::Step(step) => step,
+            Decision::Publish(step) => {
+                batch.commit();
+                step
+            }
+            Decision::Write(object, descriptor, value, strict) => {
                 let written = batch.commit_define(host, budget, object, key, descriptor)?;
                 assigned(written, value, strict)
             }
-        })
+            Decision::Delete(object, strict) => {
+                // A configurable property already has a published, interned
+                // key. Release the scratch name before changing that property.
+                let own = batch.own(host, budget, object, key)?;
+                budget.check(host)?;
+                let deleted = match own {
+                    None => true,
+                    Some(desc) if desc.configurable => {
+                        drop(batch);
+                        heap.delete(host, budget, object, key)?
+                    }
+                    Some(_) => false,
+                };
+                assigned(deleted, Value::Boolean(deleted), strict)
+            }
+        };
+        Ok(step)
     }
 
-    async fn immediate<H>(
+    async fn prepare<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        key: Value,
-    ) -> Result<BuiltinStep, Fault<H::Error>>
+        key: PropertyKey,
+    ) -> Result<Decision, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        // TODO(anp) retire the direct-only helpers when their callers can
-        // suspend for a guest call and supply a realm integer store.
-        let CallStep::Complete(done) = pin!(self.primitive(host, budget, heap, key)).await? else {
-            return Err(Fault::Unsupported);
+        let name = match key {
+            PropertyKey::String(id) => Value::String(id),
+            PropertyKey::Symbol(id) => Value::Symbol(id),
         };
-        Ok(done)
+        heap.check_value(name)?;
+        if matches!(self.action, Action::ResolveKey) {
+            return Ok(Decision::Publish(CallStep::Complete(BuiltinStep::Return(
+                name,
+            ))));
+        }
+        heap.check_value(self.receiver)?;
+        if let Action::Delete { strict } = self.action {
+            // Deletion never consults a prototype.
+            if let Value::Object(id) = self.receiver {
+                if matches!(heap.kind(id)?, ObjectKind::Proxy { .. }) {
+                    return self.intercept(heap, id, name);
+                }
+                return Ok(Decision::Delete(id, strict));
+            }
+            pin!(heap.reserve(host, budget, 1, 0)).await?;
+            let mut batch = heap.batch();
+            let id = to_object_in(host, budget, &mut batch, self.receiver)?
+                .ok_or(Fault::InvalidState)?;
+            let deleted = batch.delete(host, budget, id, key)?;
+            return Ok(Decision::Step(assigned(
+                deleted,
+                Value::Boolean(deleted),
+                strict,
+            )));
+        }
+        if let Action::Define(value) = self.action {
+            let Value::Object(id) = self.receiver else {
+                return Err(Fault::InvalidState);
+            };
+            return Ok(Decision::Write(
+                id,
+                Descriptor::data(value).into(),
+                value,
+                true,
+            ));
+        }
+        // A primitive wrapper is dropped before any key can be published.
+        let selection = pin!(access::select_v(host, budget, heap, self.base(), key))
+            .await?
+            .ok_or(Fault::InvalidState)?;
+        let own = match selection {
+            Selection::Proxy(owner) => return self.intercept(heap, owner, name),
+            Selection::Indexed(owner, index) => {
+                if index == Index::Invalid
+                    && self.receiver == Value::Object(owner)
+                    && matches!(self.action, Action::Set { .. } | Action::SetFrom { .. })
+                {
+                    // Direct typed writes convert the value even for invalid indices.
+                    return self.intercept(heap, owner, name);
+                }
+                return Ok(Decision::Step(self.indexed(heap, owner, index)?));
+            }
+            Selection::Own(desc) => Some(desc),
+            Selection::Absent => None,
+        };
+        let (Action::Set { value, strict } | Action::SetFrom { value, strict, .. }) = self.action
+        else {
+            let got = own.map_or(Get::Value(Value::Undefined), Get::from_descriptor);
+            return Ok(Decision::Step(getter(self.receiver, got)));
+        };
+        if let Action::SetFrom { base, .. } = self.action
+            && let Value::Object(id) = self.receiver
+            && matches!(
+                heap.kind(id)?,
+                ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
+            )
+        {
+            // The original base controls setters and writability. An exotic
+            // receiver controls its own descriptor and the final definition.
+            return self.intercept(heap, base, name);
+        }
+        let write = access::prepare_descriptor(host, budget, heap, own, key, value, self.receiver)?;
+        Ok(match write {
+            Set::Reject => Decision::Step(assigned(false, value, strict)),
+            Set::Setter(callee) => Decision::Step(setter(callee, self.receiver, value)),
+            Set::Define {
+                object, descriptor, ..
+            } => Decision::Write(object, descriptor, value, strict),
+        })
+    }
+
+    fn indexed<H>(
+        self,
+        heap: &Heap<H>,
+        owner: ObjectId,
+        index: Index,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Index::At(i) = index else {
+            let result = match self.action {
+                Action::Get | Action::GetFrom(_) => Value::Undefined,
+                Action::Set { value, .. } | Action::SetFrom { value, .. } => value,
+                Action::ResolveKey | Action::Delete { .. } | Action::Define(_) => {
+                    return Err(Fault::InvalidState);
+                }
+            };
+            return Ok(CallStep::Complete(BuiltinStep::Return(result)));
+        };
+        // Bounds depend on the current buffer. Forward an exact numeric
+        // index so an inherited element needs no retained string allocation.
+        let index = Value::Number(Length::new(i).ok_or(Fault::InvalidState)?.number());
+        self.reflect(heap, owner, index)
+    }
+
+    fn intercept<H>(
+        self,
+        heap: &Heap<H>,
+        owner: ObjectId,
+        name: Value,
+    ) -> Result<Decision, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if matches!(heap.kind(owner)?, ObjectKind::Proxy { slots: None, .. }) {
+            return Ok(Decision::Step(CallStep::Complete(TYPE_ERROR)));
+        }
+        Ok(Decision::Publish(self.reflect(heap, owner, name)?))
+    }
+
+    fn reflect<H>(
+        self,
+        heap: &Heap<H>,
+        owner: ObjectId,
+        name: Value,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let target = Value::Object(owner);
+        let (method, args, phase) = match self.action {
+            Action::Get | Action::GetFrom(_) => (
+                ReflectMethod::Get,
+                Arguments::Three([target, name, self.receiver]),
+                Phase::Getter,
+            ),
+            Action::Set { value, strict } | Action::SetFrom { value, strict, .. } => (
+                ReflectMethod::Set,
+                Arguments::Four([target, name, value, self.receiver]),
+                Phase::Checked {
+                    value: Some(value),
+                    strict,
+                },
+            ),
+            Action::Delete { strict } => (
+                ReflectMethod::DeleteProperty,
+                Arguments::Two([target, name]),
+                Phase::Checked {
+                    value: None,
+                    strict,
+                },
+            ),
+            Action::ResolveKey | Action::Define(_) => return Err(Fault::InvalidState),
+        };
+        proxy_trap::reflect(heap, method, args, Resume(phase))
     }
 }
 
@@ -362,6 +514,15 @@ where
     let value = match resume.0 {
         Phase::Getter => value,
         Phase::Setter(assigned) => assigned,
+        Phase::Checked {
+            value: original,
+            strict,
+        } => {
+            let Value::Boolean(written) = value else {
+                return Err(Fault::InvalidState);
+            };
+            return Ok(assigned(written, original.unwrap_or(value), strict));
+        }
         Phase::Define {
             value: assigned,
             strict,
@@ -382,11 +543,10 @@ where
     Ok(CallStep::Complete(BuiltinStep::Return(value)))
 }
 
-const fn getter(receiver: Value, result: Option<Get>) -> CallStep<Resume> {
+const fn getter(receiver: Value, result: Get) -> CallStep<Resume> {
     match result {
-        None => CallStep::Complete(TYPE_ERROR),
-        Some(Get::Value(value)) => CallStep::Complete(BuiltinStep::Return(value)),
-        Some(Get::Getter(callee)) => CallStep::Call {
+        Get::Value(value) => CallStep::Complete(BuiltinStep::Return(value)),
+        Get::Getter(callee) => CallStep::Call {
             callee,
             receiver,
             args: Arguments::None,
@@ -422,57 +582,15 @@ where
     if reference.invalid() {
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
-    let (object, update, value, strict) = match action {
-        Action::ResolveKey => {
-            let value = match key {
-                PropertyKey::String(id) => Value::String(id),
-                PropertyKey::Symbol(id) => Value::Symbol(id),
-            };
-            heap.check_value(value)?;
-            return Ok(CallStep::Complete(BuiltinStep::Return(value)));
-        }
-        Action::Get | Action::GetFrom(_) => {
-            heap.check_value(receiver)?;
-            let got = pin!(access::get_v(host, budget, heap, reference.base(), key)).await?;
-            return Ok(getter(receiver, got));
-        }
-        Action::Delete { strict } => {
-            let deleted = if let Value::Object(id) = receiver {
-                heap.delete(host, budget, id, key)?
-            } else {
-                pin!(heap.reserve(host, budget, 1, 0)).await?;
-                let mut batch = heap.batch();
-                let target =
-                    to_object_in(host, budget, &mut batch, receiver)?.ok_or(Fault::InvalidState)?;
-                batch.delete(host, budget, target, key)?
-            };
+    let decision = pin!(reference.prepare(host, budget, heap, key)).await?;
+    budget.check(host)?;
+    let (object, update, value, strict) = match decision {
+        Decision::Step(step) | Decision::Publish(step) => return Ok(step),
+        Decision::Delete(id, strict) => {
+            let deleted = heap.delete(host, budget, id, key)?;
             return Ok(assigned(deleted, Value::Boolean(deleted), strict));
         }
-        Action::Set { value, strict } | Action::SetFrom { value, strict, .. } => {
-            let decision = if let Action::SetFrom { base, .. } = action {
-                heap.check_value(receiver)?;
-                access::prepare_set(host, budget, heap, base, key, value, receiver)?
-            } else {
-                pin!(access::prepare_set_v(
-                    host, budget, heap, receiver, key, value
-                ))
-                .await?
-                .ok_or(Fault::InvalidState)?
-            };
-            match decision {
-                Set::Reject => return Ok(assigned(false, value, strict)),
-                Set::Setter(callee) => return Ok(setter(callee, receiver, value)),
-                Set::Define {
-                    object, descriptor, ..
-                } => (object, descriptor, value, strict),
-            }
-        }
-        Action::Define(value) => {
-            let Value::Object(object) = receiver else {
-                return Err(Fault::InvalidState);
-            };
-            (object, Descriptor::data(value).into(), value, true)
-        }
+        Decision::Write(object, update, value, strict) => (object, update, value, strict),
     };
     let step = pin!(property_definition::partial(
         host, budget, heap, object, key, update
@@ -507,93 +625,6 @@ const fn assigned(written: bool, value: Value, strict: bool) -> CallStep<Resume>
     } else {
         BuiltinStep::Return(value)
     })
-}
-
-pub async fn resolve_key<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    receiver: Value,
-    key: Value,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    budget.check(host)?;
-    if matches!(receiver, Value::Undefined | Value::Null) {
-        return Ok(TYPE_ERROR);
-    }
-    pin!(
-        Reference {
-            receiver,
-            action: Action::ResolveKey
-        }
-        .immediate(host, budget, heap, key)
-    )
-    .await
-}
-
-pub async fn get<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    receiver: Value,
-    key: Value,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    pin!(
-        Reference {
-            receiver,
-            action: Action::Get
-        }
-        .immediate(host, budget, heap, key)
-    )
-    .await
-}
-
-pub async fn set<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    receiver: Value,
-    key: Value,
-    value: Value,
-    strict: bool,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    pin!(
-        Reference {
-            receiver,
-            action: Action::Set { value, strict }
-        }
-        .immediate(host, budget, heap, key)
-    )
-    .await
-}
-
-pub async fn define<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    receiver: Value,
-    key: Value,
-    value: Value,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    pin!(
-        Reference {
-            receiver,
-            action: Action::Define(value)
-        }
-        .immediate(host, budget, heap, key)
-    )
-    .await
 }
 
 pub async fn new_object<H>(
