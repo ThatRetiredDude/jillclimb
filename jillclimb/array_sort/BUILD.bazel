@@ -5,10 +5,10 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
-        "//jillclimb/access",
         "//jillclimb/array_compare",
         "//jillclimb/array_length",
         "//jillclimb/array_like",
+        "//jillclimb/array_read",
         "//jillclimb/array_write",
         "//jillclimb/bigint_store",
         "//jillclimb/call",
@@ -36,5 +36,15 @@ host_test(
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "public_test",
+    size = "small",
+    src = "public.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
     ],
 )
