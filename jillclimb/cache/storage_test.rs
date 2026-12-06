@@ -451,3 +451,51 @@ fn small_stack() {
         .join()
         .unwrap();
 }
+
+/// Both generic entry points are Send. Abandoning them on another worker
+/// before the first poll cannot consume input, allocate or spend budget.
+#[test]
+fn unpolled_imports() {
+    fn abandon(future: impl Future + Send) {
+        thread::scope(|scope| {
+            scope.spawn(move || drop(future));
+        });
+    }
+
+    fn check(
+        host: &impl CodeHost,
+        policy: &Policy,
+        budget: &mut Budget,
+        reader: &mut impl CacheReader,
+    ) {
+        let options = CompileOptions::default();
+        abandon(import_cache(host, SOURCE, options, policy, reader));
+        abandon(import_with_budget(host, budget, SOURCE, options, reader));
+    }
+
+    let original = program();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut reader = Reader {
+            source: export_cache(&original),
+            host: &host,
+            reads: 0,
+            stop: usize::MAX,
+            cancel: false,
+        };
+        check(&host, &policy, &mut budget, &mut reader);
+        assert_eq!(reader.reads, 0);
+        assert_eq!(host.calls.load(Ordering::Relaxed), 0);
+        for resource in [
+            Resource::SourceBytes,
+            Resource::ImportBytes,
+            Resource::BytecodeBytes,
+            Resource::VerifyWork,
+        ] {
+            assert_eq!(budget.used(resource), 0);
+        }
+        host.check_cleanup(&budget);
+        retry(&host, &mut budget, &original);
+    }
+}
