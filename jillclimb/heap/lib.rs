@@ -8,7 +8,7 @@ use core::ops::{Deref, DerefMut};
 use heap_record::Record;
 use intrinsic::{Builtin, Intrinsic, Role, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
-use property::{Descriptor, Kind, Partial, array_index};
+use property::{Change, Descriptor, Kind, Partial, array_index};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, PropertyKey, StringId, SymbolId, Value};
 
@@ -700,6 +700,11 @@ impl<H: HeapHost> Heap<H> {
         self.writable(offset(id.index())?)?;
         let mut object = self.object(id)?;
         let current = self.locate(host, budget, object, key)?;
+        if matches!(object.kind, ObjectKind::Array { .. })
+            && matches!(current, Some(Located { index: None, .. }))
+        {
+            return self.define_length(host, budget, id, object, descriptor);
+        }
         self.check_descriptor(descriptor.complete())?;
         let Some(updated) =
             descriptor.apply(current.map(|p| p.descriptor), object.extensible, |a, b| {
@@ -708,25 +713,9 @@ impl<H: HeapHost> Heap<H> {
         else {
             return Ok(false);
         };
-        if let Some(Located {
-            index,
-            descriptor: old,
-        }) = current
-        {
-            if let Some(index) = index {
+        if let Some(current) = current {
+            if let Some(index) = current.index {
                 self.property_mut(id, index)?.descriptor = Some(updated);
-            } else if let ObjectKind::Array { length, .. } = object.kind {
-                // TODO(anp) apply ArraySetLength after the caller's numeric conversion.
-                let Kind::Data { value: old, .. } = old.kind else {
-                    return Err(Fault::InvalidState);
-                };
-                let Kind::Data { value, writable } = updated.kind else {
-                    return Err(Fault::InvalidState);
-                };
-                if !old.same_value_zero(value) {
-                    return Err(Fault::Unsupported);
-                }
-                self.set_kind(id, ObjectKind::Array { length, writable })?;
             }
             return Ok(true);
         }
@@ -759,6 +748,105 @@ impl<H: HeapHost> Heap<H> {
         obj.0 = Entry::Object(object);
         self.cursor.slots = next;
         Ok(true)
+    }
+
+    /// The VM must already have performed both observable numeric
+    /// conversions and thrown any required guest `RangeError`.
+    fn define_length(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        object: Object,
+        mut descriptor: Partial,
+    ) -> Result<bool, Fault<H::Error>> {
+        let ObjectKind::Array {
+            length: old,
+            writable,
+        } = object.kind
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let mut length = old;
+        if let Change::Data {
+            value: Some(value), ..
+        } = &mut descriptor.change
+        {
+            let Value::Number(number) = *value else {
+                return Err(Fault::Unsupported);
+            };
+            length = length::array_length(number).ok_or(Fault::InvalidState)?;
+            // Canonicalize -0 before comparing an immutable length.
+            *value = Value::Number(f64::from(length));
+        }
+        let current = length_descriptor(old, writable);
+        let Some(updated) =
+            descriptor.apply(Some(current), object.extensible, |a, b| Ok(a.same_value(b)))?
+        else {
+            return Ok(false);
+        };
+        let Kind::Data { writable, .. } = updated.kind else {
+            return Err(Fault::InvalidState);
+        };
+        if length < old {
+            return self.truncate(host, budget, id, length, writable);
+        }
+        self.set_kind(id, ObjectKind::Array { length, writable })?;
+        Ok(true)
+    }
+
+    /// `ArraySetLength` deletes indices in descending order. An ordinary
+    /// array cannot observe intermediate deletion steps. Find the highest
+    /// blocker first, then delete all indices above it without visiting holes.
+    fn truncate(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        requested: u32,
+        writable: bool,
+    ) -> Result<bool, Fault<H::Error>> {
+        let units: &[u16] = self.units.as_ref().map_or(&[], AsRef::as_ref);
+        let units = units.get(..self.cursor.units).ok_or(Fault::Capacity)?;
+        let slots = self.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slots = slots.get_mut(..self.cursor.slots).ok_or(Fault::Capacity)?;
+        let start = offset(id.index())?;
+        let Entry::Object(mut object) = slots.get(start).ok_or(Fault::InvalidState)?.0 else {
+            return Err(Fault::InvalidState);
+        };
+        let mut length = requested;
+        let mut next = object.last;
+        while let Some(index) = next {
+            budget.charge(host, Resource::Fuel, 2)?;
+            let Entry::Property(p) = slots.get(offset(index)?).ok_or(Fault::InvalidState)?.0 else {
+                return Err(Fault::InvalidState);
+            };
+            next = p.previous_for(id, index)?;
+            if let Some(n) = p.array_index(slots, units)?
+                && n >= length
+                && p.descriptor.is_some_and(|d| !d.configurable)
+            {
+                length = n.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+        }
+        budget.check(host)?;
+        // Preflight checked and charged both passes through this same view.
+        // No keys or links change and no effects intervene during commit.
+        let mut next = object.last;
+        while let Some(index) = next {
+            let pos = offset(index)?;
+            let Entry::Property(mut p) = slots.get(pos).ok_or(Fault::InvalidState)?.0 else {
+                return Err(Fault::InvalidState);
+            };
+            next = p.previous;
+            if p.array_index(slots, units)?.is_some_and(|n| n >= length) {
+                p.descriptor = None;
+                slots.get_mut(pos).ok_or(Fault::InvalidState)?.0 = Entry::Property(p);
+            }
+        }
+        object.kind = ObjectKind::Array { length, writable };
+        slots.get_mut(start).ok_or(Fault::InvalidState)?.0 = Entry::Object(object);
+        Ok(length == requested)
     }
 
     fn check_descriptor(&self, descriptor: Descriptor) -> Result<(), Fault<H::Error>> {
@@ -1776,6 +1864,18 @@ impl<H: HeapHost> Heap<H> {
 }
 
 impl Property {
+    fn array_index<E>(&self, slots: &[HeapSlot], units: &[u16]) -> Result<Option<u32>, Fault<E>> {
+        let PropertyKey::String(id) = self.key else {
+            return Ok(None);
+        };
+        let strings = Strings {
+            slots,
+            units,
+            last: None,
+        };
+        Ok(array_index(strings.get(id).ok_or(Fault::InvalidState)?))
+    }
+
     /// All records follow their owner in storage and point strictly backward.
     fn previous_for<E>(&self, owner: ObjectId, index: u32) -> Result<Option<u32>, Fault<E>> {
         if self.owner != owner
