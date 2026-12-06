@@ -14,6 +14,7 @@ pub enum Available {
     English,
     Number,
     Plural,
+    Display,
 }
 
 impl Available {
@@ -34,6 +35,7 @@ impl Available {
             Self::English => language == [0x65, 0x6e],
             Self::Number => number_locale::Locale::lookup(language).is_some(),
             Self::Plural => plural_rules::Locale::lookup(language).is_some(),
+            Self::Display => display_style::Locale::parse(language).is_some(),
         }
     }
 }

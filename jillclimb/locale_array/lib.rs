@@ -46,10 +46,14 @@ impl Service {
             Available::Plural
         } else if matches!(
             builtin,
+            Builtin::DisplayNames(DisplayNamesMethod::SupportedLocalesOf)
+        ) {
+            Available::Display
+        } else if matches!(
+            builtin,
             Builtin::Intl(IntlMethod::SupportedLocalesOf)
                 | Builtin::DateTimeFormat(DateTimeFormatMethod::SupportedLocalesOf)
                 | Builtin::Collator(CollatorMethod::SupportedLocalesOf)
-                | Builtin::DisplayNames(DisplayNamesMethod::SupportedLocalesOf)
                 | Builtin::DurationFormat(DurationFormatMethod::SupportedLocalesOf)
                 | Builtin::RelativeTimeFormat(RelativeTimeFormatMethod::SupportedLocalesOf)
         ) {

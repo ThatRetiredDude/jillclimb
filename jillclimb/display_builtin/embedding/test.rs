@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::thread;
+
 use host::{Local, run};
 use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Policy, Realm, Resource, Value, compile,
@@ -126,6 +128,9 @@ fn restored_names() {
         var cal = names('calendar'), script = names('script');
         var field = names('dateTimeField', 'narrow');
         var saved = { field: field, lang: lang, of: reg.of };
+        var ar = new Intl.DisplayNames('ar-EG', { type: 'currency', fallback: 'none' });
+        var es = new Intl.DisplayNames('es-419', { type: 'region', style: 'short' });
+        var fr = new Intl.DisplayNames('fr', { type: 'language', languageDisplay: 'standard' });
     ",
     );
     let later = compile_script(
@@ -134,7 +139,11 @@ fn restored_names() {
         lang.resolvedOptions().locale === 'en' && lang.of('iw') === 'Hebrew' &&
         reg.of(419) === 'Latin America' && reg.of('Qx') === 'QX' &&
         cal.of('GREGORY') === 'Gregorian Calendar' && script.of('latn') === 'Latin' &&
-        cur.of('uSD') === 'US Dollar' && field.of('weekOfYear') === 'wk';
+        cur.of('uSD') === 'US Dollar' && field.of('weekOfYear') === 'wk' &&
+        ar.resolvedOptions().locale === 'ar' && ar.of('USD') === 'دولار أمريكي' &&
+        ar.of('QWX') === undefined && es.resolvedOptions().locale === 'es' &&
+        es.of('GB') === 'RU' && fr.resolvedOptions().locale === 'fr' &&
+        fr.of('en-UK') === 'anglais (Royaume-Uni)';
     ",
     );
     for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -159,6 +168,83 @@ fn restored_names() {
             copy.budget().used(Resource::Fuel)
         );
     }
+}
+
+/// Static filtering uses the borrowed method's service. All list entries
+/// are converted before the matcher can mutate them or reenter the constructor.
+#[test]
+fn locale_selection() {
+    let source = r"
+        const D = Intl.DisplayNames;
+        let log = '';
+        function requests() {
+            return {
+                length: 5, 0:'de', 1:'FRE-ca', 2:'fr-CA', 3:'es-419-u-nu-latn',
+                get 4() {
+                    log += 'l';
+                    return { toString() { log += 't'; return 'ar'; } };
+                }
+            };
+        }
+        const tags = requests();
+        const options = {
+            type: 'region',
+            get localeMatcher() {
+                log += 'm';
+                tags[1] = 'invalid_tag';
+                const nested = new D(new Intl.Locale('es-MX'), {type:'region'});
+                if (nested.of('FR') !== 'Francia') throw 'locale';
+                return 'lookup';
+            }
+        };
+        const result = D.supportedLocalesOf.call(Intl.NumberFormat, tags, options);
+        const service = new D(requests(), options);
+        let rejected = false;
+        try { new D(['ar', 'invalid_tag'], options); }
+        catch (e) { rejected = e instanceof RangeError; }
+        const fallback = new D('qaa', {type:'script'});
+        rejected && log === 'ltmltm' && result.length === 3 && result[0] === 'fr-CA'
+            && result[1] === 'es-419-u-nu-latn' && result[2] === 'ar'
+            && service.resolvedOptions().locale === 'fr' && service.of('gb') === 'Royaume-Uni'
+            && fallback.resolvedOptions().locale === 'en' && fallback.of('latn') === 'Latin';
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Nested conversions suspend in guest frames. Each resumed translation
+/// uses the original locale on a small, fixed native stack.
+#[test]
+fn nested_conversions() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let policy = Policy::permissive();
+            let source = r"
+                const f = new Intl.DisplayNames('fr', {type:'language'});
+                let n = 80;
+                const code = {toString() {
+                    if (--n > 0 && f.of(code) !== 'anglais britannique (latin)') throw n;
+                    return 'en-Latn-UK';
+                }};
+                f.of(code) === 'anglais britannique (latin)' && n === 0;
+            ";
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// A proxy revoked during a prototype trap permits an object result.

@@ -1,4 +1,4 @@
-//! ECMA-402 `Intl.DisplayNames`. Only English locale data is installed.
+//! ECMA-402 `Intl.DisplayNames` with deterministic locale selection.
 //! A saved guest frame holds the converted settings up to the current read.
 #![no_std]
 #![forbid(unsafe_code)]
@@ -39,6 +39,7 @@ enum Phase {
 struct Request {
     prototype: ObjectId,
     source: Options,
+    locale: Locale,
     field: Field,
 }
 
@@ -92,20 +93,37 @@ impl<H: HeapHost> Context<'_, H> {
                 self.budget,
                 self.heap,
                 value,
-                locale_request::Goal::Validate
+                locale_request::Goal::Available(locale_list::Available::Display)
             ))
             .await?
         };
-        if let locale_request::Step::Invoke(call) = step {
-            return Ok(call.map_resume(|inner| Resume(Phase::Locales(prototype, options, inner))));
-        }
+        let selected = match step {
+            locale_request::Step::Ready(selected) => selected,
+            locale_request::Step::Invoke(call) => {
+                return Ok(
+                    call.map_resume(|inner| Resume(Phase::Locales(prototype, options, inner)))
+                );
+            }
+        };
         let Value::Object(_) = options else {
             return Ok(TYPE);
         };
         let source = Options::strict(options).ok_or(Fault::InvalidState)?;
+        // Every installed locale is a primary language. Re-read its
+        // canonical subtag without reserving another full tag.
+        let locale = if let Some(id) = selected {
+            let language = locale_list::language(self.host, self.budget, self.heap.string(id)?)?
+                .ok_or(Fault::InvalidState)?
+                .map(u16::from);
+            let primary = language.split(|unit| *unit == 0).next().unwrap_or_default();
+            Locale::parse(primary).ok_or(Fault::InvalidState)?
+        } else {
+            Locale::English
+        };
         let request = Request {
             prototype,
             source,
+            locale,
             field: Field::Matcher,
         };
         pin!(self.configure(request, None)).await
@@ -192,7 +210,7 @@ impl<H: HeapHost> Context<'_, H> {
                         return Ok(RANGE);
                     };
                     Field::LanguageDisplay(Settings {
-                        locale: Locale::English,
+                        locale: request.locale,
                         kind,
                         style,
                         fallback,

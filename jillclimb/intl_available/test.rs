@@ -9,7 +9,12 @@ use plural_rules::Locale;
 /// Matching a primary language must agree with matching the full tag.
 #[test]
 fn matching() {
-    for service in [Available::English, Available::Number, Available::Plural] {
+    for service in [
+        Available::English,
+        Available::Number,
+        Available::Plural,
+        Available::Display,
+    ] {
         for (primary, supported) in [
             ("en", true),
             ("qaa", false),
@@ -24,6 +29,27 @@ fn matching() {
                 assert_eq!(service.matches(&tag), supported);
             }
         }
+    }
+}
+
+/// Display names have four primary languages. Filtering by language and
+/// by complete spelling must agree, including uninstalled prefixes.
+#[test]
+fn display_names() {
+    for (name, available) in [
+        ("ar", true),
+        ("en", true),
+        ("es", true),
+        ("fr", true),
+        ("arn", false),
+        ("de", false),
+        ("frc", false),
+    ] {
+        let mut primary = [0; 8];
+        primary[..name.len()].copy_from_slice(name.as_bytes());
+        let units: Vec<_> = format!("{name}-Latn-001-u-hc-h12").encode_utf16().collect();
+        assert_eq!(Available::Display.supports(primary), available);
+        assert_eq!(Available::Display.matches(&units), available);
     }
 }
 
