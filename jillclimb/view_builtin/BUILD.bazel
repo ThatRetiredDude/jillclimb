@@ -25,6 +25,7 @@ interpreter_library(
         "//jillclimb/to_object",
         "//jillclimb/typed_create",
         "//jillclimb/typed_methods",
+        "//jillclimb/typed_write",
     ],
 )
 

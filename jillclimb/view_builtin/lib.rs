@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use bigint_store::{BigIntHost, BigInts};
 use binary::{ByteOrder, ElementType, Numeric};
 use buffer_builtin::Failure;
@@ -15,11 +17,13 @@ use to_object::get_prototype_from_constructor;
 use typed_array::DataView;
 use typed_create::Creation;
 use typed_index::Index;
+use typed_write::Update;
 use value::{ObjectId, Value};
 use view_access::Views;
 
 enum Action<'a> {
     Name(&'static str),
+    Update(Update),
     Typed(Creation<'a>),
     Return(Value),
     Read(Numeric),
@@ -62,20 +66,30 @@ where
         Err(error) => return error.completion(),
         Ok(Action::Return(value)) => value,
         Ok(Action::Name(name)) => {
-            let id = coerce::ascii_string(host, state.budget, state.heap, name.as_bytes()).await?;
+            let id = pin!(coerce::ascii_string(
+                host,
+                state.budget,
+                state.heap,
+                name.as_bytes()
+            ))
+            .await?;
             Value::String(id)
         }
-        Ok(Action::Typed(plan)) => match plan.finish(&mut state).await {
+        Ok(Action::Update(plan)) => match pin!(plan.finish(&mut state)).await {
+            Ok(value) => value,
+            Err(error) => return error.completion(),
+        },
+        Ok(Action::Typed(plan)) => match pin!(plan.finish(&mut state)).await {
             Ok(object) => Value::Object(object),
             Err(error) => return error.completion(),
         },
-        Ok(Action::Read(numeric)) => state.value(numeric).await?,
+        Ok(Action::Read(numeric)) => pin!(state.value(numeric)).await?,
         Ok(Action::Create {
             prototype,
             buffer,
             view,
         }) => {
-            state.heap.reserve(host, state.budget, 1, 0).await?;
+            pin!(state.heap.reserve(host, state.budget, 1, 0)).await?;
             let object = state.heap.create_object(
                 host,
                 state.budget,
@@ -296,6 +310,17 @@ where
     ) {
         return Ok(Action::Typed(typed_methods::copy(
             state, indexed, object, method, call,
+        )?));
+    }
+    if matches!(
+        method,
+        TypedArrayMethod::Set
+            | TypedArrayMethod::CopyWithin
+            | TypedArrayMethod::Fill
+            | TypedArrayMethod::Reverse
+    ) {
+        return Ok(Action::Update(Update::prepare(
+            state, indexed, method, call,
         )?));
     }
     // TODO(anp) dispatch remaining prototype methods and guest callbacks.

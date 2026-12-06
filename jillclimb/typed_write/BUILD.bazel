@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "typed_write",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/bigint_store",
+        "//jillclimb/buffer_builtin",
+        "//jillclimb/buffers",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/length",
+        "//jillclimb/policy",
+        "//jillclimb/typed_create",
+        "//jillclimb/value",
+        "//jillclimb/view_access",
+    ],
+)

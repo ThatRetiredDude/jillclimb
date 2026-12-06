@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use access::Get;
 use bigint_store::{BigIntHost, BigInts};
 use binary::{ElementType, Numeric};
@@ -14,7 +16,7 @@ use length::Length;
 use policy::{Fault, Resource};
 use to_object::get_prototype_from_constructor;
 use typed_array::{Buffer, TypedArray};
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, PropertyKey, StringId, Value};
 use view_access::{Indexed, ORDER, Views, numeric};
 
 /// Both directions of ECMA-262 Table 71.
@@ -63,7 +65,7 @@ impl Creation<'_> {
                 buffer,
                 view,
             } => {
-                state.heap.reserve(host, state.budget, 1, 0).await?;
+                pin!(state.heap.reserve(host, state.budget, 1, 0)).await?;
                 let kind = ObjectKind::TypedArray { buffer, view };
                 return Ok(state
                     .heap
@@ -80,7 +82,7 @@ impl Creation<'_> {
         let shape = Buffer::new(bytes, None)?;
         let view = TypedArray::new(element, shape, 0, Some(length))?;
         let base = state.heap.intrinsic(Intrinsic::ArrayBufferPrototype)?;
-        let pending = state.buffers.prepare(host, state.budget, shape).await?;
+        let pending = pin!(state.buffers.prepare(host, state.budget, shape)).await?;
         let mut pending = pending.initialize(|buffers, bytes, budget| {
             let mut input = Inputs {
                 host,
@@ -90,7 +92,7 @@ impl Creation<'_> {
             };
             source.initialize(&mut input, state.integers, element, bytes)
         })?;
-        state.heap.reserve(host, pending.budget(), 2, 0).await?;
+        pin!(state.heap.reserve(host, pending.budget(), 2, 0)).await?;
         let mut batch = state.heap.batch();
         let kind = ObjectKind::ArrayBuffer(pending.id());
         let buffer = batch.create_object(host, pending.budget(), kind, Some(base))?;
@@ -104,13 +106,15 @@ impl Creation<'_> {
 
 pub enum Source<'a> {
     Zeros,
+    Fill(Numeric),
+    Text(StringId),
     View(Indexed, Selection),
     Object(ObjectId),
     List(&'a [Value]),
 }
 
 impl Source<'_> {
-    fn initialize<H>(
+    pub fn initialize<H>(
         &self,
         input: &mut Inputs<'_, H>,
         integers: &BigInts<H>,
@@ -150,7 +154,9 @@ impl Source<'_> {
                         .1
                         .get(range)
                         .ok_or(Fault::Capacity)?;
-                    if matches!(selection, Selection::Raw { .. }) && src_type == element {
+                    if matches!(selection, Selection::Raw { .. } | Selection::Reverse)
+                        && src_type == element
+                    {
                         // Both slices are one complete element. Preserve raw NaN payloads.
                         if raw.len() != out.len() {
                             return Err(Fault::InvalidState.into());
@@ -159,6 +165,19 @@ impl Source<'_> {
                         continue;
                     }
                     src_type.get(raw, ORDER).map_err(|_| Fault::InvalidState)?
+                }
+                Self::Fill(value) => value,
+                Self::Text(id) => {
+                    let unit = input.heap.string(id)?.get(k).ok_or(Fault::InvalidState)?;
+                    let value = Value::String(string_unit::id(*unit));
+                    numeric(
+                        input.host,
+                        input.budget,
+                        input.heap,
+                        integers,
+                        element,
+                        value,
+                    )?
                 }
                 Self::Object(object) => {
                     let value = item(input, object, k)?;
