@@ -6,6 +6,7 @@ use core::convert::Infallible;
 use core::pin::pin;
 
 use bigint_store::{BigIntHost, BigInts};
+use buffers::{BufferHost, Buffers};
 use builtin::BuiltinHost;
 use bytecode::{
     BinaryOp, Condition, Constant, ConstantId, FunctionId, Instruction, Limbs, MethodKind, Program,
@@ -424,9 +425,10 @@ impl HeapAction<'_> {
         context: &Cursor,
         args: &[Value],
         integers: &mut BigInts<H>,
+        buffers: &mut Buffers<H>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: BuiltinHost + EnvironmentHost + BigIntHost,
+        H: BuiltinHost + EnvironmentHost + BigIntHost + BufferHost,
         B: AsRef<[u8]>,
     {
         let host = bindings.host;
@@ -451,7 +453,7 @@ impl HeapAction<'_> {
                 let op = Name::StoreBlockFunction(context.base, value);
                 return pin!(op.run(&mut bindings, program, id)).await;
             }
-            Self::Property(op) => return pin!(op.run(host, budget, heap, integers)).await,
+            Self::Property(op) => return pin!(op.run(host, budget, heap, integers, buffers)).await,
             Self::Expression(dst, op) => {
                 return pin!(op.run(host, budget, heap, integers, dst)).await;
             }

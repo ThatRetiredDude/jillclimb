@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/access_vm",
         "//jillclimb/bigint_store",
+        "//jillclimb/buffers",
         "//jillclimb/bytecode",
         "//jillclimb/call",
         "//jillclimb/environment",
@@ -16,6 +17,8 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/reference_slot",
         "//jillclimb/value",
+        "//jillclimb/view_access",
+        "//jillclimb/view_reference",
         "//jillclimb/vm_flow",
     ],
 )

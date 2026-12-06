@@ -81,7 +81,7 @@ pub enum Resume {
     BigInt(bigint_builtin::Resume),
     Collection(collection_builtin::Resume),
     Operand(operand::Resume),
-    Property(access_vm::Resume),
+    Property(view_reference::Resume),
     Name {
         typeof_name: bool,
     },
@@ -245,6 +245,16 @@ where
         + BufferHost
         + CollectionHost,
 {
+    const fn views<'s>(&'s mut self, budget: &'s mut Budget) -> view_access::Views<'s, H> {
+        view_access::Views {
+            host: self.host,
+            budget,
+            heap: self.heap,
+            buffers: self.buffers,
+            integers: self.integers,
+        }
+    }
+
     async fn buffer(
         &mut self,
         budget: &mut Budget,
@@ -699,7 +709,7 @@ where
             Resume::Property(next) => invoke!(
                 output,
                 Resume::Property,
-                access_vm::resume(host, view.budget, self.heap, self.integers, next, result)
+                view_reference::resume(&mut self.views(view.budget), next, result)
             ),
             Resume::Name { typeof_name } => {
                 view.budget.charge(host, Resource::Fuel, 1)?;

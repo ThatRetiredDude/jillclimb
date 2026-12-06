@@ -6,6 +6,7 @@ use core::pin::pin;
 
 use access_vm::Action;
 use bigint_store::{BigIntHost, BigInts};
+use buffers::{BufferHost, Buffers};
 use bytecode::{ConstantId, Cursor, FunctionId, Goal, Program, Register, UnaryOp};
 use call::{Arguments, CallStep};
 use environment::{EnvironmentHost, EnvironmentId};
@@ -200,10 +201,11 @@ impl Property {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        integers: &BigInts<H>,
+        integers: &mut BigInts<H>,
+        buffers: &mut Buffers<H>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: HeapHost + BigIntHost,
+        H: HeapHost + BigIntHost + BufferHost,
     {
         let (dst, receiver, key, action) = match self {
             Self::Object(dst) => {
@@ -224,10 +226,14 @@ impl Property {
                 (None, receiver, key, Action::Set { value, strict })
             }
         };
-        let step = pin!(access_vm::begin(
-            host, budget, heap, integers, receiver, key, action
-        ))
-        .await?;
+        let mut views = view_access::Views {
+            host,
+            budget,
+            heap,
+            integers,
+            buffers,
+        };
+        let step = pin!(view_reference::begin(&mut views, receiver, key, action)).await?;
         Ok(Step::operation(dst, step.map_resume(Resume::Property)))
     }
 }

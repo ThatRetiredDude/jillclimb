@@ -13,6 +13,20 @@ pub enum Index {
     At(usize),
 }
 
+impl Index {
+    /// A Number property key has its own shortest decimal spelling.
+    /// Negative zero as a Number spells "0" and denotes the first element.
+    pub fn number(n: f64) -> Self {
+        if n == 0.0 {
+            return Self::At(0);
+        }
+        match Length::from_index(n) {
+            Some(index) if index.number().to_bits() == n.to_bits() => Self::At(index.get()),
+            _ => Self::Invalid,
+        }
+    }
+}
+
 /// Apply `CanonicalNumericIndexString`. Only `None` denotes an ordinary key.
 /// The caller meters each property operation. Classification reads at most
 /// 25 units, the maximum length of `number::Decimal`.
@@ -36,8 +50,5 @@ pub fn classify<E>(units: &[u16]) -> Result<Option<Index>, Fault<E>> {
     {
         return Ok(None);
     }
-    match Length::from_index(n) {
-        Some(index) if index.number().to_bits() == n.to_bits() => Ok(Some(Index::At(index.get()))),
-        _ => Ok(Some(Index::Invalid)),
-    }
+    Ok(Some(Index::number(n)))
 }

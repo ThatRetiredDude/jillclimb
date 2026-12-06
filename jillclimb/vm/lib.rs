@@ -592,6 +592,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             heap,
             environments,
             integers,
+            buffers,
             ..
         } = stores;
         loop {
@@ -663,7 +664,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         env: environments,
                         scope: context.current,
                     };
-                    pin!(op.run(bindings, &program, context, arguments, integers)).await?
+                    pin!(op.run(bindings, &program, context, arguments, integers, buffers)).await?
                 }
             };
             budget.check(host)?;
