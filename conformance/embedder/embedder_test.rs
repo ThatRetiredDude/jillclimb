@@ -363,6 +363,34 @@ fn async_signal() {
     );
 }
 
+/// A guest exception cannot overwrite a failed async assertion. An
+/// unavailable agent cannot report any phase of a negative test.
+#[test]
+fn contradictory_observations() {
+    let failed = "print('Test262:AsyncTestFailure:assertion'); throw new TypeError()";
+    for mode in ["async-script", "async-module"] {
+        assert_eq!(
+            request_parts(mode, &[failed, "a.js", "default"]),
+            "failure\n"
+        );
+        let denied = "print('Test262:AsyncTestFailure:assertion'); $262.agent.start('')";
+        assert_eq!(
+            request_parts(mode, &[denied, "a.js", "default"]),
+            "unsupported\n"
+        );
+    }
+    for mode in ["script", "module"] {
+        assert_eq!(
+            request_parts(mode, &["/*", "a.js", "true"]),
+            "unsupported\n"
+        );
+        assert_eq!(
+            request_parts(mode, &["/*", "a.js", "false"]),
+            "parse SyntaxError\n"
+        );
+    }
+}
+
 /// Parallel diagnostics must name the same global request as serial
 /// diagnostics. A missing completion remains a failure on every worker.
 #[test]

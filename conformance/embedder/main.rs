@@ -350,6 +350,11 @@ fn test262(
             modules.add(name, bytes)?;
         }
     }
+    // TODO(anp) Enable blocking agents when supported. An unavailable
+    // agent configuration cannot satisfy even a parse-negative request.
+    if can_block == b"true" {
+        return Ok(Reply::Unsupported);
+    }
     let options = CompileOptions {
         goal: subject.goal,
         ..CompileOptions::default()
@@ -360,10 +365,6 @@ fn test262(
         Ok(program) => program,
         Err(error) => return Ok(Reply::compilation(error)),
     };
-    // TODO(anp) Enable blocking agents when supported.
-    if can_block == b"true" {
-        return Ok(Reply::Unsupported);
-    }
     if let Err(error) = run(Services::install(realm)) {
         return Ok(Reply::execution(realm, Err(error)).setup());
     }
@@ -392,6 +393,14 @@ fn test262(
         run(realm.execute(&program))
     };
     if let Err(error) = result {
+        // An explicit async failure is final. A subsequent guest throw
+        // cannot satisfy a negative test. Keep terminal faults visible.
+        if subject.asynchronous
+            && services.signal() == Signal::Failed
+            && matches!(error, ExecutionError::Exception(_))
+        {
+            return Ok(Reply::Failure);
+        }
         return Ok(Reply::execution(realm, Err(error)));
     }
     if let Err(error) = drain_jobs(realm) {
