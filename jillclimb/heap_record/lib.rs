@@ -5,6 +5,7 @@
 
 use buffers::BufferId;
 use date::Time;
+use disposal::{Action, Stack};
 use intrinsic::Builtin;
 use object_kind::{ArrayIteration, ObjectKind};
 use policy::{Fault, Host};
@@ -23,6 +24,10 @@ pub enum Record {
     },
     Symbol(Option<StringId>),
     RegisteredSymbol(StringId),
+    Resource {
+        root: ObjectId,
+        action: Action,
+    },
     Object {
         kind: ObjectKind,
         prototype: Option<ObjectId>,
@@ -110,6 +115,11 @@ impl Record {
                 out.u8(3)?;
                 out.u32(name.index())
             }
+            Self::Resource { root, action } => {
+                out.u8(18)?;
+                out.u32(root.index())?;
+                action.write(out)
+            }
             Self::Object {
                 kind,
                 prototype,
@@ -188,6 +198,10 @@ impl Record {
             1 => Ok(Self::String { end: input.u32()? }),
             2 => Ok(Self::Symbol(read_index(input)?.map(StringId::new))),
             3 => Ok(Self::RegisteredSymbol(StringId::new(input.u32()?))),
+            18 => Ok(Self::Resource {
+                root: ObjectId::new(input.u32()?),
+                action: Action::read(input)?,
+            }),
             4 => Ok(Self::Object {
                 extensible: input.flag()?,
                 prototype: read_index(input)?.map(ObjectId::new),
@@ -326,6 +340,10 @@ where
         ObjectKind::Date(n) => {
             out.u8(6)?;
             out.u64(n.to_bits())
+        }
+        ObjectKind::DisposableStack(stack) => {
+            out.u8(46)?;
+            stack.write(out)
         }
         ObjectKind::String(id) => {
             out.u8(7)?;
@@ -493,6 +511,7 @@ where
             }
             ObjectKind::Date(n)
         }
+        46 => ObjectKind::DisposableStack(Stack::read(input)?),
         80 => ObjectKind::Temporal(temporal_record::read(input)?),
         81 => ObjectKind::Duration(duration_fields(input)?),
         7 => ObjectKind::String(StringId::new(input.u32()?)),

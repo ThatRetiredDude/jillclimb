@@ -53,6 +53,7 @@ pub enum ObjectKind {
         index: usize,
     },
     Date(f64),
+    DisposableStack(disposal::Stack),
     Temporal(temporal::Temporal),
     /// Years through weeks. One adjacent private slot holds days through nanoseconds.
     Duration([f64; 3]),

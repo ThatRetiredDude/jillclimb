@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::str::ParseBoolError;
 use std::task::{Context, Poll, Waker};
 
+use disposal::{Action, List, Mode, Stack};
 use duration::Duration;
 use heap::{Heap, HeapHost, HeapSlot, Integrity, ObjectKind};
 use heap_record::{KeyRole, Record};
@@ -485,6 +486,223 @@ fn argument_list_prefixes() {
             Err(Fault::Cancelled)
         );
         assert_eq!(heap.slot_count(), Ok(4));
+    }
+}
+
+/// A move must refer directly to an earlier list. Each disposable record
+/// needs a real callable and valid payload, and an appropriate stack kind.
+#[test]
+fn validate_disposable_slots() {
+    let object = |kind| Record::Object {
+        kind,
+        prototype: None,
+        extensible: true,
+    };
+    let stack = |value| object(ObjectKind::DisposableStack(value));
+    let root = ObjectId::new(0);
+    let moved = ObjectId::new(1);
+    let method = ObjectId::new(2);
+    let future = ObjectId::new(4);
+    let mut records = [
+        stack(Stack::Original(List::new(Mode::Sync))),
+        stack(Stack::Moved(root)),
+        object(ObjectKind::HostFunction(None)),
+        Record::Resource {
+            root,
+            action: Action::Defer(method),
+        },
+        stack(Stack::Moved(root)),
+    ];
+    check_image(&records, &[], true);
+    for target in [moved, method, future, ObjectId::new(u32::MAX)] {
+        records[4] = stack(Stack::Moved(target));
+        check_image(&records, &[], false);
+    }
+    records[4] = stack(Stack::Moved(root));
+    records[1] = stack(Stack::Moved(future));
+    check_image(&records, &[], false);
+    records[1] = stack(Stack::Moved(root));
+    records[3] = Record::Resource {
+        root: moved,
+        action: Action::Defer(method),
+    };
+    check_image(&records, &[], false);
+    for action in [
+        Action::Defer(root),
+        Action::Use {
+            method,
+            receiver: future,
+            fallback: false,
+        },
+        Action::Adopt {
+            method,
+            value: Value::Object(future),
+        },
+        Action::Adopt {
+            method,
+            value: Value::String(StringId::new(1)),
+        },
+        Action::Adopt {
+            method,
+            value: Value::BigInt(BigIntId::new(1)),
+        },
+    ] {
+        records[3] = Record::Resource { root, action };
+        check_image(&records, &[], false);
+    }
+    for action in [
+        Action::Use {
+            method,
+            receiver: moved,
+            fallback: true,
+        },
+        Action::Empty,
+    ] {
+        records[3] = Record::Resource { root, action };
+        records[0] = stack(Stack::Original(List::new(Mode::Sync)));
+        check_image(&records, &[], false);
+        records[0] = stack(Stack::Original(List::new(Mode::Async).disposed()));
+        check_image(&records, &[], true);
+    }
+}
+
+/// A transferred list keeps its identity, active owner, callbacks and values.
+/// Internal links are hidden from guest references and rebuilt on restore.
+#[test]
+fn restore_disposable_aliases() {
+    let host = Provider::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 8, 0)).unwrap();
+    let root = heap
+        .create_object(
+            &host,
+            &mut budget,
+            ObjectKind::DisposableStack(Stack::Original(List::new(Mode::Async))),
+            None,
+        )
+        .unwrap();
+    let method = heap
+        .create_object(&host, &mut budget, ObjectKind::HostFunction(None), None)
+        .unwrap();
+    let mut owners = vec![root];
+    let actions = [
+        Action::Use {
+            method,
+            receiver: root,
+            fallback: true,
+        },
+        Action::Adopt {
+            method,
+            value: Value::Object(root),
+        },
+        Action::Empty,
+    ];
+    for action in actions {
+        finish(heap.add_resource(&host, &mut budget, root, action)).unwrap();
+        let (_, list) = heap.disposable_stack(root).unwrap().unwrap();
+        let mut batch = heap.batch();
+        let id = batch
+            .create_object(
+                &host,
+                &mut budget,
+                ObjectKind::DisposableStack(Stack::Moved(root)),
+                None,
+            )
+            .unwrap();
+        batch
+            .commit_kind(
+                &host,
+                &mut budget,
+                root,
+                ObjectKind::DisposableStack(Stack::Original(list.transferred(id))),
+            )
+            .unwrap();
+        owners.push(id);
+    }
+    let (mut image, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let (mut input, mut resumed) =
+        Decoder::new(&host, &mut image, &checkpoint, &policy, 1).unwrap();
+    let restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    input.finish().unwrap();
+    for &id in &owners {
+        let (first, list) = restored.disposable_stack(id).unwrap().unwrap();
+        assert_eq!(heap.disposable_stack(id).unwrap(), Some((first, list)));
+        assert_eq!(first, root);
+        assert_eq!(list.owner(root), owners.last().copied());
+        let mut next = list.head();
+        for action in actions.iter().rev() {
+            let key = next.unwrap();
+            assert_eq!(
+                restored.kind(ObjectId::new(key.index())),
+                Err(Fault::InvalidState)
+            );
+            assert_eq!(restored.resource(method, key), Err(Fault::InvalidState));
+            let (capture, previous) = restored.resource(root, key).unwrap();
+            assert_eq!(capture, *action);
+            next = previous;
+        }
+        assert_eq!(next, None);
+    }
+}
+
+/// Failed, dropped and cancelled growth requests leave the list intact.
+/// A retry after a recoverable failure appends exactly one record.
+#[test]
+fn failed_resource_registration() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        let initial = ObjectKind::DisposableStack(Stack::Original(List::new(Mode::Async)));
+        let root = heap
+            .create_object(&host, &mut budget, initial, None)
+            .unwrap();
+        let memory = budget.used(Resource::MemoryBytes);
+        for request in [
+            Request::Refuse,
+            Request::Short,
+            Request::Long,
+            Request::Delay,
+        ] {
+            host.slots.set(request);
+            {
+                let mut task = pin!(heap.add_resource(&host, &mut budget, root, Action::Empty));
+                let result = task.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+                match request {
+                    Request::Refuse => assert!(matches!(result, Poll::Ready(Err(Fault::Host(_))))),
+                    Request::Short | Request::Long => {
+                        assert_eq!(result, Poll::Ready(Err(Fault::Capacity)))
+                    }
+                    Request::Delay => assert!(result.is_pending()),
+                    Request::Ready => unreachable!(),
+                }
+            }
+            assert_eq!(heap.kind(root).unwrap(), initial);
+            assert_eq!(heap.slot_count().unwrap(), 1);
+            assert_eq!(budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(host.live.get(), 1);
+        }
+        host.slots.set(Request::Ready);
+        finish(heap.add_resource(&host, &mut budget, root, Action::Empty)).unwrap();
+        let retained = heap.kind(root).unwrap();
+        let memory = budget.used(Resource::MemoryBytes);
+        host.slots.set(Request::Delay);
+        {
+            let mut task = pin!(heap.add_resource(&host, &mut budget, root, Action::Empty));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+            host.cancelled.set(true);
+            assert_eq!(task.poll(&mut cx), Poll::Ready(Err(Fault::Cancelled)));
+        }
+        assert_eq!(heap.kind(root).unwrap(), retained);
+        assert_eq!(heap.slot_count().unwrap(), 2);
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert_eq!(host.live.get(), 1);
     }
 }
 

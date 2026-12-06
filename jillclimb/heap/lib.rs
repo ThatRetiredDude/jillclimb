@@ -7,6 +7,7 @@ use core::num::NonZeroU32;
 use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
+use disposal::{Action, List, Mode, ResourceId, Stack};
 use duration::Duration;
 use heap_record::{KeyRole, Record};
 use heap_storage::Storage;
@@ -373,6 +374,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::Root(_)
             | Entry::Template { .. }
             | Entry::String { .. }
+            | Entry::Resource { .. }
             | Entry::Object(_)
             | Entry::Parameter(_)
             | Entry::ClassField(_)
@@ -431,6 +433,7 @@ impl<H: HeapHost> Heap<H> {
             | Entry::Root(_)
             | Entry::Template { .. }
             | Entry::String { .. }
+            | Entry::Resource { .. }
             | Entry::Object(_)
             | Entry::Parameter(_)
             | Entry::ClassField(_)
@@ -1089,6 +1092,115 @@ impl<H: HeapHost> Heap<H> {
 
     pub fn kind(&self, id: ObjectId) -> Result<ObjectKind, Fault<H::Error>> {
         Ok(self.object(id)?.kind)
+    }
+
+    /// All transfers refer directly to the original list, including a
+    /// transfer of a stack that was itself created by `move`.
+    pub fn disposable_stack(
+        &self,
+        id: ObjectId,
+    ) -> Result<Option<(ObjectId, List)>, Fault<H::Error>> {
+        let ObjectKind::DisposableStack(stack) = self.kind(id)? else {
+            return Ok(None);
+        };
+        match stack {
+            Stack::Original(list) => Ok(Some((id, list))),
+            Stack::Moved(root) => Ok(Some((root, self.disposable_list(root)?))),
+        }
+    }
+
+    fn disposable_list(&self, root: ObjectId) -> Result<List, Fault<H::Error>> {
+        let ObjectKind::DisposableStack(Stack::Original(list)) = self.kind(root)? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(list)
+    }
+
+    /// Every captured identity exists before insertion. Restore calls
+    /// this same operation while only the preceding slots are visible.
+    fn resource_entry(
+        &self,
+        root: ObjectId,
+        action: Action,
+    ) -> Result<(Entry, List), Fault<H::Error>> {
+        let list = self.disposable_list(root)?;
+        let method = match action {
+            Action::Use {
+                method,
+                receiver,
+                fallback,
+            } => {
+                if fallback && list.mode() != Mode::Async {
+                    return Err(Fault::InvalidState);
+                }
+                self.object(receiver)?;
+                Some(method)
+            }
+            Action::Adopt { method, value } => {
+                self.check_value(value)?;
+                Some(method)
+            }
+            Action::Defer(method) => Some(method),
+            Action::Empty if list.mode() == Mode::Async => None,
+            Action::Empty => return Err(Fault::InvalidState),
+        };
+        if let Some(method) = method
+            && !self.kind(method)?.is_callable()
+        {
+            return Err(Fault::InvalidState);
+        }
+        let entry = Entry::Resource {
+            root,
+            previous: list.head(),
+            action,
+        };
+        Ok((entry, list.pushed(self.slot_count()?)))
+    }
+
+    /// A getter can move or dispose the list before registration resumes.
+    /// Reload its owner and head, then publish the new link atomically.
+    pub async fn add_resource(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        root: ObjectId,
+        action: Action,
+    ) -> Result<(), Fault<H::Error>> {
+        let (entry, list) = self.resource_entry(root, action)?;
+        if list.owner(root).is_none() {
+            return budget.check(host);
+        }
+        pin!(self.reserve(host, budget, 1, 0)).await?;
+        let mut batch = self.batch();
+        batch.push(host, budget, entry)?;
+        batch.commit_kind(
+            host,
+            budget,
+            root,
+            ObjectKind::DisposableStack(Stack::Original(list)),
+        )
+    }
+
+    pub fn resource(
+        &self,
+        owner: ObjectId,
+        id: ResourceId,
+    ) -> Result<(Action, Option<ResourceId>), Fault<H::Error>> {
+        let Entry::Resource {
+            root,
+            previous,
+            action,
+        } = self.slot(id.index())?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        if root != owner
+            || root.index() >= id.index()
+            || previous.is_some_and(|p| p.index() >= id.index())
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok((action, previous))
     }
 
     /// Initialize unpublished internal slots. The enclosing transaction
@@ -2091,6 +2203,7 @@ impl<H: HeapHost> Heap<H> {
                 Entry::String { end, .. } => Record::String { end },
                 Entry::Symbol(id) => Record::Symbol(id),
                 Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
+                Entry::Resource { root, action, .. } => Record::Resource { root, action },
                 Entry::Object(obj) => Record::Object {
                     kind: obj.kind,
                     prototype: obj.prototype,
@@ -2316,6 +2429,19 @@ impl<H: HeapHost> Heap<H> {
                     }
                     Entry::RegisteredSymbol(id)
                 }
+                Record::Resource { root, action } => {
+                    if let Action::Adopt {
+                        value: Value::BigInt(id),
+                        ..
+                    } = action
+                        && !external(ObjectKind::BigInt(id))
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    let (entry, list) = self.resource_entry(root, action)?;
+                    self.set_kind(root, ObjectKind::DisposableStack(Stack::Original(list)))?;
+                    entry
+                }
                 Record::Object {
                     kind,
                     prototype,
@@ -2344,6 +2470,16 @@ impl<H: HeapHost> Heap<H> {
                     })
                 }
             };
+            if let Entry::Object(Object {
+                kind: ObjectKind::DisposableStack(Stack::Moved(root)),
+                ..
+            }) = entry
+            {
+                let list = self
+                    .disposable_list(root)?
+                    .transferred(ObjectId::new(encode(index)?));
+                self.set_kind(root, ObjectKind::DisposableStack(Stack::Original(list)))?;
+            }
             self.push(host, budget, entry)?;
         }
         if duration_tail || self.cursor.units != unit_count {
@@ -2405,6 +2541,7 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::String { .. }
                 | Entry::Symbol(_)
                 | Entry::RegisteredSymbol(_)
+                | Entry::Resource { .. }
                 | Entry::Property(_) => {}
             }
         }
@@ -2607,6 +2744,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Boolean(_)
             | ObjectKind::Temporal(_)
             | ObjectKind::Date(_)
+            | ObjectKind::DisposableStack(_)
             | ObjectKind::ArrayIterator { array: None, .. } => {}
             ObjectKind::ArrayIterator {
                 array: Some(id), ..
@@ -3971,6 +4109,11 @@ enum Entry {
     },
     Symbol(Option<StringId>),
     RegisteredSymbol(StringId),
+    Resource {
+        root: ObjectId,
+        previous: Option<ResourceId>,
+        action: Action,
+    },
     Template {
         site: TemplateSite,
         value: ObjectId,

@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/buffers",
         "//jillclimb/date",
         "//jillclimb/date_record",
+        "//jillclimb/disposal",
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
         "//jillclimb/number_record",
