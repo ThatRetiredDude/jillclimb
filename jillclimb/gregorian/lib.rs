@@ -12,13 +12,7 @@ pub struct Date(i32);
 
 impl Date {
     pub fn new(year: i32, month: u32, day: u32) -> Option<Self> {
-        let before = i64::from(year).checked_sub(1)?;
-        let mut days = before
-            .checked_mul(365)?
-            .checked_add(before.div_euclid(4))?
-            .checked_sub(before.div_euclid(100))?
-            .checked_add(before.div_euclid(400))?
-            .checked_sub(i64::from(EPOCH))?;
+        let mut days = year_start(year);
         let index = usize::try_from(month.checked_sub(1)?).ok()?;
         let months = months(year);
         if day == 0 || day > months.get(index)?.unsigned_abs() {
@@ -108,6 +102,18 @@ pub struct Fields {
     pub day: u32,
     pub day_of_year: u32,
     pub day_of_week: u32,
+}
+
+/// Epoch day of January 1, including years only partly representable by Date.
+/// Every i32 year is fewer than 8 × 10^11 days from the epoch.
+pub fn year_start(year: i32) -> i64 {
+    let before = i64::from(year).saturating_sub(1);
+    before
+        .saturating_mul(365)
+        .saturating_add(before.div_euclid(4))
+        .saturating_sub(before.div_euclid(100))
+        .saturating_add(before.div_euclid(400))
+        .saturating_sub(i64::from(EPOCH))
 }
 
 pub const fn is_leap_year(year: i32) -> bool {
