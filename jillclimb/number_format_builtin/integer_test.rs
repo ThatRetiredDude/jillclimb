@@ -15,7 +15,8 @@ use heap::{Heap, HeapHost, HeapSlot};
 use heap_test_host::{Local, ready};
 use number_format_builtin::{Output, Values, format_with_integers};
 use number_style::{
-    DigitOptions, Grouping, Notation, Options, Precision, Range, RoundingMode, Style,
+    DigitOptions, Grouping, Notation, Options, PluralKind, PluralOptions, Precision, Range,
+    RoundingMode, Style,
 };
 use numbering_system::System;
 use policy::{Budget, Fault, Host, Policy, Resource};
@@ -272,6 +273,37 @@ fn mixed_ranges() {
         Output::Text,
     );
     assert_eq!(js.read(result), "1.2E1000–∞");
+}
+
+/// Range categories depend on equality of the rounded, unsigned
+/// decimal strings. Merely sharing a category does not imply equality.
+#[test]
+fn plural_ranges() {
+    let mut js = Fixture::new();
+    let one = js.integer("-1");
+    let large = js.integer("9007199254740993");
+    let settings = PluralOptions::default().numeric();
+    for (values, kind, expected) in [
+        (
+            Values::Range(one, Value::Number(1.000_1)),
+            PluralKind::Cardinal,
+            "one",
+        ),
+        (Values::Range(large, large), PluralKind::Ordinal, "few"),
+        (
+            Values::Range(large, Value::Number(3.0)),
+            PluralKind::Ordinal,
+            "other",
+        ),
+        (
+            Values::Single(Value::Number(f64::NAN)),
+            PluralKind::Cardinal,
+            "other",
+        ),
+    ] {
+        let result = js.render(settings, values, Output::Plural(kind));
+        assert_eq!(js.read(result), expected);
+    }
 }
 
 /// Failed and abandoned reservations are retryable. Cancellation from

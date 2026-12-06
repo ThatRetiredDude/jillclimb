@@ -7,7 +7,8 @@ use core::str;
 use number_data::{LABEL_WIDTH, Patterns};
 use number_round::{Invalid, Magnitude, Rounded, WIDTH};
 use number_style::{
-    CompactDisplay, CurrencyDisplay, CurrencySign, Notation, Options, Sign, Style, UnitDisplay,
+    CompactDisplay, CurrencyDisplay, CurrencySign, Notation, Options, PluralKind, Sign, Style,
+    UnitDisplay,
 };
 use number_unit::{UNIT_WIDTH, Unit};
 use numbering_system::System;
@@ -236,6 +237,15 @@ impl<'a> Localized<'a> {
         matches!(self.amount, Amount::Nan)
     }
 
+    /// English CLDR rules use the rounded magnitude and visible fraction.
+    pub fn category(&self, kind: PluralKind) -> &'static str {
+        match self.amount {
+            Amount::Nan | Amount::Infinity => "other",
+            Amount::Finite(number) => plural(number, kind),
+            Amount::Integer(number, _) => plural(number, kind),
+        }
+    }
+
     fn show_sign(&self) -> bool {
         let zero = match self.amount {
             Amount::Nan => true,
@@ -445,6 +455,40 @@ where
         && number.exponent == 0
         && number.power == 0
         && number.fraction == 0
+}
+
+/// Possible English results, ordered as in ECMA-402 Table 32.
+pub const fn categories(kind: PluralKind) -> &'static [&'static str] {
+    match kind {
+        PluralKind::Cardinal => &["one", "other"],
+        PluralKind::Ordinal => &["one", "two", "few", "other"],
+    }
+}
+
+fn plural<D>(number: Rounded<'_, D>, kind: PluralKind) -> &'static str
+where
+    D: Copy + Eq + From<u8> + Into<u16>,
+{
+    if kind == PluralKind::Cardinal {
+        return if one(number) { "one" } else { "other" };
+    }
+    // Ordinals ending in 1, 2 or 3 except 11, 12 or 13. Digits
+    // exclude trailing zeros, so a nonzero units digit must be last.
+    let Some((&last, prefix)) = number.digits.split_last() else {
+        return "other";
+    };
+    if number.power != 0
+        || usize::try_from(number.exponent).ok() != Some(prefix.len())
+        || prefix.last() == Some(&D::from(b'1'))
+    {
+        return "other";
+    }
+    match last.into() {
+        0x31 => "one",
+        0x32 => "two",
+        0x33 => "few",
+        _ => "other",
+    }
 }
 
 fn same<D, E>(

@@ -7,7 +7,8 @@ use number_localize::{Localized, Part};
 use number_round::{Magnitude, WIDTH};
 use number_style::{
     CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, Options,
-    Precision, Range, RoundingMode, Sign, Style, UnitDisplay,
+    PluralKind, PluralOptions, Precision, Range, RoundingMode, Sign, Style, TrailingZero,
+    UnitDisplay,
 };
 use number_unit::{Currency, Unit, available_units};
 use numbering_system::{System, available};
@@ -290,4 +291,58 @@ fn digit_alphabets() {
     assert_eq!(format(0.0012, options), "۱٫۲×۱۰^\u{200e}-\u{200e}۳");
     options.system = System::Mathbold;
     assert_eq!(format(1.23e45, options), "𝟏.𝟐𝟑E𝟒𝟓");
+}
+
+/// English cardinals distinguish visible fractional zeroes. Ordinals
+/// use the rounded mathematical value, even with visible zeroes.
+#[test]
+fn plural_categories() {
+    let mut buffer = [0; WIDTH];
+    let mut settings = PluralOptions {
+        digits: DigitOptions::new(3, Precision::Fraction(Range { min: 2, max: 2 }), 1).unwrap(),
+        ..PluralOptions::default()
+    };
+    for (n, ordinal) in [
+        (1.0, "one"),
+        (-2.0, "two"),
+        (3.004, "few"),
+        (101.001, "one"),
+        (112.0, "other"),
+        (1013.0, "other"),
+        (-123.0, "few"),
+        (123.01, "other"),
+        (30.0, "other"),
+        (0.003, "other"),
+        (f64::INFINITY, "other"),
+        (f64::NAN, "other"),
+    ] {
+        let amount = Localized::number(n, settings.numeric(), &mut buffer).unwrap();
+        assert_eq!(amount.category(PluralKind::Ordinal), ordinal, "{n}");
+        assert_eq!(amount.category(PluralKind::Cardinal), "other");
+    }
+    settings.mode = RoundingMode::Floor;
+    settings.trailing = TrailingZero::StripIfInteger;
+    let left = Localized::number(-0.999, settings.numeric(), &mut buffer).unwrap();
+    let mut second = [0; WIDTH];
+    let right = Localized::number(1.009, settings.numeric(), &mut second).unwrap();
+    assert_eq!(left.category(PluralKind::Cardinal), "one");
+    assert!(left.same_display::<Infallible>(&right, || Ok(())).unwrap());
+}
+
+/// Ordinal selection uses the last two digits of arbitrarily long
+/// integers without converting them to a floating-point number.
+#[test]
+fn large_ordinals() {
+    let options = PluralOptions::default().numeric();
+    let mut buffer =
+        vec![0; number_localize::integer_capacity::<Infallible>(1203, options).unwrap()];
+    for (suffix, expected) in [("21", "one"), ("22", "two"), ("13", "other"), ("93", "few")] {
+        let input: Vec<_> = format!("{}{suffix}", "1".repeat(1201))
+            .encode_utf16()
+            .collect();
+        let number =
+            Localized::integer::<Infallible>(&input, true, options, &mut buffer, || Ok(()))
+                .unwrap();
+        assert_eq!(number.category(PluralKind::Ordinal), expected);
+    }
 }

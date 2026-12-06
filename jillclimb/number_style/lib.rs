@@ -24,6 +24,39 @@ pub struct Options {
     pub digits: DigitOptions,
 }
 
+/// Immutable slots used by an English plural rules instance.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PluralOptions {
+    pub kind: PluralKind,
+    pub notation: Notation,
+    pub mode: RoundingMode,
+    pub trailing: TrailingZero,
+    pub digits: DigitOptions,
+}
+
+impl PluralOptions {
+    /// `ResolvePlural` calls `FormatNumericToString` on the unscaled input.
+    /// It uses the sign for rounding but compares unsigned digit strings.
+    /// Notation has already determined the default precision.
+    pub fn numeric(self) -> Options {
+        Options {
+            mode: self.mode,
+            trailing: self.trailing,
+            digits: self.digits,
+            sign: Sign::Never,
+            grouping: Grouping::Off,
+            ..Options::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PluralKind {
+    #[default]
+    Cardinal,
+    Ordinal,
+}
+
 /// Digit bounds and increment verified together. These are representation
 /// limits imposed by ECMA-402 `SetNumberFormatDigitOptions`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

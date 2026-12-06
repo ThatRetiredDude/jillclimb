@@ -13,7 +13,7 @@ use number_localize::{Localized, Part};
 use number_options::{Name, Resolved};
 use number_parse::Intl;
 use number_round::{Magnitude, WIDTH};
-use number_style::{Grouping, Notation, Options, Precision, Style};
+use number_style::{Grouping, Notation, Options, PluralKind, Precision, Style};
 use number_unit::UNIT_WIDTH;
 use policy::{Budget, Fault, Resource};
 use value::{BigIntId, ObjectId, StringId, Value};
@@ -27,6 +27,15 @@ enum Pattern<'a> {
 }
 
 impl Pattern<'_> {
+    fn category(&self, kind: PluralKind) -> &'static str {
+        match self {
+            // ResolvePluralRange gives the first result when the rounded
+            // strings match. All distinct English ranges use "other".
+            Self::Single(value) | Self::Approximate(value) => value.category(kind),
+            Self::Range(..) => "other",
+        }
+    }
+
     fn visit<E>(
         &self,
         mut emit: impl FnMut(&'static str, Part<'_>, Option<Source>) -> Result<(), Fault<E>>,
@@ -51,6 +60,7 @@ impl Pattern<'_> {
 pub enum Output {
     Text,
     Parts,
+    Plural(PluralKind),
 }
 
 /// Primitive operands after all guest conversion hooks have finished.
@@ -372,19 +382,23 @@ where
     let mut size = match output {
         Output::Text => Size { slots: 1, units: 0 },
         Output::Parts => Size::array(),
+        Output::Plural(kind) => {
+            return Ok(Size {
+                slots: 1,
+                units: pattern.category(kind).len(),
+            });
+        }
     };
     pattern.visit(|kind, part, source| {
         budget.charge(host, Resource::Fuel, 1)?;
-        match output {
-            Output::Text => {
-                let len = match part {
-                    Part::Text(text) => text.encode_utf16().count(),
-                    Part::Digits(units) => units.len(),
-                };
-                size.units = size.units.checked_add(len).ok_or(Fault::Overflow)?;
-            }
-            Output::Parts => size.part(kind, data(part), source)?,
+        if matches!(output, Output::Parts) {
+            return size.part(kind, data(part), source);
         }
+        let len = match part {
+            Part::Text(text) => text.encode_utf16().count(),
+            Part::Digits(units) => units.len(),
+        };
+        size.units = size.units.checked_add(len).ok_or(Fault::Overflow)?;
         Ok(())
     })?;
     Ok(size)
@@ -401,6 +415,10 @@ fn render<H>(
 where
     H: HeapHost,
 {
+    if let Output::Plural(kind) = output {
+        let id = heap.intern_str(host, budget, pattern.category(kind))?;
+        return Ok(Value::String(id));
+    }
     if matches!(output, Output::Parts) {
         let parts = Parts::new(host, budget, heap)?;
         pattern
