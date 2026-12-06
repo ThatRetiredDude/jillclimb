@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use array_like::{
-    array_from_list, create_index, element, index_key, length_key, length_of, list_capacity,
-};
+use access::{Get, indexed};
+use array_like::{array_from_list, create_index, index_key, length_key, length_of, list_capacity};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, WellKnownSymbol};
@@ -48,19 +47,16 @@ fn list_and_holes() {
     .unwrap();
     batch.commit();
     assert_eq!(
-        ready(length_of(&Local, &mut budget, &mut heap, array)).unwrap(),
+        length_of(&Local, &mut budget, &heap, array).unwrap(),
         Length::new(2)
     );
     assert_eq!(
-        ready(element(&Local, &mut budget, &mut heap, array, 1)).unwrap(),
-        Some(Value::Undefined)
+        indexed(&Local, &mut budget, &heap, array, 1).unwrap(),
+        Some(Get::Value(Value::Undefined))
     );
     let key = PropertyKey::String(ready(index_key(&Local, &mut budget, &mut heap, 1)).unwrap());
     assert!(heap.delete(&Local, &mut budget, array, key).unwrap());
-    assert_eq!(
-        ready(element(&Local, &mut budget, &mut heap, array, 1)).unwrap(),
-        None
-    );
+    assert_eq!(indexed(&Local, &mut budget, &heap, array, 1).unwrap(), None);
     ready(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
     assert!(
         heap.define(
@@ -73,8 +69,8 @@ fn list_and_holes() {
         .unwrap()
     );
     assert_eq!(
-        ready(element(&Local, &mut budget, &mut heap, array, 1)).unwrap(),
-        Some(Value::Boolean(true))
+        indexed(&Local, &mut budget, &heap, array, 1).unwrap(),
+        Some(Get::Value(Value::Boolean(true)))
     );
 }
 
@@ -112,7 +108,7 @@ fn array_like_limits() {
             .unwrap()
         );
         assert_eq!(
-            ready(length_of(&Local, &mut budget, &mut heap, object)).unwrap(),
+            length_of(&Local, &mut budget, &heap, object).unwrap(),
             expected
         );
     }
@@ -141,25 +137,35 @@ fn batch_rollback() {
     assert_eq!(id, expected);
 }
 
-/// An interrupted indexed read of a missing property must not publish
-/// a temporary name in the realm's string store.
+/// A missing indexed read remains metered without storing its name,
+/// including when fuel runs out.
 #[test]
 fn absent_property_cleanup() {
-    for fuel in 0..40 {
-        let (mut inspection, mut heap, object) = realm();
-        ready(heap.reserve(&Local, &mut inspection, 1, 2)).unwrap();
+    use policy::{Limit, Resource};
+
+    let (mut inspection, heap, object) = realm();
+    let start = inspection.used(Resource::Fuel);
+    assert_eq!(
+        indexed(&Local, &mut inspection, &heap, object, 23).unwrap(),
+        None
+    );
+    let needed = inspection.used(Resource::Fuel) - start;
+    assert!(needed > 0);
+    for fuel in 0..=needed {
         let mut policy = Policy::permissive();
-        policy.set(policy::Resource::Fuel, policy::Limit::Finite(fuel));
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
         let mut budget = Budget::new(&policy);
-        let result = ready(element(&Local, &mut budget, &mut heap, object, 23));
-        if result.is_err() {
-            assert!(
-                heap.find_index(&Local, &mut inspection, 23)
-                    .unwrap()
-                    .is_none(),
-                "temporary key retained after {result:?} at fuel={fuel}"
-            );
+        let result = indexed(&Local, &mut budget, &heap, object, 23);
+        if fuel < needed {
+            assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+        } else {
+            assert_eq!(result.unwrap(), None);
         }
+        assert!(
+            heap.find_index(&Local, &mut inspection, 23)
+                .unwrap()
+                .is_none()
+        );
     }
 }
 
@@ -257,6 +263,45 @@ fn nested_array_proxies() {
         assert_eq!(
             array_like::is_array(&Local, &mut budget, &heap, other).unwrap(),
             Some(false)
+        );
+    }
+}
+
+/// Missing names and inherited virtual String properties remain readable
+/// without room for another heap slot or UTF-16 unit.
+#[test]
+fn virtual_lookup_on_a_full_heap() {
+    use policy::{Limit, Resource};
+
+    let units = [0xd800; 11];
+    let bytes = 3 * size_of::<heap::HeapSlot>() + size_of_val(&units);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::MemoryBytes, Limit::Finite(bytes));
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&Local, &mut budget, 3, units.len())).unwrap();
+        let id = heap.intern(&Local, &mut budget, &units).unwrap();
+        let parent = heap
+            .create_object(&Local, &mut budget, ObjectKind::String(id), None)
+            .unwrap();
+        let child = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(parent))
+            .unwrap();
+
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(
+            length_of(&Local, &mut budget, &heap, child).unwrap(),
+            Length::new(11)
+        );
+        let Some(Get::Value(Value::String(last))) =
+            indexed(&Local, &mut budget, &heap, child, 10).unwrap()
+        else {
+            panic!("missing inherited code unit");
+        };
+        assert_eq!(heap.string(last).unwrap(), &[0xd800]);
+        assert_eq!(
+            indexed(&Local, &mut budget, &heap, child, 11).unwrap(),
+            None
         );
     }
 }

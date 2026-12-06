@@ -80,7 +80,7 @@ impl List<'_> {
                 to_object_in(host, budget, &mut scratch, locales)?.ok_or(Fault::InvalidState)?;
             scratch.prototype(wrapper)?.ok_or(Fault::InvalidState)?
         };
-        let Some(length) = pin!(length_of(host, budget, heap, object)).await? else {
+        let Some(length) = length_of(host, budget, heap, object)? else {
             return Ok(Err(ErrorKind::Type));
         };
         let length = length.get();

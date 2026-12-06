@@ -29,7 +29,7 @@ host_test(
     src = "test.rs",
     deps = [
         ":array_builtin",
-        "//jillclimb/array_like",
+        "//jillclimb/access",
         "//jillclimb/bootstrap",
         "//jillclimb/call",
         "//jillclimb/heap",
