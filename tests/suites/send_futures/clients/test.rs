@@ -66,3 +66,46 @@ fn snapshot_reader_needs_send_only() {
         "E0277",
     );
 }
+
+/// An unpolled request still owns its admission closure even when the
+/// future produced by that closure contains no thread-local data.
+#[test]
+fn admission_closure_must_be_send() {
+    check(
+        r#"
+        use std::future::ready;
+
+        use jillclimb::{Budget, Host};
+
+        fn schedule<H: Host>(budget: &mut Budget, host: &H) {
+            let token = std::rc::Rc::new(());
+            let _ = budget.host_call(host, || ready(Ok(())));
+            drop(token);
+        }
+        "#,
+        "|| ready(Ok(()))",
+        "|| ready(Ok(*token))",
+        "E0277",
+    );
+}
+
+/// A request created after admission must also be Send. A thread-local
+/// response inside a Ready future remains part of the future until polled.
+#[test]
+fn admitted_request_must_be_send() {
+    check(
+        r#"
+        use std::future::ready;
+        use std::sync::Arc;
+
+        use jillclimb::{Budget, Host};
+
+        fn schedule<H: Host>(budget: &mut Budget, host: &H) {
+            let _ = budget.host_call(host, || ready(Ok(Arc::new(()))));
+        }
+        "#,
+        "budget.host_call(host, || ready(Ok(Arc::new(()))))",
+        "budget.host_call(host, || ready(Ok(std::rc::Rc::new(()))))",
+        "E0277",
+    );
+}
