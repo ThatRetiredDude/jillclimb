@@ -2021,10 +2021,25 @@ impl<H: HeapHost> Heap<H> {
                 self.string(flags)?;
                 self.check_last_index(input, object)?;
             }
+            ObjectKind::RegExpStringIterator {
+                regexp,
+                input: text,
+                ..
+            } => {
+                // Both identities exist before iterator creation. A custom
+                // species can return any object, and its current flags may
+                // differ from the iteration modes captured by matchAll.
+                if regexp.index() >= index
+                    || (text.index() >= index && string_unit::get(text).is_none())
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                self.object(regexp)?;
+                self.string(text)?;
+            }
             ObjectKind::HostFunction(Some(_))
             | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. }
-            | ObjectKind::RegExpStringIterator { .. }
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
             | ObjectKind::DateTimeFormat { .. }

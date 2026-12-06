@@ -330,6 +330,20 @@ where
             out.u32(source.index())?;
             out.u32(flags.index())
         }
+        ObjectKind::RegExpStringIterator {
+            regexp,
+            input,
+            global,
+            unicode,
+            done,
+        } => {
+            out.u8(35)?;
+            out.u32(regexp.index())?;
+            out.u32(input.index())?;
+            out.flag(global)?;
+            out.flag(unicode)?;
+            out.flag(done)
+        }
         ObjectKind::Segmenter {
             granularity,
             locale,
@@ -353,7 +367,6 @@ where
         // internal-slot validator is available.
         ObjectKind::Arguments { .. }
         | ObjectKind::Generator(_)
-        | ObjectKind::RegExpStringIterator { .. }
         | ObjectKind::ArrayBuffer(_)
         | ObjectKind::TypedArray { .. }
         | ObjectKind::DateTimeFormat { .. }
@@ -425,6 +438,13 @@ where
         17 => ObjectKind::RegExp {
             source: StringId::new(input.u32()?),
             flags: StringId::new(input.u32()?),
+        },
+        35 => ObjectKind::RegExpStringIterator {
+            regexp: ObjectId::new(input.u32()?),
+            input: StringId::new(input.u32()?),
+            global: input.flag()?,
+            unicode: input.flag()?,
+            done: input.flag()?,
         },
         18 => ObjectKind::Segmenter {
             granularity: StringId::new(input.u32()?),

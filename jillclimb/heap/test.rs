@@ -832,6 +832,90 @@ fn regexp_last_index() {
     }
 }
 
+/// A species matcher may be an ordinary object. Its identity and the
+/// subject must predate the iterator even when it is exhausted.
+#[test]
+fn regexp_iterator_identities() {
+    let object = |kind| Record::Object {
+        kind,
+        prototype: None,
+        extensible: true,
+    };
+    let image = |matcher, subject, valid| {
+        let records = [
+            object(ObjectKind::Ordinary),
+            Record::String { end: 2 },
+            object(ObjectKind::RegExpStringIterator {
+                regexp: ObjectId::new(matcher),
+                input: StringId::new(subject),
+                global: true,
+                unicode: true,
+                done: true,
+            }),
+            object(ObjectKind::Ordinary),
+            Record::String { end: 4 },
+        ];
+        check_image(&records, &[0xd834, 0xdd1e, 65, 66], valid);
+    };
+    image(0, 1, true);
+    for matcher in [1, 2, 3, u32::MAX] {
+        image(matcher, 1, false);
+    }
+    for subject in [0, 2, 4, u32::MAX] {
+        image(0, subject, false);
+    }
+}
+
+/// Aliases to a species matcher and a virtual lone-surrogate subject
+/// survive restore. Each of the three serialized flags must be Boolean.
+#[test]
+fn regexp_iterator_flags() {
+    let policy = Policy::default();
+    let host = Provider::default();
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 3, 0)).unwrap();
+    let input = heap.intern(&host, &mut budget, &[0xdc00]).unwrap();
+    let regexp = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    for done in [false, true] {
+        let kind = ObjectKind::RegExpStringIterator {
+            regexp,
+            input,
+            global: !done,
+            unicode: true,
+            done,
+        };
+        heap.create_object(&host, &mut budget, kind, None).unwrap();
+    }
+    let (data, checkpoint) = Packet::capture(&host, &budget, &heap);
+    let mut stream = data.clone();
+    let (mut reader, mut resumed) =
+        Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+    let restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut reader)).unwrap();
+    reader.finish().unwrap();
+    for index in 1..3 {
+        assert_eq!(
+            heap.object_at(index).unwrap(),
+            restored.object_at(index).unwrap()
+        );
+    }
+    assert_eq!(restored.string(input).unwrap(), [0xdc00]);
+    for relative in 1..=3 {
+        let mut bad = data.clone();
+        let index = bad.0.len() - relative;
+        bad.0[index] = Atom::U8(2);
+        let (mut reader, mut resumed) =
+            Decoder::new(&host, &mut bad, &checkpoint, &policy, 1).unwrap();
+        let live = host.live.get();
+        let result = finish(Heap::read_snapshot(&host, &mut resumed, &mut reader));
+        assert!(matches!(result, Err(SnapshotError::Invalid)));
+        assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+        assert_eq!(host.live.get(), live);
+    }
+}
+
 /// Reject malformed ownership, ranges, registry collisions, aliases to the
 /// wrong kind and cycles even under a fully permissive policy.
 #[test]
