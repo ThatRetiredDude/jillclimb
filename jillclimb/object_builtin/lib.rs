@@ -30,6 +30,7 @@ impl Resume {
         match self.0 {
             Action::Value(_) | Action::Property(_) => Ok(()),
             Action::Definitions(next) => next.abandon(budget, heap),
+            Action::Enumerable(next) => next.abandon(budget, heap),
         }
     }
 }
@@ -39,6 +40,7 @@ enum Action {
     Value(Returned),
     Property(object_property::Resume),
     Definitions(object_definitions::Resume),
+    Enumerable(own_properties::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -55,6 +57,7 @@ enum Operation {
     Done(BuiltinStep),
     Immediate(Immediate),
     Definitions(Target),
+    Enumerable(Properties),
     String,
 }
 
@@ -109,6 +112,17 @@ where
             Ok(Complete(outcome))
         }
         Operation::String => pin!(object_string(host, budget, heap, method, call.receiver)).await,
+        Operation::Enumerable(selection) => {
+            let step = pin!(own_properties::begin(
+                host,
+                budget,
+                heap,
+                call.arg(0),
+                selection
+            ))
+            .await?;
+            Ok(step.map_resume(|next| Resume(Action::Enumerable(next))))
+        }
         Operation::Definitions(target) => {
             let step = pin!(object_definitions::begin(
                 host,
@@ -234,12 +248,8 @@ where
             )));
         }
         ObjectMethod::Keys => return Ok(Operation::Immediate(Immediate::List(Properties::Keys))),
-        ObjectMethod::Entries => {
-            return Ok(Operation::Immediate(Immediate::List(Properties::Entries)));
-        }
-        ObjectMethod::Values => {
-            return Ok(Operation::Immediate(Immediate::List(Properties::Values)));
-        }
+        ObjectMethod::Entries => return Ok(Operation::Enumerable(Properties::Entries)),
+        ObjectMethod::Values => return Ok(Operation::Enumerable(Properties::Values)),
         // TODO(anp) route shared iterable and assignment operations.
         ObjectMethod::Assign | ObjectMethod::FromEntries | ObjectMethod::GroupBy => {
             return Err(Fault::Unsupported);
@@ -312,6 +322,10 @@ where
         Action::Definitions(next) => {
             let step = pin!(object_definitions::resume(host, budget, heap, next, result)).await?;
             return Ok(step.map_resume(|next| Resume(Action::Definitions(next))));
+        }
+        Action::Enumerable(next) => {
+            let step = pin!(own_properties::resume(host, budget, heap, next, result)).await?;
+            return Ok(step.map_resume(|next| Resume(Action::Enumerable(next))));
         }
         Action::Value(kind) => kind,
     };

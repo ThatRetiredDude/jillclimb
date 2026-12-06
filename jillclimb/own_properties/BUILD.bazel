@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/descriptor_value",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/key_scope",
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/to_object",

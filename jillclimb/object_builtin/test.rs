@@ -554,6 +554,97 @@ fn enumerate_accessor() {
     );
 }
 
+/// Entries and values use the initial key list, then check each property's
+/// current descriptor. Getters receive the source and propagate exact throws.
+#[test]
+fn enumerable_getters() {
+    let mut realm = Realm::new();
+    let source = realm.object(Value::Null);
+    let getter = realm.heap.intrinsic(Intrinsic::Object).unwrap();
+    let first = realm.text("first");
+    let receiver = Value::Object(source);
+    assert_eq!(
+        realm.call(
+            ObjectMethod::DefineGetter,
+            receiver,
+            &[first, Value::Object(getter)]
+        ),
+        Return(Value::Undefined)
+    );
+    realm.put(source, "delete", Value::Null);
+    let hidden = realm.key("hidden");
+    let descriptor = Descriptor {
+        enumerable: false,
+        ..Descriptor::data(Value::Null)
+    };
+    ready(realm.heap.reserve(&Local, &mut realm.budget, 1, 0)).unwrap();
+    assert!(
+        realm
+            .heap
+            .define(&Local, &mut realm.budget, source, hidden, descriptor.into())
+            .unwrap()
+    );
+    let args = [receiver];
+    let call = Call {
+        receiver: Value::Null,
+        new_target: None,
+        args: &args,
+    };
+    let CallStep::Call {
+        callee,
+        receiver: this,
+        args: Arguments::None,
+        resume,
+    } = realm.begin(ObjectMethod::Values, call)
+    else {
+        panic!()
+    };
+    assert_eq!(callee, getter);
+    assert_eq!(this, receiver);
+    let CallStep::Complete(outcome) = realm.resume(resume, call, Err(receiver)) else {
+        panic!()
+    };
+    assert_eq!(outcome, BuiltinStep::Throw(receiver));
+    assert!(!realm.heap.has_work());
+    let CallStep::Call { resume, .. } = realm.begin(ObjectMethod::Entries, call) else {
+        panic!()
+    };
+    realm.put(source, "hidden", Value::Boolean(true));
+    let deleted = realm.key("delete");
+    assert!(
+        realm
+            .heap
+            .delete(&Local, &mut realm.budget, source, deleted)
+            .unwrap()
+    );
+    realm.put(source, "new", Value::Null);
+    let CallStep::Complete(Return(array)) = realm.resume(resume, call, Ok(Value::Number(4.0)))
+    else {
+        panic!()
+    };
+    assert!(!realm.heap.has_work());
+    let pairs = realm.items(array);
+    let [one, two] = pairs.as_slice() else {
+        panic!()
+    };
+    assert_eq!(realm.items(*one), [first, Value::Number(4.0)]);
+    assert_eq!(
+        realm.items(*two),
+        [realm.text("hidden"), Value::Boolean(true)]
+    );
+    assert!(matches!(
+        ready(object_builtin::call(
+            &Local,
+            &mut realm.budget,
+            &mut realm.heap,
+            ObjectMethod::Entries,
+            call
+        )),
+        Err(Fault::Unsupported)
+    ));
+    assert!(!realm.heap.has_work());
+}
+
 /// The @@toStringTag getter receives a boxed object. A non-string result
 /// uses the original built-in tag and an abrupt completion propagates.
 #[test]
