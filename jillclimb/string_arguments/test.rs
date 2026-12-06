@@ -465,3 +465,39 @@ fn integer_operands_and_getter_results() {
         TYPE
     );
 }
+
+/// Primitive raw templates leave no unobservable wrapper in the heap on
+/// an abrupt substitution, including failures after several literals.
+#[test]
+fn raw_primitive_rollback() {
+    let mut r = Realm::new();
+    let template = r.object();
+    let raw = r.text(&[0xd800, 0xdc00, 65]);
+    let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::Match).unwrap());
+    r.property(template, "raw", Some(raw));
+    let slots = r.heap.slot_count().unwrap();
+    assert_eq!(
+        r.drive(
+            StringMethod::Raw,
+            Value::Undefined,
+            &[template, Value::Null, symbol],
+            &[]
+        ),
+        TYPE
+    );
+    assert_eq!(r.heap.slot_count().unwrap(), slots);
+}
+
+/// Numeric concat receivers must not leave intermediate guest strings
+/// behind when a later argument cannot be converted to a string.
+#[test]
+fn concat_primitive_rollback() {
+    let mut r = Realm::new();
+    let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::Match).unwrap());
+    let slots = r.heap.slot_count().unwrap();
+    assert_eq!(
+        r.drive(StringMethod::Concat, Value::Number(899.0), &[symbol], &[]),
+        TYPE
+    );
+    assert_eq!(r.heap.slot_count().unwrap(), slots);
+}

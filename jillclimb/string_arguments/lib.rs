@@ -7,14 +7,14 @@ use core::pin::pin;
 
 use access::Get;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
-use coerce::{Text, to_number, to_string};
+use coerce::{Text, to_number};
 use heap::{Heap, HeapHost};
 use intrinsic::StringMethod;
+use object_receiver::Receiver;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
 use string_builtin::Codes;
-use to_object::to_object;
-use value::{ObjectId, StringId, Value};
+use value::Value;
 
 const TYPE: Step = Step::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 const RANGE: Step = Step::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range)));
@@ -28,7 +28,7 @@ pub struct Resume(Pending);
 enum Pending {
     Subject(text_primitive::Resume),
     Raw,
-    Length(ObjectId, array_length::Resume),
+    Length(Receiver, array_length::Resume),
     Prepare(Parts),
     Element(Parts),
     Number(Parts, primitive::Resume),
@@ -55,11 +55,11 @@ impl Parts {
         }
     }
 
-    fn operand<H>(
-        self,
+    async fn operand<H>(
+        &mut self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         call: Call<'_>,
     ) -> Result<Get, Fault<H::Error>>
     where
@@ -68,21 +68,22 @@ impl Parts {
         let index = if let Output::Raw {
             object,
             substitutions,
-        } = self.output
+        } = &mut self.output
         {
             // Alternate literals and available substitutions. Once all
             // substitutions are used, every remaining slot is a literal.
             let pair = self.next >> 1;
-            if pair < substitutions && !self.next.is_multiple_of(2) {
+            if pair < *substitutions && !self.next.is_multiple_of(2) {
                 pair.checked_add(1).ok_or(Fault::Overflow)?
             } else {
                 let index = self
                     .next
-                    .checked_sub(pair.min(substitutions))
+                    .checked_sub(pair.min(*substitutions))
                     .ok_or(Fault::InvalidState)?;
                 let mut digits = [0; 20];
                 let name = heap::index_units(index, &mut digits).ok_or(Fault::Overflow)?;
-                return access::named(host, budget, heap, object, name);
+                let got = pin!(object.lookup(host, budget, heap, name)).await?;
+                return Ok(got.unwrap_or(Get::Value(Value::Undefined)));
             }
         } else {
             self.next
@@ -119,7 +120,8 @@ impl Parts {
             let mut value = if let Some(value) = received.take() {
                 value
             } else {
-                match self.operand(host, budget, heap, call)? {
+                let got = pin!(self.operand(host, budget, heap, call)).await?;
+                match got {
                     Get::Value(value) => value,
                     Get::Getter(callee) => {
                         let Output::Raw { object, .. } = self.output else {
@@ -127,7 +129,7 @@ impl Parts {
                         };
                         return Ok(Step::Run(CallStep::Call {
                             callee,
-                            receiver: Value::Object(object),
+                            receiver: object.value(),
                             args: Arguments::None,
                             resume: Resume(Pending::Element(self)),
                         }));
@@ -174,9 +176,9 @@ impl Parts {
 #[derive(Clone, Copy, Debug)]
 enum Output {
     Codes(Codes),
-    Concat(StringId),
+    Concat(Value),
     Raw {
-        object: ObjectId,
+        object: Receiver,
         substitutions: usize,
     },
 }
@@ -208,33 +210,43 @@ impl Output {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        mut args: &[Value],
+        args: &[Value],
     ) -> Result<Step, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let (method, receiver) = match self {
-            Self::Codes(Codes::Units) => (StringMethod::FromCharCode, Value::Undefined),
-            Self::Codes(Codes::Points) => (StringMethod::FromCodePoint, Value::Undefined),
-            Self::Concat(subject) => (StringMethod::Concat, Value::String(subject)),
-            Self::Raw { .. } => {
-                if let Some((&first, rest)) = args.split_first() {
-                    let Some(id) = pin!(to_string(host, budget, heap, first)).await? else {
-                        return Ok(TYPE);
-                    };
-                    args = rest;
-                    (StringMethod::Concat, Value::String(id))
-                } else {
-                    (StringMethod::Constructor, Value::Undefined)
-                }
-            }
-        };
         let call = Call {
-            receiver,
+            receiver: Value::Undefined,
             args,
             new_target: None,
         };
-        let result = pin!(string_builtin::call(host, budget, heap, method, call)).await?;
+        let result = match self {
+            Self::Codes(codes) => {
+                let method = match codes {
+                    Codes::Units => StringMethod::FromCharCode,
+                    Codes::Points => StringMethod::FromCodePoint,
+                };
+                pin!(string_builtin::call(host, budget, heap, method, call)).await?
+            }
+            Self::Concat(subject) => {
+                pin!(string_builtin::join(host, budget, heap, subject, args)).await?
+            }
+            Self::Raw { .. } => match args.split_first() {
+                Some((&first, rest)) => {
+                    pin!(string_builtin::join(host, budget, heap, first, rest)).await?
+                }
+                None => {
+                    pin!(string_builtin::call(
+                        host,
+                        budget,
+                        heap,
+                        StringMethod::Constructor,
+                        call
+                    ))
+                    .await?
+                }
+            },
+        };
         Ok(Step::Run(CallStep::Complete(result)))
     }
 }
@@ -261,31 +273,21 @@ where
         return pin!(subject(host, budget, heap, call, step)).await;
     }
     if method == StringMethod::Raw {
-        let template = call.arg(0);
-        let Some(got) = pin!(access::named_v(
-            host,
-            budget,
-            heap,
-            template,
-            &b"raw".map(u16::from)
-        ))
-        .await?
-        else {
+        let Some(mut template) = Receiver::new(call.arg(0)) else {
+            return Ok(TYPE);
+        };
+        let name = b"raw".map(u16::from);
+        let Some(got) = pin!(template.lookup(host, budget, heap, &name)).await? else {
             return Ok(TYPE);
         };
         return match got {
             Get::Value(value) => pin!(literals(host, budget, heap, call, value)).await,
-            Get::Getter(callee) => {
-                let object = pin!(to_object(host, budget, heap, template))
-                    .await?
-                    .ok_or(Fault::InvalidState)?;
-                Ok(Step::Run(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(object),
-                    args: Arguments::None,
-                    resume: Resume(Pending::Raw),
-                }))
-            }
+            Get::Getter(callee) => Ok(Step::Run(CallStep::Call {
+                callee,
+                receiver: template.value(),
+                args: Arguments::None,
+                resume: Resume(Pending::Raw),
+            })),
         };
     }
     let codes = if method == StringMethod::FromCharCode {
@@ -381,10 +383,11 @@ where
             step.map_resume(|pending| Resume(Pending::Subject(pending))),
         ));
     };
-    let Some(id) = pin!(to_string(host, budget, heap, value)).await? else {
+    let Some(text) = Text::new(value)? else {
         return Ok(TYPE);
     };
-    pin!(Output::Concat(id).arguments(host, budget, heap, call)).await
+    text.units(heap.strings()?)?;
+    pin!(Output::Concat(value).arguments(host, budget, heap, call)).await
 }
 
 async fn literals<H>(
@@ -397,10 +400,10 @@ async fn literals<H>(
 where
     H: HeapHost,
 {
-    let Some(object) = pin!(to_object(host, budget, heap, value)).await? else {
+    let Some(mut object) = Receiver::new(value) else {
         return Ok(TYPE);
     };
-    let got = pin!(array_length::begin(host, budget, heap, object)).await?;
+    let got = pin!(array_length::of(host, budget, heap, &mut object)).await?;
     pin!(length(host, budget, heap, call, object, got)).await
 }
 
@@ -409,7 +412,7 @@ async fn length<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     call: Call<'_>,
-    object: ObjectId,
+    object: Receiver,
     got: array_length::Step,
 ) -> Result<Step, Fault<H::Error>>
 where

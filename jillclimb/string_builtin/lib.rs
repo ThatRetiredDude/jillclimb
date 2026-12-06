@@ -61,6 +61,9 @@ impl<H: HeapHost> Context<'_, H> {
         if matches!(call.receiver, Value::Null | Value::Undefined) {
             return Ok(Input::Ready(TYPE));
         }
+        if method == StringMethod::Concat {
+            return Ok(Input::Ready(self.concat(call.receiver, call.args)?));
+        }
         if matches!(
             method,
             StringMethod::Match | StringMethod::MatchAll | StringMethod::Search
@@ -153,8 +156,11 @@ impl<H: HeapHost> Context<'_, H> {
         Ok(Action::make(length, Contents::Codes(codes)))
     }
 
-    fn concat(&mut self, source: StringId, args: &[Value]) -> Result<Action, Fault<H::Error>> {
-        let size = self.heap.string(source)?.len();
+    fn concat(&mut self, source: Value, args: &[Value]) -> Result<Action, Fault<H::Error>> {
+        let Some(first) = coerce::Text::new(source)? else {
+            return Ok(TYPE);
+        };
+        let size = first.units(self.heap.strings()?)?.len();
         let mut length = size;
         for &arg in args {
             self.budget.charge(self.host, Resource::Fuel, 1)?;
@@ -165,8 +171,8 @@ impl<H: HeapHost> Context<'_, H> {
                 .checked_add(part.units(self.heap.strings()?)?.len())
                 .ok_or(Fault::Overflow)?;
         }
-        if size == length {
-            return Ok(Action::Return(Value::String(source)));
+        if size == length && matches!(source, Value::String(_)) {
+            return Ok(Action::Return(source));
         }
         Ok(Action::make(length, Contents::Concat(source)))
     }
@@ -398,7 +404,6 @@ impl<H: HeapHost> Context<'_, H> {
             StringMethod::CharAt => self.element(source, arg, Element::Char),
             StringMethod::CharCodeAt => self.element(source, arg, Element::Code),
             StringMethod::CodePointAt => self.element(source, arg, Element::Point),
-            StringMethod::Concat => self.concat(source, call.args),
             StringMethod::EndsWith => self.search(source, call, Search::EndsWith, true),
             StringMethod::StartsWith => self.search(source, call, Search::StartsWith, true),
             StringMethod::IndexOf => self.search(source, call, Search::IndexOf, false),
@@ -446,6 +451,7 @@ impl<H: HeapHost> Context<'_, H> {
             StringMethod::Sup => self.html(source, "sup", None),
             StringMethod::ToString
             | StringMethod::ValueOf
+            | StringMethod::Concat
             | StringMethod::FromCharCode
             | StringMethod::FromCodePoint
             | StringMethod::Raw
@@ -613,7 +619,7 @@ impl Codes {
 enum Contents {
     Empty,
     Codes(Codes),
-    Concat(StringId),
+    Concat(Value),
     Part(StringId, Range<usize>),
     Repeat(StringId),
     Pad {
@@ -696,8 +702,7 @@ impl<H: HeapHost> Writer<'_, H> {
                 Ok(())
             }
             Contents::Concat(source) => {
-                self.extend(get(source)?.iter().copied())?;
-                for &arg in args {
+                for arg in core::iter::once(source).chain(args.iter().copied()) {
                     self.budget.charge(self.host, Resource::Fuel, 1)?;
                     let part = coerce::Text::new(arg)?.ok_or(Fault::InvalidState)?;
                     self.extend(part.units(strings)?.iter().copied())?;
@@ -816,6 +821,36 @@ where
             ctx.operation(method, source, call, language)?
         }
     };
+    pin!(finish(ctx, action, call.args)).await
+}
+
+/// Join converted primitives without publishing intermediate spellings.
+/// Null and undefined are valid results of an object's conversion.
+pub async fn join<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    first: Value,
+    rest: &[Value],
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let mut ctx = Context { host, budget, heap };
+    let action = ctx.concat(first, rest)?;
+    pin!(finish(ctx, action, rest)).await
+}
+
+async fn finish<H>(
+    mut ctx: Context<'_, H>,
+    action: Action,
+    args: &[Value],
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let host = ctx.host;
     match action {
         Action::Return(value) => Ok(BuiltinStep::Return(value)),
         Action::Error(error) => Ok(BuiltinStep::Error(error)),
@@ -825,7 +860,7 @@ where
         Action::Build(product) => {
             let (slots, units) = product.storage();
             pin!(ctx.heap.reserve(host, ctx.budget, slots, units)).await?;
-            Ok(BuiltinStep::Return(ctx.finish(product, call.args)?))
+            Ok(BuiltinStep::Return(ctx.finish(product, args)?))
         }
     }
 }

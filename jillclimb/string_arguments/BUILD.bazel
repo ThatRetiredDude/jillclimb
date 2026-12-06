@@ -11,11 +11,11 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/object_receiver",
         "//jillclimb/policy",
         "//jillclimb/primitive",
         "//jillclimb/string_builtin",
         "//jillclimb/text_primitive",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )
