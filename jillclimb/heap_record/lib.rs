@@ -3,21 +3,20 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::num::NonZeroU32;
-
 use buffers::BufferId;
 use collator_style::{CaseFirst, Locale, Order, Sensitivity, Usage};
 use collection::{CollectionId, CollectionIterator};
 use date::Time;
 use disposal::{Action, Stack};
+use heap_fields::{read_index, write_index};
 use intrinsic::Builtin;
+use length::Length;
 use object_kind::{
     ActiveIterator, ArrayIteration, GeneratorState, JointIterator, JointKind, ObjectKind,
     ProxyKind, ProxySlots, ZipMode,
 };
 use policy::{Fault, Host};
-use private_element::PrivateElement;
-use property::{Descriptor, Kind};
+use property::Descriptor;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use typed_array::{DataView, TypedArray};
 use value::{BigIntId, ObjectId, PrivateId, PropertyKey, StringId, SymbolId, Value};
@@ -183,31 +182,7 @@ impl Record {
                 out.u8(15)?;
                 out.u32(owner.index())?;
                 out.u32(name.index())?;
-                let definition = matches!(member, PrivateMember::Definition(_));
-                match member {
-                    PrivateMember::Own(PrivateElement::Field(value)) => {
-                        out.u8(0)?;
-                        out.value(value)
-                    }
-                    PrivateMember::Own(PrivateElement::Method(function))
-                    | PrivateMember::Definition(PrivateElement::Method(function)) => {
-                        out.u8(if definition { 3 } else { 1 })?;
-                        out.u32(function.index())
-                    }
-                    PrivateMember::Own(PrivateElement::Accessor { get, set })
-                    | PrivateMember::Definition(PrivateElement::Accessor { get, set }) => {
-                        out.u8(if definition { 4 } else { 2 })?;
-                        write_index(out, get.map(ObjectId::index))?;
-                        write_index(out, set.map(ObjectId::index))
-                    }
-                    PrivateMember::Instance(origin) => {
-                        out.u8(5)?;
-                        out.u32(origin.get())
-                    }
-                    PrivateMember::Definition(PrivateElement::Field(_)) => {
-                        Err(SnapshotError::Invalid)
-                    }
-                }
+                heap_fields::write_member(out, member)
             }
             Self::Template {
                 program,
@@ -237,24 +212,7 @@ impl Record {
                 out.u8(5)?;
                 out.u32(owner.index())?;
                 out.value(key.value())?;
-                out.flag(descriptor.is_some())?;
-                if let Some(d) = descriptor {
-                    out.flag(d.configurable)?;
-                    out.flag(d.enumerable)?;
-                    match d.kind {
-                        Kind::Data { value, writable } => {
-                            out.u8(0)?;
-                            out.flag(writable)?;
-                            out.value(value)?;
-                        }
-                        Kind::Accessor { get, set } => {
-                            out.u8(1)?;
-                            write_index(out, get.map(ObjectId::index))?;
-                            write_index(out, set.map(ObjectId::index))?;
-                        }
-                    }
-                }
-                Ok(())
+                heap_fields::write_descriptor(out, descriptor)
             }
         }
     }
@@ -321,28 +279,7 @@ impl Record {
             15 => Ok(Self::Private {
                 owner: ObjectId::new(input.u32()?),
                 name: PrivateId::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
-                member: match input.u8()? {
-                    0 => PrivateMember::Own(PrivateElement::Field(input.value()?)),
-                    tag @ 1..=4 => {
-                        let element = if matches!(tag, 1 | 3) {
-                            PrivateElement::Method(ObjectId::new(input.u32()?))
-                        } else {
-                            PrivateElement::Accessor {
-                                get: read_index(input)?.map(ObjectId::new),
-                                set: read_index(input)?.map(ObjectId::new),
-                            }
-                        };
-                        if matches!(tag, 3 | 4) {
-                            PrivateMember::Definition(element)
-                        } else {
-                            PrivateMember::Own(element)
-                        }
-                    }
-                    5 => PrivateMember::Instance(
-                        NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
-                    ),
-                    _ => return Err(SnapshotError::Invalid),
-                },
+                member: heap_fields::read_member(input)?,
             }),
             8 => Ok(Self::Template {
                 program: input.u32()?,
@@ -354,37 +291,11 @@ impl Record {
                 prototype: read_index(input)?.map(ObjectId::new),
                 kind: read_kind(input)?,
             }),
-            5 => {
-                let owner = ObjectId::new(input.u32()?);
-                let key = read_key(input)?;
-                let descriptor = if input.flag()? {
-                    let configurable = input.flag()?;
-                    let enumerable = input.flag()?;
-                    let kind = match input.u8()? {
-                        0 => Kind::Data {
-                            writable: input.flag()?,
-                            value: input.value()?,
-                        },
-                        1 => Kind::Accessor {
-                            get: read_index(input)?.map(ObjectId::new),
-                            set: read_index(input)?.map(ObjectId::new),
-                        },
-                        _ => return Err(SnapshotError::Invalid),
-                    };
-                    Some(Descriptor {
-                        configurable,
-                        enumerable,
-                        kind,
-                    })
-                } else {
-                    None
-                };
-                Ok(Self::Property {
-                    owner,
-                    key,
-                    descriptor,
-                })
-            }
+            5 => Ok(Self::Property {
+                owner: ObjectId::new(input.u32()?),
+                key: read_key(input)?,
+                descriptor: heap_fields::read_descriptor(input)?,
+            }),
             _ => Err(SnapshotError::Invalid),
         }
     }
@@ -410,33 +321,10 @@ pub struct JointItem {
     pub done: bool,
 }
 
-fn write_index<H, W>(
-    out: &mut Encoder<'_, H, W>,
-    index: Option<u32>,
-) -> Result<(), SnapshotError<H::Error, W::Error>>
-where
-    H: Host,
-    W: Writer,
-{
-    out.flag(index.is_some())?;
-    if let Some(index) = index {
-        out.u32(index)?;
-    }
-    Ok(())
-}
-
-fn read_index<H, R>(
-    input: &mut Decoder<'_, H, R>,
-) -> Result<Option<u32>, SnapshotError<H::Error, R::Error>>
-where
-    H: Host,
-    R: Reader,
-{
-    if input.flag()? {
-        Ok(Some(input.u32()?))
-    } else {
-        Ok(None)
-    }
+#[derive(Clone, Copy)]
+enum Formatter {
+    Date,
+    Number,
 }
 
 // Sharing the tagged word prefix avoids accumulating fallible write
@@ -774,6 +662,9 @@ where
     }
 }
 
+// Each fallible read can need a separate host or codec error temporary.
+// Decode large payloads separately and forward delegated results directly
+// to keep those temporaries out of the common dispatch frame.
 fn read_kind<H, R>(
     input: &mut Decoder<'_, H, R>,
 ) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
@@ -795,22 +686,7 @@ where
             target: ObjectId::new(input.u32()?),
             count: input.u32()?,
         },
-        82 => ObjectKind::Proxy {
-            kind: match input.u8()? {
-                0 => ProxyKind::Object,
-                1 => ProxyKind::Function,
-                2 => ProxyKind::Constructor,
-                _ => return Err(SnapshotError::Invalid),
-            },
-            slots: if input.flag()? {
-                Some(ProxySlots {
-                    target: ObjectId::new(input.u32()?),
-                    handler: ObjectId::new(input.u32()?),
-                })
-            } else {
-                None
-            },
-        },
+        82 => return read_proxy(input),
         83 => ObjectKind::ProxyRevoker(read_index(input)?.map(ObjectId::new)),
         4 => ObjectKind::Boolean(input.flag()?),
         5 => ObjectKind::Number(f64::from_bits(input.u64()?)),
@@ -822,21 +698,17 @@ where
             }
             ObjectKind::Date(n)
         }
-        46 => ObjectKind::DisposableStack(Stack::read(input)?),
-        80 => ObjectKind::Temporal(temporal_record::read(input)?),
-        77 => ObjectKind::DurationFormat(duration_record::read(input)?),
-        81 => ObjectKind::Duration(duration_fields(input)?),
+        46 => return Stack::read(input).map(ObjectKind::DisposableStack),
+        80 => return temporal_record::read(input).map(ObjectKind::Temporal),
+        77 => return duration_record::read(input).map(ObjectKind::DurationFormat),
+        81 => return duration_fields(input).map(ObjectKind::Duration),
         7 => ObjectKind::String(StringId::new(input.u32()?)),
         73 => ObjectKind::DisplayNames(
             display_style::Settings::from_token(input.u8()?).ok_or(SnapshotError::Invalid)?,
         ),
         23 => ObjectKind::Locale(StringId::new(input.u32()?)),
-        24 => ObjectKind::DateTimeFormat {
-            locale: StringId::new(input.u32()?),
-            bound: read_index(input)?.map(ObjectId::new),
-            options: date_record::read(input)?,
-        },
-        52 => read_collator(input)?,
+        24 => return read_formatter(input, Formatter::Date),
+        52 => return read_collator(input),
         78 => {
             let tag = input.u8()?;
             let kind =
@@ -853,14 +725,10 @@ where
             let style = list_style::Style::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?;
             ObjectKind::ListFormat(list_style::Format::new(kind, style).with_locale(locale))
         }
-        79 => ObjectKind::RelativeTimeFormat(relative_record::read(input)?),
+        79 => return relative_record::read(input).map(ObjectKind::RelativeTimeFormat),
         25 => ObjectKind::FormatFunction(ObjectId::new(input.u32()?)),
-        26 => ObjectKind::NumberFormat {
-            locale: StringId::new(input.u32()?),
-            bound: read_index(input)?.map(ObjectId::new),
-            options: number_record::read(input)?,
-        },
-        74 => ObjectKind::PluralRules(number_record::read_plural(input)?),
+        26 => return read_formatter(input, Formatter::Number),
+        74 => return number_record::read_plural(input).map(ObjectKind::PluralRules),
         8 => ObjectKind::Symbol(SymbolId::new(input.u32()?)),
         9 => ObjectKind::StringIterator {
             string: StringId::new(input.u32()?),
@@ -875,49 +743,21 @@ where
                 ObjectKind::WrappedIterator { iterator, next }
             }
         }
-        71 => ObjectKind::IteratorHelper(iterator_state::State::read(input)?),
+        71 => return iterator_state::State::read(input).map(ObjectKind::IteratorHelper),
         62 => ObjectKind::IteratorUnwrap(input.flag()?),
         63 => ObjectKind::IteratorReject(ObjectId::new(input.u32()?)),
-        72 => ObjectKind::JointIterator(read_joint(input)?),
-        10 => {
-            let array = read_index(input)?.map(ObjectId::new);
-            let index = input.size()?;
-            if index > 9_007_199_254_740_991 {
-                return Err(SnapshotError::Invalid);
-            }
-            let kind = match input.u8()? {
-                0 => ArrayIteration::Key,
-                1 => ArrayIteration::Value,
-                2 => ArrayIteration::Entry,
-                _ => return Err(SnapshotError::Invalid),
-            };
-            ObjectKind::ArrayIterator { array, index, kind }
-        }
-        tag @ (12 | 45) => ObjectKind::Function {
-            program: input.u32()?,
-            function: input.u32()?,
-            environment: input.u32()?,
-            home: if tag == 45 {
-                Some(ObjectId::new(input.u32()?))
-            } else {
-                None
-            },
-        },
-        14 => ObjectKind::Promise(jobs::Promise::read_snapshot(input)?),
-        15 => ObjectKind::PromiseFunction(jobs::Function::read_snapshot(input)?),
+        72 => return read_joint(input).map(ObjectKind::JointIterator),
+        10 => return read_array_iterator(input),
+        tag @ (12 | 45) => return read_function(input, tag == 45),
+        14 => return jobs::Promise::read_snapshot(input).map(ObjectKind::Promise),
+        15 => return jobs::Function::read_snapshot(input).map(ObjectKind::PromiseFunction),
         16 => ObjectKind::BigInt(BigIntId::new(input.u32()?)),
         tag @ (17 | 104) => ObjectKind::RegExp {
             legacy: tag == 17,
             source: StringId::new(input.u32()?),
             flags: StringId::new(input.u32()?),
         },
-        35 => ObjectKind::RegExpStringIterator {
-            regexp: ObjectId::new(input.u32()?),
-            input: StringId::new(input.u32()?),
-            global: input.flag()?,
-            unicode: input.flag()?,
-            done: input.flag()?,
-        },
+        35 => return read_regexp_iterator(input),
         18 => ObjectKind::Segmenter {
             granularity: StringId::new(input.u32()?),
             locale: StringId::new(input.u32()?),
@@ -940,17 +780,123 @@ where
             buffer: ObjectId::new(input.u32()?),
             view: DataView::read_snapshot(input)?,
         },
-        53 => ObjectKind::WeakRef(weak_cell::Target::read(input)?),
+        53 => return weak_cell::Target::read(input).map(ObjectKind::WeakRef),
         54 => ObjectKind::FinalizationRegistry {
             cleanup: ObjectId::new(input.u32()?),
             last: None,
         },
-        36 => ObjectKind::Collection(CollectionId::read_snapshot(input)?),
-        37 => ObjectKind::CollectionIterator(CollectionIterator::read_snapshot(input)?),
+        36 => return CollectionId::read_snapshot(input).map(ObjectKind::Collection),
+        37 => return CollectionIterator::read_snapshot(input).map(ObjectKind::CollectionIterator),
         40 => ObjectKind::Generator(generator_state(input.u8()?).ok_or(SnapshotError::Invalid)?),
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(kind)
+}
+
+fn read_proxy<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    Ok(ObjectKind::Proxy {
+        kind: match input.u8()? {
+            0 => ProxyKind::Object,
+            1 => ProxyKind::Function,
+            2 => ProxyKind::Constructor,
+            _ => return Err(SnapshotError::Invalid),
+        },
+        slots: if input.flag()? {
+            Some(ProxySlots {
+                target: ObjectId::new(input.u32()?),
+                handler: ObjectId::new(input.u32()?),
+            })
+        } else {
+            None
+        },
+    })
+}
+
+fn read_array_iterator<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let array = read_index(input)?.map(ObjectId::new);
+    let index = input.size()?;
+    if index > Length::MAX.get() {
+        return Err(SnapshotError::Invalid);
+    }
+    let kind = match input.u8()? {
+        0 => ArrayIteration::Key,
+        1 => ArrayIteration::Value,
+        2 => ArrayIteration::Entry,
+        _ => return Err(SnapshotError::Invalid),
+    };
+    Ok(ObjectKind::ArrayIterator { array, index, kind })
+}
+
+fn read_regexp_iterator<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    Ok(ObjectKind::RegExpStringIterator {
+        regexp: ObjectId::new(input.u32()?),
+        input: StringId::new(input.u32()?),
+        global: input.flag()?,
+        unicode: input.flag()?,
+        done: input.flag()?,
+    })
+}
+
+fn read_function<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    has_home: bool,
+) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    Ok(ObjectKind::Function {
+        program: input.u32()?,
+        function: input.u32()?,
+        environment: input.u32()?,
+        home: if has_home {
+            Some(ObjectId::new(input.u32()?))
+        } else {
+            None
+        },
+    })
+}
+
+fn read_formatter<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    formatter: Formatter,
+) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let locale = StringId::new(input.u32()?);
+    let bound = read_index(input)?.map(ObjectId::new);
+    match formatter {
+        Formatter::Date => Ok(ObjectKind::DateTimeFormat {
+            locale,
+            bound,
+            options: date_record::read(input)?,
+        }),
+        Formatter::Number => Ok(ObjectKind::NumberFormat {
+            locale,
+            bound,
+            options: number_record::read(input)?,
+        }),
+    }
 }
 
 // The heap checks combined signs and bounds after joining both records.

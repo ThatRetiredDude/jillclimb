@@ -1,11 +1,14 @@
-//! Resume linked iterators and locale data on a bounded native stack.
+//! Restore linked heap records and reject malformed fields before resuming.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::thread;
+use std::{io, thread};
 
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Realm, SnapshotError, Value, compile};
+use jillclimb::Atom::{U8, U32, U64};
+use jillclimb::{
+    Atom, CompileOptions, Policy, Realm, SnapshotError, SnapshotReader, Value, compile,
+};
 use snapshot_examples::{Encoding, Input, Output};
 
 const SETUP: &str = r#"
@@ -26,6 +29,59 @@ const CHECK: &str = r#"
         last[0].segment === 'z' && last[0].index === 4 && last[1] === 3 &&
         pairs.next().done && values.next().done && words.next().done;
 "#;
+
+const STORE_BEFORE: &str = r"
+    let calls = '';
+    class Store {
+        #n = 0;
+        get #slot() { calls += 'g'; return this.#n; }
+        set #slot(n) { calls += 's'; this.#n = n; }
+        get value() { return this.#slot; }
+        set value(n) { this.#slot = n; }
+    }
+    const store = new Store();
+    const iter = [3, 7].values();
+    const alias = iter;
+    store.value = iter.next().value;
+";
+
+const STORE_AFTER: &str = r"
+    const saved = store.value;
+    store.value = alias.next().value;
+    saved === 3 && store.value === 7 && calls === 'sgsg' && iter.next().done;
+";
+
+struct Stop<'a> {
+    input: Input<'a>,
+    skip: usize,
+    field: Option<io::Result<Atom>>,
+}
+
+impl SnapshotReader for Stop<'_> {
+    type Error = io::Error;
+
+    fn read(&mut self) -> io::Result<Option<Atom>> {
+        if self.skip == 0 {
+            return self
+                .field
+                .take()
+                .expect("read past invalid field")
+                .map(Some);
+        }
+        self.skip -= 1;
+        self.input.read()
+    }
+}
+
+fn position(fields: &[Atom], width: usize, filter: impl Fn(&[Atom]) -> bool) -> usize {
+    let mut positions = fields
+        .windows(width)
+        .enumerate()
+        .filter(|(_, atoms)| filter(atoms));
+    let (found, _) = positions.next().expect("missing record");
+    assert!(positions.next().is_none(), "ambiguous record");
+    found
+}
 
 /// The heap validators share a native stack with restore and the host codec.
 /// Truncation must unwind cleanly before a retry resumes the same aliases.
@@ -145,4 +201,67 @@ fn japanese_word_cursor() {
             cursor.next().value.segment === 'カタ' && cursor.next().done;
     ",
     );
+}
+
+/// An invalid accessor flag or iterator index stops decoding at that field.
+/// A codec refusal remains distinguishable and a fresh restore preserves
+/// the getter/setter order and both aliases of the iterator.
+#[test]
+fn accessor_and_iterator_fields() {
+    let policy = Policy::default();
+    let options = CompileOptions::default();
+    let before = run(compile(&Local, STORE_BEFORE, options, &policy)).unwrap();
+    let after = run(compile(&Local, STORE_AFTER, options, &policy)).unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        run(realm.execute(&before)).unwrap();
+        let mut out = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut out).unwrap();
+        let mut input = out.input();
+        let mut fields = Vec::new();
+        while let Some(atom) = input.read().unwrap() {
+            fields.push(atom);
+        }
+        // Private accessor definition with a getter followed by a setter.
+        let setter = position(&fields, 8, |record| {
+            matches!(
+                record,
+                [U8(15), U32(_), U32(_), U8(4), U8(1), U32(_), U8(1), U32(_)]
+            )
+        }) + 6;
+        // Live array value iterator at its second element.
+        let index = position(&fields, 5, |kind| {
+            matches!(kind, [U8(10), U8(1), U32(_), U64(1), U8(1)])
+        }) + 3;
+        for (skip, field) in [
+            (setter, Ok(U8(2))),
+            (index, Ok(U64(1 << 53))),
+            (setter, Err(io::ErrorKind::Interrupted.into())),
+        ] {
+            let refused = field.is_err();
+            let mut stop = Stop {
+                input: out.input(),
+                skip,
+                field: Some(field),
+            };
+            let result = run(Realm::restore(&Local, &policy, &checkpoint, &mut stop));
+            assert!(stop.field.is_none());
+            if refused {
+                assert!(matches!(result, Err(SnapshotError::Codec(error))
+                    if error.kind() == io::ErrorKind::Interrupted));
+            } else {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+            }
+        }
+        let resumed = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut out.input(),
+        ))
+        .unwrap();
+        for current in [&realm, &resumed] {
+            assert_eq!(run(current.execute(&after)).unwrap(), Value::Boolean(true));
+        }
+    }
 }
