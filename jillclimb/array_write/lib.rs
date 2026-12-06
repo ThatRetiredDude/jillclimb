@@ -393,6 +393,9 @@ where
         Selection::Proxy(owner) | Selection::Indexed(owner, _) => {
             return Ok(Assignment::Intercept(owner));
         }
+        Selection::Namespace(_) => {
+            return Ok(Assignment::Ordinary(Set::Error(ErrorKind::Type)));
+        }
         Selection::Own(desc) => Some(desc),
         Selection::Absent => None,
     };

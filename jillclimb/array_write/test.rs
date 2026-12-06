@@ -553,3 +553,30 @@ fn atomic_definition_request() {
     }
     panic!("no successful definition");
 }
+
+/// An inherited namespace rejects both missing indices and length writes.
+/// Creating an own index directly still succeeds on an ordinary receiver.
+#[test]
+fn inherited_namespace_set() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let parent = ready(heap.create_namespace(&Local, &mut budget, 0)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
+        let child = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(parent))
+            .unwrap();
+        let index = 12_345;
+        for obj in [parent, child] {
+            assert_eq!(
+                ready(set(&Local, &mut budget, &mut heap, obj, index, Value::Null)).unwrap(),
+                REJECT
+            );
+            assert_eq!(
+                ready(set_length(&Local, &mut budget, &mut heap, obj, Length::MAX)).unwrap(),
+                REJECT
+            );
+        }
+        assert!(ready(define(&Local, &mut budget, &mut heap, child, index, Value::Null)).unwrap());
+    }
+}
