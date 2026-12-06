@@ -390,6 +390,55 @@ where
         .await
 }
 
+/// Strictly assign +0 to a possibly inherited or absent `lastIndex`.
+/// Even on an ordinary object a symbol method can perform this write
+/// before `RegExpExec` throws for missing internal slots.
+pub async fn reset<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let name = LAST_INDEX.map(u16::from);
+    let key = if let Some(key) = heap.find(host, budget, &name)? {
+        key
+    } else {
+        if !heap.extensible(id)? {
+            return Ok(false);
+        }
+        heap.reserve(host, budget, 2, name.len()).await?;
+        heap.intern(host, budget, &name)?
+    };
+    let key = PropertyKey::String(key);
+    let action = access::prepare_set(
+        host,
+        budget,
+        heap,
+        id,
+        key,
+        Value::Number(0.0),
+        Value::Object(id),
+    )?;
+    match action {
+        access::Set::Reject => Ok(false),
+        // TODO(anp) invoke guest setters through the VM.
+        access::Set::Setter(_) => Err(Fault::Unsupported),
+        access::Set::Define {
+            object,
+            descriptor,
+            create,
+        } => {
+            if create {
+                heap.reserve(host, budget, 1, 0).await?;
+            }
+            heap.define(host, budget, object, key, descriptor)
+        }
+    }
+}
+
 pub fn is_regexp<H>(
     host: &H,
     budget: &mut Budget,
