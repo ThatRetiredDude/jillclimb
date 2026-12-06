@@ -2,7 +2,6 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::{Cell, RefCell};
 use std::env;
 use std::fmt::Write;
 use std::fs;
@@ -10,6 +9,7 @@ use std::future::{Future, poll_fn};
 use std::path::PathBuf;
 use std::pin::pin;
 use std::process::Command;
+use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
@@ -79,8 +79,7 @@ function run(index, source) {
 
 #[derive(Default)]
 struct Recorder {
-    calls: Cell<u32>,
-    events: RefCell<Vec<String>>,
+    trace: Mutex<Trace>,
 }
 
 impl Recorder {
@@ -99,12 +98,12 @@ impl Recorder {
     where
         F: Future,
     {
-        let before = self.calls.get();
+        let before = self.trace.lock().unwrap().calls;
         let mut future = pin!(future);
         let mut context = Context::from_waker(Waker::noop());
         for pending in 0..32 {
             if let Poll::Ready(result) = future.as_mut().poll(&mut context) {
-                assert_eq!(self.calls.get() - before, pending);
+                assert_eq!(self.trace.lock().unwrap().calls - before, pending);
                 return result;
             }
         }
@@ -116,7 +115,7 @@ impl Recorder {
         let mut calls = Vec::new();
         for _ in 0..16 {
             match self.drive(realm.run_next_job()) {
-                Ok(true) => calls.push(self.calls.get()),
+                Ok(true) => calls.push(self.trace.lock().unwrap().calls),
                 Ok(false) => return Ok(calls),
                 Err(error) => return Err(format!("job:{error:?}")),
             }
@@ -148,9 +147,12 @@ impl ExtensionHost for Recorder {
             .copied()
             .unwrap_or(Value::Undefined);
         let text = primitive(arg, |id| utf16(call.string(id).unwrap()));
-        self.events.borrow_mut().push(format!("call:{text}"));
-        let count = self.calls.get() + 1;
-        self.calls.set(count);
+        let count = {
+            let mut trace = self.trace.lock().unwrap();
+            trace.events.push(format!("call:{text}"));
+            trace.calls += 1;
+            trace.calls
+        };
         let result = if call.arguments().get(1) == Some(&Value::Boolean(true)) {
             HostResult::Throw(arg)
         } else {
@@ -169,6 +171,12 @@ impl ExtensionHost for Recorder {
         .await;
         Ok(Some(result))
     }
+}
+
+#[derive(Default)]
+struct Trace {
+    calls: u32,
+    events: Vec<String>,
 }
 
 struct Sequence(u32);
@@ -555,11 +563,11 @@ fn observe(source: &str, strict: bool, grant_probe: bool) -> String {
     let host = Recorder::default();
     let (realm, _) = host.realm(&policy);
     let outcome = completion(&realm, host.drive(realm.execute(&program)));
-    host.events.borrow_mut().push(outcome);
+    host.trace.lock().unwrap().events.push(outcome);
     if let Err(error) = host.drain(&realm) {
         return error;
     }
-    host.events.borrow().join(" ")
+    host.trace.lock().unwrap().events.join(" ")
 }
 
 fn resume_jobs(
@@ -568,10 +576,10 @@ fn resume_jobs(
     probe: ObjectId,
     source: &str,
 ) -> Vec<u32> {
-    let calls = host.calls.get();
+    let calls = host.trace.lock().unwrap().calls;
     // Even a permissive destination must honor saved limits.
     let ceiling = Policy::permissive();
-    let recorded = host.events.borrow().len();
+    let recorded = host.trace.lock().unwrap().events.len();
     let images = [Encoding::Fixed, Encoding::Varint].map(|format| {
         let mut output = Output::new(format);
         let checkpoint = realm.snapshot(&mut output).unwrap();
@@ -602,12 +610,12 @@ fn resume_jobs(
             ),
             "{source} {result:?}"
         );
-        assert_eq!(denied.calls.get(), 0);
+        assert_eq!(denied.trace.lock().unwrap().calls, 0);
         drop(unbound);
 
         // Service identity and response position stay with the host.
         let resumed = Recorder::default();
-        resumed.calls.set(calls);
+        resumed.trace.lock().unwrap().calls = calls;
         let restored = run(Realm::restore(
             &resumed,
             &ceiling,
@@ -618,8 +626,8 @@ fn resume_jobs(
         restored.bind_function(probe, Some(PROBE)).unwrap();
         assert_eq!(resumed.drain(&restored).unwrap(), jobs, "{source}");
         assert_eq!(
-            resumed.events.borrow().as_slice(),
-            &host.events.borrow()[recorded..],
+            resumed.trace.lock().unwrap().events.as_slice(),
+            &host.trace.lock().unwrap().events[recorded..],
             "{source}"
         );
         let mut recovered = Output::new(Encoding::Fixed);
@@ -911,7 +919,7 @@ fn check_restores(seed: u32, sources: &[String], prefix_count: u32, filename: &s
             let host = Recorder::default();
             let (realm, probe) = host.realm(&policy);
             let outcome = completion(&realm, host.drive(realm.execute(&program)));
-            host.events.borrow_mut().push(outcome);
+            host.trace.lock().unwrap().events.push(outcome);
             drop(program);
             let mut prefix = 0;
             for _ in 0..schedule.draw() % prefix_count {
@@ -920,9 +928,9 @@ fn check_restores(seed: u32, sources: &[String], prefix_count: u32, filename: &s
                 }
                 prefix += 1;
             }
-            let calls = host.calls.get();
+            let calls = host.trace.lock().unwrap().calls;
             let jobs = resume_jobs(&host, &realm, probe, source);
-            let trace = host.events.borrow().join(" ");
+            let trace = host.trace.lock().unwrap().events.join(" ");
             assert_eq!(trace, observe(source, strict, true), "{source}");
             writeln!(
                 report,

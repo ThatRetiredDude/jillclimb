@@ -1,8 +1,9 @@
 //! Deterministic, per-request capabilities for the conformance host.
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use jillclimb::{
     ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall,
@@ -43,10 +44,10 @@ const CHILD: RealmSetup = RealmSetup::new(Some("$262"), GROUP)
 /// with fresh state and no authority to create secondary realms.
 #[derive(Default)]
 pub struct Services {
-    signal: Cell<Signal>,
-    fault: Cell<Option<Fault<TryReserveError>>>,
-    random: Cell<u64>,
-    secondary_realms: Cell<bool>,
+    signal: Mutex<Signal>,
+    fault: Mutex<Option<Fault<TryReserveError>>>,
+    random: AtomicU64,
+    secondary_realms: AtomicBool,
 }
 
 impl Services {
@@ -74,16 +75,24 @@ impl Services {
             realm.install(Some(agent), name, binding).await?;
         }
         let global = global.ok_or(ExecutionError::Fault(Fault::InvalidState))?;
-        self.secondary_realms.set(true);
+        self.secondary_realms.store(true, Ordering::Release);
         Ok(global)
     }
 
+    /// Completion state for this request, including duplicate signals.
+    ///
+    /// # Panics
+    /// Panics if a test host thread poisoned the completion lock.
     pub fn signal(&self) -> Signal {
-        self.signal.get()
+        *self.signal.lock().unwrap()
     }
 
+    /// Remove any fault observed by the print service.
+    ///
+    /// # Panics
+    /// Panics if a test host thread poisoned the fault lock.
     pub fn take_fault(&self) -> Option<Fault<TryReserveError>> {
-        self.fault.take()
+        self.fault.lock().unwrap().take()
     }
 
     fn observe(&self, units: &[u16]) {
@@ -93,17 +102,18 @@ impl Services {
             .copied()
             .eq("Test262:AsyncTestComplete".encode_utf16())
         {
-            self.signal.set(match self.signal.get() {
+            let mut signal = self.signal.lock().unwrap();
+            *signal = match *signal {
                 Signal::Pending => Signal::Complete,
                 Signal::Complete | Signal::Failed => Signal::Failed,
-            });
+            };
         } else if units
             .iter()
             .copied()
             .take(failure.len())
             .eq(failure.encode_utf16())
         {
-            self.signal.set(Signal::Failed);
+            *self.signal.lock().unwrap() = Signal::Failed;
         }
     }
 }
@@ -122,7 +132,7 @@ impl Host for Services {
     }
 
     fn allow_secondary_realms(&self) -> bool {
-        self.secondary_realms.get()
+        self.secondary_realms.load(Ordering::Acquire)
     }
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
@@ -131,8 +141,9 @@ impl Host for Services {
 
     /// `SplitMix64` with the same initial seed in each request.
     async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
-        let mut bits = self.random.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
-        self.random.set(bits);
+        const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+        let previous = self.random.fetch_add(STEP, Ordering::Relaxed);
+        let mut bits = previous.wrapping_add(STEP);
         bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         Ok(Some(bits ^ (bits >> 31)))
@@ -171,7 +182,7 @@ impl ExtensionHost for Services {
                 match call.string(id) {
                     Ok(units) => self.observe(units),
                     Err(error) => {
-                        self.fault.set(Some(error));
+                        *self.fault.lock().unwrap() = Some(error);
                         return Ok(None);
                     }
                 }
