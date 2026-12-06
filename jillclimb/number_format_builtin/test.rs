@@ -327,6 +327,14 @@ fn small_native_stack() {
             assert_eq!(js.heap.string(text).unwrap().len(), 512);
             let decimal = js.text("1.7976931348623157e308");
             assert_eq!(output(js.invoke(formatter, &[decimal])), value);
+            let supplementary = js.formatter(&[
+                ("numberingSystem", "mathbold"),
+                ("minimumFractionDigits", "100"),
+            ]);
+            let Value::String(wide) = output(js.invoke(supplementary, &[decimal])) else {
+                panic!("missing digit string");
+            };
+            assert_eq!(js.heap.string(wide).unwrap().len(), 921);
             let record = output(js.call(Method::ResolvedOptions, formatter, &[]));
             assert_eq!(
                 js.get(record, "minimumFractionDigits"),

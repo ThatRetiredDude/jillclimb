@@ -446,7 +446,7 @@ fn fields<'a>(
     let number = |n: u8| Data::Value(Value::Number(f64::from(n)));
     Some([
         Some(("locale", Data::Value(Value::String(locale)))),
-        Some(("numberingSystem", Data::String("latn"))),
+        Some(("numberingSystem", Data::String(options.system.name()))),
         Some(("style", Data::String(options.style.name()))),
         currency.map(|s| ("currency", Data::String(s))),
         currency_display.map(|s| ("currencyDisplay", Data::String(s))),

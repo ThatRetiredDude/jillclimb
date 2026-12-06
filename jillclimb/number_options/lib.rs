@@ -11,6 +11,7 @@ use number_style::{
     Options, Precision, Range, RoundingMode, Sign, Style, TrailingZero, UnitDisplay,
 };
 use number_unit::{Currency, Unit};
+use numbering_system::System;
 use policy::{Budget, Fault, Resource};
 use to_object::to_object;
 use value::{ObjectId, StringId, Value};
@@ -52,17 +53,22 @@ struct Reader<'a, H: HeapHost> {
 }
 
 impl<H: HeapHost> Reader<'_, H> {
-    fn read(&mut self) -> Result<Options, Error<H::Error>> {
+    fn read(&mut self, extension: Option<System>) -> Result<Options, Error<H::Error>> {
         locale_list::matcher(self.host, self.budget, self.heap, self.object)??;
+        let mut system = extension.unwrap_or_default();
         if let Some(text) = self.text("numberingSystem")? {
             let units = text.units(self.heap.strings()?)?;
             if !is_well_formed_type(units, || self.budget.charge(self.host, Resource::Fuel, 1))? {
                 return Err(ErrorKind::Range.into());
             }
+            if let Some(requested) = System::parse(units) {
+                system = requested;
+            }
         }
         let style = self.style()?;
         let notation = self.choice("notation")?;
         let mut options = Options {
+            system,
             style,
             notation,
             ..Options::default()
@@ -422,9 +428,12 @@ where
         Ok(tag) => tag,
         Err(error) => return Ok(Err(error)),
     };
-    let locale = locale(host, budget, heap, tag)?;
+    let extension = extension(host, budget, heap, tag)?;
     let options = if matches!(options, Value::Undefined) {
-        Options::default()
+        Options {
+            system: extension.unwrap_or_default(),
+            ..Options::default()
+        }
     } else {
         let Some(object) = to_object(host, budget, heap, options).await? else {
             return Ok(Err(ErrorKind::Type));
@@ -435,34 +444,35 @@ where
             heap,
             object,
         };
-        match reader.read() {
+        match reader.read(extension) {
             Ok(options) => options,
             Err(Error::Guest(error)) => return Ok(Err(error)),
             Err(Error::Terminal(fault)) => return Err(fault),
         }
     };
+    let locale = if Some(options.system) == extension {
+        options.system.locale()
+    } else {
+        "en"
+    };
     Ok(Ok(Resolved { locale, options }))
 }
 
-fn locale<H>(
+fn extension<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
     tag: Option<StringId>,
-) -> Result<&'static str, Fault<H::Error>>
+) -> Result<Option<System>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let Some(tag) = tag else { return Ok("en") };
+    let Some(tag) = tag else { return Ok(None) };
     let mut step = || budget.charge(host, Resource::Fuel, 1);
     let parsed = LanguageTag::parse(heap.string(tag)?, &mut step)?.ok_or(Fault::InvalidState)?;
-    // TODO(anp) Support additional digit alphabets from CLDR.
-    if let Some(nu) = parsed.keyword(Keyword::NumberingSystem, step)?
-        && nu == b"latn".map(u16::from)
-    {
-        return Ok("en-u-nu-latn");
-    }
-    Ok("en")
+    Ok(parsed
+        .keyword(Keyword::NumberingSystem, step)?
+        .and_then(System::parse))
 }
 
 fn fraction_defaults<E>(

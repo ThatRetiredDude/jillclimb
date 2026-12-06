@@ -287,3 +287,28 @@ fn grouping() {
     js.set(child, "useGrouping", Value::Number(1.0));
     assert_eq!(js.parse(Value::Undefined, options), Err(ErrorKind::Range));
 }
+
+/// A supported, differing explicit option removes the locale extension.
+/// An unsupported option leaves the supported request unchanged.
+#[test]
+fn numbering_overrides() {
+    let mut js = Realm::new();
+    let tag = js.text("en-AU-u-nu-mathbold");
+    for (option, locale, system) in [
+        ("LATN", "en", "latn"),
+        ("Arab", "en", "arab"),
+        ("native", "en-u-nu-mathbold", "mathbold"),
+        ("MATHBOLD", "en-u-nu-mathbold", "mathbold"),
+    ] {
+        let options = js.object(&[("numberingSystem", option)]);
+        let resolved = js.parse(tag, Value::Object(options)).unwrap();
+        assert_eq!(resolved.locale, locale);
+        assert_eq!(resolved.options.system.name(), system);
+    }
+    let unmatched = js.text("de-u-nu-arab");
+    assert_eq!(js.parse(unmatched, Value::Undefined).unwrap().locale, "en");
+    assert_eq!(
+        js.format(&[("numberingSystem", "hanidec")], 120.9),
+        "一二〇.九"
+    );
+}

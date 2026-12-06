@@ -10,6 +10,7 @@ use number_style::{
     Precision, Range, RoundingMode, Sign, Style, UnitDisplay,
 };
 use number_unit::{Currency, Unit, available_units};
+use numbering_system::{System, available};
 use policy::Fault;
 
 fn render(localized: &Localized<'_>) -> String {
@@ -252,4 +253,33 @@ fn ratios() {
             }
         }
     }
+}
+
+/// Digit substitutions include fractional and exponent digits. Supplementary
+/// characters and directionality marks must remain valid Unicode.
+#[test]
+fn digit_alphabets() {
+    for name in available() {
+        let system = System::parse(&name.encode_utf16().collect::<Vec<_>>()).unwrap();
+        let options = Options {
+            system,
+            grouping: Grouping::Off,
+            ..Options::default()
+        };
+        let expected: String = (0..10).rev().map(|n| system.digit(n).unwrap()).collect();
+        assert_eq!(format(9_876_543_210.0, options), expected);
+    }
+    let mut options = Options {
+        system: System::Arab,
+        ..Options::default()
+    };
+    assert_eq!(format(-1234.5, options), "\u{61c}-١٬٢٣٤٫٥");
+    options.style = Style::Percent;
+    assert_eq!(format(0.5, options), "٥٠٪\u{61c}");
+    options.style = Style::Decimal;
+    options.system = System::Arabext;
+    options.notation = Notation::Scientific;
+    assert_eq!(format(0.0012, options), "۱٫۲×۱۰^\u{200e}-\u{200e}۳");
+    options.system = System::Mathbold;
+    assert_eq!(format(1.23e45, options), "𝟏.𝟐𝟑E𝟒𝟓");
 }

@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/number_round",
         "//jillclimb/number_style",
         "//jillclimb/number_unit",
+        "//jillclimb/numbering_system",
         "//jillclimb/policy",
     ],
 )
@@ -22,6 +23,7 @@ host_test(
         "//jillclimb/number_round",
         "//jillclimb/number_style",
         "//jillclimb/number_unit",
+        "//jillclimb/numbering_system",
         "//jillclimb/policy",
     ],
 )

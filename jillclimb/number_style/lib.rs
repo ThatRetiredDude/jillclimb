@@ -6,6 +6,7 @@ use core::error::Error;
 use core::fmt;
 
 use number_unit::{Currency, Unit};
+use numbering_system::System;
 
 pub use rounding::RoundingMode;
 
@@ -13,6 +14,7 @@ pub use rounding::RoundingMode;
 /// defaults must be resolved before installing custom options.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Options {
+    pub system: System,
     pub style: Style,
     pub notation: Notation,
     pub grouping: Grouping,
