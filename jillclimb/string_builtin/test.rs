@@ -13,7 +13,7 @@ use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const RANGE: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
@@ -292,6 +292,32 @@ fn constructor_and_brand() {
         assert_eq!(state.call(method, Value::Object(ordinary), &[]), TYPE);
     }
     assert_eq!(state.call(StringMethod::Trim, Value::Null, &[]), TYPE);
+}
+
+/// Invalid payload and prototype handles cannot turn into valid handles
+/// during growth or publish a String wrapper with an unresolved slot.
+#[test]
+fn invalid_wrapper_handles() {
+    let mut state = State::new(&Policy::default());
+    let proto = state.object(None, &[]);
+    let memory = state.budget.used(Resource::MemoryBytes);
+    for (source, prototype) in [(Some(StringId::new(1)), proto), (None, ObjectId::new(1))] {
+        assert!(matches!(
+            ready(string_builtin::wrap(
+                &state.host,
+                &mut state.budget,
+                &mut state.heap,
+                source,
+                prototype
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+        assert!(matches!(
+            state.heap.kind(ObjectId::new(1)),
+            Err(Fault::InvalidState)
+        ));
+    }
 }
 
 /// Static constructors accept lone surrogates. Only code units use

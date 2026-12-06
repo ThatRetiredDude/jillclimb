@@ -5,29 +5,28 @@
 
 use core::pin::pin;
 
-use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::{to_number, to_string};
 use heap::{Heap, HeapHost};
-use intrinsic::StringMethod;
+use intrinsic::{Intrinsic, StringMethod};
 use length::Length;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
-use value::Value;
+use to_object::Prototype;
+use value::{StringId, Value};
 
 const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
 /// The VM owns the original arguments. Only completed conversions and
 /// the pending operation are saved on the metered guest stack.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
-    state: State,
-    pending: Pending,
-}
+pub struct Resume(Pending);
 
 #[derive(Clone, Copy, Debug)]
 enum Pending {
-    Primitive(primitive::Resume),
-    Pattern(string_regexp::Resume),
+    Primitive(State, primitive::Resume),
+    Pattern(State, string_regexp::Resume),
+    Prototype(Option<StringId>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,17 +129,11 @@ impl State {
     }
 
     fn primitive(self, step: CallStep<primitive::Resume>) -> CallStep<Resume> {
-        step.map_resume(|pending| Resume {
-            state: self,
-            pending: Pending::Primitive(pending),
-        })
+        step.map_resume(|pending| Resume(Pending::Primitive(self, pending)))
     }
 
     fn pattern(self, step: CallStep<string_regexp::Resume>) -> CallStep<Resume> {
-        step.map_resume(|pending| Resume {
-            state: self,
-            pending: Pending::Pattern(pending),
-        })
+        step.map_resume(|pending| Resume(Pending::Pattern(self, pending)))
     }
 }
 
@@ -246,7 +239,8 @@ where
     let args = [call.arg(0), call.arg(1)];
     let plan = Plan::of(method);
     let first_object = matches!(args[0], Value::Object(_));
-    let stage = if matches!(plan, Plan::Constructor) && first_object {
+    let converting = first_object || (call.new_target.is_some() && !call.args.is_empty());
+    let stage = if matches!(plan, Plan::Constructor) && converting {
         Stage::FirstString
     } else if matches!(plan, Plan::Native | Plan::Constructor) {
         Stage::Finish
@@ -285,20 +279,28 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.check(host)?;
+    budget.charge(host, Resource::Fuel, 1)?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
-    let state = resume.state;
-    let converted = match resume.pending {
-        Pending::Primitive(pending) => {
+    let (state, converted) = match resume.0 {
+        Pending::Prototype(source) => {
+            let value = match result {
+                Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
+                Ok(value) => value,
+            };
+            let prototype = to_object::prototype_value(heap, value, Intrinsic::StringPrototype)?;
+            let wrapper = pin!(string_builtin::wrap(host, budget, heap, source, prototype)).await?;
+            return Ok(CallStep::Complete(wrapper));
+        }
+        Pending::Primitive(state, pending) => {
             let step = pin!(primitive::resume(host, budget, heap, pending, result)).await?;
             if let CallStep::Complete(BuiltinStep::Return(value)) = step {
-                Some(value)
+                (state, Some(value))
             } else {
                 return Ok(state.primitive(step));
             }
         }
-        Pending::Pattern(pending) => {
+        Pending::Pattern(state, pending) => {
             let call = Call {
                 receiver: state.receiver,
                 ..call
@@ -310,7 +312,7 @@ where
             {
                 return Ok(state.pattern(step));
             }
-            None
+            (state, None)
         }
     };
     pin!(advance(host, budget, heap, state, call, converted)).await
@@ -380,6 +382,31 @@ where
             Value::String(id)
         };
         state.apply(heap, value)?;
+    }
+    if let Some(target) = call.new_target {
+        if !matches!(state.plan, Plan::Constructor) {
+            return Err(Fault::InvalidState);
+        }
+        let source = if call.args.is_empty() {
+            None
+        } else if let Value::String(id) = state.args[0] {
+            Some(id)
+        } else {
+            return Err(Fault::InvalidState);
+        };
+        return match to_object::prototype(host, budget, heap, target, Intrinsic::StringPrototype)? {
+            Prototype::Ready(prototype) => {
+                let wrapper =
+                    pin!(string_builtin::wrap(host, budget, heap, source, prototype)).await?;
+                Ok(CallStep::Complete(wrapper))
+            }
+            Prototype::Getter(callee) => Ok(CallStep::Call {
+                callee,
+                receiver: Value::Object(target),
+                args: Arguments::None,
+                resume: Resume(Pending::Prototype(source)),
+            }),
+        };
     }
     // TODO(anp) use frame scratch for arbitrary variadic guest conversions.
     let args = if matches!(state.plan, Plan::Native | Plan::Subject) || call.args.is_empty() {

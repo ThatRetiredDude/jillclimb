@@ -364,3 +364,85 @@ fn split_fallback_order() {
         ObjectKind::Array { length: 2, .. }
     ));
 }
+
+/// Construction converts the argument before invoking an inherited
+/// prototype getter. The getter observes the new target as its receiver.
+#[test]
+fn prototype_after_conversion() {
+    let mut realm = Realm::new();
+    let Value::Object(parent) = realm.object() else {
+        panic!()
+    };
+    let method = StringMethod::Constructor;
+    let target = realm
+        .heap
+        .create_object(
+            &Local,
+            &mut realm.budget,
+            ObjectKind::Builtin(Builtin::String(method)),
+            Some(parent),
+        )
+        .unwrap();
+    let name = realm
+        .heap
+        .intern_str(&Local, &mut realm.budget, "prototype")
+        .unwrap();
+    let descriptor = Partial {
+        change: Change::Accessor {
+            get: Some(Some(realm.convert)),
+            set: None,
+        },
+        ..Partial::default()
+    };
+    assert!(
+        realm
+            .heap
+            .define(
+                &Local,
+                &mut realm.budget,
+                parent,
+                PropertyKey::String(name),
+                descriptor
+            )
+            .unwrap()
+    );
+    let args = [realm.object()];
+    let text = realm.text("text");
+    let call = Call {
+        new_target: Some(target),
+        ..invoke(Value::Undefined, &args)
+    };
+    let step = realm.begin(method, call);
+    let pending = realm.pending(step, args[0], "string");
+    let step = realm.resume(pending, call, Ok(text));
+    let pending = realm.called(step, Value::Object(target), &[]);
+    let BuiltinStep::Return(Value::Object(wrapper)) =
+        done(realm.resume(pending, call, Ok(Value::Object(parent))))
+    else {
+        panic!()
+    };
+    assert_eq!(realm.heap.prototype(wrapper).unwrap(), Some(parent));
+    let ObjectKind::String(id) = realm.heap.kind(wrapper).unwrap() else {
+        panic!()
+    };
+    assert_eq!(Value::String(id), text);
+
+    let symbol = realm.heap.well_known(WellKnownSymbol::Match).unwrap();
+    assert_eq!(
+        done(realm.begin(
+            method,
+            Call {
+                args: &[Value::Symbol(symbol)],
+                ..call
+            }
+        )),
+        TYPE
+    );
+    let call = Call { args: &[], ..call };
+    let step = realm.begin(method, call);
+    let pending = realm.called(step, Value::Object(target), &[]);
+    assert_eq!(
+        done(realm.resume(pending, call, Err(text))),
+        BuiltinStep::Throw(text)
+    );
+}

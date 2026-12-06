@@ -91,7 +91,7 @@ impl<H: HeapHost> Context<'_, H> {
             target,
             Intrinsic::StringPrototype,
         )?;
-        Ok(Action::Build(Product::Wrapper { source, prototype }))
+        Ok(Action::Wrap { source, prototype })
     }
 
     fn string_value(&self, receiver: Value) -> Result<Action, Fault<H::Error>> {
@@ -484,23 +484,6 @@ impl<H: HeapHost> Context<'_, H> {
                 )?;
                 Ok(Value::String(id))
             }
-            Product::Wrapper { source, prototype } => {
-                let mut batch = self.heap.batch();
-                let string = if let Some(id) = source {
-                    id
-                } else {
-                    batch.intern(self.host, self.budget, &[])?
-                };
-                let object = batch.create_object(
-                    self.host,
-                    self.budget,
-                    ObjectKind::String(string),
-                    Some(prototype),
-                )?;
-                self.budget.check(self.host)?;
-                batch.commit();
-                Ok(Value::Object(object))
-            }
             Product::Iterator(string) => {
                 let prototype = self.heap.intrinsic(Intrinsic::StringIteratorPrototype)?;
                 let object = self.heap.create_object(
@@ -553,6 +536,10 @@ enum Action {
     Return(Value),
     Error(ErrorKind),
     Build(Product),
+    Wrap {
+        source: Option<StringId>,
+        prototype: ObjectId,
+    },
 }
 
 impl Action {
@@ -566,10 +553,6 @@ impl Action {
 
 enum Product {
     String(usize, Contents),
-    Wrapper {
-        source: Option<StringId>,
-        prototype: ObjectId,
-    },
     Iterator(StringId),
     Next {
         iterator: ObjectId,
@@ -583,11 +566,7 @@ impl Product {
     const fn storage(&self) -> (usize, usize) {
         match self {
             Self::String(length, _) => (1, *length),
-            Self::Wrapper { source: None, .. } => (2, 0),
-            Self::Wrapper {
-                source: Some(_), ..
-            }
-            | Self::Iterator(_) => (1, 0),
+            Self::Iterator(_) => (1, 0),
             Self::Next { point: None, .. } => (iterator_result::SLOTS, iterator_result::UNITS),
             Self::Next {
                 point: Some(point), ..
@@ -839,12 +818,47 @@ where
     match action {
         Action::Return(value) => Ok(BuiltinStep::Return(value)),
         Action::Error(error) => Ok(BuiltinStep::Error(error)),
+        Action::Wrap { source, prototype } => {
+            pin!(wrap(host, ctx.budget, ctx.heap, source, prototype)).await
+        }
         Action::Build(product) => {
             let (slots, units) = product.storage();
             pin!(ctx.heap.reserve(host, ctx.budget, slots, units)).await?;
             Ok(BuiltinStep::Return(ctx.finish(product, call.args)?))
         }
     }
+}
+
+/// Finish String construction after resolving the new target's prototype.
+pub async fn wrap<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    source: Option<StringId>,
+    prototype: ObjectId,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    heap.kind(prototype)?;
+    let slots = if let Some(id) = source {
+        heap.string(id)?;
+        1
+    } else {
+        2
+    };
+    pin!(heap.reserve(host, budget, slots, 0)).await?;
+    let mut batch = heap.batch();
+    let string = if let Some(id) = source {
+        id
+    } else {
+        batch.intern(host, budget, &[])?
+    };
+    let object = batch.create_object(host, budget, ObjectKind::String(string), Some(prototype))?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(BuiltinStep::Return(Value::Object(object)))
 }
 
 /// Prefix lookup for the UCD's three locale-sensitive case mappings.
