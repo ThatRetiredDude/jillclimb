@@ -14,20 +14,7 @@ const NODES: &[[u8; 12]] = include_bytes!("nodes.bin").as_chunks::<12>().0;
 const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
 const JIS: &[[u8; 4]] = include_bytes!("jis.bin").as_chunks::<4>().0;
 const JIS_LEAD: u16 = 0xfb3f;
-const ANCHORS: Anchors = {
-    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, common] = *include_bytes!("anchors.bin");
-    Anchors {
-        numeric: u16::from_le_bytes([a, b]),
-        greek: u16::from_le_bytes([c, d]),
-        kana: u16::from_le_bytes([e, f]),
-        bopomofo: u16::from_le_bytes([g, h]),
-        latin: u16::from_le_bytes([i, j]),
-        devanagari: u16::from_le_bytes([k, l]),
-        sinhala: u16::from_le_bytes([m, n]),
-        meetei: u16::from_le_bytes([o, p]),
-        common,
-    }
-};
+const ANCHORS: Anchors = include!("anchors.in");
 
 struct Anchors {
     numeric: u16,
@@ -38,7 +25,10 @@ struct Anchors {
     devanagari: u16,
     sinhala: u16,
     meetei: u16,
-    common: u8,
+    arabic: u16,
+    syriac: u16,
+    secondary: u16,
+    tertiary: u8,
 }
 
 struct Weights<'a> {
@@ -126,7 +116,13 @@ impl<'a> Weights<'a> {
                     self.pending = Pending::Trail(trail);
                 }
                 self.shifted = false;
-                let value = level.weight(settings.case_first, primary, 0x20, ANCHORS.common, 0);
+                let value = level.weight(
+                    settings.case_first,
+                    primary,
+                    ANCHORS.secondary,
+                    ANCHORS.tertiary,
+                    0,
+                );
                 return Ok(Some(Weight::new(value, reorder)));
             };
             while let Some((next, end)) = node.extend(self.units, 0, step)? {
@@ -170,7 +166,13 @@ impl<'a> Weights<'a> {
             // conversion, run-length cap, or leading-zero tie breaker.
             return Ok(Weight(0, ANCHORS.numeric, Some(length)));
         }
-        let value = level.weight(case, ANCHORS.numeric, 0x20, ANCHORS.common, 0);
+        let value = level.weight(
+            case,
+            ANCHORS.numeric,
+            ANCHORS.secondary,
+            ANCHORS.tertiary,
+            0,
+        );
         Ok(Weight::new(value, None))
     }
 }
@@ -193,6 +195,9 @@ impl Weight {
                 ANCHORS.sinhala..ANCHORS.meetei,
                 ANCHORS.devanagari..ANCHORS.sinhala,
             ),
+            Some(Tailoring::ARABIC | Tailoring::COMPAT) => {
+                (ANCHORS.latin, ANCHORS.arabic..ANCHORS.syriac, 0..0)
+            }
             _ => return Self(0, value, None),
         };
         let group = if value < before {

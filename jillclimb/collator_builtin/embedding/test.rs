@@ -82,9 +82,9 @@ fn supported_collations() {
         const first = Intl.supportedValuesOf(key);
         first[0] = null;
         const orders = Intl.supportedValuesOf('collation');
-        const locales = ['si', 'en', 'en', 'de', 'ln', 'es'];
+        const locales = ['ar', 'si', 'en', 'en', 'de', 'ln', 'es'];
         count === 1 && first !== orders && orders.length === locales.length &&
-            orders.join() === 'dict,emoji,eor,phonebk,phonetic,trad' &&
+            orders.join() === 'compat,dict,emoji,eor,phonebk,phonetic,trad' &&
             orders.every((collation, index) =>
                 Intl.Collator(locales[index], {collation}).resolvedOptions().collation === collation);
     ";
@@ -153,6 +153,42 @@ fn lingala_and_sinhala() {
             dict.compare('ඥ','ජ්ඤ') > 0 && 'ඥ'.localeCompare('ජ්ඤ',si,{sensitivity:'base'}) === 0 &&
             dict.compare('අ','क') < 0 && dict.compare('क','a') < 0 &&
             search.resolvedOptions().locale === 'si' && search.compare('क','a') > 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Arabic sort reorders the script and tailors letters, marks and
+/// presentation forms. Compatibility and search remain distinct orders.
+#[test]
+fn arabic() {
+    let source = r"
+        const tag = 'ar-u-co-compat';
+        const standard = Intl.Collator('ar-EG');
+        const classic = Intl.Collator(tag);
+        const search = Intl.Collator(tag, {usage:'search'});
+        Intl.Collator.supportedLocalesOf(['ar-EG',tag]).join() === 'ar-EG,ar-u-co-compat' &&
+            new Intl.Locale('ar').getCollations().join() === 'compat,emoji,eor' &&
+            standard.resolvedOptions().locale === 'ar' &&
+            classic.resolvedOptions().locale === tag && search.resolvedOptions().locale === 'ar' &&
+            standard.compare('ة','ت') < 0 && classic.compare('ة','ت') > 0 &&
+            standard.compare('ى','ي') < 0 && classic.compare('ى','ي') > 0 &&
+            'ة'.localeCompare('ت', 'ar', {collation: 'COMPAT'}) > 0 &&
+            standard.compare('أ','ا\u0654') === 0 && standard.compare('ة','ﺔ') === 0 &&
+            'آ'.localeCompare('ءا','ar',{sensitivity:'base'}) === 0 &&
+            standard.compare('آ','ءا') > 0 && standard.compare('ﷲ','الله') > 0 &&
+            standard.compare('َب','بَ') > 0 &&
+            standard.compare('ب','a') < 0 && classic.compare('ب','a') < 0 &&
+            search.compare('ب','a') > 0 && search.compare('ت','ة') < 0;
     ";
     let program = run(compile(
         &Local,
@@ -451,6 +487,8 @@ fn restored_comparator() {
             var ln = Intl.Collator('ln-u-co-phonetic-kf-upper-kn-false');
             var si = Intl.Collator('si', {collation:'dict', sensitivity:'base'});
             var sinhala = si.compare;
+            var ar = Intl.Collator('ar-u-co-compat');
+            var arabic = ar.compare;
         ",
         CompileOptions::default(),
         &policy,
@@ -473,6 +511,8 @@ fn restored_comparator() {
                 ln.compare('kp','kz') > 0 && ln.compare('KP','kp') < 0 &&
                 si.resolvedOptions().collation === 'dict' && sinhala === si.compare &&
                 sinhala('ඥ','ජ්ඤ') === 0 && sinhala('ක','a') < 0 &&
+                ar.resolvedOptions().locale === 'ar-u-co-compat' && arabic === ar.compare &&
+                arabic('ة','ت') > 0 && arabic('ب','a') < 0 &&
                 cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",

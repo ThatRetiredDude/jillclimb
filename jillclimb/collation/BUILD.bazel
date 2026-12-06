@@ -12,6 +12,7 @@ host_binary(
 filegroup(
     name = "rules",
     srcs = [
+        "@cldr//:common/collation/ar.xml",
         "@cldr//:common/collation/de.xml",
         "@cldr//:common/collation/es.xml",
         "@cldr//:common/collation/fr.xml",
@@ -34,7 +35,7 @@ genrule(
         "@ucd_unicode_data//file",
     ],
     outs = [
-        "anchors.bin",
+        "anchors.in",
         "elements.bin",
         "jis.bin",
         "nodes.bin",

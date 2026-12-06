@@ -629,10 +629,51 @@ fn sinhala_scripts() {
     }
 }
 
+/// Arabic hamza forms differ by secondary weight while diacritics and
+/// ligature forms can differ only at tertiary strength.
+#[test]
+fn arabic_strengths() {
+    let settings = Settings {
+        order: Order::sort(Locale::Arabic),
+        ..Settings::default()
+    };
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..settings
+    };
+    let accent = Settings {
+        sensitivity: Sensitivity::Accent,
+        ..settings
+    };
+    let chain = ["ء", "أ", "ؤ", "إ", "ئ", "ى\u{655}", "ا"];
+    for (&a, &b) in chain.iter().zip(&chain[1..]) {
+        check(base, a, b, Ordering::Equal);
+        check(accent, a, b, Ordering::Less);
+    }
+    for (a, b) in [("", "َ"), ("َ", "ِ"), ("بسم الله الرحمن الرحيم", "﷽")] {
+        check(accent, a, b, Ordering::Equal);
+        check(settings, a, b, Ordering::Less);
+    }
+    check(settings, "أ", "ا\u{654}", Ordering::Equal);
+    check(settings, "ی", "ى", Ordering::Less);
+    check(settings, "َب", "بَ", Ordering::Greater);
+    let shifted = Settings {
+        ignore_punctuation: true,
+        ..settings
+    };
+    check(shifted, "؟ـَ", "؟ـ", Ordering::Equal);
+    check(shifted, "؟ـَ", "", Ordering::Equal);
+    check(settings, "9", "ء", Ordering::Less);
+    check(settings, "ء", "a", Ordering::Less);
+    check(settings, "a", "ܐ", Ordering::Less);
+    check(settings, "\u{200e}ا", "ا", Ordering::Equal);
+}
+
 /// Each visit to either input can be interrupted. Insufficient scratch
 /// aborts the comparison before returning any ordering.
 #[test]
 fn cancellation_and_capacity() {
+    interrupted(Order::sort(Locale::Arabic), "أَ﷽ءَا");
     interrupted(
         Order::new(Locale::Lingala, Usage::Locale(Collation::Phonetic)).unwrap(),
         "ngḅ-NgBɔ",

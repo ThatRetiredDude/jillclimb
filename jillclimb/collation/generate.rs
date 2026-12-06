@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fmt::Write;
 use std::fs;
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
@@ -67,7 +68,7 @@ impl Table {
         let mut reorder = None;
         let mut weights = Vec::new();
         for line in rules.lines() {
-            let mut text = line.trim();
+            let mut text = line.trim_matches(pattern_space);
             if matches!(text, "[normalization on]" | "[alternate shifted]") {
                 continue;
             }
@@ -91,10 +92,13 @@ impl Table {
                     .unwrap();
                 let rest = text.strip_prefix(op).unwrap();
                 let each = rest.starts_with('*');
-                let rest = rest.strip_prefix('*').unwrap_or(rest).trim_start();
+                let rest = rest
+                    .strip_prefix('*')
+                    .unwrap_or(rest)
+                    .trim_start_matches(pattern_space);
                 let literal = rest.starts_with('\'');
                 let (operand, rest) = operand(rest);
-                text = rest.trim_start();
+                text = rest.trim_start_matches(pattern_space);
                 let value = operand.as_str();
                 assert!(!value.is_empty());
                 if op == "&" {
@@ -286,14 +290,33 @@ impl Table {
         if value == "[last tertiary ignorable]" {
             return vec![Element::default()];
         }
-        if value == "[last primary ignorable]" {
+        if matches!(
+            value,
+            "[last primary ignorable]" | "[last secondary ignorable]"
+        ) {
+            let secondary = value == "[last secondary ignorable]";
             let last = self
                 .entries
                 .values()
                 .flatten()
-                .filter(|e| e.primary == Rank(0, 0))
+                .filter(|e| e.primary == Rank(0, 0) && (!secondary || e.secondary == Rank(0, 0)))
                 .max_by_key(|e| (e.secondary, e.tertiary))
                 .unwrap();
+            if secondary && last.tertiary == Rank(0, 0) {
+                // UCA has no tertiary-only root elements. WF2 places
+                // newly inserted ones above all other tertiary weights.
+                let top = self
+                    .entries
+                    .values()
+                    .flatten()
+                    .map(|e| e.tertiary.0)
+                    .max()
+                    .unwrap();
+                return vec![Element {
+                    tertiary: Rank(top + 1, 0),
+                    ..Element::default()
+                }];
+            }
             return vec![*last];
         }
         if value == "[before 1]\u{fdd1}€" {
@@ -305,18 +328,19 @@ impl Table {
             weights[0].primary.0 -= 1;
             return weights;
         }
-        if let Some(before) = value.strip_prefix("[before 1]") {
-            let mut weights = self.expand(tailored, &nfd(before.trim_start()));
-            assert_eq!(weights.len(), 1);
-            assert_eq!(weights[0].primary.1, 0);
-            weights[0].primary.0 -= 1;
-            return weights;
-        }
-        if let Some(before) = value.strip_prefix("[before 3]") {
-            let mut weights = self.expand(tailored, &nfd(before.trim_start()));
+        if let Some(reset) = value.strip_prefix("[before ") {
+            let (level, before) = reset.split_once(']').unwrap();
+            let mut weights = self.expand(tailored, &nfd(before.trim_start_matches(pattern_space)));
+            assert!(level != "1" || weights.len() == 1);
             let last = weights.last_mut().unwrap();
-            assert_eq!(last.tertiary.1, 0);
-            last.tertiary.0 -= 1;
+            let rank = match level {
+                "1" => &mut last.primary,
+                "2" => &mut last.secondary,
+                "3" => &mut last.tertiary,
+                _ => panic!("unknown reset level {level}"),
+            };
+            assert_eq!(rank.1, 0);
+            rank.0 = rank.0.checked_sub(1).unwrap();
             return weights;
         }
         self.expand(tailored, &nfd(value))
@@ -545,14 +569,31 @@ fn main() {
     };
     let dictionary = sinhala("\"dictionary\"");
     let sinhala = sinhala("\"standard\"");
+    let arabic = |kind| {
+        let local = rules(&xml["ar"], kind)
+            .trim_start()
+            .strip_prefix("[reorder Arab]")
+            .unwrap();
+        table.tailor(local)
+    };
+    let compat = arabic("\"compat\"");
+    let arabic = arabic("\"standard\"");
     // First primaries after FractionalUCA script boundaries. Deva through
     // Mlym form one contiguous group in the requested Sinhala order.
-    let groups = [0x391, 0x3041, 0x3105, 0x61, 0x950, 0xd85, 0xabc0]
-        .map(|cp| table.entries[&[cp][..]][0].primary);
-    assert_eq!(
-        groups,
-        [0x2865, 0x49b0, 0x4b04, 0x2485, 0x2f49, 0x31c4, 0x3212].map(|p| Rank(p, 0))
-    );
+    let groups = [
+        ("latin", 0x61, 0x2485),
+        ("greek", 0x391, 0x2865),
+        ("arabic", 0x621, 0x2bad),
+        ("syriac", 0x710, 0x2c9e),
+        ("devanagari", 0x950, 0x2f49),
+        ("sinhala", 0xd85, 0x31c4),
+        ("meetei", 0xabc0, 0x3212),
+        ("kana", 0x3041, 0x49b0),
+        ("bopomofo", 0x3105, 0x4b04),
+    ];
+    for (_, cp, primary) in groups {
+        assert_eq!(table.entries[&[cp][..]][0].primary, Rank(primary, 0));
+    }
     // These imports have disjoint first-point trees. Search can consult
     // them in precedence order without copying either one.
     for (language, delta, local) in [
@@ -611,6 +652,8 @@ fn main() {
         (Tailoring::PHONETIC, phonetic),
         (Tailoring::SINHALA, sinhala),
         (Tailoring::DICTIONARY, dictionary),
+        (Tailoring::ARABIC, arabic),
+        (Tailoring::COMPAT, compat),
     ];
     let mut roots = BTreeSet::new();
     for (root, table) in tables {
@@ -632,14 +675,16 @@ fn main() {
     let secondaries = ranks(&elements, |e| e.secondary);
     let tertiaries = ranks(&elements, |e| e.tertiary);
     // Implicit weights and numeric runs are synthesized by the interpreter.
-    assert_eq!(secondaries[&COMMON_SECONDARY], 0x20);
     let numeric = primaries[&Rank(0x2278, 0)].checked_sub(1).unwrap();
-    let mut anchors = Vec::from(numeric.to_le_bytes());
-    for group in groups {
-        anchors.extend(primaries[&group].to_le_bytes());
+    let secondary = secondaries[&COMMON_SECONDARY];
+    let tertiary = u8::try_from(tertiaries[&COMMON_TERTIARY]).unwrap();
+    let mut anchors =
+        format!("Anchors {{ numeric: {numeric}, secondary: {secondary}, tertiary: {tertiary},");
+    for (name, _, primary) in groups {
+        write!(anchors, "{name}: {},", primaries[&Rank(primary, 0)]).unwrap();
     }
-    anchors.push(u8::try_from(tertiaries[&COMMON_TERTIARY]).unwrap());
-    fs::write(directory.join("anchors.bin"), anchors).unwrap();
+    anchors.push('}');
+    fs::write(directory.join("anchors.in"), anchors).unwrap();
     let mut data = Vec::new();
     for element in elements {
         // The JIS prefix immediately preceding implicit Han is unused.
@@ -664,6 +709,11 @@ fn rules<'a>(xml: &'a str, kind: &str) -> &'a str {
     rules
 }
 
+/// LDML separates unquoted relation tokens with Unicode `Pattern_White_Space`.
+fn pattern_space(c: char) -> bool {
+    matches!(c, '\t'..='\r' | ' ' | '\u{85}' | '\u{200e}'..='\u{200f}' | '\u{2028}'..='\u{2029}')
+}
+
 fn operand(text: &str) -> (String, &str) {
     let mut value = String::new();
     let mut rest = text;
@@ -682,7 +732,14 @@ fn operand(text: &str) -> (String, &str) {
         rest = tail;
     }
     let end = rest.find(['<', '=', '#']).unwrap_or(rest.len());
-    value.push_str(rest[..end].trim_end());
+    let mut tail = rest[..end].trim_end_matches(pattern_space);
+    while let Some((literal, escape)) = tail.split_once("\\u") {
+        value.push_str(literal);
+        let (code, next) = escape.split_at(4);
+        value.push(char::from_u32(hex(code)).unwrap());
+        tail = next;
+    }
+    value.push_str(tail);
     (value, &rest[end..])
 }
 

@@ -70,6 +70,11 @@ macro_rules! collations {
 /// Canonical sort specializations in lexicographic order.
 pub const COLLATIONS: &[&str] = Collation::NAMES;
 const ROOT_COLLATIONS: &[&str] = &[Collation::Emoji.name(), Collation::Eor.name()];
+const COMPAT: &[&str] = &[
+    Collation::Compat.name(),
+    Collation::Emoji.name(),
+    Collation::Eor.name(),
+];
 const DICTIONARY: &[&str] = &[
     Collation::Dictionary.name(),
     Collation::Emoji.name(),
@@ -181,6 +186,7 @@ impl Order {
                 Locale::Japanese => (!search).then_some(Tailoring::JAPANESE),
                 Locale::Lingala => (!search).then_some(Tailoring::LINGALA),
                 Locale::Sinhala => (!search).then_some(Tailoring::SINHALA),
+                Locale::Arabic => (!search).then_some(Tailoring::ARABIC),
                 Locale::English | Locale::French | Locale::Italian => None,
             },
             Usage::SortBy(ordering) | Usage::Locale(ordering) => Some(match ordering {
@@ -188,6 +194,7 @@ impl Order {
                 Collation::Eor => Tailoring::EOR,
                 Collation::Phonetic => Tailoring::PHONETIC,
                 Collation::Dictionary => Tailoring::DICTIONARY,
+                Collation::Compat => Tailoring::COMPAT,
                 Collation::Phonebook => Tailoring::PHONEBOOK,
                 Collation::Traditional if self.locale == Locale::Spanish => {
                     Tailoring::TRADITIONAL_SPANISH
@@ -220,6 +227,7 @@ pub enum Locale {
     Japanese,
     Lingala,
     Sinhala,
+    Arabic,
 }
 
 impl Locale {
@@ -234,6 +242,7 @@ impl Locale {
             Self::German => PHONEBOOK,
             Self::Lingala => PHONETIC,
             Self::Sinhala => DICTIONARY,
+            Self::Arabic => COMPAT,
             Self::Spanish | Self::Swedish => TRADITIONAL,
         }
     }
@@ -251,6 +260,7 @@ choices!(Locale {
     8 Japanese "ja";
     9 Lingala "ln";
     10 Sinhala "si";
+    11 Arabic "ar";
 });
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -288,9 +298,11 @@ pub enum Collation {
     Traditional,
     Phonetic,
     Dictionary,
+    Compat,
 }
 
 collations! {
+    14 15 Compat "compat";
     12 13 Dictionary "dict";
     2 4 Emoji "emoji";
     3 5 Eor "eor";
@@ -340,6 +352,8 @@ impl Tailoring {
     pub const PHONETIC: Self = Self(u16::MAX - 13);
     pub const SINHALA: Self = Self(u16::MAX - 14);
     pub const DICTIONARY: Self = Self(u16::MAX - 15);
+    pub const ARABIC: Self = Self(u16::MAX - 16);
+    pub const COMPAT: Self = Self(u16::MAX - 17);
 
     pub const fn root(self) -> u16 {
         self.0

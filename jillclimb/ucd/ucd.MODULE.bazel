@@ -121,6 +121,7 @@ http_archive(
 exports_files([
     "LICENSE",
     "common/bcp47/timezone.xml",
+    "common/collation/ar.xml",
     "common/collation/de.xml",
     "common/collation/es.xml",
     "common/collation/fr.xml",
