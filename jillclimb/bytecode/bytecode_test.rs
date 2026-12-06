@@ -1019,6 +1019,17 @@ fn generator_phases() {
         src: dst,
         returned: Target(4),
     };
+    let result = Instruction::YieldResult {
+        dst,
+        src: dst,
+        returned: Target(u32::MAX),
+    };
+    let key = Instruction::AsyncIteratorKey { dst };
+    let adapt = Instruction::AsyncFromSync {
+        dst,
+        iterator: dst,
+        next: dst,
+    };
     let wait = Instruction::Await { dst, src: dst };
     let jump = |pc| Instruction::Jump { target: Target(pc) };
     let generator = FunctionKind::Generator;
@@ -1032,6 +1043,8 @@ fn generator_phases() {
         ..Sections::default()
     };
     for (kind, body, valid) in [
+        (generator, [jump(2), start, result], true),
+        (FunctionKind::Normal, [ret, result, ret], false),
         (generator, [jump(2), start, suspend], true),
         (generator, [jump(3), start, suspend], false),
         (generator, [jump(2), start, jump(2)], false),
@@ -1042,6 +1055,10 @@ fn generator_phases() {
         (generator, [jump(2), start, wait], false),
         (FunctionKind::AsyncGenerator, [jump(2), start, wait], true),
         (FunctionKind::Normal, [jump(2), start, suspend], false),
+        (FunctionKind::AsyncGenerator, [start, key, adapt], true),
+        (FunctionKind::AsyncGenerator, [key, start, adapt], false),
+        (FunctionKind::Normal, [key, adapt, ret], false),
+        (FunctionKind::Async, [key, adapt, ret], true),
         (FunctionKind::Async, [jump(2), wait, ret], true),
     ] {
         let mut budget = Budget::new(&Policy::default());
@@ -1067,7 +1084,10 @@ fn generator_phases() {
         .unwrap();
         code.emit(ret).unwrap();
         for op in body {
-            code.emit(op).unwrap();
+            let at = code.emit(op).unwrap();
+            if matches!(op, Instruction::YieldResult { .. }) {
+                code.patch(at, Target(4)).unwrap();
+            }
         }
         code.emit(ret).unwrap();
         assert_eq!(
@@ -1334,4 +1354,66 @@ fn block_function_store() {
         assert!(verify_regions(options, &block, &[]).is_err());
         assert!(verify_regions(options, &[ret], &block).is_err());
     }
+}
+
+/// Async iteration may appear in the body of a module or async function.
+/// The iterator, cached next method and destination are ordinary registers.
+#[test]
+fn asynchronous_iteration() {
+    let src = Register(0);
+    let ret = Instruction::Return { src };
+    let key = Instruction::AsyncIteratorKey { dst: src };
+    let adapt = |dst, iterator, next| Instruction::AsyncFromSync {
+        dst,
+        iterator,
+        next,
+    };
+    let script = CompileOptions::default();
+    let module = CompileOptions {
+        goal: Goal::Module,
+        ..script
+    };
+    let code = [key, adapt(src, src, src), ret];
+    verify_regions(module, &code, &[]).unwrap();
+    assert!(verify_regions(module, &[ret], &code).is_err());
+    assert!(verify_regions(script, &code, &[]).is_err());
+    let bad = Register(4);
+    for invalid in [
+        adapt(bad, src, src),
+        adapt(src, bad, src),
+        adapt(src, src, bad),
+    ] {
+        assert!(verify_regions(module, &[invalid, ret], &[]).is_err());
+    }
+}
+
+/// Synchronous resource cleanup needs no suspension context. All inputs,
+/// including both suppressed and new errors, must be ordinary registers.
+#[test]
+fn resource_cleanup() {
+    let src = Register(0);
+    let ret = Instruction::Return { src };
+    let key = |asynchronous| Instruction::DisposeKey {
+        dst: src,
+        asynchronous,
+    };
+    let error = Instruction::SuppressedError {
+        dst: src,
+        error: src,
+        suppressed: Register(3),
+    };
+    let callable = Instruction::RequireCallable { src };
+    let script = CompileOptions::default();
+    let module = CompileOptions {
+        goal: Goal::Module,
+        ..script
+    };
+    verify_regions(script, &[key(false), callable, error, ret], &[]).unwrap();
+    verify_regions(module, &[key(true), callable, error, ret], &[]).unwrap();
+    assert!(verify_regions(script, &[key(true), ret], &[]).is_err());
+    let cursor = Instruction::ForInStart {
+        dst: Cursor(0),
+        object: src,
+    };
+    assert!(verify_regions(module, &[cursor, error, ret], &[]).is_err());
 }

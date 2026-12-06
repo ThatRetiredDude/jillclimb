@@ -433,6 +433,9 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
         | Instruction::Yield {
             returned: target, ..
         }
+        | Instruction::YieldResult {
+            returned: target, ..
+        }
         | Instruction::Handler { target, .. }) = &mut instruction
         else {
             return None;

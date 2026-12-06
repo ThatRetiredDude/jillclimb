@@ -94,6 +94,10 @@ impl Verifier<'_> {
         self.kind.is_some_and(FunctionKind::is_generator) && !self.phases.resumable
     }
 
+    fn asynchronous(&self) -> bool {
+        self.kind.map_or(self.module, FunctionKind::is_async) && !self.in_generator_prelude()
+    }
+
     fn template<H>(
         &self,
         host: &H,
@@ -201,8 +205,15 @@ impl Verifier<'_> {
             | Instruction::ToPropertyKey { dst, src } => register(dst) && register(src),
             Instruction::Binary {
                 dst, left, right, ..
+            }
+            | Instruction::SuppressedError {
+                dst,
+                error: left,
+                suppressed: right,
             } => register(dst) && register(left) && register(right),
-            Instruction::RequireObject { src } | Instruction::Throw { src } => register(src),
+            Instruction::RequireCallable { src }
+            | Instruction::RequireObject { src }
+            | Instruction::Throw { src } => register(src),
             Instruction::Return { src } => register(src) && !self.in_generator_prelude(),
             Instruction::NewObject { dst }
             | Instruction::Template { dst, .. }
@@ -239,15 +250,22 @@ impl Verifier<'_> {
                 self.phases.resumable = true;
                 true
             }
-            Instruction::Yield { dst, src, returned } => {
+            Instruction::Yield { dst, src, returned }
+            | Instruction::YieldResult { dst, src, returned } => {
                 register(dst) && register(src) && self.phases.resumable && self.branch(returned)
             }
             Instruction::Await { dst, src } => {
-                register(dst)
-                    && register(src)
-                    && self.kind.map_or(self.module, FunctionKind::is_async)
-                    && !self.in_generator_prelude()
+                register(dst) && register(src) && self.asynchronous()
             }
+            Instruction::DisposeKey { dst, asynchronous } => {
+                register(dst) && (!asynchronous || self.asynchronous())
+            }
+            Instruction::AsyncIteratorKey { dst } => register(dst) && self.asynchronous(),
+            Instruction::AsyncFromSync {
+                dst,
+                iterator,
+                next,
+            } => register(dst) && register(iterator) && register(next) && self.asynchronous(),
             Instruction::RegExp {
                 dst,
                 pattern,

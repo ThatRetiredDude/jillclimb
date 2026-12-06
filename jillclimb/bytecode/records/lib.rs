@@ -216,6 +216,13 @@ records! {
     // The frame owns the variable scope. Bytecode cannot supply its identity.
     48 => StoreBlockFunction { name: ConstantId, src: Register },
     49 => EnterBody {; parameter_expressions: bool },
+    50 => AsyncIteratorKey { dst: Register },
+    51 => AsyncFromSync { dst: Register, iterator: Register, next: Register },
+    52 => DisposeKey { dst: Register; asynchronous: bool },
+    53 => RequireCallable { src: Register },
+    54 => SuppressedError { dst: Register, error: Register, suppressed: Register },
+    // Forward the original iterator result object during synchronous delegation.
+    55 => YieldResult { dst: Register, src: Register, returned: Target },
 }
 
 trait Selector: Sized {
