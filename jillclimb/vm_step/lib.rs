@@ -43,6 +43,11 @@ impl Action {
             Instruction::Handler { .. } => Step::Next,
             // TODO(anp) Dispatch guest functions, regular expressions and deletion.
             Instruction::RegExp { .. }
+            | Instruction::Arguments { .. }
+            | Instruction::CopyDataProperties { .. }
+            | Instruction::DefineMethod { .. }
+            | Instruction::ForInStart { .. }
+            | Instruction::ForInNext { .. }
             | Instruction::Closure { .. }
             | Instruction::Rest { .. }
             | Instruction::Argument { .. }
@@ -163,6 +168,7 @@ impl Action {
             Instruction::Throw { src } => Step::Throw(read(slots, src)?),
             Instruction::LoadConstant { dst, constant } => {
                 let value = match program.constant(constant).ok_or(Fault::InvalidState)? {
+                    Constant::BigInt(_) => return Err(Fault::Unsupported),
                     Constant::Undefined => Value::Undefined,
                     Constant::Null => Value::Null,
                     Constant::Boolean(value) => Value::Boolean(value),
@@ -170,7 +176,7 @@ impl Action {
                     Constant::String(text) => {
                         return Ok(Self::Heap(HeapAction::Literal(dst, text)));
                     }
-                    _ => return Err(Fault::Unsupported),
+                    _ => return Err(Fault::InvalidState),
                 };
                 Step::Write(dst, value)
             }
