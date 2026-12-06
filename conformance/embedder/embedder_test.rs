@@ -51,6 +51,26 @@ fn script() {
     assert_ne!(request("script", "throw 1;"), "ok\n");
 }
 
+/// Precedence, operators, literal values and child order are observable.
+/// Optional grouping, comments, semicolons and equivalent spelling are not.
+#[test]
+fn parse_comparison() {
+    let parse = |code| {
+        let reply = request("parse-script", code);
+        assert!(reply.starts_with("ok "), "{code}: {reply}");
+        reply
+    };
+    let baseline = parse("1 + 2 * 3");
+    assert_eq!(baseline, parse("(1) + /*...*/ ((2.0) * 3);"));
+    assert_eq!(parse("'a'"), parse(r#""\x61""#));
+    for code in ["(1 + 2) * 3", "1 + 2 / 3", "1 + 2 * 4", "1 + 3 * 2"] {
+        assert_ne!(baseline, parse(code));
+    }
+    assert_ne!(parse("1 - (2 - 3)"), parse("1 - 2 - 3"));
+    assert_ne!(parse(r"'\uD800'"), parse(r"'\uD801'"));
+    assert_eq!(request("parse-script", "/*"), "parse SyntaxError\n");
+}
+
 /// Embedded newlines and invalid UTF-8 must not move a request boundary.
 #[test]
 fn consecutive_requests() {

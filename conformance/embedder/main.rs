@@ -2,12 +2,52 @@
 
 use std::collections::TryReserveError;
 use std::env;
+use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 
 use host::{Local, run};
 use jillclimb::{
-    CompileError, CompileOptions, ExecutionError, Fault, Policy, Realm, Value, compile,
+    CompileError, CompileOptions, ExecutionError, Fault, Goal, Policy, Realm, Value, compile, parse,
 };
+
+enum Reply {
+    Greeting,
+    Ok,
+    Parsed(u64),
+    SyntaxError,
+    Unsupported,
+    Failure,
+}
+
+impl Reply {
+    fn compilation(error: CompileError<TryReserveError>) -> Self {
+        match error {
+            CompileError::Syntax { .. } => Self::SyntaxError,
+            CompileError::Fault(error) => Self::fault(error),
+        }
+    }
+
+    fn fault(error: Fault<TryReserveError>) -> Self {
+        if matches!(error, Fault::Unsupported) {
+            return Self::Unsupported;
+        }
+        eprintln!("{error}");
+        Self::Failure
+    }
+}
+
+impl fmt::Display for Reply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Greeting => f.write_str("hello world"),
+            Self::Ok => f.write_str("ok"),
+            Self::Parsed(hash) => write!(f, "ok {hash:016x}"),
+            Self::SyntaxError => f.write_str("parse SyntaxError"),
+            Self::Unsupported => f.write_str("unsupported"),
+            Self::Failure => f.write_str("failure"),
+        }
+    }
+}
 
 /// Decode the harness's decimal part lengths without allocating a
 /// descriptor for every part of an untrusted frame.
@@ -87,7 +127,7 @@ fn run_cases() -> io::Result<()> {
 
 /// The harness sends a mode followed by decimal byte counts, LF and the
 /// concatenated parts. Source bytes can contain LF or invalid UTF-8.
-fn request(payload: &[u8]) -> io::Result<&'static str> {
+fn request(payload: &[u8]) -> io::Result<Reply> {
     let mut lines = payload.splitn(2, |byte| *byte == b'\n');
     let header = lines.next().ok_or_else(invalid)?;
     let body = lines.next().ok_or_else(invalid)?;
@@ -96,13 +136,22 @@ fn request(payload: &[u8]) -> io::Result<&'static str> {
     let mut parts = Parts { sizes, body };
     match (mode, parts.next()?, parts.next()?) {
         // Transport control used by the harness self-test.
-        ("greeting", None, None) => Ok("hello world"),
+        ("greeting", None, None) => Ok(Reply::Greeting),
         ("script", Some(code), None) => {
             let source = str::from_utf8(code).map_err(|_| invalid())?;
             Ok(script(source))
         }
+        ("parse-script" | "parse-module", Some(code), None) => {
+            let goal = if mode == "parse-module" {
+                Goal::Module
+            } else {
+                Goal::Script
+            };
+            let source = str::from_utf8(code).map_err(|_| invalid())?;
+            Ok(syntax(source, goal))
+        }
         // TODO(anp) Connect these modes to their adapters.
-        ("json" | "parse-script" | "parse-module" | "promises", Some(_), None) => Ok("unsupported"),
+        ("json" | "promises", Some(_), None) => Ok(Reply::Unsupported),
         ("script" | "module" | "async-script" | "async-module", Some(_), Some(_)) => {
             let can_block = parts.next()?.ok_or_else(invalid)?;
             if !matches!(can_block, b"default" | b"true" | b"false") {
@@ -111,33 +160,42 @@ fn request(payload: &[u8]) -> io::Result<&'static str> {
             while parts.next()?.is_some() {
                 parts.next()?.ok_or_else(invalid)?;
             }
-            Ok("unsupported")
+            Ok(Reply::Unsupported)
         }
         _ => Err(invalid()),
     }
 }
 
-fn script(source: &str) -> &'static str {
-    let policy = Policy::default();
-    let program = match run(compile(&Local, source, CompileOptions::default(), &policy)) {
-        Ok(program) => program,
-        Err(CompileError::Syntax { .. }) => return "parse SyntaxError",
-        Err(CompileError::Fault(error)) => return fault(error),
+fn syntax(source: &str, goal: Goal) -> Reply {
+    let options = CompileOptions {
+        goal,
+        ..CompileOptions::default()
     };
-    let realm = Realm::new(&Local, &policy);
-    match run(realm.execute(&program)) {
-        Ok(_) => "ok",
-        Err(ExecutionError::Fault(error)) => fault(error),
-        // TODO(anp) Report the observed guest exception class.
-        Err(ExecutionError::Exception(_)) => "unsupported",
-        Err(ExecutionError::Busy) => "failure",
+    let tree = match run(parse(&Local, source, options, &Policy::default())) {
+        Ok(tree) => tree,
+        Err(error) => return Reply::compilation(error),
+    };
+    match tree
+        .nodes()
+        .and_then(|nodes| fingerprint::normalized(source, nodes))
+    {
+        Some(hash) => Reply::Parsed(hash),
+        None => Reply::Failure,
     }
 }
 
-fn fault(error: Fault<TryReserveError>) -> &'static str {
-    if matches!(error, Fault::Unsupported) {
-        return "unsupported";
+fn script(source: &str) -> Reply {
+    let policy = Policy::default();
+    let program = match run(compile(&Local, source, CompileOptions::default(), &policy)) {
+        Ok(program) => program,
+        Err(error) => return Reply::compilation(error),
+    };
+    let realm = Realm::new(&Local, &policy);
+    match run(realm.execute(&program)) {
+        Ok(_) => Reply::Ok,
+        Err(ExecutionError::Fault(error)) => Reply::fault(error),
+        // TODO(anp) Report the observed guest exception class.
+        Err(ExecutionError::Exception(_)) => Reply::Unsupported,
+        Err(ExecutionError::Busy) => Reply::Failure,
     }
-    eprintln!("{error}");
-    "failure"
 }
