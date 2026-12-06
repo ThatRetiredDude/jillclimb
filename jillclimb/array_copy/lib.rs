@@ -4,8 +4,7 @@
 
 use core::pin::pin;
 
-use access::Get;
-use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -43,7 +42,7 @@ impl Range {
         let cursor = Resume {
             range: self,
             index: 0,
-            getter: false,
+            read: None,
         };
         pin!(cursor.run(host, budget, heap, None)).await
     }
@@ -83,7 +82,7 @@ pub enum Mode {
 pub struct Resume {
     range: Range,
     index: usize,
-    getter: bool,
+    read: Option<array_read::Resume>,
 }
 
 impl Resume {
@@ -103,7 +102,7 @@ impl Resume {
     {
         budget.check(host)?;
         heap.check_value(value)?;
-        let returned = self.getter.then_some(value);
+        let returned = self.read.map(|r| (r, value));
         pin!(self.run(host, budget, heap, returned)).await
     }
 
@@ -112,7 +111,7 @@ impl Resume {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        mut returned: Option<Value>,
+        mut returned: Option<(array_read::Resume, Value)>,
     ) -> Result<Option<CallStep<Self>>, Fault<H::Error>>
     where
         H: HeapHost,
@@ -121,21 +120,33 @@ impl Resume {
         while self.index < range.count {
             budget.charge(host, Resource::Fuel, 1)?;
             let (from, to) = range.indices(self.index).ok_or(Fault::Overflow)?;
-            let value = if let Some(value) = returned.take() {
-                Some(value)
+            let step = if let Some((next, value)) = returned.take() {
+                pin!(next.resume(host, budget, heap, range.source, from, value)).await?
             } else {
-                match access::indexed(host, budget, heap, range.source, from)? {
-                    Some(Get::Getter(callee)) => {
-                        self.getter = true;
-                        return Ok(Some(CallStep::Call {
-                            callee,
-                            receiver: Value::Object(range.source),
-                            args: Arguments::None,
-                            resume: self,
-                        }));
+                let mode = match range.mode {
+                    Mode::Dense | Mode::DenseReverse => array_read::Mode::Dense,
+                    Mode::Sparse | Mode::MoveForward | Mode::MoveBackward => {
+                        array_read::Mode::Sparse
                     }
-                    Some(Get::Value(value)) => Some(value),
-                    None => None,
+                };
+                pin!(array_read::begin(
+                    host,
+                    budget,
+                    heap,
+                    range.source,
+                    from,
+                    mode
+                ))
+                .await?
+            };
+            let value = match step {
+                array_read::Step::Absent => None,
+                array_read::Step::Value(value) => Some(value),
+                array_read::Step::Invoke(step) => {
+                    return Ok(Some(step.map_resume(|r| Self {
+                        read: Some(r),
+                        ..self
+                    })));
                 }
             };
             self.index = self.index.checked_add(1).ok_or(Fault::Overflow)?;
@@ -151,7 +162,7 @@ impl Resume {
                             value
                         ))
                         .await?;
-                        self.getter = false;
+                        self.read = None;
                         if let Some(step) = result.step(range.target, value, self) {
                             return Ok(Some(step));
                         }
