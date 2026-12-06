@@ -1,0 +1,575 @@
+//! Observable `RegExp` split operations on explicit guest frames.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
+use heap::{Heap, HeapHost};
+use length::Length;
+use policy::{Budget, Fault, Resource};
+use regexp_exec::MatchHost;
+use regexp_index::advance;
+use regexp_result::{Element, List};
+use regexp_steps::Op;
+use value::{ObjectId, StringId, Value};
+
+const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+
+/// All addresses refer to the running realm. No heap slice crosses a guest call.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Waiting);
+
+#[derive(Clone, Copy, Debug)]
+enum Waiting {
+    Input(ObjectId, Value, regexp_steps::Resume),
+    Species(Arguments, regexp_species::Resume),
+    Setup(Setup),
+    Scan(Scan, Operation, Pending),
+    Grow(Scan, Element, Operation),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Arguments {
+    input: StringId,
+    limit: Value,
+}
+
+impl Arguments {
+    async fn construct<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        step: regexp_species::Step,
+    ) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let mut request = match step {
+            regexp_species::Step::Ready(request) => request,
+            regexp_species::Step::Other(step) => {
+                return Ok(WorkStep::Run(
+                    step.map_resume(|p| Resume(Waiting::Species(self, p))),
+                ));
+            }
+        };
+        if !request.modes.sticky {
+            request.flags = pin!(regexp_species::with_sticky(
+                host,
+                budget,
+                heap,
+                request.flags
+            ))
+            .await?;
+        }
+        let next = Waiting::Setup(Setup::Construct(self, request.modes.unicode));
+        Ok(WorkStep::Run(request.forward(Resume(next))))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Matcher {
+    input: StringId,
+    id: ObjectId,
+    unicode: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Setup {
+    Construct(Arguments, bool),
+    Limit(Matcher, regexp_steps::Resume),
+}
+
+impl Setup {
+    async fn start<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        registers: &mut [Value],
+        value: Value,
+    ) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost + MatchHost,
+    {
+        let (matcher, step) = match self {
+            Self::Construct(args, unicode) => {
+                let Value::Object(id) = value else {
+                    return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));
+                };
+                let matcher = Matcher {
+                    input: args.input,
+                    id,
+                    unicode,
+                };
+                let step = if matches!(args.limit, Value::Undefined) {
+                    CallStep::Complete(BuiltinStep::Return(Value::Number(f64::from(u32::MAX))))
+                } else {
+                    pin!(regexp_steps::begin(
+                        host,
+                        budget,
+                        heap,
+                        Op::Number(args.limit)
+                    ))
+                    .await?
+                };
+                (matcher, step)
+            }
+            Self::Limit(matcher, pending) => {
+                let step =
+                    pin!(regexp_steps::resume(host, budget, heap, pending, Ok(value))).await?;
+                (matcher, step)
+            }
+        };
+        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+            return Ok(WorkStep::Run(
+                step.map_resume(|p| Resume(Waiting::Setup(Self::Limit(matcher, p)))),
+            ));
+        };
+        let Value::Number(number) = value else {
+            return Err(Fault::InvalidState);
+        };
+        let scan = Scan {
+            matcher,
+            limit: binary::to_uint32(number),
+            count: 0,
+            start: 0,
+            cursor: 0,
+        };
+        pin!(scan.drive(host, budget, heap, registers, Task::Next(Operation::Search))).await
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Scan {
+    matcher: Matcher,
+    limit: u32,
+    count: u32,
+    start: usize,
+    cursor: usize,
+}
+
+impl Scan {
+    fn slots<E>(self) -> Result<usize, Fault<E>> {
+        let n = usize::try_from(self.count).map_err(|_| Fault::Overflow)?;
+        n.checked_mul(2).ok_or(Fault::Overflow)
+    }
+
+    const fn search(self, size: usize) -> Task {
+        if self.count == self.limit {
+            Task::Next(Operation::Finish)
+        } else if size == 0 {
+            Task::Next(Operation::Exec)
+        } else if self.cursor < size {
+            Task::Next(Operation::Set)
+        } else {
+            Task::Append(
+                Element::Substring {
+                    start: self.start,
+                    end: size,
+                },
+                Operation::Finish,
+            )
+        }
+    }
+
+    fn advance<E>(&mut self, input: &[u16]) -> Result<Task, Fault<E>> {
+        self.cursor = advance(input, self.cursor, self.matcher.unicode).ok_or(Fault::Overflow)?;
+        Ok(Task::Next(Operation::Search))
+    }
+
+    fn receive<E>(&mut self, input: &[u16], op: Operation, value: Value) -> Result<Task, Fault<E>> {
+        match op {
+            Operation::Set => Ok(Task::Next(Operation::Exec)),
+            Operation::Exec => match value {
+                Value::Null if input.is_empty() => Ok(Task::Append(
+                    Element::Substring { start: 0, end: 0 },
+                    Operation::Finish,
+                )),
+                Value::Object(_) if input.is_empty() => Ok(Task::Next(Operation::Finish)),
+                Value::Null => self.advance(input),
+                Value::Object(id) => Ok(Task::Next(Operation::End(id))),
+                Value::Undefined
+                | Value::Boolean(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Symbol(_)
+                | Value::BigInt(_) => Err(Fault::InvalidState),
+            },
+            Operation::End(matched) => {
+                let end = integer(value)?.min(input.len());
+                if end == self.start {
+                    return self.advance(input);
+                }
+                let text = Element::Substring {
+                    start: self.start,
+                    end: self.cursor,
+                };
+                self.start = end;
+                self.cursor = end;
+                Ok(Task::Append(text, Operation::Length(matched)))
+            }
+            Operation::Length(matched) => {
+                let len = integer(value)?;
+                Ok(Task::Next(if len > 1 {
+                    Operation::Capture {
+                        matched,
+                        at: 1,
+                        len,
+                    }
+                } else {
+                    Operation::Search
+                }))
+            }
+            Operation::Capture { matched, at, len } => {
+                let at = at.checked_add(1).ok_or(Fault::Overflow)?;
+                let next = if at < len {
+                    Operation::Capture { matched, at, len }
+                } else {
+                    Operation::Search
+                };
+                Ok(Task::Append(Element::Capture(value), next))
+            }
+            Operation::Search | Operation::Finish => Err(Fault::InvalidState),
+        }
+    }
+
+    async fn request<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        op: Operation,
+    ) -> Result<CallStep<Pending>, Fault<H::Error>>
+    where
+        H: HeapHost + MatchHost,
+    {
+        let id = self.matcher.id;
+        let property = match op {
+            Operation::Set => Op::SetIndex(id, number(self.cursor)?),
+            Operation::Exec => {
+                let step = pin!(regexp_exec::begin(
+                    host,
+                    budget,
+                    heap,
+                    id,
+                    self.matcher.input
+                ))
+                .await?;
+                return Ok(step.map_resume(Pending::Exec));
+            }
+            Operation::End(_) => Op::LastLength(id),
+            Operation::Length(matched) => Op::GetLength(matched),
+            Operation::Capture { matched, at, .. } => Op::GetIndex(matched, at),
+            Operation::Search | Operation::Finish => return Err(Fault::InvalidState),
+        };
+        let step = pin!(regexp_steps::begin(host, budget, heap, property)).await?;
+        Ok(step.map_resume(Pending::Property))
+    }
+
+    /// Repeat an operation only when the specification requests another search.
+    /// Register growth resumes after earlier getters and calls have finished.
+    async fn drive<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        registers: &mut [Value],
+        mut task: Task,
+    ) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost + MatchHost,
+    {
+        if registers.len() < self.slots()? {
+            return Err(Fault::Capacity);
+        }
+        loop {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let (op, step) = match task {
+                Task::Next(Operation::Search) => {
+                    task = self.search(heap.string(self.matcher.input)?.len());
+                    continue;
+                }
+                Task::Next(Operation::Finish) => {
+                    let array = pin!(self.publish(host, budget, heap, registers)).await?;
+                    return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Return(
+                        Value::Object(array),
+                    ))));
+                }
+                Task::Append(element, next) => {
+                    let start = self.slots()?;
+                    let slots = start.checked_add(2).ok_or(Fault::Overflow)?;
+                    if registers.len() < slots {
+                        return Ok(WorkStep::Prepare {
+                            slots,
+                            resume: Resume(Waiting::Grow(self, element, next)),
+                        });
+                    }
+                    let Some([first, second]) = registers.get_mut(start..slots) else {
+                        return Err(Fault::Capacity);
+                    };
+                    // Undefined is never a substring offset. Captures can be
+                    // arbitrary guest values, including undefined itself.
+                    (*first, *second) = match element {
+                        Element::Substring { start, end } => (number(start)?, number(end)?),
+                        Element::Capture(value) => (Value::Undefined, value),
+                    };
+                    self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+                    task = Task::Next(if self.count == self.limit {
+                        Operation::Finish
+                    } else {
+                        next
+                    });
+                    continue;
+                }
+                Task::Next(op) => (op, pin!(self.request(host, budget, heap, op)).await?),
+                Task::Resumed(op, pending, value) => {
+                    (op, pin!(pending.receive(host, budget, heap, value)).await?)
+                }
+            };
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(WorkStep::Run(
+                    step.map_resume(|p| Resume(Waiting::Scan(self, op, p))),
+                ));
+            };
+            task = self.receive(heap.string(self.matcher.input)?, op, value)?;
+        }
+    }
+
+    /// Only the private offsets and already observed captures are revisited.
+    /// No guest code runs during either pass or during publication.
+    async fn publish<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        registers: &[Value],
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let prefix = registers.get(..self.slots()?).ok_or(Fault::Capacity)?;
+        let (entries, _) = prefix.as_chunks::<2>();
+        let mut size = List::measure(self.matcher.input);
+        fill(host, budget, heap, &mut size, entries)?;
+        pin!(size.reserve(host, budget, heap)).await?;
+        let mut batch = heap.batch();
+        let (mut writer, array) = size.write(host, budget, &mut batch)?;
+        fill(host, budget, &mut batch, &mut writer, entries)?;
+        if writer.length() != self.count {
+            return Err(Fault::InvalidState);
+        }
+        budget.check(host)?;
+        batch.commit();
+        Ok(array)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Operation {
+    Search,
+    Set,
+    Exec,
+    End(ObjectId),
+    Length(ObjectId),
+    Capture {
+        matched: ObjectId,
+        at: usize,
+        len: usize,
+    },
+    Finish,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    Property(regexp_steps::Resume),
+    Exec(regexp_exec::Resume),
+}
+
+impl Pending {
+    async fn receive<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        value: Value,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost + MatchHost,
+    {
+        match self {
+            Self::Property(state) => {
+                let step = pin!(regexp_steps::resume(host, budget, heap, state, Ok(value))).await?;
+                Ok(step.map_resume(Self::Property))
+            }
+            Self::Exec(state) => {
+                let step = pin!(regexp_exec::resume(host, budget, heap, state, Ok(value))).await?;
+                Ok(step.map_resume(Self::Exec))
+            }
+        }
+    }
+}
+
+enum Task {
+    Next(Operation),
+    Append(Element, Operation),
+    Resumed(Operation, Pending, Value),
+}
+
+fn number<E>(n: usize) -> Result<Value, Fault<E>> {
+    Ok(Value::Number(
+        Length::new(n).ok_or(Fault::Overflow)?.number(),
+    ))
+}
+
+fn integer<E>(value: Value) -> Result<usize, Fault<E>> {
+    let Value::Number(n) = value else {
+        return Err(Fault::InvalidState);
+    };
+    let len = Length::from_number(n);
+    if !value.same_value(Value::Number(len.number())) {
+        return Err(Fault::InvalidState);
+    }
+    Ok(len.get())
+}
+
+fn fill<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    list: &mut List,
+    entries: &[[Value; 2]],
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    for &[first, second] in entries {
+        let element = if matches!(first, Value::Undefined) {
+            Element::Capture(second)
+        } else {
+            Element::Substring {
+                start: integer(first)?,
+                end: integer(second)?,
+            }
+        };
+        list.append(host, budget, heap, element)?;
+    }
+    Ok(())
+}
+
+/// Start `RegExp.prototype[Symbol.split]`. Use the private matcher while
+/// execution is inert. Its Unsupported exit precedes any observable effect.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    budget.check(host)?;
+    if call.new_target.is_some() {
+        return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));
+    }
+    match pin!(regexp_split::call(host, budget, heap, call)).await {
+        Ok(result) => return Ok(WorkStep::Run(CallStep::Complete(result))),
+        Err(Fault::Unsupported) => {}
+        Err(fault) => return Err(fault),
+    }
+    let Value::Object(receiver) = call.receiver else {
+        return Err(Fault::InvalidState);
+    };
+    let step = pin!(regexp_steps::begin(
+        host,
+        budget,
+        heap,
+        Op::String(call.arg(0))
+    ))
+    .await?;
+    pin!(input(host, budget, heap, receiver, call.arg(1), step)).await
+}
+
+async fn input<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: ObjectId,
+    limit: Value,
+    step: CallStep<regexp_steps::Resume>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+        return Ok(WorkStep::Run(
+            step.map_resume(|p| Resume(Waiting::Input(receiver, limit, p))),
+        ));
+    };
+    let Value::String(input) = value else {
+        return Err(Fault::InvalidState);
+    };
+    let args = Arguments { input, limit };
+    let step = pin!(regexp_species::begin(host, budget, heap, receiver)).await?;
+    pin!(args.construct(host, budget, heap, step)).await
+}
+
+/// Continue a guest call, a construction, or growth of the register window.
+/// The caller preserves the window prefix until this call exits its frame.
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    registers: &mut [Value],
+    state: Resume,
+    result: Result<Value, Value>,
+) -> Result<WorkStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(thrown) => {
+            heap.check_value(thrown)?;
+            return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(
+                thrown,
+            ))));
+        }
+    };
+    heap.check_value(value)?;
+    let (scan, task) = match state.0 {
+        Waiting::Input(receiver, limit, pending) => {
+            let step = pin!(regexp_steps::resume(host, budget, heap, pending, Ok(value))).await?;
+            return pin!(input(host, budget, heap, receiver, limit, step)).await;
+        }
+        Waiting::Species(args, pending) => {
+            let step = pin!(regexp_species::resume(
+                host,
+                budget,
+                heap,
+                pending,
+                Ok(value)
+            ))
+            .await?;
+            return pin!(args.construct(host, budget, heap, step)).await;
+        }
+        Waiting::Setup(setup) => {
+            return pin!(setup.start(host, budget, heap, registers, value)).await;
+        }
+        Waiting::Scan(scan, op, pending) => (scan, Task::Resumed(op, pending, value)),
+        Waiting::Grow(scan, element, next) => {
+            if !matches!(value, Value::Undefined) {
+                return Err(Fault::InvalidState);
+            }
+            let required = scan.slots()?.checked_add(2).ok_or(Fault::Overflow)?;
+            if registers.len() < required {
+                return Err(Fault::Capacity);
+            }
+            (scan, Task::Append(element, next))
+        }
+    };
+    pin!(scan.drive(host, budget, heap, registers, task)).await
+}

@@ -140,7 +140,7 @@ where
     };
     let mut flags = [0; FLAGS];
     let sticky = sticky_flags(observed.units(heap)?, &mut flags);
-    // TODO(anp) Forward custom species and exec to the resumable guest path.
+    // Custom species and exec suspend through regexp_split_call::begin.
     if !matches!(
         heap.kind(target)?,
         ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Constructor))
