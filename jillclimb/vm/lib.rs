@@ -9,22 +9,28 @@ use core::pin::pin;
 
 use bootstrap::Pristine;
 use builtin::BuiltinHost;
-use bytecode::{Goal, Program};
+use bytecode::{Goal, Instruction, Program};
 use call::{BuiltinStep, Call, ErrorKind};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
 use frames::{Arguments, FrameHost, Stack, View};
+use functions::Invocation;
 use handler::Handler;
 use heap::{Heap, ObjectKind};
 use intrinsic::{Builtin, JsonMethod};
+use jobs::{JobHost, Jobs};
 use lexical::Bindings;
 use policy::{Budget, Fault, Limit, Policy, Resource};
-use value::{StringId, Value};
+use programs::{ProgramHost, Programs};
+use value::{ObjectId, StringId, Value};
+use vm_call::{Activation, Calls, Flow};
 use vm_flow::{Step, write};
 use vm_step::Action;
 
 /// Execution services. Compiled programs never contain these capabilities.
-pub trait Runtime: BuiltinHost + EnvironmentHost + FrameHost<Cursor> {
+pub trait Runtime:
+    BuiltinHost + EnvironmentHost + FrameHost<Activation> + ProgramHost + JobHost
+{
     type Lock<T>: Lock<T>;
 }
 
@@ -67,6 +73,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 budget: Budget::new(policy),
                 heap: None,
                 environments: Environments::new(),
+                programs: Programs::new(),
+                jobs: Jobs::new(),
             })),
         }
     }
@@ -193,51 +201,227 @@ impl<'h, H: Runtime> Realm<'h, H> {
     {
         let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
         let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
-        let result = pin!(self.drive(state, program, &mut lease.dirty)).await;
-        if matches!(result, Ok(_) | Err(ExecutionError::Exception(_))) {
-            state.budget.check(self.host)?;
-            lease.dirty = false;
-        }
-        result
-    }
-
-    async fn drive<B>(
-        &self,
-        state: &mut State<H>,
-        program: &Program<B>,
-        dirty: &mut bool,
-    ) -> Result<Value, ExecutionError<H::Error>>
-    where
-        B: AsRef<[u8]>,
-    {
-        let State {
-            budget,
-            heap,
-            environments,
-        } = state;
-        let host = self.host;
-        program.admit(host, budget)?;
+        program.admit(self.host, &mut state.budget)?;
         // TODO(anp) Link modules before executing their bodies.
         if program.options().goal == Goal::Module {
             return Err(Fault::Unsupported.into());
         }
+        let root = program.borrowed().ok_or(Fault::Capacity)?;
+        let result = pin!(self.drive(state, Entry::Script(&root), &mut lease.dirty)).await;
+        state.finish(self.host, &mut lease.dirty, result)
+    }
 
-        let count = usize::try_from(program.layout().registers).map_err(|_| Fault::Overflow)?;
-        let mut code = budget.reserve(host, Resource::MemoryBytes, program.byte_len())?;
+    /// Invoke a function in this realm. All supplied handles must belong to
+    /// this realm. The original program may already have been dropped.
+    pub async fn call(
+        &self,
+        callee: ObjectId,
+        receiver: Value,
+        args: &[Value],
+    ) -> Result<Value, ExecutionError<H::Error>> {
+        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let host = self.host;
+        state.budget.check(host)?;
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        heap.kind(callee)?;
+        for value in core::iter::once(&receiver).chain(args) {
+            state.budget.charge(host, Resource::Fuel, 1)?;
+            heap.check_value(*value)?;
+            if matches!(value, Value::BigInt(_)) {
+                // TODO(anp) Validate integer references against the realm's integer table.
+                return Err(Fault::Unsupported.into());
+            }
+        }
+        let call = Invocation {
+            callee,
+            receiver,
+            new_target: None,
+            destination: None,
+        };
+        let result = pin!(self.drive(state, Entry::Call(call, args), &mut lease.dirty)).await;
+        state.finish(host, &mut lease.dirty, result)
+    }
+
+    /// Run the oldest ready Promise job. Returns false for an empty queue.
+    /// The embedder chooses when to advance this realm's job queue.
+    pub async fn run_next_job(&self) -> Result<bool, ExecutionError<H::Error>> {
+        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        state.budget.check(self.host)?;
+        if state.jobs.ready() == 0 {
+            return Ok(false);
+        }
+        let result = pin!(self.drive(state, Entry::Job, &mut lease.dirty)).await;
+        state.finish(self.host, &mut lease.dirty, result)?;
+        Ok(true)
+    }
+
+    async fn drive(
+        &self,
+        state: &mut State<H>,
+        entry: Entry<'_>,
+        dirty: &mut bool,
+    ) -> Result<Value, ExecutionError<H::Error>> {
+        let State {
+            budget,
+            heap,
+            environments,
+            programs,
+            jobs,
+        } = state;
+        let host = self.host;
+        let root = if let Entry::Script(program) = entry {
+            Some(program)
+        } else {
+            None
+        };
+        let memory = root.map_or(0, Program::byte_len);
+        let mut code = budget.reserve(host, Resource::MemoryBytes, memory)?;
         let mut stack = Stack::new(&mut code);
-        stack
-            .push(host, Cursor::script(), count, Arguments::Values(&[]))
-            .await?;
+        let mut flow = match entry {
+            Entry::Script(program) => {
+                let count =
+                    usize::try_from(program.layout().registers).map_err(|_| Fault::Overflow)?;
+                pin!(stack.push(
+                    host,
+                    Activation::Guest(Cursor::script()),
+                    count,
+                    Arguments::Values(&[])
+                ))
+                .await?;
+                Flow::Run
+            }
+            Entry::Call(target, args) => {
+                let heap = heap.as_mut().ok_or(Fault::InvalidState)?;
+                let mut calls = Calls {
+                    host,
+                    heap,
+                    environments,
+                    programs,
+                    jobs,
+                };
+                *dirty = true;
+                pin!(calls.start(&mut stack, target, Arguments::Values(args))).await?
+            }
+            Entry::Job => {
+                let heap = heap.as_mut().ok_or(Fault::InvalidState)?;
+                let mut calls = Calls {
+                    host,
+                    heap,
+                    environments,
+                    programs,
+                    jobs,
+                };
+                *dirty = true;
+                pin!(calls.job(&mut stack)).await?
+            }
+        };
+        loop {
+            stack.budget().check(host)?;
+            flow = match flow {
+                Flow::Run => {
+                    pin!(self.guest(&mut stack, root, programs, heap, environments, dirty)).await?
+                }
+                Flow::Invoke(target, input) => {
+                    let heap = heap.as_mut().ok_or(Fault::InvalidState)?;
+                    let mut calls = Calls {
+                        host,
+                        heap,
+                        environments,
+                        programs,
+                        jobs,
+                    };
+                    *dirty = true;
+                    let args = vm_call::arguments(&input)?;
+                    pin!(calls.start(&mut stack, target, args)).await?
+                }
+                Flow::Native(step) => vm_call::advance(&mut stack, step)?,
+                Flow::Error(kind) => {
+                    let budget = stack.budget();
+                    let heap = pin!(self.heap(budget, heap)).await?;
+                    *dirty = true;
+                    let value = pin!(bootstrap::guest_error(host, budget, heap, kind)).await?;
+                    Flow::Complete(None, Err(value))
+                }
+                Flow::Complete(dst, result) => {
+                    if stack.is_empty() {
+                        return result.map_err(ExecutionError::Exception);
+                    }
+                    let View {
+                        budget,
+                        context,
+                        registers,
+                        ..
+                    } = stack.top()?;
+                    match context {
+                        Activation::Guest(context) => match result {
+                            Ok(value) => {
+                                if let Some(dst) = dst {
+                                    write(registers, dst, value)?;
+                                }
+                                context.advance()?;
+                                Flow::Run
+                            }
+                            Err(value) => {
+                                let program = current(root, programs, context)?;
+                                let bounds = program
+                                    .bounds(context.function)
+                                    .ok_or(Fault::InvalidState)?;
+                                if let Some(handler) =
+                                    Handler::find(host, budget, &program, bounds, context.pc)?
+                                {
+                                    context.unwind(host, budget, environments, handler.scopes)?;
+                                    write(registers, handler.dst, value)?;
+                                    context.pc = handler.target;
+                                    Flow::Run
+                                } else {
+                                    stack.pop()?;
+                                    Flow::Complete(None, Err(value))
+                                }
+                            }
+                        },
+                        Activation::Native(_) => {
+                            let heap = heap.as_mut().ok_or(Fault::InvalidState)?;
+                            let mut calls = Calls {
+                                host,
+                                heap,
+                                environments,
+                                programs,
+                                jobs,
+                            };
+                            pin!(calls.resume(&mut stack, result)).await?
+                        }
+                    }
+                }
+            };
+        }
+    }
+    async fn guest(
+        &self,
+        stack: &mut Stack<'_, H, Activation>,
+        root: Option<&Program<&[u8]>>,
+        programs: &mut Programs<H>,
+        heap: &mut Option<Heap<H>>,
+        environments: &mut Environments<H>,
+        dirty: &mut bool,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
         loop {
             let View {
                 budget,
                 context,
                 registers: slots,
-                ..
+                arguments,
             } = stack.top()?;
+            let Activation::Guest(context) = context else {
+                return Err(Fault::InvalidState);
+            };
             budget.charge(host, Resource::Fuel, 1)?;
+            let program = current(root, programs, context)?;
             let instruction = program.instruction(context.pc).ok_or(Fault::InvalidState)?;
-            let step = match Action::select(instruction, slots, program, heap.as_ref())? {
+            let action = Action::select(instruction, slots, arguments, &program, heap.as_ref())?;
+            let step = match action {
                 Action::Direct(step) => step,
                 Action::Enter => {
                     pin!(context.enter(host, budget, environments)).await?;
@@ -246,11 +430,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
                 Action::Clone => {
                     if context.current == context.base {
-                        return Err(Fault::InvalidState.into());
+                        return Err(Fault::InvalidState);
                     }
-                    context.current = environments
-                        .clone_scope(host, budget, context.current)
-                        .await?;
+                    context.current =
+                        pin!(environments.clone_scope(host, budget, context.current)).await?;
                     *dirty = true;
                     Step::Next
                 }
@@ -261,6 +444,18 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Action::Heap(op) => {
                     let heap = pin!(self.heap(budget, heap)).await?;
                     *dirty = true;
+                    // Retain the original only if a closure is actually
+                    // created. All closures from this run share the copy.
+                    if context.code.is_none()
+                        && matches!(
+                            instruction,
+                            Instruction::Closure { .. } | Instruction::DefineMethod { .. }
+                        )
+                    {
+                        let original = root.ok_or(Fault::InvalidState)?;
+                        context.code = Some(pin!(programs.retain(host, budget, original)).await?);
+                    }
+                    let program = current(root, programs, context)?;
                     let bindings = Bindings {
                         host,
                         budget,
@@ -268,52 +463,67 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         env: environments,
                         scope: context.current,
                     };
-                    pin!(op.run(bindings, program, slots, context.pc)).await?
+                    pin!(op.run(bindings, &program, context, arguments)).await?
                 }
             };
             budget.check(host)?;
-            match step {
-                Step::Next => context.advance()?,
+            return Ok(match step {
+                Step::Next => {
+                    context.advance()?;
+                    continue;
+                }
+                Step::Jump(target) => {
+                    context.pc = target;
+                    continue;
+                }
                 Step::Write(dst, value) => {
                     write(slots, dst, value)?;
                     context.advance()?;
+                    continue;
                 }
-                Step::Jump(target) => context.pc = target,
-                Step::Throw(_) | Step::Error(_) => {
-                    let value = if let Step::Error(kind) = step {
-                        let heap = pin!(self.heap(budget, heap)).await?;
-                        let exception =
-                            pin!(bootstrap::guest_error(host, budget, heap, kind)).await?;
-                        *dirty = true;
-                        exception
-                    } else if let Step::Throw(value) = step {
-                        value
-                    } else {
-                        return Err(Fault::InvalidState.into());
-                    };
-                    let bounds = program.bounds(None).ok_or(Fault::InvalidState)?;
-                    let Some(handler) = Handler::find(host, budget, program, bounds, context.pc)?
-                    else {
-                        budget.check(host)?;
-                        return Err(ExecutionError::Exception(value));
-                    };
-                    context.unwind(host, budget, environments, handler.scopes)?;
-                    write(slots, handler.dst, value)?;
-                    context.pc = handler.target;
-                }
+                Step::Error(kind) => Flow::Error(kind),
+                Step::Throw(reason) => Flow::Complete(None, Err(reason)),
                 Step::Return(value) => {
-                    budget.check(host)?;
-                    return Ok(value);
+                    let result = Flow::Complete(context.destination, Ok(context.returned(value)));
+                    stack.pop()?;
+                    result
                 }
-            }
+                Step::Call(target, args) => Flow::Invoke(target, args),
+            });
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum Entry<'a> {
+    Script(&'a Program<&'a [u8]>),
+    Call(Invocation, &'a [Value]),
+    Job,
 }
 
 struct State<H: Runtime> {
     budget: Budget,
     heap: Option<Heap<H>>,
     environments: Environments<H>,
+    programs: Programs<H>,
+    jobs: Jobs<H>,
+}
+
+impl<H: Runtime> State<H> {
+    fn finish(
+        &mut self,
+        host: &H,
+        dirty: &mut bool,
+        result: Result<Value, ExecutionError<H::Error>>,
+    ) -> Result<Value, ExecutionError<H::Error>> {
+        // Destruction of any temporary host-owned buffers may signal
+        // cancellation. Check once more before exposing guest state.
+        if matches!(result, Ok(_) | Err(ExecutionError::Exception(_))) {
+            self.budget.check(host)?;
+            *dirty = false;
+        }
+        result
+    }
 }
 
 struct Lease<'a, T, L: Lock<Option<T>>> {
@@ -372,5 +582,23 @@ impl<E: Error + 'static> Error for ExecutionError<E> {
             Self::Fault(error) => Some(error),
             Self::Busy | Self::Exception(_) => None,
         }
+    }
+}
+
+fn current<'a, H>(
+    root: Option<&'a Program<&[u8]>>,
+    programs: &'a Programs<H>,
+    context: &Cursor,
+) -> Result<Program<&'a [u8]>, Fault<H::Error>>
+where
+    H: ProgramHost,
+{
+    if let Some(id) = context.code {
+        programs
+            .get(id)
+            .and_then(Program::borrowed)
+            .ok_or(Fault::InvalidState)
+    } else {
+        root.and_then(Program::borrowed).ok_or(Fault::InvalidState)
     }
 }

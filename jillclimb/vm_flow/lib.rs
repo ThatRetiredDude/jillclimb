@@ -4,6 +4,7 @@
 
 use bytecode::{Register, Target};
 use call::{BuiltinStep, ErrorKind};
+use functions::Invocation;
 use policy::Fault;
 use value::Value;
 
@@ -11,6 +12,7 @@ pub enum Step {
     Next,
     Write(Register, Value),
     Jump(Target),
+    Call(Invocation, Input),
     Throw(Value),
     Error(ErrorKind),
     Return(Value),
@@ -27,6 +29,13 @@ impl Step {
             BuiltinStep::Error(kind) => Self::Error(kind),
         }
     }
+}
+
+/// A checked register window or inputs owned by a native continuation.
+#[derive(Clone, Copy, Debug)]
+pub enum Input {
+    Registers { first: usize, count: usize },
+    Native(call::Source),
 }
 
 pub fn read<E>(registers: &[Value], src: Register) -> Result<Value, Fault<E>> {

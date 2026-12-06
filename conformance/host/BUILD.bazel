@@ -20,3 +20,12 @@ host_test(
         "//jillclimb",
     ],
 )
+
+host_test(
+    name = "functions",
+    src = "functions.rs",
+    deps = [
+        ":host",
+        "//jillclimb",
+    ],
+)

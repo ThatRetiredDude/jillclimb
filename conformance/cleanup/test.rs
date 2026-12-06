@@ -8,10 +8,10 @@ use std::rc::Rc;
 
 use host::{Local, run};
 use jillclimb::{
-    CodeHost, CompileError, CompileOptions, Cursor, EnvironmentHost, EnvironmentSlot,
-    ExecutionError, Fault, Frame, FrameHost, HeapHost, HeapSlot, Host, JsonHost, JsonRecord,
-    LowerFrame, LowerHost, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Policy, Realm,
-    Runtime, Value, compile, parse,
+    CodeHost, CompileError, CompileOptions, EnvironmentHost, EnvironmentSlot, ExecutionError,
+    Fault, Frame, FrameHost, HeapHost, HeapSlot, Host, JsonHost, JsonRecord, LowerFrame, LowerHost,
+    Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Policy, Realm, Runtime, Value, compile,
+    parse,
 };
 
 macro_rules! storage {
@@ -20,7 +20,7 @@ macro_rules! storage {
         async fn $method(&self, count: usize) -> Result<Self::$name, Self::Error> {
             let cancel = (self.target == stringify!($method)).then(|| Rc::clone(&self.cancelled));
             Ok(Scratch {
-                slots: Local.$method(count).await?,
+                slots: host::storage(count)?,
                 cancel,
             })
         }
@@ -78,9 +78,22 @@ impl JsonHost for Trigger {
     storage!(JsonBuffer, JsonRecord, json_buffer);
 }
 
-impl FrameHost<Cursor> for Trigger {
+impl jillclimb::JobHost for Trigger {
+    storage!(JobBuffer, jillclimb::JobSlot, job_buffer);
+}
+impl jillclimb::ProgramHost for Trigger {
+    storage!(
+        ProgramBuffer,
+        jillclimb::ProgramSlot<Self::BytecodeBuffer>,
+        program_buffer
+    );
+}
+impl<C> FrameHost<C> for Trigger
+where
+    C: Copy,
+{
     storage!(Registers, Value, registers);
-    storage!(Frames, Frame<Cursor>, frames);
+    storage!(Frames, Frame<C>, frames);
 }
 
 impl Runtime for Trigger {

@@ -43,6 +43,18 @@ macro_rules! implement_storage {
             );
         }
 
+        impl jillclimb::ProgramHost for $host {
+            $crate::implement_storage!(
+                ProgramBuffer,
+                program_buffer,
+                jillclimb::ProgramSlot<Self::BytecodeBuffer>
+            );
+        }
+
+        impl jillclimb::JobHost for $host {
+            $crate::implement_storage!(JobBuffer, job_buffer, jillclimb::JobSlot);
+        }
+
         impl jillclimb::JsonHost for $host {
             $crate::implement_storage!(JsonBuffer, json_buffer, jillclimb::JsonRecord);
         }
@@ -64,10 +76,7 @@ macro_rules! implement_storage {
         type $buffer = Vec<$element>;
 
         async fn $request(&self, count: usize) -> Result<Self::$buffer, Self::Error> {
-            let mut slots = Vec::new();
-            slots.try_reserve_exact(count)?;
-            slots.resize_with(count, Default::default);
-            Ok(slots)
+            $crate::storage(count)
         }
     };
 }
@@ -102,4 +111,15 @@ where
         Poll::Ready(output) => output,
         Poll::Pending => panic!("unexpected suspension with local host"),
     }
+}
+
+/// Allocate exactly the requested number of initialized slots in test hosts.
+pub fn storage<T>(length: usize) -> Result<Vec<T>, TryReserveError>
+where
+    T: Default,
+{
+    let mut slots = Vec::new();
+    slots.try_reserve_exact(length)?;
+    slots.resize_with(length, T::default);
+    Ok(slots)
 }

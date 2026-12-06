@@ -13,10 +13,13 @@ interpreter_library(
         "//jillclimb/environment",
         "//jillclimb/frames",
         "//jillclimb/heap",
+        "//jillclimb/jobs",
         "//jillclimb/lower",
         "//jillclimb/parser",
         "//jillclimb/policy",
+        "//jillclimb/programs",
         "//jillclimb/value",
         "//jillclimb/vm",
+        "//jillclimb/vm_call",
     ],
 )

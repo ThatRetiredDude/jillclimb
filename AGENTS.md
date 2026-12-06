@@ -56,6 +56,17 @@
   default. All I/O, clocks, entropy, module access, scheduling and other
   external or nondeterministic effects require explicit capabilities from
   the embedder. Prevent recursive host re-entry.
+- A realm's lock transfers exclusive ownership for one top-level operation.
+  Re-entry while occupied by an evaluation returns Busy. Release temporary
+  storage and check cancellation before exposing any guest return or throw.
+  Retire a realm if an interrupted evaluation may have mutated guest state.
+  Hosts can discard it and resume a previously authorized checkpoint.
+- Store suspended callers and resumable built-ins on the metered frame stack.
+  Keep each caller at its pending instruction until a normal return. Unwind
+  guest exceptions across frames, never host faults. Retain verified code in
+  the realm when closures escape the original evaluation. Host calls use
+  realm-local handles. Promise executors run synchronously and reactions run
+  FIFO when the embedder calls `Realm::run_next_job`.
 - Use `Budget::host_call` for async services. Start the request inside
   the callback after admission. Keep clock and randomness disabled unless
   the executing host supplies them. The embedder must wake suspended tasks

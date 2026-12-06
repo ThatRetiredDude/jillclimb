@@ -1,0 +1,285 @@
+//! Guest and native calls share an explicit, metered stack. Every guest
+//! callback returns control to the dispatch loop, including during unwinding.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use builtin::BuiltinHost;
+use bytecode::{FunctionId, Register};
+use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
+use cursor::Cursor;
+use environment::{EnvironmentHost, Environments};
+use frames::{Arguments, FrameHost, Stack};
+use functions::{Closure, Invocation};
+use heap::{Heap, ObjectKind};
+use intrinsic::Builtin;
+use jobs::{JobHost, Jobs};
+use policy::{Fault, Resource};
+use programs::{CodeId, ProgramHost, Programs};
+use value::Value;
+use vm_flow::Input;
+
+/// An opaque storage slot holds either a guest cursor or a native continuation.
+#[derive(Clone, Copy, Debug)]
+pub enum Activation {
+    Guest(Cursor),
+    Native(Native),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Native {
+    target: Option<Invocation>,
+    resume: Option<Resume>,
+}
+
+impl Native {
+    const fn new(target: Option<Invocation>) -> Self {
+        Self {
+            target,
+            resume: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Resume {
+    Promise(promise_builtin::Resume),
+}
+
+pub enum Flow {
+    Run,
+    Invoke(Invocation, Input),
+    Native(CallStep<Resume>),
+    /// Deliver a guest completion to the current caller. Terminal faults
+    /// never enter this path.
+    Complete(Option<Register>, Result<Value, Value>),
+    Error(ErrorKind),
+}
+
+pub struct Calls<'a, H>
+where
+    H: BuiltinHost + EnvironmentHost + ProgramHost + JobHost,
+{
+    pub host: &'a H,
+    pub heap: &'a mut Heap<H>,
+    pub environments: &'a mut Environments<H>,
+    pub programs: &'a Programs<H>,
+    pub jobs: &'a mut Jobs<H>,
+}
+
+impl<H> Calls<'_, H>
+where
+    H: BuiltinHost + EnvironmentHost + ProgramHost + JobHost + FrameHost<Activation>,
+{
+    pub async fn start(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        target: Invocation,
+        args: Arguments<'_>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        stack.budget().charge(host, Resource::Fuel, 1)?;
+        let kind = self.heap.kind(target.callee)?;
+        if let ObjectKind::Function {
+            program,
+            function,
+            environment,
+        } = kind
+        {
+            let code = CodeId(program);
+            let function = FunctionId(function);
+            let meta = self
+                .programs
+                .get(code)
+                .ok_or(Fault::InvalidState)?
+                .function(function)
+                .ok_or(Fault::InvalidState)?;
+            let environment = self.environments.environment(environment)?;
+            let closure = Closure {
+                code,
+                function,
+                environment,
+            };
+            let Some(context) = pin!(closure.enter(
+                host,
+                stack.budget(),
+                self.heap,
+                self.environments,
+                meta,
+                target
+            ))
+            .await?
+            else {
+                return Ok(Flow::Error(ErrorKind::Type));
+            };
+            let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
+            pin!(stack.push(host, Activation::Guest(context), registers, args)).await?;
+            return Ok(Flow::Run);
+        }
+        if !kind.is_callable() {
+            return Ok(Flow::Error(ErrorKind::Type));
+        }
+        pin!(stack.push(host, Activation::Native(Native::new(Some(target))), 0, args)).await?;
+        let view = stack.top()?;
+        let call = Call {
+            receiver: target.receiver,
+            new_target: target.new_target,
+            args: view.arguments,
+        };
+        let step = if let ObjectKind::Builtin(Builtin::Promise(method)) = kind {
+            pin!(promise_builtin::call(
+                host,
+                view.budget,
+                self.heap,
+                self.jobs,
+                method,
+                call
+            ))
+            .await?
+            .map_resume(Resume::Promise)
+        } else if let ObjectKind::PromiseFunction(function) = kind {
+            pin!(promise_builtin::invoke(
+                host,
+                view.budget,
+                self.heap,
+                self.jobs,
+                function,
+                call
+            ))
+            .await?
+            .map_resume(Resume::Promise)
+        } else if let ObjectKind::Builtin(builtin) = kind {
+            CallStep::Complete(
+                pin!(builtin::dispatch(
+                    host,
+                    view.budget,
+                    self.heap,
+                    builtin,
+                    call
+                ))
+                .await?,
+            )
+        } else {
+            return Err(Fault::Unsupported);
+        };
+        Ok(Flow::Native(step))
+    }
+
+    pub async fn job(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        pin!(stack.push(
+            self.host,
+            Activation::Native(Native::new(None)),
+            0,
+            Arguments::Values(&[])
+        ))
+        .await?;
+        let step = pin!(promise_builtin::next_job(
+            self.host,
+            stack.budget(),
+            self.heap,
+            self.jobs
+        ))
+        .await?
+        .ok_or(Fault::InvalidState)?;
+        Ok(Flow::Native(step.map_resume(Resume::Promise)))
+    }
+
+    pub async fn resume(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        result: Result<Value, Value>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let view = stack.top()?;
+        let Activation::Native(native) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        let step = match native.resume.take().ok_or(Fault::InvalidState)? {
+            Resume::Promise(next) => pin!(promise_builtin::resume(
+                self.host,
+                view.budget,
+                self.heap,
+                self.jobs,
+                next,
+                result
+            ))
+            .await?
+            .map_resume(Resume::Promise),
+        };
+        Ok(Flow::Native(step))
+    }
+}
+
+pub fn advance<H>(
+    stack: &mut Stack<'_, H, Activation>,
+    step: CallStep<Resume>,
+) -> Result<Flow, Fault<H::Error>>
+where
+    H: FrameHost<Activation>,
+{
+    let (target, input, resume) = match step {
+        CallStep::Complete(done) => {
+            let Activation::Native(native) = stack.pop()? else {
+                return Err(Fault::InvalidState);
+            };
+            let destination = native.target.and_then(|target| target.destination);
+            return Ok(match done {
+                BuiltinStep::Return(value) => Flow::Complete(destination, Ok(value)),
+                BuiltinStep::Throw(value) => Flow::Complete(None, Err(value)),
+                BuiltinStep::Error(kind) => Flow::Error(kind),
+            });
+        }
+        CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } => (
+            Invocation {
+                callee,
+                receiver,
+                new_target: None,
+                destination: None,
+            },
+            Source::Values(args),
+            resume,
+        ),
+        CallStep::Forward {
+            callee,
+            receiver,
+            new_target,
+            args,
+            resume,
+        } => (
+            Invocation {
+                callee,
+                receiver,
+                new_target,
+                destination: None,
+            },
+            args,
+            resume,
+        ),
+    };
+    let Activation::Native(native) = stack.top()?.context else {
+        return Err(Fault::InvalidState);
+    };
+    native.resume = Some(resume);
+    Ok(Flow::Invoke(target, Input::Native(input)))
+}
+
+pub fn arguments<E>(input: &Input) -> Result<Arguments<'_>, Fault<E>> {
+    Ok(match input {
+        Input::Registers { first, count } => Arguments::Registers {
+            first: *first,
+            count: *count,
+        },
+        Input::Native(Source::Values(args)) => Arguments::Values(args.as_ref()),
+        Input::Native(Source::Skip(skip)) => Arguments::Forward { skip: *skip },
+        // TODO(anp) Stage array-like arguments after invoking indexed getters.
+        Input::Native(Source::ArrayLike(_)) => return Err(Fault::Unsupported),
+    })
+}

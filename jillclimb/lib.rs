@@ -17,11 +17,14 @@ pub use cursor::Cursor;
 pub use environment::{EnvironmentHost, EnvironmentSlot};
 pub use frames::{Frame, FrameHost};
 pub use heap::{HeapHost, HeapSlot};
+pub use jobs::{JobHost, JobSlot};
 pub use lower::{LowerFrame, LowerHost};
 pub use parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Tree};
 pub use policy::{Capability, Fault, Host, Limit, Policy, Resource};
+pub use programs::{ProgramHost, ProgramSlot};
 pub use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 pub use vm::{ExecutionError, Lock, Realm, Runtime};
+pub use vm_call::Activation;
 
 #[derive(Debug)]
 pub enum CompileError<E> {

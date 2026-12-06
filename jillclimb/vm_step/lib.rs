@@ -2,20 +2,24 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use builtin::BuiltinHost;
 use bytecode::{
-    BinaryOp, Condition, Constant, ConstantId, Instruction, Program, Register, Target, Text,
+    BinaryOp, Condition, Constant, ConstantId, FunctionId, Instruction, Program, Register, Text,
     UnaryOp,
 };
-use call::{BuiltinStep, Call, ErrorKind};
+use call::ErrorKind;
+use cursor::Cursor;
 use environment::EnvironmentHost;
-use heap::{Heap, HeapHost, ObjectKind};
+use functions::{Closure, Invocation};
+use heap::{Heap, HeapHost};
 use intrinsic::{Intrinsic, WellKnownSymbol};
 use lexical::Bindings;
 use operators::{binary, to_boolean, unary};
-use policy::{Budget, Fault};
+use policy::Fault;
 use value::{PropertyKey, Value};
-use vm_flow::{Step, read};
+use vm_flow::{Input, Step, read};
 use vm_reference::{Name, Property};
 
 pub enum Action {
@@ -30,6 +34,7 @@ impl Action {
     pub fn select<H, B>(
         instruction: Instruction,
         slots: &[Value],
+        args: &[Value],
         program: &Program<B>,
         heap: Option<&Heap<H>>,
     ) -> Result<Self, Fault<H::Error>>
@@ -41,17 +46,24 @@ impl Action {
             Instruction::EnterScope => return Ok(Self::Enter),
             Instruction::LeaveScope => return Ok(Self::Leave),
             Instruction::Handler { .. } => Step::Next,
-            // TODO(anp) Dispatch guest functions, regular expressions and deletion.
+            // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::RegExp { .. }
             | Instruction::Arguments { .. }
             | Instruction::CopyDataProperties { .. }
             | Instruction::DefineMethod { .. }
             | Instruction::ForInStart { .. }
             | Instruction::ForInNext { .. }
-            | Instruction::Closure { .. }
-            | Instruction::Rest { .. }
-            | Instruction::Argument { .. }
             | Instruction::DeleteProperty { .. } => return Err(Fault::Unsupported),
+            Instruction::Closure { dst, function } => {
+                return Ok(Self::Heap(HeapAction::Closure(dst, function)));
+            }
+            Instruction::Rest { dst, start } => {
+                return Ok(Self::Heap(HeapAction::Rest(dst, start)));
+            }
+            Instruction::Argument { dst, index } => {
+                let index = usize::try_from(index).map_err(|_| Fault::Overflow)?;
+                Step::Write(dst, args.get(index).copied().unwrap_or(Value::Undefined))
+            }
             Instruction::NewObject { dst } => {
                 return Ok(Self::Heap(HeapAction::Property(Property::Object(dst))));
             }
@@ -109,7 +121,7 @@ impl Action {
             }
             Instruction::CloneScope => return Ok(Self::Clone),
             Instruction::This { dst } => return Ok(Self::Heap(HeapAction::This(dst))),
-            Instruction::NewTarget { dst } => Step::Write(dst, Value::Undefined),
+            Instruction::NewTarget { dst } => return Ok(Self::Heap(HeapAction::NewTarget(dst))),
             Instruction::IteratorKey { dst } => {
                 return Ok(Self::Heap(HeapAction::IteratorKey(dst)));
             }
@@ -134,12 +146,8 @@ impl Action {
             }
             Instruction::Call { dst, callee, count }
             | Instruction::Construct { dst, callee, count } => {
-                return Ok(Self::Heap(HeapAction::Call {
-                    dst,
-                    callee,
-                    count,
-                    construct: matches!(instruction, Instruction::Construct { .. }),
-                }));
+                let construct = matches!(instruction, Instruction::Construct { .. });
+                invoke(slots, dst, callee, count, construct)?
             }
             Instruction::Move { dst, src } => Step::Write(dst, read(slots, src)?),
             Instruction::Jump { target } => Step::Jump(target),
@@ -216,16 +224,13 @@ pub enum HeapAction {
     Binary(Register, BinaryOp, Value, Value),
     Literal(Register, Text),
     This(Register),
+    NewTarget(Register),
+    Closure(Register, FunctionId),
+    Rest(Register, u32),
     IteratorKey(Register),
     SetPrototype(Value, Value),
     PropertyKey(Register, Value),
     String(Register, Value),
-    Call {
-        dst: Register,
-        callee: Register,
-        count: u32,
-        construct: bool,
-    },
 }
 
 impl HeapAction {
@@ -233,8 +238,8 @@ impl HeapAction {
         self,
         mut bindings: Bindings<'_, H>,
         program: &Program<B>,
-        slots: &[Value],
-        pc: Target,
+        context: &Cursor,
+        args: &[Value],
     ) -> Result<Step, Fault<H::Error>>
     where
         H: BuiltinHost + EnvironmentHost,
@@ -244,25 +249,64 @@ impl HeapAction {
         let heap = &mut *bindings.heap;
         let budget = &mut *bindings.budget;
         Ok(match self {
-            Self::Declare => match bindings.instantiate(program, pc).await? {
+            Self::Declare => match pin!(bindings.instantiate(program, context.pc)).await? {
                 Ok(next) => Step::Jump(next),
                 Err(kind) => Step::Error(kind),
             },
-            Self::Name(id, op) => op.run(&mut bindings, program, id).await?,
-            Self::Property(op) => op.run(host, budget, heap).await?,
+            Self::Name(id, op) => pin!(op.run(&mut bindings, program, id)).await?,
+            Self::Property(op) => pin!(op.run(host, budget, heap)).await?,
             Self::Unary(dst, op, arg) => Step::builtin(
                 Some(dst),
-                expressions::unary(host, budget, heap, op, arg).await?,
+                pin!(expressions::unary(host, budget, heap, op, arg)).await?,
             ),
             Self::Binary(dst, op, left, right) => Step::builtin(
                 Some(dst),
-                expressions::binary(host, budget, heap, op, left, right).await?,
+                pin!(expressions::binary(host, budget, heap, op, left, right)).await?,
             ),
             Self::Literal(dst, text) => {
-                let id = lexical::intern_text(host, budget, heap, program, text).await?;
+                let id = pin!(lexical::intern_text(host, budget, heap, program, text)).await?;
                 Step::Write(dst, Value::String(id))
             }
-            Self::This(dst) => Step::Write(dst, Value::Object(heap.intrinsic(Intrinsic::Global)?)),
+            Self::This(dst) => {
+                let value =
+                    if let Some(binding) = bindings.env.this(host, budget, bindings.scope)? {
+                        binding.this
+                    } else {
+                        Value::Object(heap.intrinsic(Intrinsic::Global)?)
+                    };
+                Step::Write(dst, value)
+            }
+            Self::NewTarget(dst) => {
+                let binding = bindings
+                    .env
+                    .this(host, budget, bindings.scope)?
+                    .ok_or(Fault::InvalidState)?;
+                let value = if let Some(id) = binding.new_target {
+                    Value::Object(id)
+                } else {
+                    Value::Undefined
+                };
+                Step::Write(dst, value)
+            }
+            Self::Closure(dst, function) => {
+                let meta = program.function(function).ok_or(Fault::InvalidState)?;
+                let name = if let Some(id) = meta.name {
+                    Some(pin!(lexical::intern_name(host, budget, heap, program, id)).await?)
+                } else {
+                    None
+                };
+                let closure = Closure {
+                    code: context.code.ok_or(Fault::InvalidState)?,
+                    function,
+                    environment: bindings.scope,
+                };
+                let id = pin!(closure.create(host, budget, heap, meta, name)).await?;
+                Step::Write(dst, Value::Object(id))
+            }
+            Self::Rest(dst, start) => {
+                let id = pin!(functions::rest(host, budget, heap, args, start)).await?;
+                Step::Write(dst, Value::Object(id))
+            }
             Self::IteratorKey(dst) => Step::Write(
                 dst,
                 Value::Symbol(heap.well_known(WellKnownSymbol::Iterator)?),
@@ -284,7 +328,7 @@ impl HeapAction {
                 Step::Next
             }
             Self::PropertyKey(dst, value) => {
-                let key = coerce::to_property_key(host, budget, heap, value).await?;
+                let key = pin!(coerce::to_property_key(host, budget, heap, value)).await?;
                 let value = match key {
                     PropertyKey::String(id) => Value::String(id),
                     PropertyKey::Symbol(id) => Value::Symbol(id),
@@ -292,62 +336,43 @@ impl HeapAction {
                 Step::Write(dst, value)
             }
             Self::String(dst, value) => {
-                if let Some(id) = coerce::to_string(host, budget, heap, value).await? {
+                if let Some(id) = pin!(coerce::to_string(host, budget, heap, value)).await? {
                     Step::Write(dst, Value::String(id))
                 } else {
                     Step::Error(ErrorKind::Type)
                 }
             }
-            Self::Call {
-                dst,
-                callee,
-                count,
-                construct,
-            } => {
-                let result = invoke(host, budget, heap, slots, callee, count, construct).await?;
-                Step::builtin(Some(dst), result)
-            }
         })
     }
 }
 
-async fn invoke<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
+fn invoke<E>(
     slots: &[Value],
+    dst: Register,
     callee: Register,
     count: u32,
     construct: bool,
-) -> Result<BuiltinStep, Fault<H::Error>>
-where
-    H: BuiltinHost,
-{
-    let start = usize::try_from(callee.0).map_err(|_| Fault::Overflow)?;
+) -> Result<Step, Fault<E>> {
+    let Value::Object(id) = read(slots, callee)? else {
+        return Ok(Step::Error(ErrorKind::Type));
+    };
+    let mut first = usize::try_from(callee.0)
+        .map_err(|_| Fault::Overflow)?
+        .checked_add(1)
+        .ok_or(Fault::Overflow)?;
+    let receiver = if construct {
+        Value::Undefined
+    } else {
+        let receiver = *slots.get(first).ok_or(Fault::InvalidState)?;
+        first = first.checked_add(1).ok_or(Fault::Overflow)?;
+        receiver
+    };
     let count = usize::try_from(count).map_err(|_| Fault::Overflow)?;
-    let tail = slots.get(start..).ok_or(Fault::InvalidState)?;
-    let (callee, tail) = tail.split_first().ok_or(Fault::InvalidState)?;
-    let Value::Object(id) = *callee else {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
-    };
-    let (receiver, args) = if construct {
-        (Value::Undefined, tail)
-    } else {
-        let (&receiver, remaining) = tail.split_first().ok_or(Fault::InvalidState)?;
-        (receiver, remaining)
-    };
-    let call = Call {
+    let target = Invocation {
+        callee: id,
         receiver,
-        args: args.get(..count).ok_or(Fault::InvalidState)?,
         new_target: construct.then_some(id),
+        destination: Some(dst),
     };
-    let kind = heap.kind(id)?;
-    if let ObjectKind::Builtin(builtin) = kind {
-        builtin::dispatch(host, budget, heap, builtin, call).await
-    } else if kind.is_callable() {
-        // TODO(anp) Enter guest function and promise frames.
-        Err(Fault::Unsupported)
-    } else {
-        Ok(BuiltinStep::Error(ErrorKind::Type))
-    }
+    Ok(Step::Call(target, Input::Registers { first, count }))
 }

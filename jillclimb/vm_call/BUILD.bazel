@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "vm_call",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/builtin",
+        "//jillclimb/bytecode",
+        "//jillclimb/call",
+        "//jillclimb/cursor",
+        "//jillclimb/environment",
+        "//jillclimb/frames",
+        "//jillclimb/functions",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/jobs",
+        "//jillclimb/policy",
+        "//jillclimb/programs",
+        "//jillclimb/promise_builtin",
+        "//jillclimb/value",
+        "//jillclimb/vm_flow",
+    ],
+)
