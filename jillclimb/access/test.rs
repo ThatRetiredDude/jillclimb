@@ -1,0 +1,177 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use access::{Get, Set, get, lookup, prepare_set};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Builtin, ObjectMethod};
+use policy::{Budget, Fault, Limit, Policy, Resource};
+use property::{Descriptor, Kind};
+use value::{ObjectId, PropertyKey, Value};
+
+fn objects() -> (Heap<Local>, Budget, ObjectId, ObjectId, PropertyKey) {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(heap.reserve(&Local, &mut budget, 8, 1)).unwrap();
+    let parent = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let child = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(parent))
+        .unwrap();
+    let key = PropertyKey::Symbol(heap.create_symbol(&Local, &mut budget, None).unwrap());
+    (heap, budget, parent, child, key)
+}
+
+/// Inherited data is read on the parent. Writes create a child property and
+/// later update just its value, even on a non-extensible child.
+#[test]
+fn inheritance() {
+    let (mut heap, mut budget, parent, child, key) = objects();
+    assert_eq!(
+        lookup(&Local, &mut budget, &heap, child, key).unwrap(),
+        None
+    );
+    assert_eq!(
+        get(&Local, &mut budget, &heap, child, key).unwrap(),
+        Get::Value(Value::Undefined)
+    );
+    let original = Descriptor::data(Value::Null);
+    assert!(
+        heap.define(&Local, &mut budget, parent, key, original.into())
+            .unwrap()
+    );
+    for (initial, value) in [(true, Value::Undefined), (false, Value::Boolean(true))] {
+        let Set::Define {
+            object,
+            descriptor,
+            create,
+        } = prepare_set(
+            &Local,
+            &mut budget,
+            &heap,
+            parent,
+            key,
+            value,
+            Value::Object(child),
+        )
+        .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(object, child);
+        assert_eq!(create, initial);
+        assert_eq!(descriptor.configurable, initial.then_some(true));
+        assert!(
+            heap.define(&Local, &mut budget, object, key, descriptor)
+                .unwrap()
+        );
+        heap.prevent_extensions(&Local, &mut budget, child).unwrap();
+        assert_eq!(
+            lookup(&Local, &mut budget, &heap, child, key).unwrap(),
+            Some(Get::Value(value))
+        );
+        assert_eq!(
+            get(&Local, &mut budget, &heap, parent, key).unwrap(),
+            Get::Value(Value::Null)
+        );
+    }
+}
+
+/// Setter selection uses the target's prototype chain and precedes receiver
+/// restrictions. An accessor on the receiver alone never invokes its setter.
+#[test]
+fn accessors() {
+    let (mut heap, mut budget, parent, child, key) = objects();
+    let f = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Builtin(Builtin::Object(ObjectMethod::Constructor)),
+            None,
+        )
+        .unwrap();
+    let accessor = Descriptor {
+        configurable: true,
+        enumerable: true,
+        kind: Kind::Accessor {
+            get: None,
+            set: Some(f),
+        },
+    };
+    assert!(
+        heap.define(&Local, &mut budget, child, key, accessor.into())
+            .unwrap()
+    );
+    assert_eq!(
+        lookup(&Local, &mut budget, &heap, child, key).unwrap(),
+        Some(Get::Value(Value::Undefined))
+    );
+    let write = |heap: &Heap<Local>, budget: &mut Budget, target, receiver| {
+        prepare_set(&Local, budget, heap, target, key, Value::Null, receiver).unwrap()
+    };
+    assert!(matches!(
+        write(&heap, &mut budget, parent, Value::Object(child)),
+        Set::Reject
+    ));
+    assert!(matches!(write(&heap,&mut budget,child,Value::Null),Set::Setter(id) if id==f));
+    let getter = Descriptor {
+        kind: Kind::Accessor {
+            get: Some(f),
+            set: None,
+        },
+        ..accessor
+    };
+    assert!(
+        heap.define(&Local, &mut budget, parent, key, getter.into())
+            .unwrap()
+    );
+    assert!(heap.delete(&Local, &mut budget, child, key).unwrap());
+    assert_eq!(
+        get(&Local, &mut budget, &heap, child, key).unwrap(),
+        Get::Getter(f)
+    );
+    assert!(matches!(
+        write(&heap, &mut budget, child, Value::Object(child)),
+        Set::Reject
+    ));
+}
+
+/// Read-only inherited data forbids a shadowing ordinary write. A fuel
+/// failure during prototype traversal is never turned into a missing property.
+#[test]
+fn blocked_writes_and_exhaustion() {
+    let (mut heap, mut budget, parent, child, key) = objects();
+    let readonly = Descriptor {
+        kind: Kind::Data {
+            value: Value::Null,
+            writable: false,
+        },
+        ..Descriptor::data(Value::Null)
+    };
+    assert!(
+        heap.define(&Local, &mut budget, parent, key, readonly.into())
+            .unwrap()
+    );
+    assert!(matches!(
+        prepare_set(
+            &Local,
+            &mut budget,
+            &heap,
+            child,
+            key,
+            Value::Null,
+            Value::Object(child)
+        )
+        .unwrap(),
+        Set::Reject
+    ));
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(1));
+    let mut limited = Budget::new(&policy);
+    assert!(matches!(
+        get(&Local, &mut limited, &heap, child, key),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+    assert!(heap.own(&Local, &mut budget, child, key).unwrap().is_none());
+}

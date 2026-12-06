@@ -1,0 +1,117 @@
+//! Ordinary ECMAScript property access. Defer guest calls to the interpreter.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use heap::{Heap, HeapHost};
+use policy::{Budget, Fault};
+use property::{Descriptor, Kind, Partial};
+use value::{ObjectId, PropertyKey, Value};
+
+/// Run a getter with the original receiver, even if lookup found it on a prototype.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Get {
+    Value(Value),
+    Getter(ObjectId),
+}
+
+/// The caller performs the final operation with the original key and
+/// receiver. A definition must use the receiver's internal methods, including
+/// any array length conversion, and propagate the result of the definition.
+#[derive(Clone, Copy, Debug)]
+pub enum Set {
+    Reject,
+    Setter(ObjectId),
+    Define {
+        object: ObjectId,
+        descriptor: Partial,
+        create: bool,
+    },
+}
+
+/// Distinguish an absent property from any present property, even an
+/// accessor without a getter.
+pub fn lookup<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    key: PropertyKey,
+) -> Result<Option<Get>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(property) = heap.lookup(host, budget, target, key)? else {
+        return Ok(None);
+    };
+    Ok(Some(match property.kind {
+        Kind::Data { value, .. } => Get::Value(value),
+        Kind::Accessor { get: None, .. } => Get::Value(Value::Undefined),
+        Kind::Accessor {
+            get: Some(getter), ..
+        } => Get::Getter(getter),
+    }))
+}
+
+pub fn get<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    key: PropertyKey,
+) -> Result<Get, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    Ok(lookup(host, budget, heap, target, key)?.unwrap_or(Get::Value(Value::Undefined)))
+}
+
+/// ECMA-262 `OrdinarySetWithOwnDescriptor`. Traversal starts at `target`.
+/// Data writes always belong to `receiver`, even for an inherited property.
+pub fn prepare_set<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    target: ObjectId,
+    key: PropertyKey,
+    value: Value,
+    receiver: Value,
+) -> Result<Set, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Some(property) = heap.lookup(host, budget, target, key)? {
+        match property.kind {
+            Kind::Accessor {
+                set: Some(setter), ..
+            } => return Ok(Set::Setter(setter)),
+            Kind::Accessor { set: None, .. }
+            | Kind::Data {
+                writable: false, ..
+            } => return Ok(Set::Reject),
+            Kind::Data { writable: true, .. } => {}
+        }
+    }
+    let Value::Object(object) = receiver else {
+        return Ok(Set::Reject);
+    };
+    Ok(match heap.own(host, budget, object, key)?.map(|d| d.kind) {
+        Some(Kind::Data { writable: true, .. }) => Set::Define {
+            object,
+            descriptor: Partial::value(value),
+            create: false,
+        },
+        None if heap.extensible(object)? => Set::Define {
+            object,
+            descriptor: Descriptor::data(value).into(),
+            create: true,
+        },
+        None
+        | Some(
+            Kind::Data {
+                writable: false, ..
+            }
+            | Kind::Accessor { .. },
+        ) => Set::Reject,
+    })
+}
