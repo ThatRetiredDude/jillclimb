@@ -177,6 +177,67 @@ fn segment_iterator() {
     assert_eq!(execute(source), Value::Number(127.0));
 }
 
+/// A guest return method runs once per exited iterator, after inner
+/// finalizers. A pending function return keeps its original value.
+#[test]
+fn guest_return_order() {
+    let script = "
+        let log=0;
+        function sequence(value, mark) {
+            let it={};
+            it[Symbol.iterator]=function(){ return this; };
+            it.next=()=>({ value, done:false });
+            it.return=()=>{ log=10*log+mark; return {}; };
+            return it;
+        }
+        let a=sequence(1,3), b=sequence(2,2);
+        function f() {
+            for(let i of a) for(let j of b) {
+                try { return i+j; }
+                finally { log=10*log+1; }
+            }
+        }
+        let v=f();
+        log*10+v;
+    ";
+    assert_eq!(execute(script), Value::Number(1233.0));
+}
+
+/// Capturing the lexical value in a closure retains one mutable binding
+/// per iteration. Mutating one does not affect the others or the RHS scope.
+#[test]
+fn lexical_iteration_captures() {
+    let script = "
+        let a,b,x=3,i=0,it={};
+        it[Symbol.iterator]=()=>it;
+        it.next=()=>({ done:i===2, value:++i });
+        for(let x of it) {
+            if(x===1)a=()=>x;else b=()=>x;
+            x*=10;
+        }
+        x+a()+b();
+    ";
+    assert_eq!(execute(script), Value::Number(33.0));
+}
+
+/// A failing close replaces a break but preserves a prior guest throw.
+/// A failing step never calls the close method.
+#[test]
+fn guest_throw_precedence() {
+    let script = "
+        let it={}, closed=0, seen=0;
+        it[Symbol.iterator]=()=>it;
+        it.next=()=>({ value:1 });
+        it.return=()=>{ closed++; throw 2; };
+        try { for(const x of it) throw x; } catch(e) { seen=e; }
+        try { for(const x of it) break; } catch(e) { seen=seen*10+e; }
+        it.next=()=>{ throw 3; };
+        try { for(const x of it) break; } catch(e) { seen=seen*10+e; }
+        10*seen+closed;
+    ";
+    assert_eq!(execute(script), Value::Number(1232.0));
+}
+
 /// The iterator's next method doubles as an observable return method.
 /// Breaking must advance it exactly once. Continuing locally must not.
 #[test]

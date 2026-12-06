@@ -165,3 +165,27 @@ fn loop_scopes() {
         ),
     ]);
 }
+
+/// For-let captures the initializer separately. The body mutates the
+/// current iteration's binding before it is cloned for the update.
+#[test]
+fn captured_loop_cells() {
+    check(&[
+        (
+            "let init,body,update;
+             for(let i=(init=()=>i,1);i<2;update=()=>i,++i){
+                 body=()=>i;
+                 i=9;
+             }
+             100*init()+10*body()+update();",
+            Value::Number(200.0),
+        ),
+        (
+            "let a,b;for(let i=0;i<2;++i){
+                 if(i===0)a=()=>i;else b=()=>i;
+             }
+             a()*10+b();",
+            Value::Number(1.0),
+        ),
+    ]);
+}
