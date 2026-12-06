@@ -95,6 +95,26 @@ where
     result
 }
 
+/// Checking a required charge leaves usage unchanged. A failed check is
+/// terminal even if no storage was requested.
+#[test]
+fn preflight_charge() {
+    let host = TestHost(false);
+    let source = Resource::SourceBytes;
+    let mut policy = Policy::permissive();
+    policy.set(source, Limit::Finite(4));
+    let mut budget = Budget::new(&policy);
+    budget.charge(&host, source, 1).unwrap();
+    assert_eq!(budget.check_charge(&host, source, 3), Ok(4));
+    assert_eq!(budget.used(source), 1);
+    assert_eq!(
+        budget.check_charge(&host, source, 4),
+        Err(Fault::Exhausted(source))
+    );
+    assert_eq!(budget.used(source), 1);
+    assert_eq!(budget.check(&host), Err(Fault::Exhausted(source)));
+}
+
 /// Every quota has a finite default, an independent override, and inclusive bounds.
 #[test]
 fn all_boundaries() {

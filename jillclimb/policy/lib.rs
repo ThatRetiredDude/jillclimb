@@ -107,17 +107,22 @@ pub enum Limit {
 }
 
 resources! {
-    /// UTF-8 source bytes per compilation or cache import.
+    /// UTF-8 source bytes per compilation or cache import. Guest-initiated
+    /// compilations share a cumulative allowance over the realm lifetime.
     SourceBytes, source_bytes, 1_048_576;
-    /// Scanner and parser work units per compilation.
+    /// Scanner and parser work units per compilation or over all guest-initiated
+    /// compilations in a realm.
     ParseWork, parse_work, 8_388_608;
-    /// Lowering and emission work units per compilation.
+    /// Lowering and emission work units per compilation or over all guest-initiated
+    /// compilations in a realm.
     CompileWork, compile_work, 8_388_608;
-    /// Program storage bytes per compilation or cache import.
+    /// Program storage bytes per compilation or cache import. Guest-initiated
+    /// compilations share a cumulative allowance over the realm lifetime.
     BytecodeBytes, bytecode_bytes, 16_777_216;
     /// Input bytes per cache import or packed bytes per snapshot code image.
     ImportBytes, import_bytes, 16_777_216;
-    /// Structural verification work units per compilation or import.
+    /// Structural verification work units per compilation or import. Guest-initiated
+    /// compilations share a cumulative allowance over the realm lifetime.
     VerifyWork, verify_work, 16_777_216;
     /// Dispatched instructions and metered builtin work units over the realm lifetime.
     Fuel, fuel, 10_000_000;
@@ -205,12 +210,25 @@ impl Budget {
     where
         H: Host,
     {
-        self.check(host)?;
-        let next = self
-            .after_charge(resource, amount)
-            .map_err(|stop| self.stop(stop))?;
+        let next = self.check_charge(host, resource, amount)?;
         self.used.set(resource, next);
         Ok(())
+    }
+
+    /// Check a required charge before preparing its inputs. Returns the
+    /// projected usage and latches failure. Success reserves no resources.
+    pub fn check_charge<H>(
+        &mut self,
+        host: &H,
+        resource: Resource,
+        amount: usize,
+    ) -> Result<usize, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        self.check(host)?;
+        self.after_charge(resource, amount)
+            .map_err(|stop| self.stop(stop))
     }
 
     /// Plan replacement of a buffer whose current storage is already charged.
