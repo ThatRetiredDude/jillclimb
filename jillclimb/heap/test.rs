@@ -33,6 +33,7 @@ struct Provider {
     live: Rc<Cell<usize>>,
     cancelled: Rc<Cell<bool>>,
     cancel_on_write: Rc<Cell<bool>>,
+    short_read: Rc<Cell<usize>>,
 }
 
 impl Provider {
@@ -57,6 +58,7 @@ impl Provider {
             live: Rc::clone(&self.live),
             cancelled: Rc::clone(&self.cancelled),
             cancel_on_write: Rc::clone(&self.cancel_on_write),
+            short_read: Rc::clone(&self.short_read),
         };
         if matches!(request, Request::Delay) {
             pending::<()>().await;
@@ -99,10 +101,17 @@ struct Buffer<T> {
     live: Rc<Cell<usize>>,
     cancelled: Rc<Cell<bool>>,
     cancel_on_write: Rc<Cell<bool>>,
+    short_read: Rc<Cell<usize>>,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
     fn as_ref(&self) -> &[T] {
+        if let Some(left) = self.short_read.get().checked_sub(1) {
+            self.short_read.set(left);
+            if left == 0 {
+                return self.items.split_last().unwrap().1;
+            }
+        }
         &self.items
     }
 }
@@ -214,6 +223,40 @@ impl Mapped {
         self.heap
             .define(&self.host, &mut self.budget, self.object, self.key, desc)
             .unwrap()
+    }
+}
+
+/// A changing host view anywhere in realm validation must preserve its
+/// capacity fault. The same staged roots still validate on a fresh attempt.
+#[test]
+fn root_validation_preserves_storage_faults() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut original = Budget::new(&policy);
+        let heap = finish(bootstrap::initialize(&host, &mut original)).unwrap();
+        let mut header = Packet::default();
+        let checkpoint = Encoder::new(&host, &mut header, &original, 1)
+            .unwrap()
+            .finish()
+            .unwrap();
+        for after in 1.. {
+            let mut data = header.clone();
+            let (mut input, _) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            host.short_read.set(after);
+            let result = heap.check_realm(&mut input);
+            if host.short_read.get() != 0 {
+                assert!(after > WellKnownSymbol::ALL.len() + Intrinsic::ALL.len());
+                result.unwrap();
+                input.finish().unwrap();
+                break;
+            }
+            assert!(
+                matches!(result, Err(SnapshotError::Fault(Fault::Capacity))),
+                "view {after} returned {result:?}"
+            );
+        }
+        drop(heap);
+        assert_eq!(host.live.get(), 0);
     }
 }
 
