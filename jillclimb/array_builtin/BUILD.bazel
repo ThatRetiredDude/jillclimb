@@ -41,3 +41,13 @@ host_test(
         "//jillclimb/value",
     ],
 )
+
+host_test(
+    name = "public_test",
+    size = "small",
+    src = "public_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)
