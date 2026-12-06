@@ -150,6 +150,24 @@ fn programs(seed: u32) -> Vec<String> {
             format!(r"'\u{{{scalar:x}}}' === '\u{lead:04x}\u{trail:04x}';"),
         ]);
     }
+    for _ in 0..16 {
+        let a = seq.number();
+        let b = seq.number();
+        let c = seq.number();
+        let unit = seq.draw();
+        inputs.extend([
+            format!("{a} * ;"),
+            format!("'use strict'; 0{a:o};"),
+            format!("({a} ? null : {b}) ?? {c};"),
+            format!("{a}; if ({b} < {c}) throw -{a};"),
+            format!(r"throw '\uD800\u{unit:04x}';"),
+            format!("try {{ throw {a}; }} catch {{ {b}; }} finally {{ {c}; }}"),
+            format!("try {{ throw {a}; }} finally {{ if ({c}) throw {b}; }}"),
+            format!("do {{ {a}; if ({b}) continue; {c}; }} while (false);"),
+            format!("switch ({a}) {{ case {b}: {c}; break; default: {a}; case {c}: {b}; }}"),
+            format!("out: {{ try {{ {a}; break out; }} finally {{ if ({c}) throw {b}; }} }}"),
+        ]);
+    }
     inputs
 }
 
@@ -257,7 +275,7 @@ fn oracle_controls() {
     }
 }
 
-/// Reproducible probes expose precedence, associativity, rounding and syntax errors.
+/// Reproducible probes expose primitive values, control flow and abrupt completions.
 /// Replay a held-out run using `--test_env=JILLCLIMB_DIFFERENTIAL_SEED=<decimal u32>`.
 #[test]
 fn seeded_expressions() {
@@ -270,7 +288,14 @@ fn seeded_expressions() {
     let mut report = String::from("seed\tstrict\tindex\tsource\tJILLCLIMB\tNODE\tBUN\tQJS\n");
     let mut mismatches = 0;
     for strict in [false, true] {
-        let [node, bun, qjs] = ENGINES.map(|engine| oracle(engine, &sources, strict));
+        let [node, bun, qjs] = ENGINES.map(|engine| {
+            let mut traces = Vec::new();
+            // Each native invocation receives a single size-limited command argument.
+            for batch in sources.chunks(256) {
+                traces.extend(oracle(engine, batch, strict));
+            }
+            traces
+        });
         for (index, source) in sources.iter().enumerate() {
             let (n, b, q) = (&node[index], &bun[index], &qjs[index]);
             let observed = observe(source, strict);
