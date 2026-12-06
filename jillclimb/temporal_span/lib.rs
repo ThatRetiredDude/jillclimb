@@ -150,20 +150,21 @@ impl Span {
         };
         // A backward offset change across midnight can reverse the local
         // date ordering. No whole calendar day has elapsed in that case.
-        // TODO(anp) revisit these two fold cases when TC39 resolves #3311.
+        // TODO(anp) revisit these fold cases when TC39 resolves #3311.
         if self.start.date == end.date || (end.date > self.start.date) != (elapsed > 0) {
             return Some(clock_only);
         }
-        // DifferenceZonedDateTime allows up to two corrections going
-        // forwards and one going backwards, including a skipped date.
+        // DifferenceZonedDateTime permits two forward corrections. In a
+        // backward fold across midnight, even the next date's compatible
+        // clock reading can precede the target. Allow a second correction
+        // there if the specified single backward correction fails.
         let direction = self.sign().checked_neg()?;
         let clock_delta = end
             .time
             .nanoseconds()
             .checked_sub(self.start.time.nanoseconds())?;
         let first = i64::from(clock_delta.signum() == direction);
-        let last = if direction < 0 { 2 } else { 1 };
-        for correction in first..=last {
+        for correction in first..=2 {
             let date = shift(end.date, correction.checked_mul(direction)?)?;
             let time = self.destination.checked_sub(self.at(date)?)?;
             if time.signum() != i128::from(direction) {

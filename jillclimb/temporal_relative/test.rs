@@ -318,6 +318,38 @@ fn repeated_midnight() {
     }
 }
 
+/// A fold across midnight can require two corrections going backwards.
+/// The earlier reading on March 5 is already before the target.
+#[test]
+fn backward_fold() {
+    let zone = Zone::parse(&b"Antarctica/Casey".map(u16::from)).unwrap();
+    let origin = zoned(zone, at(date(2010, 3, 6), 0, 30));
+    let amount = Duration::new([0., 0., 0., 0., -25., -30., 0., 0., 0., 0.]).unwrap();
+    let end = add(origin, amount, CONSTRAIN).unwrap();
+    let exact = rounding(Unit::Nanosecond, RoundingMode::Trunc);
+    assert_eq!(difference(origin, end, Unit::Day, exact), Some(amount));
+    assert_eq!(total(amount, Unit::Day, Some(origin)), Some(-17. / 18.));
+    for (mode, days) in [
+        (RoundingMode::Ceil, 0),
+        (RoundingMode::Floor, -2),
+        (RoundingMode::HalfEven, 0),
+    ] {
+        let r = Rounding {
+            unit: Unit::Day,
+            increment: 2,
+            mode,
+        };
+        assert_eq!(
+            difference(origin, end, Unit::Day, r),
+            Some(span(0, days, 0))
+        );
+        assert_eq!(
+            round_duration(amount, Unit::Day, r, Some(origin)),
+            Some(span(0, days, 0))
+        );
+    }
+}
+
 /// Coincident endpoints at a skipped date must preserve the exact
 /// inner day, including when the requested precision is finer.
 #[test]
