@@ -253,8 +253,7 @@ pub async fn now<H>(host: &H, budget: &mut Budget) -> Result<Time, Fault<H::Erro
 where
     H: Host,
 {
-    let value = budget
-        .host_call(host, || host.utc_millis())
+    let value = pin!(budget.host_call(host, || host.utc_millis()))
         .await?
         .ok_or(Fault::MissingCapability(Capability::Clock))?;
     Time::from_millis(value).ok_or(Fault::InvalidState)

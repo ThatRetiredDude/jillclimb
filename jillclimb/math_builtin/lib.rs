@@ -2,6 +2,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use intrinsic::MathMethod;
@@ -79,8 +81,7 @@ where
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
     if method == MathMethod::Random {
-        let bits = budget
-            .host_call(host, || host.random_bits())
+        let bits = pin!(budget.host_call(host, || host.random_bits()))
             .await?
             .ok_or(Fault::MissingCapability(Capability::Random))?;
         // Scaling the upper 53 bits by 2^-53 cannot round the result to 1.

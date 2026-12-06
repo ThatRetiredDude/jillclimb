@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use core::future::{Future, ready};
+use core::pin::pin;
 
 use bigint_store::{BigIntHost, BigInts};
 use call::{Call, ErrorKind};
@@ -307,8 +308,7 @@ where
         receiver: call.receiver,
         args: call.args,
     };
-    let result = budget
-        .host_call(host, || host.extension(service, view))
+    let result = pin!(budget.host_call(host, || host.extension(service, view)))
         .await?
         .ok_or(Fault::MissingCapability(Capability::Extension))?;
     match result {
