@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
+        "//jillclimb/intl_builtin/inputs",
         "//jillclimb/intl_record",
         "//jillclimb/intrinsic",
         "//jillclimb/iterator_result",
@@ -20,7 +21,6 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/segment",
         "//jillclimb/time_zone",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )
@@ -35,6 +35,22 @@ host_test(
         "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
         "//jillclimb/locale_list",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "callback_test",
+    src = "callback_test.rs",
+    deps = [
+        ":intl_builtin",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/value",

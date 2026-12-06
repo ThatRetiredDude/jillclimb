@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use call::{BuiltinStep, Call, ErrorKind};
+use core::pin::pin;
+
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::{Text, to_number};
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_record::{Size, record};
@@ -13,8 +15,9 @@ use locale_list::Locales;
 use normalize::{Error, Form};
 use policy::{Budget, Fault, Resource};
 use segment::{Granularity, Segment, Segments};
-use to_object::get_prototype_from_constructor;
 use value::{ObjectId, StringId, Value};
+
+pub use inputs::Resume;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const RANGE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
@@ -34,61 +37,16 @@ impl<H> Context<'_, H>
 where
     H: HeapHost,
 {
-    async fn construct(&mut self, call: Call<'_>) -> Result<Action, Fault<H::Error>> {
-        let Some(target) = call.new_target else {
-            return Ok(Action::Complete(TYPE_ERROR));
-        };
-        let prototype = get_prototype_from_constructor(
-            self.host,
-            self.budget,
-            self.heap,
-            target,
-            Intrinsic::SegmenterPrototype,
-        )?;
-        // One available locale and no relevant extension keys. Validate
-        // every requested tag even though resolution always selects en.
-        if let Err(error) =
-            locale_list::validate(self.host, self.budget, self.heap, call.arg(0)).await?
-        {
-            return Ok(Action::Complete(BuiltinStep::Error(error)));
-        }
-        let mut granularity = None;
-        let options = call.arg(1);
-        if let Value::Object(options) = options {
-            if let Err(error) = locale_list::matcher(self.host, self.budget, self.heap, options)? {
-                return Ok(Action::Complete(BuiltinStep::Error(error)));
-            }
-            let option = locale_list::get_option(
-                self.host,
-                self.budget,
-                self.heap,
-                options,
-                &b"granularity".map(u16::from),
-            )?;
-            if !matches!(option, Value::Undefined) {
-                self.budget.charge(self.host, Resource::Fuel, 1)?;
-                let Some(name) = Text::new(option)? else {
-                    return Ok(Action::Complete(TYPE_ERROR));
-                };
-                if Granularity::parse(name.units(self.heap.strings()?)?).is_none() {
-                    return Ok(Action::Complete(RANGE_ERROR));
-                }
-                granularity = Some(name);
-            }
-        } else if !matches!(options, Value::Undefined) {
-            return Ok(Action::Complete(TYPE_ERROR));
-        }
-        Ok(Action::Allocate(ResultObject::Segmenter {
-            prototype,
-            granularity,
-        }))
-    }
-
-    fn prepare(&mut self, method: IntlMethod, call: Call<'_>) -> Result<Action, Fault<H::Error>> {
+    fn prepare(
+        &mut self,
+        method: IntlMethod,
+        receiver: Value,
+        value: Value,
+    ) -> Result<Action, Fault<H::Error>> {
         if method == IntlMethod::SupportedValuesOf {
-            return self.values(call.arg(0));
+            return self.values(value);
         }
-        let Value::Object(id) = call.receiver else {
+        let Value::Object(id) = receiver else {
             return Ok(Action::Complete(TYPE_ERROR));
         };
         let kind = self.heap.kind(id)?;
@@ -110,7 +68,6 @@ where
                 if !matches!(kind, ObjectKind::Segmenter { .. }) {
                     return Ok(Action::Complete(TYPE_ERROR));
                 }
-                let value = call.arg(0);
                 self.budget.charge(self.host, Resource::Fuel, 1)?;
                 let Some(text) = Text::new(value)? else {
                     return Ok(Action::Complete(TYPE_ERROR));
@@ -137,8 +94,7 @@ where
                 let ObjectKind::Segments { segmenter, input } = kind else {
                     return Ok(Action::Complete(TYPE_ERROR));
                 };
-                let Some(number) = to_number(self.host, self.budget, self.heap, call.arg(0))?
-                else {
+                let Some(number) = to_number(self.host, self.budget, self.heap, value)? else {
                     return Ok(Action::Complete(TYPE_ERROR));
                 };
                 let length = self.heap.string(input)?.len();
@@ -530,6 +486,7 @@ fn normalization_fault<E>(error: Error<Fault<E>>) -> Fault<E> {
     }
 }
 
+/// Single-step adapter for callers without a guest callback stack.
 pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
@@ -540,29 +497,84 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
-    budget.check(host)?;
-    if matches!(
-        method,
-        IntlMethod::SupportedLocalesOf | IntlMethod::GetCanonicalLocales
-    ) {
-        let kind = if method == IntlMethod::SupportedLocalesOf {
-            Locales::Supported(call.arg(1))
-        } else {
-            Locales::Canonical
-        };
-        return locale_list::array(host, budget, heap, call.arg(0), kind).await;
+    let step = pin!(begin(host, budget, heap, method, call)).await?;
+    match step {
+        CallStep::Complete(value) => Ok(value),
+        CallStep::Call { .. } | CallStep::Forward { .. } => Err(Fault::Unsupported),
     }
-    let mut context = Context { host, budget, heap };
-    let action = if method == IntlMethod::Segmenter {
-        context.construct(call).await?
-    } else {
-        context.prepare(method, call)?
+}
+
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: IntlMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let step = pin!(inputs::begin(host, budget, heap, method, call)).await?;
+    pin!(finish(host, budget, heap, call, step)).await
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    next: Resume,
+    call: Call<'_>,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let step = pin!(inputs::resume(host, budget, heap, next, call, result)).await?;
+    pin!(finish(host, budget, heap, call, step)).await
+}
+
+async fn finish<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    call: Call<'_>,
+    step: inputs::Step,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let action = match step {
+        inputs::Step::Invoke(call) => return Ok(call),
+        inputs::Step::Segmenter {
+            prototype,
+            granularity,
+        } => Action::Allocate(ResultObject::Segmenter {
+            prototype,
+            granularity,
+        }),
+        inputs::Step::Method(method, value) => {
+            if matches!(
+                method,
+                IntlMethod::SupportedLocalesOf | IntlMethod::GetCanonicalLocales
+            ) {
+                let kind = if method == IntlMethod::SupportedLocalesOf {
+                    Locales::Supported(call.arg(1))
+                } else {
+                    Locales::Canonical
+                };
+                let value = pin!(locale_list::array(host, budget, heap, value, kind)).await?;
+                return Ok(CallStep::Complete(value));
+            }
+            let mut context = Context { host, budget, heap };
+            context.prepare(method, call.receiver, value)?
+        }
     };
     let result = match action {
-        Action::Complete(step) => return Ok(step),
+        Action::Complete(step) => return Ok(CallStep::Complete(step)),
         Action::Allocate(result) => result,
     };
     let size = result.size()?;
-    heap.reserve(host, budget, size.slots, size.units).await?;
-    result.build(host, budget, heap)
+    pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
+    Ok(CallStep::Complete(result.build(host, budget, heap)?))
 }
