@@ -1,4 +1,4 @@
-//! Observable steps of `NumberFormat` on the VM's metered guest stack.
+//! Observable number formatting and plural selection on the guest stack.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -7,8 +7,9 @@ use core::pin::pin;
 use bigint_store::{BigIntHost, BigInts};
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{Intrinsic, NumberFormatMethod};
+use intrinsic::{Intrinsic, NumberFormatMethod, PluralRulesMethod};
 use number_format_builtin::{Output, Values};
+use number_options::Service;
 use number_style::Options;
 use policy::{Budget, Fault, Resource};
 use primitive::Hint;
@@ -23,14 +24,14 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Prototype,
+    Prototype(Service),
     Options(Purpose, number_options::Resume),
     Convert(Display, primitive::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Purpose {
-    Construct(ObjectId),
+    Construct(Service, ObjectId),
     LocaleString(Value),
 }
 
@@ -114,6 +115,50 @@ enum Endpoint {
     End(Value),
 }
 
+const fn prototype(service: Service) -> Intrinsic {
+    match service {
+        Service::NumberFormat => Intrinsic::NumberFormatPrototype,
+        Service::PluralRules => Intrinsic::PluralRulesPrototype,
+    }
+}
+
+async fn construct<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &BigInts<H>,
+    service: Service,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    let target = match (call.new_target, service) {
+        (Some(id), _) => id,
+        (None, Service::NumberFormat) => heap.intrinsic(Intrinsic::NumberFormat)?,
+        (None, Service::PluralRules) => return Ok(TYPE_ERROR),
+    };
+    match to_object::prototype(host, budget, heap, target, prototype(service))? {
+        Prototype::Ready(id) => {
+            pin!(configure(
+                host,
+                budget,
+                heap,
+                integers,
+                Purpose::Construct(service, id),
+                call
+            ))
+            .await
+        }
+        Prototype::Getter(callee) => Ok(CallStep::Call {
+            callee,
+            receiver: Value::Object(target),
+            args: Arguments::None,
+            resume: Resume(Next::Prototype(service)),
+        }),
+    }
+}
+
 /// Read the original receiver's internal slots before any conversion.
 pub async fn begin<H>(
     host: &H,
@@ -128,35 +173,15 @@ where
 {
     budget.charge(host, Resource::Fuel, 1)?;
     if method == NumberFormatMethod::Constructor {
-        let target = match call.new_target {
-            Some(id) => id,
-            None => heap.intrinsic(Intrinsic::NumberFormat)?,
-        };
-        return match to_object::prototype(
+        return pin!(construct(
             host,
             budget,
             heap,
-            target,
-            Intrinsic::NumberFormatPrototype,
-        )? {
-            Prototype::Ready(prototype) => {
-                pin!(configure(
-                    host,
-                    budget,
-                    heap,
-                    integers,
-                    Purpose::Construct(prototype),
-                    call
-                ))
-                .await
-            }
-            Prototype::Getter(callee) => Ok(CallStep::Call {
-                callee,
-                receiver: Value::Object(target),
-                args: Arguments::None,
-                resume: Resume(Next::Prototype),
-            }),
-        };
+            integers,
+            Service::NumberFormat,
+            call
+        ))
+        .await;
     }
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
@@ -202,6 +227,70 @@ where
     let display = Display {
         options,
         output,
+        endpoint,
+    };
+    pin!(display.begin(host, budget, heap, integers, call.arg(0))).await
+}
+
+/// Both selection methods use the mathematical input and the same
+/// resumable, ordered conversion as number formatting.
+pub async fn plural<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &BigInts<H>,
+    method: PluralRulesMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    if method == PluralRulesMethod::Constructor {
+        return pin!(construct(
+            host,
+            budget,
+            heap,
+            integers,
+            Service::PluralRules,
+            call
+        ))
+        .await;
+    }
+    if call.new_target.is_some() {
+        return Ok(TYPE_ERROR);
+    }
+    if method == PluralRulesMethod::SupportedLocalesOf {
+        let outcome = pin!(locale_list::supported(
+            host,
+            budget,
+            heap,
+            call.arg(0),
+            call.arg(1)
+        ))
+        .await?;
+        return Ok(CallStep::Complete(outcome));
+    }
+    let Value::Object(id) = call.receiver else {
+        return Ok(TYPE_ERROR);
+    };
+    let ObjectKind::PluralRules(options) = heap.kind(id)? else {
+        return Ok(TYPE_ERROR);
+    };
+    let endpoint = match method {
+        PluralRulesMethod::ResolvedOptions => {
+            let value = pin!(number_resolved::plural(host, budget, heap, options)).await?;
+            return Ok(CallStep::Complete(BuiltinStep::Return(value)));
+        }
+        PluralRulesMethod::Select => Endpoint::Single,
+        PluralRulesMethod::SelectRange => Endpoint::Start(call.arg(1)),
+        PluralRulesMethod::Constructor | PluralRulesMethod::SupportedLocalesOf => {
+            return Err(Fault::InvalidState);
+        }
+    };
+    let display = Display {
+        options: options.numeric(),
+        output: Output::Plural(options.kind),
         endpoint,
     };
     pin!(display.begin(host, budget, heap, integers, call.arg(0))).await
@@ -280,15 +369,14 @@ where
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
     match state.0 {
-        Next::Prototype => {
-            let prototype =
-                to_object::prototype_value(heap, value, Intrinsic::NumberFormatPrototype)?;
+        Next::Prototype(service) => {
+            let id = to_object::prototype_value(heap, value, prototype(service))?;
             pin!(configure(
                 host,
                 budget,
                 heap,
                 integers,
-                Purpose::Construct(prototype),
+                Purpose::Construct(service, id),
                 call
             ))
             .await
@@ -315,13 +403,17 @@ async fn configure<H>(
 where
     H: HeapHost + BigIntHost,
 {
+    let service = match purpose {
+        Purpose::Construct(service, _) => service,
+        Purpose::LocaleString(_) => Service::NumberFormat,
+    };
     let step = pin!(number_options::begin(
         host,
         budget,
         heap,
         call.arg(0),
         call.arg(1),
-        number_options::Service::NumberFormat,
+        service,
     ))
     .await?;
     pin!(configured(host, budget, heap, integers, purpose, step)).await
@@ -340,13 +432,31 @@ where
 {
     let resolved = match step {
         number_options::Step::Ready(resolved) => resolved,
-        number_options::Step::Plural(_) => return Err(Fault::InvalidState),
+        number_options::Step::Plural(options) => {
+            let Purpose::Construct(Service::PluralRules, prototype) = purpose else {
+                return Err(Fault::InvalidState);
+            };
+            pin!(heap.reserve(host, budget, 1, 0)).await?;
+            let mut batch = heap.batch();
+            let object = batch.create_object(
+                host,
+                budget,
+                ObjectKind::PluralRules(options),
+                Some(prototype),
+            )?;
+            budget.check(host)?;
+            batch.commit();
+            return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
+                object,
+            ))));
+        }
         number_options::Step::Invoke(call) => {
             return Ok(call.map_resume(|next| Resume(Next::Options(purpose, next))));
         }
     };
     let outcome = match purpose {
-        Purpose::Construct(prototype) => {
+        Purpose::Construct(Service::PluralRules, _) => return Err(Fault::InvalidState),
+        Purpose::Construct(Service::NumberFormat, prototype) => {
             pin!(number_format_builtin::construct(
                 host, budget, heap, prototype, resolved
             ))

@@ -7,7 +7,7 @@ use core::pin::pin;
 use bigint_store::{BigIntHost, BigInts};
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{BigIntMethod, Builtin, NumberFormatMethod, NumberMethod};
+use intrinsic::{BigIntMethod, Builtin, NumberFormatMethod, NumberMethod, PluralRulesMethod};
 use policy::{Budget, Fault};
 use value::{ObjectId, Value};
 
@@ -25,6 +25,7 @@ pub enum Method {
     Number(NumberMethod),
     BigInt(BigIntMethod),
     Format(NumberFormatMethod),
+    Plural(PluralRulesMethod),
     Bound(ObjectId),
 }
 
@@ -47,6 +48,9 @@ where
     }
     if let ObjectKind::Builtin(Builtin::NumberFormat(method)) = kind {
         return Ok(Some(Method::Format(method)));
+    }
+    if let ObjectKind::Builtin(Builtin::PluralRules(method)) = kind {
+        return Ok(Some(Method::Plural(method)));
     }
     if let ObjectKind::FormatFunction(id) = kind
         && matches!(heap.kind(id)?, ObjectKind::NumberFormat { .. })
@@ -104,6 +108,11 @@ where
             output,
             Format,
             number_format_call::begin(host, budget, heap, integers, method, call)
+        ),
+        Method::Plural(method) => invoke!(
+            output,
+            Format,
+            number_format_call::plural(host, budget, heap, integers, method, call)
         ),
         Method::Bound(formatter) => invoke!(
             output,

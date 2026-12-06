@@ -1,0 +1,314 @@
+//! Plural selection through the public compiler, realm and snapshot APIs.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::thread;
+
+use host::{Local, run};
+use jillclimb::{
+    CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value,
+    compile,
+};
+use snapshot_examples::{Encoding, Output};
+
+fn expect_true(source: &str) {
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// The service-specific options precede the shared digit options.
+/// Inactive fraction bounds are read without converting their values.
+#[test]
+fn option_and_conversion_order() {
+    expect_true(
+        r"
+        var order = '';
+        var options = {};
+        function watch(name, marker, value) {
+            Object.defineProperty(options, name, {get: function() {
+                order += marker;
+                return value;
+            }});
+        }
+        function number(marker, value) {
+            return { valueOf: function() { order += marker; return value; } };
+        }
+        watch('localeMatcher', 'a', 'lookup');
+        watch('type', 'b', {toString: function() {order += 'B'; return 'ordinal';}});
+        watch('notation', 'c', 'compact');
+        watch('compactDisplay', 'd', 'long');
+        watch('minimumIntegerDigits', 'e', number('E', 3));
+        watch('minimumFractionDigits', 'f', number('F', -1));
+        watch('maximumFractionDigits', 'g', number('G', 900));
+        watch('minimumSignificantDigits', 'h', number('H', 2));
+        watch('maximumSignificantDigits', 'i', number('I', 3));
+        watch('roundingIncrement', 'j', number('J', 1));
+        watch('roundingMode', 'k', 'floor');
+        watch('roundingPriority', 'l', 'auto');
+        watch('trailingZeroDisplay', 'm', 'auto');
+        watch('numberingSystem', 'X', 'arab');
+        watch('style', 'Y', 'percent');
+        var pr = new Intl.PluralRules('en-u-nu-arab', options);
+        var o = pr.resolvedOptions();
+        order === 'abBcdeEfghijJklmHI' && o.locale === 'en' && o.type === 'ordinal' &&
+            o.notation === 'compact' && o.compactDisplay === 'long' &&
+            o.minimumIntegerDigits === 3 && o.minimumSignificantDigits === 2 &&
+            o.minimumFractionDigits === undefined && o.roundingMode === 'floor' &&
+            pr.select('2') === 'two' && pr.select(1234) === 'other';
+    ",
+    );
+}
+
+/// Cardinal and ordinal selection keep visible zeros and signed
+/// rounding. Ranges compare the formatted magnitudes of both endpoints.
+#[test]
+fn exact_inputs() {
+    expect_true(
+        r"
+        var card = new Intl.PluralRules('en');
+        var ordinal = new Intl.PluralRules('en', {type: 'ordinal'});
+        var ceil = new Intl.PluralRules('en', {
+            maximumFractionDigits: 0, roundingMode: 'ceil'
+        });
+        var fixed = new Intl.PluralRules('en', {minimumFractionDigits: 2});
+        var stripped = new Intl.PluralRules('en', {
+            minimumFractionDigits: 2, trailingZeroDisplay: 'stripIfInteger'
+        });
+        var large = 10n ** 520n + 22n;
+        card.select('1.00000') === 'one' && card.select() === 'other' &&
+            card.select(Infinity) === 'other' && card.select(-1n) === 'one' &&
+            card.selectRange(-1, 1) === 'one' &&
+            card.selectRange(1, 1.0002) === 'one' &&
+            fixed.select(1) === 'other' && stripped.select(1) === 'one' &&
+            ceil.select('-1.999') === 'one' && ceil.select('1.001') === 'other' &&
+            ordinal.select('9007199254740993') === 'few' &&
+            ordinal.select(large) === 'two' && ordinal.select(large - 10n) === 'other' &&
+            ordinal.selectRange(large, -large) === 'two' &&
+            ordinal.selectRange(large, 2) === 'other';
+    ",
+    );
+}
+
+/// Reflection creates a fresh ordered record and category array.
+/// Unsupported locale fallback cannot retain irrelevant Unicode keys.
+#[test]
+fn reflection() {
+    expect_true(
+        r"
+        var rules = new Intl.PluralRules(['de', 'en-u-ca-japanese'], {type: 'ordinal'});
+        var first = rules.resolvedOptions();
+        var second = rules.resolvedOptions();
+        first.pluralCategories[0] = 'wrong';
+        var supported = Intl.PluralRules.supportedLocalesOf(['en-us', 'fr', 'en-US']);
+        function same(list, expected) {
+            if (!Array.isArray(list) || list.length !== expected.length) return false;
+            for (var i = 0; i < list.length; i++) {
+                if (list[i] !== expected[i]) return false;
+            }
+            return true;
+        }
+        first !== second && second.locale === 'en' && second.notation === 'standard' &&
+            same(second.pluralCategories, ['one', 'two', 'few', 'other']) &&
+            same((new Intl.PluralRules()).resolvedOptions().pluralCategories, ['one', 'other']) &&
+            same(Object.keys(second), ['locale', 'type', 'notation', 'minimumIntegerDigits',
+                'minimumFractionDigits', 'maximumFractionDigits', 'pluralCategories',
+                'roundingIncrement', 'roundingMode', 'roundingPriority', 'trailingZeroDisplay']) &&
+            same(supported, ['en-US']);
+    ",
+    );
+}
+
+/// Brand and presence checks precede conversion. The second conversion
+/// occurs after a NaN but cannot run after the first throws.
+#[test]
+fn abrupt_completions() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let eval = |source: &str| {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        run(realm.execute(&program))
+    };
+    eval(
+        r"
+        var pr = new Intl.PluralRules();
+        var log = '';
+        var first = {};
+        first[Symbol.toPrimitive] = function(hint) { log += hint; return NaN; };
+        var second = { valueOf: function() { log += 'end'; return 1; } };
+        var thrown = { valueOf: function() { throw true; } };
+        var invalid = {};
+        Object.defineProperty(invalid, 'type', {get: function() { throw true; }});
+    ",
+    )
+    .unwrap();
+    for (source, kind, log) in [
+        ("Intl.PluralRules('en', invalid)", ErrorKind::Type, ""),
+        (
+            "new Intl.PluralRules(['en','bad_tag'], invalid)",
+            ErrorKind::Range,
+            "",
+        ),
+        (
+            "new Intl.PluralRules('en', {type:'wrong'})",
+            ErrorKind::Range,
+            "",
+        ),
+        (
+            "new Intl.PluralRules('en', {compactDisplay:'bad'})",
+            ErrorKind::Range,
+            "",
+        ),
+        (
+            "pr.select.call(Intl.NumberFormat(), first)",
+            ErrorKind::Type,
+            "",
+        ),
+        (
+            "Intl.PluralRules.prototype.resolvedOptions()",
+            ErrorKind::Type,
+            "",
+        ),
+        ("pr.selectRange(first, undefined)", ErrorKind::Type, ""),
+        (
+            "pr.selectRange(Symbol.iterator, second)",
+            ErrorKind::Type,
+            "",
+        ),
+        (
+            "pr.selectRange(first, second)",
+            ErrorKind::Range,
+            "numberend",
+        ),
+    ] {
+        eval("log = ''").unwrap();
+        let result = eval(source);
+        let Err(ExecutionError::Exception(value)) = result else {
+            panic!("{source} returned {result:?}");
+        };
+        assert_eq!(realm.error_kind(value).unwrap(), Some(kind), "{source}");
+        assert_eq!(
+            eval(&format!("log === '{log}'")).unwrap(),
+            Value::Boolean(true),
+            "{source}"
+        );
+    }
+    for source in [
+        "new Intl.PluralRules('en', invalid)",
+        "pr.select(thrown)",
+        "pr.selectRange(first, thrown)",
+    ] {
+        assert!(matches!(
+            eval(source),
+            Err(ExecutionError::Exception(Value::Boolean(true)))
+        ));
+    }
+}
+
+/// Restoring either encoding preserves an alias, signed rounding,
+/// and exactly the cumulative fuel of uninterrupted execution.
+#[test]
+fn snapshot_selection() {
+    let policy = Policy::default();
+    let setup = run(compile(
+        &Local,
+        r"
+            var formatter = new Intl.PluralRules('en', {
+                type: 'ordinal', minimumIntegerDigits: 3,
+                minimumFractionDigits: 2, maximumFractionDigits: 2,
+                roundingIncrement: 25, roundingMode: 'floor'
+            });
+            var holder = {p: formatter, large: 10000000000000000000000000000000023n};
+        ",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let later = run(compile(
+        &Local,
+        r"
+            var rules = holder.p;
+            rules === formatter && rules.resolvedOptions().roundingIncrement === 25 &&
+                rules.select(holder.large) === 'few' &&
+                rules.selectRange('-1.99', '2.24') === 'two' &&
+                rules.selectRange('1.99', '2.24') === 'other';
+        ",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let live = Realm::new(&Local, &policy);
+        run(live.execute(&setup)).unwrap();
+        let mut output = Output::new(encoding);
+        let saved = live.snapshot(&mut output).unwrap();
+        let restored = run(Realm::restore(&Local, &policy, &saved, &mut output.input())).unwrap();
+        for instance in [&live, &restored] {
+            assert_eq!(run(instance.execute(&later)).unwrap(), Value::Boolean(true));
+        }
+        let a = live.snapshot(&mut Output::new(encoding)).unwrap();
+        let b = restored.snapshot(&mut Output::new(encoding)).unwrap();
+        assert_eq!(
+            a.budget().used(Resource::Fuel),
+            b.budget().used(Resource::Fuel)
+        );
+
+        let mut strict = Policy::permissive();
+        strict.set(
+            Resource::Fuel,
+            Limit::Finite(saved.budget().used(Resource::Fuel)),
+        );
+        let limited = run(Realm::restore(&Local, &strict, &saved, &mut output.input())).unwrap();
+        assert!(matches!(
+            run(limited.execute(&later)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+        ));
+    }
+}
+
+/// Recursive coercion occupies metered guest frames on a small
+/// native stack. The guest cannot catch a failure at the frame limit.
+#[test]
+fn nested_plural_arguments() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = r"
+            var rules = new Intl.PluralRules('en', {type: 'ordinal'});
+            var left = 120;
+            var x = {valueOf() {
+                if (--left === 0) return 10n ** 40n + 1n;
+                return rules.select(x) === 'one' ? 1 : 0;
+            }};
+            try { rules.select(x) === 'one' } catch (e) { false }
+        ";
+            let program = run(compile(
+                &Local,
+                source,
+                CompileOptions::default(),
+                &Policy::default(),
+            ))
+            .unwrap();
+            let mut policy = Policy::permissive();
+            policy.set(Resource::Frames, Limit::Finite(240));
+            let realm = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+            policy.set(Resource::Frames, Limit::Finite(241));
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
