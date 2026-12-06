@@ -8,7 +8,7 @@ use core::num::NonZeroU32;
 
 use policy::{Budget, Fault, Host, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, ParameterId, StringId, Value};
+use value::{ObjectId, ParameterId, PrivateId, StringId, Value};
 
 /// Buffers must be exclusive and both views must expose the same storage.
 pub trait EnvironmentHost: Host {
@@ -183,7 +183,7 @@ impl<H: EnvironmentHost> Environments<H> {
     pub fn with_object(&self, id: EnvironmentId) -> Result<Option<ObjectId>, Fault<H::Error>> {
         Ok(match self.scope(id)?.kind {
             ScopeKind::With(object) => Some(object),
-            ScopeKind::Lexical | ScopeKind::Function(_) => None,
+            ScopeKind::Lexical | ScopeKind::Class(_) | ScopeKind::Function(_) => None,
         })
     }
 
@@ -344,6 +344,65 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(None)
     }
 
+    /// `ResolvePrivateIdentifier` walks the captured class scopes. Private
+    /// records never participate in ordinary name lookup or imports.
+    pub fn resolve_private(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        start: EnvironmentId,
+        name: StringId,
+    ) -> Result<Option<PrivateId>, Fault<H::Error>> {
+        let mut next = Some(start);
+        while let Some(id) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let scope = self.scope(id)?;
+            if let ScopeKind::Class(head) = scope.kind
+                && let Some(key) =
+                    self.find_private(Some(head), name, || budget.charge(host, Resource::Fuel, 1))?
+            {
+                return Ok(Some(key));
+            }
+            next = scope.outer;
+        }
+        Ok(None)
+    }
+
+    /// Check a private element's identity against a restored environment.
+    pub fn check_private(&self, id: PrivateId) -> Result<StringId, Fault<H::Error>> {
+        let Record::Private { name, .. } = self.record(id.index())? else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(*name)
+    }
+
+    fn find_private<E>(
+        &self,
+        mut next: Option<PrivateId>,
+        name: StringId,
+        mut work: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<PrivateId>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
+        while let Some(id) = next {
+            work()?;
+            let Record::Private {
+                name: key,
+                previous,
+                ..
+            } = self.record(id.index())?
+            else {
+                return Err(Fault::InvalidState.into());
+            };
+            if *key == name {
+                return Ok(Some(id));
+            }
+            next = *previous;
+        }
+        Ok(None)
+    }
+
     /// Declaration instantiation checks name conflicts before reaching this
     /// operation. Only direct bindings can be targets of imports.
     pub fn create(
@@ -366,14 +425,18 @@ impl<H: EnvironmentHost> Environments<H> {
         &mut self,
         id: EnvironmentId,
     ) -> Result<Declarations<'_, H>, Fault<H::Error>> {
-        if self.with_object(id)?.is_some() {
-            return Err(Fault::InvalidState);
-        }
+        let scope = self.scope(id)?;
+        let private = match scope.kind {
+            ScopeKind::Class(id) => Some(id),
+            ScopeKind::With(_) => return Err(Fault::InvalidState),
+            ScopeKind::Lexical | ScopeKind::Function(_) => None,
+        };
         Ok(Declarations {
             lexical: Chain {
                 scope: id,
-                head: self.scope(id)?.head,
+                head: scope.head,
             },
+            private,
             variables: None,
             saved: self.len,
             env: self,
@@ -675,6 +738,11 @@ impl<H: EnvironmentHost> Environments<H> {
             match slot.0 {
                 Record::Vacant => return Err(Fault::InvalidState.into()),
                 Record::Scope(scope) => scope.write(out)?,
+                Record::Private { owner, name, .. } => {
+                    out.u8(9)?;
+                    out.u32(owner.index())?;
+                    out.u32(name.index())?;
+                }
                 Record::Binding(binding) => {
                     if let Some(parameter) = binding.parameter {
                         out.u8(6)?;
@@ -730,7 +798,7 @@ impl<H: EnvironmentHost> Environments<H> {
     /// Restore in creation order using the provisionally restored heap.
     /// Parents and import targets must have been verified already. The
     /// realm must also compare parameter counts before publication.
-    pub async fn read_mapped_snapshot<R>(
+    pub fn read_mapped_snapshot<R>(
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
@@ -740,6 +808,36 @@ impl<H: EnvironmentHost> Environments<H> {
             ObjectId,
         ) -> Result<bool, SnapshotError<H::Error, R::Error>>,
         valid_parameter: impl Fn(ParameterId) -> bool,
+        valid_callee: impl Fn(EnvironmentId, ObjectId, &FunctionBinding) -> bool,
+    ) -> impl Future<Output = Result<Self, SnapshotError<H::Error, R::Error>>>
+    where
+        R: Reader,
+    {
+        Self::read_linked_snapshot(
+            host,
+            budget,
+            input,
+            valid_value,
+            is_constructor,
+            move |link| match link {
+                SnapshotLink::Parameter { id, .. } => valid_parameter(id),
+                SnapshotLink::PrivateName(_) => false,
+            },
+            valid_callee,
+        )
+    }
+
+    /// Check links with the caller's provisional programs and heap.
+    pub async fn read_linked_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        valid_value: impl Fn(Value) -> bool,
+        is_constructor: impl Fn(
+            &mut Decoder<'_, H, R>,
+            ObjectId,
+        ) -> Result<bool, SnapshotError<H::Error, R::Error>>,
+        valid_link: impl Fn(SnapshotLink) -> bool,
         valid_callee: impl Fn(EnvironmentId, ObjectId, &FunctionBinding) -> bool,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
@@ -794,6 +892,20 @@ impl<H: EnvironmentHost> Environments<H> {
             if !valid_value(Value::String(name)) {
                 return Err(SnapshotError::Invalid);
             }
+            if tag == 9 {
+                if !valid_link(SnapshotLink::PrivateName(name)) {
+                    return Err(SnapshotError::Invalid);
+                }
+                let mut group = env.declarations(parent)?;
+                match group.private_with(name, || input.work(1)) {
+                    Ok(None) | Err(SnapshotError::Fault(Fault::InvalidState)) => {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    Err(e) => return Err(e),
+                    Ok(Some(_)) => group.commit(host, &mut guard)?,
+                }
+                continue;
+            }
             let kind = match tag {
                 1 | 6 => BindingKind::Mutable,
                 2 => BindingKind::Immutable,
@@ -806,7 +918,14 @@ impl<H: EnvironmentHost> Environments<H> {
             };
             let parameter = if tag == 6 {
                 let id = ParameterId::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
-                if !env.scope(parent)?.accepts_parameters() || !valid_parameter(id) {
+                let ScopeKind::Function(FunctionBinding {
+                    callee: Some(callee),
+                    ..
+                }) = env.scope(parent)?.kind
+                else {
+                    return Err(SnapshotError::Invalid);
+                };
+                if !valid_link(SnapshotLink::Parameter { id, callee }) {
                     return Err(SnapshotError::Invalid);
                 }
                 // A newly highest ID cannot have appeared earlier. For
@@ -869,12 +988,57 @@ impl<H: EnvironmentHost> Default for Environments<H> {
 #[must_use]
 pub struct Declarations<'a, H: EnvironmentHost> {
     lexical: Chain,
+    private: Option<PrivateId>,
     variables: Option<Chain>,
     saved: usize,
     env: &'a mut Environments<H>,
 }
 
 impl<H: EnvironmentHost> Declarations<'_, H> {
+    /// Class methods share one identity for each distinct spelling.
+    /// The caller retains the ID only after committing this group.
+    pub fn private(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        name: StringId,
+    ) -> Result<Option<PrivateId>, Fault<H::Error>> {
+        self.private_with(name, || budget.charge(host, Resource::Fuel, 1))
+    }
+
+    fn private_with<E>(
+        &mut self,
+        name: StringId,
+        mut work: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<PrivateId>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
+        work()?;
+        let owner = self.lexical.scope;
+        if owner == EnvironmentId::GLOBAL
+            || self.variables.is_some()
+            || !matches!(
+                self.env.scope(owner)?.kind,
+                ScopeKind::Lexical | ScopeKind::Class(_)
+            )
+        {
+            return Err(Fault::InvalidState.into());
+        }
+        if self.env.find_private(self.private, name, work)?.is_some() {
+            return Ok(None);
+        }
+        let (index, len) = self.env.stage(Record::Private {
+            owner,
+            name,
+            previous: self.private,
+        })?;
+        let id = PrivateId::new(index.get()).ok_or(Fault::InvalidState)?;
+        self.env.len = len;
+        self.private = Some(id);
+        Ok(Some(id))
+    }
+
     pub fn contains(
         &self,
         host: &H,
@@ -1060,6 +1224,9 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         };
         publish()?;
         scope.head = self.lexical.head;
+        if let Some(key) = self.private {
+            scope.kind = ScopeKind::Class(key);
+        }
         self.saved = self.env.len;
         Ok(())
     }
@@ -1076,6 +1243,13 @@ pub struct FunctionBinding {
     pub this: Value,
     pub new_target: Option<ObjectId>,
     pub callee: Option<ObjectId>,
+}
+
+/// External links for which the realm must check the target's kind.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotLink {
+    Parameter { id: ParameterId, callee: ObjectId },
+    PrivateName(StringId),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1126,6 +1300,11 @@ enum Record {
     Vacant,
     Scope(Scope),
     Binding(Binding),
+    Private {
+        owner: EnvironmentId,
+        name: StringId,
+        previous: Option<PrivateId>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -1156,7 +1335,7 @@ impl Scope {
     {
         let parent = self.outer.ok_or(Fault::InvalidState)?.index();
         match self.kind {
-            ScopeKind::Lexical => {
+            ScopeKind::Lexical | ScopeKind::Class(_) => {
                 out.u8(0)?;
                 out.u32(parent)?;
                 out.flag(false)
@@ -1190,6 +1369,7 @@ impl Scope {
 #[derive(Clone, Copy)]
 enum ScopeKind {
     Lexical,
+    Class(PrivateId),
     Function(FunctionBinding),
     With(ObjectId),
 }

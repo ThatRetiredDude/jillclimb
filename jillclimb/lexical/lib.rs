@@ -13,7 +13,7 @@ use environment::{
 use heap::{Heap, HeapHost};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{ObjectId, PrivateId, PropertyKey, StringId, Value};
 
 pub struct Bindings<'a, H: HeapHost + EnvironmentHost> {
     pub host: &'a H,
@@ -213,6 +213,13 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
             .own(self.host, self.budget, self.scope, name)?
             .ok_or(Fault::InvalidState)?;
         self.env.initialize(self.host, self.budget, id, value)
+    }
+
+    /// Private operations bypass property and identifier lookup entirely.
+    pub fn private(&mut self, name: StringId) -> Result<PrivateId, Fault<H::Error>> {
+        self.env
+            .resolve_private(self.host, self.budget, self.scope, name)?
+            .ok_or(Fault::InvalidState)
     }
 
     /// Decode a private VM slot. A stale or unrelated scope cannot serve

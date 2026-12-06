@@ -1255,3 +1255,173 @@ fn discard_empty_lexical() {
         );
     }
 }
+
+/// Each class evaluation has fresh identities. Named captures shadow
+/// earlier classes without changing a closure created in the heritage.
+#[test]
+fn lexical_private_identity() {
+    let host = TestHost::default();
+    let mut env = Environments::new();
+    let mut budget = Budget::new(&Policy::default());
+    done(env.reserve(&host, &mut budget, 12)).unwrap();
+    let outer = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    let mut batch = env.declarations(outer).unwrap();
+    let first = batch.private(&host, &mut budget, X).unwrap().unwrap();
+    assert_eq!(batch.private(&host, &mut budget, X), Ok(None));
+    batch.commit(&host, &mut budget).unwrap();
+    assert_eq!(env.resolve(&host, &mut budget, outer, X), Ok(None));
+    assert_eq!(env.environment(first.index()), Err(Fault::InvalidState));
+    let heritage = env.nest_checked(&host, &mut budget, outer).unwrap();
+    let body = env.nest_checked(&host, &mut budget, heritage).unwrap();
+    let mut batch = env.declarations(body).unwrap();
+    let second = batch.private(&host, &mut budget, X).unwrap().unwrap();
+    let public = batch
+        .create(
+            &host,
+            &mut budget,
+            X,
+            BindingKind::Mutable,
+            Some(Value::Undefined),
+        )
+        .unwrap()
+        .unwrap();
+    batch.commit(&host, &mut budget).unwrap();
+    let function = env
+        .nest_callee(
+            &host,
+            &mut budget,
+            body,
+            ObjectId::new(42),
+            Value::Null,
+            None,
+        )
+        .unwrap();
+    assert_ne!(first, second);
+    assert_eq!(
+        env.resolve(&host, &mut budget, function, X),
+        Ok(Some(public))
+    );
+    assert_eq!(env.resolve_private(&host, &mut budget, GLOBAL, X), Ok(None));
+    assert_eq!(
+        env.resolve_private(&host, &mut budget, heritage, X),
+        Ok(Some(first))
+    );
+    assert_eq!(
+        env.resolve_private(&host, &mut budget, function, X),
+        Ok(Some(second))
+    );
+    for scope in [GLOBAL, function] {
+        let mut batch = env.declarations(scope).unwrap();
+        assert_eq!(
+            batch.private(&host, &mut budget, X),
+            Err(Fault::InvalidState)
+        );
+    }
+    assert_eq!(
+        done(env.clone_scope(&host, &mut budget, body)),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        env.check_private(value::PrivateId::new(public.index()).unwrap()),
+        Err(Fault::InvalidState)
+    );
+    let mut batch = env.declarations(body).unwrap();
+    let provisional = batch.private(&host, &mut budget, Y).unwrap().unwrap();
+    host.views.set(Some(1));
+    assert_eq!(batch.commit(&host, &mut budget), Err(Fault::Cancelled));
+    assert_eq!(env.check_private(provisional), Err(Fault::InvalidState));
+    assert_eq!(env.check_private(second), Ok(X));
+}
+
+/// Restoring derives private links from prior class scopes and consults
+/// typed external validators for descriptions and callee captures.
+#[test]
+fn private_scope_restore() {
+    use environment::SnapshotLink;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut env = Environments::new();
+        let mut budget = Budget::new(&policy);
+        done(env.reserve(&host, &mut budget, 6)).unwrap();
+        let class = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let mut batch = env.declarations(class).unwrap();
+        let outer = batch.private(&host, &mut budget, X).unwrap().unwrap();
+        batch.private(&host, &mut budget, Y).unwrap().unwrap();
+        batch.commit(&host, &mut budget).unwrap();
+        let inner = env.nest_checked(&host, &mut budget, class).unwrap();
+        let mut batch = env.declarations(inner).unwrap();
+        let captured = batch.private(&host, &mut budget, X).unwrap().unwrap();
+        batch.commit(&host, &mut budget).unwrap();
+        let function = ObjectId::new(42);
+        let activation = env
+            .nest_callee(&host, &mut budget, inner, function, Value::Null, None)
+            .unwrap();
+        let mut data = Tape::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let valid = |link| match link {
+            SnapshotLink::PrivateName(id) => [X, Y].contains(&id),
+            SnapshotLink::Parameter { .. } => false,
+        };
+        // Global/impossible owners, a non-private spelling, duplicates,
+        // and a valid callee with the wrong captured environment.
+        for mutation in [
+            Some((7, 0)),
+            Some((7, 2)),
+            Some((8, 4)),
+            Some((11, 0)),
+            Some((16, 1)),
+            Some((19, 1)),
+            None,
+        ] {
+            let mut tape = data.clone();
+            if let Some((pos, value)) = mutation {
+                tape.0[pos] = Atom::U32(value);
+            }
+            let (mut input, mut staged) =
+                Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+            let result = done(Environments::read_linked_snapshot(
+                &host,
+                &mut staged,
+                &mut input,
+                |_| true,
+                |_, _| Ok(false),
+                valid,
+                |outer, callee, _| callee == function && outer == inner,
+            ));
+            if mutation.is_some() {
+                assert!(
+                    matches!(result, Err(SnapshotError::Invalid)),
+                    "{mutation:?}"
+                );
+                assert_eq!(staged.used(Resource::MemoryBytes), 0);
+                continue;
+            }
+            let copy = result.unwrap();
+            input.finish().unwrap();
+            assert_eq!(
+                copy.resolve_private(&host, &mut staged, class, X),
+                Ok(Some(outer))
+            );
+            assert_eq!(
+                copy.resolve_private(&host, &mut staged, activation, X),
+                Ok(Some(captured))
+            );
+            assert_eq!(copy.resolve(&host, &mut staged, activation, X), Ok(None));
+        }
+        let (mut input, mut staged) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let rejected = done(Environments::read_mapped_snapshot(
+            &host,
+            &mut staged,
+            &mut input,
+            |_| true,
+            |_, _| Ok(true),
+            |_| true,
+            |_, _, _| true,
+        ));
+        assert!(matches!(rejected, Err(SnapshotError::Invalid)));
+        assert_eq!(staged.used(Resource::MemoryBytes), 0);
+    }
+}
