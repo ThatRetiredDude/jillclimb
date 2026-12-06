@@ -71,6 +71,101 @@ fn canonical_literals_drive_branches() {
     }
 }
 
+/// Only the executing realm assigns identities and fuel. Import checks
+/// magnitude structure, but an otherwise valid replacement is still code
+/// the embedder must authenticate independently.
+#[test]
+fn cache_integer_ranges_and_provenance() {
+    use jillclimb::bytecode::Constant;
+    use jillclimb::{
+        CacheError, CacheReader, CacheRecord, Limit, Resource, export_cache, import_cache,
+    };
+
+    #[derive(Clone, Copy)]
+    enum Edit {
+        Offset,
+        Count,
+        LeadingZero,
+        Replace,
+    }
+    struct Changed<R>(R, Edit);
+    impl<R> CacheReader for Changed<R>
+    where
+        R: CacheReader,
+    {
+        type Error = R::Error;
+
+        fn next_record(&mut self) -> Result<Option<CacheRecord<'_>>, Self::Error> {
+            let mut record = self.0.next_record()?;
+            match (&mut record, self.1) {
+                (Some(CacheRecord::Constant(Constant::BigInt(limbs))), Edit::Offset) => {
+                    limbs.start = u32::MAX
+                }
+                (Some(CacheRecord::Constant(Constant::BigInt(limbs))), Edit::Count) => {
+                    limbs.len = u32::MAX
+                }
+                (Some(CacheRecord::Unit(unit)), Edit::LeadingZero) => *unit = 0,
+                (Some(CacheRecord::Constant(Constant::BigInt(limbs))), Edit::Replace) => {
+                    limbs.len = 0
+                }
+                _ => {}
+            }
+            Ok(record)
+        }
+    }
+
+    let source = String::from("0x1_0000_0000_00ff_00aan");
+    let options = CompileOptions::default();
+    let default = Policy::default();
+    let trusted = Policy::permissive();
+    let fresh = run(compile(&Local, &source, options, &default)).unwrap();
+    drop(source);
+    let expected = fresh.source().unwrap();
+    let loaded = run(import_cache(
+        &Local,
+        expected,
+        options,
+        &trusted,
+        &mut export_cache(&fresh),
+    ))
+    .unwrap();
+    for limits in [&default, &trusted] {
+        for edit in [Edit::Offset, Edit::Count, Edit::LeadingZero] {
+            let reader = &mut Changed(export_cache(&fresh), edit);
+            assert!(matches!(
+                run(import_cache(&Local, expected, options, limits, reader)),
+                Err(CacheError::Malformed)
+            ));
+        }
+        let realm = Realm::new(&Local, limits);
+        let Value::BigInt(id) = run(realm.execute(&loaded)).unwrap() else {
+            panic!("expected exact integer")
+        };
+        realm
+            .with_bigint(id, |negative, limbs| {
+                assert!(!negative);
+                assert_eq!(limbs, [0x00ff_00aa, 0, 1]);
+            })
+            .unwrap();
+        assert_eq!(run(realm.execute(&fresh)).unwrap(), Value::BigInt(id));
+        let reader = &mut Changed(export_cache(&fresh), Edit::Replace);
+        let other = run(import_cache(&Local, expected, options, limits, reader)).unwrap();
+        assert_eq!(
+            run(realm.execute(&other)).unwrap(),
+            Value::BigInt(BigIntId::new(0))
+        );
+    }
+    let mut restricted = trusted;
+    restricted.set(Resource::Fuel, Limit::Finite(0));
+    for program in [&fresh, &loaded] {
+        let realm = Realm::new(&Local, &restricted);
+        assert!(matches!(
+            run(realm.execute(program)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+        ));
+    }
+}
+
 /// Even ignored arguments and unused receivers must refer to existing
 /// integers before a call that could grow the table is admitted.
 #[test]
