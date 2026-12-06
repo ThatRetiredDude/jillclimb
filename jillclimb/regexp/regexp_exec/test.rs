@@ -5,9 +5,9 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, ObjectMethod, RegExpMethod, WellKnownSymbol};
-use policy::{Budget, Policy};
+use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind, Partial};
-use regexp_exec::{Resume, begin, method, resume};
+use regexp_exec::{Resume, begin, begin_primitive, method, resume};
 use regexp_instance::{LastIndex, compile, create};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -20,10 +20,30 @@ struct Realm {
 }
 impl Realm {
     fn new() -> Self {
-        let mut budget = Budget::new(&Policy::default());
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
         let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
         ready(heap.reserve(&Local, &mut budget, 32, 64)).unwrap();
         Self { heap, budget }
+    }
+
+    fn regexp(&mut self, source: &str, flags: &str) -> ObjectId {
+        let source = self.text(source);
+        let flags = self.text(flags);
+        let BuiltinStep::Return(Value::Object(id)) = ready(create(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            source,
+            flags,
+        ))
+        .unwrap() else {
+            panic!("instance");
+        };
+        id
     }
 
     fn text(&mut self, text: &str) -> StringId {
@@ -144,9 +164,16 @@ fn test_and_intrinsic_exec() {
         .into(),
     );
     let state = callback(f.pass(state, Value::Number(42.0)), getter, id, &[]);
+    assert!(
+        f.heap
+            .find(&Local, &mut f.budget, &b"42".map(u16::from))
+            .unwrap()
+            .is_none()
+    );
     let run = f.object(FUNCTION);
+    let request = f.pass(state, Value::Object(run));
     let arg = Value::String(f.text("42"));
-    let state = callback(f.pass(state, Value::Object(run)), run, id, &[arg]);
+    let state = callback(request, run, id, &[arg]);
     assert_eq!(
         finish(f.pass(state, Value::Object(id))),
         BuiltinStep::Return(Value::Boolean(true))
@@ -189,13 +216,7 @@ fn override_result() {
 fn index_conversion_precedes_reading_matcher() {
     for writable in [false, true] {
         let mut f = Realm::new();
-        let source = f.text("a");
-        let flags = f.text("");
-        let BuiltinStep::Return(Value::Object(id)) =
-            ready(create(&Local, &mut f.budget, &mut f.heap, source, flags)).unwrap()
-        else {
-            panic!("instance")
-        };
+        let id = f.regexp("a", "");
         let (index, convert) = f.convert();
         let key = PropertyKey::String(f.text("lastIndex"));
         f.define(id, key, Partial::value(Value::Object(index)));
@@ -240,6 +261,79 @@ fn index_conversion_precedes_reading_matcher() {
         } else {
             assert_eq!(result, TYPE_ERROR);
             assert_eq!(last.value, Value::Number(99.0));
+        }
+    }
+}
+
+/// Boolean matches and failures never retain private numeric subjects.
+/// A successful result exposes the subject together with its matching array.
+#[test]
+fn primitive_subjects() {
+    let input = Value::Number(74_501.25);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Realm::with_policy(&policy);
+        let id = f.regexp("^7", "g");
+        let before = f.heap.slot_count().unwrap();
+        assert_eq!(
+            finish(f.method(id, RegExpMethod::Test, input)),
+            BuiltinStep::Return(Value::Boolean(true))
+        );
+        assert_eq!(
+            finish(f.method(id, RegExpMethod::Exec, input)),
+            BuiltinStep::Return(Value::Null)
+        );
+        assert_eq!(f.heap.slot_count().unwrap(), before);
+
+        let start = f.budget.used(Resource::Fuel);
+        let step = ready(begin_primitive(
+            &Local,
+            &mut f.budget,
+            &mut f.heap,
+            id,
+            input,
+        ))
+        .unwrap();
+        let cost = f.budget.used(Resource::Fuel) - start;
+        let BuiltinStep::Return(Value::Object(result)) = finish(step) else {
+            panic!("match array");
+        };
+        let value = regexp_instance::read(
+            &Local,
+            &mut f.budget,
+            &f.heap,
+            result,
+            &b"input".map(u16::from),
+        )
+        .unwrap();
+        assert_eq!(value, Value::String(f.text("74501.25")));
+        for allowance in [0, cost / 2, cost - 1, cost] {
+            policy.set(Resource::Fuel, Limit::Finite(start + allowance));
+            let mut f = Realm::with_policy(&policy);
+            let id = f.regexp("^7", "g");
+            let warmup = start - f.budget.used(Resource::Fuel);
+            f.budget.charge(&Local, Resource::Fuel, warmup).unwrap();
+            let bytes = f.budget.used(Resource::MemoryBytes);
+            let step = ready(begin_primitive(
+                &Local,
+                &mut f.budget,
+                &mut f.heap,
+                id,
+                input,
+            ));
+            assert_eq!(f.budget.used(Resource::MemoryBytes), bytes);
+            let mut inspect = Budget::new(&Policy::default());
+            let last = LastIndex::get(&Local, &mut inspect, &f.heap, id).unwrap();
+            if allowance == cost {
+                assert!(matches!(
+                    finish(step.unwrap()),
+                    BuiltinStep::Return(Value::Object(_))
+                ));
+                assert_eq!(last.value, Value::Number(1.0));
+            } else {
+                assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                assert_eq!(f.heap.slot_count().unwrap(), before);
+                assert_eq!(last.value, Value::Number(0.0));
+            }
         }
     }
 }

@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, RegExpMethod};
 use policy::{Budget, Fault, Reservation, Resource};
@@ -51,7 +52,7 @@ enum Conversion {
 #[derive(Clone, Copy, Debug)]
 struct Search {
     id: ObjectId,
-    input: StringId,
+    input: Value,
     output: Output,
 }
 
@@ -78,10 +79,14 @@ impl Search {
             }
             Get::Value(value) => {
                 if let Some(callee) = custom(heap, value)? {
+                    // A guest override can retain its string argument.
+                    let input = pin!(coerce::to_string(host, budget, heap, self.input))
+                        .await?
+                        .ok_or(Fault::InvalidState)?;
                     return Ok(CallStep::Call {
                         callee,
                         receiver,
-                        args: Arguments::One(Value::String(self.input)),
+                        args: Arguments::One(Value::String(input)),
                         resume: Resume(After::Result(self.output)),
                     });
                 }
@@ -140,11 +145,12 @@ impl Search {
                 .ok_or(Fault::InvalidState)?;
             let update = pattern.flags().global() || pattern.flags().sticky();
             let mut stack = None;
+            let text = Text::new(input)?.ok_or(Fault::InvalidState)?;
             let result = pin!(run(
                 host,
                 &mut guard,
                 &mut stack,
-                heap.string(input)?,
+                text.units(heap.strings()?)?,
                 pattern,
                 index,
             ))
@@ -165,7 +171,7 @@ impl Search {
                         Finished::Scalar(Value::Boolean(true), update.then_some(end))
                     }
                     Output::ResultArray => Finished::Pending(
-                        pin!(regexp_result::prepare(
+                        pin!(regexp_result::prepare_primitive(
                             host,
                             &mut guard,
                             heap,
@@ -237,6 +243,29 @@ pub async fn begin<H>(
 where
     H: HeapHost + MatchHost,
 {
+    pin!(begin_primitive(
+        host,
+        budget,
+        heap,
+        id,
+        Value::String(input)
+    ))
+    .await
+}
+
+/// Perform dynamic `RegExpExec` after observable input conversion.
+/// Inline primitive spellings reach the heap only for a guest call or
+/// together with the native result array that exposes its input.
+pub async fn begin_primitive<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    id: ObjectId,
+    input: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
     budget.charge(host, Resource::Fuel, 1)?;
     let hook = lookup(host, budget, heap, id, &b"exec".map(u16::from))?;
     let search = Search {
@@ -274,7 +303,7 @@ where
         return Err(Fault::InvalidState);
     };
     let value = call.arg(0);
-    let step = pin!(regexp_steps::begin(host, budget, heap, Op::String(value))).await?;
+    let step = pin!(regexp_steps::begin(host, budget, heap, Op::Text(value))).await?;
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
         return Ok(
             step.map_resume(|state| Resume(After::Convert(Conversion::Input(id, output), state)))
@@ -333,14 +362,11 @@ async fn input<H>(
     heap: &mut Heap<H>,
     id: ObjectId,
     output: Output,
-    value: Value,
+    input: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + MatchHost,
 {
-    let Value::String(input) = value else {
-        return Err(Fault::InvalidState);
-    };
     // Intrinsic exec never gets the receiver's "exec" property.
     let hook = match output {
         Output::Boolean => lookup(host, budget, heap, id, &b"exec".map(u16::from))?,

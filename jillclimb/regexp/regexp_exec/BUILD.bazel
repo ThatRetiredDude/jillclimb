@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/call",
+        "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
