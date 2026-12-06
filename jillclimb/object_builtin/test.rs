@@ -1880,3 +1880,107 @@ fn intercepted_locale_string() {
         CallStep::Complete(BuiltinStep::Throw(Value::Null))
     ));
 }
+
+/// Every source descriptor is converted before any target definition.
+/// Later get traps cannot alter already converted fields.
+#[test]
+fn intercepted_bulk_definition() {
+    let mut r = Realm::new();
+    let source = r.proxy();
+    let target = r.proxy();
+    let Value::Object(proxy) = target else {
+        panic!()
+    };
+    let ObjectKind::Proxy {
+        slots: Some(slots), ..
+    } = r.heap.kind(proxy).unwrap()
+    else {
+        panic!()
+    };
+    let a = r.text("a");
+    let b = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let gone = r.text("gone");
+    let list = r.array(&[a, gone, b]);
+    let visible = r.attrs(true);
+    let input = r.object(Value::Null);
+    let value = r.key("value");
+    let call = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &[target, source],
+    };
+    for valid in [false, true] {
+        r.put(input, "value", a);
+        let step = r.begin(ObjectMethod::DefineProperties, call);
+        let next = r.request(step, Intrinsic::ReflectOwnKeys, &[source]);
+        let mut step = r.resume(next, call, Ok(list));
+        for key in [a, gone, b] {
+            let next = r.request(
+                step,
+                Intrinsic::ReflectGetOwnPropertyDescriptor,
+                &[source, key],
+            );
+            if key == gone {
+                step = r.resume(next, call, Ok(Value::Undefined));
+                continue;
+            }
+            step = r.resume(next, call, Ok(visible));
+            let next = r.request(step, Intrinsic::ReflectGet, &[source, key]);
+            if key == b {
+                r.put(input, "value", b);
+            }
+            let attrs = if key == b && !valid {
+                Value::Null
+            } else {
+                Value::Object(input)
+            };
+            step = r.resume(next, call, Ok(attrs));
+        }
+        if valid {
+            for key in [a, b] {
+                // The missing define trap forwards the sparse attributes to the target.
+                let (next, attrs) = r.definition(step, Value::Object(slots.target), key);
+                assert_eq!(r.read(attrs, value), key);
+                assert_eq!(
+                    r.heap.own_key_count(&Local, &mut r.budget, attrs).unwrap(),
+                    1
+                );
+                step = r.resume(next, call, Ok(Value::Boolean(true)));
+            }
+        }
+        let CallStep::Complete(outcome) = step else {
+            panic!()
+        };
+        assert_eq!(outcome, if valid { Return(target) } else { TYPE_ERROR });
+        assert!(!r.heap.has_work());
+    }
+}
+
+/// Only a nonempty primitive string presents enumerable properties.
+/// Its individual characters are invalid descriptor values.
+#[test]
+fn primitive_definition_list() {
+    let mut r = Realm::new();
+    let target = Value::Object(r.object(Value::Null));
+    let empty = r.text("");
+    let other = r.text("abc");
+    let before = r.heap.slot_count().unwrap();
+    for (source, expected) in [
+        (empty, Return(target)),
+        (Value::Boolean(true), Return(target)),
+        (Value::Number(1.0), Return(target)),
+        (other, TYPE_ERROR),
+        (Value::Null, TYPE_ERROR),
+        (Value::Undefined, TYPE_ERROR),
+    ] {
+        assert_eq!(
+            r.call(
+                ObjectMethod::DefineProperties,
+                Value::Undefined,
+                &[target, source]
+            ),
+            expected
+        );
+    }
+    assert_eq!(r.heap.slot_count().unwrap(), before);
+}
