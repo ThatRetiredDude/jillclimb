@@ -8,7 +8,7 @@ use core::num::NonZeroU32;
 
 use policy::{Budget, Fault, Host, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, StringId, Value};
+use value::{ObjectId, ParameterId, StringId, Value};
 
 /// Buffers must be exclusive and both views must expose the same storage.
 pub trait EnvironmentHost: Host {
@@ -278,9 +278,85 @@ impl<H: EnvironmentHost> Environments<H> {
         })
     }
 
+    /// Link the initialized parameters of a sloppy function to freshly
+    /// allocated arguments cells. The caller commits its heap batch only
+    /// on success. No links escape on failure or cancellation.
+    pub fn map_arguments(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        scope: EnvironmentId,
+        mut link: impl FnMut(&mut Budget, StringId) -> Result<Option<ParameterId>, Fault<H::Error>>,
+    ) -> Result<(), Fault<H::Error>> {
+        let record = self.scope(scope)?;
+        if record.this.is_none() {
+            return Err(Fault::InvalidState);
+        }
+        let Some(last) = record.head else {
+            return budget.check(host);
+        };
+        // Every owned binding follows its scope. Keep one slice view for
+        // validation, mutation and rollback so rollback cannot fail.
+        let start = usize::try_from(scope.index()).map_err(|_| Fault::Overflow)?;
+        let end = usize::try_from(last.index()).map_err(|_| Fault::Overflow)?;
+        let slots = self
+            .slots
+            .as_mut()
+            .ok_or(Fault::InvalidState)?
+            .as_mut()
+            .get_mut(start..end)
+            .ok_or(Fault::Capacity)?;
+        for slot in slots.iter() {
+            // Prepay the final pass even if fuel subsequently runs out.
+            budget.charge(host, Resource::Fuel, 2)?;
+            if let Record::Binding(b) = slot.0
+                && b.owner == scope
+                && b.parameter.is_some()
+            {
+                return Err(Fault::InvalidState);
+            }
+        }
+        let result = (|| {
+            for slot in slots.iter_mut() {
+                budget.charge(host, Resource::Fuel, 1)?;
+                if let Record::Binding(b) = &mut slot.0
+                    && b.owner == scope
+                    && let Some(id) = link(budget, b.name)?
+                {
+                    if b.kind != BindingKind::Mutable || b.value.is_none() {
+                        return Err(Fault::InvalidState);
+                    }
+                    b.parameter = Some(id);
+                }
+            }
+            budget.check(host)
+        })();
+        for slot in slots {
+            if let Record::Binding(b) = &mut slot.0
+                && b.owner == scope
+                && b.parameter.is_some()
+            {
+                if result.is_ok() {
+                    b.value = None;
+                } else {
+                    b.parameter = None;
+                }
+            }
+        }
+        result
+    }
+
+    /// Mapped bindings read and write the heap's live parameter cell.
+    pub fn parameter(&self, id: BindingId) -> Result<Option<ParameterId>, Fault<H::Error>> {
+        Ok(self.binding(id)?.parameter)
+    }
+
     pub fn initialize(&mut self, id: BindingId, value: Value) -> Result<(), Fault<H::Error>> {
         let binding = self.binding_mut(id)?;
-        if binding.value.is_some() || matches!(binding.kind, BindingKind::Import(_)) {
+        if binding.value.is_some()
+            || binding.parameter.is_some()
+            || matches!(binding.kind, BindingKind::Import(_))
+        {
             return Err(Fault::InvalidState);
         }
         binding.value = Some(value);
@@ -290,9 +366,12 @@ impl<H: EnvironmentHost> Environments<H> {
     /// An uninitialized binding yields `None` and must produce a guest
     /// `ReferenceError` even in a `typeof` expression.
     pub fn get(&self, id: BindingId) -> Result<Option<Value>, Fault<H::Error>> {
-        let binding = self.binding(id)?;
+        let mut binding = self.binding(id)?;
         if let BindingKind::Import(target) = binding.kind {
-            return Ok(self.binding(target)?.value);
+            binding = self.binding(target)?;
+        }
+        if binding.parameter.is_some() {
+            return Err(Fault::InvalidState);
         }
         Ok(binding.value)
     }
@@ -304,6 +383,9 @@ impl<H: EnvironmentHost> Environments<H> {
         strict: bool,
     ) -> Result<Assignment, Fault<H::Error>> {
         let binding = self.binding_mut(id)?;
+        if binding.parameter.is_some() {
+            return Err(Fault::InvalidState);
+        }
         // The indirect binding itself is initialized even when its target
         // still belongs to the temporal dead zone.
         if binding.value.is_none() && !matches!(binding.kind, BindingKind::Import(_)) {
@@ -407,6 +489,11 @@ impl<H: EnvironmentHost> Environments<H> {
                     }
                 }
                 Record::Binding(binding) => {
+                    // TODO(anp) encode parameter links once the heap decoder
+                    // can validate them against restored arguments cells.
+                    if binding.parameter.is_some() {
+                        return Err(Fault::Unsupported.into());
+                    }
                     out.u8(match binding.kind {
                         BindingKind::Mutable => 1,
                         BindingKind::Immutable => 2,
@@ -578,7 +665,9 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
             return Ok(None);
         }
         if let BindingKind::Import(target) = kind
-            && (value.is_some() || matches!(self.env.binding(target)?.kind, BindingKind::Import(_)))
+            && (value.is_some()
+                || self.env.parameter(target)?.is_some()
+                || matches!(self.env.binding(target)?.kind, BindingKind::Import(_)))
         {
             return Err(Fault::InvalidState.into());
         }
@@ -593,6 +682,7 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
     ) -> Result<BindingId, Fault<H::Error>> {
         let (index, len) = self.env.stage(Record::Binding(Binding {
             owner: self.scope,
+            parameter: None,
             previous: self.head,
             name,
             kind,
@@ -717,6 +807,7 @@ struct Scope {
 #[derive(Clone, Copy)]
 struct Binding {
     owner: EnvironmentId,
+    parameter: Option<ParameterId>,
     previous: Option<BindingId>,
     name: StringId,
     kind: BindingKind,

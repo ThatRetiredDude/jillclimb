@@ -615,3 +615,117 @@ fn body_parameter_overlap() {
         );
     }
 }
+
+/// Failed linking restores every original cell. A successful mapping
+/// forbids reinitialization and leaves unrelated scopes untouched.
+#[test]
+fn parameter_mapping_is_atomic() {
+    use value::ParameterId;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 5)).unwrap();
+        let base = env.nest_function(GLOBAL, Value::Null, None).unwrap();
+        let x = env
+            .create(&host, &mut budget, base, X, BindingKind::Mutable)
+            .unwrap();
+        let child = env.nest(base).unwrap();
+        let nested = env
+            .create(&host, &mut budget, child, X, BindingKind::Mutable)
+            .unwrap();
+        let y = env
+            .create(&host, &mut budget, base, Y, BindingKind::Mutable)
+            .unwrap();
+        for id in [x, y, nested] {
+            env.initialize(id, Value::Null).unwrap();
+        }
+        let param = ParameterId::new(8).unwrap();
+        assert_eq!(
+            env.map_arguments(&host, &mut budget, base, |_, name| {
+                if name == X {
+                    Ok(Some(param))
+                } else {
+                    Err(Fault::Host(fmt::Error))
+                }
+            }),
+            Err(Fault::Host(fmt::Error))
+        );
+        for id in [x, y, nested] {
+            assert_eq!(env.get(id).unwrap(), Some(Value::Null));
+            assert_eq!(env.parameter(id).unwrap(), None);
+        }
+        env.map_arguments(&host, &mut budget, base, |_, name| {
+            Ok((name == X).then_some(param))
+        })
+        .unwrap();
+        assert_eq!(env.parameter(x).unwrap(), Some(param));
+        assert_eq!(env.parameter(y).unwrap(), None);
+        assert_eq!(env.parameter(nested).unwrap(), None);
+        assert_eq!(env.get(x), Err(Fault::InvalidState));
+        assert_eq!(env.initialize(x, Value::Null), Err(Fault::InvalidState));
+        assert_eq!(env.set(x, Value::Null, false), Err(Fault::InvalidState));
+        assert_eq!(
+            env.map_arguments(&host, &mut budget, base, |_, _| Ok(None)),
+            Err(Fault::InvalidState)
+        );
+    }
+}
+
+/// Fuel exhaustion or cancellation during linking must revert earlier
+/// links even though the budget can no longer pay for new work.
+#[test]
+fn interrupted_parameter_mapping() {
+    for cancel in [true, false] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&Policy::default());
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 3)).unwrap();
+        let base = env.nest_function(GLOBAL, Value::Null, None).unwrap();
+        let mut batch = env.declarations(base).unwrap();
+        let x = batch
+            .create(
+                &host,
+                &mut budget,
+                X,
+                BindingKind::Mutable,
+                Some(Value::Null),
+            )
+            .unwrap()
+            .unwrap();
+        let y = batch
+            .create(
+                &host,
+                &mut budget,
+                Y,
+                BindingKind::Mutable,
+                Some(Value::Undefined),
+            )
+            .unwrap()
+            .unwrap();
+        batch.commit().unwrap();
+        let result = env.map_arguments(&host, &mut budget, base, |meter, name| {
+            if name == Y {
+                if cancel {
+                    host.cancelled.set(true);
+                } else {
+                    meter.charge(&host, Resource::Fuel, 10_000_000)?;
+                }
+            }
+            Ok(value::ParameterId::new(1 + name.index()))
+        });
+        assert_eq!(
+            result,
+            Err(if cancel {
+                Fault::Cancelled
+            } else {
+                Fault::Exhausted(Resource::Fuel)
+            })
+        );
+        assert_eq!(env.get(x).unwrap(), Some(Value::Null));
+        assert_eq!(env.get(y).unwrap(), Some(Value::Undefined));
+        assert_eq!(env.parameter(x).unwrap(), None);
+        assert_eq!(env.parameter(y).unwrap(), None);
+    }
+}
