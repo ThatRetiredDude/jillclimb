@@ -5,9 +5,10 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb/regexp:__subpackages__"],
     deps = [
-        "//jillclimb/access",
+        "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/policy",
+        "//jillclimb/proxy_trap",
         "//jillclimb/regexp/regexp_substitute",
         "//jillclimb/substitution",
         "//jillclimb/to_object",

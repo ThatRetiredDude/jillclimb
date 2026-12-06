@@ -4,11 +4,11 @@
 
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source, WorkStep};
+use call::{BuiltinStep, CallStep, ErrorKind, Source, WorkStep};
 use heap::{Heap, HeapHost};
 use length::Length;
 use policy::{Budget, Fault, Resource};
-use regexp_replace_names::{Names, Next as Read};
+use regexp_replace_names::{Names, Next};
 use regexp_steps::Op;
 use regexp_substitute::{Capture, Replacement, Subject};
 use value::{ObjectId, Value};
@@ -288,7 +288,7 @@ where
         After::Read(field, pending) => {
             let step = pin!(regexp_steps::resume(host, budget, heap, pending, result)).await?;
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(pause(rows, field, step));
+                return Ok(pause(rows, step, |pending| After::Read(field, pending)));
             };
             rows.receive(heap, registers, field, value)?
         }
@@ -300,10 +300,13 @@ where
     pin!(drive(host, budget, heap, registers, rows, action)).await
 }
 
-fn pause(rows: Rows, field: Field, step: CallStep<regexp_steps::Resume>) -> WorkStep<Resume> {
+fn pause<R>(rows: Rows, step: CallStep<R>, after: impl FnOnce(R) -> After) -> WorkStep<Resume>
+where
+    R: Copy,
+{
     WorkStep::Run(step.map_resume(|pending| Resume {
         rows,
-        after: After::Read(field, pending),
+        after: after(pending),
     }))
 }
 
@@ -343,7 +346,7 @@ where
             Action::Read(field, op) => {
                 let step = pin!(regexp_steps::begin(host, budget, heap, op)).await?;
                 let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                    return Ok(pause(rows, field, step));
+                    return Ok(pause(rows, step, |pending| After::Read(field, pending)));
                 };
                 rows.receive(heap, registers, field, value)?
             }
@@ -355,25 +358,15 @@ where
                 let groups = registers.get_mut(rows.groups()?).ok_or(Fault::Capacity)?;
                 let next = pin!(names.next(host, budget, heap, source, groups, capacity)).await?;
                 match next {
-                    Read::End(at) => {
+                    Next::End(at) => {
                         *groups = Value::Boolean(true);
                         rows.next(at)?
                     }
-                    Read::Prepare(slots) => Action::Prepare(slots, Preparation::Named(names)),
-                    Read::Value(value) => {
+                    Next::Prepare(slots) => Action::Prepare(slots, Preparation::Named(names)),
+                    Next::Read(CallStep::Complete(BuiltinStep::Return(value))) => {
                         rows.receive(heap, registers, Field::Raw(Target::Named(names)), value)?
                     }
-                    Read::Getter { callee, receiver } => {
-                        return Ok(WorkStep::Run(CallStep::Call {
-                            callee,
-                            receiver: Value::Object(receiver),
-                            args: Arguments::None,
-                            resume: Resume {
-                                rows,
-                                after: After::Named(names),
-                            },
-                        }));
-                    }
+                    Next::Read(step) => return Ok(pause(rows, step, |()| After::Named(names))),
                 }
             }
             Action::Call(callee, groups) => {

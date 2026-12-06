@@ -379,3 +379,60 @@ fn numeric_named_substitution() {
     "#,
     ));
 }
+
+/// Primitive groups expose one wrapper to inherited proxy traps.
+/// The template supplies an unstored name containing a lone surrogate.
+#[test]
+fn intercepted_primitive_groups() {
+    check(String::from(
+        r#"
+        let wrapper, reads = 0;
+        Object.setPrototypeOf(Number.prototype, new Proxy(Object.prototype, {
+            get(target, key, receiver) {
+                if (key.length !== 3 || key.charCodeAt(1) !== 0xd800) throw 1;
+                if (wrapper && receiver !== wrapper) throw 2;
+                wrapper = receiver;
+                return { toString() {
+                    Object.defineProperty(wrapper, 'later', { value: 'Y' });
+                    return ++reads;
+                }};
+            }
+        }));
+        Reflect.get = function() { throw 3; };
+        const re = { flags: '', exec() { return {0: 'x', groups: 42}; } };
+        const text = RegExp.prototype[Symbol.replace].call(re, 'x', '$<a\ud800b>-$<later>-$<a\ud800b>');
+        text === '1-Y-2' && reads === 2 && wrapper.valueOf() === 42
+        "#,
+    ));
+}
+
+/// Each named substitution performs a fresh protected read. A revoked
+/// proxy fails on the next reference, and typed indices follow exotic Get.
+#[test]
+fn exotic_named_groups() {
+    check(String::from(
+        r#"
+        let groups, reads = 0;
+        const pair = Proxy.revocable({}, { get(target, key, receiver) {
+            if (receiver !== groups || key !== 'v') throw 1;
+            reads++;
+            pair.revoke();
+            return 'a';
+        }});
+        const rx = { flags: '', exec() { return {0: 'x', groups}; } };
+        const replace = RegExp.prototype[Symbol.replace];
+        groups = Object.create(pair.proxy);
+        try { replace.call(rx, 'x', '$<v>$<v>'); throw 2; }
+        catch(e) { if (!(e instanceof TypeError)) throw e; }
+        groups = new Uint8Array([73]);
+        const direct = replace.call(rx, 'x', '$<0>/$<-0>/$<01>');
+        let keys = '';
+        groups = new Proxy(groups, { get(target, key, receiver) {
+            keys += key + ',';
+            return Reflect.get(target, key, receiver);
+        }});
+        reads === 1 && direct === '73//' &&
+            replace.call(rx, 'x', '$<0>/$<1>') === '73/' && keys === '0,1,'
+        "#,
+    ));
+}
