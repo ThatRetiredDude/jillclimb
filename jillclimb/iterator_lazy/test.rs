@@ -262,6 +262,52 @@ fn snapshots() {
     }
 }
 
+/// A suspended flatMap holds two live generators with independent
+/// frames. Both codecs preserve cached methods, aliases and close order.
+#[test]
+fn parked_generators() {
+    let start = r#"
+        let trace='', current;
+        function* outer() {
+            try {yield 3; yield 5}
+            finally {trace+='O'}
+        }
+        function* inner(value) {
+            try {yield value; yield value+1}
+            finally {trace+=value}
+        }
+        const source=outer();
+        const helper=source.flatMap(x=>current=inner(x));
+        const first=helper.next(), saved=current, alias=helper;
+        source.next=current.next=function(){throw 12};
+        !first.done && first.value===3 && trace===''
+    "#;
+    let finish = r#"
+        helper===alias && current===saved &&
+        alias.next().value===4 && helper.next().value===5 &&
+        current!==saved && trace==='3' &&
+        helper.return().done && alias.next().done && trace==='35O'
+    "#;
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            execute(&realm, start);
+            let mut image = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut image).unwrap();
+            let copy = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut image.input(),
+            ))
+            .unwrap();
+            for instance in [&realm, &copy] {
+                execute(instance, finish);
+            }
+        }
+    }
+}
+
 /// Nested helpers consume metered guest frames, even under an otherwise
 /// permissive policy. Guest catch cannot intercept exhaustion.
 #[test]
