@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use errors::BytecodeError;
 use policy::{Budget, Fault, Host, Resource};
 use records::{
     Constant, ConstantId, Declaration, Encoding, Function, FunctionKind, ModuleEntry, ModuleEntryId,
@@ -43,7 +44,7 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
                         && self.equal(key, name)?
                         && !(is_var(entry) && is_var(other))
                     {
-                        return Err(Fault::InvalidState);
+                        return Err(Fault::Bytecode(BytecodeError::Module));
                     }
                 }
             }
@@ -60,13 +61,13 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
             ModuleEntry::Attribute { value, .. } => {
                 self.text(value)?;
                 if group != Group::Request {
-                    return Err(Fault::InvalidState);
+                    return Err(Fault::Bytecode(BytecodeError::Module));
                 }
                 Ok(group)
             }
             ModuleEntry::Import { .. } | ModuleEntry::ImportNamespace { .. } => {
                 if !matches!(group, Group::Request | Group::Imports) {
-                    return Err(Fault::InvalidState);
+                    return Err(Fault::Bytecode(BytecodeError::Module));
                 }
                 if let ModuleEntry::Import { imported, .. } = entry {
                     self.name(imported)?;
@@ -76,13 +77,13 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
             ModuleEntry::ExportFrom { imported, .. } => {
                 self.name(imported)?;
                 if !matches!(group, Group::Request | Group::Exports) {
-                    return Err(Fault::InvalidState);
+                    return Err(Fault::Bytecode(BytecodeError::Module));
                 }
                 Ok(Group::Exports)
             }
             ModuleEntry::ExportStar | ModuleEntry::ExportNamespace { .. } => {
                 if group != Group::Request {
-                    return Err(Fault::InvalidState);
+                    return Err(Fault::Bytecode(BytecodeError::Module));
                 }
                 Ok(Group::Closed)
             }
@@ -96,24 +97,27 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
                         return Ok(Group::Closed);
                     }
                 }
-                Err(Fault::InvalidState)
+                Err(Fault::Bytecode(BytecodeError::Module))
             }
             ModuleEntry::Binding { kind, .. } => {
                 if !matches!(
                     kind,
                     Declaration::Var | Declaration::Let | Declaration::Const
                 ) {
-                    return Err(Fault::InvalidState);
+                    return Err(Fault::Bytecode(BytecodeError::Module));
                 }
                 Ok(Group::Closed)
             }
             ModuleEntry::Function { function, .. } => {
-                let range = self.image.function(function).ok_or(Fault::InvalidState)?;
+                let range = self
+                    .image
+                    .function(function)
+                    .ok_or(Fault::Bytecode(BytecodeError::Module))?;
                 let body = self
                     .bytes
                     .get(range)
                     .and_then(Function::decode)
-                    .ok_or(Fault::InvalidState)?;
+                    .ok_or(Fault::Bytecode(BytecodeError::Module))?;
                 if !matches!(
                     body.kind,
                     FunctionKind::Normal
@@ -121,11 +125,11 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
                         | FunctionKind::Generator
                         | FunctionKind::AsyncGenerator
                 ) {
-                    return Err(Fault::InvalidState);
+                    return Err(Fault::Bytecode(BytecodeError::Module));
                 }
                 Ok(Group::Closed)
             }
-            _ => Err(Fault::InvalidState),
+            _ => Err(Fault::Bytecode(BytecodeError::Module)),
         }
     }
 
@@ -133,11 +137,11 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
         let range = self
             .image
             .module_entry(ModuleEntryId(index))
-            .ok_or(Fault::InvalidState)?;
+            .ok_or(Fault::Bytecode(BytecodeError::Module))?;
         self.bytes
             .get(range)
             .and_then(ModuleEntry::decode)
-            .ok_or(Fault::InvalidState)
+            .ok_or(Fault::Bytecode(BytecodeError::Encoding))
     }
 
     fn work(&mut self, amount: usize) -> Result<(), Fault<H::Error>> {
@@ -145,11 +149,17 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
     }
 
     fn text(&self, id: ConstantId) -> Result<&'a [u8], Fault<H::Error>> {
-        let slot = self.image.constant(id).ok_or(Fault::InvalidState)?;
+        let slot = self
+            .image
+            .constant(id)
+            .ok_or(Fault::Bytecode(BytecodeError::Module))?;
         let Some(Constant::String(text)) = self.bytes.get(slot).and_then(Constant::decode) else {
-            return Err(Fault::InvalidState);
+            return Err(Fault::Bytecode(BytecodeError::Module));
         };
-        let range = self.image.text(text).ok_or(Fault::InvalidState)?;
+        let range = self
+            .image
+            .text(text)
+            .ok_or(Fault::Bytecode(BytecodeError::Module))?;
         self.bytes.get(range).ok_or(Fault::Capacity)
     }
 
@@ -158,13 +168,13 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
     fn name(&mut self, id: ConstantId) -> Result<(), Fault<H::Error>> {
         let text = self.text(id)?;
         let (units, []) = text.as_chunks::<2>() else {
-            return Err(Fault::InvalidState);
+            return Err(Fault::Bytecode(BytecodeError::Module));
         };
         self.work(units.len())?;
         for ch in char::decode_utf16(units.iter().copied().map(u16::from_le_bytes)) {
             self.budget.check(self.host)?;
             if ch.is_err() {
-                return Err(Fault::InvalidState);
+                return Err(Fault::Bytecode(BytecodeError::Module));
             }
         }
         Ok(())
@@ -245,6 +255,6 @@ const fn key_of<E>(entry: ModuleEntry) -> Result<Option<(Domain, ConstantId)>, F
         ModuleEntry::ExportFrom { exported, .. }
         | ModuleEntry::ExportNamespace { exported }
         | ModuleEntry::Export { exported, .. } => Some((Domain::Export, exported)),
-        _ => return Err(Fault::InvalidState),
+        _ => return Err(Fault::Bytecode(BytecodeError::Module)),
     })
 }

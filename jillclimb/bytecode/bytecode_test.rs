@@ -7,9 +7,9 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Cursor,
-    Declaration, Function, FunctionId, FunctionKind, Instruction, Layout, Limbs, MethodKind,
-    Register, Sections, Target, Text, UnaryOp,
+    BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, ConstantId,
+    Cursor, Declaration, Function, FunctionId, FunctionKind, Instruction, Layout, Limbs,
+    MethodKind, Register, Sections, Target, Text, UnaryOp,
 };
 use bytecode::{Goal, ModuleEntry, ModuleEntryId, Program};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -282,7 +282,7 @@ fn reject_module_rows() {
         assert!(
             matches!(
                 module(entries, Goal::Module, &mut budget),
-                Err(Fault::InvalidState)
+                Err(Fault::Bytecode(BytecodeError::Module))
             ),
             "{entries:?}"
         );
@@ -441,7 +441,10 @@ fn branch_targets() {
                 Some(Instruction::Branch { test, when, target })
             );
         } else {
-            assert!(matches!(result, Err(Fault::InvalidState)));
+            assert!(matches!(
+                result,
+                Err(Fault::Bytecode(BytecodeError::ControlFlow))
+            ));
         }
     }
 }
@@ -521,13 +524,14 @@ fn invalid_declarations() {
         name: ConstantId(0),
         kind: Declaration::Var,
     };
-    for (constant, instructions) in [
-        (Constant::Null, [declare, ret, ret]),
-        (invalid, [ret, ret, ret]),
-        (valid, [ret, declare, ret]),
+    for (constant, instructions, cause) in [
+        (Constant::Null, [declare, ret, ret], BytecodeError::Operand),
+        (invalid, [ret, ret, ret], BytecodeError::Constant),
+        (valid, [ret, declare, ret], BytecodeError::ControlFlow),
         (
             valid,
             [declare, declare, Instruction::Jump { target: Target(1) }],
+            BytecodeError::ControlFlow,
         ),
     ] {
         let mut budget = Budget::new(&Policy::permissive());
@@ -548,10 +552,10 @@ fn invalid_declarations() {
         for instruction in instructions {
             code.emit(instruction).unwrap();
         }
-        assert!(matches!(
-            ready(code.finish(&Storage, &mut guard)),
-            Err(Fault::InvalidState)
-        ));
+        assert_eq!(
+            ready(code.finish(&Storage, &mut guard)).err(),
+            Some(Fault::Bytecode(cause))
+        );
     }
 }
 
@@ -649,7 +653,10 @@ fn call_windows() {
         if valid {
             assert_eq!(result.unwrap().instruction(Target(0)), Some(instruction));
         } else {
-            assert!(matches!(result, Err(Fault::InvalidState)));
+            assert!(matches!(
+                result,
+                Err(Fault::Bytecode(BytecodeError::Operand))
+            ));
         }
     }
 }
@@ -687,15 +694,15 @@ fn function_regions() {
     let jump = |index| Instruction::Jump {
         target: Target(index),
     };
-    for (descriptor, exit, body, valid) in [
-        (function, ret, arg, true),
-        (function, jump(2), arg, false),
-        (function, ret, jump(1), false),
+    for (descriptor, exit, body, error) in [
+        (function, ret, arg, None),
+        (function, jump(2), arg, Some(BytecodeError::ControlFlow)),
+        (function, ret, jump(1), Some(BytecodeError::ControlFlow)),
         (
             function,
             Instruction::NewObject { dst: Register(0) },
             arg,
-            false,
+            Some(BytecodeError::ControlFlow),
         ),
         (
             Function {
@@ -704,7 +711,7 @@ fn function_regions() {
             },
             ret,
             arg,
-            false,
+            Some(BytecodeError::Function),
         ),
         (
             Function {
@@ -713,7 +720,7 @@ fn function_regions() {
             },
             ret,
             arg,
-            false,
+            Some(BytecodeError::Function),
         ),
         (
             Function {
@@ -722,7 +729,7 @@ fn function_regions() {
             },
             ret,
             arg,
-            false,
+            Some(BytecodeError::Function),
         ),
         (
             Function {
@@ -731,7 +738,7 @@ fn function_regions() {
             },
             ret,
             arg,
-            false,
+            Some(BytecodeError::Function),
         ),
         (
             Function {
@@ -740,7 +747,7 @@ fn function_regions() {
             },
             ret,
             arg,
-            false,
+            Some(BytecodeError::Function),
         ),
         (
             Function {
@@ -749,7 +756,7 @@ fn function_regions() {
             },
             ret,
             arg,
-            false,
+            Some(BytecodeError::Operand),
         ),
     ] {
         let mut budget = Budget::new(&Policy::default());
@@ -772,15 +779,17 @@ fn function_regions() {
         code.emit(body).unwrap();
         code.emit(Instruction::Return { src: Register(1) }).unwrap();
         let result = ready(code.finish(&Storage, &mut guard));
-        if valid {
+        if let Some(cause) = error {
+            let fault = result.err().unwrap();
+            assert_eq!(fault, Fault::Bytecode(cause));
+            assert_eq!(fault.to_string(), cause.to_string());
+        } else {
             let program = result.unwrap();
             assert_eq!(id, FunctionId(0));
             assert_eq!(program.function(id), Some(function));
             assert_eq!(program.bounds(None), Some(Target(0)..Target(2)));
             assert_eq!(program.bounds(Some(id)), Some(Target(2)..Target(4)));
             assert_eq!(program.verify_work(), guard.used(Resource::VerifyWork));
-        } else {
-            assert!(matches!(result, Err(Fault::InvalidState)));
         }
     }
 }
@@ -879,7 +888,10 @@ fn bigint_pool() {
         code.emit(Instruction::Return { src: Register(0) }).unwrap();
         let result = ready(code.finish(&Storage, &mut guard));
         if high == 0 {
-            assert!(matches!(result, Err(Fault::InvalidState)));
+            assert!(matches!(
+                result,
+                Err(Fault::Bytecode(BytecodeError::Constant))
+            ));
         } else {
             let program = result.unwrap();
             assert_eq!(program.constant(constant), Some(Constant::BigInt(limbs)));
@@ -969,7 +981,10 @@ fn method_kinds() {
         if valid {
             assert_eq!(program.unwrap().instruction(Target(0)), Some(instruction));
         } else {
-            assert!(matches!(program, Err(Fault::InvalidState)));
+            assert!(matches!(
+                program,
+                Err(Fault::Bytecode(BytecodeError::Operand))
+            ));
         }
     }
 }
@@ -1037,7 +1052,10 @@ fn arguments_prologue() {
         if valid {
             assert_eq!(result.unwrap().instruction(Target(2)), Some(arguments));
         } else {
-            assert!(matches!(result, Err(Fault::InvalidState)));
+            assert!(matches!(
+                result,
+                Err(Fault::Bytecode(BytecodeError::Operand))
+            ));
         }
     }
 }
@@ -1297,7 +1315,10 @@ fn private_cursors() {
         [Instruction::NewObject { dst: Register(2) }, next, ret],
     ] {
         assert!(
-            matches!(verify_regions(options, &ops, &[]), Err(Fault::InvalidState)),
+            matches!(
+                verify_regions(options, &ops, &[]),
+                Err(Fault::Bytecode(BytecodeError::Operand))
+            ),
             "{ops:?}"
         );
     }

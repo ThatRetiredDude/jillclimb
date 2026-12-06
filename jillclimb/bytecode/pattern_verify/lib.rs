@@ -4,6 +4,7 @@
 
 use core::pin::pin;
 
+use errors::BytecodeError;
 use policy::{Budget, Fault, Host, Resource};
 use records::{Constant, ConstantId, Encoding, INSTRUCTION_BYTES, Instruction};
 use regexp::{Error, capacity, parse_encoded};
@@ -26,7 +27,7 @@ where
     let count = capacity(units).ok_or(Fault::Overflow)?;
     let code = bytes.get(image.instructions()).ok_or(Fault::Capacity)?;
     let (code, []) = code.as_chunks::<INSTRUCTION_BYTES>() else {
-        return Err(Fault::InvalidState);
+        return Err(Fault::Bytecode(BytecodeError::Encoding));
     };
     budget.charge(host, Resource::VerifyWork, code.len())?;
     budget.charge(host, Resource::VerifyWork, count)?;
@@ -56,21 +57,28 @@ where
 {
     for raw in code {
         budget.check(host)?;
-        let instruction = Instruction::decode(raw).ok_or(Fault::InvalidState)?;
+        let instruction =
+            Instruction::decode(raw).ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
         let Instruction::RegExp { pattern, flags, .. } = instruction else {
             continue;
         };
         let mut read = |id: ConstantId| {
-            let range = image.constant(id).ok_or(Fault::InvalidState)?;
+            let range = image
+                .constant(id)
+                .ok_or(Fault::Bytecode(BytecodeError::Operand))?;
             let raw = bytes.get(range).ok_or(Fault::Capacity)?;
             let Some(Constant::String(text)) = Constant::decode(raw) else {
-                return Err(Fault::InvalidState);
+                return Err(Fault::Bytecode(BytecodeError::Operand));
             };
             // Overlapping pool ranges pay for every use.
             let units = usize::try_from(text.len).map_err(|_| Fault::Overflow)?;
             budget.charge(host, Resource::VerifyWork, units)?;
             bytes
-                .get(image.text(text).ok_or(Fault::InvalidState)?)
+                .get(
+                    image
+                        .text(text)
+                        .ok_or(Fault::Bytecode(BytecodeError::Operand))?,
+                )
                 .ok_or(Fault::Capacity)
         };
         let pattern = read(pattern)?;
@@ -80,7 +88,8 @@ where
         });
         if let Err(error) = result {
             return Err(match error {
-                Error::Syntax | Error::InvalidState => Fault::InvalidState,
+                Error::Syntax => Fault::Bytecode(BytecodeError::Pattern),
+                Error::InvalidState => Fault::InvalidState,
                 Error::Work(fault) => fault,
                 Error::Capacity => Fault::Capacity,
                 Error::Overflow => Fault::Overflow,

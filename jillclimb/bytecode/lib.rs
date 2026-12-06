@@ -118,13 +118,16 @@ impl<B: AsRef<[u8]>> Program<B> {
         )
         .await
         {
-            Err(Fault::InvalidState | Fault::Exhausted(Resource::VerifyWork)) => {
-                return Err(SnapshotError::Invalid);
+            // Admission already checked the host ceiling. This temporary
+            // verifier is capped by the payload's declared work alone.
+            Err(Fault::Exhausted(Resource::VerifyWork)) => {
+                return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
             }
-            result => result?,
+            Err(error) => return Err(error.into()),
+            Ok(end) => end,
         };
         if image.work != header.work {
-            return Err(SnapshotError::Invalid);
+            return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
         }
         memory.check(host)?;
         Ok((

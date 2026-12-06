@@ -76,7 +76,7 @@ fn canonical_literals_drive_branches() {
 /// the embedder must authenticate independently.
 #[test]
 fn cache_integer_ranges_and_provenance() {
-    use jillclimb::bytecode::Constant;
+    use jillclimb::bytecode::{BytecodeError, Constant};
     use jillclimb::{
         CacheError, CacheReader, CacheRecord, Limit, Resource, export_cache, import_cache,
     };
@@ -132,10 +132,14 @@ fn cache_integer_ranges_and_provenance() {
     for limits in [&default, &trusted] {
         for edit in [Edit::Offset, Edit::Count, Edit::LeadingZero] {
             let reader = &mut Changed(export_cache(&fresh), edit);
-            assert!(matches!(
-                run(import_cache(&Local, expected, options, limits, reader)),
-                Err(CacheError::Malformed)
-            ));
+            let error = run(import_cache(&Local, expected, options, limits, reader))
+                .err()
+                .unwrap();
+            assert_eq!(
+                error,
+                CacheError::Fault(Fault::Bytecode(BytecodeError::Constant))
+            );
+            assert_eq!(error.to_string(), "invalid bytecode constant");
         }
         let realm = Realm::new(&Local, limits);
         let Value::BigInt(id) = run(realm.execute(&loaded)).unwrap() else {

@@ -10,8 +10,8 @@ use std::sync::Mutex;
 use cache::import_with_budget;
 use host::{Local, run};
 use jillclimb::bytecode::{
-    BYTECODE_VERSION, Constant, ConstantId, Cursor, Declaration, Instruction, Layout, ModuleEntry,
-    Register, Sections, Target, Text,
+    BYTECODE_VERSION, BytecodeError, Constant, ConstantId, Cursor, Declaration, Instruction,
+    Layout, ModuleEntry, Register, Sections, Target, Text,
 };
 use jillclimb::{
     Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, Capability,
@@ -267,7 +267,12 @@ fn module_records() {
         &Policy::default(),
         &mut Tape::new(&wrong),
     ));
-    assert!(matches!(result, Err(CacheError::Malformed)));
+    let error = result.err().unwrap();
+    assert_eq!(
+        error,
+        CacheError::Fault(Fault::Bytecode(BytecodeError::Module))
+    );
+    assert_eq!(error.to_string(), "invalid bytecode module declaration");
 }
 
 /// Callers must match the version, exact options and source bytes. Checking
@@ -395,32 +400,61 @@ fn section_boundaries() {
     }
 }
 
-/// The verifier checks even unreachable instructions.
+/// Even an unreachable instruction reports its original structural failure
+/// through the public cache error chain and publishes no executable.
 #[test]
 fn invalid_operands() {
     let mut h = header("");
-    h.layout.instructions = 2;
-    for bad in [
-        Instruction::Jump {
-            target: Target(u32::MAX),
-        },
-        Instruction::Return { src: Register(1) },
-        Instruction::LoadConstant {
-            dst: Register(0),
-            constant: ConstantId(0),
-        },
+    h.layout.instructions = 3;
+    for (bad, expected) in [
+        (
+            Instruction::Jump {
+                target: Target(u32::MAX),
+            },
+            BytecodeError::ControlFlow,
+        ),
+        (
+            Instruction::Return { src: Register(1) },
+            BytecodeError::Operand,
+        ),
+        (
+            Instruction::LoadConstant {
+                dst: Register(0),
+                constant: ConstantId(0),
+            },
+            BytecodeError::Operand,
+        ),
+        (
+            Instruction::Handler {
+                dst: Register(1),
+                scopes: 0,
+                target: Target(2),
+            },
+            BytecodeError::Operand,
+        ),
+        (
+            Instruction::Handler {
+                dst: Register(0),
+                scopes: 0,
+                target: Target(1),
+            },
+            BytecodeError::ControlFlow,
+        ),
     ] {
-        assert_eq!(
-            reject(
-                "",
-                &[
-                    CacheRecord::Header(h),
-                    RETURN,
-                    CacheRecord::Instruction(bad)
-                ]
-            ),
-            CacheError::Malformed
+        let error = reject(
+            "",
+            &[
+                CacheRecord::Header(h),
+                RETURN,
+                CacheRecord::Instruction(bad),
+                RETURN,
+            ],
         );
+        assert_eq!(error, CacheError::Fault(Fault::Bytecode(expected)));
+        assert_eq!(error.to_string(), expected.to_string());
+        let cause = error.source().unwrap().source().unwrap();
+        assert_eq!(cause.downcast_ref::<BytecodeError>(), Some(&expected));
+        assert!(cause.source().is_none());
     }
 }
 
@@ -612,9 +646,11 @@ fn unreachable_patterns() {
             ))
             .unwrap();
         } else {
+            let error = reject("0", &records);
+            assert_eq!(error.to_string(), "invalid bytecode regular expression");
             assert_eq!(
-                reject("0", &records),
-                CacheError::Malformed,
+                error,
+                CacheError::Fault(Fault::Bytecode(BytecodeError::Pattern)),
                 "{pattern:?} {flags}"
             );
         }
@@ -655,7 +691,10 @@ fn invalid_call_target() {
             if options == CompileOptions::default() {
                 assert!(result.is_ok());
             } else {
-                assert!(matches!(result, Err(CacheError::Malformed)));
+                assert!(matches!(
+                    result,
+                    Err(CacheError::Fault(Fault::Bytecode(BytecodeError::Operand)))
+                ));
             }
         }
     }
@@ -671,5 +710,8 @@ fn invalid_call_target() {
         CacheRecord::Instruction(Instruction::LeaveScope),
         RETURN,
     ];
-    assert_eq!(reject("", &records), CacheError::Malformed);
+    assert_eq!(
+        reject("", &records),
+        CacheError::Fault(Fault::Bytecode(BytecodeError::ControlFlow))
+    );
 }

@@ -4,6 +4,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use errors::BytecodeError;
 use policy::{Budget, Fault, Host, Limit, Resource};
 use sections::{CompileOptions, Goal, Image, Layout, Sections};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -32,7 +33,7 @@ impl Header {
                 0 => Goal::Script,
                 1 => Goal::Module,
                 2 => Goal::Eval,
-                _ => return Err(SnapshotError::Invalid),
+                _ => return Err(Fault::Bytecode(BytecodeError::Encoding).into()),
             },
             strict: decoder.flag()?,
         };
@@ -48,9 +49,13 @@ impl Header {
             module_entries: decoder.u32()?,
         };
         let work = decoder.size()?;
-        let image = Image::new(source, layout, sections).ok_or(SnapshotError::Invalid)?;
-        if !image.valid_for(options.goal) || work < image.work {
-            return Err(SnapshotError::Invalid);
+        let image =
+            Image::new(source, layout, sections).ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
+        if !image.valid_for(options.goal) {
+            return Err(Fault::Bytecode(BytecodeError::Encoding).into());
+        }
+        if work < image.work {
+            return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
         }
         decoder.require_remaining(image.bytes)?;
         Ok(Self {
@@ -79,7 +84,7 @@ impl Header {
         }
         let source = bytes
             .get(..self.image.source)
-            .ok_or(SnapshotError::Invalid)?;
+            .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
         check_source(host, budget, source)?;
 
         let mut policy = budget.policy().clone();
@@ -138,13 +143,17 @@ where
     while !source.is_empty() {
         budget.check(host)?;
         let len = source.len().min(1024);
-        let part = source.get(..len).ok_or(SnapshotError::Invalid)?;
+        let part = source
+            .get(..len)
+            .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
         let used = match core::str::from_utf8(part) {
             Ok(_) => len,
             Err(error) if error.error_len().is_none() && len < source.len() => error.valid_up_to(),
-            Err(_) => return Err(SnapshotError::Invalid),
+            Err(_) => return Err(Fault::Bytecode(BytecodeError::Encoding).into()),
         };
-        source = source.get(used..).ok_or(SnapshotError::Invalid)?;
+        source = source
+            .get(used..)
+            .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
     }
     Ok(())
 }

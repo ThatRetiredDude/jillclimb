@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Cursor,
-    Declaration, Function, FunctionKind, Instruction, Layout, Program, Register, Sections, Target,
-    Text, UnaryOp,
+    BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, ConstantId,
+    Cursor, Declaration, Function, FunctionKind, Instruction, Layout, Program, Register, Sections,
+    Target, Text, UnaryOp,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Reservation, Resource};
 
@@ -218,7 +218,7 @@ fn operand_bounds() {
                 assert_eq!(program.instruction(Target(1)), Some(instruction));
             } else {
                 assert!(
-                    matches!(program, Err(Fault::InvalidState)),
+                    matches!(program, Err(Fault::Bytecode(BytecodeError::Operand))),
                     "{instruction:?}"
                 );
             }
@@ -528,7 +528,12 @@ fn adjacent_region_roles() {
                 assert_eq!(memory.used(Resource::VerifyWork), 12);
             } else {
                 assert!(
-                    matches!(result, Err(Fault::InvalidState)),
+                    matches!(
+                        result,
+                        Err(Fault::Bytecode(
+                            BytecodeError::Operand | BytecodeError::ControlFlow
+                        ))
+                    ),
                     "{a:?} then {b:?}"
                 );
             }

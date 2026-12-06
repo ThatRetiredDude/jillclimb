@@ -12,9 +12,9 @@ use core::ops::Range;
 use core::pin::pin;
 
 use bytecode::{
-    BYTECODE_VERSION, Builder, CodeHost, CompileOptions, Constant, ConstantId, Function,
-    FunctionId, Goal, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Sections, Target,
-    Text,
+    BYTECODE_VERSION, Builder, BytecodeError, CodeHost, CompileOptions, Constant, ConstantId,
+    Function, FunctionId, Goal, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Sections,
+    Target, Text,
 };
 use policy::{Budget, Fault, Policy, Resource};
 
@@ -69,7 +69,6 @@ pub enum CacheError<H, R> {
     Options,
     Source,
     Record(CacheRecordError),
-    Malformed,
     Fault(Fault<H>),
     Codec(R),
 }
@@ -80,15 +79,13 @@ impl<H, R> From<Fault<H>> for CacheError<H, R> {
     }
 }
 
-impl<H: fmt::Display, R> fmt::Display for CacheError<H, R> {
+impl<H, R> fmt::Display for CacheError<H, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Version => f.write_str("incompatible bytecode version"),
             Self::Options => f.write_str("incompatible compilation options"),
             Self::Source => f.write_str("cache source does not match"),
             Self::Record(error) => error.fmt(f),
-            Self::Malformed => f.write_str("invalid cached bytecode"),
-            Self::Fault(Fault::Host(_)) => f.write_str("cache host failed"),
             Self::Fault(error) => error.fmt(f),
             Self::Codec(_) => f.write_str("cache codec failed"),
         }
@@ -101,7 +98,7 @@ impl<H: Error + 'static, R: Error + 'static> Error for CacheError<H, R> {
             Self::Record(error) => Some(error),
             Self::Fault(error) => Some(error),
             Self::Codec(error) => Some(error),
-            Self::Version | Self::Options | Self::Source | Self::Malformed => None,
+            Self::Version | Self::Options | Self::Source => None,
         }
     }
 }
@@ -160,22 +157,26 @@ impl CacheReader for Export<'_> {
             CacheRecord::Constant(
                 program
                     .constant(ConstantId(id))
-                    .ok_or(Fault::InvalidState)?,
+                    .ok_or(Fault::Bytecode(BytecodeError::Encoding))?,
             )
         } else if let Some(id) = self.functions.next() {
             CacheRecord::Function(
                 program
                     .function(FunctionId(id))
-                    .ok_or(Fault::InvalidState)?,
+                    .ok_or(Fault::Bytecode(BytecodeError::Encoding))?,
             )
         } else if let Some(id) = self.entries.next() {
             CacheRecord::ModuleEntry(
                 program
                     .module_entry(ModuleEntryId(id))
-                    .ok_or(Fault::InvalidState)?,
+                    .ok_or(Fault::Bytecode(BytecodeError::Encoding))?,
             )
         } else if let Some(id) = self.instructions.next() {
-            CacheRecord::Instruction(program.instruction(Target(id)).ok_or(Fault::InvalidState)?)
+            CacheRecord::Instruction(
+                program
+                    .instruction(Target(id))
+                    .ok_or(Fault::Bytecode(BytecodeError::Encoding))?,
+            )
         } else {
             return Ok(None);
         };
@@ -399,10 +400,7 @@ where
     .await?;
     let mut builder = builder;
     stream.body(&mut memory, header, &mut builder)?;
-    let program = match pin!(builder.finish(host, &mut memory)).await {
-        Err(Fault::InvalidState) => return Err(CacheError::Malformed),
-        result => result?,
-    };
+    let program = pin!(builder.finish(host, &mut memory)).await?;
     memory.check(host)?;
     memory.keep();
     Ok(program)

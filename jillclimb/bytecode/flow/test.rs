@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, Function, FunctionKind,
-    Instruction, Layout, PatternHost, PatternSlot, Program, Register, Sections, Target, Text,
-    VerificationSlot,
+    BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, Function,
+    FunctionKind, Instruction, Layout, PatternHost, PatternSlot, Program, Register, Sections,
+    Target, Text, VerificationSlot,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -275,7 +275,7 @@ fn accepts(ops: &[Instruction], function: Option<FunctionKind>) -> bool {
     let mut budget = Budget::new(&Policy::default());
     match ready(storage.assemble(&mut budget, ops, function)) {
         Ok(_) => true,
-        Err(Fault::InvalidState) => {
+        Err(Fault::Bytecode(BytecodeError::ControlFlow)) => {
             storage.released(&budget);
             false
         }
@@ -642,7 +642,12 @@ fn restored_literals() {
                     assert_eq!(code.verify_work(), imported.verify_work());
                     decoder.finish().unwrap();
                 } else {
-                    assert!(matches!(result, Err(SnapshotError::Invalid)));
+                    assert!(matches!(
+                        result,
+                        Err(SnapshotError::Fault(Fault::Bytecode(
+                            BytecodeError::Pattern
+                        )))
+                    ));
                 }
             }
             host.released(&budget);
@@ -808,5 +813,76 @@ fn metered_resume_depths() {
             1
         );
         host.released(&budget);
+    }
+}
+
+/// An incorrect recorded cost is corrupt bytecode. A genuine host limit
+/// remains exhaustion. Neither failure publishes code or retains scratch.
+#[test]
+fn recorded_verification_work_is_not_authority() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let compiled = ready(host.assemble(&mut Budget::new(&policy), &BLOCK, None)).unwrap();
+        let mut original = Budget::new(&policy);
+        let (code, memory) = ready(compiled.duplicate(&host, &mut original)).unwrap();
+        memory.keep();
+        let mut stream = Stream(vec![]);
+        let mut out = Encoder::new(&host, &mut stream, &original, 1).unwrap();
+        code.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let payload = stream.0.len() - code.byte_len();
+        let work = u64::try_from(code.verify_work()).unwrap();
+        assert_eq!(stream.0[payload - 1], Atom::U64(work));
+        for (at, replacement, expected) in [
+            (payload - 1, Atom::U64(0), BytecodeError::WorkMismatch),
+            (
+                payload - 1,
+                Atom::U64(work - 1),
+                BytecodeError::WorkMismatch,
+            ),
+            (
+                payload - 1,
+                Atom::U64(work + 1),
+                BytecodeError::WorkMismatch,
+            ),
+            (payload, Atom::U8(255), BytecodeError::Encoding),
+        ] {
+            let prior = std::mem::replace(&mut stream.0[at], replacement);
+            let mut input = Input(stream.0.iter());
+            let (mut decoder, mut budget) =
+                Decoder::new(&host, &mut input, &checkpoint, &policy, 1).unwrap();
+            let error = ready(Program::read_snapshot(&host, &mut budget, &mut decoder))
+                .err()
+                .unwrap();
+            assert!(
+                matches!(error, SnapshotError::Fault(Fault::Bytecode(cause)) if cause == expected)
+            );
+            let cause = std::error::Error::source(&error).unwrap().source().unwrap();
+            assert_eq!(cause.downcast_ref::<BytecodeError>(), Some(&expected));
+            assert_eq!(error.to_string(), expected.to_string());
+            host.released(&budget);
+            stream.0[at] = prior;
+        }
+        for ceiling in [code.verify_work() - 1, code.verify_work()] {
+            let mut restricted = policy.clone();
+            restricted.set(Resource::VerifyWork, Limit::Finite(ceiling));
+            let mut input = Input(stream.0.iter());
+            let (mut decoder, mut budget) =
+                Decoder::new(&host, &mut input, &checkpoint, &restricted, 1).unwrap();
+            {
+                let restored = ready(Program::read_snapshot(&host, &mut budget, &mut decoder));
+                if ceiling < code.verify_work() {
+                    assert!(matches!(
+                        restored,
+                        Err(SnapshotError::Fault(Fault::Exhausted(Resource::VerifyWork)))
+                    ));
+                } else {
+                    let (image, _memory) = restored.unwrap();
+                    assert_eq!(image.verify_work(), code.verify_work());
+                    decoder.finish().unwrap();
+                }
+            }
+            host.released(&budget);
+        }
     }
 }
