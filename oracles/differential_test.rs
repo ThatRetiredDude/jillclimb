@@ -593,6 +593,27 @@ fn oracle_controls() {
     }
 }
 
+/// `GetValue` saves the key on a reference for `PutValue`. On a simple write
+/// `PutValue` checks the base after the RHS and before key coercion (§6.2.5).
+#[test]
+fn computed_reference_effects() {
+    // Pinned Node converts the key a second time when writing these results.
+    // A changing key then writes a different property. Check the specification.
+    for strict in [false, true] {
+        for write in ["o[k]++", "++o[k]", "o[k]+=1", "o[k]&&=2"] {
+            let source = format!(
+                "let n=0,k={{toString(){{return ++n}}}},o=[0,1];\
+                 {write}; n===1 && o[1]===2 && o.length===2"
+            );
+            assert_eq!(observe(&source, strict, false), "normal:true", "{source}");
+        }
+        // Pinned Bun and QuickJS-NG coerce the key even with a null base.
+        let source = "let n=0,k={toString(){n++;return 'x'}},o=null;\
+                      try {o[k]=++n; false} catch(e) {e instanceof TypeError && n===1}";
+        assert_eq!(observe(source, strict, false), "normal:true", "{source}");
+    }
+}
+
 /// Reproducible probes expose primitive values, control flow and abrupt completions.
 /// Replay a held-out run using `--test_env=JILLCLIMB_DIFFERENTIAL_SEED=<decimal u32>`.
 #[test]
