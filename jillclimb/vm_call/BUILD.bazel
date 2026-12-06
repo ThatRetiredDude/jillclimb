@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/bigint_builtin",
         "//jillclimb/bigint_store",
         "//jillclimb/builtin",
+        "//jillclimb/builtin_work",
         "//jillclimb/bytecode",
         "//jillclimb/call",
         "//jillclimb/copy_properties",

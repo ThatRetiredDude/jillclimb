@@ -238,7 +238,8 @@ where
     }
 }
 
-fn check_call<H>(
+/// Validate all incoming handles before a built-in can grow the heap.
+pub fn check_call<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,

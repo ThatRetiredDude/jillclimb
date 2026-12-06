@@ -8,7 +8,7 @@ use core::pin::pin;
 use bigint_store::{BigIntHost, BigInts};
 use builtin::BuiltinHost;
 use bytecode::{FunctionId, Register};
-use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
+use call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
 use extension::ExtensionHost;
@@ -50,6 +50,10 @@ pub enum Resume {
     Promise(promise_builtin::Resume),
     Copy(copy_properties::Resume),
     Builtin(builtin::Resume),
+    Work {
+        next: builtin_work::Resume,
+        prepared: bool,
+    },
     Forward(vm_forward::Resume),
     BigInt(bigint_builtin::Resume),
     Operand(operand::Resume),
@@ -182,6 +186,11 @@ where
             let step = pin!(vm_forward::bound(host, self.heap, stack, target)).await?;
             return advance(host, stack, step.map_resume(Resume::Forward));
         }
+        if let ObjectKind::Builtin(builtin) = kind
+            && let Some(method) = builtin_work::resolve(builtin)
+        {
+            return pin!(self.work(stack, Work::Begin(method), false)).await;
+        }
         let view = stack.top()?;
         if let ObjectKind::Builtin(Builtin::Generator(method)) = kind {
             if method == GeneratorMethod::Constructor {
@@ -296,6 +305,9 @@ where
             return Err(Fault::InvalidState);
         };
         let step = match native.resume.take().ok_or(Fault::InvalidState)? {
+            Resume::Work { next, prepared } => {
+                return pin!(self.work(stack, Work::Resume(next, result), prepared)).await;
+            }
             Resume::Builtin(next) => {
                 let target = native.target.ok_or(Fault::InvalidState)?;
                 let call = Call {
@@ -365,6 +377,80 @@ where
         };
         advance(self.host, stack, step)
     }
+
+    /// Only native frames may grow. A guest callback returns through
+    /// normal dispatch with the same arguments and scratch window.
+    async fn work(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        mut work: Work,
+        mut prepared: bool,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        loop {
+            let view = stack.top()?;
+            let Activation::Native(native) = view.context else {
+                return Err(Fault::InvalidState);
+            };
+            let target = native.target.ok_or(Fault::InvalidState)?;
+            let call = Call {
+                receiver: target.receiver,
+                new_target: target.new_target,
+                args: view.arguments,
+            };
+            view.budget.charge(host, Resource::Fuel, 1)?;
+            let step = match work {
+                Work::Begin(method) => {
+                    builtin::check_call(host, view.budget, self.heap, call)?;
+                    pin!(builtin_work::begin(
+                        host,
+                        view.budget,
+                        self.heap,
+                        method,
+                        call
+                    ))
+                    .await?
+                }
+                Work::Resume(next, result) => {
+                    let (Ok(value) | Err(value)) = result;
+                    self.heap.check_value(value)?;
+                    pin!(builtin_work::resume(
+                        host,
+                        view.budget,
+                        self.heap,
+                        call,
+                        view.registers,
+                        next,
+                        result
+                    ))
+                    .await?
+                }
+            };
+            match step {
+                WorkStep::Run(step) => {
+                    return advance(
+                        host,
+                        stack,
+                        step.map_resume(|next| Resume::Work { next, prepared }),
+                    );
+                }
+                WorkStep::Prepare { slots, resume } => {
+                    if prepared {
+                        pin!(stack.grow(host, slots)).await?;
+                    } else {
+                        pin!(stack.prepare(host, slots)).await?;
+                        prepared = true;
+                    }
+                    work = Work::Resume(resume, Ok(Value::Undefined));
+                }
+            }
+        }
+    }
+}
+
+enum Work {
+    Begin(builtin_work::Method),
+    Resume(builtin_work::Resume, Result<Value, Value>),
 }
 
 /// Ready values or an array-like input whose getters require guest execution.

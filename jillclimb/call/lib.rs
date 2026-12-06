@@ -79,8 +79,9 @@ impl<R: Copy> CallStep<R> {
     }
 }
 
-/// A native call can request a single metered register window after any
-/// observable size conversions. Preparation preserves the original invocation.
+/// A native call can request a metered register window after observable
+/// size conversions. Further requests must increase its size. The VM
+/// preserves both existing registers and the original invocation.
 #[derive(Clone, Copy, Debug)]
 pub enum WorkStep<R: Copy> {
     Run(CallStep<R>),
