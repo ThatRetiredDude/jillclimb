@@ -114,6 +114,57 @@ fn original_functions() {
     );
 }
 
+/// Wrapper and helper prototypes inherit the iterator methods. Their
+/// next and return methods are distinct and only the helper has an own tag.
+#[test]
+fn iterator_prototypes() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let parent = heap.intrinsic(Intrinsic::IteratorPrototype).unwrap();
+    let wrapper = Intrinsic::WrapForValidIteratorPrototype;
+    let helper = Intrinsic::IteratorHelperPrototype;
+    for root in [wrapper, helper] {
+        let prototype = heap.intrinsic(root).unwrap();
+        assert_eq!(heap.prototype(prototype).unwrap(), Some(parent));
+        for name in ["next", "return"] {
+            let descriptor = own(&heap, &mut budget, root, Key::String(name));
+            assert!(descriptor.configurable && !descriptor.enumerable);
+            assert!(matches!(descriptor.kind, Kind::Data { writable: true, .. }));
+            let ObjectKind::Builtin(method) = heap.kind(object(descriptor)).unwrap() else {
+                panic!("missing iterator method");
+            };
+            assert!(!method.is_constructor());
+            assert_eq!(method.definition().owner, root);
+            assert_eq!(method.definition().length, 0);
+        }
+    }
+    let tag = Key::Symbol(WellKnownSymbol::ToStringTag);
+    let tag_key = key(&heap, &mut budget, tag);
+    assert!(
+        heap.own(
+            &Local,
+            &mut budget,
+            heap.intrinsic(wrapper).unwrap(),
+            tag_key
+        )
+        .unwrap()
+        .is_none()
+    );
+    let descriptor = own(&heap, &mut budget, helper, tag);
+    assert!(descriptor.configurable && !descriptor.enumerable);
+    let Kind::Data {
+        value: Value::String(id),
+        writable: false,
+    } = descriptor.kind
+    else {
+        panic!("missing Iterator Helper tag");
+    };
+    assert_eq!(
+        String::from_utf16(heap.string(id).unwrap()).unwrap(),
+        "Iterator Helper"
+    );
+}
+
 /// The abstract typed array constructor is reachable only through the prototype chain.
 #[test]
 fn typed_arrays() {

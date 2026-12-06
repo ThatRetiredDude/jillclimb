@@ -74,6 +74,7 @@ const TAGS: &[(Intrinsic, &str)] = &[
     ),
     (Intrinsic::AsyncGeneratorPrototype, "AsyncGenerator"),
     (Intrinsic::ArrayIteratorPrototype, "Array Iterator"),
+    (Intrinsic::IteratorHelperPrototype, "Iterator Helper"),
     (Intrinsic::StringIteratorPrototype, "String Iterator"),
     (
         Intrinsic::RegExpStringIteratorPrototype,

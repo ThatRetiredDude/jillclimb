@@ -360,6 +360,8 @@ intrinsics! {
     151 AsyncDisposableStackPrototype => ObjectPrototype;
     152 Collator => FunctionPrototype;
     153 CollatorPrototype => ObjectPrototype;
+    154 WrapForValidIteratorPrototype => IteratorPrototype;
+    155 IteratorHelperPrototype => IteratorPrototype;
 }
 
 symbols! {
@@ -446,6 +448,9 @@ builtins! {
         Global {
             200 Constructor(0, "Iterator", Iterator, IteratorPrototype);
         }
+        Iterator {
+            213 From(1, "from");
+        }
         IteratorPrototype {
             201 Iterator(0, [Iterator]);
             202 GetConstructor(0, get "constructor");
@@ -459,8 +464,23 @@ builtins! {
             210 Reduce(1, "reduce");
             211 ToArray(0, "toArray");
             212 Dispose(0, [Dispose]);
+            216 Map(1, "map");
+            217 Filter(1, "filter");
+            218 Take(1, "take");
+            219 Drop(1, "drop");
+            220 FlatMap(1, "flatMap");
             223 Includes(1, "includes");
             224 Join(1, "join");
+            225 Chunks(1, "chunks");
+            226 Windows(1, "windows");
+        }
+        WrapForValidIteratorPrototype {
+            214 WrapNext(0, "next");
+            215 WrapReturn(0, "return");
+        }
+        IteratorHelperPrototype {
+            221 HelperNext(0, "next");
+            222 HelperReturn(0, "return");
         }
     }
     Array(ArrayMethod) {
