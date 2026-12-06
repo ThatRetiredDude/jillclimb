@@ -19,6 +19,7 @@ pub struct Step(Operation);
 #[derive(Clone, Copy)]
 enum Operation {
     Begin(Body),
+    EnterBody(Id, bool),
     End(Body, Target, u32),
     Parameter(Parameter, u32),
     MapArguments(ConstantId),
@@ -60,12 +61,17 @@ impl Body {
             next = node.next;
         }
         pass.push(dst, Step(Operation::End(self, pass.current(), length)))?;
-        let task = if pass.node(body)?.kind == Kind::Block {
-            Task::FunctionBody(body, has_expressions)
+        if has_expressions && !function.strict {
+            // A sloppy direct eval in a parameter expression creates vars
+            // outside the parameter bindings (§10.2.11).
+            pass.emit(Instruction::EnterScope)?;
+            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+        }
+        if has_expressions || pass.node(body)?.kind == Kind::Block {
+            pass.push(dst, Step(Operation::EnterBody(body, has_expressions)))?;
         } else {
-            Task::Node(body)
-        };
-        pass.push(dst, task)?;
+            pass.push(dst, Task::Node(body))?;
+        }
 
         let arguments = if !matches!(function.kind, Kind::Arrow | Kind::AsyncArrow)
             && !binds_arguments
@@ -243,6 +249,13 @@ impl Parameter {
     }
 }
 
+enum Name {
+    Anonymous,
+    Fixed(ConstantId),
+    Computed(Register),
+    Declaration(ConstantId),
+}
+
 pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
@@ -252,7 +265,7 @@ where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
 {
-    create(pass, dst, node, None, false)
+    create(pass, dst, node, Name::Anonymous)
 }
 
 /// An inferred name does not introduce a lexical binding.
@@ -266,7 +279,22 @@ where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
 {
-    create(pass, dst, node, Some(name), false)
+    create(pass, dst, node, Name::Fixed(name))
+}
+
+/// Infer an anonymous function's name from a previously evaluated key.
+/// Named function expressions keep their explicit binding.
+pub fn computed<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    node: Node,
+    key: Register,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step>,
+{
+    create(pass, dst, node, Name::Computed(key))
 }
 
 /// The enclosing declaration prologue stores the closure in its existing binding.
@@ -280,7 +308,7 @@ where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
 {
-    create(pass, dst, node, Some(name), true)
+    create(pass, dst, node, Name::Declaration(name))
 }
 
 /// Reserve an anonymous method for a property definition. The method's
@@ -310,6 +338,22 @@ where
 {
     match step.0 {
         Operation::Begin(body) => body.begin(pass, dst),
+        Operation::EnterBody(id, parameter_expressions) => {
+            pass.emit(Instruction::EnterBody {
+                parameter_expressions,
+            })?;
+            if parameter_expressions {
+                // Closures created by parameters cannot see body variables,
+                // including those introduced by eval in a concise arrow.
+                pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+            }
+            let body = if pass.node(id)?.kind == Kind::Block {
+                Task::FunctionBody(id, parameter_expressions)
+            } else {
+                Task::Node(id)
+            };
+            pass.push(dst, body)
+        }
         Operation::End(body, entry, length) => body.end(pass, dst, entry, length),
         Operation::Parameter(parameter, index) => parameter.initialize(pass, dst, index),
         Operation::MapArguments(name) => initialize_arguments(pass, dst, name, true),
@@ -320,8 +364,7 @@ fn create<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-    mut name: Option<ConstantId>,
-    declaration: bool,
+    mut name: Name,
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
@@ -332,9 +375,9 @@ where
     let mut binding = None;
     if first.kind == Kind::BindingIdentifier {
         let identifier = pass.take(parameters)?;
-        if !declaration {
+        if !matches!(name, Name::Declaration(_)) {
             let local = pass.name(identifier)?;
-            name = Some(local);
+            name = Name::Fixed(local);
             binding = Some(local);
             pass.emit(Instruction::EnterScope)?;
             pass.emit(Instruction::Declare {
@@ -348,8 +391,17 @@ where
         pass.take(parameters)?;
         parameters = first.next.ok_or(Fault::InvalidState)?;
     }
-    let function = defer(pass, parameters, name)?;
-    pass.emit(Instruction::Closure { dst, function })?;
+    let fixed = match name {
+        Name::Anonymous | Name::Computed(_) => None,
+        Name::Fixed(name) | Name::Declaration(name) => Some(name),
+    };
+    let function = defer(pass, parameters, fixed)?;
+    let closure = if let Name::Computed(key) = name {
+        Instruction::NamedClosure { dst, function, key }
+    } else {
+        Instruction::Closure { dst, function }
+    };
+    pass.emit(closure)?;
     if let Some(name) = binding {
         pass.emit(Instruction::Initialize { name, src: dst })?;
         pass.emit(Instruction::LeaveScope)?;
@@ -412,7 +464,7 @@ where
     while let Some(id) = statement {
         pass.charge(1)?;
         let node = pass.node(id)?;
-        if node.kind.is_function() || node.kind == Kind::ClassDeclaration {
+        if is_declaration(node.kind) || node.kind == Kind::ClassDeclaration {
             let name = node.first_child.ok_or(Fault::InvalidState)?;
             if lower_pattern::inspect(pass, name)?.binds_arguments {
                 return Ok(true);

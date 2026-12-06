@@ -280,3 +280,115 @@ fn nested_parameter_expressions() {
             .any(|op| matches!(op, Instruction::Rest { start: 2, .. }))
     );
 }
+
+/// A generator suspends only after its parameters and hoisted declarations
+/// are installed. Even a generator with an empty body must suspend.
+#[test]
+fn generator_instantiation() {
+    let program =
+        program("function* g(x = 1) { function h(){} let y = x; return y; } function* empty(){}");
+    let code = region(&program, Some(FunctionId(0)));
+    let start = code
+        .iter()
+        .position(|op| matches!(op, Instruction::GeneratorStart))
+        .unwrap();
+    assert!(
+        code[..start]
+            .iter()
+            .any(|op| matches!(op, Instruction::Argument { .. }))
+    );
+    assert!(
+        code[..start]
+            .iter()
+            .any(|op| matches!(op, Instruction::Closure { .. }))
+    );
+    assert!(
+        code[start..]
+            .iter()
+            .any(|op| matches!(op, Instruction::Initialize { .. }))
+    );
+    let empty = region(&program, Some(FunctionId(1)));
+    assert!(empty.contains(&Instruction::GeneratorStart));
+    let ordinary = region(&program, Some(FunctionId(2)));
+    assert!(!ordinary.contains(&Instruction::GeneratorStart));
+}
+
+/// A sloppy parameter expression has a separate lexical environment.
+/// Functions close over body lexicals, and handlers restore all live scopes.
+#[test]
+fn body_environments() {
+    for (directive, scopes) in [("", 3), ("'use strict';", 2)] {
+        let source = format!(
+            "{directive} function f(x = 1) {{
+            var x; function h() {{return y;}} let y = x;
+            try {{ return h(); }} catch {{ return 0; }}
+        }}"
+        );
+        let code = region(&program(&source), Some(FunctionId(0)));
+        assert_eq!(code[0] == Instruction::EnterScope, directive.is_empty());
+        let body = code
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    Instruction::EnterBody {
+                        parameter_expressions: true
+                    }
+                )
+            })
+            .unwrap();
+        assert!(matches!(
+            &code[body + 1..body + 6],
+            [
+                Instruction::Declare {
+                    kind: Declaration::BodyVarCopy,
+                    ..
+                },
+                Instruction::Declare {
+                    kind: Declaration::BodyVarCopy,
+                    ..
+                },
+                Instruction::EnterScope,
+                Instruction::Declare {
+                    kind: Declaration::Let,
+                    ..
+                },
+                Instruction::Closure { .. },
+            ]
+        ));
+        assert!(
+            code.iter()
+                .any(|op| matches!(op, Instruction::Handler { scopes: n, .. } if *n == scopes))
+        );
+    }
+}
+
+/// Patterns without expressions share body variables with the parameters.
+/// Concise arrows with expressions retain their value across both scopes.
+#[test]
+fn body_variable_sharing() {
+    let code = region(
+        &program("function f({x}, ...tail) { var x; return x; }"),
+        Some(FunctionId(0)),
+    );
+    assert!(code.windows(2).any(|ops| matches!(
+        ops,
+        [
+            Instruction::EnterBody {
+                parameter_expressions: false
+            },
+            Instruction::Declare {
+                kind: Declaration::Var,
+                ..
+            }
+        ]
+    )));
+    let code = region(&program("(x = 42) => x"), Some(FunctionId(0)));
+    assert!(matches!(&code[code.len() - 5..], [
+        Instruction::EnterBody { parameter_expressions: true },
+        Instruction::LoadName { dst, .. },
+        Instruction::LeaveScope,
+        Instruction::LeaveScope,
+        Instruction::Return { src }
+    ] if dst == src));
+}

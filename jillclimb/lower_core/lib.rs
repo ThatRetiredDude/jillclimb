@@ -3,8 +3,8 @@
 #![no_std]
 
 use bytecode::{
-    Builder, CodeHost, Constant, ConstantId, Function, FunctionId, Instruction, Layout, Limbs,
-    Register, Sections, Target, Text,
+    Builder, CodeHost, Constant, ConstantId, Cursor, Function, FunctionId, Instruction, Layout,
+    Limbs, Register, Sections, Target, Text,
 };
 use policy::{Budget, Fault, Resource};
 use syntax::{Id, Kind, Node};
@@ -28,6 +28,8 @@ pub struct Pass<'a, H: CodeHost, F: Slot<Task>> {
     sections: Sections,
     completed: u32,
     function_registers: Option<u32>,
+    active_cursors: u32,
+    reserved_cursors: u32,
     builder: Option<&'a mut Builder<H::BytecodeBuffer>>,
 }
 
@@ -51,6 +53,8 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             sections: Sections::default(),
             completed: 0,
             function_registers: None,
+            active_cursors: 0,
+            reserved_cursors: 0,
             layout: Layout {
                 registers: 1,
                 ..Layout::default()
@@ -141,13 +145,14 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             self.depth = top;
             top
         } else {
-            if self.function_registers.is_some() {
+            if self.function_registers.is_some() || self.active_cursors != 0 {
                 return Err(Fault::InvalidState);
             }
             if self.completed == self.sections.functions {
                 return Ok(None);
             }
             self.function_registers = Some(1);
+            self.reserved_cursors = 0;
             self.deferred_index(self.completed)?
         };
         self.charge(1)?;
@@ -253,15 +258,45 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(())
     }
 
-    /// An expression may clobber its destination and any higher register.
+    /// Public registers grow up from zero. Private cursor indices grow
+    /// down from the end of the frame, outside every expression's window.
+    fn registers(&mut self) -> &mut u32 {
+        self.function_registers
+            .as_mut()
+            .unwrap_or(&mut self.layout.registers)
+    }
+
+    /// An expression may clobber its destination and higher public registers.
     pub fn after(&mut self, dst: Register) -> Result<Register, Fault<H::Error>> {
         let reg = dst.0.checked_add(1).ok_or(Fault::Overflow)?;
-        let registers = self
-            .function_registers
-            .as_mut()
-            .unwrap_or(&mut self.layout.registers);
-        *registers = (*registers).max(reg.checked_add(1).ok_or(Fault::Overflow)?);
+        let count = reg
+            .checked_add(1)
+            .and_then(|n| n.checked_add(self.reserved_cursors))
+            .ok_or(Fault::Overflow)?;
+        let registers = self.registers();
+        *registers = (*registers).max(count);
         Ok(Register(reg))
+    }
+
+    /// Reserve one private slot per simultaneously active enumeration.
+    pub fn begin_cursor(&mut self) -> Result<Cursor, Fault<H::Error>> {
+        let cursor = Cursor(self.active_cursors);
+        let end = self.active_cursors.checked_add(1).ok_or(Fault::Overflow)?;
+        if end > self.reserved_cursors {
+            let registers = self.registers();
+            *registers = registers.checked_add(1).ok_or(Fault::Overflow)?;
+            self.reserved_cursors = end;
+        }
+        self.active_cursors = end;
+        Ok(cursor)
+    }
+
+    pub fn end_cursor(&mut self) -> Result<(), Fault<H::Error>> {
+        self.active_cursors = self
+            .active_cursors
+            .checked_sub(1)
+            .ok_or(Fault::InvalidState)?;
+        Ok(())
     }
 
     pub const fn current(&self) -> Target {
@@ -383,8 +418,8 @@ pub enum Task {
     Named(Id, ConstantId),
     Pattern(Id, PatternMode),
     Abrupt(Exit),
-    /// Marker consumed by the loop compiler after its body.
-    Iteration(Option<Cleanup>),
+    /// Cleanup marker consumed by the for-of compiler after its body.
+    Iteration(Cleanup),
     Statements(Id),
     Emit(Instruction),
     Patch(Target),

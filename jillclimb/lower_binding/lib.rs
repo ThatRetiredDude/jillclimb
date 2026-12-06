@@ -29,27 +29,48 @@ impl Scope {
         H: CodeHost,
         F: Slot<Task> + Slot<lower_function::Step>,
     {
-        let Some(first) = node.first_child else {
-            return Ok(());
-        };
-        if matches!(self, Self::Function { .. }) {
-            // The function's parameter initializers have already executed.
-            pass.emit(Instruction::EnterScope)?;
-            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+        if let Some(first) = node.first_child {
+            self.instantiate(pass, dst, node, first)?;
         }
+        if matches!(self, Self::Function { .. }) {
+            let function = pass.node(node.parent.ok_or(Fault::InvalidState)?)?;
+            if matches!(
+                function.kind,
+                Kind::GeneratorDeclaration
+                    | Kind::GeneratorExpression
+                    | Kind::AsyncGeneratorDeclaration
+                    | Kind::AsyncGeneratorExpression
+            ) {
+                // Even an empty generator suspends after instantiation.
+                pass.emit(Instruction::GeneratorStart)?;
+            }
+        }
+        if let Some(first) = node.first_child {
+            pass.push(dst, Task::Statements(first))?;
+        }
+        Ok(())
+    }
+
+    fn instantiate<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        dst: Register,
+        node: Node,
+        first: Id,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task> + Slot<lower_function::Step>,
+    {
         let mut entered = self != Self::Block;
         let mut functions = false;
+        let mut body_lexicals = false;
         let mut item = Some(first);
         while let Some(id) = item {
             pass.charge(1)?;
             let statement = pass.node(id)?;
             let function = lower_function::is_declaration(statement.kind);
-            if function
-                || matches!(
-                    statement.kind,
-                    Kind::Let | Kind::Const | Kind::ClassDeclaration
-                )
-            {
+            if function || lexical(statement.kind) {
                 if self == Self::Module {
                     lower_module::declare(pass, statement, false)?;
                     item = statement.next;
@@ -74,6 +95,8 @@ impl Scope {
                         kind: self.var_kind(),
                     })?;
                     functions = true;
+                } else if matches!(self, Self::Function { .. }) {
+                    body_lexicals = true;
                 } else {
                     declare(pass, statement)?;
                 }
@@ -83,19 +106,34 @@ impl Scope {
         if self != Self::Block {
             hoist(pass, first, self)?;
         }
+        if body_lexicals {
+            // Sloppy eval must distinguish lexical declarations from vars.
+            // Hoisted functions close over this inner lexical environment.
+            pass.emit(Instruction::EnterScope)?;
+            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+            let mut item = Some(first);
+            while let Some(id) = item {
+                pass.charge(1)?;
+                let statement = pass.node(id)?;
+                if lexical(statement.kind) {
+                    declare(pass, statement)?;
+                }
+                item = statement.next;
+            }
+        }
         if functions {
             self.functions(pass, dst, first)?;
         }
-        pass.push(dst, Task::Statements(first))
+        Ok(())
     }
 
     const fn var_kind(self) -> Declaration {
         match self {
-            Self::Script => Declaration::Var,
-            Self::Block | Self::Module => Declaration::Let,
-            Self::Function {
+            Self::Script
+            | Self::Function {
                 parameter_expressions: false,
-            } => Declaration::BodyVarShared,
+            } => Declaration::Var,
+            Self::Block | Self::Module => Declaration::Let,
             Self::Function {
                 parameter_expressions: true,
             } => Declaration::BodyVarCopy,
@@ -135,6 +173,10 @@ impl Scope {
         }
         Ok(())
     }
+}
+
+const fn lexical(kind: Kind) -> bool {
+    matches!(kind, Kind::Let | Kind::Const | Kind::ClassDeclaration)
 }
 
 /// Class and function declarations keep the binding identifier as their

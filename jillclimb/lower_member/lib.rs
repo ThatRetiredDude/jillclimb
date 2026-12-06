@@ -29,15 +29,66 @@ enum Role {
 #[derive(Clone, Copy)]
 struct Arguments {
     invocation: Invocation,
+    tagged: bool,
     guard: Option<Target>,
     next: Option<Id>,
     last: Register,
     count: u32,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+impl Arguments {
+    /// Store interleaved cooked and raw constants before lowering substitutions.
+    /// Only substitutions appear in the argument window after the template object.
+    fn template<H, F>(&mut self, pass: &mut Pass<'_, H, F>) -> Result<(), Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task>,
+    {
+        let node = pass.take(self.next.ok_or(Fault::InvalidState)?)?;
+        if node.kind != Kind::Template {
+            return Err(Fault::InvalidState);
+        }
+        let mut part = node.first_child.ok_or(Fault::InvalidState)?;
+        let mut first = None;
+        let mut count = 0u32;
+        loop {
+            let node = pass.take(part)?;
+            if node.kind != Kind::TemplatePart {
+                return Err(Fault::InvalidState);
+            }
+            let token = pass.token(node)?;
+            pass.charge(token.len())?;
+            let literal = literal::scan(token).map_err(|_| Fault::InvalidState)?;
+            let cooked = match literal.cooked() {
+                Some(units) => pass.string(units)?,
+                None => pass.constant(Constant::Undefined)?,
+            };
+            pass.string(literal.template_raw().ok_or(Fault::InvalidState)?)?;
+            if first.is_none() {
+                first = Some(cooked);
+                self.next = node.next;
+            }
+            count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            let Some(expression) = node.next else {
+                break;
+            };
+            part = pass.node(expression)?.next.ok_or(Fault::InvalidState)?;
+        }
+        self.last = pass.after(self.last)?;
+        pass.emit(Instruction::Template {
+            dst: self.last,
+            first: first.ok_or(Fault::InvalidState)?,
+            count,
+        })?;
+        self.count = 1;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Invocation {
     Function,
+    Eval { strict: bool },
     Method,
     Construct,
 }
@@ -154,8 +205,16 @@ where
         }
         Operation::Arguments(mut args) => {
             branch(pass, dst, args.guard.take())?;
-            if args.count == 0 && args.invocation == Invocation::Function {
-                pass.load(args.last, Constant::Undefined)?;
+            if args.count == 0 {
+                if matches!(
+                    args.invocation,
+                    Invocation::Function | Invocation::Eval { .. }
+                ) {
+                    pass.load(args.last, Constant::Undefined)?;
+                }
+                if args.tagged {
+                    args.template(pass)?;
+                }
             }
             if let Some(id) = args.next {
                 let argument = pass.node(id)?;
@@ -163,25 +222,34 @@ where
                     // TODO(anp) Add a metered argument list for iterator expansion.
                     return Err(Fault::Unsupported);
                 }
-                args.next = argument.next;
+                args.next = if args.tagged {
+                    pass.node(argument.next.ok_or(Fault::InvalidState)?)?.next
+                } else {
+                    argument.next
+                };
                 args.count = args.count.checked_add(1).ok_or(Fault::Overflow)?;
                 args.last = pass.after(args.last)?;
                 pass.push(dst, Step(Operation::Arguments(args)))?;
                 return pass.push(args.last, Task::Node(id));
             }
             let count = args.count;
-            pass.emit(if args.invocation == Invocation::Construct {
-                Instruction::Construct {
+            pass.emit(match args.invocation {
+                Invocation::Construct => Instruction::Construct {
                     dst,
                     callee: dst,
                     count,
-                }
-            } else {
-                Instruction::Call {
+                },
+                Invocation::Eval { strict } => Instruction::CallEval {
                     dst,
                     callee: dst,
                     count,
-                }
+                    strict,
+                },
+                Invocation::Function | Invocation::Method => Instruction::Call {
+                    dst,
+                    callee: dst,
+                    count,
+                },
             })?;
             Ok(())
         }
@@ -236,8 +304,10 @@ where
         pass.push(dst, Step(Operation::Property(key, role, guard)))?;
         return pass.push(dst, Step(Operation::Suffix(first, Role::Value, short)));
     }
-    if !matches!(node.kind, Kind::New | Kind::Call | Kind::OptionalCall) {
-        // TODO(anp) Supply template objects for tagged calls.
+    if !matches!(
+        node.kind,
+        Kind::New | Kind::Call | Kind::OptionalCall | Kind::TaggedTemplate
+    ) {
         return Err(Fault::Unsupported);
     }
 
@@ -245,15 +315,28 @@ where
     // A comma, conditional or other value expression loses the receiver.
     let callee = pass.ungroup(first)?;
     let short = if callee == first { short } else { None };
+    let reference = pass.node(callee)?;
     let (invocation, role, last) = if node.kind == Kind::New {
         (Invocation::Construct, Role::Value, dst)
-    } else if property(pass, pass.node(callee)?)? {
+    } else if property(pass, reference)? {
         (Invocation::Method, Role::Receiver, pass.after(dst)?)
     } else {
-        (Invocation::Function, Role::Value, pass.after(dst)?)
+        let mut invocation = Invocation::Function;
+        if node.kind == Kind::Call && reference.kind == Kind::Identifier {
+            let token = pass.token(reference)?;
+            pass.charge(token.len())?;
+            if lexer::identifier_chars(token).eq("eval".chars()) {
+                // Execution must also check the callee's intrinsic identity.
+                invocation = Invocation::Eval {
+                    strict: node.strict,
+                };
+            }
+        }
+        (invocation, Role::Value, pass.after(dst)?)
     };
     let args = Arguments {
         invocation,
+        tagged: node.kind == Kind::TaggedTemplate,
         guard,
         next,
         last,

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use bytecode::{Instruction, Register, Target};
+use bytecode::{Constant, ConstantId, Instruction, Register, Target};
 use host::{Local, run};
 use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
 
@@ -149,6 +149,113 @@ fn template_order() {
         }
     });
     assert!(effects.eq(["call", "convert", "call", "convert"]));
+}
+
+/// A method tag receives its base and the template argument before either
+/// substitution. Only the cooked value of an invalid escape is undefined.
+#[test]
+fn tagged_arguments() {
+    let code = run(compile(
+        &Local,
+        "(obj.tag)`\\n${first()}\\xZ${second()}\r\n`",
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    let mut ops = (0..code.layout().instructions)
+        .map(|i| code.instruction(Target(i)).unwrap())
+        .filter(|op| {
+            matches!(
+                op,
+                Instruction::Move { .. }
+                    | Instruction::GetProperty { .. }
+                    | Instruction::Call { .. }
+                    | Instruction::Template { .. }
+                    | Instruction::ToString { .. }
+            )
+        });
+    assert_eq!(
+        ops.next(),
+        Some(Instruction::Move {
+            dst: Register(1),
+            src: Register(0)
+        })
+    );
+    assert!(matches!(ops.next(), Some(Instruction::GetProperty { .. })));
+    let Some(Instruction::Template {
+        dst: Register(2),
+        first,
+        count: 3,
+    }) = ops.next()
+    else {
+        panic!("expected template in the first argument register");
+    };
+    for (i, expected) in [
+        Some("\n"),
+        Some(r"\n"),
+        None,
+        Some(r"\xZ"),
+        Some("\n"),
+        Some("\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let constant = code
+            .constant(ConstantId(first.0 + u32::try_from(i).unwrap()))
+            .unwrap();
+        if let Some(expected) = expected {
+            let Constant::String(text) = constant else {
+                panic!("expected string")
+            };
+            assert!(code.text(text).unwrap().eq(expected.encode_utf16()));
+        } else {
+            assert_eq!(constant, Constant::Undefined);
+        }
+    }
+    for (callee, count) in [(Register(3), 0), (Register(4), 0), (Register(0), 3)] {
+        assert_eq!(
+            ops.next(),
+            Some(Instruction::Call {
+                dst: callee,
+                callee,
+                count
+            })
+        );
+    }
+    assert!(ops.next().is_none());
+}
+
+/// Only a plain call through an eval identifier reference can invoke direct
+/// eval. Grouping and Unicode escapes preserve that reference.
+#[test]
+fn direct_eval_candidates() {
+    let policy = Policy::default();
+    for (source, direct) in [
+        ("eval('x')", Some(false)),
+        ("(eval)('x')", Some(false)),
+        (r"e\u0076al('x')?.tail", Some(false)),
+        ("'use strict'; ((eval))('x')", Some(true)),
+        ("eval?.('x')", None),
+        ("(0, eval)('x')", None),
+        ("obj.eval('x')", None),
+        ("eval`x`", None),
+        ("new eval('x')", None),
+    ] {
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        let mut calls = (0..code.layout().instructions).filter_map(|i| {
+            if let Instruction::CallEval {
+                strict, count: 1, ..
+            } = code.instruction(Target(i)).unwrap()
+            {
+                Some(strict)
+            } else {
+                None
+            }
+        });
+        assert_eq!(calls.next(), direct, "{source}");
+        assert!(calls.next().is_none(), "{source}");
+    }
 }
 
 /// Method receivers, substitution conversions and delete results preserve

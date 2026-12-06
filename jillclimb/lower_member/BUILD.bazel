@@ -6,6 +6,8 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/bytecode",
+        "//jillclimb/lexer",
+        "//jillclimb/literal",
         "//jillclimb/lower_core",
         "//jillclimb/policy",
         "//jillclimb/syntax",

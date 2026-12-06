@@ -220,3 +220,35 @@ fn closing_effects() {
         assert_eq!(execute(&source), Value::Number(expected), "{source}");
     }
 }
+
+/// Simultaneously active enumerators use distinct private slots. Later
+/// loops and independent function bodies can reuse the first slot.
+#[test]
+fn private_enumerators() {
+    let source = "
+        for (x in a) for (y in b) f(x, y);
+        for (z in c);
+        function f() { for (w in d); }
+    ";
+    let mut starts = Vec::new();
+    let mut steps = Vec::new();
+    for instruction in instructions(source) {
+        if let Instruction::ForInStart { dst, .. } = instruction {
+            starts.push(dst.0);
+        }
+        if let Instruction::ForInNext { enumerator, .. } = instruction {
+            steps.push(enumerator.0);
+        }
+    }
+    assert_eq!(starts, [0, 1, 0, 0]);
+    assert_eq!(steps, starts);
+    let program = run(compile(
+        &Local,
+        "for(x in a)for(y in b);for(z in c);",
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    // One completion, one value and two private slots.
+    assert_eq!(program.layout().registers, 4);
+}

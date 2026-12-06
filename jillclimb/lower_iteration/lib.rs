@@ -100,7 +100,7 @@ impl Head {
         Ok(())
     }
 
-    /// Install the cleanup marker below the break and continue targets.
+    /// Set up the private enumerator or the guest iterator and its cleanup.
     pub fn enter<H, F>(
         self,
         pass: &mut Pass<'_, H, F>,
@@ -110,72 +110,66 @@ impl Head {
         H: CodeHost,
         F: Slot<Task>,
     {
-        let regs = Registers::new(pass, dst)?;
-        pass.load(regs.body, Constant::Undefined)?;
-        let mut nullish = None;
-        if self.of {
-            Protocol::new(pass, regs.object, regs.callee)?.open()?;
-        } else {
-            nullish = Some(pass.emit(Instruction::Branch {
-                test: regs.object,
-                when: Condition::Nullish,
-                target: pass.current(),
-            })?);
-            pass.emit(Instruction::ForInStart {
-                dst: regs.object,
-                object: regs.object,
-            })?;
-        }
         let jump = Instruction::Jump {
             target: pass.current(),
         };
         let entry = pass.emit(jump)?;
         let exit = pass.emit(jump)?;
-        if let Some(nullish) = nullish {
-            pass.patch(nullish, exit)?;
-        }
-        let cleanup = if self.of {
-            Some(Cleanup {
-                entry: pass.emit(jump)?,
-                dispatch: None,
-                path: regs.value,
-            })
-        } else {
-            None
-        };
-        let repeat = pass.current();
-        pass.patch(entry, repeat)?;
-        let (done, handler) = if self.of {
-            let mut protocol = Protocol::new(pass, regs.object, regs.callee)?;
-            let done = protocol.advance(regs.value)?;
-            protocol.value(regs.value)?;
-            // An abrupt call to next, or a throwing done/value getter, does
-            // not close the iterator. Binding and body evaluation do.
-            let scopes = pass.scopes()?;
-            let handler = pass.emit(Instruction::Handler {
-                target: pass.current(),
-                dst,
-                scopes,
-            })?;
-            (done, Some(handler))
-        } else {
-            pass.emit(Instruction::ForInNext {
-                dst: regs.value,
-                enumerator: regs.object,
-            })?;
-            let done = pass.emit(Instruction::Branch {
-                test: regs.value,
+        if !self.of {
+            pass.patch(entry, pass.current())?;
+            let value = pass.after(dst)?;
+            let cursor = pass.begin_cursor()?;
+            pass.load(dst, Constant::Undefined)?;
+            // Skip nullish inputs. Otherwise reuse the input register for
+            // each key, keeping the enumerator outside guest registers.
+            let done = Instruction::Branch {
+                test: value,
                 when: Condition::Nullish,
-                target: pass.current(),
+                target: exit,
+            };
+            pass.emit(done)?;
+            pass.emit(Instruction::ForInStart {
+                dst: cursor,
+                object: value,
             })?;
-            (done, None)
+            let repeat = pass.current();
+            pass.emit(Instruction::ForInNext {
+                dst: value,
+                enumerator: cursor,
+            })?;
+            pass.emit(done)?;
+            return Ok(Tail {
+                repeat,
+                exit,
+                region: None,
+            });
+        }
+        let regs = Registers::new(pass, dst)?;
+        let cleanup = Cleanup {
+            entry: pass.emit(jump)?,
+            dispatch: None,
+            path: regs.value,
         };
+        pass.patch(entry, pass.current())?;
+        pass.load(regs.body, Constant::Undefined)?;
+        Protocol::new(pass, regs.object, regs.callee)?.open()?;
+        let repeat = pass.current();
+        let mut protocol = Protocol::new(pass, regs.object, regs.callee)?;
+        let done = protocol.advance(regs.value)?;
+        protocol.value(regs.value)?;
+        // An abrupt call to next, or a throwing done/value getter, does
+        // not close the iterator. Binding and body evaluation do.
+        let scopes = pass.scopes()?;
+        let handler = pass.emit(Instruction::Handler {
+            target: pass.current(),
+            dst,
+            scopes,
+        })?;
         pass.push(dst, Task::Iteration(cleanup))?;
         Ok(Tail {
             repeat,
             exit,
-            done,
-            handler,
+            region: Some(Region { done, handler }),
         })
     }
 
@@ -186,7 +180,12 @@ impl Head {
         H: CodeHost,
         F: Slot<Task>,
     {
-        let regs = Registers::new(pass, dst)?;
+        let (body, value) = if self.of {
+            let regs = Registers::new(pass, dst)?;
+            (regs.body, regs.value)
+        } else {
+            (dst, pass.after(dst)?)
+        };
         let mode = if let Binding::Lexical(kind) = self.binding {
             pass.emit(Instruction::EnterScope)?;
             lower_pattern::declare(pass, self.target, kind)?;
@@ -195,8 +194,8 @@ impl Head {
         } else {
             PatternMode::Assign
         };
-        pass.push(regs.body, Task::Node(self.body))?;
-        pass.push(regs.value, Task::Pattern(self.target, mode))
+        pass.push(body, Task::Node(self.body))?;
+        pass.push(value, Task::Pattern(self.target, mode))
     }
 }
 
@@ -205,8 +204,7 @@ impl Head {
 pub struct Tail {
     repeat: Target,
     exit: Target,
-    done: Target,
-    handler: Option<Target>,
+    region: Option<Region>,
 }
 
 impl Tail {
@@ -226,47 +224,52 @@ impl Tail {
         H: CodeHost,
         F: Slot<Task>,
     {
+        pass.emit(Instruction::Jump {
+            target: self.repeat,
+        })?;
+        let Some(region) = self.region else {
+            pass.end_cursor()?;
+            return pass.patch(self.exit, pass.current());
+        };
         let slot = pass.pop()?.ok_or(Fault::InvalidState)?;
-        let Some((outer, Task::Iteration(cleanup))) = slot.extract() else {
+        let Some((outer, Task::Iteration(close))) = slot.extract() else {
             return Err(Fault::InvalidState);
         };
         if dst != outer {
             return Err(Fault::InvalidState);
         }
         let regs = Registers::new(pass, dst)?;
-        pass.emit(Instruction::Jump {
-            target: self.repeat,
-        })?;
-        if let Some(close) = cleanup {
-            let handler = self.handler.ok_or(Fault::InvalidState)?;
-            pass.patch(handler, pass.current())?;
-            Protocol::new(pass, regs.object, regs.callee)?.close_on_throw(dst)?;
+        pass.patch(region.handler, pass.current())?;
+        Protocol::new(pass, regs.object, regs.callee)?.close_on_throw(dst)?;
 
-            // An unlabeled break closes and then finishes normally. Outward
-            // transfers have a saved path and resume further cleanup instead.
-            pass.patch(self.exit, pass.current())?;
-            if close.dispatch.is_some() {
-                pass.load(close.path, Constant::Null)?;
-            }
-            pass.patch(close.entry, pass.current())?;
-            Protocol::new(pass, regs.object, regs.callee)?.close()?;
-            if let Some(target) = close.dispatch {
-                pass.emit(Instruction::Branch {
-                    test: close.path,
-                    when: Condition::NotNullish,
-                    target,
-                })?;
-            }
-        } else {
-            pass.patch(self.exit, pass.current())?;
+        // An unlabeled break closes and then finishes normally. Outward
+        // transfers have a saved path and resume further cleanup instead.
+        pass.patch(self.exit, pass.current())?;
+        if close.dispatch.is_some() {
+            pass.load(close.path, Constant::Null)?;
         }
-        pass.patch(self.done, pass.current())?;
+        pass.patch(close.entry, pass.current())?;
+        Protocol::new(pass, regs.object, regs.callee)?.close()?;
+        if let Some(target) = close.dispatch {
+            pass.emit(Instruction::Branch {
+                test: close.path,
+                when: Condition::NotNullish,
+                target,
+            })?;
+        }
+        pass.patch(region.done, pass.current())?;
         pass.emit(Instruction::Move {
             dst,
             src: regs.body,
         })?;
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Region {
+    done: Target,
+    handler: Target,
 }
 
 #[derive(Clone, Copy, Debug)]

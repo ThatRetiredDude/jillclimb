@@ -174,18 +174,16 @@ where
         if let Some((outer, task)) = pass.frame::<Task>(index)? {
             if matches!(task, Task::Emit(Instruction::LeaveScope)) {
                 pass.emit(Instruction::LeaveScope)?;
-            } else if let Task::Iteration(cleanup) = task {
+            } else if let Task::Iteration(mut cleanup) = task {
                 // Preserve the exit's value below the loop's temporaries.
                 pass.emit(Instruction::Move {
                     dst: outer,
                     src: dst,
                 })?;
                 dst = outer;
-                if let Some(mut cleanup) = cleanup {
-                    let exits = route(pass, cleanup.path, Some(cleanup.entry), cleanup.dispatch)?;
-                    cleanup.dispatch = Some(exits.dispatch);
-                    pass.replace(index, dst, Task::Iteration(Some(cleanup)))?;
-                }
+                let exits = route(pass, cleanup.path, Some(cleanup.entry), cleanup.dispatch)?;
+                cleanup.dispatch = Some(exits.dispatch);
+                pass.replace(index, dst, Task::Iteration(cleanup))?;
             }
             continue;
         }
