@@ -5,12 +5,14 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
-        "//jillclimb/access",
+        "//jillclimb/array_copy",
         "//jillclimb/array_length",
+        "//jillclimb/array_read",
         "//jillclimb/array_write",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/length",
+        "//jillclimb/object_receiver",
         "//jillclimb/policy",
         "//jillclimb/to_object",
         "//jillclimb/value",
@@ -33,5 +35,15 @@ host_test(
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/value",
+    ],
+)
+
+host_test(
+    name = "proxy_test",
+    size = "small",
+    src = "proxy_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
     ],
 )

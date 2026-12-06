@@ -288,3 +288,101 @@ fn interleaved_effects() {
     assert_eq!(own(&heap, &mut budget, array, 1), Some(Value::Number(5.0)));
     assert_eq!(own(&heap, &mut budget, array, 2), None);
 }
+
+/// Completed or refused operations with a private primitive box retain
+/// neither its indexed effects nor its identity, even after repetition.
+#[test]
+fn private_receivers() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        ready(heap.reserve(&Local, &mut budget, 2, 16)).unwrap();
+        let text = Value::String(
+            heap.intern_str(&Local, &mut budget, "0123456789ZY")
+                .unwrap(),
+        );
+        let before = heap.slot_count().unwrap();
+        let items = [Value::Number(7.0), Value::Null];
+        for _ in 0..4 {
+            for method in [
+                ArrayMethod::Pop,
+                ArrayMethod::Shift,
+                ArrayMethod::Push,
+                ArrayMethod::Unshift,
+            ] {
+                for receiver in [text, Value::Boolean(false)] {
+                    for args in [&items[..], &[]] {
+                        let call = Call {
+                            receiver,
+                            new_target: None,
+                            args,
+                        };
+                        let step =
+                            ready(begin(&Local, &mut budget, &mut heap, method, call)).unwrap();
+                        let expected = if receiver == text {
+                            BuiltinStep::Error(ErrorKind::Type)
+                        } else if matches!(method, ArrayMethod::Pop | ArrayMethod::Shift) {
+                            BuiltinStep::Return(Value::Undefined)
+                        } else {
+                            BuiltinStep::Return(Value::Number(if args.is_empty() {
+                                0.0
+                            } else {
+                                2.0
+                            }))
+                        };
+                        assert_eq!(complete(step), expected);
+                        assert_eq!(heap.slot_count().unwrap(), before);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fuel exhaustion at each point while writing past the immutable
+/// String indices rolls back pending keys, properties and the box.
+#[test]
+fn interrupted_box_edits() {
+    use intrinsic::WellKnownSymbol;
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Fuel, Limit::Finite(100_000));
+        for method in [ArrayMethod::Push, ArrayMethod::Unshift] {
+            let mut done = false;
+            for remaining in 0..2048 {
+                let mut budget = Budget::new(&policy);
+                let mut heap = Heap::new();
+                let count = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 2;
+                ready(heap.reserve(&Local, &mut budget, count, 12)).unwrap();
+                heap.initialize_roots(&Local, &mut budget).unwrap();
+                let proto = heap
+                    .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+                    .unwrap();
+                heap.install_intrinsic(Intrinsic::StringPrototype, proto)
+                    .unwrap();
+                let text = heap
+                    .intern_str(&Local, &mut budget, "0123456789AB")
+                    .unwrap();
+                let before = heap.slot_count().unwrap();
+                let left = 100_000 - remaining - budget.used(Resource::Fuel);
+                budget.charge(&Local, Resource::Fuel, left).unwrap();
+                let call = Call {
+                    receiver: Value::String(text),
+                    new_target: None,
+                    args: &[Value::Null, Value::Null],
+                };
+                let result = ready(begin(&Local, &mut budget, &mut heap, method, call));
+                assert_eq!(heap.slot_count().unwrap(), before, "{method:?} {remaining}");
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                match result {
+                    Err(Fault::Exhausted(Resource::Fuel)) => {}
+                    Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))) => {
+                        done = true;
+                        break;
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert!(done);
+        }
+    }
+}

@@ -4,11 +4,12 @@
 
 use core::pin::pin;
 
-use access::Get;
-use array_write::Set;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use array_copy::{Mode, Range};
+use array_write::Action;
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use length::Length;
+use object_receiver::Receiver;
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, Value};
 
@@ -29,9 +30,10 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Length(Method, ObjectId, array_length::Resume),
-    Getter(Edit),
-    Setter(Edit),
+    Length(Method, Receiver, array_length::Resume),
+    First(Edit, array_read::Resume),
+    Move(Edit, array_copy::Resume),
+    Write(Edit, array_write::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -64,7 +66,7 @@ impl Edit {
                 } else if old == 0 {
                     Next::Add { start: 0, item: 0 }
                 } else {
-                    Next::MoveUp(old.checked_sub(1)?)
+                    Next::MoveUp(old)
                 };
                 (length, Value::Number(length.number()), next)
             }
@@ -85,7 +87,7 @@ impl Edit {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         args: &[Value],
-        mut returned: Option<Value>,
+        mut returned: Option<(array_read::Resume, Value)>,
     ) -> Result<Step, Fault<H::Error>>
     where
         H: HeapHost,
@@ -93,73 +95,81 @@ impl Edit {
         loop {
             budget.charge(host, Resource::Fuel, 1)?;
             let len = self.length.get();
-            let source = match self.next {
-                Next::First { shift } => Some(if shift { 0 } else { len }),
-                Next::MoveDown(k) | Next::MoveUp(k) => Some(k),
-                Next::Add { .. } | Next::Delete | Next::Length | Next::Done => None,
-            };
-            let mut value = returned.take();
-            if value.is_none()
-                && let Some(index) = source
-            {
-                match access::indexed(host, budget, heap, self.object, index)? {
-                    Some(Get::Getter(callee)) => {
-                        return Ok(Step::Call {
-                            callee,
-                            receiver: Value::Object(self.object),
-                            args: Arguments::None,
-                            resume: Resume(Phase::Getter(self)),
-                        });
-                    }
-                    Some(Get::Value(v)) => value = Some(v),
-                    None => {}
-                }
-            }
-            let target = match self.next {
+            let (target, action) = match self.next {
                 Next::First { shift } => {
-                    self.result = value.unwrap_or(Value::Undefined);
+                    // Pop and shift read the removed element directly.
+                    // Only the subsequent moves use HasProperty.
+                    let index = if shift { 0 } else { len };
+                    let got = if let Some((next, value)) = returned.take() {
+                        pin!(next.resume(host, budget, heap, self.object, index, value)).await?
+                    } else {
+                        pin!(array_read::begin(
+                            host,
+                            budget,
+                            heap,
+                            self.object,
+                            index,
+                            array_read::Mode::Dense
+                        ))
+                        .await?
+                    };
+                    self.result = match got {
+                        array_read::Step::Absent => Value::Undefined,
+                        array_read::Step::Value(value) => value,
+                        array_read::Step::Invoke(step) => {
+                            return Ok(step.map_resume(|r| Resume(Phase::First(self, r))));
+                        }
+                    };
                     self.next = if shift && len > 0 {
-                        Next::MoveDown(1)
+                        Next::MoveDown(len)
                     } else {
                         Next::Delete
                     };
                     continue;
                 }
-                Next::MoveDown(k) => {
-                    self.next = if k == len {
-                        Next::Delete
+                Next::MoveDown(count) | Next::MoveUp(count) => {
+                    let (from, to, mode) = if matches!(self.next, Next::MoveUp(_)) {
+                        self.next = Next::Add { start: 0, item: 0 };
+                        (0, args.len(), Mode::MoveBackward)
                     } else {
-                        Next::MoveDown(k.checked_add(1).ok_or(Fault::Overflow)?)
+                        self.next = Next::Delete;
+                        (1, 0, Mode::MoveForward)
                     };
-                    k.checked_sub(1).ok_or(Fault::InvalidState)?
-                }
-                Next::MoveUp(k) => {
-                    self.next = if let Some(n) = k.checked_sub(1) {
-                        Next::MoveUp(n)
-                    } else {
-                        Next::Add { start: 0, item: 0 }
+                    let range = Range {
+                        source: self.object,
+                        target: self.object,
+                        from,
+                        to,
+                        count,
+                        mode,
                     };
-                    k.checked_add(args.len()).ok_or(Fault::Overflow)?
+                    let pending = pin!(range.begin(host, budget, heap)).await?;
+                    if let Some(step) = pending {
+                        return Ok(step.map_resume(|r| Resume(Phase::Move(self, r))));
+                    }
+                    continue;
                 }
                 Next::Add { start, item } => {
                     let Some(&argument) = args.get(item) else {
                         self.next = Next::Length;
                         continue;
                     };
-                    value = Some(argument);
                     self.next = Next::Add {
                         start,
                         item: item.checked_add(1).ok_or(Fault::Overflow)?,
                     };
-                    start.checked_add(item).ok_or(Fault::Overflow)?
+                    (
+                        start.checked_add(item).ok_or(Fault::Overflow)?,
+                        Action::Set(argument),
+                    )
                 }
                 Next::Delete => {
                     self.next = Next::Length;
-                    len
+                    (len, Action::Delete)
                 }
                 Next::Length => {
                     self.next = Next::Done;
-                    let write = pin!(array_write::set_length(
+                    let pending = pin!(array_write::length(
                         host,
                         budget,
                         heap,
@@ -167,34 +177,26 @@ impl Edit {
                         self.length
                     ))
                     .await?;
-                    if let Some(step) = self.written(write, Value::Number(self.length.number())) {
-                        return Ok(step);
+                    if let Some(step) = pending {
+                        return Ok(step.map_resume(|r| Resume(Phase::Write(self, r))));
                     }
                     continue;
                 }
                 Next::Done => return Ok(Step::Complete(BuiltinStep::Return(self.result))),
             };
-            if let Some(value) = value {
-                let write = pin!(array_write::set(
-                    host,
-                    budget,
-                    heap,
-                    self.object,
-                    target,
-                    value
-                ))
-                .await?;
-                if let Some(step) = self.written(write, value) {
-                    return Ok(step);
-                }
-            } else if !array_write::delete(host, budget, heap, self.object, target)? {
-                return Ok(TYPE_ERROR);
+            let pending = pin!(array_write::begin(
+                host,
+                budget,
+                heap,
+                self.object,
+                target,
+                action
+            ))
+            .await?;
+            if let Some(step) = pending {
+                return Ok(step.map_resume(|r| Resume(Phase::Write(self, r))));
             }
         }
-    }
-
-    const fn written(self, write: Set, value: Value) -> Option<Step> {
-        write.step(self.object, value, Resume(Phase::Setter(self)))
     }
 }
 
@@ -219,11 +221,11 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    let Some(object) = pin!(to_object::to_object(host, budget, heap, call.receiver)).await? else {
+    let Some(mut receiver) = Receiver::new(call.receiver) else {
         return Ok(TYPE_ERROR);
     };
-    let step = pin!(array_length::begin(host, budget, heap, object)).await?;
-    pin!(edit(host, budget, heap, object, method, call.args, step)).await
+    let step = pin!(array_length::of(host, budget, heap, &mut receiver)).await?;
+    pin!(edit(host, budget, heap, receiver, method, call.args, step)).await
 }
 
 pub async fn resume<H>(
@@ -243,12 +245,26 @@ where
         Err(reason) => return Ok(Step::Complete(BuiltinStep::Throw(reason))),
     };
     match resume.0 {
-        Phase::Length(method, object, state) => {
+        Phase::Length(method, receiver, state) => {
             let step = pin!(array_length::resume(host, budget, heap, state, Ok(value))).await?;
-            pin!(edit(host, budget, heap, object, method, call.args, step)).await
+            pin!(edit(host, budget, heap, receiver, method, call.args, step)).await
         }
-        Phase::Getter(state) => pin!(state.apply(host, budget, heap, call.args, Some(value))).await,
-        Phase::Setter(state) => pin!(state.apply(host, budget, heap, call.args, None)).await,
+        Phase::First(state, next) => {
+            pin!(state.apply(host, budget, heap, call.args, Some((next, value)))).await
+        }
+        Phase::Move(state, next) => {
+            let pending = pin!(next.resume(host, budget, heap, value)).await?;
+            if let Some(step) = pending {
+                return Ok(step.map_resume(|r| Resume(Phase::Move(state, r))));
+            }
+            pin!(state.apply(host, budget, heap, call.args, None)).await
+        }
+        Phase::Write(state, next) => {
+            if !next.accepted(value)? {
+                return Ok(TYPE_ERROR);
+            }
+            pin!(state.apply(host, budget, heap, call.args, None)).await
+        }
     }
 }
 
@@ -256,7 +272,7 @@ async fn edit<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    object: ObjectId,
+    receiver: Receiver,
     method: Method,
     args: &[Value],
     step: array_length::Step,
@@ -267,11 +283,74 @@ where
     let length = match step {
         array_length::Step::Length(length) => length,
         array_length::Step::Invoke(next) => {
-            return Ok(next.map_resume(|state| Resume(Phase::Length(method, object, state))));
+            return Ok(next.map_resume(|state| Resume(Phase::Length(method, receiver, state))));
         }
     };
-    let Some(edit) = Edit::new(object, method, length, args.len()) else {
+    let source = receiver.value();
+    if let Value::Object(object) = source {
+        let Some(edit) = Edit::new(object, method, length, args.len()) else {
+            return Ok(TYPE_ERROR);
+        };
+        return pin!(edit.apply(host, budget, heap, args, None)).await;
+    }
+    pin!(private(host, budget, heap, source, method, length, args)).await
+}
+
+/// A still-private box only escapes through a guest invocation.
+/// Run its ordinary mutations in a batch which drops on all other exits.
+async fn private<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    source: Value,
+    method: Method,
+    length: Length,
+    args: &[Value],
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let text = matches!(source, Value::String(_));
+    if text && (args.is_empty() || matches!(method, Method::Pop | Method::Shift)) {
         return Ok(TYPE_ERROR);
+    }
+    let old = length.get();
+    let writes = match method {
+        Method::Pop => 0,
+        Method::Shift => old.saturating_sub(1),
+        Method::Push | Method::Unshift => {
+            let Some(new) = old.checked_add(args.len()).and_then(Length::new) else {
+                return Ok(TYPE_ERROR);
+            };
+            if method == Method::Push || args.is_empty() || old == 0 {
+                args.len()
+            } else if text {
+                // Only moves beyond the immutable indices can succeed.
+                // Their inherited setters may see all preceding writes.
+                old.min(args.len())
+            } else {
+                new.get()
+            }
+        }
     };
-    pin!(edit.apply(host, budget, heap, args, None)).await
+    // One box, one key and descriptor per write, and room for
+    // length or the key of a pending intercepted read. A decimal
+    // index up to 2^53 - 1 takes at most 16 UTF-16 code units.
+    let names = writes.checked_add(1).ok_or(Fault::Overflow)?;
+    let slots = names
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(1))
+        .ok_or(Fault::Overflow)?;
+    let units = names.checked_mul(16).ok_or(Fault::Overflow)?;
+    pin!(heap.reserve(host, budget, slots, units)).await?;
+    let mut batch = heap.batch();
+    let object =
+        to_object::to_object_in(host, budget, &mut batch, source)?.ok_or(Fault::InvalidState)?;
+    let edit = Edit::new(object, method, length, args.len()).ok_or(Fault::InvalidState)?;
+    let step = pin!(edit.apply(host, budget, &mut batch, args, None)).await?;
+    budget.check(host)?;
+    if !matches!(step, Step::Complete(_)) {
+        batch.commit();
+    }
+    Ok(step)
 }
