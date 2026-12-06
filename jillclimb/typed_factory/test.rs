@@ -62,6 +62,32 @@ fn buffer_coercion_order() {
     );
 }
 
+/// For an aligned offset, typed construction converts the supplied length
+/// before checking buffer bounds. `DataView` construction checks bounds first.
+#[test]
+fn aligned_offsets_preserve_conversion_order() {
+    check(
+        "const b=new ArrayBuffer(0), d=new DataView(b), marker={};
+        const arg={valueOf(){throw marker}};
+        function observe(f){
+            try{f()}catch(e){
+                if(e===marker)return 'm';
+                if(e instanceof RangeError)return 'r';
+                throw e;
+            }
+            return '-';
+        }
+        function at(i){
+            return observe(()=>new Uint8Array(b,i,arg))
+                 + observe(()=>new Uint16Array(b,i,arg))
+                 + observe(()=>new DataView(b,i,arg))
+                 + observe(()=>d.setUint8(i,arg));
+        }
+        at(-0.75)==='mmmm' && at(1)==='mrrm' && at(2)==='mmrm'
+            && at(2**53-1)==='mrrm' && at(2**53)==='rrrr'",
+    );
+}
+
 /// Typed construction ignores public properties and clones raw bytes,
 /// while from must observe the source's iterator getter.
 #[test]
