@@ -82,7 +82,8 @@ impl<H: JobHost> Jobs<H> {
         self.slots = replacement;
         self.free = free;
         memory.keep();
-        Ok(())
+        // Dropping the old host buffer can request cancellation.
+        budget.check(host)
     }
 
     /// `PerformPromiseThen`. Non-callable guest handlers are represented by None.

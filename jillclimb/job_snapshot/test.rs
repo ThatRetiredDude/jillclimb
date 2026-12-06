@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use std::future::pending;
 use std::io;
 use std::pin::pin;
+use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
@@ -28,7 +29,7 @@ const CTOR: ObjectId = ObjectId::new(5);
 
 #[derive(Default)]
 struct Store {
-    mode: Cell<Mode>,
+    mode: Rc<Cell<Mode>>,
     cancel: Cell<bool>,
 }
 
@@ -36,7 +37,7 @@ impl Host for Store {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancel.get()
+        self.cancel.get() || matches!(self.mode.get(), Mode::Cancelled)
     }
 }
 
@@ -54,16 +55,23 @@ impl HeapHost for Store {
 }
 
 impl JobHost for Store {
-    type JobBuffer = Vec<JobSlot>;
+    type JobBuffer = Buffer;
 
-    async fn job_buffer(&self, n: usize) -> io::Result<Vec<JobSlot>> {
+    async fn job_buffer(&self, n: usize) -> io::Result<Buffer> {
         let slots = match self.mode.get() {
-            Mode::Exact => n,
             Mode::Short => n - 1,
             Mode::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
             Mode::Pending => pending().await,
+            _ => n,
         };
-        Local.job_buffer(slots).await.map_err(io::Error::other)
+        Ok(Buffer {
+            slots: Local
+                .job_buffer(slots + 1)
+                .await
+                .map_err(io::Error::other)?,
+            mode: Rc::clone(&self.mode),
+            checked: false,
+        })
     }
 }
 
@@ -74,6 +82,45 @@ enum Mode {
     Short,
     Refuse,
     Pending,
+    ShortRead,
+    LongWrite,
+    CancelOnDrop,
+    Cancelled,
+}
+
+struct Buffer {
+    slots: Vec<JobSlot>,
+    mode: Rc<Cell<Mode>>,
+    checked: bool,
+}
+
+impl AsRef<[JobSlot]> for Buffer {
+    fn as_ref(&self) -> &[JobSlot] {
+        let mut len = self.slots.len() - 1;
+        if self.checked && matches!(self.mode.get(), Mode::ShortRead) {
+            len -= 1;
+        }
+        &self.slots[..len]
+    }
+}
+
+impl AsMut<[JobSlot]> for Buffer {
+    fn as_mut(&mut self) -> &mut [JobSlot] {
+        let mut len = self.slots.len() - 1;
+        if self.checked && matches!(self.mode.get(), Mode::LongWrite) {
+            len += 1;
+        }
+        self.checked = true;
+        &mut self.slots[..len]
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if matches!(self.mode.get(), Mode::CancelOnDrop) {
+            self.mode.set(Mode::Cancelled);
+        }
+    }
 }
 
 #[derive(Default, Clone, Debug, Eq, PartialEq)]
@@ -405,11 +452,11 @@ fn failed_and_cancelled_restore() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Store::default();
         let (checkpoint, tape) = Instance::example(&host, &policy).write(&host);
-        for mode in [Mode::Refuse, Mode::Short, Mode::Pending] {
+        for mode in [Mode::Refuse, Mode::Short, Mode::LongWrite, Mode::Pending] {
             host.mode.set(mode);
             let result = Instance::restore(&host, tape.clone(), &checkpoint, &policy);
             match mode {
-                Mode::Short => {
+                Mode::Short | Mode::LongWrite => {
                     assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))))
                 }
                 Mode::Refuse => assert!(
@@ -419,12 +466,82 @@ fn failed_and_cancelled_restore() {
                     result,
                     Err(SnapshotError::Fault(Fault::Cancelled))
                 )),
-                Mode::Exact => unreachable!(),
+                _ => unreachable!(),
             }
             host.cancel.set(false);
         }
         host.mode.set(Mode::Exact);
         Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
+    }
+}
+
+/// Changes to views after admission cannot shrink retained capacity, lose
+/// a ready or dormant job, or publish uncharged slots during replacement.
+#[test]
+fn changed_views_preserve_queue_and_charges() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut instance = Instance::example(&host, &policy);
+        let (checkpoint, tape) = instance.write(&host);
+        let mut control = Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
+        let capacity = instance.jobs.capacity();
+        for mode in [Mode::ShortRead, Mode::LongWrite] {
+            host.mode.set(mode);
+            assert_eq!(instance.jobs.capacity(), capacity);
+            let job = if matches!(mode, Mode::ShortRead) {
+                instance.jobs.peek()
+            } else {
+                instance.jobs.pop(&host, &mut instance.budget)
+            };
+            assert!(matches!(job, Err(Fault::Capacity)));
+            assert!(matches!(
+                ready(instance.jobs.reserve(&host, &mut instance.budget)),
+                Err(Fault::Capacity)
+            ));
+            for resource in [
+                Resource::Jobs,
+                Resource::MemoryBytes,
+                Resource::HostOperations,
+            ] {
+                assert_eq!(
+                    instance.budget.used(resource),
+                    control.budget.used(resource)
+                );
+            }
+        }
+        host.mode.set(Mode::Exact);
+        ready(instance.jobs.reserve(&host, &mut instance.budget)).unwrap();
+        assert_eq!(instance.settle(&host), control.settle(&host));
+    }
+}
+
+/// Cancellation triggered by retiring the old buffer stops growth before
+/// returning to guest code. Only the live replacement stays charged.
+#[test]
+fn cancellation_during_job_buffer_retirement() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut instance = Instance::example(&host, &policy);
+        let previous = instance.jobs.capacity();
+        let memory = instance.budget.used(Resource::MemoryBytes);
+        host.mode.set(Mode::CancelOnDrop);
+        assert!(matches!(
+            ready(instance.jobs.reserve(&host, &mut instance.budget)),
+            Err(Fault::Cancelled)
+        ));
+        assert_eq!(instance.budget.used(Resource::HostOperations), 0);
+        assert_eq!(instance.budget.used(Resource::Jobs), 2);
+        let added = instance.jobs.capacity() - previous;
+        assert!(added > 0);
+        assert_eq!(
+            instance.budget.used(Resource::MemoryBytes),
+            memory + added * size_of::<JobSlot>()
+        );
+        host.mode.set(Mode::Exact);
+        assert!(matches!(
+            instance.jobs.pop(&host, &mut instance.budget),
+            Err(Fault::Cancelled)
+        ));
     }
 }
 
