@@ -2,7 +2,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::future::{pending, ready};
+use std::cell::Cell;
+use std::future::{pending, poll_fn, ready};
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
@@ -134,4 +135,45 @@ fn wrap_result_slot() {
         assert_eq!(pin!(future).poll(&mut context), Poll::Ready(()));
     }
     assert!(matches!(output, Err(13)));
+}
+
+/// A work request is converted once, after its final poll. The
+/// requested register count survives an intervening suspension.
+#[test]
+fn resumed_work_slot() {
+    let converted = Cell::new(false);
+    let mut output = Err(12u16);
+    let mut waiting = true;
+    {
+        let request = poll_fn(|_| {
+            if waiting {
+                waiting = false;
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(WorkStep::Prepare {
+                slots: 17,
+                resume: 5u8,
+            }))
+        });
+        let mut context = Context::from_waker(Waker::noop());
+        let mut future = pin!(call::map_into(
+            request,
+            |step| {
+                assert!(!converted.replace(true));
+                step.map_resume(Some)
+            },
+            &mut output
+        ));
+        assert_eq!(future.as_mut().poll(&mut context), Poll::Pending);
+        assert!(!converted.get());
+        assert_eq!(future.poll(&mut context), Poll::Ready(()));
+    }
+    assert!(converted.get());
+    assert!(matches!(
+        output,
+        Ok(WorkStep::Prepare {
+            slots: 17,
+            resume: Some(5)
+        })
+    ));
 }

@@ -198,16 +198,33 @@ impl core::error::Error for ErrorKind {}
 
 /// Write a mapped continuation into the caller's result slot. Returning
 /// unit from the poll avoids a separate temporary for each dispatch arm.
-pub async fn wrap<R, T, E>(
+pub fn wrap<R, T, E>(
     step: impl Future<Output = Result<CallStep<R>, E>>,
     convert: impl FnOnce(R) -> T,
     output: &mut Result<CallStep<T>, E>,
-) where
+) -> impl Future<Output = ()>
+where
     R: Copy,
     T: Copy,
 {
-    *output = match step.await {
-        Ok(step) => Ok(step.map_resume(convert)),
+    map_into(step, |step| step.map_resume(convert), output)
+}
+
+/// Poll a call or work request without retaining space for a widened
+/// continuation at each level of the native call stack.
+pub async fn map_into<S, T, E>(
+    step: impl Future<Output = Result<S, E>>,
+    convert: impl FnOnce(S) -> T,
+    output: &mut Result<T, E>,
+) {
+    finish(step.await, convert, output);
+}
+
+// In unoptimized builds the larger result temporary is needed only
+// after the child's poll frame has returned.
+fn finish<S, T, E>(result: Result<S, E>, convert: impl FnOnce(S) -> T, output: &mut Result<T, E>) {
+    *output = match result {
+        Ok(value) => Ok(convert(value)),
         Err(error) => Err(error),
     };
 }

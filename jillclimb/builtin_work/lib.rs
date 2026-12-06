@@ -22,7 +22,7 @@ use view_access::Views;
 // avoids a separate WorkStep temporary per arm in unoptimized builds.
 macro_rules! invoke {
     ($output:expr, $family:expr, $handler:expr) => {
-        pin!(wrap(
+        pin!(call::map_into(
             pin!($handler),
             |step| step.map_resume($family),
             &mut $output
@@ -214,7 +214,7 @@ impl RegExpResume {
             | RegExpMethod::ToString
             | RegExpMethod::Compile => *output = Err(Fault::InvalidState),
             RegExpMethod::MatchAll | RegExpMethod::Search | RegExpMethod::Next => {
-                pin!(wrap(
+                pin!(call::map_into(
                     pin!(regexp_protocol::begin(
                         host,
                         budget,
@@ -268,7 +268,7 @@ impl RegExpResume {
                 )
             ),
             Self::Protocol(next) => {
-                pin!(wrap(
+                pin!(call::map_into(
                     pin!(regexp_protocol::resume(
                         host,
                         budget,
@@ -473,7 +473,7 @@ where
         Method::From(method) => {
             let mut factory =
                 array_from::Factory::new(host, budget, heap, call, context.constructor_check());
-            pin!(wrap(
+            pin!(call::map_into(
                 pin!(factory.begin(method)),
                 factory_result,
                 &mut output
@@ -538,7 +538,7 @@ where
                 heap,
                 integers: context.integers,
             };
-            pin!(wrap(
+            pin!(call::map_into(
                 pin!(temporal_compare::resume(
                     &mut cx, call, registers, next, result
                 )),
@@ -598,7 +598,7 @@ where
         Resume::From(next) => {
             let mut factory =
                 array_from::Factory::new(host, budget, heap, call, context.constructor_check());
-            pin!(wrap(
+            pin!(call::map_into(
                 pin!(factory.resume(next, result)),
                 factory_result,
                 &mut output
@@ -647,17 +647,6 @@ fn factory_result(step: CallStep<array_from::Resume>) -> WorkStep<Resume> {
 
 fn protocol(step: CallStep<regexp_protocol::Resume>) -> WorkStep<Resume> {
     WorkStep::Run(step.map_resume(|next| Resume::RegExp(RegExpResume::Protocol(next))))
-}
-
-async fn wrap<S, E>(
-    handler: impl Future<Output = Result<S, E>>,
-    map: impl FnOnce(S) -> WorkStep<Resume>,
-    output: &mut Result<WorkStep<Resume>, E>,
-) {
-    *output = match handler.await {
-        Ok(step) => Ok(map(step)),
-        Err(error) => Err(error),
-    };
 }
 
 fn compare_result(step: CallStep<temporal_compare::Resume>) -> WorkStep<Resume> {
