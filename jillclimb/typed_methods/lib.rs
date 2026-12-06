@@ -165,24 +165,13 @@ fn equal<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    let (bits, negative) = match actual {
-        Numeric::Number(n) => {
-            let n = Value::Number(n);
-            return Ok(if includes {
-                n.same_value_zero(wanted)
-            } else {
-                n == wanted
-            });
-        }
-        Numeric::BigInt64(n) => (n.cast_unsigned(), n < 0),
-        Numeric::BigUint64(n) => (n, false),
-    };
-    let Value::BigInt(id) = wanted else {
-        return Ok(false);
-    };
-    let integer = state.integers.get(id)?;
-    // There is no coercion or modular narrowing of the comparison operand.
-    Ok(integer.negative() == negative
-        && integer.limbs().len() <= 2
-        && state.integers.bits64(id)? == bits)
+    if let Numeric::Number(n) = actual {
+        let n = Value::Number(n);
+        return Ok(if includes {
+            n.same_value_zero(wanted)
+        } else {
+            n == wanted
+        });
+    }
+    state.same_value(actual, wanted)
 }

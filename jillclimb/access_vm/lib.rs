@@ -354,10 +354,11 @@ impl Reference {
             Selection::Proxy(owner) => return self.intercept(heap, owner, name),
             Selection::Indexed(owner, index) => {
                 if index == Index::Invalid
-                    && self.receiver == Value::Object(owner)
-                    && matches!(self.action, Action::Set { .. } | Action::SetFrom { .. })
+                    && let Action::Set { strict, .. } | Action::SetFrom { strict, .. } = self.action
+                    && (strict || self.receiver == Value::Object(owner))
                 {
-                    // Direct typed writes convert the value even for invalid indices.
+                    // Direct writes on mutable buffers coerce the value. On
+                    // immutable buffers even inherited strict writes throw.
                     return self.intercept(heap, owner, name);
                 }
                 return Ok(Decision::Step(self.indexed(heap, owner, index)?));

@@ -71,6 +71,14 @@ impl Reference {
         else {
             return Err(Fault::InvalidState);
         };
+        if views.is_immutable(self.object)? {
+            let done = if matches!(self.action, Action::Set { strict: false, .. }) {
+                BuiltinStep::Return(assigned)
+            } else {
+                BuiltinStep::Error(ErrorKind::Type)
+            };
+            return Ok(CallStep::Complete(done));
+        }
         if matches!(self.action, Action::Define(_)) && !views.has(self.object, index)? {
             return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
         }

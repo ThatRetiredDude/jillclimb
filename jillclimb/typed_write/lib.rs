@@ -116,6 +116,9 @@ impl<'a> Update<'a> {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
+        if self.target.backing.shape.is_immutable() {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
         if self.count == 0 {
             return Ok(self.result);
         }

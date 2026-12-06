@@ -15,10 +15,9 @@ use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, ObjectMethod as O, ReflectMethod as R};
 use policy::{Fault, Resource};
 use primitive::Hint;
-use property::Change;
 use typed_index::Index;
 use value::{ObjectId, PropertyKey, Value};
-use view_access::Views;
+use view_access::{Definition, Views};
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 
@@ -253,26 +252,21 @@ impl Target {
             }
             Read::Complete(desc) => desc,
         };
-        let accepted = views.can_define(self.object, index, desc)?;
-        if !accepted {
-            return Ok(self.mutation(false));
+        match views.prepare_define(self.object, index, desc)? {
+            Definition::Reject => Ok(self.mutation(false)),
+            Definition::Unchanged => Ok(self.mutation(true)),
+            Definition::Write(value) => {
+                let step = pin!(view_reference::assign(
+                    views,
+                    self.object,
+                    index,
+                    value,
+                    self.success()
+                ))
+                .await?;
+                Ok(step.map_resume(|next| Resume(Phase::Write(next))))
+            }
         }
-        let result = self.success();
-        if let Change::Data {
-            value: Some(value), ..
-        } = desc.change
-        {
-            let step = pin!(view_reference::assign(
-                views,
-                self.object,
-                index,
-                value,
-                result
-            ))
-            .await?;
-            return Ok(step.map_resume(|next| Resume(Phase::Write(next))));
-        }
-        Ok(Complete(Return(result)))
     }
 
     const fn success(self) -> Value {
@@ -305,6 +299,9 @@ impl Target {
         let source = Value::Object(self.object);
         let receiver = call.args.get(3).copied().unwrap_or(source);
         let mut target = self.object;
+        if views.is_immutable(target)? {
+            return Ok(Complete(Return(Value::Boolean(false))));
+        }
         if !receiver.same_value(source) {
             // Only a write to the same object converts a missing element.
             if !views.has(target, index)? {
@@ -319,7 +316,7 @@ impl Target {
                 };
                 return pin!(set_data(views, other, i, value)).await;
             }
-            if !views.has(other, index)? {
+            if views.is_immutable(other)? || !views.has(other, index)? {
                 return Ok(Complete(Return(Value::Boolean(false))));
             }
             target = other;

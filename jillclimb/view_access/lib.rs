@@ -13,7 +13,7 @@ use call::ErrorKind;
 use heap::{Heap, HeapHost, ObjectKind};
 use length::Length;
 use policy::{Budget, Fault, Resource};
-use property::{Change, Descriptor, Partial};
+use property::{Change, Descriptor, Kind, Partial};
 use typed_array::TypedArray;
 use typed_index::Index;
 use value::{ObjectId, Value};
@@ -108,8 +108,11 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         Ok(self.indexed(object)?.range(index).is_some())
     }
 
-    /// A missing element still masks the prototype chain. Present elements
-    /// have the descriptor produced by `property::Descriptor::data`.
+    pub fn is_immutable(&self, object: ObjectId) -> Result<bool, Fault<H::Error>> {
+        Ok(self.indexed(object)?.backing.shape.is_immutable())
+    }
+
+    /// A missing element still masks the prototype chain.
     pub async fn get(
         &mut self,
         object: ObjectId,
@@ -134,6 +137,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         let Some(numeric) = self.read(object, index)? else {
             return Ok(Value::Undefined);
         };
+        let writable = !self.is_immutable(object)?;
         pin!(self.heap.reserve(
             host,
             self.budget,
@@ -147,7 +151,11 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
                 host,
                 budget,
                 &mut batch,
-                Descriptor::data(value),
+                Descriptor {
+                    configurable: writable,
+                    enumerable: true,
+                    kind: Kind::Data { value, writable },
+                },
             )?;
             budget.check(host)?;
             Ok(Value::Object(desc))
@@ -198,6 +206,9 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
     ) -> Result<(), Failure<H::Error>> {
         self.budget.charge(self.host, Resource::Fuel, 1)?;
         let indexed = self.indexed(object)?;
+        if indexed.backing.shape.is_immutable() {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
         let element = indexed.view.element();
         let numeric = self.numeric(element, value)?;
         let Some(range) = indexed.range(index) else {
@@ -220,37 +231,76 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         index: Index,
         desc: Partial,
     ) -> Result<bool, Failure<H::Error>> {
-        if !self.can_define(object, index, desc)? {
-            return Ok(false);
+        match self.prepare_define(object, index, desc)? {
+            Definition::Reject => Ok(false),
+            Definition::Unchanged => Ok(true),
+            Definition::Write(value) => {
+                self.set(object, index, value)?;
+                Ok(true)
+            }
         }
-        if let Change::Data {
-            value: Some(value), ..
-        } = desc.change
-        {
-            self.set(object, index, value)?;
-        }
-        Ok(true)
     }
 
-    /// Check the complete descriptor before suspending for value conversion.
-    /// An accepted write still needs a fresh buffer witness after that call.
-    pub fn can_define(
+    /// Indexed elements cannot change attributes. Immutable elements
+    /// accept a value only when it is already `SameValue`, without coercion.
+    pub fn prepare_define(
         &mut self,
         object: ObjectId,
         index: Index,
         desc: Partial,
-    ) -> Result<bool, Fault<H::Error>> {
-        Ok(self.has(object, index)?
-            && desc.configurable != Some(false)
-            && desc.enumerable != Some(false)
-            && !matches!(
-                desc.change,
-                Change::Accessor { .. }
-                    | Change::Data {
-                        writable: Some(false),
-                        ..
-                    }
-            ))
+    ) -> Result<Definition, Fault<H::Error>> {
+        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        let indexed = self.indexed(object)?;
+        if indexed.range(index).is_none() {
+            return Ok(Definition::Reject);
+        }
+        let writable = !indexed.backing.shape.is_immutable();
+        if desc.configurable.is_some_and(|flag| flag != writable) || desc.enumerable == Some(false)
+        {
+            return Ok(Definition::Reject);
+        }
+        let value = match desc.change {
+            Change::Generic => None,
+            Change::Accessor { .. } => return Ok(Definition::Reject),
+            Change::Data {
+                value,
+                writable: flag,
+            } => {
+                if flag.is_some_and(|flag| flag != writable) {
+                    return Ok(Definition::Reject);
+                }
+                value
+            }
+        };
+        let Some(value) = value else {
+            return Ok(Definition::Unchanged);
+        };
+        if writable {
+            return Ok(Definition::Write(value));
+        }
+        let current = self.read(object, index)?.ok_or(Fault::InvalidState)?;
+        if self.same_value(current, value)? {
+            Ok(Definition::Unchanged)
+        } else {
+            Ok(Definition::Reject)
+        }
+    }
+
+    /// Compare an element without interning a new integer or narrowing
+    /// the comparison operand modulo the element width.
+    pub fn same_value(&self, actual: Numeric, wanted: Value) -> Result<bool, Fault<H::Error>> {
+        let (bits, negative) = match actual {
+            Numeric::Number(n) => return Ok(Value::Number(n).same_value(wanted)),
+            Numeric::BigInt64(n) => (n.cast_unsigned(), n < 0),
+            Numeric::BigUint64(n) => (n, false),
+        };
+        let Value::BigInt(id) = wanted else {
+            return Ok(false);
+        };
+        let integer = self.integers.get(id)?;
+        Ok(integer.negative() == negative
+            && integer.limbs().len() <= 2
+            && self.integers.bits64(id)? == bits)
     }
 
     pub fn numeric(
@@ -281,6 +331,13 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
             .await?;
         Ok(Value::BigInt(id))
     }
+}
+
+/// Only a writable element can require further numeric coercion.
+pub enum Definition {
+    Reject,
+    Unchanged,
+    Write(Value),
 }
 
 /// A local view of a buffer, valid until a resize, transfer or guest call.

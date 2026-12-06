@@ -207,3 +207,58 @@ fn bigint_aliases() {
         );
     });
 }
+
+/// Immutable definitions require exact `SameValue`, including the sign
+/// of zero. The signed and unsigned views agree only on their bits.
+#[test]
+fn immutable_descriptors() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        check(&policy, |mut state, b| {
+            let float = object(&mut state, b, ElementType::Float64, None);
+            let index = Index::At(0);
+            state.set(float, index, Value::Number(-0.0)).unwrap();
+            let src = state.indexed(float).unwrap().backing;
+            let shape = Buffer::immutable(16).unwrap();
+            let backing = ready(state.buffers.prepare(&Local, state.budget, shape))
+                .unwrap()
+                .commit_transfer(src.id, typed_array::Transfer::Immutable)
+                .unwrap();
+            let buffer = state
+                .heap
+                .create_object(&Local, state.budget, ObjectKind::ArrayBuffer(backing), None)
+                .unwrap();
+            let id = object(&mut state, buffer, ElementType::Float64, None);
+            let same = Partial::value(Value::Number(-0.0));
+            assert!(state.define(id, index, same).unwrap());
+            for invalid in [
+                Partial {
+                    configurable: Some(true),
+                    ..same
+                },
+                Partial {
+                    enumerable: Some(false),
+                    ..same
+                },
+                Partial::value(Value::Number(0.0)),
+                Partial::value(Value::Object(b)),
+            ] {
+                assert!(!state.define(id, index, invalid).unwrap());
+            }
+            let signed = object(&mut state, buffer, ElementType::BigInt64, None);
+            let unsigned = object(&mut state, buffer, ElementType::BigUint64, None);
+            let value = ready(state.get(signed, index)).unwrap().unwrap();
+            let before = state.budget.used(Resource::MemoryBytes);
+            assert!(state.define(signed, index, Partial::value(value)).unwrap());
+            assert!(
+                !state
+                    .define(unsigned, index, Partial::value(value))
+                    .unwrap()
+            );
+            assert_eq!(state.budget.used(Resource::MemoryBytes), before);
+            assert!(matches!(
+                state.set(id, index, Value::Null),
+                Err(Failure::Guest(ErrorKind::Type))
+            ));
+        });
+    }
+}

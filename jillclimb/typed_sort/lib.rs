@@ -200,7 +200,9 @@ where
     }
     let indexed = state.indexed(object)?;
     let shape = indexed.backing.shape;
-    if indexed.view.bounds(shape).is_err() {
+    if (method == TypedArrayMethod::Sort && shape.is_immutable())
+        || indexed.view.bounds(shape).is_err()
+    {
         return Ok(TYPE);
     }
     let length = indexed.view.length(shape);

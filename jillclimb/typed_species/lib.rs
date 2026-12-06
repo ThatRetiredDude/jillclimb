@@ -64,7 +64,11 @@ impl Resume {
                 let Some(length) = views.length(id)? else {
                     return Ok(TYPE_ERROR);
                 };
-                if length.get() < minimum {
+                // Length-based factories request a writable destination,
+                // even for zero elements. Subarray only needs read access.
+                if let Some(minimum) = minimum
+                    && (length.get() < minimum.get() || views.is_immutable(id)?)
+                {
                     return Ok(TYPE_ERROR);
                 }
                 if let Some(element) = exemplar
@@ -82,7 +86,7 @@ impl Resume {
 enum Phase {
     Selecting(Plan, species_constructor::Resume),
     Created {
-        minimum: usize,
+        minimum: Option<Length>,
         exemplar: Option<ElementType>,
     },
 }
@@ -108,7 +112,7 @@ impl Plan {
         };
         let (args, minimum) = match self.request {
             Request::Length(length) => {
-                (Arguments::One(Value::Number(length.number())), length.get())
+                (Arguments::One(Value::Number(length.number())), Some(length))
             }
             Request::Subarray {
                 byte_offset,
@@ -120,7 +124,7 @@ impl Plan {
                     Some(n) => Arguments::Three([buffer, offset, Value::Number(n.number())]),
                     None => Arguments::Two([buffer, offset]),
                 };
-                (args, 0)
+                (args, None)
             }
         };
         // The intrinsic's own prototype is fixed. Its arguments are
@@ -193,13 +197,13 @@ where
     views.budget.charge(views.host, Resource::Fuel, 1)?;
     views.heap.check_value(Value::Object(callee))?;
     let args = Arguments::One(Value::Number(length.number()));
-    Ok(forward(callee, args, length.get(), None))
+    Ok(forward(callee, args, Some(length), None))
 }
 
 const fn forward(
     callee: ObjectId,
     args: Arguments,
-    minimum: usize,
+    minimum: Option<Length>,
     exemplar: Option<ElementType>,
 ) -> CallStep<Resume> {
     CallStep::Forward {

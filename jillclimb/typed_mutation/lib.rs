@@ -58,8 +58,11 @@ impl Method {
         {
             return Ok(TYPE);
         }
+        if views.is_immutable(object)? {
+            return Ok(TYPE);
+        }
         let (operand, value) = if matches!(self, Self::Set) {
-            // Only the brand check precedes the offset conversion.
+            // On mutable storage offset conversion precedes bounds checks.
             (Operand::Offset, call.arg(1))
         } else {
             let Some(length) = views.length(object)? else {
