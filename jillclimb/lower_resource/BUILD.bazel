@@ -21,3 +21,14 @@ host_test(
         "//jillclimb",
     ],
 )
+
+host_test(
+    name = "async_test",
+    size = "small",
+    src = "async_test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+        "//jillclimb/bytecode",
+    ],
+)
