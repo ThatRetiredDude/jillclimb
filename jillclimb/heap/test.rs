@@ -2375,6 +2375,82 @@ fn reject_mapped_batch_pair() {
     ));
 }
 
+/// Dropping a prepared update rolls back the new records. Publishing
+/// moves the rollback point and protects those records until batch drop.
+#[test]
+fn prepared_kind() {
+    for publish in [false, true] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&Policy::default());
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 3, 0)).unwrap();
+        let owner = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let mut batch = heap.batch();
+        let value = batch
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        {
+            let final_write = batch
+                .prepare_kind(&host, &mut budget, owner, ObjectKind::Error)
+                .unwrap();
+            if publish {
+                final_write();
+            }
+        }
+        if publish {
+            assert_eq!(
+                batch.set_kind(value, ObjectKind::Error),
+                Err(Fault::InvalidState)
+            );
+        }
+        let stray = batch
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        drop(batch);
+        assert_eq!(heap.kind(stray), Err(Fault::InvalidState));
+        if publish {
+            assert_eq!(heap.kind(owner), Ok(ObjectKind::Error));
+            assert_eq!(heap.kind(value), Ok(ObjectKind::Ordinary));
+        } else {
+            assert_eq!(heap.kind(owner), Ok(ObjectKind::Ordinary));
+            assert_eq!(heap.kind(value), Err(Fault::InvalidState));
+        }
+    }
+}
+
+/// Preparation retains an enclosing batch's write floor and rechecks
+/// cancellation after acquiring the final mutable storage view.
+#[test]
+fn interrupted_preparation() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+    let owner = heap
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let mut batch = heap.batch();
+    let value = batch
+        .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    assert!(matches!(
+        batch
+            .batch()
+            .prepare_kind(&host, &mut budget, owner, ObjectKind::Error),
+        Err(Fault::InvalidState)
+    ));
+    host.cancel_on_write.set(true);
+    assert!(matches!(
+        batch.prepare_kind(&host, &mut budget, owner, ObjectKind::Error),
+        Err(Fault::Cancelled)
+    ));
+    drop(batch);
+    assert_eq!(heap.kind(owner), Ok(ObjectKind::Ordinary));
+    assert_eq!(heap.kind(value), Err(Fault::InvalidState));
+}
+
 /// Making an index non-writable detaches after the last write. An absent
 /// value preserves the live parameter rather than the original argument.
 #[test]

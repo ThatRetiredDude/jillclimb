@@ -216,7 +216,11 @@ impl<H: HeapHost> Heap<H> {
     }
 
     fn writable(&self, index: usize) -> Result<(), Fault<H::Error>> {
-        if index < self.floor.unwrap_or(0) || index >= self.cursor.slots {
+        self.writable_from(index, self.floor)
+    }
+
+    fn writable_from(&self, index: usize, floor: Option<usize>) -> Result<(), Fault<H::Error>> {
+        if index < floor.unwrap_or(0) || index >= self.cursor.slots {
             return Err(Fault::InvalidState);
         }
         Ok(())
@@ -2574,14 +2578,47 @@ impl<'a, H: HeapHost> Batch<'a, H> {
     /// Publish together with a trusted internal-slot transition such as
     /// advancing the iterator that produced the newly allocated result.
     pub fn commit_kind(
-        self,
+        mut self,
         host: &H,
         budget: &mut Budget,
         id: ObjectId,
         kind: ObjectKind,
     ) -> Result<(), Fault<H::Error>> {
+        let publish = self.prepare_kind(host, budget, id, kind)?;
+        publish();
+        Ok(())
+    }
+
+    /// Finish all fallible checks for an internal-slot change. The
+    /// caller can stage this change in a second store's transaction and
+    /// publish it infallibly once that transaction commits. Dropping the
+    /// returned closure leaves both the slot and rollback point untouched.
+    /// The second store must check cancellation at its commit point.
+    /// Invoke the closure immediately afterward without another suspension.
+    pub fn prepare_kind<'slot>(
+        &'slot mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+        kind: ObjectKind,
+    ) -> Result<impl FnOnce() + use<'slot, H>, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
-        self.commit_transition(host, budget, id, |_| Ok(kind))
+        let index = offset(id.index())?;
+        self.heap.writable_from(index, self.floor)?;
+        let slots = self.heap.slots.as_mut().ok_or(Fault::Capacity)?.as_mut();
+        let slot = slots.get_mut(index).ok_or(Fault::Capacity)?;
+        let Entry::Object(object) = &mut slot.0 else {
+            return Err(Fault::InvalidState);
+        };
+        budget.check(host)?;
+        let end = self.heap.cursor;
+        let rollback = &mut self.cursor;
+        let floor = &mut self.heap.floor;
+        Ok(move || {
+            object.kind = kind;
+            *rollback = end;
+            *floor = Some(end.slots);
+        })
     }
 
     /// Publish the batch and an atomic transition of related state.
