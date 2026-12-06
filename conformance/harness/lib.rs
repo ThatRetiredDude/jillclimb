@@ -8,11 +8,16 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::time::SystemTime;
+
+const WORKERS: usize = 4;
+const SHARDS: usize = 4;
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 pub struct Suite {
     workers: Vec<Worker>,
+    shard: Option<Shard>,
     report: BufWriter<File>,
     baseline: Baseline,
     seen: BTreeSet<String>,
@@ -28,20 +33,25 @@ pub struct Suite {
 impl Suite {
     /// Start the binary from the test's declared Bazel runfiles.
     pub fn start() -> Result<Self> {
-        Self::workers(1)
+        Self::workers(1, None)
     }
 
-    fn workers(count: usize) -> Result<Self> {
+    fn workers(count: usize, shard: Option<Shard>) -> Result<Self> {
         let baseline = Baseline::parse(&fs::read_to_string(env::var("BASELINE")?)?)?;
         let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
         let mut report = BufWriter::new(File::create(Path::new(&dir).join("results.tsv"))?);
         writeln!(report, "case\tverdict\tobservation")?;
         let mut workers = Vec::with_capacity(count);
-        for lane in 1..=count {
-            workers.push(Worker::start(lane, count)?);
+        for lane in 0..count {
+            let (first, stride) = match shard {
+                Some(shard) => (1 + shard.index + SHARDS * lane, SHARDS * count),
+                None => (1 + lane, count),
+            };
+            workers.push(Worker::start(first, stride)?);
         }
         Ok(Self {
             workers,
+            shard,
             report,
             baseline,
             seen: BTreeSet::new(),
@@ -76,10 +86,7 @@ impl Suite {
         if !self.requested || (self.unsupported && passed) {
             return Err(format!("missing or unsupported evaluation for {id}").into());
         }
-        if !valid_id(id) || !self.seen.insert(id.to_owned()) {
-            return Err(format!("invalid or duplicate case {id:?}").into());
-        }
-        let (verdict, count) = match (passed, self.baseline.expects_failure(id)) {
+        let (verdict, count) = match (passed, self.expect(id)?) {
             (true, false) => ("PASS", &mut self.passed),
             (false, true) => ("XFAIL", &mut self.xfailed),
             (true, true) => ("XPASS", &mut self.xpassed),
@@ -96,6 +103,15 @@ impl Suite {
         Ok(())
     }
 
+    // Every shard verifies the entire inventory, including the part of
+    // the baseline consumed by its siblings. Only record emits verdicts.
+    fn expect(&mut self, id: &str) -> Result<bool> {
+        if !valid_id(id) || !self.seen.insert(id.to_owned()) {
+            return Err(format!("invalid or duplicate case {id:?}").into());
+        }
+        Ok(self.baseline.expects_failure(id))
+    }
+
     /// Require a clean shutdown, complete inventory and exact baseline match.
     pub fn finish(mut self) -> Result<()> {
         self.report.flush()?;
@@ -109,15 +125,26 @@ impl Suite {
         let name = env::var("SUITE")?;
         let count = self.seen.len();
         let digest = digest(&self.seen);
+        let expected = env::var("CASE_COUNT")?.parse::<usize>()?;
+        let recorded = self.passed + self.xfailed + self.xpassed + self.failed;
+        let (scope, assigned) = if let Some(Shard { index }) = self.shard {
+            let assigned = expected / SHARDS + usize::from(index < expected % SHARDS);
+            let scope = format!(
+                "shard {index}/{SHARDS}, inventory={count} ({digest}), assigned={assigned} recorded={recorded}"
+            );
+            (scope, assigned)
+        } else {
+            (format!("{count} cases ({digest}),"), expected)
+        };
         println!(
-            "{name}: {count} cases ({digest}), PASS={} XFAIL={} XPASS={} FAIL={} unsupported={}",
+            "{name}: {scope} PASS={} XFAIL={} XPASS={} FAIL={} unsupported={}",
             self.passed, self.xfailed, self.xpassed, self.failed, self.unsupported_count,
         );
-        if count == 0
-            || count != env::var("CASE_COUNT")?.parse::<usize>()?
-            || digest != env::var("CASE_DIGEST")?
-        {
+        if count == 0 || count != expected || digest != env::var("CASE_DIGEST")? {
             return Err("case inventory differs from BUILD.bazel".into());
+        }
+        if assigned == 0 || recorded != assigned {
+            return Err("incomplete report for assigned cases".into());
         }
         if let Some(stale) = self.baseline.exceptions.first() {
             return Err(format!("unknown case in baseline: {stale}").into());
@@ -140,13 +167,25 @@ impl Suite {
 pub struct Ordered {
     suite: Suite,
     pending: VecDeque<Pending>,
+    submitted: usize,
 }
 
 impl Ordered {
     pub fn start() -> Result<Self> {
+        Self::workers(None)
+    }
+
+    /// Fail closed if Bazel omits or alters the fixed shard configuration.
+    /// Each action walks the same inputs and executes every fourth request.
+    pub fn sharded() -> Result<Self> {
+        Self::workers(Some(Shard::required()?))
+    }
+
+    fn workers(shard: Option<Shard>) -> Result<Self> {
         Ok(Self {
-            suite: Suite::workers(4)?,
+            suite: Suite::workers(WORKERS, shard)?,
             pending: VecDeque::new(),
+            submitted: 0,
         })
     }
 
@@ -157,6 +196,14 @@ impl Ordered {
         id: String,
         expected: &str,
     ) -> Result<()> {
+        let ordinal = self.submitted;
+        self.submitted = ordinal.checked_add(1).ok_or("request ordinal overflow")?;
+        if let Some(shard) = self.suite.shard
+            && ordinal % SHARDS != shard.index
+        {
+            self.suite.expect(&id)?;
+            return Ok(());
+        }
         let lane = if self.pending.len() == self.suite.workers.len() {
             self.record_first()?
         } else {
@@ -188,6 +235,29 @@ impl Ordered {
             self.record_first()?;
         }
         self.suite.finish()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shard {
+    index: usize,
+}
+
+impl Shard {
+    fn required() -> Result<Self> {
+        let total = env::var("TEST_TOTAL_SHARDS")?;
+        let label = env::var("TEST_SHARD_INDEX")?;
+        let index: usize = label.parse()?;
+        if total != SHARDS.to_string() || index >= SHARDS || label != index.to_string() {
+            return Err("invalid Bazel shard configuration".into());
+        }
+        // Bazel requires a status file to acknowledge sharding support.
+        File::options()
+            .create(true)
+            .append(true)
+            .open(env::var_os("TEST_SHARD_STATUS_FILE").ok_or("missing shard status path")?)?
+            .set_modified(SystemTime::now())?;
+        Ok(Self { index })
     }
 }
 

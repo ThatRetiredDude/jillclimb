@@ -11,7 +11,11 @@ use std::time::{Duration, Instant};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
-    assert_eq!(args.next().as_deref(), Some("--conformance"));
+    match args.next().as_deref() {
+        Some("--probe-shard") => return probe(args.next().as_deref()),
+        Some("--conformance") => {}
+        _ => return Err("unknown peer mode".into()),
+    }
     let (mut ordinal, stride) = match (args.next(), args.next()) {
         (None, None) => (1, 1),
         (Some(first), Some(stride)) => (first.parse::<usize>()?, stride.parse::<usize>()?),
@@ -56,4 +60,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         ordinal += stride;
     }
     Ok(())
+}
+
+// Run in a child so the test can supply each shard environment without
+// changing the environment or output directory of the parent test.
+fn probe(control: Option<&str>) -> harness::Result<()> {
+    let mut suite = harness::Ordered::sharded()?;
+    for ordinal in 1..=33 {
+        let id = if ordinal == 2 && control == Some("duplicate") {
+            1
+        } else {
+            ordinal
+        };
+        let mode = if ordinal == 17 && control == Some("silent") {
+            "silent"
+        } else {
+            "ordinary"
+        };
+        let expected = if control == Some("failure") && ordinal == 1 {
+            "throw Error".to_owned()
+        } else {
+            format!("ok {ordinal}")
+        };
+        suite.submit(mode, &[b"\0\xff\n", b""], id.to_string(), &expected)?;
+    }
+    suite.finish()
 }

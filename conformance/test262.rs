@@ -211,7 +211,7 @@ fn run() -> Result<()> {
     if fixtures.values().map(Files::len).sum::<usize>() != 313 {
         return Err("fixture inventory differs from pinned Test262".into());
     }
-    let mut suite = Ordered::start()?;
+    let mut suite = Ordered::sharded()?;
     for path in programs {
         let (dir, _) = path.rsplit_once('/').ok_or("missing test directory")?;
         let source = fs::read_to_string(test.join(&path))?;

@@ -2,8 +2,10 @@
 #![cfg(test)]
 
 use std::env;
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use harness::{Ordered, Result, Suite};
 
@@ -44,5 +46,105 @@ fn report_order_and_incomplete_runs() -> Result<()> {
         assert_eq!(prefix.lines().count(), count + 1);
         assert!(reference.starts_with(prefix.as_bytes()));
     }
+    Ok(())
+}
+
+fn probe(dir: &Path, index: usize) -> Result<Command> {
+    let mut child = Command::new(env::current_dir()?.join(env::var("EMBEDDER")?));
+    child
+        .arg("--probe-shard")
+        .env("TEST_UNDECLARED_OUTPUTS_DIR", dir)
+        .env("TEST_TOTAL_SHARDS", "4")
+        .env("TEST_SHARD_INDEX", index.to_string())
+        .env("TEST_SHARD_STATUS_FILE", dir.join("status"))
+        .env("CASE_COUNT", "33")
+        .env("CASE_DIGEST", "564f36ba39a54150");
+    Ok(child)
+}
+
+/// Every shard executes exactly its interleaved ordinals, even with an
+/// uneven inventory and repeated use of every worker. No child sees an ID.
+#[test]
+fn complete_shards() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("complete");
+    fs::create_dir(&dir)?;
+    let mut seen = [false; 33];
+    for index in 0..4 {
+        let output = probe(&dir, index)?.output()?;
+        assert!(output.status.success(), "{output:?}");
+        assert!(dir.join("status").is_file());
+        fs::remove_file(dir.join("status"))?;
+        let mut expected = String::from("case\tverdict\tobservation\n");
+        let mut count = 0;
+        for i in (index..33).step_by(4) {
+            assert!(!seen[i]);
+            seen[i] = true;
+            let n = i + 1;
+            writeln!(expected, "{n}\tPASS\tok {n}")?;
+            count += 1;
+        }
+        assert_eq!(fs::read_to_string(dir.join("results.tsv"))?, expected);
+        assert_eq!(
+            String::from_utf8(output.stdout)?,
+            format!(
+                "transport_test: shard {index}/4, inventory=33 (564f36ba39a54150), assigned={count} recorded={count} PASS={count} XFAIL=0 XPASS=0 FAIL=0 unsupported=0\n"
+            )
+        );
+    }
+    assert!(seen.into_iter().all(|seen| seen));
+    Ok(())
+}
+
+/// A missing or altered shard descriptor, stale list, lost response,
+/// duplicate ID, incomplete inventory or verdict mismatch invalidates a run.
+#[test]
+fn invalid_shards() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("invalid");
+    fs::create_dir(&dir)?;
+    for name in [
+        "TEST_TOTAL_SHARDS",
+        "TEST_SHARD_INDEX",
+        "TEST_SHARD_STATUS_FILE",
+    ] {
+        assert!(!probe(&dir, 0)?.env_remove(name).output()?.status.success());
+    }
+    for (key, value) in [
+        ("TEST_TOTAL_SHARDS", "1"),
+        ("TEST_TOTAL_SHARDS", "3"),
+        ("TEST_TOTAL_SHARDS", "04"),
+        ("TEST_SHARD_INDEX", "4"),
+        ("TEST_SHARD_INDEX", "-1"),
+        ("TEST_SHARD_INDEX", "01"),
+        ("TEST_SHARD_STATUS_FILE", ""),
+        ("CASE_COUNT", "32"),
+        ("CASE_DIGEST", "0000000000000000"),
+    ] {
+        assert!(!probe(&dir, 0)?.env(key, value).output()?.status.success());
+    }
+    for control in ["silent", "duplicate", "failure"] {
+        assert!(!probe(&dir, 0)?.arg(control).output()?.status.success());
+    }
+    let baseline = dir.join("baseline");
+    fs::write(&baseline, "stale\n")?;
+    assert!(
+        !probe(&dir, 1)?
+            .env("BASELINE", &baseline)
+            .output()?
+            .status
+            .success()
+    );
+    fs::write(&baseline, "1\n")?;
+    assert!(
+        probe(&dir, 1)?
+            .env("BASELINE", &baseline)
+            .output()?
+            .status
+            .success()
+    );
+    let mut matched = probe(&dir, 0)?;
+    matched.env("BASELINE", &baseline);
+    assert!(!matched.output()?.status.success()); // XPASS
+    matched.arg("failure").env("JILLCLIMB_STRICT", "1");
+    assert!(!matched.output()?.status.success()); // strict XFAIL
     Ok(())
 }

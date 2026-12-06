@@ -31,6 +31,8 @@ def suite(name, src, count, digest, paths = {}, data = [], compile_data = [], kn
         deps = ["//conformance/harness"],
         env = env,
         size = "large" if count > 100000 else "medium",
-        # Ordered::start runs four interpreters concurrently in these suites.
+        # Each ordered test action runs four interpreter processes.
         tags = ["cpu:4"] if name in ("promises", "test262") else None,
+        # Ordered::sharded verifies this count and audits every ID on each shard.
+        shard_count = 4 if name == "test262" else None,
     )

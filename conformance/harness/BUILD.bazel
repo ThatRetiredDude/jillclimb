@@ -13,6 +13,7 @@ host_binary(
     testonly = True,
     src = "peer.rs",
     visibility = ["//visibility:private"],
+    deps = [":harness"],
 )
 
 host_test(
