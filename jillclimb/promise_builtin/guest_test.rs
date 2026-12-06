@@ -353,3 +353,78 @@ fn arrow_species_is_not_a_constructor() {
     );
     assert_eq!(result, Value::Number(1.0));
 }
+
+/// Only the first input to settle wins. An empty race remains pending
+/// even while a separate race completes with a rejection.
+#[test]
+fn race_waits_for_the_first_settlement() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let initial = eval(
+        &realm,
+        r#"
+        let seen=0;
+        Promise.race([]).then(()=>{seen=8},()=>{seen=9});
+        const first=Promise.withResolvers();
+        const second=Promise.withResolvers();
+        Promise.race([first.promise, second.promise]).then(n=>{seen=n}, e=>{seen=-e});
+        second.reject(3);
+        first.resolve(4);
+        seen;
+    "#,
+    );
+    assert_eq!(initial, Value::Number(0.0));
+    for _ in 0..3 {
+        assert!(run(realm.run_next_job()).unwrap());
+    }
+    assert!(!run(realm.run_next_job()).unwrap());
+    assert_eq!(eval(&realm, "seen"), Value::Number(-3.0));
+}
+
+/// Race caches the constructor's resolve method. A consumer throw
+/// closes the iterator, preserving the original reason over a close throw.
+#[test]
+fn race_closes_only_on_a_consumer_error() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        let trace=0;
+        function C(e) { this.tag=1; e(n=>{trace=trace*10+n},e=>{trace=trace*10+e}); }
+        C.race=Promise.race;
+        C.resolve=function(n) {
+            if (this!==C) throw 1;
+            C.resolve=null;
+            return {then:function(yes) {
+                if (n===2) throw 5;
+                yes(3);
+            }};
+        };
+        const iterable={};
+        iterable[Symbol.iterator]=function(){
+            let next=0;
+            return {
+                next:()=>{next+=1;return {value:next};},
+                return:()=>{trace=trace*10+4;throw 6;}
+            };
+        };
+        const result=C.race(iterable);
+        trace===345 && result.tag===1;
+    "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+    assert_eq!(
+        eval(
+            &realm,
+            r#"
+        trace=0; C.resolve=n=>n;
+        iterable[Symbol.iterator]=()=>({
+            next:()=>{throw 2;}, return:()=>{trace=3;}
+        });
+        C.race(iterable);
+        trace;
+    "#
+        ),
+        Value::Number(2.0)
+    );
+    assert!(!run(realm.run_next_job()).unwrap());
+}

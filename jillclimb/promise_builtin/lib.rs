@@ -33,6 +33,7 @@ pub struct Resume(Next);
 enum Next {
     Forward,
     Try(ObjectId),
+    Iterate(promise_iterate::Resume),
     Capability {
         executor: ObjectId,
         purpose: Purpose,
@@ -104,6 +105,7 @@ struct Then {
 enum Purpose {
     Then(Then),
     WithResolvers,
+    Race { ctor: ObjectId, iterable: Value },
     Settle(Settlement, Option<Settlement>),
 }
 
@@ -131,13 +133,17 @@ impl Create {
     /// Upper bounds for heap slots and UTF-16 units needed by this batch.
     const fn storage(self) -> (usize, usize) {
         match self {
-            Self::Construct { .. } | Self::Intrinsic(Purpose::Then(_)) => (10, 10),
+            Self::Construct { .. } | Self::Intrinsic(Purpose::Then(_) | Purpose::Race { .. }) => {
+                (10, 10)
+            }
             Self::Intrinsic(Purpose::Settle(..)) => (1, 0),
             Self::Intrinsic(Purpose::WithResolvers) => (17, 30),
             Self::Custom(..) | Self::Thunk { .. } => (6, 10),
             Self::Finally { .. } => (9, 10),
             Self::Captured(_, Purpose::WithResolvers) => (7, 20),
-            Self::Captured(_, Purpose::Then(_) | Purpose::Settle(..)) => (0, 0),
+            Self::Captured(_, Purpose::Then(_) | Purpose::Settle(..) | Purpose::Race { .. }) => {
+                (0, 0)
+            }
         }
     }
 }
@@ -147,6 +153,7 @@ enum Action {
     Get(ObjectId, Key, Next),
     InvokeThen(Value, Value),
     Create(Create),
+    Iterate(promise_iterate::Task),
     Adopt(Resolver, ObjectId, ObjectId, Delivery),
     RejectTypeError(Next),
 }
@@ -275,11 +282,17 @@ where
                     handler: first,
                 }),
             )),
-            // TODO(anp) add continuations for combinators.
-            PromiseMethod::All
-            | PromiseMethod::AllSettled
-            | PromiseMethod::Any
-            | PromiseMethod::Race => Err(Fault::Unsupported),
+            PromiseMethod::Race => self.capability(
+                receiver,
+                Purpose::Race {
+                    ctor: receiver,
+                    iterable: first,
+                },
+            ),
+            // TODO(anp) add ordered element collectors.
+            PromiseMethod::All | PromiseMethod::AllSettled | PromiseMethod::Any => {
+                Err(Fault::Unsupported)
+            }
         }
     }
 
@@ -466,6 +479,10 @@ where
                         self.resolve(pair, Settlement::Rejected(reason), returns)
                     }
                     Next::Handler(capability) => forward(capability, Settlement::Rejected(reason)),
+                    Next::Iterate(resume) => Ok(Action::Iterate(promise_iterate::Task::Resume(
+                        resume,
+                        Err(reason),
+                    ))),
                     Next::Try(ctor) => {
                         self.capability(ctor, Purpose::Settle(Settlement::Rejected(reason), None))
                     }
@@ -489,6 +506,10 @@ where
         };
         match next {
             Next::Forward => Ok(Action::returned(value)),
+            Next::Iterate(resume) => Ok(Action::Iterate(promise_iterate::Task::Resume(
+                resume,
+                Ok(value),
+            ))),
             Next::Try(ctor) => self.promise_resolve(ctor, value, None),
             Next::Finally { ctor, original } => self.promise_resolve(ctor, value, Some(original)),
             Next::Capability { executor, purpose } => {
@@ -609,6 +630,16 @@ where
                         Ok(Action::TYPE_ERROR)
                     }
                 }
+                Action::Iterate(task) => {
+                    let step = pin!(promise_iterate::run(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        task
+                    ))
+                    .await?;
+                    return Ok(step.map_resume(|r| Resume(Next::Iterate(r))));
+                }
                 Action::Create(work) => pin!(self.create(work)).await,
                 Action::Adopt(pair, target, then, returns) => {
                     pin!(self.jobs.reserve(self.host, self.budget)).await?;
@@ -718,6 +749,15 @@ where
                 result,
                 Next::Settled(Delivery::Promise(cap.promise, original)),
             )),
+            Purpose::Race { ctor, iterable } => {
+                self.budget.check(self.host)?;
+                batch.commit();
+                Ok(Action::Iterate(promise_iterate::Task::Start {
+                    ctor,
+                    iterable,
+                    capability: cap,
+                }))
+            }
             Purpose::Then(then) => {
                 let reactions = Reactions {
                     fulfilled: then.fulfilled,
