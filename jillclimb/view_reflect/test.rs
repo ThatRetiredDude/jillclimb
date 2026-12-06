@@ -97,3 +97,23 @@ fn ordered_keys() {
         "var b=new ArrayBuffer(4,{ maxByteLength: 4 }), a=new Int16Array(b,0,2);b.resize(2); var x=Reflect.ownKeys(a);b.resize(4);var y=Reflect.ownKeys(a);x.length===0 && y.length===2 && y[1]==='1'",
     ]);
 }
+
+/// Classification of numeric strings and `BigInt` property keys agrees with
+/// Number spelling at the precision and exponential-notation boundaries.
+#[test]
+fn numeric_spelling_boundaries() {
+    cases(&[
+        "var a=new Uint8Array(1); Reflect.defineProperty(a,9007199254740993n,{ value: 7 }) && !Reflect.defineProperty(a,9007199254740992n,{ value: 7 }) && Reflect.get(a,'9007199254740993')===7 && !Reflect.has(a,9007199254740992n)",
+        "var a=new Uint8Array(1); Reflect.set(a,1000000000000000000000n,9) && Reflect.get(a,'1000000000000000000000')===9 && !Reflect.has(a,'1e+21') && !Reflect.defineProperty(a,'-0',{ value: 5 }) && Reflect.defineProperty(a,-0,{ value: 5 }) && a[0]===5",
+    ]);
+}
+
+/// An alias can invalidate an accepted write during coercion. A missing
+/// index on a distinct receiver must not invoke value conversion at all.
+#[test]
+fn aliased_receivers() {
+    cases(&[
+        "var b=new ArrayBuffer(2,{ maxByteLength: 4 }), a=new Uint8Array(b), t=new Int16Array(b), count=0; var v={valueOf:function(){count++;b.resize(1);return 9;}}; var ok=Reflect.set(a,'0',v,t); b.resize(2);ok && a[0]===0 && count===1 && !Reflect.set(a,1,v,t) && count===1",
+        "var a=new Uint8Array(1), log=''; var key={toString:function(){log+='K';a.buffer.transfer();return '0';}};var d={get value(){log+='D';return {valueOf:function(){log+='V';return 1;}};}}; !Reflect.defineProperty(a,key,d) && log==='KD'",
+    ]);
+}
