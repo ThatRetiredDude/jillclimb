@@ -115,6 +115,42 @@ impl State {
         value
     }
 
+    fn object(&mut self, prototype: Option<ObjectId>, properties: &[(&str, Value)]) -> ObjectId {
+        ready(self.heap.reserve(&self.host, &mut self.budget, 1, 0)).unwrap();
+        let object = self
+            .heap
+            .create_object(
+                &self.host,
+                &mut self.budget,
+                ObjectKind::Ordinary,
+                prototype,
+            )
+            .unwrap();
+        for &(name, value) in properties {
+            ready(
+                self.heap
+                    .reserve(&self.host, &mut self.budget, 2, name.len()),
+            )
+            .unwrap();
+            let key = self
+                .heap
+                .intern_str(&self.host, &mut self.budget, name)
+                .unwrap();
+            assert!(
+                self.heap
+                    .define(
+                        &self.host,
+                        &mut self.budget,
+                        object,
+                        PropertyKey::String(key),
+                        Descriptor::data(value).into()
+                    )
+                    .unwrap()
+            );
+        }
+        object
+    }
+
     fn array(&mut self, values: &[Value]) -> Value {
         let length = u32::try_from(values.len()).unwrap();
         ready(self.heap.reserve(
@@ -158,13 +194,16 @@ impl State {
 }
 
 #[derive(Default)]
-struct Provider(Cell<Request>);
+struct Provider {
+    request: Cell<Request>,
+    skip: Cell<usize>,
+}
 
 impl Host for Provider {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        matches!(self.0.get(), Request::Cancel)
+        matches!(self.request.get(), Request::Cancel)
     }
 }
 
@@ -177,10 +216,21 @@ impl HeapHost for Provider {
     }
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
-        let count = match self.0.get() {
+        let request = if let Some(skip) = self.skip.get().checked_sub(1) {
+            self.skip.set(skip);
+            Request::Ready
+        } else {
+            self.request.get()
+        };
+        let count = match request {
             Request::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
             Request::Pending => return pending().await,
             Request::Short => count.saturating_sub(1),
+            Request::Long => count.saturating_add(1),
+            Request::CancelOnPoll => {
+                self.request.set(Request::Cancel);
+                return pending().await;
+            }
             Request::Ready | Request::Cancel => count,
         };
         Local.string_units(count).await.map_err(io::Error::other)
@@ -193,8 +243,10 @@ enum Request {
     Ready,
     Refuse,
     Short,
+    Long,
     Pending,
     Cancel,
+    CancelOnPoll,
 }
 
 /// The constructor distinguishes no arguments from explicit undefined.
@@ -280,6 +332,124 @@ fn static_constructors() {
         ),
         &[0xffff, 1, 0]
     );
+}
+
+/// String.raw uses inherited array-like properties and decimal indices.
+/// A missing literal converts to "undefined". A missing substitution does not.
+#[test]
+fn raw_literals() {
+    let mut state = State::new(&Policy::default());
+    let method = StringMethod::Raw;
+    assert_eq!(state.call(method, Value::Undefined, &[]), TYPE);
+    let absent = Value::Object(state.object(None, &[]));
+    assert_eq!(state.call(method, Value::Null, &[absent]), TYPE);
+    let parent = state.object(None, &[("length", Value::Number(3.99)), ("2", Value::Null)]);
+    let raw = Value::Object(state.object(Some(parent), &[("0", Value::Number(7.0))]));
+    let parent = state.object(None, &[("raw", raw)]);
+    let template = Value::Object(state.object(Some(parent), &[]));
+    assert_eq!(
+        state.units(method, Value::Null, &[template]),
+        &b"7undefinednull".map(u16::from)
+    );
+    assert_eq!(
+        state.units(method, Value::Null, &[template, Value::Undefined]),
+        &b"7undefinedundefinednull".map(u16::from)
+    );
+    let empty = state.array(&[]);
+    let template = Value::Object(state.object(None, &[("raw", empty)]));
+    assert!(
+        state
+            .units(method, Value::Null, &[template, absent])
+            .is_empty()
+    );
+}
+
+/// A string used as the raw array exposes individual UTF-16 units.
+/// An extra Symbol must be ignored while a used Symbol throws.
+#[test]
+fn raw_string_wrapper() {
+    let mut state = State::new(&Policy::default());
+    state.install(&[Intrinsic::StringPrototype]);
+    let pair = state.input(&[0xd800, 0xdc00]);
+    let template = Value::Object(state.object(None, &[("raw", pair)]));
+    ready(state.heap.reserve(&state.host, &mut state.budget, 1, 0)).unwrap();
+    let symbol = Value::Symbol(
+        state
+            .heap
+            .create_symbol(&state.host, &mut state.budget, None)
+            .unwrap(),
+    );
+    let method = StringMethod::Raw;
+    assert_eq!(
+        state.units(method, Value::Null, &[template, Value::Number(0.0), symbol]),
+        &[0xd800, 48, 0xdc00]
+    );
+    let memory = state.budget.used(Resource::MemoryBytes);
+    assert_eq!(state.call(method, Value::Null, &[template, symbol]), TYPE);
+    assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+}
+
+/// Inject failures in the first allocation, both scratch buffer replacements
+/// and the final heap growth. Every path releases scratch and host operations.
+#[test]
+fn raw_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for phase in 0..4 {
+            for request in [
+                Request::Refuse,
+                Request::Short,
+                Request::Long,
+                Request::Pending,
+                Request::CancelOnPoll,
+            ] {
+                let mut state = State::new(&policy);
+                ready(state.heap.reserve(&state.host, &mut state.budget, 32, 128)).unwrap();
+                let part = state.input(&[120; 80]);
+                let raw = state.array(&[part; 3]);
+                let args = [Value::Object(state.object(None, &[("raw", raw)]))];
+                let memory = state.budget.used(Resource::MemoryBytes);
+                state.host.skip.set(phase);
+                state.host.request.set(request);
+                let method = StringMethod::Raw;
+                let future = state.start(method, Value::Null, &args);
+                match request {
+                    Request::Refuse => assert!(
+                        matches!(ready(future), Err(Fault::Host(error)) if error.kind() == io::ErrorKind::OutOfMemory)
+                    ),
+                    Request::Short | Request::Long => {
+                        assert!(matches!(ready(future), Err(Fault::Capacity)))
+                    }
+                    Request::Pending => assert!(
+                        pin!(future)
+                            .poll(&mut Context::from_waker(Waker::noop()))
+                            .is_pending()
+                    ),
+                    Request::CancelOnPoll => {
+                        assert!(matches!(ready(future), Err(Fault::Cancelled)))
+                    }
+                    Request::Cancel | Request::Ready => unreachable!(),
+                }
+                assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+                assert_eq!(state.budget.used(Resource::HostOperations), 0);
+                state.host.request.set(Request::Ready);
+                if matches!(request, Request::CancelOnPoll) {
+                    assert!(matches!(
+                        ready(state.start(method, Value::Null, &args)),
+                        Err(Fault::Cancelled)
+                    ));
+                } else {
+                    assert!(
+                        state
+                            .heap
+                            .find(&state.host, &mut state.budget, &[120; 240])
+                            .unwrap()
+                            .is_none()
+                    );
+                    assert_eq!(state.units(method, Value::Null, &args), &[120; 240]);
+                }
+            }
+        }
+    }
 }
 
 /// Indexing coerces fractions and preserves different out-of-range results.
@@ -406,18 +576,18 @@ fn host_storage_failures() {
         let method = StringMethod::Repeat;
         let args = [Value::Number(10.0)];
         let memory = state.budget.used(Resource::MemoryBytes);
-        state.host.0.set(Request::Refuse);
+        state.host.request.set(Request::Refuse);
         assert!(
             matches!(ready(state.start(method,text,&args)), Err(Fault::Host(error)) if error.kind()==io::ErrorKind::OutOfMemory)
         );
         assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-        state.host.0.set(Request::Short);
+        state.host.request.set(Request::Short);
         assert!(matches!(
             ready(state.start(method, text, &args)),
             Err(Fault::Capacity)
         ));
         assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-        state.host.0.set(Request::Pending);
+        state.host.request.set(Request::Pending);
         {
             let future = pin!(state.start(method, text, &args));
             assert!(
@@ -428,9 +598,9 @@ fn host_storage_failures() {
         }
         assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
         assert_eq!(state.budget.used(Resource::HostOperations), 0);
-        state.host.0.set(Request::Ready);
+        state.host.request.set(Request::Ready);
         assert_eq!(state.units(method, text, &args), &[65; 10]);
-        state.host.0.set(Request::Cancel);
+        state.host.request.set(Request::Cancel);
         assert!(matches!(
             ready(state.start(method, text, &args)),
             Err(Fault::Cancelled)
@@ -524,12 +694,12 @@ fn iteration() {
     };
     let next = StringMethod::Next;
     assert_eq!(state.call(next, source, &[]), TYPE);
-    state.host.0.set(Request::Refuse);
+    state.host.request.set(Request::Refuse);
     assert!(matches!(
         ready(state.start(next, iterator, &[])),
         Err(Fault::Host(_))
     ));
-    state.host.0.set(Request::Ready);
+    state.host.request.set(Request::Ready);
     for expected in [&[0xd800][..], &[0xd801, 0xdc02][..], &[], &[]] {
         let BuiltinStep::Return(Value::Object(result)) = state.call(next, iterator, &[]) else {
             panic!()

@@ -58,9 +58,6 @@ impl<H: HeapHost> Context<'_, H> {
         if method == StringMethod::Next {
             return Ok(Input::Ready(self.next(call.receiver)?));
         }
-        if method == StringMethod::Raw {
-            return Err(Fault::Unsupported);
-        }
         if matches!(call.receiver, Value::Null | Value::Undefined) {
             return Ok(Input::Ready(TYPE));
         }
@@ -451,13 +448,13 @@ impl<H: HeapHost> Context<'_, H> {
             | StringMethod::ValueOf
             | StringMethod::FromCharCode
             | StringMethod::FromCodePoint
+            | StringMethod::Raw
             | StringMethod::Replace
             | StringMethod::ReplaceAll
             | StringMethod::Split
             | StringMethod::Next => Err(Fault::InvalidState),
-            // TODO(anp) wire raw templates, RegExp and Intl operations.
-            StringMethod::Raw
-            | StringMethod::Match
+            // TODO(anp) wire RegExp and Intl operations.
+            StringMethod::Match
             | StringMethod::MatchAll
             | StringMethod::Search
             | StringMethod::Normalize
@@ -798,6 +795,9 @@ where
     H: HeapHost,
 {
     budget.check(host)?;
+    if method == StringMethod::Raw {
+        return pin!(string_raw::call(host, budget, heap, call)).await;
+    }
     if matches!(method, StringMethod::Replace | StringMethod::ReplaceAll) {
         return pin!(string_replace::call(host, budget, heap, method, call)).await;
     }

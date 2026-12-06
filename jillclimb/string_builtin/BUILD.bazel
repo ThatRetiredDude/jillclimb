@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/length",
         "//jillclimb/locale_list",
         "//jillclimb/policy",
+        "//jillclimb/string_raw",
         "//jillclimb/string_replace",
         "//jillclimb/string_split",
         "//jillclimb/strings",
