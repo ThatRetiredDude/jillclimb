@@ -2,11 +2,13 @@
 #![cfg(test)]
 
 use call::ErrorKind;
-use descriptor_value::{SLOTS, UNITS, from_descriptor, normalize_length, to_descriptor};
+use descriptor_value::{
+    Definition, SLOTS, UNITS, define, from_descriptor, normalize_length, to_descriptor,
+};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
-use policy::{Budget, Policy};
+use policy::{Budget, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
 use value::{PropertyKey, Value};
 
@@ -179,4 +181,45 @@ fn accessor_roundtrip() {
     assert!(
         matches!(converted.change, Change::Accessor { get: Some(Some(id)), set: Some(None) } if id == function)
     );
+}
+
+/// On a full heap, redefining an existing property and rejecting an
+/// addition to a non-extensible object both require no storage growth.
+#[test]
+fn definition_without_growth() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(heap.reserve(&Local, &mut budget, 4, 3)).unwrap();
+    let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "key").unwrap());
+    let target = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let attrs = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    assert!(
+        heap.define(
+            &Local,
+            &mut budget,
+            target,
+            key,
+            Descriptor::data(Value::Null).into()
+        )
+        .unwrap()
+    );
+    heap.prevent_extensions(&Local, &mut budget, attrs).unwrap();
+    let bytes = budget.used(Resource::MemoryBytes);
+    for (object, expected) in [(target, Definition::Applied), (attrs, Definition::Rejected)] {
+        let result = ready(define(
+            &Local,
+            &mut budget,
+            &mut heap,
+            object,
+            key,
+            Value::Object(attrs),
+        ))
+        .unwrap();
+        assert_eq!(result, expected);
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    }
 }

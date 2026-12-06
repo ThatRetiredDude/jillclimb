@@ -16,6 +16,69 @@ pub const SLOTS: usize = 9;
 /// The two accessor names are shorter than the two data names.
 pub const UNITS: usize = "valuewritableenumerableconfigurable".len();
 
+/// Reflect returns false for a rejected definition. Object throws instead.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Definition {
+    Applied,
+    Rejected,
+    Error(ErrorKind),
+}
+
+/// Resolve an own descriptor into a fresh ordinary object or undefined.
+/// No fields are published if storage or cancellation checks fail.
+pub async fn get_own<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    key: PropertyKey,
+) -> Result<Value, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Some(descriptor) = heap.own(host, budget, object, key)? else {
+        return Ok(Value::Undefined);
+    };
+    heap.reserve(host, budget, SLOTS, UNITS).await?;
+    let mut batch = heap.batch();
+    let result = from_descriptor(host, budget, &mut batch, descriptor)?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(Value::Object(result))
+}
+
+/// Shared by `Object.defineProperty` and `Reflect.defineProperty` after
+/// validating the target and converting the key.
+pub async fn define<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    key: PropertyKey,
+    attributes: Value,
+) -> Result<Definition, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Value::Object(attributes) = attributes else {
+        return Ok(Definition::Error(ErrorKind::Type));
+    };
+    let Some(mut update) = to_descriptor(host, budget, heap, attributes)? else {
+        return Ok(Definition::Error(ErrorKind::Type));
+    };
+    if let Some(error) = normalize_length(host, budget, heap, object, key, &mut update)? {
+        return Ok(Definition::Error(error));
+    }
+    if heap.extensible(object)? && heap.own(host, budget, object, key)?.is_none() {
+        heap.reserve(host, budget, 1, 0).await?;
+    }
+    if heap.define(host, budget, object, key, update)? {
+        Ok(Definition::Applied)
+    } else {
+        Ok(Definition::Rejected)
+    }
+}
+
 /// ECMA-262 `ToPropertyDescriptor`. Invalid descriptor fields return
 /// `None` for a guest `TypeError`. Inherited fields count as present.
 pub fn to_descriptor<H>(

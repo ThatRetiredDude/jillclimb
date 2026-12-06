@@ -7,7 +7,7 @@ use core::pin::pin;
 use call::BuiltinStep::Return;
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::to_property_key;
-use descriptor_value::{from_descriptor, normalize_length, to_descriptor};
+use descriptor_value::Definition;
 use heap::{Heap, HeapHost, Integrity, ObjectKind};
 use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Resource};
@@ -241,28 +241,15 @@ where
         };
         (object, key)
     };
+    if method == ObjectMethod::GetOwnPropertyDescriptor {
+        let result = descriptor_value::get_own(host, budget, heap, object, key).await?;
+        return Ok(Return(result));
+    }
     let own = heap.own(host, budget, object, key)?;
     if method == ObjectMethod::PropertyIsEnumerable {
         return Ok(Return(Value::Boolean(own.is_some_and(|d| d.enumerable))));
     }
-    if method != ObjectMethod::GetOwnPropertyDescriptor {
-        return Ok(Return(Value::Boolean(own.is_some())));
-    }
-    let Some(descriptor) = own else {
-        return Ok(Return(Value::Undefined));
-    };
-    heap.reserve(
-        host,
-        budget,
-        descriptor_value::SLOTS,
-        descriptor_value::UNITS,
-    )
-    .await?;
-    let mut batch = heap.batch();
-    let result = from_descriptor(host, budget, &mut batch, descriptor)?;
-    budget.check(host)?;
-    batch.commit();
-    Ok(Return(Value::Object(result)))
+    Ok(Return(Value::Boolean(own.is_some())))
 }
 
 async fn define_property<H>(
@@ -278,20 +265,13 @@ where
         return Ok(TYPE_ERROR);
     };
     let key = to_property_key(host, budget, heap, call.arg(1)).await?;
-    let Value::Object(attributes) = call.arg(2) else {
-        return Ok(TYPE_ERROR);
-    };
-    let Some(mut update) = to_descriptor(host, budget, heap, attributes)? else {
-        return Ok(TYPE_ERROR);
-    };
-    if let Some(error) = normalize_length(host, budget, heap, object, key, &mut update)? {
-        return Ok(BuiltinStep::Error(error));
-    }
-    heap.reserve(host, budget, 1, 0).await?;
-    if !heap.define(host, budget, object, key, update)? {
-        return Ok(TYPE_ERROR);
-    }
-    Ok(Return(Value::Object(object)))
+    Ok(
+        match descriptor_value::define(host, budget, heap, object, key, call.arg(2)).await? {
+            Definition::Applied => Return(Value::Object(object)),
+            Definition::Rejected => TYPE_ERROR,
+            Definition::Error(error) => BuiltinStep::Error(error),
+        },
+    )
 }
 
 async fn legacy_accessor<H>(
