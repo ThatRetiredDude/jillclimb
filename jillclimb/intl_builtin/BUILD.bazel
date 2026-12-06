@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
+        "//jillclimb/calendar",
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/collator_style",

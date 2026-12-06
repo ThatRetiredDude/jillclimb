@@ -9,11 +9,13 @@ fn units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
-/// Snapshot tokens are unique. Calendar identifiers ignore ASCII case only.
+/// Snapshot tokens stay unique as the sorted inventory grows.
+/// Calendar identifiers ignore ASCII case only.
 #[test]
 fn names_and_tokens() {
     assert_eq!(Calendar::Iso.token(), 0);
     assert_eq!(Calendar::Gregory.token(), 1);
+    assert!(Calendar::NAMES.is_sorted_by(|a, b| a < b));
     for &calendar in Calendar::ALL {
         assert_eq!(Calendar::from_token(calendar.token()), Some(calendar));
         assert_eq!(

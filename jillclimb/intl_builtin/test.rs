@@ -709,8 +709,9 @@ fn supported_values() {
         assert_eq!(js.get(codes, "152"), js.text("ZWG"));
         let key = js.text("calendar");
         let calendars = js.invoke(method, Value::Null, &[key]);
-        assert_eq!(js.get(calendars, "0"), js.text("gregory"));
-        assert_eq!(js.get(calendars, "1"), js.text("iso8601"));
+        assert_eq!(js.get(calendars, "length"), Value::Number(16.0));
+        assert_eq!(js.get(calendars, "0"), js.text("buddhist"));
+        assert_eq!(js.get(calendars, "15"), js.text("roc"));
         assert_eq!(js.method(method, Value::Null, &[]).unwrap(), RANGE_ERROR);
     }
 }

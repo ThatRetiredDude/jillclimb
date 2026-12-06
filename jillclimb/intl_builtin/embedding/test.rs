@@ -102,6 +102,43 @@ fn supported_units() {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// The canonical calendar inventory agrees with `Intl.DateTimeFormat` and Temporal.
+/// Aliases are accepted on input and omitted from the returned list.
+#[test]
+fn calendar_inventory() {
+    let source = r"
+        const ids = Intl.supportedValuesOf('calendar');
+        const expected = [
+            'buddhist', 'chinese', 'coptic', 'dangi', 'ethioaa', 'ethiopic',
+            'gregory', 'hebrew', 'indian', 'islamic-civil', 'islamic-tbla',
+            'islamic-umalqura', 'iso8601', 'japanese', 'persian', 'roc'
+        ];
+        const date = new Temporal.PlainDate(2026, 7, 1);
+        function resolves(input, name) {
+            const f = new Intl.DateTimeFormat('en', {calendar: input});
+            return f.resolvedOptions().calendar === name &&
+                date.withCalendar(input).calendarId === name;
+        }
+        let count = 0;
+        for (let i = 0; i < ids.length; ++i) {
+            if (ids[i] === expected[i] && resolves(ids[i], ids[i])) ++count;
+        }
+        ids.length === expected.length && resolves('islamicc', 'islamic-civil') &&
+            resolves('ethiopic-amete-alem', 'ethioaa') && count;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(16.0));
+    }
+}
+
 /// Supported simple digit alphabets are ordered by code unit and do not
 /// depend on the host locale or the selected resource preset.
 #[test]

@@ -8,14 +8,17 @@ use core::fmt::{self, Display, Formatter};
 use calendar_year::{Lunar, Rule, Year};
 use gregorian::Date;
 
-// Keep each stable snapshot token next to its canonical calendar identifier.
+// List canonical names in code unit order. Snapshot tokens are stable.
 macro_rules! calendars {
     ($($variant:ident($token:literal, $name:literal)),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub enum Calendar { $($variant),+ }
+        pub enum Calendar { $($variant = $token),+ }
 
         impl Calendar {
             pub const ALL: &[Self] = &[$(Self::$variant),+];
+
+            /// Canonical identifiers for `Intl.supportedValuesOf("calendar")`.
+            pub const NAMES: &[&str] = &[$($name),+];
 
             pub const fn from_token(token: u8) -> Option<Self> {
                 match token {
@@ -39,22 +42,22 @@ const CE: Era = Era::forward("ce", (1, 1, 1), 0);
 const BCE: Era = Era::reverse("bce");
 
 calendars! {
-    Iso(0, "iso8601"),
-    Gregory(1, "gregory"),
     Buddhist(2, "buddhist"),
-    Roc(3, "roc"),
+    Chinese(14, "chinese"),
+    Coptic(5, "coptic"),
+    Dangi(15, "dangi"),
+    Ethioaa(7, "ethioaa"),
+    Ethiopic(6, "ethiopic"),
+    Gregory(1, "gregory"),
+    Hebrew(10, "hebrew"),
+    Indian(8, "indian"),
+    IslamicCivil(11, "islamic-civil"),
+    IslamicTbla(12, "islamic-tbla"),
+    UmAlQura(13, "islamic-umalqura"),
+    Iso(0, "iso8601"),
     Japanese(4, "japanese"),
-    Coptic(5,"coptic"),
-    Ethiopic(6,"ethiopic"),
-    Ethioaa(7,"ethioaa"),
-    Indian(8,"indian"),
-    Persian(9,"persian"),
-    Hebrew(10,"hebrew"),
-    IslamicCivil(11,"islamic-civil"),
-    IslamicTbla(12,"islamic-tbla"),
-    UmAlQura(13,"islamic-umalqura"),
-    Chinese(14,"chinese"),
-    Dangi(15,"dangi"),
+    Persian(9, "persian"),
+    Roc(3, "roc"),
 }
 
 impl Calendar {

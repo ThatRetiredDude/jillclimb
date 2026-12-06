@@ -5,6 +5,7 @@
 
 use core::pin::pin;
 
+use calendar::Calendar;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::{Text, to_number};
 use heap::{Heap, HeapHost, ObjectKind};
@@ -145,7 +146,7 @@ where
         } else if name == b"currency".map(u16::from) {
             Inventory::Currency
         } else if name == b"calendar".map(u16::from) {
-            Inventory::Fixed(&["gregory", "iso8601"])
+            Inventory::Fixed(Calendar::NAMES)
         } else if name == b"numberingSystem".map(u16::from) {
             Inventory::NumberingSystem
         } else if name == b"timeZone".map(u16::from) {
