@@ -13,7 +13,10 @@ pub fn unary<E>(op: UnaryOp, value: Value) -> Result<Value, Fault<E>> {
     match op {
         UnaryOp::Void => Ok(Value::Undefined),
         UnaryOp::Not => Ok(Value::Boolean(!to_boolean(value)?)),
-        UnaryOp::Plus => Ok(number(to_number(value)?)),
+        UnaryOp::ToNumeric if matches!(value, Value::BigInt(_)) => Ok(value),
+        UnaryOp::Plus | UnaryOp::ToNumeric => Ok(number(to_number(value)?)),
+        UnaryOp::Increment => Ok(number(to_number(value)? + 1.0)),
+        UnaryOp::Decrement => Ok(number(to_number(value)? - 1.0)),
         UnaryOp::Minus => Ok(number(-to_number(value)?)),
         UnaryOp::BitNot => Ok(number(f64::from(!to_int32(to_number(value)?)))),
         UnaryOp::Typeof => Err(Fault::Unsupported),

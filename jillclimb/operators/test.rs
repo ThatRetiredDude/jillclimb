@@ -120,3 +120,17 @@ fn bitwise_operations() {
         );
     }
 }
+
+/// Updates use numeric addition and subtraction. Postfix conversion must
+/// retain negative zero, and large increments round to binary64.
+#[test]
+fn updates() {
+    check(unary::<()>(UnaryOp::ToNumeric, Number(-0.0)).unwrap(), -0.0);
+    check(unary::<()>(UnaryOp::Increment, Null).unwrap(), 1.0);
+    check(unary::<()>(UnaryOp::Decrement, Boolean(true)).unwrap(), 0.0);
+    let large = 9_007_199_254_740_992.0;
+    check(
+        unary::<()>(UnaryOp::Increment, Number(large)).unwrap(),
+        large,
+    );
+}
