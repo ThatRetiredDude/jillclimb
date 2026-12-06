@@ -4,6 +4,7 @@
 #![no_std]
 
 use core::ops::Range;
+use core::pin::pin;
 
 use call::{BuiltinStep, Call, ErrorKind};
 use coerce::Text;
@@ -50,7 +51,7 @@ impl Instance {
         let original = PatternSource::new(heap.string(source)?, heap.string(flags)?)
             .ok_or(Fault::InvalidState)?;
         let (batch, result, next) = {
-            let (mut slots, mut live) = original.reserve(host, budget).await?;
+            let (mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
             let pattern = original
                 .parse(host, &mut live, slots.as_mut())?
                 .ok_or(Fault::InvalidState)?;
@@ -82,13 +83,13 @@ impl Instance {
                 let frames: &mut [MatchFrame] = stack.as_mut().map_or(&mut [], AsMut::as_mut);
                 match pass.run(host, &mut live, frames, None)? {
                     Progress::Grow(need) => {
-                        stack = Some(regexp_exec::grow(host, &mut live, stack, need).await?);
+                        stack = Some(pin!(regexp_exec::grow(host, &mut live, stack, need)).await?);
                     }
                     Progress::Done(size) => break size,
                 }
             };
             if size.matched || !args.stored {
-                heap.reserve(host, &mut live, 1, size.len).await?;
+                pin!(heap.reserve(host, &mut live, 1, size.len)).await?;
             }
             let mut batch = heap.batch();
             let result = if size.matched {
@@ -372,7 +373,7 @@ where
     let Some(args) = Arguments::new(host, budget, heap, call)? else {
         return Ok(TYPE_ERROR);
     };
-    let step = get_flags(host, budget, heap, id).await?;
+    let step = pin!(get_flags(host, budget, heap, id)).await?;
     budget.charge(host, Resource::Fuel, 1)?;
     let BuiltinStep::Return(value) = step else {
         return Ok(step);
@@ -382,7 +383,7 @@ where
     };
     let modes = Modes::scan(host, budget, observed.units(heap.strings()?)?)?;
     let ObjectKind::RegExp { source, flags } = heap.kind(id)? else {
-        if modes.global && !regexp_instance::reset(host, budget, heap, id).await? {
+        if modes.global && !pin!(regexp_instance::reset(host, budget, heap, id)).await? {
             return Ok(TYPE_ERROR);
         }
         regexp_exec::native_exec(host, budget, heap, id)?;
@@ -408,5 +409,5 @@ where
         first,
         modes,
     };
-    instance.replace(host, budget, heap, &args).await
+    pin!(instance.replace(host, budget, heap, &args)).await
 }
