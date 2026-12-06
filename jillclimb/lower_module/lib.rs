@@ -33,7 +33,7 @@ where
         Declaration::Var
     } else if node.kind == Kind::Let {
         Declaration::Let
-    } else if node.kind == Kind::Const {
+    } else if matches!(node.kind, Kind::Const | Kind::Using | Kind::AwaitUsing) {
         Declaration::Const
     } else {
         return Err(Fault::Unsupported);

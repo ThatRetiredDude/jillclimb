@@ -256,7 +256,10 @@ where
     if node.kind == Kind::Try {
         return lower_try::start(pass, dst, node);
     }
-    if matches!(node.kind, Kind::Let | Kind::Var | Kind::Const) {
+    if matches!(
+        node.kind,
+        Kind::Let | Kind::Var | Kind::Const | Kind::Using | Kind::AwaitUsing
+    ) {
         return pass.push(
             dst,
             Task::Statements(node.first_child.ok_or(Fault::InvalidState)?),

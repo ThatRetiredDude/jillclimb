@@ -27,10 +27,11 @@ impl Scope {
     ) -> Result<(), Fault<H::Error>>
     where
         H: CodeHost,
-        F: Slot<Task> + Slot<lower_function::Step>,
+        F: Slot<Task> + Slot<lower_function::Step> + Slot<lower_try::Step>,
     {
+        let mut resources = None;
         if let Some(first) = node.first_child {
-            self.instantiate(
+            resources = self.instantiate(
                 pass,
                 dst,
                 Items {
@@ -53,7 +54,12 @@ impl Scope {
             }
         }
         if let Some(first) = node.first_child {
-            pass.push(dst, Task::Statements(first))?;
+            let body = if let Some(id) = resources {
+                lower_try::resources(pass, dst, lower_try::Resources::Statements(id))?
+            } else {
+                dst
+            };
+            pass.push(body, Task::Statements(first))?;
         }
         Ok(())
     }
@@ -63,7 +69,7 @@ impl Scope {
         pass: &mut Pass<'_, H, F>,
         dst: Register,
         items: Items,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<Option<Id>, Fault<H::Error>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<lower_function::Step>,
@@ -71,11 +77,12 @@ impl Scope {
         let mut entered = self != Self::Block;
         let mut functions = false;
         let mut body_lexicals = false;
+        let mut resources = None;
         let mut iter = items;
-        while let Some(statement) = iter.next(pass)? {
+        while let Some((id, statement)) = iter.next(pass)? {
             let function = hoisted_function(statement);
-            if matches!(statement.kind, Kind::Using | Kind::AwaitUsing) {
-                return Err(Fault::Unsupported);
+            if resources.is_none() && matches!(statement.kind, Kind::Using | Kind::AwaitUsing) {
+                resources = Some(id);
             }
             if function || lexical(statement.kind) {
                 if self == Self::Module {
@@ -114,7 +121,7 @@ impl Scope {
             pass.emit(Instruction::EnterScope)?;
             pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
             let mut iter = items;
-            while let Some(statement) = iter.next(pass)? {
+            while let Some((_, statement)) = iter.next(pass)? {
                 if lexical(statement.kind) {
                     declare(pass, statement)?;
                 }
@@ -123,7 +130,7 @@ impl Scope {
         if functions {
             self.functions(pass, dst, items)?;
         }
-        Ok(())
+        Ok(resources)
     }
 
     const fn var_kind(self) -> Declaration {
@@ -150,7 +157,7 @@ impl Scope {
         F: Slot<Task> + Slot<lower_function::Step>,
     {
         let src = pass.after(dst)?;
-        while let Some(statement) = items.next(pass)? {
+        while let Some((_, statement)) = items.next(pass)? {
             if hoisted_function(statement) {
                 let name = declared_name(pass, statement)?;
                 lower_function::declaration(pass, src, statement, name)?;
@@ -178,7 +185,10 @@ struct Items {
 }
 
 impl Items {
-    fn next<H, F>(&mut self, pass: &mut Pass<'_, H, F>) -> Result<Option<Node>, Fault<H::Error>>
+    fn next<H, F>(
+        &mut self,
+        pass: &mut Pass<'_, H, F>,
+    ) -> Result<Option<(Id, Node)>, Fault<H::Error>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -200,9 +210,10 @@ impl Items {
             };
         }
         pass.charge(1)?;
-        let node = pass.node(self.item.ok_or(Fault::InvalidState)?)?;
+        let id = self.item.ok_or(Fault::InvalidState)?;
+        let node = pass.node(id)?;
         self.item = node.next;
-        Ok(Some(pass.unlabel(node)?))
+        Ok(Some((id, pass.unlabel(node)?)))
     }
 }
 
@@ -218,14 +229,19 @@ where
     F: Slot<Task> + Slot<lower_function::Step>,
 {
     let discriminant = pass.after(dst)?;
-    Scope::Block.instantiate(
+    let resources = Scope::Block.instantiate(
         pass,
         discriminant,
         Items {
             item: None,
             clause: Some(first),
         },
-    )
+    )?;
+    // A direct using declaration in a case clause is an early error.
+    if resources.is_some() {
+        return Err(Fault::InvalidState);
+    }
+    Ok(())
 }
 
 /// Normal block functions are instantiated at scope entry. The additional
@@ -254,7 +270,10 @@ const fn hoisted_function(node: Node) -> bool {
 }
 
 const fn lexical(kind: Kind) -> bool {
-    matches!(kind, Kind::Let | Kind::Const | Kind::ClassDeclaration)
+    matches!(
+        kind,
+        Kind::Let | Kind::Const | Kind::ClassDeclaration | Kind::Using | Kind::AwaitUsing
+    )
 }
 
 /// Class and function declarations keep the binding identifier as their
@@ -289,7 +308,7 @@ where
         Declaration::Var
     } else if node.kind == Kind::Let {
         Declaration::Let
-    } else if node.kind == Kind::Const {
+    } else if matches!(node.kind, Kind::Const | Kind::Using | Kind::AwaitUsing) {
         Declaration::Const
     } else {
         return Err(Fault::Unsupported);
@@ -326,7 +345,7 @@ pub fn initialize<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task>,
+    F: Slot<Task> + Slot<lower_try::Step>,
 {
     let declaration = pass.node(binding.parent.ok_or(Fault::InvalidState)?)?;
     let id = binding.first_child.ok_or(Fault::InvalidState)?;
@@ -358,6 +377,9 @@ where
     };
     if let Some(init) = target.next {
         pass.push(dst, Task::Emit(store))?;
+        if matches!(declaration.kind, Kind::Using | Kind::AwaitUsing) {
+            lower_try::register(pass, src, declaration.kind == Kind::AwaitUsing)?;
+        }
         pass.push(src, Task::Named(init, name))
     } else {
         pass.load(src, Constant::Undefined)?;

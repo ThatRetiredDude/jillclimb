@@ -1,4 +1,4 @@
-//! Protected regions and abrupt completions in ECMA-262 try statements.
+//! Protected regions and shared cleanup paths for abrupt completions.
 #![forbid(unsafe_code)]
 #![no_std]
 
@@ -6,8 +6,11 @@ use bytecode::{
     BinaryOp, CodeHost, Condition, Constant, Declaration, Instruction, Register, Target,
 };
 use lower_core::{Exit, Pass, PatternMode, Slot, Task};
+use lower_resource::Records;
 use policy::Fault;
 use syntax::{Id, Kind, Node};
+
+pub use lower_resource::Resources;
 
 const UNRESOLVED: Target = Target(u32::MAX);
 
@@ -16,18 +19,27 @@ pub struct Step(Stage);
 
 #[derive(Clone, Copy)]
 enum Stage {
+    Register {
+        asynchronous: bool,
+    },
     Catch {
         handler: Target,
         clause: Id,
     },
     Finally {
         handler: Target,
-        body: Id,
+        body: Finalizer,
         exits: Option<Exits>,
     },
     Resume {
         dispatch: Option<Target>,
     },
+}
+
+#[derive(Clone, Copy)]
+enum Finalizer {
+    Block(Id),
+    Dispose(Records),
 }
 
 /// The first abrupt exit provides a forward jump to the finalizer. Each
@@ -70,7 +82,7 @@ where
             dst,
             Step(Stage::Finally {
                 handler,
-                body,
+                body: Finalizer::Block(body),
                 exits: None,
             }),
         )?;
@@ -80,6 +92,48 @@ where
         pass.push(dst, Step(Stage::Catch { handler, clause }))?;
     }
     pass.push(dst, Task::Node(body))
+}
+
+/// Enter the protected part of a scope after declaration instantiation.
+/// Its finalizer runs before the enclosing environment is left.
+pub fn resources<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    declarations: Resources,
+) -> Result<Register, Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step>,
+{
+    let records = Records::open(pass, dst, declarations)?;
+    let scopes = pass.scopes()?;
+    let handler = pass.emit(Instruction::Handler {
+        target: UNRESOLVED,
+        dst,
+        scopes,
+    })?;
+    pass.push(
+        dst,
+        Step(Stage::Finally {
+            handler,
+            body: Finalizer::Dispose(records),
+            exits: None,
+        }),
+    )?;
+    Ok(records.body())
+}
+
+/// Schedule method capture between initializer evaluation and binding.
+pub fn register<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    src: Register,
+    asynchronous: bool,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step>,
+{
+    pass.push(src, Step(Stage::Register { asynchronous }))
 }
 
 pub fn resume<H, F>(
@@ -92,6 +146,20 @@ where
     F: Slot<Task> + Slot<Step>,
 {
     match step.0 {
+        Stage::Register { asynchronous } => {
+            for index in (0..pass.depth()).rev() {
+                if let Some((outer, mut step)) = pass.frame::<Step>(index)?
+                    && let Stage::Finally {
+                        body: Finalizer::Dispose(ref mut records),
+                        ..
+                    } = step.0
+                {
+                    records.acquire(pass, dst, asynchronous)?;
+                    return pass.replace(index, outer, step);
+                }
+            }
+            Err(Fault::InvalidState)
+        }
         Stage::Catch { handler, clause } => {
             let skip = pass.emit(Instruction::Jump { target: UNRESOLVED })?;
             pass.patch(handler, pass.current())?;
@@ -119,6 +187,12 @@ where
             // Preserve the pending value in dst and its kind in tag. Null is
             // normal, true is throw, and numbers select abrupt continuations.
             let tag = pass.after(dst)?;
+            if let Finalizer::Dispose(records) = body {
+                pass.emit(Instruction::Move {
+                    dst,
+                    src: records.body(),
+                })?;
+            }
             pass.load(tag, Constant::Null)?;
             let normal = pass.emit(Instruction::Jump { target: UNRESOLVED })?;
             pass.patch(handler, pass.current())?;
@@ -127,11 +201,16 @@ where
             if let Some(exits) = exits {
                 pass.patch(exits.enter, pass.current())?;
             }
-            let inner = pass.after(tag)?;
-            pass.load(inner, Constant::Undefined)?;
             let dispatch = exits.map(|exits| exits.dispatch);
             pass.push(dst, Step(Stage::Resume { dispatch }))?;
-            pass.push(inner, Task::Node(body))
+            match body {
+                Finalizer::Block(body) => {
+                    let inner = pass.after(tag)?;
+                    pass.load(inner, Constant::Undefined)?;
+                    pass.push(inner, Task::Node(body))
+                }
+                Finalizer::Dispose(records) => records.dispose(pass, dst),
+            }
         }
         Stage::Resume { dispatch } => {
             // A normal finalizer discards its own statement completion.
@@ -197,7 +276,7 @@ where
             continue;
         };
         match step.0 {
-            Stage::Catch { .. } => {}
+            Stage::Catch { .. } | Stage::Register { .. } => {}
             Stage::Resume { .. } => {
                 // An abrupt exit from the finalizer overrides the pending value.
                 pass.emit(Instruction::Move {
