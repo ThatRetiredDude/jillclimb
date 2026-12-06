@@ -1,0 +1,34 @@
+load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
+
+exports_files(["LICENSE"])
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+    deps = ["//jillclimb/gregorian"],
+)
+
+genrule(
+    name = "tables",
+    srcs = ["years.txt"],
+    outs = ["tables.in"],
+    cmd = "$(location :generate) $(location years.txt) > $@",
+    tools = [":generate"],
+)
+
+interpreter_library(
+    name = "lunar",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/gregorian"],
+)
+
+host_test(
+    name = "lunar_test",
+    src = "test.rs",
+    deps = [
+        ":lunar",
+        "//jillclimb/gregorian",
+    ],
+)
