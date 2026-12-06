@@ -5,9 +5,8 @@
 
 use core::ops::Range;
 
-use case_mapping::CaseFolding;
-use character::{is_line_terminator, is_white_space};
 use regexp::{Error, Flags, Id, Node, Pattern, Set};
+use regexp_character::{Character, canonicalize, line, word};
 use utf16::CodePoint;
 
 /// One search on an immutable pattern and subject. Indices count UTF-16 units.
@@ -121,6 +120,16 @@ impl<'a> Matcher<'a> {
                     self.then(Return::Look(self.state.choice))?;
                     self.state.direction = direction;
                     Action::Visit(body)
+                }
+                Action::Shorten(flags, stop) => {
+                    let (_, to) = self
+                        .state
+                        .direction
+                        .reverse()
+                        .read(self.input, self.state.at, flags)
+                        .ok_or(Error::InvalidState)?;
+                    self.state.at = to;
+                    self.endpoints(flags, stop)?
                 }
                 Action::Repeat(id, count) => self.repeat(id, count)?,
                 Action::Enter(id, count) => self.enter(id, count)?,
@@ -311,7 +320,26 @@ impl<'a> Matcher<'a> {
                 self.choose(Action::Visit(right))?;
                 Action::Visit(left)
             }
-            Node::Repeat { .. } => Action::Repeat(id, 0),
+            Node::Repeat {
+                body,
+                min,
+                max,
+                lazy,
+                first,
+                end,
+            } => {
+                if !lazy
+                    && first == end
+                    && let Some(atom) = Character::atom(
+                        self.pattern,
+                        self.pattern.node(body).ok_or(Error::InvalidState)?,
+                    )
+                {
+                    self.greedy(atom, min, max, step)?
+                } else {
+                    Action::Repeat(id, 0)
+                }
+            }
             Node::Capture(number, body) => {
                 self.then(Return::Capture(number, at))?;
                 Action::Visit(body)
@@ -369,10 +397,10 @@ impl<'a> Matcher<'a> {
                 let boundary = word_at(Direction::Backward) != word_at(Direction::Forward);
                 Action::require(boundary != negative)
             }
-            Node::Literal(literal, flags) => self.consume(flags, |cp| {
-                canonicalize(flags, cp) == canonicalize(flags, literal)
-            }),
-            Node::Dot(flags) => self.consume(flags, |cp| flags.dot_all() || !line(cp)),
+            Node::Literal(..) | Node::Dot(_) => {
+                let character = Character::atom(self.pattern, node).ok_or(Error::InvalidState)?;
+                self.consume(character.flags(), |cp| character.matches(cp))
+            }
             Node::Class(root, flags) => {
                 let to = if self.pattern.may_contain_strings(root) {
                     let width = self.pattern.max_units(root).ok_or(Error::InvalidState)?;
@@ -385,6 +413,46 @@ impl<'a> Matcher<'a> {
                 Action::Class(root, flags, to)
             }
         })
+    }
+
+    /// A character consumes exactly one input element and has no side effects.
+    /// Remember the first legal end so a single choice can visit all remaining
+    /// ends in reverse order, even for a mixture of one- and two-unit elements.
+    fn greedy<E>(
+        &mut self,
+        atom: Character,
+        min: u64,
+        max: Option<u64>,
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Action, Error<E>> {
+        let flags = atom.flags();
+        let mut stop = self.state.at;
+        let mut count = 0_u64;
+        while Some(count) != max {
+            step().map_err(Error::Work)?;
+            let Some((cp, to)) = self.state.direction.read(self.input, self.state.at, flags) else {
+                break;
+            };
+            if !atom.matches(cp) {
+                break;
+            }
+            self.state.at = to;
+            count = count.checked_add(1).ok_or(Error::Overflow)?;
+            if count == min {
+                stop = to;
+            }
+        }
+        if count < min {
+            return Ok(Action::Backtrack);
+        }
+        self.endpoints(flags, stop)
+    }
+
+    fn endpoints<E>(&mut self, flags: Flags, stop: usize) -> Result<Action, Error<E>> {
+        if self.state.at != stop {
+            self.choose(Action::Shorten(flags, stop))?;
+        }
+        Ok(Action::Resume)
     }
 
     fn consume(&mut self, flags: Flags, test: impl FnOnce(u32) -> bool) -> Action {
@@ -449,7 +517,13 @@ impl<'a> Matcher<'a> {
             Some((cp, end)) if end == text.len() => Some(cp),
             _ => None,
         };
-        let matched = match self.pattern.set(id).ok_or(Error::InvalidState)? {
+        let set = self.pattern.set(id).ok_or(Error::InvalidState)?;
+        if let Some(cp) = single
+            && let Some(character) = Character::member(set, flags)
+        {
+            return Ok(Action::Truth(character.matches(cp)));
+        }
+        let matched = match set {
             Set::Union(left, right) => return self.operand(left, Operation::Union(right)),
             Set::Intersection(left, right) => {
                 return self.operand(left, Operation::Intersection(right));
@@ -463,27 +537,9 @@ impl<'a> Matcher<'a> {
                 }
                 false
             }
-            Set::Empty => false,
-            Set::Range(start, end) => single.is_some_and(|cp| {
-                any_equivalent(flags, cp, |other| (start..=end).contains(&other))
-            }),
-            Set::Digit => matches!(single, Some(0x30..=0x39)),
-            Set::Word => single.is_some_and(|cp| word(cp, flags)),
-            Set::Space => single
-                .and_then(char::from_u32)
-                .is_some_and(|c| is_white_space(c) || is_line_terminator(c)),
+            Set::Empty | Set::Digit | Set::Word | Set::Space | Set::Range(..) => false,
             Set::Property(property, negative) => {
-                if let Some(cp) = single {
-                    // In /iu, \P takes the complement before case folding.
-                    // In /iv both operands of subtraction are folded first.
-                    if negative && flags.unicode() {
-                        any_equivalent(flags, cp, |other| !property.contains(other))
-                    } else {
-                        any_equivalent(flags, cp, |other| property.contains(other)) != negative
-                    }
-                } else {
-                    !negative && property.contains_sequence(text, flags.ignore_case())
-                }
+                !negative && property.contains_sequence(text, flags.ignore_case())
             }
             Set::String(name) => {
                 let letters = self.pattern.letters(name).ok_or(Error::InvalidState)?;
@@ -662,6 +718,7 @@ enum Action {
     Resume,
     Backtrack,
     Look(Id, Direction),
+    Shorten(Flags, usize),
     Repeat(Id, u64),
     Enter(Id, u64),
     Clear(Id, u32, u32),
@@ -790,38 +847,4 @@ fn splits_pair(input: &[u16], at: usize) -> bool {
     at.checked_sub(1)
         .and_then(|prev| CodePoint::at(input, prev))
         .is_some_and(|cp| cp.width() == 2)
-}
-
-fn line(cp: u32) -> bool {
-    char::from_u32(cp).is_some_and(is_line_terminator)
-}
-
-fn word(cp: u32, flags: Flags) -> bool {
-    matches!(canonicalize(flags, cp), 0x30..=0x39 | 0x41..=0x5a | 0x5f | 0x61..=0x7a)
-}
-
-const fn folding(flags: Flags) -> Option<CaseFolding> {
-    if !flags.ignore_case() {
-        None
-    } else if flags.full_unicode() {
-        Some(CaseFolding::Unicode)
-    } else {
-        Some(CaseFolding::Legacy)
-    }
-}
-
-fn canonicalize(flags: Flags, cp: u32) -> u32 {
-    if let Some(fold) = folding(flags) {
-        fold.canonicalize(cp)
-    } else {
-        cp
-    }
-}
-
-fn any_equivalent(flags: Flags, cp: u32, mut predicate: impl FnMut(u32) -> bool) -> bool {
-    if let Some(fold) = folding(flags) {
-        fold.equivalents(cp).any(predicate)
-    } else {
-        predicate(cp)
-    }
 }

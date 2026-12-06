@@ -360,3 +360,62 @@ fn reborrow_capture_prefix() {
     assert_eq!(matched.capture(3), Some(1..2));
     assert!(matched.descriptor().bind(&frames[..2]).is_none());
 }
+
+/// Repeating a character needs bounded scratch even when the whole
+/// subject matches. Every character still consumes at least one work unit.
+#[test]
+fn long_character_repeat() {
+    let mut slots = Vec::new();
+    let re = pattern(r"^\P{ASCII}+$", "u", &mut slots);
+    let input = [0xd83d, 0xdc1b, 0xd800, 0x1234].repeat(65_536);
+    let mut scratch = [Frame::default(); 4];
+    let mut steps = 0;
+    let mut matcher = Matcher::new(re, &input, 0);
+    let outcome = matcher
+        .run(&mut scratch, || {
+            steps += 1;
+            UNMETERED()
+        })
+        .unwrap();
+    let Outcome::Matched(found) = outcome else {
+        panic!("expected bounded match")
+    };
+    assert_eq!(found.capture(0), Some(0..input.len()));
+    assert!((196_608..197_000).contains(&steps));
+    let mut left = 100;
+    let mut matcher = Matcher::new(re, &input, 0);
+    let outcome = matcher.run(&mut scratch, || {
+        if left == 0 {
+            return Err(Cancelled);
+        }
+        left -= 1;
+        Ok(())
+    });
+    assert!(matches!(outcome, Err(Error::Work(Cancelled))));
+    assert!(matches!(
+        matcher.run(&mut scratch, UNMETERED),
+        Err(Error::InvalidState)
+    ));
+}
+
+/// Shorter ends are tried one code point at a time in both directions.
+/// Failed continuations restore captures without crossing the minimum.
+#[test]
+fn shorter_character_runs() {
+    let input = "🐛ab🪺";
+    assert_eq!(
+        exec("^(.{2,4})(.)(.)$", "u", input, 0),
+        Some(vec![Some(0..6), Some(0..3), Some(3..4), Some(4..6)])
+    );
+    assert_eq!(
+        exec("(?<=^(.)(.)(.{2,4}))$", "v", input, 0),
+        Some(vec![Some(6..6), Some(0..2), Some(2..3), Some(3..6)])
+    );
+    assert_eq!(whole("^.{3,4}..$", "u", input), None);
+    assert_eq!(whole("^.{2,3}..$", "u", input), Some(0..6));
+    assert_eq!(whole("^.{2,3}..$", "", input), None);
+    assert_eq!(whole("^(?i:k+)k$", "u", "Kkk"), Some(0..3));
+    assert_eq!(whole(r"^\P{Lowercase_Letter}+a$", "iu", "aa"), Some(0..2));
+    assert_eq!(whole(r"^\P{Lowercase_Letter}+a$", "iv", "aa"), None);
+    assert_eq!(whole(r"^[\q{ab|a}]+b$", "v", "abab"), Some(0..4));
+}
