@@ -383,6 +383,8 @@ where
         // internal-slot validator is available.
         ObjectKind::Arguments { .. }
         | ObjectKind::Generator(_)
+        | ObjectKind::Collection(_)
+        | ObjectKind::CollectionIterator(_)
         | ObjectKind::DateTimeFormat { .. }
         | ObjectKind::NumberFormat { .. }
         | ObjectKind::FormatFunction(_) => Err(Fault::Unsupported.into()),

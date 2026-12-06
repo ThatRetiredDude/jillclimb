@@ -8,6 +8,7 @@ host_library(
     deps = [
         "//jillclimb/bigint_store",
         "//jillclimb/buffers",
+        "//jillclimb/collection",
         "//jillclimb/environment",
         "//jillclimb/heap",
         "//jillclimb/jobs",

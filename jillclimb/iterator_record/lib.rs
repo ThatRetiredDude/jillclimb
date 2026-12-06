@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use access::Get;
+use access::{Get, named};
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use intrinsic::WellKnownSymbol;
@@ -16,10 +16,21 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 #[derive(Clone, Copy, Debug)]
 pub struct Record {
     object: ObjectId,
-    next: Value,
+    next: Option<ObjectId>,
 }
 
 impl Record {
+    /// Non-object next methods all throw on the first step. Keep only a
+    /// possible callee in the cursor without testing callability early.
+    const fn new(object: ObjectId, next: Value) -> Self {
+        let next = if let Value::Object(id) = next {
+            Some(id)
+        } else {
+            None
+        };
+        Self { object, next }
+    }
+
     /// Synchronous `GetIterator`. Getter and method receive the original
     /// value even if lookup required wrapping a primitive.
     pub async fn open<H>(
@@ -32,19 +43,11 @@ impl Record {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
-        if !matches!(source, Value::Null | Value::Undefined | Value::Object(_)) {
-            heap.reserve(host, budget, 1, 0).await?;
-        }
-        // The lookup result cannot refer to the temporary wrapper. Keep
-        // its slot unpublished even when lookup succeeds.
-        let mut batch = heap.batch();
-        let Some(object) = to_object::to_object_in(host, budget, &mut batch, source)? else {
-            return Ok(Progress::complete(TYPE_ERROR));
-        };
-        let key = PropertyKey::Symbol(batch.well_known(WellKnownSymbol::Iterator)?);
-        match access::get(host, budget, &batch, object, key)? {
-            Get::Getter(callee) => Ok(Progress::call(callee, source, Stage::Method(source))),
-            Get::Value(method) => Self::from_method(host, budget, &batch, source, method),
+        let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
+        match access::get_v(host, budget, heap, source, key).await? {
+            Some(Get::Getter(callee)) => Ok(Progress::call(callee, source, Stage::Method(source))),
+            Some(Get::Value(method)) => Self::from_method(host, budget, heap, source, method),
+            None => Ok(Progress::complete(TYPE_ERROR)),
         }
     }
 
@@ -86,7 +89,7 @@ impl Record {
                 Value::Object(object),
                 Stage::Next(object),
             )),
-            Get::Value(next) => Ok(Progress::Opened(Self { object, next })),
+            Get::Value(next) => Ok(Progress::Opened(Self::new(object, next))),
         }
     }
 
@@ -101,7 +104,7 @@ impl Record {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
-        if let Value::Object(callee) = self.next
+        if let Some(callee) = self.next
             && heap.kind(callee)?.is_callable()
         {
             Ok(Progress::call(
@@ -195,10 +198,7 @@ impl Resume {
                 };
                 Record::direct(host, budget, heap, object)
             }
-            Stage::Next(object) => Ok(Progress::Opened(Record {
-                object,
-                next: value,
-            })),
+            Stage::Next(object) => Ok(Progress::Opened(Record::new(object, value))),
             Stage::Result => {
                 let Value::Object(object) = value else {
                     return Ok(Progress::complete(TYPE_ERROR));
@@ -283,21 +283,4 @@ const fn close_error(original: BuiltinStep, error: BuiltinStep) -> Progress {
         BuiltinStep::Return(_) => Progress::complete(error),
         BuiltinStep::Error(_) | BuiltinStep::Throw(_) => Progress::complete(original),
     }
-}
-
-fn named<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    object: ObjectId,
-    name: &[u16],
-) -> Result<Get, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    heap.check_value(Value::Object(object))?;
-    let Some(key) = heap.find(host, budget, name)? else {
-        return Ok(Get::Value(Value::Undefined));
-    };
-    access::get(host, budget, heap, object, PropertyKey::String(key))
 }

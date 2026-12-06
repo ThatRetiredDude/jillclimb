@@ -2136,6 +2136,8 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::HostFunction(Some(_))
             | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. }
+            | ObjectKind::Collection(_)
+            | ObjectKind::CollectionIterator(_)
             | ObjectKind::DateTimeFormat { .. }
             | ObjectKind::NumberFormat { .. }
             | ObjectKind::FormatFunction(_) => {

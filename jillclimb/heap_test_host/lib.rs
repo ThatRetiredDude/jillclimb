@@ -7,6 +7,7 @@ use std::task::{Context, Poll, Waker};
 
 use bigint_store::BigIntHost;
 use buffers::{BufferHost, BufferSlot};
+use collection::{CollectionHost, CollectionSlot};
 use environment::{EnvironmentHost, EnvironmentSlot};
 use heap::{HeapHost, HeapSlot};
 use jobs::{JobHost, JobSlot};
@@ -62,6 +63,14 @@ impl BigIntHost for Local {
 
     async fn bigint_buffer(&self, words: usize) -> Result<Self::BigIntBuffer, Self::Error> {
         slots(words)
+    }
+}
+
+impl CollectionHost for Local {
+    type CollectionBuffer = Vec<CollectionSlot>;
+
+    async fn collection_buffer(&self, count: usize) -> Result<Self::CollectionBuffer, Self::Error> {
+        slots(count)
     }
 }
 

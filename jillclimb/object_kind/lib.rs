@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use buffers::BufferId;
+use collection::{CollectionId, CollectionIterator};
 use intrinsic::Builtin;
 use jobs::{Function, Promise};
 use typed_array::{DataView, TypedArray};
@@ -57,6 +58,8 @@ pub enum ObjectKind {
         unicode: bool,
         done: bool,
     },
+    Collection(CollectionId),
+    CollectionIterator(CollectionIterator),
     ArrayBuffer(BufferId),
     TypedArray {
         buffer: ObjectId,

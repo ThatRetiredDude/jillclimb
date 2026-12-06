@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "map_group",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/array_like",
+        "//jillclimb/call",
+        "//jillclimb/collection",
+        "//jillclimb/collection_constructor",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/iterable_entries",
+        "//jillclimb/policy",
+        "//jillclimb/value",
+    ],
+)
