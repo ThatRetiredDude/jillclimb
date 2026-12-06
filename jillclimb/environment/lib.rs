@@ -5,6 +5,7 @@
 
 use core::future::Future;
 use core::num::NonZeroU32;
+use core::pin::pin;
 
 use heap_storage::Storage;
 use policy::{Budget, Fault, Host, Resource};
@@ -52,8 +53,7 @@ impl<H: EnvironmentHost> Environments<H> {
         budget: &mut Budget,
         additional: usize,
     ) -> Result<(), Fault<H::Error>> {
-        self.reserve_with(host, budget, additional, async |_| Ok(()))
-            .await
+        pin!(self.reserve_with(host, budget, additional, async |_| Ok(()))).await
     }
 
     /// Keep a replacement provisional across a related storage request.
@@ -73,13 +73,12 @@ impl<H: EnvironmentHost> Environments<H> {
         let count = self.len.checked_add(additional).ok_or(Fault::Overflow)?;
         let capacity = self.slots.capacity();
         if count <= capacity {
-            return prepare(budget).await;
+            return pin!(prepare(budget)).await;
         }
         let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
         let count = budget.growth::<EnvironmentSlot, _>(capacity, count, bound)?;
-        let (buffer, mut memory) = budget
-            .storage(host, count, || host.environment_buffer(count))
-            .await?;
+        let (buffer, mut memory) =
+            pin!(budget.storage(host, count, || host.environment_buffer(count))).await?;
         let mut slots = Storage::accepted(buffer, count);
         let source = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
         heap_storage::copy(host, &mut memory, source, slots.write()?)?;
@@ -87,7 +86,7 @@ impl<H: EnvironmentHost> Environments<H> {
             .checked_mul(size_of::<EnvironmentSlot>())
             .ok_or(Fault::Overflow)?;
         memory.check(host)?;
-        prepare(&mut memory).await?;
+        pin!(prepare(&mut memory)).await?;
         memory.release(Resource::MemoryBytes, old_bytes)?;
         self.slots = slots;
         memory.keep();

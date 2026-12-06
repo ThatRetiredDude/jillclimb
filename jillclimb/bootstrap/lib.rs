@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use core::f64::consts;
+use core::pin::pin;
 
 use call::ErrorKind;
 use heap::{Heap, HeapHost, ObjectKind};
@@ -254,7 +255,7 @@ pub struct Pristine<H: HeapHost> {
 impl<H: HeapHost> Pristine<H> {
     pub async fn new(host: &H, policy: &Policy) -> Result<Self, Fault<H::Error>> {
         let mut budget = Budget::new(policy);
-        let heap = initialize(host, &mut budget).await?;
+        let heap = pin!(initialize(host, &mut budget)).await?;
         Ok(Self {
             heap,
             fuel: budget.used(Resource::Fuel),
@@ -269,7 +270,7 @@ impl<H: HeapHost> Pristine<H> {
     ) -> Result<Heap<H>, Fault<H::Error>> {
         let memory = budget.used(Resource::MemoryBytes);
         let fuel = budget.used(Resource::Fuel);
-        let heap = self.heap.duplicate(host, budget).await?;
+        let heap = pin!(self.heap.duplicate(host, budget)).await?;
         // Count at least the work of fresh initialization, even on a cache hit.
         let result = if let Some(copied) = budget.used(Resource::Fuel).checked_sub(fuel) {
             budget.charge(host, Resource::Fuel, self.fuel.saturating_sub(copied))
@@ -684,8 +685,7 @@ where
     let before = budget.used(Resource::MemoryBytes);
     let capacity = Capacity::realm().ok_or(Fault::Overflow)?;
     let mut heap = Heap::new();
-    heap.reserve(host, budget, capacity.slots, capacity.units)
-        .await?;
+    pin!(heap.reserve(host, budget, capacity.slots, capacity.units)).await?;
     let result =
         Installer::new(host, budget, &mut heap).and_then(|mut installer| installer.populate());
     publish(heap, budget, before, result)

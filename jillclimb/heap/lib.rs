@@ -143,9 +143,7 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
-        let replacement = self
-            .replacement(host, &mut guard, slots.next, units.next)
-            .await?;
+        let replacement = pin!(self.replacement(host, &mut guard, slots.next, units.next)).await?;
         guard.release(Resource::MemoryBytes, old_bytes)?;
         if replacement.slots.capacity() != 0 {
             self.slots = replacement.slots;
@@ -175,7 +173,7 @@ impl<H: HeapHost> Heap<H> {
             return Err(Fault::Capacity);
         }
         let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
-        let fresh = self.replacement(host, &mut guard, slots, units).await?;
+        let fresh = pin!(self.replacement(host, &mut guard, slots, units)).await?;
         guard.keep();
         Ok(Self {
             slots: fresh.slots,
@@ -198,9 +196,7 @@ impl<H: HeapHost> Heap<H> {
         let slots = if slots == 0 {
             Storage::empty()
         } else {
-            let buffer = guard
-                .extend_storage(host, slots, || host.heap_slots(slots))
-                .await?;
+            let buffer = pin!(guard.extend_storage(host, slots, || host.heap_slots(slots))).await?;
             let mut fresh = Storage::accepted(buffer, slots);
             copy(host, guard, self.slots()?, fresh.write()?)?;
             fresh
@@ -208,9 +204,8 @@ impl<H: HeapHost> Heap<H> {
         let units = if units == 0 {
             Storage::empty()
         } else {
-            let buffer = guard
-                .extend_storage(host, units, || host.string_units(units))
-                .await?;
+            let buffer =
+                pin!(guard.extend_storage(host, units, || host.string_units(units))).await?;
             let mut fresh = Storage::accepted(buffer, units);
             copy(host, guard, self.units()?, fresh.write()?)?;
             fresh
