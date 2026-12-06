@@ -6,6 +6,7 @@
 use core::future::Future;
 
 use policy::{Budget, Fault, Host, Resource};
+use promise_elements::Element;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, Value};
 
@@ -527,6 +528,8 @@ pub enum Function {
         rejected: bool,
     },
     Thunk(Settlement),
+    Element(Element),
+    RejectElement(ObjectId),
 }
 
 impl Function {
@@ -556,6 +559,14 @@ impl Function {
                 out.u32(ctor.index())?;
                 out.u32(callback.index())?;
                 out.flag(rejected)
+            }
+            Self::Element(element) => {
+                out.u8(6)?;
+                element.write_snapshot(out)
+            }
+            Self::RejectElement(id) => {
+                out.u8(7)?;
+                out.u32(id.index())
             }
             Self::Thunk(Settlement::Fulfilled(value)) => {
                 out.u8(4)?;
@@ -611,6 +622,8 @@ impl Function {
             }),
             4 => Ok(Self::Thunk(Settlement::Fulfilled(input.value()?))),
             5 => Ok(Self::Thunk(Settlement::Rejected(input.value()?))),
+            6 => Ok(Self::Element(Element::read_snapshot(input)?)),
+            7 => Ok(Self::RejectElement(ObjectId::new(input.u32()?))),
             _ => Err(SnapshotError::Invalid),
         }
     }

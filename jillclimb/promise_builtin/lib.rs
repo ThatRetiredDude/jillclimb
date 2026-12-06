@@ -13,6 +13,7 @@ use jobs::{
     Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Resolver, Settlement,
 };
 use policy::{Budget, Fault, Resource};
+use promise_elements::Kind as Collection;
 use promise_objects::{
     Capability, Functions, attach, capture, new_capability, new_promise, with_resolvers,
 };
@@ -105,7 +106,11 @@ struct Then {
 enum Purpose {
     Then(Then),
     WithResolvers,
-    Race { ctor: ObjectId, iterable: Value },
+    Iterate {
+        ctor: ObjectId,
+        iterable: Value,
+        kind: Option<Collection>,
+    },
     Settle(Settlement, Option<Settlement>),
 }
 
@@ -133,15 +138,14 @@ impl Create {
     /// Upper bounds for heap slots and UTF-16 units needed by this batch.
     const fn storage(self) -> (usize, usize) {
         match self {
-            Self::Construct { .. } | Self::Intrinsic(Purpose::Then(_) | Purpose::Race { .. }) => {
-                (10, 10)
-            }
+            Self::Construct { .. }
+            | Self::Intrinsic(Purpose::Then(_) | Purpose::Iterate { .. }) => (10, 10),
             Self::Intrinsic(Purpose::Settle(..)) => (1, 0),
             Self::Intrinsic(Purpose::WithResolvers) => (17, 30),
             Self::Custom(..) | Self::Thunk { .. } => (6, 10),
             Self::Finally { .. } => (9, 10),
             Self::Captured(_, Purpose::WithResolvers) => (7, 20),
-            Self::Captured(_, Purpose::Then(_) | Purpose::Settle(..) | Purpose::Race { .. }) => {
+            Self::Captured(_, Purpose::Then(_) | Purpose::Settle(..) | Purpose::Iterate { .. }) => {
                 (0, 0)
             }
         }
@@ -154,6 +158,7 @@ enum Action {
     InvokeThen(Value, Value),
     Create(Create),
     Iterate(promise_iterate::Task),
+    Element(ObjectId, bool, Value),
     Adopt(Resolver, ObjectId, ObjectId, Delivery),
     RejectTypeError(Next),
 }
@@ -237,6 +242,11 @@ where
             }
             return Ok(Action::TYPE_ERROR);
         };
+        let iterate = |kind| Purpose::Iterate {
+            ctor: receiver,
+            iterable: first,
+            kind,
+        };
         match method {
             PromiseMethod::Constructor => Ok(Action::TYPE_ERROR),
             PromiseMethod::Species => Ok(Action::returned(call.receiver)),
@@ -282,17 +292,12 @@ where
                     handler: first,
                 }),
             )),
-            PromiseMethod::Race => self.capability(
-                receiver,
-                Purpose::Race {
-                    ctor: receiver,
-                    iterable: first,
-                },
-            ),
-            // TODO(anp) add ordered element collectors.
-            PromiseMethod::All | PromiseMethod::AllSettled | PromiseMethod::Any => {
-                Err(Fault::Unsupported)
+            PromiseMethod::Race => self.capability(receiver, iterate(None)),
+            PromiseMethod::All => self.capability(receiver, iterate(Some(Collection::All))),
+            PromiseMethod::AllSettled => {
+                self.capability(receiver, iterate(Some(Collection::AllSettled)))
             }
+            PromiseMethod::Any => self.capability(receiver, iterate(Some(Collection::Any))),
         }
     }
 
@@ -630,6 +635,27 @@ where
                         Ok(Action::TYPE_ERROR)
                     }
                 }
+                Action::Element(id, secondary, value) => {
+                    if let Some(delivery) = pin!(promise_aggregate::settle(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        id,
+                        secondary,
+                        value
+                    ))
+                    .await?
+                    {
+                        Ok(Action::call(
+                            delivery.callee,
+                            Value::Undefined,
+                            Arguments::One(Value::Object(delivery.argument)),
+                            Next::Forward,
+                        ))
+                    } else {
+                        Ok(Action::returned(Value::Undefined))
+                    }
+                }
                 Action::Iterate(task) => {
                     let step = pin!(promise_iterate::run(
                         self.host,
@@ -749,12 +775,17 @@ where
                 result,
                 Next::Settled(Delivery::Promise(cap.promise, original)),
             )),
-            Purpose::Race { ctor, iterable } => {
+            Purpose::Iterate {
+                ctor,
+                iterable,
+                kind,
+            } => {
                 self.budget.check(self.host)?;
                 batch.commit();
                 Ok(Action::Iterate(promise_iterate::Task::Start {
                     ctor,
                     iterable,
+                    kind,
                     capability: cap,
                 }))
             }
@@ -859,6 +890,8 @@ where
                 Next::Finally { ctor, original },
             )
         }
+        Function::Element(e) => Action::Element(e.id, false, call.arg(0)),
+        Function::RejectElement(id) => Action::Element(id, true, call.arg(0)),
         Function::Thunk(Settlement::Fulfilled(value)) => Action::returned(value),
         Function::Thunk(Settlement::Rejected(reason)) => Action::thrown(reason),
         Function::Executor { id, .. } => {

@@ -15,6 +15,7 @@ use intrinsic::{Builtin, PromiseMethod};
 use job_snapshot::{read_snapshot, write_snapshot};
 use jobs::{Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use promise_elements::{Element, Group, Kind, Link};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, Value};
 
@@ -508,6 +509,178 @@ fn cleanup_captures() {
                     Instance::restore(&host, bad, &checkpoint, &policy),
                     Err(SnapshotError::Invalid)
                 ));
+            }
+        }
+    }
+}
+
+fn check_elements(
+    policy: &Policy,
+    functions: [Function; 4],
+) -> Result<(), SnapshotError<io::Error, Infallible>> {
+    let host = Store::default();
+    let mut instance = Instance::empty(&host, policy);
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &instance.budget, 1)?;
+    for f in functions {
+        f.write_snapshot(&mut out)?;
+    }
+    write_snapshot(&mut out, &instance.heap, &instance.jobs)?;
+    let checkpoint = out.finish()?;
+    let (mut input, mut budget) = Decoder::new(&host, &mut tape, &checkpoint, policy, 1)?;
+    budget.charge(
+        &host,
+        Resource::MemoryBytes,
+        instance.budget.used(Resource::MemoryBytes),
+    )?;
+    instance.heap.set_kind(
+        A,
+        ObjectKind::PromiseFunction(Function::Thunk(Settlement::Fulfilled(Value::Undefined))),
+    )?;
+    for (id, expected) in [B, RESOLVE, REJECT, THENABLE].into_iter().zip(functions) {
+        let actual = Function::read_snapshot(&mut input)?;
+        assert_eq!(actual, expected);
+        instance
+            .heap
+            .set_kind(id, ObjectKind::PromiseFunction(actual))?;
+    }
+    ready(read_snapshot(
+        &host,
+        &mut budget,
+        &mut input,
+        &mut instance.heap,
+        |_| false,
+        |_, _, _| Ok(false),
+    ))?;
+    input.finish()
+}
+
+/// Each result belongs to exactly one descending chain of the correct
+/// kind. In both presets missing, repeated and forged pairs are invalid.
+#[test]
+fn ordered_result_links() {
+    let group = Group {
+        kind: Kind::AllSettled,
+        callback: A,
+        last: REJECT,
+        closed: true,
+    };
+    let head = Element {
+        id: B,
+        link: Link::Head(group),
+        result: None,
+    };
+    let tail = Element {
+        id: REJECT,
+        link: Link::Following {
+            first: B,
+            previous: B,
+        },
+        result: Some(Err(Value::Object(CTOR))),
+    };
+    let pair = [
+        Function::Element(head),
+        Function::RejectElement(B),
+        Function::Element(tail),
+        Function::RejectElement(REJECT),
+    ];
+    let other = Function::Thunk(Settlement::Fulfilled(Value::Undefined));
+    for policy in [Policy::default(), Policy::permissive()] {
+        check_elements(&policy, pair).unwrap();
+        for (index, item) in [
+            (1, other),
+            (1, Function::RejectElement(REJECT)),
+            (3, Function::RejectElement(B)),
+            (3, Function::RejectElement(RESOLVE)),
+            (0, Function::Element(Element { id: A, ..head })),
+            (
+                0,
+                Function::Element(Element {
+                    link: Link::Head(Group { last: B, ..group }),
+                    ..head
+                }),
+            ),
+            (
+                0,
+                Function::Element(Element {
+                    link: Link::Head(Group {
+                        last: THENABLE,
+                        ..group
+                    }),
+                    ..head
+                }),
+            ),
+            (
+                0,
+                Function::Element(Element {
+                    link: Link::Head(Group {
+                        callback: CTOR,
+                        ..group
+                    }),
+                    ..head
+                }),
+            ),
+            (
+                2,
+                Function::Element(Element {
+                    result: Some(Ok(Value::Object(ObjectId::new(u32::MAX)))),
+                    ..tail
+                }),
+            ),
+            (
+                2,
+                Function::Element(Element {
+                    link: Link::Following {
+                        first: B,
+                        previous: REJECT,
+                    },
+                    ..tail
+                }),
+            ),
+            (
+                2,
+                Function::Element(Element {
+                    link: Link::Following {
+                        first: A,
+                        previous: B,
+                    },
+                    ..tail
+                }),
+            ),
+            (
+                2,
+                Function::Element(Element {
+                    link: Link::Following {
+                        first: B,
+                        previous: A,
+                    },
+                    ..tail
+                }),
+            ),
+        ] {
+            let mut bad = pair;
+            bad[index] = item;
+            assert!(matches!(
+                check_elements(&policy, bad),
+                Err(SnapshotError::Invalid)
+            ));
+        }
+        for kind in [Kind::All, Kind::Any] {
+            let first = Function::Element(Element {
+                link: Link::Head(Group { kind, ..group }),
+                ..head
+            });
+            for result in [Ok(Value::Null), Err(Value::Null)] {
+                let last = Function::Element(Element {
+                    result: Some(result),
+                    ..tail
+                });
+                let restored = check_elements(&policy, [first, other, last, other]);
+                if result.is_ok() == (kind == Kind::All) {
+                    restored.unwrap();
+                } else {
+                    assert!(matches!(restored, Err(SnapshotError::Invalid)));
+                }
             }
         }
     }

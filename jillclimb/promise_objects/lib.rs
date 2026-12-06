@@ -9,6 +9,7 @@ use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use jobs::{Callbacks, Capture, Function, JobHost, Jobs, Promise, Reactions, Resolver, Settlement};
 use policy::{Budget, Fault};
+use promise_elements::{Element, Link};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -58,20 +59,41 @@ impl<'a, H: HeapHost> Functions<'a, H> {
     /// Create a callback to receive the two functions provided by a
     /// guest constructor during `NewPromiseCapability`.
     pub fn executor(&mut self) -> Result<ObjectId, Fault<H::Error>> {
+        self.captured(2, |id| Function::Executor {
+            id,
+            capture: Capture::Empty,
+        })
+    }
+
+    /// Stage an anonymous element function that refers to its own
+    /// one-shot state. Metadata is shared with the resolving functions.
+    pub fn element(
+        &mut self,
+        link: impl FnOnce(ObjectId) -> Link,
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        self.captured(1, |id| {
+            Function::Element(Element {
+                id,
+                link: link(id),
+                result: None,
+            })
+        })
+    }
+
+    fn captured(
+        &mut self,
+        length: u8,
+        make: impl FnOnce(ObjectId) -> Function,
+    ) -> Result<ObjectId, Fault<H::Error>> {
         let id = self.heap.create_object(
             self.host,
             self.budget,
             ObjectKind::Ordinary,
             Some(self.prototype),
         )?;
-        self.heap.set_kind(
-            id,
-            ObjectKind::PromiseFunction(Function::Executor {
-                id,
-                capture: Capture::Empty,
-            }),
-        )?;
-        self.metadata(id, 2)?;
+        self.heap
+            .set_kind(id, ObjectKind::PromiseFunction(make(id)))?;
+        self.metadata(id, length)?;
         Ok(id)
     }
 

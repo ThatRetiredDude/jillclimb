@@ -7,6 +7,8 @@ use jillclimb::{
     CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
 };
 
+use snapshot_examples::{Encoding, Output};
+
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
     let program = run(compile(
         &Local,
@@ -427,4 +429,207 @@ fn race_closes_only_on_a_consumer_error() {
         Value::Number(2.0)
     );
     assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// Ordered combinators preserve the input order and object identities,
+/// even when the second deferred input settles first.
+#[test]
+fn ordered_combinators_capture_each_outcome() {
+    let realm = Realm::new(&Local, &Policy::default());
+    eval(
+        &realm,
+        r#"
+        const a=Promise.withResolvers(), b=Promise.withResolvers();
+        const x={}, y={};
+        let all, any, states, errors;
+        Promise.all([a.promise,x]).then(xs=>{all=xs});
+        Promise.any([a.promise,b.promise]).then(v=>{any=v});
+        Promise.allSettled([a.promise,b.promise]).then(xs=>{states=xs});
+        Promise.any([b.promise,Promise.reject(x)]).catch(e=>{errors=e});
+        b.reject(y);
+        a.resolve(y);
+    "#,
+    );
+    for _ in 0..12 {
+        assert!(run(realm.run_next_job()).unwrap());
+    }
+    assert!(!run(realm.run_next_job()).unwrap());
+    assert_eq!(
+        eval(
+            &realm,
+            r#"
+        Array.isArray(all) && all.length===2 && all[0]===y && all[1]===x &&
+        any===y && Array.isArray(states) && states.length===2 &&
+        states[0].status==="fulfilled" && states[0].value===y &&
+        states[1].status==="rejected" && states[1].reason===y &&
+        Object.getPrototypeOf(errors)===AggregateError.prototype &&
+        Array.isArray(errors.errors) && errors.errors.length===2 &&
+        errors.errors[0]===y && errors.errors[1]===x;
+    "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Synchronous invocations cannot complete the aggregate until the
+/// iterator finishes. Paired settlement callbacks share their one-shot bit.
+#[test]
+fn synchronous_then_cannot_finalize_early() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        let calls=0, values, old;
+        function C(e) { e(v=>{calls++;values=v},e=>{throw e}); }
+        C.allSettled=Promise.allSettled;
+        C.resolve=function(n) {
+            return {then:function(yes,no) {
+                if (yes.length!==1 || no.length!==1 || yes.name!=="" || no.name!=="") throw 1;
+                if (n===1) {old=yes; no(4); yes(n);}
+                else {yes(5); no(n);}
+                if (calls!==0) throw 2;
+            }};
+        };
+        C.allSettled([1,2]);
+        old(7);
+        calls===1 && values.length===2 && values[0].reason===4 && values[1].value===5;
+    "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// Empty arrays complete without jobs. A throwing result callback
+/// is routed through the result capability's rejection function.
+#[test]
+fn empty_combinators_and_throwing_capabilities() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        let trace=0;
+        function C(e) {
+            e(xs=>{trace=trace*10+xs.length+1;throw 2},n=>{
+                if (n===2 || n===3) { trace=10*trace+n; return; }
+                const desc=Object.getOwnPropertyDescriptor(n,"errors");
+                if (desc.value.length===0 && !desc.enumerable && desc.writable && desc.configurable) throw 3;
+            });
+        }
+        C.resolve=Promise.resolve;
+        C.all=Promise.all;
+        C.any=Promise.any;
+        C.allSettled=Promise.allSettled;
+        C.all([]); C.allSettled([]); C.any([]);
+        trace;
+    "#,
+    );
+    assert_eq!(result, Value::Number(12123.0));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// Calling the final element outside iteration forwards the capability's
+/// completion. Re-entering a consumed callback cannot deliver twice.
+#[test]
+fn escaped_element_forwards_result_once() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        let saved, count=0, rejected=0;
+        function C(e) {
+            e(xs=>{count++; if (saved(2)!==undefined) throw 7; return xs[0];},
+              n=>{rejected=n});
+        }
+        C.resolve=()=>({then:yes=>{saved=yes}});
+        C.all=Promise.all;
+        C.all([0]);
+        const answer=saved(9);
+        const again=saved(8);
+        answer===9 && again===undefined && count===1 && rejected===0;
+    "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+    assert_eq!(
+        eval(
+            &realm,
+            r#"
+        C.resolve=()=>({then:yes=>{saved=yes;throw 3}});
+        C.all([0]);
+        saved(7);
+        count===1 && rejected===3;
+    "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Both encodings preserve partially filled collections, queued cleanup
+/// thunks, shared values and the exact work spent by the remaining jobs.
+#[test]
+fn restore_partial_aggregates_and_cleanup() {
+    let policy = Policy::default();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        for jobs in [1, 3] {
+            let original = Realm::new(&Local, &policy);
+            eval(
+                &original,
+                r#"
+                let trace=0, values;
+                const x={}, a=Promise.withResolvers(), b=Promise.withResolvers();
+                Promise.allSettled([a.promise,b.promise]).finally(()=>{
+                    trace=1;
+                    return 9;
+                }).then(xs=>{values=xs;trace=10*trace+2});
+                b.reject(x);
+                a.resolve(x);
+            "#,
+            );
+            for _ in 0..jobs {
+                assert!(run(original.run_next_job()).unwrap());
+            }
+            let mut out = Output::new(encoding);
+            let checkpoint = original.snapshot(&mut out).unwrap();
+            let mut stricter = Policy::permissive();
+            stricter.set(Resource::Jobs, Limit::Finite(0));
+            assert!(matches!(
+                run(Realm::restore(
+                    &Local,
+                    &stricter,
+                    &checkpoint,
+                    &mut out.input()
+                )),
+                Err(jillclimb::SnapshotError::Fault(Fault::Exhausted(
+                    Resource::Jobs
+                )))
+            ));
+            let restored = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            for realm in [&original, &restored] {
+                for _ in jobs..7 {
+                    assert!(run(realm.run_next_job()).unwrap());
+                }
+                assert!(!run(realm.run_next_job()).unwrap());
+                assert_eq!(
+                    eval(
+                        realm,
+                        "trace===12 && values[0].value===x && values[1].reason===x"
+                    ),
+                    Value::Boolean(true)
+                );
+            }
+            let mut before = Output::new(encoding);
+            let mut after = Output::new(encoding);
+            let a = original.snapshot(&mut before).unwrap();
+            let b = restored.snapshot(&mut after).unwrap();
+            assert_eq!(before.bytes(), after.bytes());
+            for &resource in Resource::ALL {
+                assert_eq!(a.budget().used(resource), b.budget().used(resource));
+            }
+        }
+    }
 }

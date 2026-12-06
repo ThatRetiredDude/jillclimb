@@ -11,7 +11,10 @@ use bootstrap::guest_error;
 use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use iterator_record::{Progress, Record};
+use jobs::Callbacks;
 use policy::{Budget, Fault, Resource};
+use promise_aggregate::Collector;
+use promise_elements::Kind;
 use promise_objects::Capability;
 use value::{ObjectId, Value};
 
@@ -21,6 +24,7 @@ pub enum Task {
         capability: Capability,
         ctor: ObjectId,
         iterable: Value,
+        kind: Option<Kind>,
     },
     Resume(Resume, Result<Value, Value>),
 }
@@ -30,11 +34,12 @@ pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Resolve(Capability, ObjectId, Value),
+    Resolve(Capability, ObjectId, Value, Option<Kind>),
     Iterator(Phase, iterator_record::Resume),
     Element(Consumer),
-    Then(Consumer, Value),
+    Then(Consumer, Value, Callbacks),
     Continue(Consumer),
+    Finalized(Capability),
     Returned(ObjectId),
 }
 
@@ -43,6 +48,7 @@ struct Configuration {
     capability: Capability,
     ctor: ObjectId,
     resolve: ObjectId,
+    collector: Option<Collector>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +97,7 @@ impl Phase {
                 let Self::Step(consumer) = self else {
                     return Err(Fault::InvalidState);
                 };
-                Ok(Action::returned(consumer.config.capability.promise))
+                Ok(Action::Done(consumer.config))
             }
             Progress::Step(CallStep::Complete(BuiltinStep::Error(kind))) => {
                 Ok(Action::Error(self.capability(), kind))
@@ -112,6 +118,7 @@ enum Action {
     Open(Configuration, Value),
     Step(Consumer),
     Then(Consumer, Value),
+    Done(Configuration),
     Close(Consumer, BuiltinStep),
     Error(Capability, ErrorKind),
 }
@@ -155,6 +162,7 @@ impl<H: HeapHost> Context<'_, H> {
                 capability,
                 ctor,
                 iterable,
+                kind,
             } => {
                 let method = access::named(
                     self.host,
@@ -166,7 +174,7 @@ impl<H: HeapHost> Context<'_, H> {
                 self.read(
                     Value::Object(ctor),
                     method,
-                    Next::Resolve(capability, ctor, iterable),
+                    Next::Resolve(capability, ctor, iterable, kind),
                 )
             }
             Task::Resume(next, result) => self.advance(next.0, result),
@@ -189,13 +197,17 @@ impl<H: HeapHost> Context<'_, H> {
             Next::Iterator(phase, resume) => {
                 phase.accept(resume.resume(self.host, self.budget, self.heap, result)?)
             }
+            Next::Finalized(capability) => match result {
+                Ok(_) => Ok(Action::returned(capability.promise)),
+                Err(reason) => Ok(Action::reject(capability, reason)),
+            },
             Next::Returned(object) => match result {
                 Ok(_) => Ok(Action::returned(object)),
                 Err(reason) => Ok(Action::Yield(CallStep::Complete(BuiltinStep::Throw(
                     reason,
                 )))),
             },
-            Next::Resolve(capability, ctor, iterable) => {
+            Next::Resolve(capability, ctor, iterable, kind) => {
                 let value = match result {
                     Ok(value) => value,
                     Err(reason) => return Ok(Action::reject(capability, reason)),
@@ -208,6 +220,7 @@ impl<H: HeapHost> Context<'_, H> {
                             capability,
                             ctor,
                             resolve,
+                            collector: kind.map(Collector::new),
                         },
                         iterable,
                     ))
@@ -219,7 +232,7 @@ impl<H: HeapHost> Context<'_, H> {
                 Ok(value) => Ok(Action::Then(consumer, value)),
                 Err(reason) => Ok(Action::Close(consumer, BuiltinStep::Throw(reason))),
             },
-            Next::Then(consumer, receiver) => {
+            Next::Then(consumer, receiver, pair) => {
                 let value = match result {
                     Ok(value) => value,
                     Err(reason) => return Ok(Action::Close(consumer, BuiltinStep::Throw(reason))),
@@ -227,7 +240,6 @@ impl<H: HeapHost> Context<'_, H> {
                 if let Value::Object(method) = value
                     && self.heap.kind(method)?.is_callable()
                 {
-                    let pair = consumer.config.capability.callbacks;
                     let args =
                         Arguments::Two([Value::Object(pair.resolve), Value::Object(pair.reject)]);
                     Ok(Action::call(
@@ -273,7 +285,27 @@ where
                 let progress = consumer.record.step(host, c.budget, c.heap)?;
                 Phase::Step(consumer).accept(progress)
             }
-            Action::Then(consumer, receiver) => {
+            Action::Done(config) => {
+                let cap = config.capability;
+                if let Some(collector) = config.collector
+                    && let Some(delivery) =
+                        pin!(collector.finish(host, c.budget, c.heap, cap.callbacks)).await?
+                {
+                    Ok(Action::call(
+                        delivery.callee,
+                        Value::Undefined,
+                        Arguments::One(Value::Object(delivery.argument)),
+                        Next::Finalized(cap),
+                    ))
+                } else {
+                    Ok(Action::returned(cap.promise))
+                }
+            }
+            Action::Then(mut consumer, receiver) => {
+                let mut pair = consumer.config.capability.callbacks;
+                if let Some(collector) = &mut consumer.config.collector {
+                    pair = pin!(collector.register(host, c.budget, c.heap, pair)).await?;
+                }
                 let get = pin!(access::named_v(
                     host,
                     c.budget,
@@ -283,7 +315,7 @@ where
                 ))
                 .await?;
                 if let Some(get) = get {
-                    c.read(receiver, get, Next::Then(consumer, receiver))
+                    c.read(receiver, get, Next::Then(consumer, receiver, pair))
                 } else {
                     Ok(Action::Close(consumer, BuiltinStep::Error(ErrorKind::Type)))
                 }

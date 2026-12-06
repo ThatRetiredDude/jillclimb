@@ -9,8 +9,91 @@ use jobs::{
     Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Restore, Settlement,
 };
 use policy::{Budget, Host};
+use promise_elements::{Element, Kind, Link};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{BigIntId, ObjectId, Value};
+
+/// A group owns each link exclusively. A strictly decreasing traversal
+/// cannot visit a link twice. Equal totals exclude disconnected records
+/// without a scratch allocation or a repeated walk from every element.
+#[derive(Default)]
+struct Chains {
+    found: u32,
+    linked: u32,
+    required_pairs: u32,
+    pairs: u32,
+    paired: Option<ObjectId>,
+}
+
+impl Chains {
+    fn visit<H, R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        heap: &Heap<H>,
+        first: Element,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: HeapHost,
+        R: Reader,
+    {
+        self.found = self.found.checked_add(1).ok_or(SnapshotError::Invalid)?;
+        let Link::Head(group) = first.link else {
+            return Ok(());
+        };
+        if group.callback.index() >= first.id.index()
+            || !heap.kind(group.callback).is_ok_and(ObjectKind::is_callable)
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        let mut id = group.last;
+        loop {
+            input.work(1)?;
+            self.linked = self.linked.checked_add(1).ok_or(SnapshotError::Invalid)?;
+            if group.kind == Kind::AllSettled {
+                self.required_pairs = self
+                    .required_pairs
+                    .checked_add(1)
+                    .ok_or(SnapshotError::Invalid)?;
+            }
+            let item = element(heap, id)?;
+            if item.first() != first.id
+                || matches!(
+                    (group.kind, item.result),
+                    (Kind::All, Some(Err(_))) | (Kind::Any, Some(Ok(_)))
+                )
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            if id == first.id {
+                return Ok(());
+            }
+            id = item.previous().ok_or(SnapshotError::Invalid)?;
+        }
+    }
+
+    /// Both callbacks are issued in one batch. In heap order the
+    /// secondary callbacks therefore refer to strictly increasing owners.
+    fn pair<H, E>(
+        &mut self,
+        heap: &Heap<H>,
+        id: ObjectId,
+        primary: ObjectId,
+    ) -> Result<(), SnapshotError<H::Error, E>>
+    where
+        H: HeapHost,
+    {
+        let first = element(heap, primary)?.first();
+        if primary.index() >= id.index()
+            || self.paired.is_some_and(|p| p.index() >= primary.index())
+            || !matches!(element(heap,first)?.link, Link::Head(group) if group.kind == Kind::AllSettled)
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        self.paired = Some(primary);
+        self.pairs = self.pairs.checked_add(1).ok_or(SnapshotError::Invalid)?;
+        Ok(())
+    }
+}
 
 pub fn write_snapshot<H, W>(
     out: &mut Encoder<'_, H, W>,
@@ -94,6 +177,7 @@ where
             read_ready(input, heap, jobs)?;
         }
         let slot_count = heap.slot_count()?;
+        let mut chains = Chains::default();
         for slot in 0..slot_count {
             input.work(1)?;
             let id = ObjectId::new(slot);
@@ -116,8 +200,7 @@ where
                 }
                 if let Some(Settlement::Fulfilled(value) | Settlement::Rejected(value)) =
                     promise.result()
-                    && (heap.check_value(value).is_err()
-                        || matches!(value,Value::BigInt(id) if !valid_bigint(id)))
+                    && !valid_value(heap, value, &valid_bigint)
                 {
                     return Err(SnapshotError::Invalid);
                 }
@@ -126,14 +209,27 @@ where
                     Function::Resolve(resolver) | Function::Reject(resolver) => {
                         resolver.issued(source(heap, resolver.promise())?)
                     }
+                    Function::Element(e) => {
+                        chains.visit(input, heap, e)?;
+                        e.id == id
+                            && match e.result {
+                                Some(Ok(value) | Err(value)) => {
+                                    valid_value(heap, value, &valid_bigint)
+                                }
+                                None => true,
+                            }
+                    }
+                    Function::RejectElement(primary) => {
+                        chains.pair(heap, id, primary)?;
+                        true
+                    }
                     Function::Finally { ctor, callback, .. } => {
                         heap.kind(ctor).is_ok_and(ObjectKind::is_callable)
                             && is_constructor(input, heap, ctor)?
                             && heap.kind(callback).is_ok_and(ObjectKind::is_callable)
                     }
                     Function::Thunk(Settlement::Fulfilled(value) | Settlement::Rejected(value)) => {
-                        heap.check_value(value).is_ok()
-                            && !matches!(value, Value::BigInt(id) if !valid_bigint(id))
+                        valid_value(heap, value, &valid_bigint)
                     }
                     Function::Executor { id: owner, capture } => {
                         id == owner
@@ -150,6 +246,9 @@ where
                     return Err(SnapshotError::Invalid);
                 }
             }
+        }
+        if chains.found != chains.linked || chains.required_pairs != chains.pairs {
+            return Err(SnapshotError::Invalid);
         }
         Ok(())
     })
@@ -267,4 +366,23 @@ where
         return Err(SnapshotError::Invalid);
     };
     Ok(promise)
+}
+
+fn element<H, E>(heap: &Heap<H>, id: ObjectId) -> Result<Element, SnapshotError<H::Error, E>>
+where
+    H: HeapHost,
+{
+    if let Ok(ObjectKind::PromiseFunction(Function::Element(item))) = heap.kind(id)
+        && item.id == id
+    {
+        return Ok(item);
+    }
+    Err(SnapshotError::Invalid)
+}
+
+fn valid_value<H>(heap: &Heap<H>, value: Value, valid_bigint: &impl Fn(BigIntId) -> bool) -> bool
+where
+    H: HeapHost,
+{
+    heap.check_value(value).is_ok() && !matches!(value,Value::BigInt(id) if !valid_bigint(id))
 }

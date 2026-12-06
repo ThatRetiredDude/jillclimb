@@ -11,6 +11,8 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/jobs",
         "//jillclimb/policy",
+        "//jillclimb/promise_aggregate",
+        "//jillclimb/promise_elements",
         "//jillclimb/promise_iterate",
         "//jillclimb/promise_objects",
         "//jillclimb/property",
@@ -41,6 +43,7 @@ host_test(
     src = "guest_test.rs",
     deps = [
         "//conformance/host",
+        "//conformance/snapshot_examples",
         "//jillclimb",
     ],
 )
