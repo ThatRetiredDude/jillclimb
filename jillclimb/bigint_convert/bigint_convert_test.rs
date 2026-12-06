@@ -6,8 +6,8 @@ use std::convert::Infallible;
 
 use bigint::{BigInt, Error};
 use bigint_convert::{
-    compare_number, format, format_capacity, from_number, literal, number_capacity, parse,
-    parse_capacity, to_number,
+    compare_number, encode_literal, format, format_capacity, from_number, literal, number_capacity,
+    parse, parse_capacity, to_number,
 };
 
 fn unlimited() -> impl FnMut() -> Result<(), Infallible> {
@@ -273,6 +273,13 @@ fn source_grammar() {
         assert_eq!(display(value, 10), expected);
         let value = literal(&utf16(token), &mut work, &mut unlimited()).unwrap();
         assert_eq!(display(value, 10), expected);
+        let mut bytes = vec![0xaa; parse_capacity(token.len()) * 4];
+        let count = encode_literal(token.as_bytes(), &mut bytes, &mut unlimited()).unwrap();
+        assert_eq!(count, value.limbs().len());
+        for (word, &expected) in bytes.as_chunks::<4>().0.iter().zip(value.limbs()) {
+            assert_eq!(u32::from_le_bytes(*word), expected);
+        }
+        assert!(bytes[count * 4..].iter().all(|byte| *byte == 0xaa));
     }
     for token in [
         "", "n", "0", " 1n", "1n ", "+1n", "-1n", "1N", "0xn", "1.0n", "1e2n", "01n", "08n",
@@ -284,6 +291,31 @@ fn source_grammar() {
             "{token:?}"
         );
     }
+}
+
+/// Bytecode encoding accepts an unaligned byte window, writes canonical
+/// little-endian limbs, and safely rejects a short or partial word.
+#[test]
+fn bytecode_window() {
+    let token = b"0x0123_4567_89ab_cdefn";
+    let mut bytes = [0xff; 12];
+    assert_eq!(
+        encode_literal(token, &mut bytes[..4], &mut unlimited()),
+        Err(Error::Capacity)
+    );
+    assert_eq!(
+        encode_literal(token, &mut bytes[..9], &mut unlimited()),
+        Err(Error::Capacity)
+    );
+    assert_eq!(
+        encode_literal(token, &mut bytes[2..10], &mut stop_after(12)),
+        Err(Error::Interrupted(47))
+    );
+    assert_eq!(
+        encode_literal(token, &mut bytes[2..10], &mut unlimited()),
+        Ok(2)
+    );
+    assert_eq!(bytes[2..10], [0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 1]);
 }
 
 /// Every supported output base is minimal, lowercase and within its bound.

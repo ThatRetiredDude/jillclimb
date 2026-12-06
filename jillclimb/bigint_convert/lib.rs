@@ -59,6 +59,32 @@ impl Integral {
     }
 }
 
+/// Accumulate digits in the caller's native magnitude or bytecode pool.
+trait Limb: Copy {
+    fn read(self) -> u32;
+    fn encode(word: u32) -> Self;
+}
+
+impl Limb for u32 {
+    fn read(self) -> u32 {
+        self
+    }
+
+    fn encode(word: u32) -> Self {
+        word
+    }
+}
+
+impl Limb for [u8; 4] {
+    fn read(self) -> u32 {
+        u32::from_le_bytes(self)
+    }
+
+    fn encode(word: u32) -> Self {
+        word.to_le_bytes()
+    }
+}
+
 /// Exact limb count for `NumberToBigInt`. Non-integral Numbers cause a guest
 /// `RangeError` when passed to the `BigInt` function.
 pub fn number_capacity(number: f64) -> Result<usize, Error> {
@@ -208,12 +234,14 @@ pub fn parse<'a, E>(
     let Some((&first, rest)) = input.split_first() else {
         return Ok(BigInt::ZERO);
     };
-    if first == u16::from(b'+') || first == u16::from(b'-') {
-        // Only decimal digits can follow a sign.
-        return digits(rest, 10, first == u16::from(b'-'), false, output, tick);
-    }
-    let (radix, body) = unprefixed(input);
-    digits(body, radix, false, false, output, tick)
+    let negative = first == u16::from(b'-');
+    let (radix, body) = if negative || first == u16::from(b'+') {
+        (10, rest)
+    } else {
+        unprefixed(input)
+    };
+    let len = digits(body, radix, false, output, tick)?;
+    BigInt::finish(negative, output.get(..len).ok_or(Error::Capacity)?, tick)
 }
 
 /// Convert a complete numeric token, including its trailing `n`. The sign
@@ -226,6 +254,34 @@ pub fn literal<'a, T, E>(
 where
     T: Copy + Into<u16>,
 {
+    let len = literal_digits(input, output, tick)?;
+    BigInt::finish(false, output.get(..len).ok_or(Error::Capacity)?, tick)
+}
+
+/// Encode a source token directly in the bytecode pool. The output must
+/// contain whole four-byte little-endian limbs. Return the canonical limb
+/// count, leaving any padding initialized by the builder untouched.
+pub fn encode_literal<E>(
+    input: &[u8],
+    output: &mut [u8],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<usize, Error<E>> {
+    let (words, tail) = output.as_chunks_mut::<4>();
+    if !tail.is_empty() {
+        return Err(Error::Capacity);
+    }
+    literal_digits(input, words, tick)
+}
+
+fn literal_digits<T, W, E>(
+    input: &[T],
+    output: &mut [W],
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<usize, Error<E>>
+where
+    T: Copy + Into<u16>,
+    W: Limb,
+{
     tick().map_err(Error::Interrupted)?;
     let (&suffix, input) = input.split_last().ok_or(Error::InvalidSyntax)?;
     if suffix.into() != u16::from(b'n') {
@@ -235,7 +291,7 @@ where
     if radix == 10 && body.len() > 1 && body.first().is_some_and(|&c| c.into() == u16::from(b'0')) {
         return Err(Error::InvalidSyntax);
     }
-    digits(body, radix, false, true, output, tick)
+    digits(body, radix, true, output, tick)
 }
 
 fn space(unit: u16) -> bool {
@@ -259,16 +315,16 @@ where
     (10, input)
 }
 
-fn digits<'a, T, E>(
+fn digits<T, W, E>(
     input: &[T],
     radix: u32,
-    negative: bool,
     separators: bool,
-    output: &'a mut [u32],
+    output: &mut [W],
     tick: &mut impl FnMut() -> Result<(), E>,
-) -> Result<BigInt<'a>, Error<E>>
+) -> Result<usize, Error<E>>
 where
     T: Copy + Into<u16>,
+    W: Limb,
 {
     let mut len = 0;
     let mut needs_digit = true;
@@ -285,17 +341,19 @@ where
         let (words, spare) = output.split_at_mut_checked(len).ok_or(Error::Capacity)?;
         for word in words {
             tick().map_err(Error::Interrupted)?;
-            (*word, carry) = word.carrying_mul(radix, carry);
+            let (digit, next) = word.read().carrying_mul(radix, carry);
+            *word = W::encode(digit);
+            carry = next;
         }
         if carry != 0 {
-            *spare.first_mut().ok_or(Error::Capacity)? = carry;
+            *spare.first_mut().ok_or(Error::Capacity)? = W::encode(carry);
             len = len.checked_add(1).ok_or(Error::SizeOverflow)?;
         }
     }
     if needs_digit {
         return Err(Error::InvalidSyntax);
     }
-    BigInt::finish(negative, output.get(..len).ok_or(Error::Capacity)?, tick)
+    Ok(len)
 }
 
 /// Sufficient UTF-16 units for `BigInt::toString`, including the sign.
