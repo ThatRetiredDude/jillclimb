@@ -515,12 +515,14 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let mut flow = pin!(entry.start(host, &mut stack, &mut stores, dirty)).await?;
         loop {
             stack.budget().check(host)?;
-            flow = match flow {
-                Flow::Run => pin!(self.guest(&mut stack, root, &mut stores, dirty)).await?,
+            // One pending dispatch result avoids duplicating large temporaries
+            // for each handler in an unoptimized native frame.
+            let next = match flow {
+                Flow::Run => pin!(self.guest(&mut stack, root, &mut stores, dirty)).await,
                 Flow::Invoke(target, input) => {
                     let mut calls = stores.calls(host)?;
                     *dirty = true;
-                    pin!(calls.start(&mut stack, target, CallArgs::from(&input))).await?
+                    pin!(calls.start(&mut stack, target, CallArgs::from(&input))).await
                 }
                 Flow::Async(action) => {
                     *dirty = true;
@@ -531,7 +533,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         programs: stores.programs,
                         suspensions: &mut state.suspensions,
                     };
-                    pin!(functions.run(&mut stack, action)).await?
+                    pin!(functions.run(&mut stack, action)).await
                 }
                 Flow::Generator(action) => {
                     *dirty = true;
@@ -541,7 +543,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         programs: stores.programs,
                         suspensions: &mut state.suspensions,
                     };
-                    pin!(generators.run(&mut stack, action)).await?
+                    pin!(generators.run(&mut stack, action)).await
                 }
                 Flow::Dynamic(call) => {
                     let heap = stores.heap.as_mut().ok_or(Fault::InvalidState)?;
@@ -554,14 +556,14 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         stores.programs,
                         &mut staged
                     ))
-                    .await?
+                    .await
                 }
                 Flow::Error(kind) => {
                     let budget = stack.budget();
                     let heap = pin!(self.heap(budget, stores.heap)).await?;
                     *dirty = true;
                     let value = pin!(bootstrap::guest_error(host, budget, heap, kind)).await?;
-                    Flow::Complete(None, Err(value))
+                    Ok(Flow::Complete(None, Err(value)))
                 }
                 Flow::Complete(dst, result) => {
                     if stack.is_empty() {
@@ -573,16 +575,17 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     let mut view = stack.top()?;
                     if matches!(view.context, Activation::Native(_)) {
                         let mut calls = stores.calls(host)?;
-                        pin!(calls.resume(&mut stack, result)).await?
+                        pin!(calls.resume(&mut stack, result)).await
                     } else if let Some(reason) =
                         stores.complete_guest(host, root, &mut view, dst, result)?
                     {
-                        finish_guest(&mut stack, Err(reason))?
+                        finish_guest(&mut stack, Err(reason))
                     } else {
-                        Flow::Run
+                        Ok(Flow::Run)
                     }
                 }
             };
+            flow = next?;
         }
     }
     async fn guest(
