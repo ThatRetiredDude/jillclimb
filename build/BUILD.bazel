@@ -1,4 +1,4 @@
-load(":rust.bzl", "host_test", "lint_flags")
+load(":rust.bzl", "host_test", "lint_flags", "tool_checks")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -16,6 +16,11 @@ platform(
 )
 
 exports_files(["check_layout.sh"])
+
+tool_checks(
+    name = "tool_checks",
+    tags = ["manual"],
+)
 
 lint_flags("global")
 

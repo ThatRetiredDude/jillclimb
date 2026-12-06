@@ -24,6 +24,20 @@ _core_only = transition(
     outputs = ["//command_line_option:platforms", "@rules_rust//rust/settings:no_std"],
 )
 
+def _tool_checks_impl(ctx):
+    return [DefaultInfo(files = ctx.attr._verify[0][DefaultInfo].files)]
+
+# Bazel does not request _validation outputs for exec dependencies. Apply the
+# same platform transition in the exec configuration and request the probes
+# from the public library in its target configuration too.
+tool_checks = rule(
+    implementation = _tool_checks_impl,
+    attrs = {
+        "_verify": attr.label(cfg = _core_only, default = "//build/toolchains:verify"),
+        "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+    },
+)
+
 def _boundary_impl(ctx):
     lib = ctx.attr.lib[0]
     checked_sysroot = ctx.attr._verify[0][DefaultInfo].files
@@ -38,7 +52,7 @@ def _boundary_impl(ctx):
         OutputGroupInfo(
             clippy_checks = groups.clippy_checks,
             rustfmt_checks = groups.rustfmt_checks,
-            _validation = depset(transitive = [groups.clippy_checks, groups.rustfmt_checks, checked_sysroot]),
+            _validation = depset(transitive = [groups.clippy_checks, groups.rustfmt_checks, checked_sysroot, ctx.attr._tool_checks[DefaultInfo].files]),
         ),
     ]
 
@@ -46,6 +60,7 @@ _boundary = rule(
     implementation = _boundary_impl,
     attrs = {
         "deps": attr.label_list(providers = [_Interpreter]),
+        "_tool_checks": attr.label(cfg = "exec", default = "//build:tool_checks"),
         "_verify": attr.label(cfg = _core_only, default = "//build/toolchains:verify"),
         "lib": attr.label(cfg = _core_only, aspects = [rust_clippy_aspect, rustfmt_aspect]),
         "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
@@ -61,8 +76,9 @@ def lint_flags(profile):
         cmd = """
 LC_ALL=C awk '
     !/^-[ADFW][a-z_][a-z_0-9:]*$$/ { print "invalid lint option at line " NR; exit 1 }
-    /^-Funsafe_code$$/ { safe = 1 }
-    END { if (!safe) { print "missing -Funsafe_code"; exit 1 } }
+    /^-[ADW]unsafe_code$$/ { print "conflicting unsafe_code level"; exit 1 }
+    /^-Funsafe_code$$/ { safe++ }
+    END { if (safe != 1) { print "expected one -Funsafe_code"; exit 1 } }
 ' $< >&2 && cp $< $@
 """,
         tags = ["manual"],
@@ -74,6 +90,8 @@ def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
         fail("put interpreter libraries under jillclimb and host crates under tests or build")
     if "/" in src or not src.endswith(".rs"):
         fail("crate root must be a local Rust source file")
+    if tree == "tests":
+        kwargs.setdefault("testonly", True)
     rust_inventory()
     flags = "//build:" + profile + "_flags"
     layout = name + "_layout"

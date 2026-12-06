@@ -1,3 +1,7 @@
+load("//build:inventory.bzl", "rust_inventory")
+
+rust_inventory()
+
 # Preserve the original top-level validation command.
 test_suite(
     name = "smoke_test",

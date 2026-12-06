@@ -5,6 +5,10 @@
 - Manage development tools through mise and Bazel. With mise active, run
   `bazel test //...` to build and test. Run
   `mise run format` to apply rustfmt and buildifier throughout the checkout.
+- Run `bazel test //:crate_inventory_test` to check Rust roots and compiler
+  actions. Non-root packages without Rust targets call `rust_inventory()`
+  from `//build:inventory.bzl` so the test can traverse all subpackages.
+  Keep Rust and executable targets under `tests/` test-only.
 - Use the macros in `build/rust.bzl`. Keep libraries small and dependencies
   narrow so a change rebuilds as little as possible. Use no third-party Rust
   dependencies.
