@@ -6,12 +6,11 @@
 use core::pin::pin;
 
 use call::{BuiltinStep, Call, ErrorKind};
-use coerce::to_string;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::RegExpMethod;
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
-use regexp_exec::{MatchHost, exec, native_exec, run};
+use regexp_exec::{MatchHost, native_exec, run};
 use regexp_index::{Modes, advance};
 use regexp_instance::{LastIndex, PatternSource, read, reset};
 use regexp_result::List;
@@ -158,6 +157,28 @@ impl Collection<'_> {
     }
 }
 
+/// Try a native global match with the flags already observed by the caller.
+/// Only branded patterns can skip the visible index reset before looking up
+/// exec. Unsupported calls have no effects and can resume dynamically.
+pub async fn collect<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    receiver: ObjectId,
+    input: Value,
+    unicode: bool,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost + MatchHost,
+{
+    if !matches!(heap.kind(receiver)?, ObjectKind::RegExp { .. }) {
+        return Err(Fault::Unsupported);
+    }
+    let subject = List::primitive(input)?.ok_or(Fault::InvalidState)?;
+    let operation = Operation::Collect { unicode };
+    pin!(operation.run(host, budget, heap, receiver, subject)).await
+}
+
 pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
@@ -188,10 +209,9 @@ where
         };
         let modes = Modes::scan(host, budget, flags.units(heap)?)?;
         if !modes.global {
-            let Some(input) = pin!(to_string(host, budget, heap, input)).await? else {
-                return Ok(TYPE_ERROR);
-            };
-            return pin!(exec(host, budget, heap, id, input)).await;
+            native_exec(host, budget, heap, id)?;
+            let step = pin!(regexp_exec::begin_primitive(host, budget, heap, id, input)).await?;
+            return regexp_get::immediate(step);
         }
         Operation::Collect {
             unicode: modes.unicode,

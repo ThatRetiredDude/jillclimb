@@ -531,3 +531,25 @@ fn primitive_subject_lifetime() {
     };
     assert_eq!(f.heap.string(input).unwrap(), b"373787".map(u16::from));
 }
+
+/// A non-global miss leaves an inline subject private. On a hit the same
+/// spelling belongs to the full input property of the capture array.
+#[test]
+fn single_subject_lifetime() {
+    let mut f = Fixture::new();
+    let id = f.pattern("73", "d");
+    let count = f.heap.slot_count().unwrap();
+    assert_eq!(
+        f.call(id, RegExpMethod::Match, Value::Number(3_701.0))
+            .unwrap(),
+        BuiltinStep::Return(Value::Null)
+    );
+    assert_eq!(count, f.heap.slot_count().unwrap());
+    let hit = object(
+        f.call(id, RegExpMethod::Match, Value::Number(37_301.0))
+            .unwrap(),
+    );
+    assert_eq!(f.get(hit, "input"), Value::String(f.string("37301")));
+    assert_eq!(f.get(hit, "0"), Value::String(f.string("73")));
+    assert_eq!(f.get(hit, "index"), Value::Number(1.0));
+}
