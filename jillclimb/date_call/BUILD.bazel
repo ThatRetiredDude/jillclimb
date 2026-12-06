@@ -5,9 +5,9 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb/date_builtin:__pkg__"],
     deps = [
-        "//jillclimb/access",
         "//jillclimb/call",
         "//jillclimb/coerce",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/date",
         "//jillclimb/date_fields",
         "//jillclimb/date_string",
@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/primitive",
+        "//jillclimb/proxy_trap",
         "//jillclimb/text_primitive",
         "//jillclimb/to_object",
         "//jillclimb/value",

@@ -6,7 +6,6 @@
 
 use core::pin::pin;
 
-use access::Get;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::{Text, to_number};
 use date::Time;
@@ -144,8 +143,12 @@ where
     budget.charge(host, Resource::Fuel, 1)?;
     let value = match result {
         Ok(value) => value,
-        Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
+        Err(thrown) => {
+            heap.check_value(thrown)?;
+            return Ok(CallStep::Complete(BuiltinStep::Throw(thrown)));
+        }
     };
+    heap.check_value(value)?;
     match resume.0 {
         Next::Parse(next) => {
             let step = pin!(text_primitive::resume(host, budget, heap, next, Ok(value))).await?;
@@ -153,7 +156,21 @@ where
         }
         Next::IsoMethod => Ok(returned(value)),
         Next::IsoGetter(object) => invoke_iso(heap, object, value),
-        Next::Prototype(number) => pin!(allocate(host, budget, heap, number, value)).await,
+        Next::Prototype(number) => {
+            let constructor = call.new_target.ok_or(Fault::InvalidState)?;
+            let Some(prototype) = constructor_prototype::finish(
+                host,
+                budget,
+                heap,
+                constructor,
+                value,
+                Intrinsic::DatePrototype,
+            )?
+            else {
+                return Ok(TYPE_ERROR);
+            };
+            pin!(allocate(host, budget, heap, number, prototype)).await
+        }
         Next::Convert(next, conversion) => {
             let step = pin!(primitive::resume(host, budget, heap, next, Ok(value))).await?;
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
@@ -197,16 +214,18 @@ where
                 if matches!(value,Value::Number(n) if !n.is_finite()) {
                     return Ok(returned(Value::Null));
                 }
-                return match access::named(
+                let step = pin!(proxy_trap::read_named(
                     host,
                     budget,
                     heap,
                     *object,
-                    &b"toISOString".map(u16::from),
-                )? {
-                    Get::Getter(callee) => Ok(invoke(callee, *object, Next::IsoGetter(*object))),
-                    Get::Value(method) => invoke_iso(heap, *object, method),
+                    &b"toISOString".map(u16::from)
+                ))
+                .await?;
+                let CallStep::Complete(BuiltinStep::Return(method)) = step else {
+                    return Ok(step.map_resume(|()| Resume(Next::IsoGetter(*object))));
                 };
+                return invoke_iso(heap, *object, method);
             }
             Conversion::Single => {
                 let time = if let Value::String(id) = value {
@@ -280,18 +299,14 @@ where
     if let Value::Object(callee) = value
         && heap.kind(callee)?.is_callable()
     {
-        return Ok(invoke(callee, object, Next::IsoMethod));
+        return Ok(CallStep::Call {
+            callee,
+            receiver: Value::Object(object),
+            args: Arguments::None,
+            resume: Resume(Next::IsoMethod),
+        });
     }
     Ok(TYPE_ERROR)
-}
-
-const fn invoke(callee: ObjectId, object: ObjectId, next: Next) -> CallStep<Resume> {
-    CallStep::Call {
-        callee,
-        receiver: Value::Object(object),
-        args: Arguments::None,
-        resume: Resume(next),
-    }
 }
 
 const fn returned(value: Value) -> CallStep<Resume> {
@@ -309,17 +324,22 @@ where
     H: HeapHost,
 {
     let constructor = call.new_target.ok_or(Fault::InvalidState)?;
-    let value = match access::named(
+    let step = pin!(constructor_prototype::begin(
         host,
         budget,
         heap,
         constructor,
-        &b"prototype".map(u16::from),
-    )? {
-        Get::Getter(callee) => return Ok(invoke(callee, constructor, Next::Prototype(number))),
-        Get::Value(value) => value,
-    };
-    pin!(allocate(host, budget, heap, number, value)).await
+        Intrinsic::DatePrototype
+    ))
+    .await?;
+    match step {
+        constructor_prototype::Step::Ready(prototype) => {
+            pin!(allocate(host, budget, heap, number, prototype)).await
+        }
+        constructor_prototype::Step::Invoke(step) => {
+            Ok(step.map_resume(|()| Resume(Next::Prototype(number))))
+        }
+    }
 }
 
 async fn allocate<H>(
@@ -327,17 +347,12 @@ async fn allocate<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     number: f64,
-    value: Value,
+    prototype: ObjectId,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let prototype = if let Value::Object(id) = value {
-        id
-    } else {
-        heap.intrinsic(Intrinsic::DatePrototype)?
-    };
-    heap.reserve(host, budget, 1, 0).await?;
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
     let id = heap.create_object(host, budget, ObjectKind::Date(number), Some(prototype))?;
     Ok(returned(Value::Object(id)))
 }

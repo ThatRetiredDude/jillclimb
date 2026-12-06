@@ -4,7 +4,7 @@
 
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use date_builtin::Resume;
-use heap::{Heap, ObjectKind};
+use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{DateMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
@@ -100,6 +100,34 @@ impl Realm {
 
     fn conversion(&mut self, step: CallStep<Resume>, object: ObjectId, hint: &str) -> Resume {
         nested(step, self.hook, object, &[self.string(hint)])
+    }
+
+    fn intercepted(
+        &mut self,
+        step: CallStep<Resume>,
+        target: ObjectId,
+        name: &str,
+        receiver: ObjectId,
+    ) -> Resume {
+        let CallStep::Call {
+            callee,
+            args,
+            resume,
+            ..
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, self.heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+        assert_eq!(
+            args.as_ref(),
+            &[
+                Value::Object(target),
+                self.string(name),
+                Value::Object(receiver)
+            ]
+        );
+        resume
     }
 }
 
@@ -341,4 +369,77 @@ fn bounded_callbacks() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Both the intercepted method lookup and the method itself receive
+/// the coerced object even when the proxy is an ancestor.
+#[test]
+fn inherited_iso_method() {
+    let mut js = Realm::new();
+    let object = js.argument();
+    let handler = js.object(ObjectKind::Ordinary);
+    let proxy = js.object(ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots {
+            target: handler,
+            handler,
+        }),
+    });
+    let call = method(object, &[]);
+    let step = js.begin(DateMethod::ToJson, call);
+    let next = js.conversion(step, object, "number");
+    assert!(
+        js.heap
+            .set_prototype(&Local, &mut js.budget, object, Some(proxy))
+            .unwrap()
+    );
+    let step = js.resume(next, call, Value::Number(0.0));
+    let next = js.intercepted(step, proxy, "toISOString", object);
+    let step = js.resume(next, call, Value::Object(js.hook));
+    let next = nested(step, js.hook, object, &[]);
+    let output = js.string("custom");
+    assert_eq!(
+        outcome(js.resume(next, call, output)),
+        BuiltinStep::Return(output)
+    );
+}
+
+/// Revocation during the prototype read matters only for a non-object
+/// result, which requires consulting the constructor's realm.
+#[test]
+fn prototype_after_revocation() {
+    let mut js = Realm::new();
+    let handler = js.object(ObjectKind::Ordinary);
+    for value in [Value::Null, Value::Object(handler)] {
+        let kind = ProxyKind::Constructor;
+        let proxy = js.object(ObjectKind::Proxy {
+            kind,
+            slots: Some(ProxySlots {
+                target: js.hook,
+                handler,
+            }),
+        });
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: Some(proxy),
+            args: &[Value::Number(27.0)],
+        };
+        let step = js.begin(DateMethod::Constructor, call);
+        let next = js.intercepted(step, proxy, "prototype", proxy);
+        js.heap
+            .transition(&Local, &mut js.budget, proxy, |_| {
+                Ok(ObjectKind::Proxy { kind, slots: None })
+            })
+            .unwrap();
+        let result = outcome(js.resume(next, call, value));
+        if let Value::Object(p) = value {
+            let BuiltinStep::Return(Value::Object(date)) = result else {
+                panic!("{result:?}")
+            };
+            assert_eq!(js.heap.kind(date).unwrap(), ObjectKind::Date(27.0));
+            assert_eq!(js.heap.prototype(date).unwrap(), Some(p));
+        } else {
+            assert_eq!(result, BuiltinStep::Error(ErrorKind::Type));
+        }
+    }
 }
