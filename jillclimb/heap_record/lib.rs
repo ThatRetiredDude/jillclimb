@@ -30,6 +30,12 @@ pub enum Record {
         key: PropertyKey,
         descriptor: Option<Descriptor>,
     },
+    ForIn(Option<ObjectId>),
+    ForInKey {
+        owner: u32,
+        name: StringId,
+        role: KeyRole,
+    },
 }
 
 impl Record {
@@ -42,6 +48,20 @@ impl Record {
         W: Writer,
     {
         match *self {
+            Self::ForIn(object) => {
+                out.u8(10)?;
+                write_index(out, object.map(ObjectId::index))
+            }
+            Self::ForInKey { owner, name, role } => {
+                out.u8(9)?;
+                out.u32(owner)?;
+                out.u32(name.index())?;
+                out.u8(match role {
+                    KeyRole::Consumed => 0,
+                    KeyRole::Pending => 1,
+                    KeyRole::Visited => 2,
+                })
+            }
             Self::Root(id) => {
                 out.u8(0)?;
                 write_index(out, id)
@@ -117,6 +137,17 @@ impl Record {
         R: Reader,
     {
         match input.u8()? {
+            10 => Ok(Self::ForIn(read_index(input)?.map(ObjectId::new))),
+            9 => Ok(Self::ForInKey {
+                owner: input.u32()?,
+                name: StringId::new(input.u32()?),
+                role: match input.u8()? {
+                    0 => KeyRole::Consumed,
+                    1 => KeyRole::Pending,
+                    2 => KeyRole::Visited,
+                    _ => return Err(SnapshotError::Invalid),
+                },
+            }),
             0 => Ok(Self::Root(read_index(input)?)),
             7 => Ok(Self::BoundArgument(input.value()?)),
             1 => Ok(Self::String { end: input.u32()? }),
@@ -170,6 +201,15 @@ impl Record {
             _ => Err(SnapshotError::Invalid),
         }
     }
+}
+
+/// Only the live suffix of a level's keys is pending. Consumed entries
+/// keep their slot positions without conveying any list links.
+#[derive(Clone, Copy)]
+pub enum KeyRole {
+    Consumed,
+    Pending,
+    Visited,
 }
 
 fn write_index<H, W>(

@@ -11,7 +11,7 @@ use std::str::ParseBoolError;
 use std::task::{Context, Poll, Waker};
 
 use heap::{Heap, HeapHost, HeapSlot, Integrity, ObjectKind};
-use heap_record::Record;
+use heap_record::{KeyRole, Record};
 use intrinsic::{Builtin, FunctionMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
@@ -513,6 +513,108 @@ fn restored_bound_function() {
     ));
 }
 
+/// Interleaved cursors resume at the same key with the same fuel and
+/// allocation costs, even when a prototype was created after the cursors.
+#[test]
+fn restored_enumeration() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 12, 12)).unwrap();
+        let text = heap
+            .intern(&host, &mut budget, &[0xd800, 0xdc00, 0xdfff])
+            .unwrap();
+        let child = heap
+            .create_object(&host, &mut budget, ObjectKind::String(text), None)
+            .unwrap();
+        let a = finish(enumerate::start(
+            &host,
+            &mut budget,
+            &mut heap,
+            Value::Object(child),
+        ))
+        .unwrap();
+        let b = finish(enumerate::start(
+            &host,
+            &mut budget,
+            &mut heap,
+            Value::Object(child),
+        ))
+        .unwrap();
+        let parent = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        assert!(
+            heap.set_prototype(&host, &mut budget, child, Some(parent))
+                .unwrap()
+        );
+        for name in ["0", "length", "x", "y"] {
+            let id = heap.intern_str(&host, &mut budget, name).unwrap();
+            assert!(
+                heap.define(
+                    &host,
+                    &mut budget,
+                    parent,
+                    PropertyKey::String(id),
+                    Descriptor::data(Value::Null).into()
+                )
+                .unwrap()
+            );
+        }
+        let mut cursors = [a, b];
+        for expected in [
+            Some("0"),
+            Some("1"),
+            Some("2"),
+            Some("x"),
+            Some("y"),
+            None,
+            None,
+        ] {
+            for cursor in cursors {
+                let (packet, checkpoint) = Packet::capture(&host, &budget, &heap);
+                let mut data = packet.clone();
+                let (mut input, mut resumed) =
+                    Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+                let mut restored =
+                    finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+                input.finish().unwrap();
+                assert_eq!(Packet::capture(&host, &resumed, &restored).0.0, packet.0);
+                assert_eq!(restored.check_value(cursor), Err(Fault::InvalidState));
+                let original =
+                    finish(enumerate::next(&host, &mut budget, &mut heap, cursor)).unwrap();
+                let result =
+                    finish(enumerate::next(&host, &mut resumed, &mut restored, cursor)).unwrap();
+                assert_eq!(result, original);
+                if let Some(expected) = expected {
+                    let Value::String(key) = result else {
+                        panic!("missing key")
+                    };
+                    assert!(
+                        restored
+                            .string(key)
+                            .unwrap()
+                            .iter()
+                            .copied()
+                            .eq(expected.encode_utf16())
+                    );
+                } else {
+                    assert_eq!(result, Value::Undefined);
+                }
+                assert_eq!(
+                    Packet::capture(&host, &resumed, &restored).0.0,
+                    Packet::capture(&host, &budget, &heap).0.0
+                );
+                for &resource in Resource::ALL {
+                    assert_eq!(resumed.used(resource), budget.used(resource));
+                }
+            }
+            cursors.reverse();
+        }
+    }
+}
+
 /// Reject malformed ownership, ranges, registry collisions, aliases to the
 /// wrong kind and cycles even under a fully permissive policy.
 #[test]
@@ -543,6 +645,12 @@ fn hostile_heap_records() {
         extensible: true,
     };
     let receiver = || Record::BoundArgument(Value::Undefined);
+    let cursor = || Record::ForIn(Some(ObjectId::new(1)));
+    let key = |role| Record::ForInKey {
+        owner: 2,
+        name,
+        role,
+    };
     for records in [
         vec![receiver()],
         vec![bound(0, 0), receiver()],
@@ -561,6 +669,53 @@ fn hostile_heap_records() {
             callable(),
             bound(0, 0),
             Record::BoundArgument(Value::String(StringId::new(0))),
+        ],
+        vec![object(Some(1)), Record::ForIn(None)],
+        vec![object(None), cursor()],
+        vec![
+            string(),
+            object(None),
+            cursor(),
+            property(1, Value::Object(ObjectId::new(2))),
+        ],
+        vec![string(), object(None), cursor(), property(2, Value::Null)],
+        vec![string(), object(None), key(KeyRole::Visited)],
+        vec![
+            string(),
+            object(None),
+            Record::ForIn(None),
+            key(KeyRole::Pending),
+        ],
+        vec![string(), object(None), cursor(), key(KeyRole::Consumed)],
+        vec![
+            string(),
+            object(None),
+            cursor(),
+            key(KeyRole::Visited),
+            key(KeyRole::Visited),
+        ],
+        vec![
+            string(),
+            object(None),
+            cursor(),
+            key(KeyRole::Pending),
+            key(KeyRole::Pending),
+            key(KeyRole::Visited),
+        ],
+        vec![
+            string(),
+            object(None),
+            cursor(),
+            key(KeyRole::Visited),
+            key(KeyRole::Pending),
+        ],
+        vec![
+            string(),
+            object(None),
+            cursor(),
+            key(KeyRole::Pending),
+            key(KeyRole::Consumed),
+            key(KeyRole::Visited),
         ],
         vec![object(Some(1)), object(Some(0))],
         vec![object(Some(1)), object(Some(2)), object(Some(1))],
