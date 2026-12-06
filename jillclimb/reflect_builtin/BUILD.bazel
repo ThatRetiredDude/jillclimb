@@ -33,6 +33,7 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/own_properties",
         "//jillclimb/policy",
+        "//jillclimb/property",
         "//jillclimb/property_definition",
         "//jillclimb/proxy_descriptor",
         "//jillclimb/proxy_keys",

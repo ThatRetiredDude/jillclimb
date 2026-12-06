@@ -60,9 +60,9 @@ impl Operation {
             return Ok(step.map_resume(|next| Resume(Phase::Key(self, next))));
         };
         let mut text = None;
-        let name = PropertyName::new(host, budget, heap, primitive, &mut text)?;
         match self {
             Self::Query(receiver, query) => {
+                let name = PropertyName::new(host, budget, heap, primitive, &mut text)?;
                 pin!(query.begin(host, budget, heap, receiver, name)).await
             }
             Self::Define(id) => {
@@ -70,19 +70,18 @@ impl Operation {
                 if !matches!(attributes, Value::Object(_)) {
                     return Ok(TYPE_ERROR);
                 }
-                let key = pin!(name.retain(host, budget, heap)).await?;
                 if requires_dispatch(heap.kind(id)?) {
                     let target = Value::Object(id);
-                    // Pass the original object. Its fields have not yet been read.
+                    // Conversion of this primitive has no further guest effects.
                     return reflect(
                         heap,
                         ReflectMethod::DefineProperty,
-                        Arguments::Three([target, as_value(key), attributes]),
+                        Arguments::Three([target, primitive, attributes]),
                         Resume(Phase::Applied(target)),
                     );
                 }
                 let step = pin!(property_definition::define(
-                    host, budget, heap, id, key, attributes
+                    host, budget, heap, id, primitive, attributes
                 ))
                 .await?;
                 Ok(defined(id, step))
@@ -92,6 +91,7 @@ impl Operation {
                 function,
                 getter,
             } => {
+                let name = PropertyName::new(host, budget, heap, primitive, &mut text)?;
                 let change = if getter {
                     Change::Accessor {
                         get: Some(Some(function)),
@@ -430,15 +430,10 @@ where
     let key = match name {
         PropertyName::Existing(key) => key,
         PropertyName::Unstored(units) => {
-            // The spelling cannot be array "length". A virtual string
-            // index, if present, will reject the accessor inside the batch.
-            if !heap.extensible(object)? {
-                return Ok(TYPE_ERROR);
-            }
-            pin!(heap.reserve(host, budget, 2, units.len())).await?;
-            let mut batch = heap.batch();
-            let key = PropertyKey::String(batch.intern(host, budget, units)?);
-            let success = batch.commit_define(host, budget, object, key, update)?;
+            let success = pin!(property_definition::install_new(
+                host, budget, heap, object, units, update
+            ))
+            .await?;
             return Ok(if success { UNDEFINED } else { TYPE_ERROR });
         }
     };

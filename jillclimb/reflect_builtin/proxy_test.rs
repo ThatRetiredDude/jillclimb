@@ -243,3 +243,22 @@ fn observed_primitive_names() {
         None,
     );
 }
+
+/// Key coercion precedes the attribute getters. The final definition
+/// sees a property added or a proxy revoked by those getters.
+#[test]
+fn changed_during_definition() {
+    check(
+        &[
+            "let t={}, log='', k={toString(){log+='k';return 324179}};
+             let d={get value(){log+='v';t[324179]=1;Object.preventExtensions(t);return 2}};
+             Object.defineProperty(t,k,d)===t && log==='kv' && t[324179]===2 &&
+                 Reflect.getOwnPropertyDescriptor(t,324179).writable",
+            "let p=Proxy.revocable({},{defineProperty(){throw 1}}), ran=0, err;
+             let d={get value(){ran++;p.revoke();return 2}};
+             try {Reflect.defineProperty(p.proxy,813421,d)}catch(e){err=e}
+             ran===1 && err instanceof TypeError",
+        ],
+        None,
+    );
+}

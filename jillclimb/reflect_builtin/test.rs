@@ -699,6 +699,10 @@ fn missing_primitive_names() {
             realm.call(ReflectMethod::DefineProperty, &[target, name, Value::Null]),
             TYPE_ERROR
         );
+        assert_eq!(
+            realm.call(ReflectMethod::DefineProperty, &[sealed, name, target]),
+            FALSE
+        );
     }
     assert_eq!(
         (
@@ -753,6 +757,16 @@ fn uninterned_indices() {
         realm.call(ReflectMethod::Get, &[desc, value]),
         Return(character)
     );
+    assert_eq!(
+        realm.call(ReflectMethod::PreventExtensions, &[wrapper]),
+        TRUE
+    );
+    let slots = realm.heap.slot_count().unwrap();
+    assert_eq!(
+        realm.call(ReflectMethod::DefineProperty, &[wrapper, index, desc]),
+        TRUE
+    );
+    assert_eq!(realm.heap.slot_count().unwrap(), slots);
     let key = Value::Number(345_678.0);
     assert_eq!(
         realm.call(ReflectMethod::Set, &[wrapper, key, Value::Null, child]),
@@ -763,4 +777,43 @@ fn uninterned_indices() {
         realm.call(ReflectMethod::Get, &[child, key]),
         Return(Value::Null)
     );
+}
+
+/// A throwing descriptor getter leaves the primitive spelling unallocated.
+/// A nested write of the same name must be observed by the outer definition.
+#[test]
+fn deferred_definition() {
+    let mut r = Realm::new();
+    let target = r.object(ObjectKind::Ordinary);
+    let attrs = r.object(ObjectKind::Ordinary);
+    let accessor = r.object(ObjectKind::Ordinary);
+    let value = r.string("value");
+    let get = r.string("get");
+    let getter = Value::Object(r.heap.intrinsic(Intrinsic::Number).unwrap());
+    assert_eq!(r.call(ReflectMethod::Set, &[accessor, get, getter]), TRUE);
+    assert_eq!(
+        r.call(ReflectMethod::DefineProperty, &[attrs, value, accessor]),
+        TRUE
+    );
+    let key = Value::Number(347_219.0);
+    let args = [target, key, attrs];
+    let before = r.heap.slot_count().unwrap();
+    let CallStep::Call { resume, .. } = r.step(ReflectMethod::DefineProperty, &args) else {
+        panic!("expected a descriptor getter")
+    };
+    assert_eq!(r.heap.slot_count().unwrap(), before);
+    assert_eq!(r.finish(resume, Err(getter)), BuiltinStep::Throw(getter));
+    assert_eq!(r.heap.slot_count().unwrap(), before);
+    let CallStep::Call { resume, .. } = r.step(ReflectMethod::DefineProperty, &args) else {
+        panic!("expected a descriptor getter")
+    };
+    assert_eq!(
+        r.call(ReflectMethod::Set, &[target, key, Value::Null]),
+        TRUE
+    );
+    assert_eq!(r.call(ReflectMethod::PreventExtensions, &[target]), TRUE);
+    let slots = r.heap.slot_count().unwrap();
+    assert_eq!(r.finish(resume, Ok(getter)), TRUE);
+    assert_eq!(r.heap.slot_count().unwrap(), slots);
+    assert_eq!(r.call(ReflectMethod::Get, &[target, key]), Return(getter));
 }

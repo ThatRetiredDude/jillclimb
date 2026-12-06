@@ -10,7 +10,7 @@ use binary::to_uint32;
 use call::BuiltinStep::{Error, Return, Throw};
 use call::CallStep::Complete;
 use call::{Arguments, CallStep, ErrorKind};
-use coerce::to_number;
+use coerce::{PropertyName, to_number};
 use descriptor_read::Read;
 use descriptor_value::{Definition, is_array_length};
 use heap::{Heap, HeapHost, ObjectKind};
@@ -27,7 +27,7 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Attributes(ObjectId, PropertyKey, descriptor_read::Resume),
+    Attributes(ObjectId, Value, descriptor_read::Resume),
     Length(ObjectId, PropertyKey, Length, primitive::Resume),
     Proxy(proxy_descriptor::Resume),
     Own(ObjectId, PropertyKey, Value),
@@ -104,25 +104,27 @@ impl Length {
     }
 }
 
-/// Perform `ToPropertyDescriptor` before `[[DefineOwnProperty]]`.
-/// A normal completion always contains the boolean internal method result.
+/// Perform `ToPropertyDescriptor` after the observable key conversions.
+/// Keep the converted primitive across getters. Its spelling needs no
+/// storage until a property is installed or a trap needs the key.
 pub async fn define<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     object: ObjectId,
-    key: PropertyKey,
+    name: Value,
     attributes: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     budget.check(host)?;
+    heap.check_value(name)?;
     let Value::Object(attributes) = attributes else {
         return Ok(TYPE_ERROR);
     };
     let read = descriptor_read::read(host, budget, heap, attributes)?;
-    pin!(attributes_read(host, budget, heap, object, key, read)).await
+    pin!(attributes_read(host, budget, heap, object, name, read)).await
 }
 
 /// Define a descriptor that has already been read or prepared by assignment.
@@ -237,9 +239,9 @@ where
             .await?;
             Ok(step.map_resume(|next| Resume(Phase::Proxy(next))))
         }
-        Phase::Attributes(object, key, next) => {
+        Phase::Attributes(object, name, next) => {
             let read = next.read(host, budget, heap, value)?;
-            pin!(attributes_read(host, budget, heap, object, key, read)).await
+            pin!(attributes_read(host, budget, heap, object, name, read)).await
         }
         Phase::Length(object, key, length, next) => {
             pin!(length.advance(host, budget, heap, object, key, Some((next, value)))).await
@@ -252,7 +254,7 @@ async fn attributes_read<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     object: ObjectId,
-    key: PropertyKey,
+    name: Value,
     read: Read,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -262,7 +264,7 @@ where
         Read::Invalid => Ok(TYPE_ERROR),
         Read::Intercept(next) => {
             let step = pin!(next.intercept(host, budget, heap)).await?;
-            Ok(step.map_resume(|next| Resume(Phase::Attributes(object, key, next))))
+            Ok(step.map_resume(|next| Resume(Phase::Attributes(object, name, next))))
         }
         Read::Getter {
             callee,
@@ -272,10 +274,60 @@ where
             callee,
             receiver: Value::Object(receiver),
             args: Arguments::None,
-            resume: Resume(Phase::Attributes(object, key, resume)),
+            resume: Resume(Phase::Attributes(object, name, resume)),
         }),
-        Read::Complete(update) => pin!(partial(host, budget, heap, object, key, update)).await,
+        Read::Complete(update) => {
+            // A descriptor getter may have created the property or revoked
+            // the proxy. Resolve both the spelling and the target now.
+            let mut text = None;
+            let name = PropertyName::new(host, budget, heap, name, &mut text)?;
+            let key = match name {
+                PropertyName::Existing(key) => key,
+                PropertyName::Unstored(units) => {
+                    let ObjectKind::Proxy { slots, .. } = heap.kind(object)? else {
+                        let done =
+                            pin!(install_new(host, budget, heap, object, units, update)).await?;
+                        return Ok(Complete(Return(Value::Boolean(done))));
+                    };
+                    if slots.is_none() {
+                        return Ok(TYPE_ERROR);
+                    }
+                    pin!(name.retain(host, budget, heap)).await?
+                }
+            };
+            pin!(partial(host, budget, heap, object, key, update)).await
+        }
     }
+}
+
+/// Apply a converted descriptor to a freshly resolved `PropertyName::Unstored`
+/// after intercepting any exotic target. The name cannot be "length".
+/// Virtual string characters need only an immutable compatibility check.
+pub async fn install_new<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    units: &[u16],
+    update: Partial,
+) -> Result<bool, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if matches!(heap.kind(object)?, ObjectKind::String(_))
+        && let Some(current) = heap.own_units(host, budget, object, units)?
+    {
+        return Ok(update
+            .apply(Some(current), false, |a, b| Ok(a.same_value(b)))?
+            .is_some());
+    }
+    if !heap.extensible(object)? {
+        return Ok(false);
+    }
+    pin!(heap.reserve(host, budget, 2, units.len())).await?;
+    let mut batch = heap.batch();
+    let key = PropertyKey::String(batch.intern(host, budget, units)?);
+    batch.commit_define(host, budget, object, key, update)
 }
 
 const fn complete(result: Definition) -> CallStep<Resume> {

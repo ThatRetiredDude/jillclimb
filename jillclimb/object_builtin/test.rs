@@ -1878,6 +1878,10 @@ fn unobserved_names() {
         let mut r = Realm::with_policy(&policy);
         let receiver = Value::Object(r.object(Value::Null));
         let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
+        let sealed = r.object(Value::Null);
+        r.heap
+            .prevent_extensions(&Local, &mut r.budget, sealed)
+            .unwrap();
         let before = r.heap.slot_count().unwrap();
         for number in 701_000..701_064 {
             let key = Value::Number(f64::from(number));
@@ -1896,6 +1900,14 @@ fn unobserved_names() {
             );
             assert_eq!(
                 r.call(ObjectMethod::DefineProperty, Value::Undefined, &args),
+                TYPE_ERROR
+            );
+            assert_eq!(
+                r.call(
+                    ObjectMethod::DefineProperty,
+                    Value::Undefined,
+                    &[Value::Object(sealed), key, receiver],
+                ),
                 TYPE_ERROR
             );
             assert_eq!(

@@ -14,6 +14,7 @@ use heap::{Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
 use intrinsic::ReflectMethod;
 use own_properties::{Properties, own_properties};
 use policy::{Budget, Fault, Resource};
+use property::Descriptor;
 use proxy_method::Request;
 use value::{ObjectId, PropertyKey, Value};
 
@@ -54,13 +55,13 @@ enum Phase {
 enum Property {
     Chain(Chain),
     Own(Own),
+    Define(Value),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Own {
     Delete,
     Describe,
-    Define(Value),
 }
 
 enum Operation {
@@ -187,7 +188,7 @@ where
             call.args.get(2).copied().unwrap_or(Value::Object(target)),
         ))),
         ReflectMethod::GetOwnPropertyDescriptor => Operation::Key(Property::Own(Own::Describe)),
-        ReflectMethod::DefineProperty => Operation::Key(Property::Own(Own::Define(call.arg(2)))),
+        ReflectMethod::DefineProperty => Operation::Key(Property::Define(call.arg(2))),
         ReflectMethod::Set => Operation::Key(Property::Chain(Chain::Set {
             value: call.arg(2),
             receiver: call.args.get(3).copied().unwrap_or(Value::Object(target)),
@@ -299,7 +300,7 @@ async fn apply<H>(
 where
     H: HeapHost,
 {
-    let Complete(Return(name)) = step else {
+    let Complete(Return(primitive)) = step else {
         return Ok(step.map_resume(|next| {
             Resume(Phase::Key {
                 target,
@@ -309,10 +310,27 @@ where
         }));
     };
     let mut text = None;
-    let name = PropertyName::new(host, budget, heap, name, &mut text)?;
     match property {
-        Property::Chain(chain) => pin!(lookup(host, budget, heap, target, name, chain)).await,
-        Property::Own(query) => pin!(own(host, budget, heap, target, name, query)).await,
+        Property::Chain(chain) => {
+            let name = PropertyName::new(host, budget, heap, primitive, &mut text)?;
+            pin!(lookup(host, budget, heap, target, name, chain)).await
+        }
+        Property::Own(query) => {
+            let name = PropertyName::new(host, budget, heap, primitive, &mut text)?;
+            pin!(own(host, budget, heap, target, name, query)).await
+        }
+        Property::Define(attributes) => {
+            let mut output = Err(Fault::InvalidState);
+            pin!(call::wrap(
+                pin!(property_definition::define(
+                    host, budget, heap, target, primitive, attributes
+                )),
+                |next| Resume(Phase::Definition(next)),
+                &mut output,
+            ))
+            .await;
+            output
+        }
     }
 }
 
@@ -328,7 +346,6 @@ where
     H: HeapHost,
 {
     if let PropertyName::Unstored(units) = name
-        && matches!(query, Own::Describe | Own::Delete)
         && !matches!(
             heap.kind(target)?,
             ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
@@ -355,11 +372,6 @@ where
         .await?;
         return Ok(Complete(Return(Value::Object(descriptor))));
     }
-    if let Own::Define(attributes) = query
-        && !matches!(attributes, Value::Object(_))
-    {
-        return Ok(TYPE_ERROR);
-    }
     let key = pin!(name.retain(host, budget, heap)).await?;
     match query {
         Own::Delete => {
@@ -384,13 +396,6 @@ where
             }
             let result = pin!(descriptor_value::get_own(host, budget, heap, target, key)).await?;
             Ok(Complete(result))
-        }
-        Own::Define(attributes) => {
-            let step = pin!(property_definition::define(
-                host, budget, heap, target, key, attributes
-            ))
-            .await?;
-            Ok(step.map_resume(|next| Resume(Phase::Definition(next))))
         }
     }
 }
@@ -515,27 +520,16 @@ where
     let key = match name {
         PropertyName::Existing(key) => key,
         PropertyName::Unstored(units) => {
-            // Primitive spellings cannot be "length". An ordinary write
-            // and its new name can therefore be committed in one batch.
-            if !heap.extensible(object)? {
-                return Ok(Complete(Return(Value::Boolean(false))));
-            }
-            pin!(heap.reserve(host, budget, 2, units.len())).await?;
-            let mut batch = heap.batch();
-            let key = PropertyKey::String(batch.intern(host, budget, units)?);
-            let set = access::prepare_descriptor(
+            // Any writable own property would already have a stored name.
+            let success = pin!(property_definition::install_new(
                 host,
                 budget,
-                &batch,
-                None,
-                key,
-                value,
-                Value::Object(object),
-            )?;
-            let Set::Define { descriptor, .. } = set else {
-                return Ok(Complete(Return(Value::Boolean(false))));
-            };
-            let success = batch.commit_define(host, budget, object, key, descriptor)?;
+                heap,
+                object,
+                units,
+                Descriptor::data(value).into(),
+            ))
+            .await?;
             return Ok(Complete(Return(Value::Boolean(success))));
         }
     };

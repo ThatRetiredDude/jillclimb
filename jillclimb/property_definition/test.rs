@@ -125,6 +125,75 @@ fn finish(step: CallStep<Resume>) -> BuiltinStep {
     result
 }
 
+/// A numeric definition and its Array length update commit together.
+/// Every earlier fuel cutoff leaves both the name and the index absent.
+#[test]
+fn atomic_index_definition() {
+    let initial = ObjectKind::Array {
+        length: 0,
+        writable: true,
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let setup = || {
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            ready(heap.reserve(&Local, &mut budget, 4, 4)).unwrap();
+            let array = heap
+                .create_object(&Local, &mut budget, initial, None)
+                .unwrap();
+            let attrs = heap
+                .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+                .unwrap();
+            (heap, budget, array, Value::Object(attrs))
+        };
+        let key = Value::Number(3028.0);
+        let (mut heap, mut budget, array, attrs) = setup();
+        let start = budget.used(Resource::Fuel);
+        let step = ready(property_definition::define(
+            &Local,
+            &mut budget,
+            &mut heap,
+            array,
+            key,
+            attrs,
+        ))
+        .unwrap();
+        assert_eq!(finish(step), TRUE);
+        let cost = budget.used(Resource::Fuel) - start;
+        let (mut heap, mut inspection, array, attrs) = setup();
+        let before = heap.slot_count().unwrap();
+        for limit in 0..=cost {
+            let mut bounded = policy.clone();
+            bounded.set(Resource::Fuel, Limit::Finite(limit));
+            let mut budget = Budget::new(&bounded);
+            let result = ready(property_definition::define(
+                &Local,
+                &mut budget,
+                &mut heap,
+                array,
+                key,
+                attrs,
+            ));
+            if limit == cost {
+                assert_eq!(finish(result.unwrap()), TRUE);
+                assert!(matches!(
+                    heap.kind(array).unwrap(),
+                    ObjectKind::Array { length: 3029, .. }
+                ));
+            } else {
+                assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+                assert_eq!(heap.kind(array).unwrap(), initial);
+                assert_eq!(heap.slot_count().unwrap(), before);
+                assert!(
+                    heap.find_index(&Local, &mut inspection, 3028)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+        }
+    }
+}
+
 /// `ArraySetLength` converts the original value twice. Only the second
 /// Number must equal the first result's unsigned 32-bit conversion.
 #[test]
@@ -225,13 +294,16 @@ fn descriptor_then_length() {
             .define(&Local, &mut realm.budget, attrs, key, descriptor.into())
             .unwrap()
     );
+    let PropertyKey::String(name) = realm.length else {
+        panic!("expected an array length key")
+    };
     for throw_at in 0..=3 {
         let mut step = ready(property_definition::define(
             &Local,
             &mut realm.budget,
             &mut realm.heap,
             realm.array,
-            realm.length,
+            Value::String(name),
             Value::Object(attrs),
         ))
         .unwrap();

@@ -449,7 +449,8 @@ fn definition_without_growth() {
     let mut heap = Heap::new();
     let mut budget = Budget::new(&Policy::default());
     ready(heap.reserve(&Local, &mut budget, 4, 3)).unwrap();
-    let key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "key").unwrap());
+    let name = heap.intern_str(&Local, &mut budget, "key").unwrap();
+    let key = PropertyKey::String(name);
     let target = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
         .unwrap();
@@ -474,7 +475,7 @@ fn definition_without_growth() {
             &mut budget,
             &mut heap,
             object,
-            key,
+            Value::String(name),
             Value::Object(attrs),
         ))
         .unwrap();
