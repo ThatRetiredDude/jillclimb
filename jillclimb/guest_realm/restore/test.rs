@@ -119,6 +119,78 @@ fn eval(
     run(realm.execute(&program))
 }
 
+/// A borrowed async-generator method owns each request. A return at
+/// yield awaits inside the body, while a cold return drains in the caller.
+#[test]
+fn borrowed_async_generator_requests() {
+    let setup = r"
+        let a = globalThis, b = child(), methods = (async function*(){})();
+        let make = b.eval('(async function*(){yield 17})');
+        let warm = make(), queued = make(), end = make(), cold = make();
+        let trace = 0, checks = true;
+        function gate(world) {
+            let pair = world.Promise.withResolvers();
+            Object.defineProperty(pair.promise, 'then', {
+                get() { checks = false; throw 0 }
+            });
+            return pair;
+        }
+        function observe(p, caller, world, value, done, digit) {
+            if (Object.getPrototypeOf(p) !== caller.Promise.prototype) checks = false;
+            p.then(x => {
+                trace = trace * 10 + digit;
+                if (Object.getPrototypeOf(x) !== world.Object.prototype ||
+                    x.value !== value || x.done !== done) checks = false;
+            }, () => { checks = false });
+        }
+        let av = gate(a), bv = gate(b);
+        observe(methods.next.call(warm), a, b, 17, false, 1);
+        observe(methods.next.call(queued), a, b, 17, false, 2);
+        observe(methods.return.call(queued, bv.promise), a, b, 29, true, 5);
+        observe(methods.return.call(queued, bv.promise), a, b, 29, true, 9);
+        observe(methods.next.call(end), a, b, 17, false, 3);
+        observe(methods.return.call(cold, av.promise), a, a, 31, true, 7);
+        observe(cold.next(), b, a, undefined, true, 8);
+    ";
+    let resume = r"
+        observe(methods.return.call(warm, bv.promise), a, b, 29, true, 6);
+        observe(methods.next.call(end), a, a, undefined, true, 4);
+    ";
+    let release = "bv.resolve(29); av.resolve(31);";
+    let host = Services::default();
+    let policy = Policy::default();
+    for encoding in [None, Some(Encoding::Fixed), Some(Encoding::Varint)] {
+        let mut realm = host.start(&policy);
+        for (source, jobs, trace) in [
+            (setup, 6, 123.0),
+            (resume, 1, 1234.0),
+            (release, 1, 1234.0),
+            ("", 8, 123_456_789.0),
+        ] {
+            if !source.is_empty() {
+                eval(&realm, source).unwrap();
+            }
+            if let Some(format) = encoding {
+                let mut image = Output::new(format);
+                let checkpoint = realm.snapshot(&mut image).unwrap();
+                realm = run(Realm::restore(
+                    &host,
+                    &policy,
+                    &checkpoint,
+                    &mut image.input(),
+                ))
+                .unwrap();
+            }
+            for n in 0..jobs {
+                assert!(run(realm.run_next_job()).unwrap(), "job {n} before {trace}");
+            }
+            assert_eq!(eval(&realm, "trace").unwrap(), Value::Number(trace));
+            assert_eq!(eval(&realm, "checks").unwrap(), Value::Boolean(true));
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
+
 /// Revocation erases a callback's target after two jobs capture its
 /// realm. A dormant reaction selects a different realm when it settles.
 #[test]
