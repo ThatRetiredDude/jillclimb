@@ -16,6 +16,8 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/temporal",
         "//jillclimb/temporal_construct",
+        "//jillclimb/temporal_format",
+        "//jillclimb/temporal_method",
         "//jillclimb/temporal_object",
         "//jillclimb/value",
     ],

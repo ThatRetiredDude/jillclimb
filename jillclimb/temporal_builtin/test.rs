@@ -86,3 +86,35 @@ fn calendar_fields() {
         "new Temporal.PlainDate(1970,1,1,'buddhist').year===2513 && new Temporal.PlainDate(1912,1,1,'roc').year===1",
     );
 }
+
+/// Cross-conversions preserve nanoseconds and calendar identities.
+#[test]
+fn conversions() {
+    let realm = Realm::new(&Local, &Policy::default());
+    for script in [
+        "const z=new Temporal.Instant(1n).toZonedDateTimeISO('-02:30'); z.offset==='-02:30' && z.timeZoneId==='-02:30' && z.day===31 && z.toInstant().epochNanoseconds===1n",
+        "const a=z.withTimeZone('UTC').withCalendar('gregory'); a.calendarId==='gregory' && a.day===1 && a.toPlainTime().nanosecond===1 && a.toPlainDateTime().era==='ce'",
+        "const b=a.toPlainDate(); b.toPlainYearMonth().year===1970 && b.toPlainMonthDay().day===1 && b.toPlainDateTime().hour===0",
+        "z.getTimeZoneTransition('next')===null && a.startOfDay().epochNanoseconds===0n",
+        "const paris=new Temporal.ZonedDateTime(-2208988800000000000n,'Europe/Paris'); paris.offset==='+00:09:21'",
+    ] {
+        check(&realm, script);
+    }
+}
+
+/// Zone direction and gap policy are read once, before transition lookup.
+/// Errors from observable getter and coercion calls preserve guest identity.
+#[test]
+fn zone_options() {
+    let realm = Realm::new(&Local, &Policy::default());
+    for script in [
+        "const dt=new Temporal.PlainDateTime(2024,3,10,2,30); const early=dt.toZonedDateTime('America/New_York',{disambiguation:'earlier'}); early.hour===1 && early.offset==='-05:00'",
+        "let count=0; const opts={}; Object.defineProperty(opts,'direction',{get:function(){count++;return {toString:function(){count++;return 'next'}}}}); const next=early.getTimeZoneTransition(opts); count===2 && next.hour===3 && next.minute===0 && next.offset==='-04:00'",
+        "let err; try{dt.toZonedDateTime(early,{disambiguation:'reject'})}catch(e){err=e.name} err==='RangeError'",
+        "try{early.getTimeZoneTransition({direction:{toString:function(){throw dt}}})}catch(e){err=e} err===dt",
+        "try{early.getTimeZoneTransition({})}catch(e){err=e.name} err==='RangeError'",
+        "try{early.getTimeZoneTransition(null)}catch(e){err=e.name} err==='TypeError'",
+    ] {
+        check(&realm, script);
+    }
+}

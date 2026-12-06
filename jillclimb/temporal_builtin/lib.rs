@@ -17,7 +17,11 @@ use temporal::{Calendar, Date, Instant, NS_PER_HOUR, Slots, Zone};
 use temporal_object::{Class, Context, Error, Identifier, Instance};
 use value::Value;
 
-pub use temporal_construct::Resume;
+#[derive(Clone, Copy, Debug)]
+pub enum Resume {
+    Construct(temporal_construct::Resume),
+    Method(temporal_method::Resume),
+}
 
 pub const fn handles(builtin: Builtin) -> bool {
     matches!(builtin, Builtin::TemporalNow(_)) || Class::of(builtin).is_some()
@@ -53,7 +57,17 @@ where
         )
     {
         return match pin!(temporal_construct::begin(&mut cx, builtin, call)).await {
-            Ok(step) => Ok(step),
+            Ok(step) => Ok(step.map_resume(Resume::Construct)),
+            Err(error) => error.finish(),
+        };
+    }
+    if !matches!(
+        builtin,
+        Builtin::TemporalNow(_) | Builtin::Instant(InstantMethod::ToTemporalInstant)
+    ) && builtin.definition().role != Role::Getter
+    {
+        return match pin!(temporal_method::begin(&mut cx, builtin, call)).await {
+            Ok(step) => Ok(step.map_resume(Resume::Method)),
             Err(error) => error.finish(),
         };
     }
@@ -82,9 +96,19 @@ where
         heap,
         integers,
     };
-    match pin!(temporal_construct::resume(&mut cx, next, call, result)).await {
-        Ok(step) => Ok(step),
-        Err(error) => error.finish(),
+    match next {
+        Resume::Construct(next) => {
+            match pin!(temporal_construct::resume(&mut cx, next, call, result)).await {
+                Ok(step) => Ok(step.map_resume(Resume::Construct)),
+                Err(error) => error.finish(),
+            }
+        }
+        Resume::Method(next) => {
+            match pin!(temporal_method::resume(&mut cx, next, call, result)).await {
+                Ok(step) => Ok(step.map_resume(Resume::Method)),
+                Err(error) => error.finish(),
+            }
+        }
     }
 }
 
@@ -115,36 +139,11 @@ where
     let Key::String(key) = def.key else {
         return Err(Fault::InvalidState.into());
     };
-    if def.owner != class.prototype() {
-        // TODO(anp) Handle static conversion and comparison with property bags.
-        return Err(Fault::Unsupported.into());
-    }
     let receiver = cx
         .instance(call.receiver)?
         .filter(|v| v.class() == class)
         .ok_or(ErrorKind::Type)?;
-    if def.role == Role::Getter {
-        return pin!(get(cx, receiver, key)).await;
-    }
-    if key == "valueOf" {
-        return Err(ErrorKind::Type.into());
-    }
-    if let Instance::Duration(d) = receiver {
-        let duration = match key {
-            "abs" => {
-                if d.sign() < 0 {
-                    d.negated()
-                } else {
-                    d
-                }
-            }
-            "negated" => d.negated(),
-            _ => return Err(Fault::Unsupported.into()),
-        };
-        return Ok(pin!(cx.create(Instance::Duration(duration), None)).await?);
-    }
-    // TODO(anp) Route the remaining prototype operations as they are implemented.
-    Err(Fault::Unsupported.into())
+    pin!(get(cx, receiver, key)).await
 }
 
 fn instant(time: date::Time) -> Option<Instant> {
@@ -252,8 +251,9 @@ where
                 return Ok(Value::Number(from_int64(day) / from_int64(NS_PER_HOUR)));
             }
             if matches!(key, "timeZoneId" | "offset") {
-                // TODO(anp) Use the Temporal offset string formatter.
-                return Err(Fault::Unsupported.into());
+                let offset = temporal_format::Offset::new(zone.offset_at(instant))
+                    .ok_or(Fault::InvalidState)?;
+                return Ok(pin!(cx.label(offset)).await?);
             }
             (Some(dt.date), Some(dt.time))
         }

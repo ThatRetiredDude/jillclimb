@@ -11,7 +11,7 @@ use duration::Duration;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Builtin, Intrinsic};
 use policy::{Budget, Fault, Resource};
-use temporal::{Calendar, Slots, Temporal, Zone};
+use temporal::{Calendar, Disambiguation, Overflow, Slots, Temporal, Zone};
 use value::{ObjectId, Value};
 
 /// The original heap and integer stores of the executing realm.
@@ -124,6 +124,50 @@ where
             return Err(ErrorKind::Range.into());
         }
         Ok(integral)
+    }
+
+    /// Match a required string option after observable conversion.
+    pub fn keyword<T>(&self, value: Value, allowed: &[(&str, T)]) -> Result<T, Error<H::Error>>
+    where
+        T: Copy,
+    {
+        if let Value::String(id) = value {
+            let text = self.heap.string(id)?;
+            for &(name, result) in allowed {
+                if text.iter().copied().eq(name.encode_utf16()) {
+                    return Ok(result);
+                }
+            }
+        }
+        Err(ErrorKind::Range.into())
+    }
+
+    pub fn disambiguation(&self, value: Value) -> Result<Disambiguation, Error<H::Error>> {
+        if matches!(value, Value::Undefined) {
+            return Ok(Disambiguation::Compatible);
+        }
+        self.keyword(
+            value,
+            &[
+                ("compatible", Disambiguation::Compatible),
+                ("earlier", Disambiguation::Earlier),
+                ("later", Disambiguation::Later),
+                ("reject", Disambiguation::Reject),
+            ],
+        )
+    }
+
+    pub fn overflow(&self, value: Value) -> Result<Overflow, Error<H::Error>> {
+        if matches!(value, Value::Undefined) {
+            return Ok(Overflow::Constrain);
+        }
+        self.keyword(
+            value,
+            &[
+                ("constrain", Overflow::Constrain),
+                ("reject", Overflow::Reject),
+            ],
+        )
     }
 
     pub fn calendar(
@@ -318,5 +362,19 @@ where
             Self::Guest(kind) => kind,
             Self::Fault(fault) => fault,
         })
+    }
+}
+
+/// An omitted options object has no inherited properties.
+pub const fn options(value: Value) -> Result<Option<ObjectId>, ErrorKind> {
+    match value {
+        Value::Undefined => Ok(None),
+        Value::Object(id) => Ok(Some(id)),
+        Value::Null
+        | Value::Boolean(_)
+        | Value::Number(_)
+        | Value::String(_)
+        | Value::Symbol(_)
+        | Value::BigInt(_) => Err(ErrorKind::Type),
     }
 }
