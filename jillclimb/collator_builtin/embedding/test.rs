@@ -414,6 +414,8 @@ fn punctuation_defaults() {
         const specialized = Intl.Collator('th-u-co-eor');
         sort.resolvedOptions().locale === 'th' && sort.resolvedOptions().ignorePunctuation &&
             sort.compare('กฯๆ','ก') === 0 && 'ก'.localeCompare('a','th') < 0 &&
+            sort.compare('ฺ','a') < 0 && sort.compare('a','ໞ') < 0 &&
+            sort.compare('เก','ข') < 0 && sort.compare('ເໞ','a') > 0 &&
             !search.resolvedOptions().ignorePunctuation && search.compare('ก','a') > 0 &&
             !unshifted.resolvedOptions().ignorePunctuation && unshifted.compare('กฯ','ก') > 0 &&
             specialized.resolvedOptions().ignorePunctuation && specialized.compare('!a','a') === 0;
@@ -437,7 +439,8 @@ fn punctuation_defaults() {
 fn numeric_prefix() {
     let source = r"
         const compare = Intl.Collator('th', { numeric: true }).compare;
-        compare('2๘', '28') === 0 && compare('28', '2a') > 0 && compare('2๘', '2a') > 0;
+        compare('2๘', '28') === 0 && compare('28', '2a') > 0 && compare('2๘', '2a') > 0 &&
+            compare('0', '๐') === 0 && compare('๐', '0๐') === 0 && compare('0', '0๐') === 0;
     ";
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();

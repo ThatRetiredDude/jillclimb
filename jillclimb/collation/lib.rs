@@ -34,6 +34,8 @@ struct Anchors {
     meetei: u16,
     arabic: u16,
     syriac: u16,
+    thai: u16,
+    lao: u16,
     secondary: u16,
     tertiary: u8,
 }
@@ -274,6 +276,7 @@ impl Weight {
             Some(Tailoring::ARABIC | Tailoring::COMPAT) => {
                 (ANCHORS.latin, ANCHORS.arabic..ANCHORS.syriac, 0..0)
             }
+            Some(Tailoring::THAI) => (ANCHORS.latin, ANCHORS.thai..ANCHORS.lao, 0..0),
             Some(Tailoring::KOREAN) => (ANCHORS.latin, ANCHORS.hangul..ANCHORS.kana, HAN),
             Some(Tailoring::PINYIN) => (ANCHORS.latin, HAN, 0..0),
             Some(Tailoring::STROKE | Tailoring::ZHUYIN) => {

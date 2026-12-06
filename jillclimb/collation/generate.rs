@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write;
 use std::fs;
-use std::ops::RangeInclusive;
 use std::path::PathBuf;
 
 use collator_style::Tailoring;
@@ -71,20 +70,10 @@ impl Table {
         let mut table = Self::default();
         let mut suppressed = BTreeSet::new();
         let mut contexts = BTreeMap::new();
-        let mut reorder = None;
         let mut weights = Vec::new();
         for line in rules.lines() {
             let mut text = line.trim_matches(pattern_space);
             if matches!(text, "[normalization on]" | "[alternate shifted]") {
-                continue;
-            }
-            if text == "[reorder Thai]" {
-                // The Thai primary group in FractionalUCA starts at KO KAI
-                // and ends at LAKKHANGYAO, before the first Lao letter.
-                let first = self.entries[&[0xe01][..]][0].primary.0;
-                let last = self.entries[&[0xe45][..]][0].primary.0;
-                assert_eq!((first, last), (0x3815, 0x3854));
-                reorder = Some(first..=last);
                 continue;
             }
             if let Some(set) = text.strip_prefix("[suppressContractions [") {
@@ -169,12 +158,8 @@ impl Table {
         let entries = &mut table.entries;
         let mut affected: BTreeSet<u32> = entries.keys().map(|key| key[0]).collect();
         let omit = |key: &[u32]| key.len() > 1 && key.iter().any(|cp| suppressed.contains(cp));
-        for (key, weights) in &self.entries {
-            if omit(key)
-                || reorder
-                    .as_ref()
-                    .is_some_and(|range| weights.iter().any(|e| range.contains(&e.primary.0)))
-            {
+        for key in self.entries.keys() {
+            if omit(key) {
                 affected.insert(key[0]);
             }
         }
@@ -223,11 +208,6 @@ impl Table {
         }
         for prefix in missing {
             table.entries.entry(prefix).or_default();
-        }
-        if let Some(range) = reorder {
-            let latin = self.entries[&[0x61][..]][0].primary.0;
-            assert_eq!(latin, 0x2485);
-            table.reorder(range, latin);
         }
         table
     }
@@ -471,25 +451,6 @@ impl Table {
             }
         }
         (local, bytes)
-    }
-
-    /// Insert the script after the digit group and before Latin. Preserve
-    /// all internal primary differences, including newly tailored letters.
-    fn reorder(&mut self, range: RangeInclusive<u16>, before: u16) {
-        let mut moved = BTreeMap::new();
-        for e in self.entries.values().flatten() {
-            if range.contains(&e.primary.0) {
-                moved.insert(e.primary, Rank::default());
-            }
-        }
-        for (i, rank) in moved.values_mut().enumerate() {
-            *rank = Rank(before - 1, u16::try_from(i + 1).unwrap());
-        }
-        for e in self.entries.values_mut().flatten() {
-            if let Some(replacement) = moved.get(&e.primary) {
-                e.primary = *replacement;
-            }
-        }
     }
 
     fn anchor(&self, tailored: &Self, value: &str) -> Vec<Element> {
@@ -826,6 +787,8 @@ fn main() {
         ("devanagari", 0x950, 0x2f49),
         ("sinhala", 0xd85, 0x31c4),
         ("meetei", 0xabc0, 0x3212),
+        ("thai", 0xe01, 0x3815),
+        ("lao", 0xede, 0x3855),
         ("hangul", 0x1100, 0x484b),
         ("kana", 0x3041, 0x49b0),
         ("bopomofo", 0x3105, 0x4b04),
@@ -854,8 +817,16 @@ fn main() {
     for language in ["fr", "it"] {
         assert!(!xml[language].contains("<collations"));
     }
-    let thai = rules(&xml["th"], "\"standard\"");
-    assert!(thai.contains("[alternate shifted]") && thai.contains("[reorder Thai]"));
+    let (options, thai) = rules(&xml["th"], "\"standard\"")
+        .split_once("[reorder Thai]")
+        .unwrap();
+    assert!(
+        options
+            .trim()
+            .lines()
+            .map(str::trim)
+            .eq(["[normalization on]", "[alternate shifted]"])
+    );
     let thai = table.tailor(thai);
 
     let mut digits = BTreeMap::new();
