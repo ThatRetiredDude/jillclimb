@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::future::poll_fn;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use call::{BuiltinStep, Call, ErrorKind};
@@ -100,20 +100,20 @@ impl Realm {
 }
 
 struct Clock {
-    reads: Cell<usize>,
-    millis: Cell<i64>,
-    cancelled: Rc<Cell<bool>>,
-    on_write: Rc<Cell<bool>>,
+    reads: AtomicUsize,
+    millis: AtomicI64,
+    cancelled: Arc<AtomicBool>,
+    on_write: Arc<AtomicBool>,
     pending: bool,
 }
 
 impl Clock {
     fn new(millis: i64) -> Self {
         Self {
-            reads: Cell::new(0),
-            millis: Cell::new(millis),
-            cancelled: Rc::default(),
-            on_write: Rc::default(),
+            reads: AtomicUsize::new(0),
+            millis: AtomicI64::new(millis),
+            cancelled: Arc::default(),
+            on_write: Arc::default(),
             pending: false,
         }
     }
@@ -123,16 +123,16 @@ impl Host for Clock {
     type Error = <Local as Host>::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 
     fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> {
-        self.reads.set(self.reads.get() + 1);
+        self.reads.fetch_add(1, Relaxed);
         poll_fn(|_| {
             if self.pending {
                 Poll::Pending
             } else {
-                Poll::Ready(Ok(Some(self.millis.get())))
+                Poll::Ready(Ok(Some(self.millis.load(Relaxed))))
             }
         })
     }
@@ -145,8 +145,8 @@ impl HeapHost for Clock {
     async fn heap_slots(&self, n: usize) -> Result<Self::HeapSlots, Self::Error> {
         Ok(ClockSlots {
             slots: Local.heap_slots(n).await?,
-            cancelled: Rc::clone(&self.cancelled),
-            on_write: Rc::clone(&self.on_write),
+            cancelled: Arc::clone(&self.cancelled),
+            on_write: Arc::clone(&self.on_write),
         })
     }
 
@@ -160,8 +160,8 @@ impl HeapHost for Clock {
 
 struct ClockSlots {
     slots: Vec<HeapSlot>,
-    cancelled: Rc<Cell<bool>>,
-    on_write: Rc<Cell<bool>>,
+    cancelled: Arc<AtomicBool>,
+    on_write: Arc<AtomicBool>,
 }
 
 impl AsRef<[HeapSlot]> for ClockSlots {
@@ -172,8 +172,8 @@ impl AsRef<[HeapSlot]> for ClockSlots {
 
 impl AsMut<[HeapSlot]> for ClockSlots {
     fn as_mut(&mut self) -> &mut [HeapSlot] {
-        if self.on_write.get() {
-            self.cancelled.set(true);
+        if self.on_write.load(Relaxed) {
+            self.cancelled.store(true, Relaxed);
         }
         &mut self.slots
     }
@@ -189,7 +189,7 @@ fn cancelled_setter() {
         ready(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
         let kind = ObjectKind::Date(123.0);
         let id = heap.create_object(&host, &mut budget, kind, None).unwrap();
-        host.on_write.set(true);
+        host.on_write.store(true, Relaxed);
         assert!(matches!(
             ready(date_builtin::call(
                 &host,
@@ -368,8 +368,8 @@ fn explicit_clock() {
         .unwrap(),
         rendered
     );
-    assert_eq!(host.reads.get(), 3);
-    host.millis.set(i64::MAX);
+    assert_eq!(host.reads.load(Relaxed), 3);
+    host.millis.store(i64::MAX, Relaxed);
     assert!(matches!(
         invoke(DateMethod::Now, Value::Undefined, None, &[]),
         Err(Fault::InvalidState)
@@ -412,7 +412,7 @@ fn denied_clock() {
         )),
         Err(Fault::Exhausted(Resource::HostOperations))
     ));
-    assert_eq!(host.reads.get(), 0);
+    assert_eq!(host.reads.load(Relaxed), 0);
 }
 
 /// A cancelled or dropped pending clock request releases its host-operation
@@ -443,7 +443,7 @@ fn suspended_clock() {
                 ));
                 assert!(request.as_mut().poll(&mut context).is_pending());
                 if cancel {
-                    host.cancelled.set(true);
+                    host.cancelled.store(true, Relaxed);
                     assert!(matches!(
                         request.poll(&mut context),
                         Poll::Ready(Err(Fault::Cancelled))
@@ -453,7 +453,7 @@ fn suspended_clock() {
             assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         assert_eq!(budget.used(Resource::Fuel), 2);
-        assert_eq!(host.reads.get(), 2);
+        assert_eq!(host.reads.load(Relaxed), 2);
     }
 }
 

@@ -1,14 +1,14 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::pending;
 use std::num::NonZeroU32;
 use std::pin::pin;
-use std::rc::Rc;
 use std::str::ParseBoolError;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use disposal::{Action, List, Mode, Stack};
@@ -29,12 +29,12 @@ use value::{BigIntId, ObjectId, ParameterId, PropertyKey, StringId, Value};
 
 #[derive(Default)]
 struct Provider {
-    slots: Cell<Request>,
-    units: Cell<Request>,
-    live: Rc<Cell<usize>>,
-    cancelled: Rc<Cell<bool>>,
-    cancel_on_write: Rc<Cell<bool>>,
-    short_read: Rc<Cell<usize>>,
+    slots: Mutex<Request>,
+    units: Mutex<Request>,
+    live: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
+    cancel_on_write: Arc<AtomicBool>,
+    short_read: Arc<AtomicUsize>,
 }
 
 impl Provider {
@@ -53,13 +53,13 @@ impl Provider {
             Request::Short => count - 1,
             Request::Long => count + 1,
         };
-        self.live.set(self.live.get() + 1);
+        self.live.fetch_add(1, Relaxed);
         let buffer = Buffer {
             items: vec![initial; n],
-            live: Rc::clone(&self.live),
-            cancelled: Rc::clone(&self.cancelled),
-            cancel_on_write: Rc::clone(&self.cancel_on_write),
-            short_read: Rc::clone(&self.short_read),
+            live: Arc::clone(&self.live),
+            cancelled: Arc::clone(&self.cancelled),
+            cancel_on_write: Arc::clone(&self.cancel_on_write),
+            short_read: Arc::clone(&self.short_read),
         };
         if matches!(request, Request::Delay) {
             pending::<()>().await;
@@ -71,7 +71,7 @@ impl Provider {
 impl Host for Provider {
     type Error = ParseBoolError;
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -79,11 +79,12 @@ impl HeapHost for Provider {
     type HeapSlots = Buffer<HeapSlot>;
     type StringUnits = Buffer<u16>;
     async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
-        self.supply(self.slots.get(), count, HeapSlot::default())
-            .await
+        let request = *self.slots.lock().unwrap();
+        self.supply(request, count, HeapSlot::default()).await
     }
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
-        self.supply(self.units.get(), count, 0xffff).await
+        let request = *self.units.lock().unwrap();
+        self.supply(request, count, 0xffff).await
     }
 }
 
@@ -107,19 +108,20 @@ enum Request {
 
 struct Buffer<T> {
     items: Vec<T>,
-    live: Rc<Cell<usize>>,
-    cancelled: Rc<Cell<bool>>,
-    cancel_on_write: Rc<Cell<bool>>,
-    short_read: Rc<Cell<usize>>,
+    live: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
+    cancel_on_write: Arc<AtomicBool>,
+    short_read: Arc<AtomicUsize>,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
     fn as_ref(&self) -> &[T] {
-        if let Some(left) = self.short_read.get().checked_sub(1) {
-            self.short_read.set(left);
-            if left == 0 {
-                return self.items.split_last().unwrap().1;
-            }
+        if self
+            .short_read
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            == Ok(1)
+        {
+            return self.items.split_last().unwrap().1;
         }
         &self.items
     }
@@ -127,8 +129,8 @@ impl<T> AsRef<[T]> for Buffer<T> {
 
 impl<T> AsMut<[T]> for Buffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
-        if self.cancel_on_write.replace(false) {
-            self.cancelled.set(true);
+        if self.cancel_on_write.swap(false, Relaxed) {
+            self.cancelled.store(true, Relaxed);
         }
         &mut self.items
     }
@@ -136,7 +138,7 @@ impl<T> AsMut<[T]> for Buffer<T> {
 
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
-        self.live.set(self.live.get() - 1);
+        self.live.fetch_sub(1, Relaxed);
     }
 }
 
@@ -251,9 +253,9 @@ fn root_validation_preserves_storage_faults() {
         for after in 1.. {
             let mut data = header.clone();
             let (mut input, _) = Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
-            host.short_read.set(after);
+            host.short_read.store(after, Relaxed);
             let result = heap.check_realm(&mut input);
-            if host.short_read.get() != 0 {
+            if host.short_read.load(Relaxed) != 0 {
                 assert!(after > WellKnownSymbol::ALL.len() + Intrinsic::ALL.len());
                 result.unwrap();
                 input.finish().unwrap();
@@ -265,7 +267,7 @@ fn root_validation_preserves_storage_faults() {
             );
         }
         drop(heap);
-        assert_eq!(host.live.get(), 0);
+        assert_eq!(host.live.load(Relaxed), 0);
     }
 }
 
@@ -389,7 +391,7 @@ fn restored_intl_symbol() {
                 Err(SnapshotError::Invalid)
             ));
             assert_eq!(staging.used(Resource::MemoryBytes), 0);
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
         }
     }
 }
@@ -450,7 +452,7 @@ fn proxy_revocation() {
             heap.define(&host, &mut budget, proxy, key, Partial::default()),
             Err(Fault::Unsupported)
         ));
-        host.cancel_on_write.set(true);
+        host.cancel_on_write.store(true, Relaxed);
         let mut interrupted = Budget::new(&policy);
         assert!(matches!(
             heap.revoke_proxy(&host, &mut interrupted, revoker),
@@ -458,7 +460,7 @@ fn proxy_revocation() {
         ));
         assert_eq!(heap.kind(proxy).unwrap(), active);
         assert_eq!(heap.kind(revoker).unwrap(), linked);
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert_eq!(interrupted.check(&host), Err(Fault::Cancelled));
         for _ in 0..2 {
             heap.revoke_proxy(&host, &mut budget, revoker).unwrap();
@@ -722,7 +724,7 @@ fn check_image(records: &[Record], units: &[u16], valid: bool) {
         assert!(matches!(result, Err(SnapshotError::Invalid)));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
-    assert_eq!(host.live.get(), 0);
+    assert_eq!(host.live.load(Relaxed), 0);
 }
 
 /// History records must be attached to their realm's original constructor.
@@ -856,13 +858,13 @@ fn regexp_history_publication() {
             let pending = batch
                 .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
                 .unwrap();
-            host.cancel_on_write.set(target == iter);
+            host.cancel_on_write.store(target == iter, Relaxed);
             let mut attempt = Budget::new(&policy);
             let result =
                 batch.commit_regexp(&host, &mut attempt, Some(&history), write, Some(target));
             if target == iter {
                 assert_eq!(result, Err(Fault::Cancelled));
-                host.cancelled.set(false);
+                host.cancelled.store(false, Relaxed);
                 assert_eq!(attempt.check(&host), Err(Fault::Cancelled));
             } else {
                 assert_eq!(result, Err(Fault::InvalidState));
@@ -993,7 +995,7 @@ fn argument_list_prefixes() {
         heap.copy_arguments(&host, &mut budget, list, &mut output)
             .unwrap();
         assert_eq!(output, [Value::Null, n]);
-        host.cancelled.set(true);
+        host.cancelled.store(true, Relaxed);
         assert_eq!(
             heap.first_argument(&host, &mut budget, list),
             Err(Fault::Cancelled)
@@ -1181,7 +1183,7 @@ fn failed_resource_registration() {
             Request::Long,
             Request::Delay,
         ] {
-            host.slots.set(request);
+            *host.slots.lock().unwrap() = request;
             {
                 let mut task = pin!(heap.add_resource(&host, &mut budget, root, Action::Empty));
                 let result = task.as_mut().poll(&mut Context::from_waker(Waker::noop()));
@@ -1198,25 +1200,25 @@ fn failed_resource_registration() {
             assert_eq!(heap.slot_count().unwrap(), 1);
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
             assert_eq!(budget.used(Resource::HostOperations), 0);
-            assert_eq!(host.live.get(), 1);
+            assert_eq!(host.live.load(Relaxed), 1);
         }
-        host.slots.set(Request::Ready);
+        *host.slots.lock().unwrap() = Request::Ready;
         finish(heap.add_resource(&host, &mut budget, root, Action::Empty)).unwrap();
         let retained = heap.kind(root).unwrap();
         let memory = budget.used(Resource::MemoryBytes);
-        host.slots.set(Request::Delay);
+        *host.slots.lock().unwrap() = Request::Delay;
         {
             let mut task = pin!(heap.add_resource(&host, &mut budget, root, Action::Empty));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(task.as_mut().poll(&mut cx).is_pending());
-            host.cancelled.set(true);
+            host.cancelled.store(true, Relaxed);
             assert_eq!(task.poll(&mut cx), Poll::Ready(Err(Fault::Cancelled)));
         }
         assert_eq!(heap.kind(root).unwrap(), retained);
         assert_eq!(heap.slot_count().unwrap(), 2);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
         assert_eq!(budget.used(Resource::HostOperations), 0);
-        assert_eq!(host.live.get(), 1);
+        assert_eq!(host.live.load(Relaxed), 1);
     }
 }
 
@@ -1505,7 +1507,7 @@ fn enumeration_storage_faults() {
                 let initial = heap.for_in(id).unwrap();
                 let old = budget.used(Resource::MemoryBytes);
                 let target = if slots { &host.slots } else { &host.units };
-                target.set(request);
+                *target.lock().unwrap() = request;
                 {
                     let mut step = pin!(enumerate::next(&host, &mut budget, &mut heap, cursor));
                     let mut cx = Context::from_waker(Waker::noop());
@@ -1520,24 +1522,24 @@ fn enumeration_storage_faults() {
                         Request::Delay => {
                             assert!(poll.is_pending());
                             if cancel {
-                                host.cancelled.set(true);
+                                host.cancelled.store(true, Relaxed);
                                 assert_eq!(step.poll(&mut cx), Poll::Ready(Err(Fault::Cancelled)));
                             }
                         }
                         Request::Ready => unreachable!(),
                     }
                 }
-                assert_eq!(host.live.get(), 2);
+                assert_eq!(host.live.load(Relaxed), 2);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), old);
                 assert_eq!(heap.for_in(id).unwrap(), initial);
                 if cancel {
-                    host.cancelled.set(false);
+                    host.cancelled.store(false, Relaxed);
                     assert_eq!(budget.check(&host), Err(Fault::Cancelled));
                     continue;
                 }
                 assert_eq!(Packet::capture(&host, &budget, &heap).0.0, packet.0);
-                target.set(Request::Ready);
+                *target.lock().unwrap() = Request::Ready;
                 let Value::String(name) =
                     finish(enumerate::next(&host, &mut budget, &mut heap, cursor)).unwrap()
                 else {
@@ -1624,7 +1626,7 @@ fn restored_relative_time_format() {
                     );
                 }
                 assert_eq!(staging.used(Resource::MemoryBytes), 0);
-                assert_eq!(host.live.get(), 0);
+                assert_eq!(host.live.load(Relaxed), 0);
             }
         }
     }
@@ -1695,7 +1697,7 @@ fn restored_duration_format() {
                     );
                 }
                 assert_eq!(staging.used(Resource::MemoryBytes), 0);
-                assert_eq!(host.live.get(), 0);
+                assert_eq!(host.live.load(Relaxed), 0);
             }
         }
     }
@@ -1752,7 +1754,7 @@ fn restored_named_zone() {
                 Err(SnapshotError::Incomplete)
             ));
             assert_eq!(staging.used(Resource::MemoryBytes), 0);
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
         }
         let TimeZone::Named(utc) = TimeZone::UTC else {
             panic!("UTC is named")
@@ -1780,7 +1782,7 @@ fn restored_named_zone() {
                 assert!(matches!(result, Err(SnapshotError::Invalid)));
             }
             assert_eq!(staging.used(Resource::MemoryBytes), 0);
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
         }
     }
 }
@@ -1862,7 +1864,7 @@ fn restored_collator() {
                 Err(SnapshotError::Invalid)
             ));
             assert_eq!(staging.used(Resource::MemoryBytes), 0);
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
         }
     }
 }
@@ -1936,7 +1938,7 @@ fn localized_collator() {
                 Err(SnapshotError::Invalid)
             ));
             assert_eq!(staging.used(Resource::MemoryBytes), 0);
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
         }
     }
 }
@@ -2023,7 +2025,7 @@ fn restored_date_formatter() {
                 Err(SnapshotError::Invalid)
             ));
             assert_eq!(staging.used(Resource::MemoryBytes), 0);
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
         }
     }
 }
@@ -2207,7 +2209,7 @@ fn interrupted_list_growth() {
                     let slots = heap.slot_count().unwrap();
                     let bytes = budget.used(Resource::MemoryBytes);
                     let target = if strings { &host.units } else { &host.slots };
-                    target.set(request);
+                    *target.lock().unwrap() = request;
                     {
                         let mut run = pin!(list_output(
                             op,
@@ -2229,22 +2231,22 @@ fn interrupted_list_growth() {
                             }
                             Request::Delay => {
                                 assert!(poll.is_pending());
-                                assert_eq!(host.live.get(), if strings { 4 } else { 3 });
+                                assert_eq!(host.live.load(Relaxed), if strings { 4 } else { 3 });
                                 if cancel {
-                                    host.cancelled.set(true);
+                                    host.cancelled.store(true, Relaxed);
                                     assert!(matches!(
                                         run.poll(&mut cx),
                                         Poll::Ready(Err(Fault::Cancelled))
                                     ));
-                                    host.cancelled.set(false);
+                                    host.cancelled.store(false, Relaxed);
                                 }
                             }
                             Request::Ready => unreachable!(),
                         }
                     }
-                    target.set(Request::Ready);
+                    *target.lock().unwrap() = Request::Ready;
                     assert_eq!(tags, [Value::Null]);
-                    assert_eq!(host.live.get(), 2);
+                    assert_eq!(host.live.load(Relaxed), 2);
                     assert_eq!(heap.slot_count().unwrap(), slots);
                     assert_eq!(heap.string(id).unwrap(), b"IW-il".map(u16::from));
                     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
@@ -2264,7 +2266,7 @@ fn interrupted_list_growth() {
                         result.unwrap();
                     }
                     drop(heap);
-                    assert_eq!(host.live.get(), 0);
+                    assert_eq!(host.live.load(Relaxed), 0);
                 }
             }
         }
@@ -2330,7 +2332,7 @@ fn list_options(locale: list_style::Locale) {
                     let result = finish(Heap::read_snapshot(&host, &mut staging, &mut input));
                     assert_eq!(result.err(), Some(error));
                     assert_eq!(staging.used(Resource::MemoryBytes), 0);
-                    assert_eq!(host.live.get(), 0);
+                    assert_eq!(host.live.load(Relaxed), 0);
                 };
                 for i in [start + 1, start + expected.len()] {
                     for value in [Atom::U8(3), Atom::U8(0x83), Atom::U8(255), Atom::U16(0)] {
@@ -2462,7 +2464,7 @@ fn number_options(resolved: number_style::Locale) {
                         | SnapshotError::Incomplete)
                 ));
                 assert_eq!(staging.used(Resource::MemoryBytes), 0);
-                assert_eq!(host.live.get(), 0);
+                assert_eq!(host.live.load(Relaxed), 0);
             };
             for i in start + 1..saved.0.len() {
                 let mut truncated = saved.clone();
@@ -2556,7 +2558,7 @@ fn plural_options(locale: number_style::PluralLocale) {
                 Err(SnapshotError::Invalid | SnapshotError::Version)
             ));
             assert_eq!(staging.used(Resource::MemoryBytes), 0);
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
         }
     }
 }
@@ -2608,7 +2610,7 @@ fn restored_locale() {
                 Err(SnapshotError::Invalid)
             ));
             assert_eq!(staging.used(Resource::MemoryBytes), 0);
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
         }
         // There is enough work to read the payload and inspect both slots.
         let mut ceiling = Policy::permissive();
@@ -2623,7 +2625,7 @@ fn restored_locale() {
             )))
         ));
         assert_eq!(staging.used(Resource::MemoryBytes), 0);
-        assert_eq!(host.live.get(), 0);
+        assert_eq!(host.live.load(Relaxed), 0);
     }
 }
 
@@ -2700,7 +2702,7 @@ fn regexp_last_index() {
                 assert!(matches!(result, Err(SnapshotError::Invalid)));
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
             }
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
         }
     }
 }
@@ -2782,11 +2784,11 @@ fn regexp_iterator_flags() {
         bad.0[index] = Atom::U8(2);
         let (mut reader, mut resumed) =
             Decoder::new(&host, &mut bad, &checkpoint, &policy, 1).unwrap();
-        let live = host.live.get();
+        let live = host.live.load(Relaxed);
         let result = finish(Heap::read_snapshot(&host, &mut resumed, &mut reader));
         assert!(matches!(result, Err(SnapshotError::Invalid)));
         assert_eq!(resumed.used(Resource::MemoryBytes), 0);
-        assert_eq!(host.live.get(), live);
+        assert_eq!(host.live.load(Relaxed), live);
     }
 }
 
@@ -3184,14 +3186,14 @@ fn restore_storage_boundaries() {
         drop(heap);
         let mut bad = packet.clone();
         bad.0[1] = Atom::U32(u32::MAX);
-        host.slots.set(Request::Refuse);
+        *host.slots.lock().unwrap() = Request::Refuse;
         let (mut input, mut staging) =
             Decoder::new(&host, &mut bad, &checkpoint, &policy, 1).unwrap();
         assert!(matches!(
             finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
             Err(SnapshotError::Invalid)
         ));
-        host.slots.set(Request::Ready);
+        *host.slots.lock().unwrap() = Request::Ready;
         for target in [&host.slots, &host.units] {
             for request in [
                 Request::Refuse,
@@ -3203,7 +3205,7 @@ fn restore_storage_boundaries() {
                     let mut data = packet.clone();
                     let (mut input, mut staging) =
                         Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
-                    target.set(request);
+                    *target.lock().unwrap() = request;
                     {
                         let mut restore =
                             pin!(Heap::read_snapshot(&host, &mut staging, &mut input));
@@ -3221,19 +3223,19 @@ fn restore_storage_boundaries() {
                             Request::Delay => {
                                 assert!(poll.is_pending());
                                 if cancel {
-                                    host.cancelled.set(true);
+                                    host.cancelled.store(true, Relaxed);
                                     assert!(matches!(
                                         restore.poll(&mut cx),
                                         Poll::Ready(Err(SnapshotError::Fault(Fault::Cancelled)))
                                     ));
-                                    host.cancelled.set(false);
+                                    host.cancelled.store(false, Relaxed);
                                 }
                             }
                             Request::Ready => unreachable!(),
                         }
                     }
-                    target.set(Request::Ready);
-                    assert_eq!(host.live.get(), 0);
+                    *target.lock().unwrap() = Request::Ready;
+                    assert_eq!(host.live.load(Relaxed), 0);
                     assert_eq!(staging.used(Resource::MemoryBytes), 0);
                     assert_eq!(staging.used(Resource::HostOperations), 0);
                 }
@@ -3251,7 +3253,7 @@ fn restore_storage_boundaries() {
                 Resource::SnapshotWork
             )))
         ));
-        assert_eq!(host.live.get(), 0);
+        assert_eq!(host.live.load(Relaxed), 0);
         assert_eq!(staging.used(Resource::MemoryBytes), 0);
         let mut data = packet;
         let (mut input, mut staging) =
@@ -3291,7 +3293,7 @@ fn failed_growth() {
                 Request::Long,
                 Request::Delay,
             ] {
-                target.set(request);
+                *target.lock().unwrap() = request;
                 {
                     let mut task = pin!(heap.reserve(&host, &mut budget, 5, 2));
                     let value = task.as_mut().poll(&mut Context::from_waker(Waker::noop()));
@@ -3306,8 +3308,8 @@ fn failed_growth() {
                         Request::Ready => unreachable!(),
                     }
                 }
-                target.set(Request::Ready);
-                assert_eq!(host.live.get(), 2);
+                *target.lock().unwrap() = Request::Ready;
+                assert_eq!(host.live.load(Relaxed), 2);
                 assert_eq!(budget.used(Resource::MemoryBytes), bytes);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(heap.string(text).unwrap(), [0xd800, 0x7f]);
@@ -3319,7 +3321,7 @@ fn failed_growth() {
             text
         );
         drop(heap);
-        assert_eq!(host.live.get(), 0);
+        assert_eq!(host.live.load(Relaxed), 0);
     }
 }
 
@@ -3456,7 +3458,7 @@ fn failed_key_snapshots() {
                 Request::Long,
                 Request::Delay,
             ] {
-                target.set(request);
+                *target.lock().unwrap() = request;
                 {
                     let mut task = pin!(heap::snapshot_keys(
                         &host,
@@ -3478,11 +3480,11 @@ fn failed_key_snapshots() {
                     }
                 }
                 assert!(!heap.has_work());
-                assert_eq!(host.live.get(), 1);
+                assert_eq!(host.live.load(Relaxed), 1);
                 assert_eq!(budget.used(Resource::MemoryBytes), bytes);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
             }
-            target.set(Request::Ready);
+            *target.lock().unwrap() = Request::Ready;
             let frame = finish(heap::snapshot_keys(
                 &host,
                 &mut budget,
@@ -3491,7 +3493,7 @@ fn failed_key_snapshots() {
                 &[],
             ))
             .unwrap();
-            host.cancelled.set(true);
+            host.cancelled.store(true, Relaxed);
             assert!(budget.check(&host).is_err());
             frame.release(&mut budget, &mut heap).unwrap();
             assert!(!heap.has_work());
@@ -3518,7 +3520,7 @@ fn key_builder_growth() {
             Request::Long,
             Request::Delay,
         ] {
-            host.slots.set(request);
+            *host.slots.lock().unwrap() = request;
             let poll = pin!(list.push(&host, &mut budget, &mut heap, second))
                 .poll(&mut Context::from_waker(Waker::noop()));
             match request {
@@ -3531,12 +3533,12 @@ fn key_builder_growth() {
             }
             assert_eq!(budget.used(Resource::MemoryBytes), bytes);
             assert_eq!(budget.used(Resource::HostOperations), 0);
-            assert_eq!(host.live.get(), 1);
+            assert_eq!(host.live.load(Relaxed), 1);
             let mut keys = list.keys();
             assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), Some(first));
             assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), None);
         }
-        host.slots.set(Request::Ready);
+        *host.slots.lock().unwrap() = Request::Ready;
         let mut stale = list;
         finish(list.push(&host, &mut budget, &mut heap, second)).unwrap();
         assert!(matches!(
@@ -3551,7 +3553,7 @@ fn key_builder_growth() {
         assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), Some(first));
         assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), Some(second));
         assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), None);
-        host.cancel_on_write.set(true);
+        host.cancel_on_write.store(true, Relaxed);
         assert!(matches!(
             finish(list.push(&host, &mut budget, &mut heap, second)),
             Err(Fault::Cancelled)
@@ -3559,7 +3561,7 @@ fn key_builder_growth() {
         keys.release(&mut budget, &mut heap).unwrap();
         assert!(!heap.has_work());
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(host.live.get(), 0);
+        assert_eq!(host.live.load(Relaxed), 0);
     }
 }
 
@@ -3572,18 +3574,18 @@ fn cancelled_growth() {
             let mut heap = Heap::new();
             let mut budget = Budget::new(&policy);
             if slots {
-                host.slots.set(Request::Delay);
+                *host.slots.lock().unwrap() = Request::Delay;
             } else {
-                host.units.set(Request::Delay);
+                *host.units.lock().unwrap() = Request::Delay;
             }
             {
                 let mut task = pin!(heap.reserve(&host, &mut budget, 1, 1));
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(task.as_mut().poll(&mut cx).is_pending());
-                host.cancelled.set(true);
+                host.cancelled.store(true, Relaxed);
                 assert_eq!(task.poll(&mut cx), Poll::Ready(Err(Fault::Cancelled)));
             }
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
             assert_eq!(budget.used(Resource::HostOperations), 0);
         }
@@ -3612,7 +3614,7 @@ fn exact_memory() {
         finish(heap.reserve(&host, &mut budget, 4, 0)),
         Err(Fault::Exhausted(Resource::MemoryBytes))
     );
-    assert_eq!(host.live.get(), 1);
+    assert_eq!(host.live.load(Relaxed), 1);
 }
 
 /// A failed batch can neither expose a new reference through an old object
@@ -3725,7 +3727,7 @@ fn template_publication() {
             heap.template(&host, &mut Budget::new(&restricted), site),
             Err(Fault::Exhausted(Resource::Fuel))
         );
-        host.cancelled.set(true);
+        host.cancelled.store(true, Relaxed);
         assert_eq!(
             heap.template(&host, &mut budget, site),
             Err(Fault::Cancelled)
@@ -3886,12 +3888,12 @@ fn instance_fields() {
         let checkpoint = out.finish().unwrap();
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
-        let live = host.live.get();
+        let live = host.live.load(Relaxed);
         assert!(matches!(
             finish(Heap::read_snapshot(&host, &mut resumed, &mut input)),
             Err(SnapshotError::Invalid)
         ));
-        assert_eq!(host.live.get(), live);
+        assert_eq!(host.live.load(Relaxed), live);
         let mut batch = heap.batch();
         let initializer = batch
             .create_object(&host, &mut budget, closure(2, 1), None)
@@ -3901,7 +3903,7 @@ fn instance_fields() {
             key,
             initializer,
         };
-        host.cancel_on_write.set(true);
+        host.cancel_on_write.store(true, Relaxed);
         assert_eq!(
             batch.commit_field(&host, &mut budget, field, |index| index == 2),
             Err(Fault::Cancelled)
@@ -4095,12 +4097,12 @@ fn cancelled_root_publication() {
     let mut budget = Budget::new(&Policy::permissive());
     let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
     finish(heap.reserve(&host, &mut budget, roots, 0)).unwrap();
-    host.cancel_on_write.set(true);
+    host.cancel_on_write.store(true, Relaxed);
     assert_eq!(
         heap.initialize_roots(&host, &mut budget),
         Err(Fault::Cancelled)
     );
-    host.cancelled.set(false);
+    host.cancelled.store(false, Relaxed);
     let mut inspection = Budget::new(&Policy::permissive());
     heap.initialize_roots(&host, &mut inspection).unwrap();
 }
@@ -4151,7 +4153,7 @@ fn cancelled_heap_writes() {
                 heap.define(&host, &mut budget, owner, key, original.into())
                     .unwrap()
             );
-            host.cancel_on_write.set(true);
+            host.cancel_on_write.store(true, Relaxed);
             let failure = match write {
                 Write::Register => heap.registered_symbol(&host, &mut budget, label).err(),
                 Write::PreventExtensions => {
@@ -4193,7 +4195,7 @@ fn cancelled_heap_writes() {
                     .err(),
             };
             assert_eq!(failure, Some(Fault::Cancelled), "{write:?}");
-            host.cancelled.set(false);
+            host.cancelled.store(false, Relaxed);
             assert_eq!(budget.check(&host), Err(Fault::Cancelled));
             let mut inspection = Budget::new(&policy);
             assert_eq!(heap.kind(owner), Ok(ObjectKind::Ordinary));
@@ -4285,7 +4287,7 @@ fn batch_definition() {
 
         let mut batch = heap.batch();
         let text = batch.intern_str(&host, &mut budget, "cc").unwrap();
-        host.cancelled.set(true);
+        host.cancelled.store(true, Relaxed);
         assert_eq!(
             batch.commit_define(
                 &host,
@@ -4333,12 +4335,12 @@ fn independent_copy() {
                 Request::Long,
                 Request::Delay,
             ] {
-                boundary.set(request);
+                *boundary.lock().unwrap() = request;
                 let value = pin!(heap.duplicate(&target, &mut budget))
                     .poll(&mut Context::from_waker(Waker::noop()));
                 assert!(!matches!(value, Poll::Ready(Ok(_))));
-                boundary.set(Request::Ready);
-                assert_eq!(target.live.get(), 0);
+                *boundary.lock().unwrap() = Request::Ready;
+                assert_eq!(target.live.load(Relaxed), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
             }
@@ -4360,7 +4362,7 @@ fn independent_copy() {
         Err(Fault::Exhausted(Resource::Fuel))
     ));
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    assert_eq!(host.live.get(), 2);
+    assert_eq!(host.live.load(Relaxed), 2);
 }
 
 /// Property names use exact unsigned decimal spellings through the largest
@@ -4390,7 +4392,7 @@ fn all_units() {
         assert_eq!(heap.find(&host, &mut budget, &[unit]), Ok(Some(id)));
         assert_eq!(heap.string(id).unwrap(), [unit]);
     }
-    assert_eq!(host.live.get(), 0);
+    assert_eq!(host.live.load(Relaxed), 0);
     for raw in [0xfffd_ffff, 0xffff_0000, u32::MAX] {
         assert_eq!(heap.string(StringId::new(raw)), Err(Fault::InvalidState));
     }
@@ -4566,9 +4568,9 @@ fn global_functions() {
             batch.create_symbol(&host, &mut interrupted, None),
             Err(Fault::Capacity)
         ));
-        host.cancel_on_write.set(true);
+        host.cancel_on_write.store(true, Relaxed);
         assert_eq!(batch.commit(&host, &mut interrupted), Err(Fault::Cancelled));
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert_eq!(interrupted.used(Resource::MemoryBytes), 0);
         assert!(matches!(
             heap.own(&host, &mut budget, global, key)
@@ -4733,7 +4735,7 @@ fn cancelled_kind_change() {
     let result = batch
         .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
         .unwrap();
-    host.cancelled.set(true);
+    host.cancelled.store(true, Relaxed);
     assert_eq!(
         batch.commit_kind(
             &host,
@@ -4912,7 +4914,7 @@ fn interrupted_preparation() {
             .prepare_kind(&host, &mut budget, owner, ObjectKind::Error),
         Err(Fault::InvalidState)
     ));
-    host.cancel_on_write.set(true);
+    host.cancel_on_write.store(true, Relaxed);
     assert!(matches!(
         batch.prepare_kind(&host, &mut budget, owner, ObjectKind::Error),
         Err(Fault::Cancelled)
@@ -5048,7 +5050,7 @@ fn reject_invalid_parameter_writes() {
             .set_parameter(&m.host, &mut m.budget, m.cell, Value::Undefined),
         Err(Fault::InvalidState)
     );
-    m.host.cancelled.set(true);
+    m.host.cancelled.store(true, Relaxed);
     assert_eq!(
         m.heap
             .batch()
@@ -5077,12 +5079,12 @@ fn cancel_private_elements() {
         );
         finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
         let mut attempt = Budget::new(&policy);
-        host.cancel_on_write.set(true);
+        host.cancel_on_write.store(true, Relaxed);
         assert_eq!(
             heap.add_private(&host, &mut attempt, object, name, element),
             Err(Fault::Cancelled)
         );
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert_eq!(attempt.check(&host), Err(Fault::Cancelled));
         assert_eq!(heap.private(&host, &mut budget, object, name), Ok(None));
         assert_eq!(heap.slot_count(), Ok(1));
@@ -5096,12 +5098,12 @@ fn cancel_private_elements() {
             Err(Fault::InvalidState)
         );
         let mut attempt = Budget::new(&policy);
-        host.cancel_on_write.set(true);
+        host.cancel_on_write.store(true, Relaxed);
         assert_eq!(
             heap.set_private(&host, &mut attempt, object, name, Value::Undefined),
             Err(Fault::Cancelled)
         );
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert_eq!(attempt.check(&host), Err(Fault::Cancelled));
         assert_eq!(
             heap.private(&host, &mut budget, object, name),
@@ -5186,12 +5188,12 @@ fn cancel_string_append() {
         assert_eq!(
             heap.write_string(&host, &mut attempt, Some(id), 1, |_, suffix, _| {
                 suffix[0] = 0xdc00;
-                host.cancel_on_write.set(true);
+                host.cancel_on_write.store(true, Relaxed);
                 Ok(1)
             }),
             Err(Fault::Cancelled)
         );
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert_eq!(attempt.check(&host), Err(Fault::Cancelled));
         assert_eq!(heap.slot_count(), Ok(1));
         assert_eq!(
@@ -5225,13 +5227,13 @@ fn duration_transaction() {
         ));
         assert_eq!(heap.slot_count().unwrap(), 0);
         finish(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
-        host.cancel_on_write.set(true);
+        host.cancel_on_write.store(true, Relaxed);
         assert!(matches!(
             heap.create_duration(&host, &mut Budget::new(&policy), duration, None),
             Err(Fault::Cancelled)
         ));
         assert_eq!(heap.slot_count().unwrap(), 0);
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         let id = heap
             .create_duration(&host, &mut budget, duration, None)
             .unwrap();
@@ -5416,12 +5418,12 @@ fn live_exports() {
         assert_eq!(heap.export(id).unwrap(), Some(Value::Undefined));
         heap.set_export(&host, &mut budget, id, Value::Null)
             .unwrap();
-        host.cancel_on_write.set(true);
+        host.cancel_on_write.store(true, Relaxed);
         assert_eq!(
             heap.set_export(&host, &mut budget, id, Value::Undefined),
             Err(Fault::Cancelled)
         );
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert_eq!(heap.export(id).unwrap(), Some(Value::Null));
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
     }
@@ -5654,7 +5656,7 @@ fn private_snapshot_links() {
                 assert_eq!(target.private_at(later.index()), Ok(None));
                 assert_eq!(Packet::capture(&host, &restored, &target).0.0, data.0);
             }
-            assert_eq!(host.live.get(), 1);
+            assert_eq!(host.live.load(Relaxed), 1);
         }
     }
 }
@@ -5998,7 +6000,7 @@ fn restored_display_names() {
                 assert!(matches!(result, Err(SnapshotError::Invalid)));
                 assert_eq!(staging.used(Resource::MemoryBytes), 0);
             }
-            assert_eq!(host.live.get(), 0);
+            assert_eq!(host.live.load(Relaxed), 0);
         }
         assert_eq!(accepted, 4 * 42);
     }
@@ -6159,7 +6161,7 @@ fn private_method_snapshots() {
                 Err(SnapshotError::Invalid)
             ));
             assert_eq!(resumed.used(Resource::MemoryBytes), 0);
-            assert_eq!(host.live.get(), 1);
+            assert_eq!(host.live.load(Relaxed), 1);
         };
         for (pos, replacement) in [
             (accessor + 3, Atom::U8(2)),
@@ -6239,7 +6241,7 @@ fn atomic_instance_methods() {
             Request::Long,
             Request::Delay,
         ] {
-            host.slots.set(request);
+            *host.slots.lock().unwrap() = request;
             let result = pin!(heap.add_instance_methods(&host, &mut budget, class, target))
                 .poll(&mut Context::from_waker(Waker::noop()));
             match request {
@@ -6250,12 +6252,12 @@ fn atomic_instance_methods() {
                 Request::Delay => assert_eq!(result, Poll::Pending),
                 Request::Ready => unreachable!(),
             }
-            assert_eq!(host.live.get(), 1);
+            assert_eq!(host.live.load(Relaxed), 1);
             assert_eq!(budget.used(Resource::MemoryBytes), bytes);
             assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(heap.slot_count(), Ok(6));
         }
-        host.slots.set(Request::Ready);
+        *host.slots.lock().unwrap() = Request::Ready;
         finish(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
         let mut limit = policy.clone();
         for fuel in 0..5 {
@@ -6267,13 +6269,13 @@ fn atomic_instance_methods() {
             );
             assert_eq!(heap.slot_count(), Ok(6));
         }
-        host.cancel_on_write.set(true);
+        host.cancel_on_write.store(true, Relaxed);
         let mut attempt = Budget::new(&policy);
         assert_eq!(
             finish(heap.add_instance_methods(&host, &mut attempt, class, target)),
             Err(Fault::Cancelled)
         );
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         for n in [1, 2] {
             assert_eq!(heap.private(&host, &mut budget, target, name(n)), Ok(None));
         }

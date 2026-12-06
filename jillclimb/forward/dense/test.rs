@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use heap::{Heap, HeapHost, ObjectKind};
 use host::{Local, run};
@@ -11,15 +11,15 @@ use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::Descriptor;
 use value::{PropertyKey, Value};
 
-struct Probe(Cell<usize>);
+struct Probe(AtomicUsize);
 
 impl Host for Probe {
     type Error = <Local as Host>::Error;
 
     fn cancelled(&self) -> bool {
-        let polls = self.0.get();
-        self.0.set(polls.saturating_sub(1));
-        polls == 0
+        self.0
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_err()
     }
 }
 
@@ -125,7 +125,7 @@ fn fixed_indices() {
 /// guest storage intact, even when fuel is unlimited.
 #[test]
 fn copy_boundaries() {
-    let host = Probe(Cell::new(usize::MAX));
+    let host = Probe(AtomicUsize::new(usize::MAX));
     let mut budget = Budget::new(&Policy::default());
     let mut heap = Heap::new();
     run(heap.reserve(&host, &mut budget, 16, 16)).unwrap();
@@ -157,25 +157,25 @@ fn copy_boundaries() {
         );
     }
     let mut window = [Value::Null; 3];
-    let start = host.0.get();
+    let start = host.0.load(Relaxed);
     let before = budget.used(Resource::Fuel);
     assert!(
         heap.try_copy_dense_array(&host, &mut budget, array, &mut window)
             .unwrap()
     );
-    let polls = start - host.0.get();
+    let polls = start - host.0.load(Relaxed);
     let cost = budget.used(Resource::Fuel) - before;
     assert_eq!(cost, 1 + 2 * values.len());
     for preset in [Policy::default(), Policy::permissive()] {
         for permitted in 0..polls {
-            host.0.set(permitted);
+            host.0.store(permitted, Relaxed);
             let mut meter = Budget::new(&preset);
             assert!(matches!(
                 heap.try_copy_dense_array(&host, &mut meter, array, &mut window),
                 Err(Fault::Cancelled)
             ));
         }
-        host.0.set(usize::MAX);
+        host.0.store(usize::MAX, Relaxed);
         let mut limits = preset;
         for fuel in 0..=cost {
             limits.set(Resource::Fuel, Limit::Finite(fuel));

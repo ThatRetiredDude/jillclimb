@@ -2,9 +2,9 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use host::run;
 use jillclimb::{
@@ -25,10 +25,10 @@ macro_rules! storage {
 
         async fn $request(&self, count: usize) -> Result<Self::$buffer, Self::Error> {
             let slots = host::storage(count + 1)?;
-            self.0.live.set(self.0.live.get() + 1);
+            self.0.live.fetch_add(1, Relaxed);
             Ok(Buffer {
                 slots,
-                state: Rc::clone(&self.0),
+                state: Arc::clone(&self.0),
             })
         }
     };
@@ -47,36 +47,35 @@ const CHECK: &str = "m===alias && w.get(k)===m && i.next().value===3";
 
 #[derive(Default)]
 struct State {
-    views: Cell<usize>,
-    live: Cell<usize>,
-    alter: Cell<usize>,
-    grow: Cell<bool>,
+    views: AtomicUsize,
+    live: AtomicUsize,
+    alter: AtomicUsize,
+    grow: AtomicBool,
 }
 
 impl State {
     /// Perturb one lookup at a time along the preceding successful path.
     fn check_views(&self, capacity_fault: impl Fn() -> bool) {
-        let count = self.views.get();
+        let count = self.views.load(Relaxed);
         assert!(count > 2);
-        assert_eq!(self.live.get(), 0);
+        assert_eq!(self.live.load(Relaxed), 0);
         for grow in [false, true] {
-            self.grow.set(grow);
+            self.grow.store(grow, Relaxed);
             for at in 1..=count {
-                self.views.set(0);
-                self.alter.set(at);
+                self.views.store(0, Relaxed);
+                self.alter.store(at, Relaxed);
                 assert!(capacity_fault(), "view {at}/{count}, grow {grow}");
-                assert_eq!(self.live.get(), 0);
+                assert_eq!(self.live.load(Relaxed), 0);
             }
         }
-        self.alter.set(0);
+        self.alter.store(0, Relaxed);
     }
 
     fn length(&self, slots: usize) -> usize {
-        let n = self.views.get() + 1;
-        self.views.set(n);
-        if n != self.alter.get() {
+        let n = self.views.fetch_add(1, Relaxed) + 1;
+        if n != self.alter.load(Relaxed) {
             slots
-        } else if self.grow.get() {
+        } else if self.grow.load(Relaxed) {
             slots + 1
         } else {
             slots - 1
@@ -86,7 +85,7 @@ impl State {
 
 struct Buffer<T> {
     slots: Vec<T>,
-    state: Rc<State>,
+    state: Arc<State>,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
@@ -105,12 +104,12 @@ impl<T> AsMut<[T]> for Buffer<T> {
 
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
-        self.state.live.set(self.state.live.get() - 1);
+        self.state.live.fetch_sub(1, Relaxed);
     }
 }
 
 #[derive(Default)]
-struct Checked(Rc<State>);
+struct Checked(Arc<State>);
 
 impl Host for Checked {
     type Error = TryReserveError;
@@ -134,7 +133,7 @@ fn check_execution(body: &str) {
             let realm = Realm::from_template(&host, &policy, &template);
             run(realm.execute(&program))
         };
-        host.0.views.set(0);
+        host.0.views.store(0, Relaxed);
         assert_eq!(execute().unwrap(), Value::Boolean(true));
         host.0
             .check_views(|| matches!(execute(), Err(ExecutionError::Fault(Fault::Capacity))));
@@ -187,7 +186,7 @@ fn restore_views() {
                     &mut out.input(),
                 ))
             };
-            host.0.views.set(0);
+            host.0.views.store(0, Relaxed);
             drop(restore().unwrap());
             host.0
                 .check_views(|| matches!(restore(), Err(SnapshotError::Fault(Fault::Capacity))));

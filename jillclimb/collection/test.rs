@@ -2,11 +2,11 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::future::pending;
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use collection::{
@@ -18,14 +18,14 @@ use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 #[derive(Default)]
 struct Store {
-    response: Cell<Response>,
-    cancelled: Cell<bool>,
+    response: Mutex<Response>,
+    cancelled: AtomicBool,
 }
 
 impl Host for Store {
     type Error = io::Error;
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -33,7 +33,8 @@ impl CollectionHost for Store {
     type CollectionBuffer = Vec<CollectionSlot>;
 
     async fn collection_buffer(&self, slots: usize) -> io::Result<Self::CollectionBuffer> {
-        let count = match self.response.get() {
+        let response = *self.response.lock().unwrap();
+        let count = match response {
             Response::Exact => slots,
             Response::Short => slots - 1,
             Response::Long => slots + 1,
@@ -56,17 +57,17 @@ enum Response {
 
 #[derive(Default)]
 struct Controls {
-    cancel_write: Cell<bool>,
-    cancel_drop: Cell<bool>,
-    cancelled: Cell<bool>,
-    read_len: Cell<Option<usize>>,
-    write_len: Cell<Option<usize>>,
+    cancel_write: AtomicBool,
+    cancel_drop: AtomicBool,
+    cancelled: AtomicBool,
+    read_len: Mutex<Option<usize>>,
+    write_len: Mutex<Option<usize>>,
 }
 
 /// Retain one hidden slot and vary view lengths only after the host's
 /// initial read and write have passed admission.
 struct Buffer {
-    state: Rc<Controls>,
+    state: Arc<Controls>,
     slots: Vec<CollectionSlot>,
     admitted: bool,
 }
@@ -75,7 +76,7 @@ impl AsRef<[CollectionSlot]> for Buffer {
     fn as_ref(&self) -> &[CollectionSlot] {
         let mut len = self.slots.len() - 1;
         if self.admitted {
-            len = self.state.read_len.get().unwrap_or(len);
+            len = self.state.read_len.lock().unwrap().unwrap_or(len);
         }
         &self.slots[..len]
     }
@@ -83,12 +84,12 @@ impl AsRef<[CollectionSlot]> for Buffer {
 
 impl AsMut<[CollectionSlot]> for Buffer {
     fn as_mut(&mut self) -> &mut [CollectionSlot] {
-        if self.state.cancel_write.replace(false) {
-            self.state.cancelled.set(true);
+        if self.state.cancel_write.swap(false, Relaxed) {
+            self.state.cancelled.store(true, Relaxed);
         }
         let mut len = self.slots.len() - 1;
         if self.admitted {
-            len = self.state.write_len.get().unwrap_or(len);
+            len = self.state.write_len.lock().unwrap().unwrap_or(len);
         }
         self.admitted = true;
         &mut self.slots[..len]
@@ -97,14 +98,14 @@ impl AsMut<[CollectionSlot]> for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        if self.state.cancel_drop.replace(false) {
-            self.state.cancelled.set(true);
+        if self.state.cancel_drop.swap(false, Relaxed) {
+            self.state.cancelled.store(true, Relaxed);
         }
     }
 }
 
 #[derive(Default)]
-struct TestHost(Rc<Controls>);
+struct TestHost(Arc<Controls>);
 
 impl TestHost {
     fn map(&self, budget: &mut Budget, capacity: usize) -> (Collections<Self>, CollectionId) {
@@ -122,7 +123,7 @@ impl TestHost {
 impl Host for TestHost {
     type Error = io::Error;
     fn cancelled(&self) -> bool {
-        self.0.cancelled.get()
+        self.0.cancelled.load(Relaxed)
     }
 }
 
@@ -130,7 +131,7 @@ impl CollectionHost for TestHost {
     type CollectionBuffer = Buffer;
     async fn collection_buffer(&self, n: usize) -> io::Result<Self::CollectionBuffer> {
         Ok(Buffer {
-            state: Rc::clone(&self.0),
+            state: Arc::clone(&self.0),
             slots: vec![CollectionSlot::default(); n + 1],
             admitted: false,
         })
@@ -348,7 +349,7 @@ fn growth_failures() {
             Response::Refused,
             Response::Pending,
         ] {
-            host.response.set(response);
+            *host.response.lock().unwrap() = response;
             let result = pin!(tables.set(&host, &mut budget, id, key, key))
                 .poll(&mut Context::from_waker(Waker::noop()));
             match response {
@@ -368,16 +369,16 @@ fn growth_failures() {
             );
             assert_eq!(budget.used(Resource::HostOperations), 0);
         }
-        host.response.set(Response::Exact);
+        *host.response.lock().unwrap() = Response::Exact;
         ready(tables.set(&host, &mut budget, id, key, key)).unwrap();
         assert_eq!(tables.size(id).unwrap(), 1);
 
-        host.response.set(Response::Pending);
+        *host.response.lock().unwrap() = Response::Pending;
         {
             let mut f = pin!(tables.set(&host, &mut budget, id, Value::Undefined, key));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(f.as_mut().poll(&mut cx).is_pending());
-            host.cancelled.set(true);
+            host.cancelled.store(true, Relaxed);
             assert!(matches!(
                 f.poll(&mut cx),
                 Poll::Ready(Err(Fault::Cancelled))
@@ -619,7 +620,7 @@ fn compound_reservation() {
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(future.as_mut().poll(&mut cx).is_pending());
                 if cancel {
-                    host.cancelled.set(true);
+                    host.cancelled.store(true, Relaxed);
                     assert!(matches!(
                         future.poll(&mut cx),
                         Poll::Ready(Err(Fault::Cancelled))
@@ -705,7 +706,7 @@ fn published_mutations_recheck_cancellation() {
             let one = Value::Number(1.0);
             let two = Value::Number(2.0);
             ready(tables.set(&host, &mut budget, id, one, one)).unwrap();
-            host.0.cancel_write.set(true);
+            host.0.cancel_write.store(true, Relaxed);
             let result = match action {
                 "create" => tables
                     .create(&host, &mut budget, Kind::Map, |_, _| {
@@ -720,7 +721,7 @@ fn published_mutations_recheck_cancellation() {
                 "clear" => tables.clear(&host, &mut budget, id),
                 _ => unreachable!(),
             };
-            assert!(host.0.cancelled.replace(false));
+            assert!(host.0.cancelled.swap(false, Relaxed));
             let mut inspect = Budget::new(&policy);
             let size = tables.size(id).unwrap();
             let value = tables.get(&host, &mut inspect, id, one).unwrap();
@@ -775,7 +776,7 @@ fn admitted_extent() {
         let (mut tables, id) = host.map(&mut budget, 3);
         let key = Value::Null;
         for len in [2, 4] {
-            host.0.read_len.set(Some(len));
+            *host.0.read_len.lock().unwrap() = Some(len);
             assert!(matches!(tables.size(id), Err(Fault::Capacity)));
             let mut fields = Fields::default();
             let mut out = Encoder::new(&host, &mut fields, &budget, 1).unwrap();
@@ -787,13 +788,13 @@ fn admitted_extent() {
                 ready(tables.reserve(&host, &mut budget, 3)),
                 Err(Fault::Capacity)
             ));
-            host.0.read_len.set(None);
-            host.0.write_len.set(Some(len));
+            *host.0.read_len.lock().unwrap() = None;
+            *host.0.write_len.lock().unwrap() = Some(len);
             assert!(matches!(
                 tables.set_reserved(&host, &mut budget, id, key, Value::Undefined),
                 Err(Fault::Capacity)
             ));
-            host.0.write_len.set(None);
+            *host.0.write_len.lock().unwrap() = None;
             assert_eq!(tables.get(&host, &mut budget, id, key).unwrap(), Some(key));
             assert_eq!(
                 budget.used(Resource::MemoryBytes),
@@ -802,12 +803,12 @@ fn admitted_extent() {
             assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         for len in [5, 7] {
-            host.0.write_len.set(Some(len));
+            *host.0.write_len.lock().unwrap() = Some(len);
             assert!(matches!(
                 ready(tables.reserve(&host, &mut budget, 3)),
                 Err(Fault::Capacity)
             ));
-            host.0.write_len.set(None);
+            *host.0.write_len.lock().unwrap() = None;
             assert_eq!(tables.size(id).unwrap(), 1);
             assert_eq!(
                 budget.used(Resource::MemoryBytes),
@@ -840,7 +841,7 @@ fn restore_extent() {
         );
         for view in [&host.0.read_len, &host.0.write_len] {
             for len in [2, 4] {
-                view.set(Some(len));
+                *view.lock().unwrap() = Some(len);
                 let mut source = fields.clone();
                 let (mut input, mut resumed) =
                     Decoder::new(&host, &mut source, &checkpoint, &policy, 1).unwrap();
@@ -850,7 +851,7 @@ fn restore_extent() {
                 ));
                 assert_eq!(resumed.used(Resource::MemoryBytes), 0);
                 assert_eq!(resumed.used(Resource::HostOperations), 0);
-                view.set(None);
+                *view.lock().unwrap() = None;
             }
         }
         let (mut input, mut resumed) =
@@ -878,12 +879,12 @@ fn cancelled_retirement() {
         let host = TestHost::default();
         let mut budget = Budget::new(&policy);
         let (mut tables, id) = host.map(&mut budget, 2);
-        host.0.cancel_drop.set(true);
+        host.0.cancel_drop.store(true, Relaxed);
         assert!(matches!(
             ready(tables.reserve(&host, &mut budget, 1)),
             Err(Fault::Cancelled)
         ));
-        assert!(host.0.cancelled.replace(false));
+        assert!(host.0.cancelled.swap(false, Relaxed));
         assert_eq!(
             budget.used(Resource::MemoryBytes),
             4 * size_of::<CollectionSlot>()

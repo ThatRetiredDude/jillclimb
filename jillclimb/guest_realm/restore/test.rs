@@ -2,8 +2,9 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use host::{Local, run};
 use jillclimb::{
@@ -28,14 +29,14 @@ static SETUP: RealmSetup = RealmSetup::new(
 
 #[derive(Default)]
 struct Services {
-    grant: Cell<bool>,
-    signals: Cell<u32>,
-    clock: Cell<Option<i64>>,
+    grant: AtomicBool,
+    signals: AtomicU32,
+    clock: Mutex<Option<i64>>,
 }
 
 impl Services {
     fn start(&self, policy: &Policy) -> Realm<'_, Self> {
-        self.grant.set(true);
+        self.grant.store(true, Relaxed);
         let realm = Realm::new(self, policy);
         run(realm.install(
             None,
@@ -58,11 +59,11 @@ impl Host for Services {
     }
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        Ok(self.clock.get())
+        Ok(*self.clock.lock().unwrap())
     }
 
     fn allow_secondary_realms(&self) -> bool {
-        self.grant.get()
+        self.grant.load(Relaxed)
     }
 
     fn allow_string_compilation(&self) -> bool {
@@ -82,7 +83,7 @@ impl ExtensionHost for Services {
             return Ok(Some(HostResult::CreateRealm(&SETUP)));
         }
         assert_eq!(id, SIGNAL);
-        self.signals.set(self.signals.get() + 1);
+        self.signals.fetch_add(1, Relaxed);
         Ok(Some(HostResult::Return(Value::Number(42.0))))
     }
 }
@@ -90,7 +91,7 @@ impl ExtensionHost for Services {
 /// Simulate revocation by the final host callback before publication.
 struct RevokeAtEnd<'a, R> {
     reader: R,
-    grant: &'a Cell<bool>,
+    grant: &'a AtomicBool,
 }
 
 impl<R: SnapshotReader> SnapshotReader for RevokeAtEnd<'_, R> {
@@ -99,7 +100,7 @@ impl<R: SnapshotReader> SnapshotReader for RevokeAtEnd<'_, R> {
     fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
         let value = self.reader.read()?;
         if value.is_none() {
-            self.grant.set(false);
+            self.grant.store(false, Relaxed);
         }
         Ok(value)
     }
@@ -296,7 +297,7 @@ fn compare_restored_jobs(setup: &str, count: usize, inspect: &str) {
         let (completed, expected) = finish(&live);
         for (checkpoint, image) in images {
             let other = Services::default();
-            other.grant.set(true);
+            other.grant.store(true, Relaxed);
             let restored = run(Realm::restore(
                 &other,
                 &policy,
@@ -364,7 +365,7 @@ fn crossed_state() {
             let mut out = Output::new(format);
             let checkpoint = live.snapshot(&mut out).unwrap();
             let other = Services::default();
-            other.grant.set(true);
+            other.grant.store(true, Relaxed);
             let restored = run(Realm::restore(
                 &other,
                 &policy,
@@ -392,7 +393,7 @@ fn authority_at_admission_and_publication() {
     let checkpoint = realm.snapshot(&mut out).unwrap();
     let other = Services::default();
     for grant in [false, true] {
-        other.grant.set(grant);
+        other.grant.store(grant, Relaxed);
         let mut reader = RevokeAtEnd {
             reader: out.input(),
             grant: &other.grant,
@@ -404,9 +405,9 @@ fn authority_at_admission_and_publication() {
                 Capability::SecondaryRealms
             )))
         ));
-        assert!(!other.grant.get());
+        assert!(!other.grant.load(Relaxed));
     }
-    other.grant.set(true);
+    other.grant.store(true, Relaxed);
     let denied = run(Realm::restore(
         &other,
         &policy,
@@ -436,8 +437,8 @@ fn authority_at_admission_and_publication() {
         .unwrap(),
         Value::Boolean(true)
     );
-    assert_eq!(other.signals.get(), 2);
-    assert_eq!(host.signals.get(), 0);
+    assert_eq!(other.signals.load(Relaxed), 2);
+    assert_eq!(host.signals.load(Relaxed), 0);
 }
 
 /// Generators, mapped parameters, poison accessors and Intl fallback
@@ -662,10 +663,10 @@ fn timeout_and_reactions_share_the_restored_job_limit() {
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Jobs, Limit::Finite(5));
         let host = Services::default();
-        host.clock.set(Some(40));
+        *host.clock.lock().unwrap() = Some(40);
         let live = host.start(&policy);
         eval(&live, setup).unwrap();
-        host.clock.set(Some(42));
+        *host.clock.lock().unwrap() = Some(42);
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut image = Output::new(encoding);
             let checkpoint = live.snapshot(&mut image).unwrap();
@@ -712,7 +713,7 @@ fn timeout_and_reactions_share_the_restored_job_limit() {
 fn waiter_resolver_owners() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
-        host.clock.set(Some(0));
+        *host.clock.lock().unwrap() = Some(0);
         let live = host.start(&policy);
         eval(
             &live,
@@ -772,7 +773,7 @@ fn waiter_resolver_owners() {
                              first instanceof a.Promise && second instanceof b.Promise &&
                              Atomics.notify(view, 0, 1) === 1";
             assert_eq!(eval(&restored, subscribe).unwrap(), Value::Boolean(true));
-            host.clock.set(Some(1));
+            *host.clock.lock().unwrap() = Some(1);
             assert_eq!(run(restored.poll_timeout()).unwrap(), Timeout::Fired);
             assert!(run(restored.run_next_job()).unwrap());
             assert!(run(restored.run_next_job()).unwrap());

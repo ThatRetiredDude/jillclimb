@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::{TryReserveError, VecDeque};
 use std::convert::Infallible;
 use std::future::{Future, pending};
 use std::num::NonZeroU32;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use bigint_store::{BigIntHost, BigInts};
@@ -26,15 +26,15 @@ use value::{BigIntId, ObjectId, PropertyKey, Value};
 
 #[derive(Default)]
 struct Services {
-    calls: Cell<usize>,
-    cancel: Cell<bool>,
+    calls: AtomicUsize,
+    cancel: AtomicBool,
 }
 
 impl Host for Services {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.cancel.get()
+        self.cancel.load(Relaxed)
     }
 }
 
@@ -65,7 +65,7 @@ impl ExtensionHost for Services {
         id: ExtensionId,
         call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
-        self.calls.set(self.calls.get() + 1);
+        self.calls.fetch_add(1, Relaxed);
         match id.index() {
             1 => {
                 let Value::String(id) = call.arguments()[0] else {
@@ -240,7 +240,7 @@ fn installation_and_binding() {
         bind(&host, &mut budget, &mut heap, id, next).unwrap();
         assert_eq!(heap.kind(id).unwrap(), ObjectKind::HostFunction(next));
     }
-    assert_eq!(host.calls.get(), 0);
+    assert_eq!(host.calls.load(Relaxed), 0);
 }
 
 /// Only valid guest values can return or throw. Refusal, forged handles and
@@ -279,7 +279,7 @@ fn explicit_completions() {
         ready(invoke(&host, &mut budget, &heap, &integers, None, call)),
         Err(Fault::MissingCapability(Capability::Extension))
     ));
-    assert_eq!(host.calls.get(), 0);
+    assert_eq!(host.calls.load(Relaxed), 0);
     let mut method = |i| {
         ready(invoke(
             &host,
@@ -300,7 +300,7 @@ fn explicit_completions() {
         assert!(matches!(method(i), Err(Fault::InvalidState)));
     }
     assert!(matches!(method(5), Err(Fault::Host(_))));
-    assert_eq!(host.calls.get(), 6);
+    assert_eq!(host.calls.load(Relaxed), 6);
     assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
@@ -326,18 +326,18 @@ fn suspension_and_quota() {
             ready(invoke(&host, &mut blocked, &heap, &integers, service, call)),
             Err(Fault::Exhausted(Resource::HostOperations))
         ));
-        assert_eq!(host.calls.get(), 0);
+        assert_eq!(host.calls.load(Relaxed), 0);
         {
             let mut cx = Context::from_waker(Waker::noop());
             let mut future = pin!(invoke(&host, &mut budget, &heap, &integers, service, call));
             assert!(future.as_mut().poll(&mut cx).is_pending());
-            host.cancel.set(true);
+            host.cancel.store(true, Relaxed);
             assert!(matches!(
                 future.as_mut().poll(&mut cx),
                 Poll::Ready(Err(Fault::Cancelled))
             ));
         }
-        assert_eq!(host.calls.get(), 1);
+        assert_eq!(host.calls.load(Relaxed), 1);
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
@@ -373,7 +373,7 @@ fn validate_before_effects() {
         .unwrap_err();
         assert!(matches!(error, Fault::InvalidState));
     }
-    assert_eq!(host.calls.get(), 0);
+    assert_eq!(host.calls.load(Relaxed), 0);
 }
 
 /// A snapshot preserves aliases but contains no service selector.
@@ -459,7 +459,7 @@ fn snapshot_omits_authority() {
         )),
         Err(Fault::MissingCapability(Capability::Extension))
     ));
-    assert_eq!(host.calls.get(), 0);
+    assert_eq!(host.calls.load(Relaxed), 0);
     bind(
         &host,
         &mut resumed,
@@ -483,8 +483,8 @@ fn snapshot_omits_authority() {
         .unwrap(),
         HostResult::Throw(Value::Null)
     );
-    assert_eq!(host.calls.get(), 1);
-    assert_eq!(old.calls.get(), 0);
+    assert_eq!(host.calls.load(Relaxed), 1);
+    assert_eq!(old.calls.load(Relaxed), 0);
 }
 
 fn install_child(
@@ -711,7 +711,7 @@ fn child_grants_are_metered() {
         }
         assert_eq!(heap.realm(), parent);
     }
-    host.cancel.set(true);
+    host.cancel.store(true, Relaxed);
     assert!(matches!(
         setup.capacity(&host, &mut budget),
         Err(Fault::Cancelled)

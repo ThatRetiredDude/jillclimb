@@ -2,9 +2,9 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use host::{Local, run};
 use jillclimb::{
@@ -19,10 +19,11 @@ macro_rules! storage {
         async fn environment_buffer(&self, count: usize) -> Result<ScopeSlots, Self::Error> {
             // Capacity checks run before the next authorization. Revoke
             // on a write to the admitted buffer, never on these first views.
-            if let Some(grant) = &self.revoke
-                && matches!(grant.get(), Grant::Observed)
-            {
-                grant.set(Grant::Reserved);
+            if let Some(grant) = &self.revoke {
+                let mut grant = grant.lock().unwrap();
+                if matches!(*grant, Grant::Observed) {
+                    *grant = Grant::Reserved;
+                }
             }
             Ok(ScopeSlots {
                 rows: host::storage(count)?,
@@ -56,16 +57,16 @@ const GROUP: RealmSetup = RealmSetup::new(
 
 #[derive(Default)]
 struct Services {
-    children: Cell<bool>,
-    scripts: Cell<bool>,
-    revoke: Option<Rc<Cell<Grant>>>,
+    children: AtomicBool,
+    scripts: AtomicBool,
+    revoke: Option<Arc<Mutex<Grant>>>,
 }
 
 impl Services {
     fn enabled() -> Self {
         Self {
-            children: Cell::new(true),
-            scripts: Cell::new(true),
+            children: AtomicBool::new(true),
+            scripts: AtomicBool::new(true),
             revoke: None,
         }
     }
@@ -80,17 +81,18 @@ impl Host for Services {
 
     fn allow_secondary_realms(&self) -> bool {
         if let Some(grant) = &self.revoke {
-            match grant.get() {
-                Grant::Reserved => grant.set(Grant::Observed),
+            let mut grant = grant.lock().unwrap();
+            match *grant {
+                Grant::Reserved => *grant = Grant::Observed,
                 Grant::Denied => return false,
                 Grant::Observed => {}
             }
         }
-        self.children.get()
+        self.children.load(Relaxed)
     }
 
     fn allow_string_compilation(&self) -> bool {
-        self.scripts.get()
+        self.scripts.load(Relaxed)
     }
 }
 
@@ -103,7 +105,7 @@ enum Grant {
 
 struct ScopeSlots {
     rows: Vec<jillclimb::EnvironmentSlot>,
-    revoke: Option<Rc<Cell<Grant>>>,
+    revoke: Option<Arc<Mutex<Grant>>>,
 }
 
 impl AsRef<[jillclimb::EnvironmentSlot]> for ScopeSlots {
@@ -114,10 +116,11 @@ impl AsRef<[jillclimb::EnvironmentSlot]> for ScopeSlots {
 
 impl AsMut<[jillclimb::EnvironmentSlot]> for ScopeSlots {
     fn as_mut(&mut self) -> &mut [jillclimb::EnvironmentSlot] {
-        if let Some(grant) = &self.revoke
-            && matches!(grant.get(), Grant::Observed)
-        {
-            grant.set(Grant::Denied);
+        if let Some(grant) = &self.revoke {
+            let mut grant = grant.lock().unwrap();
+            if matches!(*grant, Grant::Observed) {
+                *grant = Grant::Denied;
+            }
         }
         &mut self.rows
     }
@@ -260,7 +263,7 @@ fn explicit_authority() {
                 Capability::SecondaryRealms
             )))
         ));
-        host.children.set(true);
+        host.children.store(true, Relaxed);
         for source in [
             "child().exec('1')",
             "child().global.eval('1')",
@@ -282,7 +285,7 @@ fn explicit_authority() {
             &realm,
             "var r = child(); typeof r.global.child === 'undefined'",
         );
-        host.children.set(false);
+        host.children.store(false, Relaxed);
         check(&realm, "r.global !== globalThis && r.global.context === r");
         assert!(matches!(
             execute(&realm, "r.child()"),
@@ -298,9 +301,9 @@ fn explicit_authority() {
 #[test]
 fn revocation_on_the_final_environment_view() {
     for policy in [Policy::default(), Policy::permissive()] {
-        let grant = Rc::new(Cell::new(Grant::Reserved));
+        let grant = Arc::new(Mutex::new(Grant::Reserved));
         let host = Services {
-            revoke: Some(Rc::clone(&grant)),
+            revoke: Some(Arc::clone(&grant)),
             ..Services::enabled()
         };
         let realm = fresh(&host, &policy);
@@ -310,7 +313,7 @@ fn revocation_on_the_final_environment_view() {
                 Capability::SecondaryRealms
             )))
         ));
-        assert!(matches!(grant.get(), Grant::Denied));
+        assert!(matches!(*grant.lock().unwrap(), Grant::Denied));
     }
 }
 
@@ -321,7 +324,7 @@ fn revocation_on_the_final_environment_view() {
 fn legacy_formatters() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
-        host.children.set(true);
+        host.children.store(true, Relaxed);
         let realm = fresh(&host, &policy);
         check(
             &realm,
@@ -424,7 +427,7 @@ fn crossed_throws_and_host_calls() {
 #[test]
 fn proxy_errors_in_the_calling_realm() {
     let host = Services::default();
-    host.children.set(true);
+    host.children.store(true, Relaxed);
     let realm = fresh(&host, &Policy::default());
     check(
         &realm,
@@ -467,7 +470,7 @@ fn proxy_errors_in_the_calling_realm() {
 #[test]
 fn proxy_container_prototypes() {
     let host = Services::default();
-    host.children.set(true);
+    host.children.store(true, Relaxed);
     let realm = fresh(&host, &Policy::default());
     check(
         &realm,
@@ -506,7 +509,7 @@ fn proxy_container_prototypes() {
 #[test]
 fn wrapped_constructor_realm_and_brands() {
     let host = Services::default();
-    host.children.set(true);
+    host.children.store(true, Relaxed);
     let realm = fresh(&host, &Policy::default());
     check(
         &realm,

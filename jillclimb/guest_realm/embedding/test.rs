@@ -2,10 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
 use std::future::poll_fn;
 use std::pin::pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
@@ -21,7 +22,7 @@ macro_rules! storage {
 
         async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
             poll_fn(|_| {
-                if self.pause.get() {
+                if self.pause.load(Relaxed) {
                     Poll::Pending
                 } else {
                     Poll::Ready(host::storage(count))
@@ -40,10 +41,10 @@ static SETUP: RealmSetup = RealmSetup::new(None, &[]);
 
 #[derive(Default)]
 struct Services {
-    pause: Cell<bool>,
-    cancelled: Cell<bool>,
-    revoked: Cell<bool>,
-    clock: Cell<Option<i64>>,
+    pause: AtomicBool,
+    cancelled: AtomicBool,
+    revoked: AtomicBool,
+    clock: Mutex<Option<i64>>,
 }
 
 impl Services {
@@ -62,15 +63,15 @@ impl Host for Services {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        Ok(self.clock.get())
+        Ok(*self.clock.lock().unwrap())
     }
 
     fn allow_secondary_realms(&self) -> bool {
-        !self.revoked.get()
+        !self.revoked.load(Relaxed)
     }
 
     fn allow_string_compilation(&self) -> bool {
@@ -85,7 +86,8 @@ impl ExtensionHost for Services {
         call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
         assert_eq!(service, CREATE);
-        self.pause.set(call.arguments() == [Value::Boolean(true)]);
+        self.pause
+            .store(call.arguments() == [Value::Boolean(true)], Relaxed);
         Ok(Some(HostResult::CreateRealm(&SETUP)))
     }
 }
@@ -468,9 +470,9 @@ fn interrupted_creation() {
                 run(realm.execute(&program)),
                 Err(ExecutionError::Busy)
             ));
-            host.cancelled.set(cancel);
-            host.revoked.set(!cancel);
-            host.pause.set(false);
+            host.cancelled.store(cancel, Relaxed);
+            host.revoked.store(!cancel, Relaxed);
+            host.pause.store(false, Relaxed);
             let result = pending.poll(&mut cx);
             assert!(
                 matches!(
@@ -487,7 +489,7 @@ fn interrupted_creation() {
                 ),
                 "{result:?}"
             );
-            host.cancelled.set(false);
+            host.cancelled.store(false, Relaxed);
             assert!(matches!(
                 run(realm.execute(&program)),
                 Err(ExecutionError::Fault(Fault::InvalidState))
@@ -743,7 +745,7 @@ fn tail_calls_restore_the_remaining_caller() {
 fn atomic_wait_reaction_realms() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
-        host.clock.set(Some(0));
+        *host.clock.lock().unwrap() = Some(0);
         let realm = host.start(&policy);
         check(
             &realm,
@@ -772,7 +774,7 @@ fn atomic_wait_reaction_realms() {
             ",
         );
         assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::PendingAt(1));
-        host.clock.set(Some(1));
+        *host.clock.lock().unwrap() = Some(1);
         assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
         check(&realm, "late.revoke(); trace === ''");
         for _ in 0..6 {
