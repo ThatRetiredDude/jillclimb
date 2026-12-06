@@ -172,7 +172,7 @@ fn nearest<E>(
         tick().map_err(Error::Interrupted)?;
         sticky |= *word != 0;
     }
-    let exponent = u64::try_from(bit_length(value)?)
+    let exponent = u64::try_from(value.bit_length().ok_or(Error::SizeOverflow)?)
         .map_err(|_| Error::SizeOverflow)?
         .checked_add(u64::from(BIAS - 1))
         .ok_or(Error::SizeOverflow)?;
@@ -190,17 +190,6 @@ fn nearest<E>(
         order = order.reverse();
     }
     Ok((f64::from_bits(bits), order))
-}
-
-fn bit_length<E>(value: BigInt<'_>) -> Result<usize, Error<E>> {
-    let Some((high, rest)) = value.limbs().split_last() else {
-        return Ok(0);
-    };
-    let leading = usize::try_from(high.leading_zeros()).map_err(|_| Error::SizeOverflow)?;
-    let low_bits = rest.len().checked_mul(32).ok_or(Error::SizeOverflow)?;
-    low_bits
-        .checked_add(32_usize.saturating_sub(leading))
-        .ok_or(Error::SizeOverflow)
 }
 
 /// Sufficient limb count for a string or literal. A hexadecimal digit
@@ -362,7 +351,11 @@ pub fn format_capacity(value: BigInt<'_>, radix: u8) -> Result<usize, Error> {
         return Err(Error::InvalidRadix);
     }
     let width = usize::try_from(radix.ilog2()).map_err(|_| Error::SizeOverflow)?;
-    let digits = bit_length(value)?.div_ceil(width).max(1);
+    let digits = value
+        .bit_length()
+        .ok_or(Error::SizeOverflow)?
+        .div_ceil(width)
+        .max(1);
     digits
         .checked_add(usize::from(value.negative()))
         .ok_or(Error::SizeOverflow)

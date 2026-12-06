@@ -62,6 +62,18 @@ impl<'a> BigInt<'a> {
         self.limbs
     }
 
+    /// Number of significant bits of the magnitude.
+    pub fn bit_length(self) -> Option<usize> {
+        let Some((high, lower)) = self.limbs.split_last() else {
+            return Some(0);
+        };
+        let leading = usize::try_from(high.leading_zeros()).ok()?;
+        lower
+            .len()
+            .checked_mul(32)?
+            .checked_add(32_usize.checked_sub(leading)?)
+    }
+
     pub const fn negated(self) -> Self {
         Self {
             negative: !self.negative && !self.limbs.is_empty(),
@@ -165,6 +177,114 @@ impl Arithmetic {
             Self::Remainder => Ok(lhs.min(rhs)),
             Self::Multiply | Self::Divide => lhs.checked_add(rhs).ok_or(Error::SizeOverflow),
         }
+    }
+}
+
+/// A planned, nonnegative integer power. The exponent need only fit a
+/// machine word when the magnitude of the base is greater than one.
+pub struct Power<'a> {
+    base: BigInt<'a>,
+    exponent: usize,
+    capacity: usize,
+    minimum: usize,
+}
+
+impl<'a> Power<'a> {
+    pub fn new(base: BigInt<'a>, exponent: BigInt<'_>) -> Result<Self, Error> {
+        if exponent.negative {
+            return Err(Error::NegativeExponent);
+        }
+        let Some(&low) = exponent.limbs.first() else {
+            return Ok(Self::copy(BigInt::ONE));
+        };
+        if base.limbs.is_empty() || exponent.limbs == [1] {
+            return Ok(Self::copy(base));
+        }
+        if base.limbs == [1] {
+            return Ok(Self::copy(if low & 1 != 0 { base } else { BigInt::ONE }));
+        }
+
+        let magnitude = match exponent.limbs {
+            [low] => u64::from(*low),
+            [low, high] => u64::from(*low) | (u64::from(*high) << 32),
+            _ => return Err(Error::SizeOverflow),
+        };
+        let exponent = usize::try_from(magnitude).map_err(|_| Error::SizeOverflow)?;
+        let bits = base.bit_length().ok_or(Error::SizeOverflow)?;
+        // A k-bit base lies between 2^(k-1) inclusive and 2^k exclusive.
+        // All intermediate powers are smaller than or equal to the result.
+        let upper = bits.checked_mul(exponent).ok_or(Error::SizeOverflow)?;
+        let lower = upper
+            .checked_sub(exponent)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::SizeOverflow)?;
+        // Rounding the two operand lengths up independently can require
+        // one additional word in a product before it is canonicalized.
+        let window = upper
+            .div_ceil(32)
+            .checked_add(1)
+            .ok_or(Error::SizeOverflow)?;
+        let capacity = window.checked_mul(2).ok_or(Error::SizeOverflow)?;
+        Ok(Self {
+            base,
+            exponent,
+            capacity,
+            minimum: lower.div_ceil(32),
+        })
+    }
+
+    const fn copy(value: BigInt<'a>) -> Self {
+        Self {
+            base: value,
+            exponent: 1,
+            capacity: value.limbs.len(),
+            minimum: value.limbs.len(),
+        }
+    }
+
+    pub const fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Lower bound on significant result limbs for representation preflight.
+    pub const fn minimum(&self) -> usize {
+        self.minimum
+    }
+
+    pub fn apply<'b, E>(
+        &self,
+        buffer: &'b mut [u32],
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<BigInt<'b>, Error<E>> {
+        tick().map_err(Error::Interrupted)?;
+        let buffer = buffer.get_mut(..self.capacity).ok_or(Error::Capacity)?;
+        if self.exponent == 1 {
+            return self.base.copy_into(buffer, tick);
+        }
+        let (result, scratch) = buffer
+            .split_at_mut_checked(self.capacity >> 1)
+            .ok_or(Error::Capacity)?;
+        let mut len = self.base.copy_into(result, tick)?.limbs.len();
+        // Start with the leading 1 and consume each remaining exponent
+        // bit by squaring, then multiplying by the base if the bit is set.
+        let top = self.exponent.checked_ilog2().ok_or(Error::SizeOverflow)?;
+        for bit in (0..top).rev() {
+            let current = BigInt {
+                negative: false,
+                limbs: result.get(..len).ok_or(Error::Capacity)?,
+            };
+            let square = Arithmetic::Multiply.apply(current, current, scratch, tick)?;
+            let next = if self.exponent.unbounded_shr(bit) & 1 != 0 {
+                Arithmetic::Multiply.apply(square, self.base, result, tick)?
+            } else {
+                square.copy_into(result, tick)?
+            };
+            len = next.limbs.len();
+        }
+        Ok(BigInt {
+            negative: self.base.negative && self.exponent & 1 != 0,
+            limbs: result.get(..len).ok_or(Error::Capacity)?,
+        })
     }
 }
 

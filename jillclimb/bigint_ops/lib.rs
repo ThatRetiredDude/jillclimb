@@ -4,7 +4,7 @@
 
 use core::cmp::Ordering;
 
-use bigint::{Arithmetic, BigInt, Error};
+use bigint::{Arithmetic, BigInt, Error, Power};
 use bigint_bits::{Bitwise, Shift, Width};
 use bigint_store::{BigIntHost, BigInts};
 use bytecode::{BinaryOp, UnaryOp};
@@ -57,15 +57,31 @@ enum Operation {
     Arithmetic(Arithmetic),
     Bitwise(Bitwise),
     Shift(Shift),
+    Power,
 }
 
 impl Operation {
-    fn capacity(self, left: BigInt<'_>, right: BigInt<'_>) -> Result<usize, Error> {
-        match self {
-            Self::Arithmetic(op) => op.capacity(left, right),
-            Self::Bitwise(op) => op.capacity(left, right),
-            Self::Shift(op) => op.capacity(left, right),
-        }
+    fn plan(self, left: BigInt<'_>, right: BigInt<'_>) -> Result<Plan, Error> {
+        let mut minimum = 0;
+        let capacity = match self {
+            Self::Arithmetic(op) => op.capacity(left, right)?,
+            Self::Bitwise(op) => op.capacity(left, right)?,
+            Self::Shift(op) => {
+                let size = op.capacity(left, right)?;
+                // Left-shift sizes are exact. A right shift never exceeds
+                // the original value's length, already in the store.
+                if size > left.limbs().len() {
+                    minimum = size;
+                }
+                size
+            }
+            Self::Power => {
+                let power = Power::new(left, right)?;
+                minimum = power.minimum();
+                power.capacity()
+            }
+        };
+        Ok(Plan { capacity, minimum })
     }
 
     fn apply<'a, E>(
@@ -73,14 +89,22 @@ impl Operation {
         left: BigInt<'_>,
         right: BigInt<'_>,
         dest: &'a mut [u32],
-        tick: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<BigInt<'a>, Error<E>> {
+        tick: &mut impl FnMut() -> Result<(), Fault<E>>,
+    ) -> Result<BigInt<'a>, Error<Fault<E>>> {
         match self {
             Self::Arithmetic(op) => op.apply(left, right, dest, tick),
             Self::Bitwise(op) => op.apply(left, right, dest, tick),
             Self::Shift(op) => op.apply(left, right, dest, tick),
+            Self::Power => Power::new(left, right)
+                .map_err(|error| Error::Interrupted(planning_fault(error)))?
+                .apply(dest, tick),
         }
     }
+}
+
+struct Plan {
+    capacity: usize,
+    minimum: usize,
 }
 
 /// Copy a verified unsigned bytecode constant into this realm. Signs
@@ -367,10 +391,7 @@ where
         BinaryOp::UnsignedRightShift => return Ok(BuiltinStep::Error(ErrorKind::Type)),
         BinaryOp::LeftShift => Operation::Shift(Shift::Left),
         BinaryOp::RightShift => Operation::Shift(Shift::Right),
-        // TODO(anp) Add exponentiation.
-        BinaryOp::Exponentiate => {
-            return Err(Fault::Unsupported);
-        }
+        BinaryOp::Exponentiate => Operation::Power,
         // The caller handles operations involving comparison or objects.
         BinaryOp::StrictEqual
         | BinaryOp::StrictNotEqual
@@ -384,18 +405,16 @@ where
         | BinaryOp::InstanceOf => return Err(Fault::Unsupported),
         _ => return Err(Fault::InvalidState),
     };
-    let size = match op.capacity(lhs, rhs) {
-        Ok(size) => size,
+    let plan = match op.plan(lhs, rhs) {
+        Ok(plan) => plan,
         Err(Error::ZeroDivisor | Error::NegativeExponent) => {
             return Ok(BuiltinStep::Error(ErrorKind::Range));
         }
         Err(error) => return Err(planning_fault(error)),
     };
-    if matches!(op, Operation::Shift(_)) {
-        store.check_size(size)?;
-    }
+    store.check_size(plan.minimum)?;
     let id = store
-        .create(host, budget, size, |store, dest, meter| {
+        .create(host, budget, plan.capacity, |store, dest, meter| {
             op.apply(
                 store.get(left).map_err(Error::Interrupted)?,
                 store.get(right).map_err(Error::Interrupted)?,

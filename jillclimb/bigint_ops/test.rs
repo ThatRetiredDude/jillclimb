@@ -335,3 +335,63 @@ fn temporary_string() {
     assert_eq!(store.bits64(id).unwrap(), u64::MAX);
     assert_eq!(budget.used(Resource::MemoryBytes), 8);
 }
+
+/// Exponentiation distinguishes a guest range error from an impossible
+/// representation and from uncatchable fuel exhaustion during squaring.
+#[test]
+fn powers() {
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, policy::Limit::Finite(128));
+    let mut budget = Budget::new(&policy);
+    let mut store = BigInts::new();
+    let minus = finish(store.intern64(&Runtime, &mut budget, u64::MAX, true)).unwrap();
+    let base = finish(store.intern64(&Runtime, &mut budget, 2, false)).unwrap();
+    let huge = finish(store.intern64(&Runtime, &mut budget, 1 << 40, false)).unwrap();
+    let exponent = finish(store.intern64(&Runtime, &mut budget, 1024, false)).unwrap();
+    let result = finish(binary(
+        &Runtime,
+        &mut budget,
+        &mut store,
+        BinaryOp::Exponentiate,
+        base,
+        base,
+    ))
+    .unwrap();
+    assert_eq!(store.bits64(returned(result)).unwrap(), 4);
+    let memory = budget.used(Resource::MemoryBytes);
+    assert_eq!(
+        finish(binary(
+            &Runtime,
+            &mut budget,
+            &mut store,
+            BinaryOp::Exponentiate,
+            base,
+            minus
+        )),
+        Ok(BuiltinStep::Error(ErrorKind::Range))
+    );
+    assert_eq!(
+        finish(binary(
+            &Runtime,
+            &mut budget,
+            &mut store,
+            BinaryOp::Exponentiate,
+            base,
+            huge
+        )),
+        Err(Fault::Overflow)
+    );
+    assert_eq!(
+        finish(binary(
+            &Runtime,
+            &mut budget,
+            &mut store,
+            BinaryOp::Exponentiate,
+            base,
+            exponent
+        )),
+        Err(Fault::Exhausted(Resource::Fuel))
+    );
+    assert_eq!(budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(budget.used(Resource::HostOperations), 0);
+}

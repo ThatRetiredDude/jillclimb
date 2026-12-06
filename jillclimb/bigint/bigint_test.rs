@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::convert::Infallible;
 
-use bigint::{Arithmetic, BigInt, Error};
+use bigint::{Arithmetic, BigInt, Error, Power};
 
 /// Stored values require a minimal magnitude and a unique zero.
 #[test]
@@ -193,4 +193,71 @@ fn interruption() {
             assert_eq!(result.limbs(), expected.limbs());
         }
     }
+}
+
+/// Powers agree with widened signed integers, including zero to the
+/// zeroth power, negative bases and very wide intermediate squares.
+#[test]
+fn powers() {
+    let mut tick = || Ok::<_, Infallible>(());
+    for base in [-0x1_0000_0001_i128, -13, -2, -1, 0, 1, 2, 13, 0x1_0000_0001] {
+        for n in 0..=127 {
+            let Some(result) = base.checked_pow(n) else {
+                continue;
+            };
+            let (mut lhs, mut rhs, mut want) = ([0; 4], [0; 4], [0; 4]);
+            let op = Power::new(integer(base, &mut lhs), integer(i128::from(n), &mut rhs)).unwrap();
+            let mut buffer = vec![17; op.capacity()];
+            let value = op.apply(&mut buffer, &mut tick).unwrap();
+            let expected = integer(result, &mut want);
+            assert!(value.limbs().len() >= op.minimum());
+            assert_eq!(value.negative(), expected.negative());
+            assert_eq!(value.limbs(), expected.limbs());
+            if buffer.pop().is_some() {
+                assert_eq!(
+                    op.apply(&mut buffer, &mut tick).unwrap_err(),
+                    Error::Capacity
+                );
+            }
+        }
+    }
+    let plan = Power::new(
+        BigInt::new(true, &[2]).unwrap(),
+        BigInt::new(false, &[1025]).unwrap(),
+    )
+    .unwrap();
+    let mut buffer = vec![17; plan.capacity()];
+    let value = plan.apply(&mut buffer, &mut tick).unwrap();
+    assert!(value.negative());
+    assert_eq!(value.limbs().len(), 33);
+    assert_eq!(value.limbs()[32], 2);
+    assert_eq!(&value.limbs()[..32], &[0; 32]);
+}
+
+/// Arbitrarily large exponents are valid for bases with magnitude at
+/// most one. Negative exponents always raise a guest error first.
+#[test]
+fn unbounded_exponent() {
+    let mut tick = || Ok::<_, Infallible>(());
+    let odd = BigInt::new(false, &[1, 0, 0, 7]).unwrap();
+    let even = BigInt::new(false, &[0, 0, 0, 7]).unwrap();
+    for (x, y, expected) in [
+        (BigInt::ZERO, odd, BigInt::ZERO),
+        (BigInt::ONE, odd, BigInt::ONE),
+        (BigInt::NEG_ONE, odd, BigInt::NEG_ONE),
+        (BigInt::NEG_ONE, even, BigInt::ONE),
+    ] {
+        let op = Power::new(x, y).unwrap();
+        let mut buf = [17; 1];
+        let value = op.apply(&mut buf, &mut tick).unwrap();
+        assert_eq!(value.compare(expected, &mut tick), Ok(Ordering::Equal));
+        assert!(matches!(
+            Power::new(x, y.negated()),
+            Err(Error::NegativeExponent)
+        ));
+    }
+    assert!(matches!(
+        Power::new(BigInt::new(false, &[2]).unwrap(), odd),
+        Err(Error::SizeOverflow)
+    ));
 }
