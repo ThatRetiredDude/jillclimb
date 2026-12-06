@@ -5,19 +5,21 @@
 use core::pin::pin;
 
 use access_vm::Action;
-use call::{BuiltinStep, CallStep, ErrorKind};
-use heap::{Heap, HeapHost, Keys, snapshot_keys};
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use heap::{Heap, HeapHost, KeyBuilder, Keys, ObjectKind, snapshot_keys};
+use intrinsic::ReflectMethod;
+use key_list::{Array, as_key, as_value};
 use key_scope::KeyScope;
-use policy::{Budget, Fault};
+use policy::{Budget, Fault, Resource};
+use proxy_trap::reflect;
 use to_object::to_object;
 use value::{ObjectId, PropertyKey, Value};
 
-/// Continuation owned by a guest frame while a getter or setter runs.
+/// Continuation owned by a guest frame during an accessor or trap call.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     cursor: Cursor,
-    phase: Phase,
-    access: access_vm::Resume,
+    pending: Pending,
 }
 
 impl Resume {
@@ -33,6 +35,7 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 struct Cursor {
     keys: Keys,
+    intercept: bool,
     source: ObjectId,
     target: ObjectId,
     write: Write,
@@ -50,6 +53,9 @@ impl Cursor {
     where
         H: HeapHost,
     {
+        if self.intercept {
+            return self.keys.next(host, budget, heap);
+        }
         while let Some(key) = self.keys.next(host, budget, heap)? {
             if let Some(desc) = heap.own(host, budget, self.source, key)?
                 && desc.enumerable
@@ -60,27 +66,102 @@ impl Cursor {
         Ok(None)
     }
 
+    /// Extend the protected frame after its exclusion prefix. The guest
+    /// cannot reach the fresh own-key list returned by the original method.
+    async fn capture<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        mut builder: KeyBuilder,
+        count: usize,
+        value: Value,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let mut list = Array::new(heap, value)?;
+        for _ in 0..count {
+            self.keys
+                .next(host, budget, heap)?
+                .ok_or(Fault::InvalidState)?;
+        }
+        'keys: while let Some(key) = list.next(host, budget, heap)? {
+            let mut excluded = builder.keys();
+            for _ in 0..count {
+                let other = excluded
+                    .next(host, budget, heap)?
+                    .ok_or(Fault::InvalidState)?;
+                if key == other {
+                    continue 'keys;
+                }
+            }
+            pin!(builder.push(host, budget, heap, key)).await?;
+        }
+        Ok(())
+    }
+
     async fn advance<H>(
-        mut self,
+        self,
         host: &H,
         scope: Result<KeyScope<'_, H>, Fault<H::Error>>,
-        resumed: Option<(Phase, access_vm::Resume, Result<Value, Value>)>,
+        resumed: Option<(Pending, Result<Value, Value>)>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let mut scope = scope?;
         let (budget, heap) = scope.parts();
+        let step = pin!(self.step(host, budget, heap, resumed)).await;
+        scope.finish(step)
+    }
+
+    async fn step<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        resumed: Option<(Pending, Result<Value, Value>)>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         let target = Value::Object(self.target);
-        let mut pending = if let Some((phase, access, result)) = resumed {
-            let step = pin!(access_vm::resume_resolved(
-                host, budget, heap, access, result
-            ))
-            .await?;
-            Some((phase, step))
-        } else {
-            None
-        };
+        let mut pending = None;
+        let mut enumerable = None;
+        if let Some((operation, result)) = resumed {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let value = match result {
+                Ok(value) => value,
+                Err(reason) => {
+                    heap.check_value(reason)?;
+                    return Ok(CallStep::Complete(BuiltinStep::Throw(reason)));
+                }
+            };
+            match operation {
+                Pending::List(builder, count) => {
+                    pin!(self.capture(host, budget, heap, builder, count, value)).await?;
+                }
+                Pending::Descriptor(key) => {
+                    if let Some(desc) = proxy_trap::descriptor(host, budget, heap, value)?
+                        && desc.enumerable
+                    {
+                        enumerable = Some(key);
+                    }
+                }
+                Pending::Access(phase, access) => {
+                    let step = pin!(access_vm::resume_resolved(
+                        host,
+                        budget,
+                        heap,
+                        access,
+                        Ok(value)
+                    ))
+                    .await?;
+                    pending = Some((phase, step));
+                }
+            }
+        }
         let done = loop {
             let (receiver, key, phase, action) = match pending {
                 Some((Phase::Read(key), CallStep::Complete(BuiltinStep::Return(value)))) => {
@@ -94,7 +175,22 @@ impl Cursor {
                     (target, key, Phase::Write, action)
                 }
                 None | Some((Phase::Write, CallStep::Complete(BuiltinStep::Return(_)))) => {
-                    let Some(key) = self.next(host, budget, heap)? else {
+                    let key = if let Some(key) = enumerable.take() {
+                        key
+                    } else if let Some(key) = self.next(host, budget, heap)? {
+                        if self.intercept {
+                            return reflect(
+                                heap,
+                                ReflectMethod::GetOwnPropertyDescriptor,
+                                Arguments::Two([Value::Object(self.source), as_value(key)]),
+                                Resume {
+                                    cursor: self,
+                                    pending: Pending::Descriptor(key),
+                                },
+                            );
+                        }
+                        key
+                    } else {
                         break BuiltinStep::Return(target);
                     };
                     (
@@ -106,11 +202,10 @@ impl Cursor {
                 }
                 Some((_, CallStep::Complete(outcome))) => break outcome,
                 Some((phase, step)) => {
-                    return scope.finish(Ok(step.map_resume(|access| Resume {
+                    return Ok(step.map_resume(|access| Resume {
                         cursor: self,
-                        phase,
-                        access,
-                    })));
+                        pending: Pending::Access(phase, access),
+                    }));
                 }
             };
             let step = pin!(access_vm::resolved(
@@ -119,8 +214,15 @@ impl Cursor {
             .await?;
             pending = Some((phase, step));
         };
-        scope.finish(Ok(CallStep::Complete(done)))
+        Ok(CallStep::Complete(done))
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Pending {
+    List(KeyBuilder, usize),
+    Descriptor(PropertyKey),
+    Access(Phase, access_vm::Resume),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -186,9 +288,43 @@ where
     let Some(source) = pin!(to_object(host, budget, heap, source)).await? else {
         return Ok(CallStep::Complete(BuiltinStep::Return(target)));
     };
+    if matches!(
+        heap.kind(source)?,
+        ObjectKind::Proxy { .. } | ObjectKind::TypedArray { .. }
+    ) {
+        // The borrowed register window cannot outlive this step. Keep the
+        // converted exclusions in the same LIFO scratch storage as ordinary
+        // key lists. A nested trap can then run another copy safely.
+        let mut builder = KeyBuilder::begin(host, budget, heap)?;
+        let keys = builder.keys();
+        let mut scope = KeyScope::new(keys, budget, heap)?;
+        let (budget, heap) = scope.parts();
+        for &value in excluded {
+            let key = as_key(value).ok_or(Fault::InvalidState)?;
+            pin!(builder.push(host, budget, heap, key)).await?;
+        }
+        budget.check(host)?;
+        let step = reflect(
+            heap,
+            ReflectMethod::OwnKeys,
+            Arguments::One(Value::Object(source)),
+            Resume {
+                cursor: Cursor {
+                    keys,
+                    intercept: true,
+                    source,
+                    target: id,
+                    write,
+                },
+                pending: Pending::List(builder, excluded.len()),
+            },
+        );
+        return scope.finish(step);
+    }
     let keys = pin!(snapshot_keys(host, budget, heap, source, excluded)).await?;
     let cursor = Cursor {
         keys,
+        intercept: false,
         source,
         target: id,
         write,
@@ -211,5 +347,5 @@ where
     let scope = KeyScope::new(resume.cursor.keys, budget, heap);
     resume
         .cursor
-        .advance(host, scope, Some((resume.phase, resume.access, result)))
+        .advance(host, scope, Some((resume.pending, result)))
 }

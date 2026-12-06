@@ -9,7 +9,7 @@ use std::task::{Context, Waker};
 
 use call::{BuiltinStep, CallStep, ErrorKind};
 use copy_properties::{Resume, assign, begin, resume};
-use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
+use heap::{Heap, HeapHost, HeapSlot, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -27,8 +27,28 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let mut budget = Budget::new(&Policy::default());
-        let mut heap = Heap::new();
+        Self::setup(Heap::new(), Budget::new(&Policy::default()))
+    }
+
+    fn intercepted(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
+        let heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let mut test = Self::setup(heap, budget);
+        let kind = ObjectKind::Proxy {
+            kind: ProxyKind::Object,
+            slots: Some(ProxySlots {
+                target: test.source,
+                handler: test.parent,
+            }),
+        };
+        test.source = test
+            .heap
+            .create_object(&Local, &mut test.budget, kind, None)
+            .unwrap();
+        test
+    }
+
+    fn setup(mut heap: Heap<Local>, mut budget: Budget) -> Self {
         ready(heap.reserve(&Local, &mut budget, 48, 48)).unwrap();
         let parent = heap
             .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
@@ -71,6 +91,55 @@ impl Fixture {
                 .define(&Local, &mut self.budget, id, key, desc.into())
                 .unwrap()
         );
+    }
+
+    fn keys(&mut self, values: &[Value]) -> Value {
+        let kind = ObjectKind::Array {
+            length: 0,
+            writable: true,
+        };
+        let list = self
+            .heap
+            .create_object(&Local, &mut self.budget, kind, None)
+            .unwrap();
+        for (index, &value) in values.iter().enumerate() {
+            let key = self.key(&index.to_string());
+            self.define(list, key, Descriptor::data(value));
+        }
+        Value::Object(list)
+    }
+
+    fn descriptor(&mut self, enumerable: bool) -> Value {
+        let id = self
+            .heap
+            .create_object(&Local, &mut self.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        for (name, value) in [
+            ("value", Value::Number(90.0)),
+            ("writable", Value::Boolean(false)),
+            ("configurable", Value::Boolean(true)),
+            ("enumerable", Value::Boolean(enumerable)),
+        ] {
+            let key = self.key(name);
+            self.define(id, key, Descriptor::data(value));
+        }
+        Value::Object(id)
+    }
+
+    fn request(&self, step: CallStep<Resume>, method: Intrinsic, expected: &[Value]) -> Resume {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
+            panic!("unexpected {step:?}")
+        };
+        assert_eq!(callee, self.heap.intrinsic(method).unwrap());
+        assert_eq!(receiver, Value::Undefined);
+        assert_eq!(args.as_ref(), expected);
+        resume
     }
 
     fn copied(&mut self, key: PropertyKey) -> Option<Value> {
@@ -510,4 +579,206 @@ fn stop_on_resume() {
     ));
     assert_eq!(f.budget.used(Resource::MemoryBytes), before);
     assert!(!f.heap.has_work());
+}
+
+/// A nested trap sees its own scratch frame. Excluded keys never reach
+/// the descriptor trap and only an independent Get supplies a copied value.
+#[test]
+fn intercepted_copy() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Fixture::intercepted(&policy);
+        let source = Value::Object(f.source);
+        let skip = Value::Symbol(f.heap.well_known(WellKnownSymbol::Species).unwrap());
+        let hidden = Value::Symbol(f.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+        let name = f.heap.intern_str(&Local, &mut f.budget, "shown").unwrap();
+        let shown = Value::String(name);
+        let absent = Value::Symbol(f.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+        let list = f.keys(&[hidden, skip, shown, absent]);
+        let no = f.descriptor(false);
+        let yes = f.descriptor(true);
+        let before = f.budget.used(Resource::MemoryBytes);
+        let step = f.copy(&[skip, skip]);
+        let outer = f.request(step, Intrinsic::ReflectOwnKeys, &[source]);
+        let step = f.copy(&[hidden]);
+        let inner = f.request(step, Intrinsic::ReflectOwnKeys, &[source]);
+        assert_eq!(
+            complete(f.resume(inner, Err(skip))),
+            BuiltinStep::Throw(skip)
+        );
+        let step = f.resume(outer, Ok(list));
+        let query = Intrinsic::ReflectGetOwnPropertyDescriptor;
+        let state = f.request(step, query, &[source, hidden]);
+        let step = f.resume(state, Ok(no));
+        let state = f.request(step, query, &[source, shown]);
+        let step = f.resume(state, Ok(yes));
+        let state = f.request(step, Intrinsic::ReflectGet, &[source, shown, source]);
+        let step = f.resume(state, Ok(Value::Number(3.0)));
+        let state = f.request(step, query, &[source, absent]);
+        assert_eq!(
+            complete(f.resume(state, Ok(Value::Undefined))),
+            BuiltinStep::Return(Value::Object(f.target))
+        );
+        assert_eq!(
+            f.copied(PropertyKey::String(name)),
+            Some(Value::Number(3.0))
+        );
+        assert_eq!(f.heap.own_key_count(&Local, &mut f.budget, f.target), Ok(1));
+        assert!(!f.heap.has_work());
+        assert_eq!(f.budget.used(Resource::MemoryBytes), before);
+    }
+}
+
+/// Rejected, malformed and discarded trap results release all private
+/// storage without adding a property. The next operation can start cleanly.
+#[test]
+fn intercepted_abrupt() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Fixture::intercepted(&policy);
+        let source = Value::Object(f.source);
+        let key = Value::Symbol(f.heap.well_known(WellKnownSymbol::Species).unwrap());
+        let list = f.keys(&[key]);
+        let invalid = f.keys(&[key, Value::Null]);
+        let before = f.budget.used(Resource::MemoryBytes);
+        for result in [Value::Null, invalid] {
+            let step = f.assign();
+            let state = f.request(step, Intrinsic::ReflectOwnKeys, &[source]);
+            assert!(matches!(
+                ready(resume(
+                    &Local,
+                    &mut f.budget,
+                    &mut f.heap,
+                    state,
+                    Ok(result)
+                )),
+                Err(Fault::InvalidState)
+            ));
+            assert!(!f.heap.has_work());
+        }
+        let step = f.assign();
+        let state = f.request(step, Intrinsic::ReflectOwnKeys, &[source]);
+        let step = f.resume(state, Ok(list));
+        let state = f.request(
+            step,
+            Intrinsic::ReflectGetOwnPropertyDescriptor,
+            &[source, key],
+        );
+        drop(resume(
+            &Local,
+            &mut f.budget,
+            &mut f.heap,
+            state,
+            Ok(Value::Null),
+        ));
+        assert!(!f.heap.has_work());
+        assert_eq!(f.heap.own_key_count(&Local, &mut f.budget, f.target), Ok(0));
+        assert_eq!(f.budget.used(Resource::MemoryBytes), before);
+    }
+}
+
+/// Interrupt allocation of exclusions before a trap and of retained keys
+/// after it. Partial storage rolls back and a cancelled budget stays spent.
+#[test]
+fn interrupted_trap_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for reply in [Reply::Refuse, Reply::Short, Reply::Suspend, Reply::Cancel] {
+            for after_keys in [false, true] {
+                let host = Storage(Cell::new(Reply::Ready));
+                let mut budget = Budget::new(&policy);
+                let mut heap = ready(bootstrap::initialize(&host, &mut budget)).unwrap();
+                ready(heap.reserve(&host, &mut budget, 8, 8)).unwrap();
+                let target = heap
+                    .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+                    .unwrap();
+                let kind = ObjectKind::Proxy {
+                    kind: ProxyKind::Object,
+                    slots: Some(ProxySlots {
+                        target,
+                        handler: target,
+                    }),
+                };
+                let proxy =
+                    Value::Object(heap.create_object(&host, &mut budget, kind, None).unwrap());
+                let symbol = Value::Symbol(heap.well_known(WellKnownSymbol::Species).unwrap());
+                let list = heap
+                    .create_object(
+                        &host,
+                        &mut budget,
+                        ObjectKind::Array {
+                            length: 0,
+                            writable: true,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                let zero = heap.intern_str(&host, &mut budget, "0").unwrap();
+                assert!(
+                    heap.define(
+                        &host,
+                        &mut budget,
+                        list,
+                        PropertyKey::String(zero),
+                        Descriptor::data(symbol).into()
+                    )
+                    .unwrap()
+                );
+                let object = Value::Object(target);
+                let before = budget.used(Resource::MemoryBytes);
+                if after_keys {
+                    let CallStep::Call { resume: state, .. } =
+                        ready(assign(&host, &mut budget, &mut heap, object, proxy)).unwrap()
+                    else {
+                        panic!()
+                    };
+                    host.0.set(reply);
+                    failed(
+                        reply,
+                        resume(
+                            &host,
+                            &mut budget,
+                            &mut heap,
+                            state,
+                            Ok(Value::Object(list)),
+                        ),
+                    );
+                } else {
+                    host.0.set(reply);
+                    failed(
+                        reply,
+                        begin(&host, &mut budget, &mut heap, object, proxy, &[symbol]),
+                    );
+                }
+                host.0.set(Reply::Ready);
+                assert!(!heap.has_work());
+                assert_eq!(budget.used(Resource::MemoryBytes), before);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                let mut observer = Budget::new(&policy);
+                assert_eq!(heap.own_key_count(&host, &mut observer, target).unwrap(), 0);
+                if matches!(reply, Reply::Cancel) {
+                    assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+                    continue;
+                }
+                let CallStep::Call { resume: state, .. } = ready(begin(
+                    &host,
+                    &mut budget,
+                    &mut heap,
+                    object,
+                    proxy,
+                    &[symbol],
+                ))
+                .unwrap() else {
+                    panic!()
+                };
+                let step = ready(resume(
+                    &host,
+                    &mut budget,
+                    &mut heap,
+                    state,
+                    Ok(Value::Object(list)),
+                ))
+                .unwrap();
+                assert_eq!(complete(step), BuiltinStep::Return(object));
+                assert!(!heap.has_work());
+            }
+        }
+    }
 }
