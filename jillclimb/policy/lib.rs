@@ -565,6 +565,8 @@ impl<E: Error + 'static> Error for Fault<E> {
 pub enum Capability {
     Clock,
     Random,
+    Extension,
+    StringCompilation,
 }
 
 fn storage_bytes<T>(slots: usize) -> Result<usize, Stop> {

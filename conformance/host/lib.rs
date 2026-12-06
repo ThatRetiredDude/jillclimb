@@ -93,6 +93,8 @@ impl Host for Local {
     }
 }
 
+impl jillclimb::ExtensionHost for Local {}
+
 implement_storage!(Local);
 
 /// Drive a computation whose host services promise immediate completion.

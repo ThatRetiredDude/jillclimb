@@ -14,6 +14,7 @@ pub use bytecode::{CodeHost, CompileOptions, Goal, Program};
 pub use call::ErrorKind;
 pub use cursor::Cursor;
 pub use environment::{EnvironmentHost, EnvironmentSlot};
+pub use extension::{ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult};
 pub use frames::{Frame, FrameHost};
 pub use heap::{HeapHost, HeapSlot};
 pub use jobs::{JobHost, JobSlot};

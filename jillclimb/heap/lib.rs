@@ -1552,6 +1552,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Array { .. }
             | ObjectKind::Error
             | ObjectKind::Builtin(_)
+            | ObjectKind::HostFunction(None)
             | ObjectKind::Number(_)
             | ObjectKind::Boolean(_)
             | ObjectKind::Date(_)
@@ -1620,7 +1621,10 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
             }
-            ObjectKind::BigInt(_) | ObjectKind::Arguments { .. } | ObjectKind::RegExp { .. } => {
+            ObjectKind::HostFunction(Some(_))
+            | ObjectKind::BigInt(_)
+            | ObjectKind::Arguments { .. }
+            | ObjectKind::RegExp { .. } => {
                 return Err(SnapshotError::Invalid);
             }
         }

@@ -96,6 +96,8 @@ where
     storage!(Frames, Frame<C>, frames);
 }
 
+impl jillclimb::ExtensionHost for Trigger {}
+
 impl Runtime for Trigger {
     type Lock<T> = Cell<Option<T>>;
 }

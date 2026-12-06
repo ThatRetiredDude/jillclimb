@@ -10,6 +10,7 @@ use bytecode::{FunctionId, Register};
 use call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
+use extension::ExtensionHost;
 use frames::{Arguments, FrameHost, Stack};
 use functions::{Closure, Invocation};
 use heap::{Heap, ObjectKind};
@@ -71,7 +72,12 @@ where
 
 impl<H> Calls<'_, H>
 where
-    H: BuiltinHost + EnvironmentHost + ProgramHost + JobHost + FrameHost<Activation>,
+    H: BuiltinHost
+        + EnvironmentHost
+        + ProgramHost
+        + JobHost
+        + FrameHost<Activation>
+        + ExtensionHost,
 {
     pub async fn start(
         &mut self,
@@ -165,6 +171,17 @@ where
                     .await?,
                 )
             }
+        } else if let ObjectKind::HostFunction(service) = kind {
+            CallStep::Complete(
+                pin!(extension::invoke(
+                    host,
+                    view.budget,
+                    self.heap,
+                    service,
+                    call
+                ))
+                .await?,
+            )
         } else if let ObjectKind::Builtin(builtin) = kind {
             pin!(builtin::begin(host, view.budget, self.heap, builtin, call))
                 .await?

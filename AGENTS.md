@@ -71,6 +71,11 @@
   the callback after admission. Keep clock and randomness disabled unless
   the executing host supplies them. The embedder must wake suspended tasks
   on cancellation. Check cancellation before publishing staged changes.
+- Install host functions only with explicit embedder grants. Service IDs
+  belong to the executing runtime and must never appear in bytecode or
+  snapshot payloads. Restore host functions unbound. Bind or revoke them
+  by trusted object identity so all aliases reflect the same authority.
+  Validate callback results and keep host failures outside guest handlers.
 - Make every resource quota configurable. Use finite defaults and offer a
   permissive preset that disables all optional quotas. Each limit has explicit
   units and scope. Zero is a real limit and unlimited is a separate choice.

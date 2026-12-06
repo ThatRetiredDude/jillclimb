@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/cursor",
         "//jillclimb/environment",
+        "//jillclimb/extension",
         "//jillclimb/frames",
         "//jillclimb/function_source",
         "//jillclimb/functions",

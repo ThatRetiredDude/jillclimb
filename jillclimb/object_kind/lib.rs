@@ -17,6 +17,9 @@ pub enum ObjectKind {
         writable: bool,
     },
     Builtin(Builtin),
+    /// The embedder grants a service to this object in one runtime.
+    /// Snapshots always restore it without a binding.
+    HostFunction(Option<ExtensionId>),
     ArrayIterator {
         array: Option<ObjectId>,
         index: usize,
@@ -63,8 +66,26 @@ impl ObjectKind {
     pub const fn is_callable(self) -> bool {
         matches!(
             self,
-            Self::Builtin(_) | Self::Function { .. } | Self::PromiseFunction(_)
+            Self::Builtin(_)
+                | Self::HostFunction(_)
+                | Self::Function { .. }
+                | Self::PromiseFunction(_)
         )
+    }
+}
+
+/// Runtime-local selector chosen by the embedder. Never accept one from
+/// source text, an imported program or a snapshot.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ExtensionId(u32);
+
+impl ExtensionId {
+    pub const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    pub const fn index(self) -> u32 {
+        self.0
     }
 }
 

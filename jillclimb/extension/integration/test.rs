@@ -1,0 +1,207 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cell::Cell;
+use std::collections::TryReserveError;
+use std::future::poll_fn;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use host::{Local, run};
+use jillclimb::{
+    Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
+    HostBinding, HostCall, HostResult, Policy, Realm, Value, compile,
+};
+
+const METHOD: HostBinding = HostBinding::Function {
+    arity: 1,
+    service: ExtensionId::new(1),
+};
+
+#[derive(Default)]
+struct Services {
+    offset: i32,
+    receiver: Cell<Option<Value>>,
+    requests: Cell<usize>,
+    waiting: Cell<bool>,
+    cancelled: Cell<bool>,
+}
+
+impl Host for Services {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+host::implement_storage!(Services);
+
+impl ExtensionHost for Services {
+    async fn extension(
+        &self,
+        service: ExtensionId,
+        call: HostCall<'_, Self>,
+    ) -> Result<Option<HostResult>, Self::Error> {
+        self.requests.set(self.requests.get() + 1);
+        self.receiver.set(Some(call.receiver()));
+        poll_fn(|_| {
+            if self.waiting.get() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        })
+        .await;
+        let value = call
+            .arguments()
+            .first()
+            .copied()
+            .unwrap_or(Value::Undefined);
+        Ok(match (service.index(), value) {
+            (1, Value::Number(n)) => Some(HostResult::Return(Value::Number(
+                n + f64::from(self.offset),
+            ))),
+            (2, _) => Some(HostResult::Throw(value)),
+            _ => None,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Finish {
+    Resume,
+    Cancel,
+    Drop,
+}
+
+/// Installation grants one realm a host function on an ordinary object.
+/// Revocation and rebinding never replace the original guest identity.
+#[test]
+fn realm_local_bindings() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let object = run(realm.install(None, "service", HostBinding::Object)).unwrap();
+    let global = run(realm.install(Some(object), "global", HostBinding::Global)).unwrap();
+    let binding = HostBinding::Function {
+        arity: 0,
+        service: ExtensionId::new(0),
+    };
+    let id = run(realm.install(None, "emit", binding)).unwrap();
+    let options = CompileOptions::default();
+    let program = run(compile(&Local, "emit;", options, &policy)).unwrap();
+    for grant in [None, Some(ExtensionId::new(1))] {
+        realm.bind_function(id, grant).unwrap();
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Object(id));
+    }
+    let alias = run(compile(&Local, "globalThis;", options, &policy)).unwrap();
+    assert_eq!(run(realm.execute(&alias)).unwrap(), Value::Object(global));
+    let other = Realm::new(&Local, &policy);
+    assert!(matches!(
+        other.bind_function(id, Some(ExtensionId::new(0))),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    assert!(matches!(
+        run(other.execute(&program)),
+        Err(ExecutionError::Exception(_))
+    ));
+}
+
+/// An owned program uses the running host and keeps the receiver of a
+/// method call. Revocation blocks effects even when the program is reused.
+#[test]
+fn execute_across_services() {
+    let source = String::from("sensor.read(40);");
+    let policy = Policy::default();
+    let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
+    drop(source);
+    for offset in [2, 7] {
+        let host = Services {
+            offset,
+            ..Services::default()
+        };
+        let realm = Realm::new(&host, &policy);
+        let sensor = run(realm.install(None, "sensor", HostBinding::Object)).unwrap();
+        let method = run(realm.install(Some(sensor), "read", METHOD)).unwrap();
+        assert_eq!(
+            run(realm.execute(&program)).unwrap(),
+            Value::Number(f64::from(40 + offset))
+        );
+        assert_eq!(host.receiver.get(), Some(Value::Object(sensor)));
+        realm
+            .bind_function(method, Some(ExtensionId::new(2)))
+            .unwrap();
+        assert!(matches!(
+            run(realm.execute(&program)),
+            Err(ExecutionError::Exception(Value::Number(40.0)))
+        ));
+        realm.bind_function(method, None).unwrap();
+        assert!(matches!(
+            run(realm.execute(&program)),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::Extension
+            )))
+        ));
+        assert_eq!(host.requests.get(), 2);
+    }
+}
+
+/// During suspension no reentrant operation may access the realm. A
+/// resumed call runs once. Cancelling or dropping it retires guest state.
+#[test]
+fn suspended_call_excludes_reentry() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let program = run(compile(
+            &Local,
+            "read(1);",
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        for finish in [Finish::Resume, Finish::Cancel, Finish::Drop] {
+            let host = Services::default();
+            host.waiting.set(true);
+            let realm = Realm::new(&host, &policy);
+            let id = run(realm.install(None, "read", METHOD)).unwrap();
+            {
+                let mut request = pin!(realm.execute(&program));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(request.as_mut().poll(&mut cx).is_pending());
+                assert!(request.as_mut().poll(&mut cx).is_pending());
+                assert!(matches!(
+                    realm.bind_function(id, None),
+                    Err(ExecutionError::Busy)
+                ));
+                assert!(matches!(
+                    run(realm.run_next_job()),
+                    Err(ExecutionError::Busy)
+                ));
+                match finish {
+                    Finish::Resume => {
+                        host.waiting.set(false);
+                        assert!(matches!(
+                            request.as_mut().poll(&mut cx),
+                            Poll::Ready(Ok(Value::Number(1.0)))
+                        ));
+                    }
+                    Finish::Cancel => {
+                        host.cancelled.set(true);
+                        assert!(matches!(
+                            request.as_mut().poll(&mut cx),
+                            Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
+                        ));
+                    }
+                    Finish::Drop => {}
+                }
+            }
+            assert_eq!(host.requests.get(), 1);
+            match finish {
+                Finish::Resume => realm.bind_function(id, None).unwrap(),
+                Finish::Cancel | Finish::Drop => assert!(matches!(
+                    realm.bind_function(id, None),
+                    Err(ExecutionError::Fault(Fault::InvalidState))
+                )),
+            }
+        }
+    }
+}

@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/call",
         "//jillclimb/cursor",
         "//jillclimb/environment",
+        "//jillclimb/extension",
         "//jillclimb/frames",
         "//jillclimb/functions",
         "//jillclimb/handler",

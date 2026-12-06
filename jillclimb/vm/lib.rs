@@ -13,6 +13,7 @@ use bytecode::{FunctionId, FunctionKind, Goal, Instruction, Program};
 use call::{BuiltinStep, Call, ErrorKind};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
+use extension::{ExtensionHost, ExtensionId, HostBinding};
 use frames::{Arguments, FrameHost, Stack, View};
 use functions::Invocation;
 use handler::Handler;
@@ -32,7 +33,7 @@ const SNAPSHOT_VERSION: u32 = 2;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
-    BuiltinHost + EnvironmentHost + FrameHost<Activation> + ProgramHost + JobHost
+    BuiltinHost + EnvironmentHost + ExtensionHost + FrameHost<Activation> + ProgramHost + JobHost
 {
     type Lock<T>: Lock<T>;
 }
@@ -145,6 +146,43 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let state = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
         Ok(read(heap.string(id)?))
+    }
+
+    /// Install a new binding on the global object or an ordinary object
+    /// from this realm. Existing own properties cannot be replaced.
+    pub async fn install(
+        &self,
+        parent: Option<ObjectId>,
+        name: &str,
+        binding: HostBinding,
+    ) -> Result<ObjectId, ExecutionError<H::Error>> {
+        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let heap = self.heap(&mut state.budget, &mut state.heap).await?;
+        let object =
+            extension::install(self.host, &mut state.budget, heap, parent, name, binding).await?;
+        lease.dirty = true;
+        state.budget.check(self.host)?;
+        lease.dirty = false;
+        Ok(object)
+    }
+
+    /// Explicitly bind a host function or revoke all its aliases with
+    /// `None`. Use trusted object identities from this realm. Never take
+    /// the service or the identity to authorize from an untrusted snapshot.
+    pub fn bind_function(
+        &self,
+        object: ObjectId,
+        service: Option<ExtensionId>,
+    ) -> Result<(), ExecutionError<H::Error>> {
+        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
+        extension::bind(self.host, &mut state.budget, heap, object, service)?;
+        lease.dirty = true;
+        state.budget.check(self.host)?;
+        lease.dirty = false;
+        Ok(())
     }
 
     /// Classify an intrinsic error object by its internal slot and direct

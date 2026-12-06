@@ -206,6 +206,8 @@ where
     match kind {
         ObjectKind::Ordinary => out.u8(0),
         ObjectKind::Error => out.u8(1),
+        // Function identity is guest state. The selector is host authority.
+        ObjectKind::HostFunction(_) => out.u8(11),
         ObjectKind::Builtin(builtin) => {
             out.u8(2)?;
             out.u32(builtin.id())
@@ -305,6 +307,7 @@ where
     let kind = match input.u8()? {
         0 => ObjectKind::Ordinary,
         1 => ObjectKind::Error,
+        11 => ObjectKind::HostFunction(None),
         2 => ObjectKind::Builtin(Builtin::from_id(input.u32()?).ok_or(SnapshotError::Invalid)?),
         3 => ObjectKind::Array {
             length: input.u32()?,
