@@ -76,7 +76,31 @@ pub fn valid_locale(units: &[u16], options: Options) -> bool {
         || options.locale_units(true).eq(units.iter().copied())
 }
 
-/// Number and duration formatters preserve the same canonical digit names.
+/// Preserve the original English version and the named locale encoding
+/// for services that use the same locale data as number formatters.
+pub fn write_number_locale<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    locale: Locale,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    write_locale(out, locale.name())
+}
+
+/// Accept an available canonical name or the original English version.
+pub fn read_number_locale<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<Locale, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    read_locale(input, Locale::English, Locale::lookup)
+}
+
+/// Formatters preserve the same canonical digit names.
 pub fn write_system<H, W>(
     out: &mut Encoder<'_, H, W>,
     system: System,
@@ -113,7 +137,7 @@ where
     H: Host,
     W: Writer,
 {
-    write_locale(out, options.locale.name())?;
+    write_number_locale(out, options.locale)?;
     write_system(out, options.system)?;
     match options.style {
         Style::Decimal => out.u8(0)?,
@@ -205,7 +229,7 @@ where
     H: Host,
     R: Reader,
 {
-    let locale = read_locale(input, Locale::English, Locale::lookup)?;
+    let locale = read_number_locale(input)?;
     let system = read_system(input)?;
     let style = match input.u8()? {
         0 => Style::Decimal,
