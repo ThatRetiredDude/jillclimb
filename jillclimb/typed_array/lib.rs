@@ -1,0 +1,299 @@
+//! `ArrayBuffer` and view internal slots. The heap owns the bytes and buffer identity.
+//! Take a fresh buffer witness after any call into guest code, including coercions.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::fmt;
+use core::ops::Range;
+
+use binary::ElementType;
+
+// ToIndex and CreateByteDataBlock impose this limit independently of quotas.
+const MAX_BYTE_LENGTH: usize = 9_007_199_254_740_991;
+
+/// A buffer witness and its growth policy. Transitions prepare new metadata.
+/// Publish it only after the backing storage operation succeeds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Buffer {
+    length: usize,
+    maximum: Option<usize>,
+    kind: Kind,
+}
+
+impl Buffer {
+    pub fn new(byte_length: usize, max_byte_length: Option<usize>) -> Result<Self, Error> {
+        let limit = max_byte_length.unwrap_or(byte_length);
+        if byte_length > limit || limit > MAX_BYTE_LENGTH {
+            return Err(Error::InvalidLength);
+        }
+        Ok(Self {
+            length: byte_length,
+            maximum: max_byte_length,
+            kind: Kind::Ordinary,
+        })
+    }
+
+    pub fn shared(byte_length: usize, max_byte_length: Option<usize>) -> Result<Self, Error> {
+        Ok(Self {
+            kind: Kind::Shared,
+            ..Self::new(byte_length, max_byte_length)?
+        })
+    }
+
+    pub const fn is_shared(self) -> bool {
+        matches!(self.kind, Kind::Shared)
+    }
+
+    pub const fn is_detached(self) -> bool {
+        matches!(self.kind, Kind::Detached)
+    }
+
+    pub const fn is_fixed_length(self) -> bool {
+        self.maximum.is_none()
+    }
+
+    pub const fn byte_length(self) -> usize {
+        if self.is_detached() { 0 } else { self.length }
+    }
+
+    pub const fn max_byte_length(self) -> usize {
+        if self.is_detached() {
+            return 0;
+        }
+        match self.maximum {
+            Some(maximum) => maximum,
+            None => self.length,
+        }
+    }
+
+    pub fn resized(self, byte_length: usize) -> Result<Self, Error> {
+        if self.is_fixed_length() {
+            return Err(Error::FixedLength);
+        }
+        self.require_ordinary()?;
+        Self::new(byte_length, self.maximum)
+    }
+
+    pub fn grown(self, byte_length: usize) -> Result<Self, Error> {
+        if self.is_fixed_length() {
+            return Err(Error::FixedLength);
+        }
+        if !self.is_shared() {
+            return Err(Error::WrongKind);
+        }
+        if byte_length < self.length {
+            return Err(Error::InvalidLength);
+        }
+        Self::shared(byte_length, self.maximum)
+    }
+
+    pub fn transferred(self, byte_length: Option<usize>, mode: Transfer) -> Result<Self, Error> {
+        self.require_ordinary()?;
+        let maximum = match mode {
+            Transfer::Preserve => self.maximum,
+            Transfer::Fixed => None,
+        };
+        Self::new(byte_length.unwrap_or(self.length), maximum)
+    }
+
+    pub const fn detached(self) -> Result<Self, Error> {
+        if self.is_shared() {
+            return Err(Error::WrongKind);
+        }
+        Ok(Self {
+            kind: Kind::Detached,
+            ..self
+        })
+    }
+
+    const fn require_ordinary(self) -> Result<(), Error> {
+        match self.kind {
+            Kind::Ordinary => Ok(()),
+            Kind::Detached => Err(Error::Detached),
+            Kind::Shared => Err(Error::WrongKind),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind {
+    Ordinary,
+    Shared,
+    Detached,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Transfer {
+    Preserve,
+    Fixed,
+}
+
+/// A typed view with an aligned offset and a fixed or tracking length.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TypedArray {
+    element: ElementType,
+    view: DataView,
+}
+
+impl TypedArray {
+    pub fn new(
+        element: ElementType,
+        buffer: Buffer,
+        byte_offset: usize,
+        length: Option<usize>,
+    ) -> Result<Self, Error> {
+        let size = element.size();
+        if !byte_offset.is_multiple_of(size) {
+            return Err(Error::Misaligned);
+        }
+        if buffer.is_detached() {
+            return Err(Error::Detached);
+        }
+        let byte_length = match length {
+            Some(length) => Some(length.checked_mul(size).ok_or(Error::InvalidLength)?),
+            None if buffer.is_fixed_length() && !buffer.length.is_multiple_of(size) => {
+                return Err(Error::Misaligned);
+            }
+            None => None,
+        };
+        let view = DataView::new(buffer, byte_offset, byte_length)?;
+        Ok(Self { element, view })
+    }
+
+    pub const fn element(self) -> ElementType {
+        self.element
+    }
+
+    /// `IsTypedArrayFixedLength` also depends on whether the buffer can shrink.
+    pub const fn is_fixed_length(self, buffer: Buffer) -> bool {
+        self.view.end.is_some() && (buffer.is_fixed_length() || buffer.is_shared())
+    }
+
+    /// Return only complete elements, including when the buffer ends mid-element.
+    pub fn bounds(self, buffer: Buffer) -> Result<Range<usize>, Error> {
+        let mut range = self.view.bounds(buffer)?;
+        let trailing = range
+            .end
+            .checked_rem(self.element.size())
+            .ok_or(Error::InvalidLength)?;
+        range.end = range
+            .end
+            .checked_sub(trailing)
+            .ok_or(Error::InvalidLength)?;
+        Ok(range)
+    }
+
+    pub fn length(self, buffer: Buffer) -> usize {
+        let Ok(range) = self.bounds(buffer) else {
+            return 0;
+        };
+        range.len().checked_div(self.element.size()).unwrap_or(0)
+    }
+
+    /// Look up a non-negative integral index. Property lookup rejects -0 first.
+    pub fn index(self, buffer: Buffer, index: usize) -> Option<Range<usize>> {
+        let byte_index = index.checked_mul(self.element.size())?;
+        self.view.access(buffer, byte_index, self.element).ok()
+    }
+}
+
+/// A byte range in an `ArrayBuffer`. An absent end tracks the buffer length.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DataView {
+    offset: usize,
+    end: Option<usize>,
+}
+
+impl DataView {
+    pub fn new(
+        buffer: Buffer,
+        byte_offset: usize,
+        byte_length: Option<usize>,
+    ) -> Result<Self, Error> {
+        if buffer.is_detached() {
+            return Err(Error::Detached);
+        }
+        if byte_offset > buffer.length {
+            return Err(Error::InvalidOffset);
+        }
+        let end = match byte_length {
+            Some(length) => {
+                let end = byte_offset
+                    .checked_add(length)
+                    .ok_or(Error::InvalidLength)?;
+                if end > buffer.length {
+                    return Err(Error::InvalidLength);
+                }
+                Some(end)
+            }
+            None if buffer.is_fixed_length() => Some(buffer.length),
+            None => None,
+        };
+        Ok(Self {
+            offset: byte_offset,
+            end,
+        })
+    }
+
+    pub fn bounds(self, buffer: Buffer) -> Result<Range<usize>, Error> {
+        if buffer.is_detached() {
+            return Err(Error::Detached);
+        }
+        let end = self.end.unwrap_or(buffer.length);
+        if self.offset > buffer.length || end > buffer.length {
+            return Err(Error::ViewOutOfBounds);
+        }
+        Ok(self.offset..end)
+    }
+
+    /// `GetViewValue` and `SetViewValue` check the whole view before the requested index.
+    pub fn access(
+        self,
+        buffer: Buffer,
+        byte_index: usize,
+        element: ElementType,
+    ) -> Result<Range<usize>, Error> {
+        let bounds = self.bounds(buffer)?;
+        let start = bounds
+            .start
+            .checked_add(byte_index)
+            .ok_or(Error::InvalidIndex)?;
+        let end = start
+            .checked_add(element.size())
+            .ok_or(Error::InvalidIndex)?;
+        if end > bounds.end {
+            return Err(Error::InvalidIndex);
+        }
+        Ok(start..end)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Error {
+    Detached,
+    ViewOutOfBounds,
+    FixedLength,
+    WrongKind,
+    InvalidLength,
+    InvalidOffset,
+    Misaligned,
+    InvalidIndex,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Detached => "detached ArrayBuffer",
+            Self::ViewOutOfBounds => "view exceeds the current buffer",
+            Self::FixedLength => "buffer has a fixed length",
+            Self::WrongKind => "incompatible buffer kind",
+            Self::InvalidLength => "invalid buffer or view length",
+            Self::InvalidOffset => "invalid view offset",
+            Self::Misaligned => "misaligned typed array",
+            Self::InvalidIndex => "index exceeds the view",
+        })
+    }
+}
+
+impl core::error::Error for Error {}

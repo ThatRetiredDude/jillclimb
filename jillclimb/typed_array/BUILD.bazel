@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+interpreter_library(
+    name = "typed_array",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/binary"],
+)
+
+host_test(
+    name = "typed_array_test",
+    size = "small",
+    src = "typed_array_test.rs",
+    deps = [
+        ":typed_array",
+        "//jillclimb/binary",
+    ],
+)
