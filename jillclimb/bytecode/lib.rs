@@ -5,7 +5,7 @@
 use core::future::Future;
 use core::ops::Range;
 
-use policy::{Budget, Fault, Host, Reservation, Resource};
+use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 
 /// Declare both directions of the private subopcode encoding together.
 macro_rules! operators {
@@ -117,6 +117,62 @@ pub struct Program<B> {
 }
 
 impl<B: AsRef<[u8]>> Program<B> {
+    /// Recheck per-program limits in the executing realm. Cached code carries
+    /// neither a policy nor a balance of spendable resources.
+    pub fn admit<H>(&self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        budget.check(host)?;
+        for (resource, size) in [
+            (Resource::SourceBytes, self.source_len()),
+            (Resource::BytecodeBytes, self.byte_len()),
+            (Resource::VerifyWork, self.verify_work()),
+        ] {
+            if let Limit::Finite(limit) = budget.policy().limit(resource)
+                && size > limit
+            {
+                return Err(Fault::Exhausted(resource));
+            }
+        }
+        Ok(())
+    }
+
+    /// Uniform view for frames executing borrowed or realm-retained code.
+    pub fn borrowed(&self) -> Option<Program<&[u8]>> {
+        Some(Program {
+            buffer: self.buffer.as_ref().get(..self.byte_len())?,
+            image: self.image,
+            options: self.options,
+        })
+    }
+
+    /// Retain a verified body for closures using this realm's storage.
+    /// Transfer the live memory charge only when the realm commits retention.
+    pub async fn duplicate<'a, H>(
+        &self,
+        host: &H,
+        budget: &'a mut Budget,
+    ) -> Result<(Program<H::BytecodeBuffer>, Reservation<'a>), Fault<H::Error>>
+    where
+        H: CodeHost,
+    {
+        self.admit(host, budget)?;
+        let bytes = self.byte_len();
+        budget.charge(host, Resource::Fuel, bytes)?;
+        let (mut buffer, mut guard) = budget
+            .storage(host, bytes, || host.bytecode_buffer(bytes))
+            .await?;
+        let original = self.buffer.as_ref().get(..bytes).ok_or(Fault::Capacity)?;
+        copy_bytes(host, &mut guard, buffer.as_mut(), original)?;
+        let program = Program {
+            buffer,
+            image: self.image,
+            options: self.options,
+        };
+        Ok((program, guard))
+    }
+
     pub const fn layout(&self) -> Layout {
         self.image.layout
     }
@@ -517,12 +573,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Builder<B> {
             .as_mut()
             .get_mut(..image.source)
             .ok_or(Fault::Capacity)?;
-        for (part, original) in dest.chunks_mut(1024).zip(source.as_bytes().chunks(1024)) {
-            budget.check(host)?;
-            // Both slices cover the same number of bytes and start at the
-            // same offset, so their final chunks have identical lengths.
-            part.copy_from_slice(original);
-        }
+        copy_bytes(host, &mut budget, dest, source.as_bytes())?;
         let builder = Self {
             image,
             buffer,
@@ -927,4 +978,24 @@ impl Verifier<'_> {
             None | Some(Instruction::Declare { .. })
         )
     }
+}
+
+fn copy_bytes<H>(
+    host: &H,
+    budget: &mut Budget,
+    dest: &mut [u8],
+    source: &[u8],
+) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+{
+    if source.len() != dest.len() {
+        return Err(Fault::Capacity);
+    }
+    for (part, original) in dest.chunks_mut(1024).zip(source.chunks(1024)) {
+        budget.check(host)?;
+        // The equality check also establishes identical final chunk lengths.
+        part.copy_from_slice(original);
+    }
+    budget.check(host)
 }

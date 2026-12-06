@@ -11,7 +11,7 @@ use bytecode::{
     Function, FunctionId, FunctionKind, Instruction, Layout, Register, Sections, Target, Text,
     UnaryOp,
 };
-use policy::{Budget, Fault, Host, Policy, Resource};
+use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
 struct Storage;
 
@@ -454,4 +454,58 @@ fn function_regions() {
             assert!(matches!(result, Err(Fault::InvalidState)));
         }
     }
+}
+
+/// Retaining a program rechecks each realm's policy, charges work and live
+/// memory, and is independent of the lifetime of the original buffer.
+#[test]
+fn retain_verified_code() {
+    let source = " ".repeat(2049);
+    let layout = Layout {
+        registers: 1,
+        constants: 0,
+        instructions: 1,
+    };
+    let mut compile = Budget::new(&Policy::default());
+    let (mut code, mut guard) = ready(Builder::new(
+        &Storage,
+        &mut compile,
+        &source,
+        CompileOptions::default(),
+        layout,
+    ))
+    .unwrap();
+    let ret = Instruction::Return { src: Register(0) };
+    code.emit(ret).unwrap();
+    let original = code.finish(&Storage, &mut guard).unwrap();
+    guard.keep();
+    let bytes = original.byte_len();
+    let mut exact = Policy::permissive();
+    for (resource, minimum) in [
+        (Resource::SourceBytes, source.len()),
+        (Resource::BytecodeBytes, bytes),
+        (Resource::VerifyWork, original.verify_work()),
+        (Resource::MemoryBytes, bytes),
+        (Resource::Fuel, bytes),
+        (Resource::HostOperations, 1),
+    ] {
+        let mut strict = Policy::permissive();
+        strict.set(resource, Limit::Finite(minimum - 1));
+        let mut realm = Budget::new(&strict);
+        assert!(
+            matches!(ready(original.duplicate(&Storage, &mut realm)), Err(Fault::Exhausted(limit)) if limit==resource)
+        );
+        assert_eq!(realm.used(Resource::MemoryBytes), 0);
+        assert_eq!(realm.used(Resource::HostOperations), 0);
+        exact.set(resource, Limit::Finite(minimum));
+    }
+    let mut realm = Budget::new(&exact);
+    let borrowed = original.borrowed().unwrap();
+    let (copy, guard) = ready(borrowed.duplicate(&Storage, &mut realm)).unwrap();
+    guard.keep();
+    drop(original);
+    assert_eq!(realm.used(Resource::MemoryBytes), bytes);
+    assert_eq!(realm.used(Resource::Fuel), bytes);
+    assert_eq!(copy.source(), Some(source.as_str()));
+    assert_eq!(copy.instruction(Target(0)), Some(ret));
 }
