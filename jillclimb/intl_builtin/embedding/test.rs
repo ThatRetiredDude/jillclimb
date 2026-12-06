@@ -257,6 +257,8 @@ fn exact_option_names() {
             check(x => Intl.DateTimeFormat('en', {month: x}).resolvedOptions().month, 'long') &&
             check(x => new Intl.DisplayNames('en', {type: 'language', style: x})
                 .resolvedOptions().style, 'narrow') &&
+            check(x => new Intl.DisplayNames('en', {type: x})
+                .resolvedOptions().type, 'dateTimeField') &&
             check(x => Intl.NumberFormat('en', {notation: x})
                 .resolvedOptions().notation, 'scientific') &&
             Intl.Collator('en', {collation: 'EoR'}).resolvedOptions().collation === 'eor';
