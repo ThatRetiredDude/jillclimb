@@ -1,0 +1,306 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use bigint_store::BigInts;
+use bytecode::{BinaryOp, UnaryOp};
+use call::{BuiltinStep, CallStep, ErrorKind};
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
+use operand::{Resume, begin_binary, begin_unary, resume};
+use policy::{Budget, Policy};
+use property::Partial;
+use value::{PropertyKey, Value};
+
+struct Realm {
+    heap: Heap<Local>,
+    integers: BigInts<Local>,
+    budget: Budget,
+}
+
+impl Realm {
+    fn new() -> Self {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&Policy::default());
+        let n = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+        ready(heap.reserve(&Local, &mut budget, n + 32, 128)).unwrap();
+        heap.initialize_roots(&Local, &mut budget).unwrap();
+        for name in [WellKnownSymbol::ToPrimitive, WellKnownSymbol::HasInstance] {
+            let symbol = heap.create_symbol(&Local, &mut budget, None).unwrap();
+            heap.install_symbol(name, symbol).unwrap();
+        }
+        Self {
+            heap,
+            integers: BigInts::new(),
+            budget,
+        }
+    }
+
+    fn object(&mut self, hook: WellKnownSymbol) -> Value {
+        let key = PropertyKey::Symbol(self.heap.well_known(hook).unwrap());
+        self.with_method(key)
+    }
+
+    fn with_method(&mut self, key: PropertyKey) -> Value {
+        let object = self
+            .heap
+            .create_object(&Local, &mut self.budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let kind = ObjectKind::Builtin(Builtin::Object(ObjectMethod::ValueOf));
+        let method = self
+            .heap
+            .create_object(&Local, &mut self.budget, kind, None)
+            .unwrap();
+        assert!(
+            self.heap
+                .define(
+                    &Local,
+                    &mut self.budget,
+                    object,
+                    key,
+                    Partial::value(Value::Object(method))
+                )
+                .unwrap()
+        );
+        Value::Object(object)
+    }
+
+    fn text(&mut self, s: &str) -> Value {
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, s.len())).unwrap();
+        Value::String(self.heap.intern_str(&Local, &mut self.budget, s).unwrap())
+    }
+
+    fn integer(&mut self, s: &str) -> Value {
+        let units: Vec<_> = s.encode_utf16().collect();
+        let id = ready(bigint_ops::from_string(
+            &Local,
+            &mut self.budget,
+            &mut self.integers,
+            &units,
+        ))
+        .unwrap()
+        .unwrap();
+        Value::BigInt(id)
+    }
+
+    fn binary(&mut self, op: BinaryOp, left: Value, right: Value) -> CallStep<Resume> {
+        ready(begin_binary(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            &mut self.integers,
+            op,
+            left,
+            right,
+        ))
+        .unwrap()
+    }
+
+    fn resume(&mut self, state: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
+        ready(resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            &mut self.integers,
+            state,
+            result,
+        ))
+        .unwrap()
+    }
+
+    fn hook(&self, step: CallStep<Resume>, input: Value, hint: &str) -> Resume {
+        let CallStep::Call {
+            receiver,
+            args,
+            resume,
+            ..
+        } = step
+        else {
+            panic!("expected callback, got {step:?}")
+        };
+        assert_eq!(receiver, input);
+        let [Value::String(name)] = args.as_ref() else {
+            panic!("expected hint")
+        };
+        assert!(
+            self.heap
+                .string(*name)
+                .unwrap()
+                .iter()
+                .copied()
+                .eq(hint.encode_utf16())
+        );
+        resume
+    }
+}
+
+fn done(step: CallStep<Resume>) -> BuiltinStep {
+    let CallStep::Complete(result) = step else {
+        panic!("expected immediate result, got {step:?}")
+    };
+    result
+}
+
+fn boolean(value: bool) -> BuiltinStep {
+    BuiltinStep::Return(Value::Boolean(value))
+}
+
+/// Addition uses the default hint on both operands, left before right.
+/// Only the returned primitives decide between addition and concatenation.
+#[test]
+fn addition_callbacks() {
+    let mut r = Realm::new();
+    let left = r.object(WellKnownSymbol::ToPrimitive);
+    let right = r.object(WellKnownSymbol::ToPrimitive);
+    let step = r.binary(BinaryOp::Add, left, right);
+    let first = r.hook(step, left, "default");
+    let big = r.integer("9007199254740993");
+    let step = r.resume(first, Ok(big));
+    let second = r.hook(step, right, "default");
+    let suffix = r.text("!");
+    assert_eq!(
+        done(r.resume(second, Ok(suffix))),
+        BuiltinStep::Return(r.text("9007199254740993!"))
+    );
+}
+
+/// Numeric conversion of a left symbol fails before the right hook.
+/// Ordering and addition first obtain both primitives, so a throw wins.
+#[test]
+fn conversion_order() {
+    let mut r = Realm::new();
+    let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let object = r.object(WellKnownSymbol::ToPrimitive);
+    assert_eq!(
+        done(r.binary(BinaryOp::Multiply, symbol, object)),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    for (op, hint) in [(BinaryOp::Greater, "number"), (BinaryOp::Add, "default")] {
+        let step = r.binary(op, symbol, object);
+        let state = r.hook(step, object, hint);
+        assert_eq!(
+            done(r.resume(state, Err(object))),
+            BuiltinStep::Throw(object)
+        );
+    }
+    assert_eq!(
+        done(r.binary(BinaryOp::Equal, object, Value::Null)),
+        boolean(false)
+    );
+    assert_eq!(
+        done(r.binary(BinaryOp::Equal, object, object)),
+        boolean(true)
+    );
+    assert_eq!(
+        done(r.binary(BinaryOp::StrictEqual, symbol, object)),
+        boolean(false)
+    );
+    assert_eq!(
+        done(r.binary(BinaryOp::In, object, Value::Null)),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    let step = r.binary(BinaryOp::In, object, object);
+    let state = r.hook(step, object, "string");
+    assert_eq!(done(r.resume(state, Ok(symbol))), boolean(true));
+}
+
+/// Comparisons preserve exact integers beyond 2^53 and reject fractional
+/// string spellings without rounding. Invalid order is false even for <=.
+#[test]
+fn mixed_integers() {
+    let mut r = Realm::new();
+    let big = r.integer("9007199254740993");
+    let near = Value::Number(9_007_199_254_740_992.0);
+    let exact = r.text("9007199254740993");
+    let invalid = r.text("1.0");
+    for (op, left, right, expected) in [
+        (BinaryOp::Greater, big, near, true),
+        (BinaryOp::Less, near, big, true),
+        (BinaryOp::Equal, big, near, false),
+        (BinaryOp::Equal, exact, big, true),
+        (BinaryOp::NotEqual, big, invalid, true),
+        (BinaryOp::GreaterEqual, big, invalid, false),
+        (BinaryOp::LessEqual, invalid, big, false),
+        (BinaryOp::StrictEqual, big, exact, false),
+        (BinaryOp::LessEqual, big, Value::Number(f64::NAN), false),
+    ] {
+        assert_eq!(done(r.binary(op, left, right)), boolean(expected));
+    }
+    assert_eq!(
+        done(r.binary(BinaryOp::Add, big, near)),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    let one = r.integer("1");
+    assert_eq!(
+        done(r.binary(BinaryOp::Subtract, big, one)),
+        BuiltinStep::Return(r.integer("9007199254740992"))
+    );
+}
+
+/// `IsLessThan` applies `StringToBigInt` to the returned primitive. A
+/// fractional spelling is unordered regardless of which hook returned it.
+#[test]
+fn fractional_string_from_callback() {
+    let mut r = Realm::new();
+    let zero = r.integer("0");
+    let fraction = r.text("1.5");
+    let exotic = r.object(WellKnownSymbol::ToPrimitive);
+    let name = r.heap.intern_str(&Local, &mut r.budget, "valueOf").unwrap();
+    let ordinary = r.with_method(PropertyKey::String(name));
+    for object in [ordinary, exotic] {
+        let step = r.binary(BinaryOp::Less, zero, object);
+        let state = if object == exotic {
+            r.hook(step, object, "number")
+        } else {
+            let CallStep::Call {
+                receiver,
+                args,
+                resume,
+                ..
+            } = step
+            else {
+                panic!("expected valueOf")
+            };
+            assert_eq!(receiver, object);
+            assert!(args.as_ref().is_empty());
+            resume
+        };
+        assert_eq!(done(r.resume(state, Ok(fraction))), boolean(false));
+    }
+}
+
+/// Unary operators preserve integer types across callbacks. Custom
+/// instance checks receive their unconverted argument and test truthiness.
+#[test]
+fn unary_and_instance() {
+    let mut r = Realm::new();
+    let object = r.object(WellKnownSymbol::ToPrimitive);
+    let one = r.integer("1");
+    let step = ready(begin_unary(
+        &Local,
+        &mut r.budget,
+        &mut r.heap,
+        &mut r.integers,
+        UnaryOp::BitNot,
+        object,
+    ))
+    .unwrap();
+    let state = r.hook(step, object, "number");
+    assert_eq!(
+        done(r.resume(state, Ok(one))),
+        BuiltinStep::Return(r.integer("-2"))
+    );
+    let handler = r.object(WellKnownSymbol::HasInstance);
+    let CallStep::Call {
+        receiver,
+        args,
+        resume,
+        ..
+    } = r.binary(BinaryOp::InstanceOf, object, handler)
+    else {
+        panic!("expected custom method")
+    };
+    assert_eq!(receiver, handler);
+    assert_eq!(args.as_ref(), &[object]);
+    assert_eq!(done(r.resume(resume, Ok(one))), boolean(true));
+}

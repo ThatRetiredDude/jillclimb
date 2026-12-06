@@ -2,8 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::cmp::Ordering;
-use core::mem::discriminant;
+use core::pin::pin;
 
 use bytecode::{BinaryOp, UnaryOp};
 use call::{BuiltinStep, ErrorKind};
@@ -39,7 +38,7 @@ where
                 Value::Object(id) if heap.kind(id)?.is_callable() => b"function",
                 Value::Object(_) | Value::Null => b"object",
             };
-            Value::String(ascii_string(host, budget, heap, name).await?)
+            Value::String(pin!(ascii_string(host, budget, heap, name)).await?)
         }
         UnaryOp::ToNumeric if matches!(value, Value::BigInt(_)) => value,
         UnaryOp::Plus
@@ -78,26 +77,18 @@ where
             return Ok(TYPE_ERROR);
         };
         if op == BinaryOp::InstanceOf {
-            // TODO(anp) Route @@hasInstance through explicit call frames.
+            // Routed through the resumable operand driver.
             return Err(Fault::Unsupported);
         }
-        let key = to_property_key(host, budget, heap, left).await?;
+        let key = pin!(to_property_key(host, budget, heap, left)).await?;
         let present = heap.lookup(host, budget, object, key)?.is_some();
         return Ok(BuiltinStep::Return(Value::Boolean(present)));
     }
-    if matches!(op, BinaryOp::StrictEqual | BinaryOp::StrictNotEqual) {
-        return Ok(BuiltinStep::Return(operators::binary(op, left, right)?));
+    if let Some(result) = operators::direct_equality(op, left, right) {
+        return Ok(BuiltinStep::Return(Value::Boolean(result)));
     }
     let loose = matches!(op, BinaryOp::Equal | BinaryOp::NotEqual);
-    if loose
-        && (discriminant(&left) == discriminant(&right)
-            || matches!(left, Value::Null | Value::Undefined)
-            || matches!(right, Value::Null | Value::Undefined))
-    {
-        return Ok(BuiltinStep::Return(operators::binary(op, left, right)?));
-    }
-    // TODO(anp) Resume ToPrimitive left-to-right in VM frames. Neither
-    // operand's primitive type can be inferred from an object wrapper.
+    // The resumable operand driver must first apply ToPrimitive.
     if matches!(left, Value::Object(_)) || matches!(right, Value::Object(_)) {
         return Err(Fault::Unsupported);
     }
@@ -112,19 +103,12 @@ where
     if op == BinaryOp::Add
         && (matches!(left, Value::String(_)) || matches!(right, Value::String(_)))
     {
-        return concatenate(host, budget, heap, left, right).await;
+        return pin!(concatenate(host, budget, heap, left, right)).await;
     }
-    let relational = matches!(
-        op,
-        BinaryOp::Less | BinaryOp::LessEqual | BinaryOp::Greater | BinaryOp::GreaterEqual
-    );
+    let relational = operators::relational(op);
     if relational && let (Value::String(a), Value::String(b)) = (left, right) {
         let order = compare_strings(host, budget, heap.string(a)?, heap.string(b)?)?;
-        let result = match order {
-            Ordering::Less => matches!(op, BinaryOp::Less | BinaryOp::LessEqual),
-            Ordering::Equal => matches!(op, BinaryOp::LessEqual | BinaryOp::GreaterEqual),
-            Ordering::Greater => matches!(op, BinaryOp::Greater | BinaryOp::GreaterEqual),
-        };
+        let result = operators::comparison(op, Some(order));
         return Ok(BuiltinStep::Return(Value::Boolean(result)));
     }
     let left_big = matches!(left, Value::BigInt(_));
@@ -133,8 +117,7 @@ where
         if !relational && !loose && left_big != right_big {
             return Ok(TYPE_ERROR);
         }
-        // TODO(anp) Use the instance's BigInt store for exact comparisons
-        // and arithmetic without a lossy Number conversion.
+        // The operand driver owns access to the integer store.
         return Err(Fault::Unsupported);
     }
     let left = to_number(host, budget, heap, left)?.ok_or(Fault::InvalidState)?;
@@ -162,17 +145,15 @@ where
         .len()
         .checked_add(b.units(strings)?.len())
         .ok_or(Fault::Overflow)?;
-    heap.reserve(host, budget, 1, len).await?;
+    pin!(heap.reserve(host, budget, 1, len)).await?;
     let id = heap.create_string(host, budget, len, |strings, mut tail, budget| {
         for text in [&a, &b] {
-            for part in text.units(strings)?.chunks(256) {
-                budget.charge(host, Resource::Fuel, part.len())?;
-                let (dest, rest) = tail
-                    .split_at_mut_checked(part.len())
-                    .ok_or(Fault::Capacity)?;
-                dest.copy_from_slice(part);
-                tail = rest;
-            }
+            let source = text.units(strings)?;
+            let (dest, rest) = tail
+                .split_at_mut_checked(source.len())
+                .ok_or(Fault::Capacity)?;
+            heap::copy(host, budget, source, dest)?;
+            tail = rest;
         }
         if !tail.is_empty() {
             return Err(Fault::InvalidState);
