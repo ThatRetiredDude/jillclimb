@@ -177,3 +177,54 @@ fn round_trip() {
         }
     }
 }
+
+/// A complete year-first date may use an unpadded space-separated clock.
+/// Offsets apply before clipping, and short fractions are decimal seconds.
+#[test]
+fn complete_dates() {
+    for (input, expected) in [
+        ("1970-1-1 0:0", 0),
+        ("1970-1-1 0:0:1.34Z", 1340),
+        ("+001970-01-1 0:1:0.004+0001", 4),
+        ("1970-01-01T00:00:00.2Z", 200),
+        ("1970-01-01T00:00:00.02+00:00", 20),
+        ("1969-12-31 24:0:0.0", 0),
+        ("1969-12-31 16:0-08", 0),
+        ("-271821-4-19 23:59-00:01", -LIMIT),
+        ("+275760-9-13 23:59+2359", LIMIT),
+    ] {
+        assert_eq!(millis(input), Some(expected), "{input}");
+    }
+}
+
+/// The space-delimited form cannot rescue invalid dates, partial offsets,
+/// unpadded T forms, or values outside the clipped instant range.
+#[test]
+fn invalid_complete_dates() {
+    for input in [
+        "1970-1-1",
+        "1970-1-1T00:00",
+        "1970-01-01T0:00",
+        "1970-01-01T00:00-07",
+        "1970-01-01T00:00+0300",
+        "1970-01 0:0",
+        "1970-0-1 0:0",
+        "1970-1-32 0:0",
+        "1970-1-1  0:0",
+        "1970-1-1 0:60",
+        "1970-1-1 24:0:0.01",
+        "1970-1-1 0:0:0.",
+        "1970-1-1 0:0:0.1234",
+        "1970-1-1 0:0+1",
+        "1970-1-1 0:0-012",
+        "1970-1-1 0:0+02:",
+        "1970-1-1 0:0+24:00",
+        "1970-1-1 0:0-0060",
+        "1970-1-1 0:0Z\0",
+        "-000000-1-1 0:0",
+        "-271821-4-19 23:59:59.999",
+        "+275760-9-13 0:0:0.1",
+    ] {
+        assert_eq!(millis(input), None, "{input}");
+    }
+}

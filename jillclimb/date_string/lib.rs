@@ -119,46 +119,41 @@ struct Input<'a>(&'a [u16]);
 
 impl Input<'_> {
     /// ECMA-262 Date Time String Format, including reduced forms and expanded years.
-    fn iso(mut self) -> Option<Time> {
+    /// On complete dates, Date.parse also accepts short decimal fractions and
+    /// a space-separated clock with optional zero padding on month through second.
+    fn year_first(mut self) -> Option<Time> {
         let negative = self.consume("-");
         let expanded = negative || self.consume("+");
         let year = self.year(if expanded { 6 } else { 4 }, negative)?;
+        let spaced = self.0.contains(&u16::from(b' '));
         let mut month = 1;
         let mut day = 1;
+        let mut complete = false;
         if self.consume("-") {
-            month = self.two(12)?;
+            month = self.component(12, spaced)?;
             if self.consume("-") {
-                day = self.two(31)?;
+                day = self.component(31, spaced)?;
+                complete = true;
             }
         }
-        if month == 0 || day == 0 {
+        if month == 0 || day == 0 || (spaced && !complete) {
             return None;
         }
 
         let (mut hour, mut minute, mut second, mut millisecond) = (0, 0, 0, 0);
         let mut offset = 0.0;
-        if self.consume("T") {
-            (hour, minute) = self.clock(24)?;
+        if self.consume(if spaced { " " } else { "T" }) {
+            (hour, minute) = self.clock(24, spaced)?;
             if self.consume(":") {
-                second = self.two(59)?;
+                second = self.component(59, spaced)?;
                 if self.consume(".") {
-                    millisecond = self.number(3)?;
+                    millisecond = self.millisecond(complete)?;
                 }
             }
             if hour == 24 && (minute != 0 || second != 0 || millisecond != 0) {
                 return None;
             }
-            if !self.0.is_empty() && !self.consume("Z") {
-                let positive = self.consume("+");
-                if !positive && !self.consume("-") {
-                    return None;
-                }
-                let (hours, minutes) = self.clock(23)?;
-                offset = f64::from(hours) * 60.0 + f64::from(minutes);
-                if !positive {
-                    offset = -offset;
-                }
-            }
+            offset = self.offset(spaced)?;
         }
         if !self.0.is_empty() {
             return None;
@@ -198,7 +193,7 @@ impl Input<'_> {
         }
         let year = self.year(width, negative)?;
         self.require(" ")?;
-        let (hour, minute) = self.clock(23)?;
+        let (hour, minute) = self.clock(23, false)?;
         self.require(":")?;
         let second = self.two(59)?;
         self.require(if utc { " GMT" } else { " GMT+0000" })?;
@@ -264,14 +259,58 @@ impl Input<'_> {
     }
 
     fn two(&mut self, max: u32) -> Option<u32> {
-        let value = self.number(2)?;
+        self.component(max, false)
+    }
+
+    fn component(&mut self, max: u32, spaced: bool) -> Option<u32> {
+        let value = match self.number(2) {
+            Some(value) => value,
+            None if spaced => self.number(1)?,
+            None => return None,
+        };
         (value <= max).then_some(value)
     }
 
-    fn clock(&mut self, max_hour: u32) -> Option<(u32, u32)> {
-        let hour = self.two(max_hour)?;
+    fn clock(&mut self, max_hour: u32, spaced: bool) -> Option<(u32, u32)> {
+        let hour = self.component(max_hour, spaced)?;
         self.require(":")?;
-        Some((hour, self.two(59)?))
+        Some((hour, self.component(59, spaced)?))
+    }
+
+    fn millisecond(&mut self, complete: bool) -> Option<u32> {
+        if let Some(value) = self.number(3) {
+            return Some(value);
+        }
+        if !complete {
+            return None;
+        }
+        if let Some(value) = self.number(2) {
+            return value.checked_mul(10);
+        }
+        self.number(1)?.checked_mul(100)
+    }
+
+    /// Numeric offsets require HH:MM. Only the space-delimited form
+    /// also accepts HH or HHMM. Offset fields always use two digits.
+    fn offset(&mut self, spaced: bool) -> Option<f64> {
+        if self.0.is_empty() || self.consume("Z") {
+            return Some(0.0);
+        }
+        let positive = self.consume("+");
+        if !positive && !self.consume("-") {
+            return None;
+        }
+        let hours = self.two(23)?;
+        let minutes = if spaced && self.0.is_empty() {
+            0
+        } else {
+            if !self.consume(":") && !spaced {
+                return None;
+            }
+            self.two(59)?
+        };
+        let offset = f64::from(hours) * 60.0 + f64::from(minutes);
+        Some(if positive { offset } else { -offset })
     }
 }
 
@@ -283,7 +322,7 @@ pub fn parse(units: &[u16]) -> Option<Time> {
     }
     let input = Input(units);
     match u8::try_from(*units.first()?).ok()? {
-        b'+' | b'-' | b'0'..=b'9' => input.iso(),
+        b'+' | b'-' | b'0'..=b'9' => input.year_first(),
         _ => input.named(),
     }
 }
