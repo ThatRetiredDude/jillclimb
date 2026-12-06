@@ -1,0 +1,47 @@
+load("//build:rust.bzl", "host_binary", "host_test", "interpreter_library")
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+    deps = [
+        "//jillclimb/gregorian",
+        "//jillclimb/time_zone",
+        "//jillclimb/ucd/cldr_xml",
+    ],
+)
+
+genrule(
+    name = "tables",
+    srcs = [
+        "@cldr//:common/main/en.xml",
+        "@cldr//:common/main/root.xml",
+        "@cldr//:common/supplemental/metaZones.xml",
+    ],
+    outs = ["tables.in"],
+    cmd = "$(location :generate) $(location @cldr//:common/main/en.xml) " +
+          "$(location @cldr//:common/main/root.xml) $(location @cldr//:common/supplemental/metaZones.xml) > $@",
+    tools = [":generate"],
+)
+
+interpreter_library(
+    name = "zone_label",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/date_style",
+        "//jillclimb/time_zone",
+        "//jillclimb/zone_rules",
+    ],
+)
+
+host_test(
+    name = "zone_label_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":zone_label",
+        "//jillclimb/date_style",
+        "//jillclimb/time_zone",
+    ],
+)

@@ -125,6 +125,7 @@ exports_files([
     "common/main/root.xml",
     "common/properties/scriptMetadata.txt",
     "common/supplemental/likelySubtags.xml",
+    "common/supplemental/metaZones.xml",
     "common/supplemental/supplementalData.xml",
     "common/supplemental/supplementalMetadata.xml",
     "common/uca/CollationTest_CLDR_NON_IGNORABLE.txt",
