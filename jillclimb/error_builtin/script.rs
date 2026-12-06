@@ -3,13 +3,17 @@
 #![forbid(unsafe_code)]
 
 use host::{Local, run};
-use jillclimb::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
 
 fn check(source: &str) {
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let realm = Realm::new(&Local, &policy);
-    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    for policy in [policy, Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
 }
 
 /// Calling a native constructor preserves its original prototype and cause
@@ -100,4 +104,141 @@ fn integer_formatting() {
           String(e) === "9007199254740993: 9007199254740993"
     "#,
     );
+}
+
+/// Error construction checks presence before reading the cause again. An
+/// inherited has trap can install an own property or suppress the read.
+#[test]
+fn error_cause_traps() {
+    check(
+        r#"
+        let log = "", count = 0;
+        const reason = {};
+        const options = Object.create(new Proxy({}, {
+            has(target, key) {
+                if (key !== "cause") throw 1;
+                log += "h";
+                if (++count === 3) Object.defineProperty(options, key, { value: undefined });
+                return count > 1;
+            },
+            get(target, key, receiver) {
+                if (key !== "cause" || receiver !== options) throw 2;
+                log += "g";
+                return reason;
+            }
+        }));
+        const message = { toString() { log += "m"; return "text"; } };
+        const list = { [Symbol.iterator]() { log += "i"; return [reason].values(); } };
+        Reflect.has = Reflect.get = function() { throw 3; };
+        const a = new RangeError(message, options);
+        const b = AggregateError(list, message, options);
+        const c = TypeError(undefined, options);
+        const desc = Object.getOwnPropertyDescriptor(c, "cause");
+        log === "mhmhgih" && !Object.hasOwn(a, "cause") &&
+          b.cause === reason && b.errors[0] === reason && b.message === "text" &&
+          desc.value === undefined && desc.configurable && desc.writable && !desc.enumerable
+    "#,
+    );
+}
+
+/// A prototype trap can revoke the new target. Only a non-object result
+/// needs the constructor realm fallback, which must then throw.
+#[test]
+fn revoked_new_target() {
+    check(
+        r#"
+        let calls = 0;
+        const prototype = {};
+        const message = { toString() { ++calls; return "ready"; } };
+        function make(proto) {
+            const pair = Proxy.revocable(function() {}, {
+                get(target, name) {
+                    if (name !== "prototype") throw 1;
+                    pair.revoke();
+                    return proto;
+                }
+            });
+            return Reflect.construct(TypeError, [message], pair.proxy);
+        }
+        const e = make(prototype);
+        let invalid = false;
+        try { make(null); } catch (err) { invalid = err instanceof TypeError; }
+        invalid && calls === 1 && Object.getPrototypeOf(e) === prototype && e.message === "ready"
+    "#,
+    );
+}
+
+/// A proxy has no Error brand. Generic string conversion keeps the
+/// original receiver and preserves exceptions across ordered trap calls.
+#[test]
+fn error_proxy_receiver() {
+    check(
+        r#"
+        let log = "", caught;
+        const reason = {};
+        const pair = Proxy.revocable(new Error(), {
+            get(target, key, receiver) {
+                if (receiver !== pair.proxy) throw 1;
+                if (key === "name") {
+                    log += "n";
+                    return { toString() { log += "t"; return "unchecked"; } };
+                }
+                if (key === "message") { log += "m"; throw reason; }
+                throw 2;
+            }
+        });
+        const brand = Error.isError(pair.proxy);
+        try { Error.prototype.toString.call(pair.proxy); } catch (e) { caught = e; }
+        pair.revoke();
+        !brand && !Error.isError(pair.proxy) && caught === reason && log === "ntm"
+    "#,
+    );
+}
+
+/// Exceptions in either cause phase prevent iterator acquisition.
+#[test]
+fn cause_failures() {
+    check(
+        r#"
+        let failures = 0;
+        const reason = {};
+        const list = { get [Symbol.iterator]() { throw "early"; } };
+        const fail = () => { throw reason; };
+        for (const traps of [{has: fail}, {has: () => true, get: fail}]) {
+            try { new AggregateError(list, "message", new Proxy({}, traps)); }
+            catch (e) { if (e === reason) ++failures; }
+        }
+        failures === 2
+    "#,
+    );
+}
+
+/// Nested cause traps run on guest frames. Exhausting a re-enabled
+/// frame limit bypasses the guest catch even under the permissive policy.
+#[test]
+fn nested_cause_traps() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = r#"
+                let remaining = 48;
+                const opts = new Proxy({}, {
+                    has() { return true; },
+                    get() { return --remaining ? Error("n", opts).cause : "last"; }
+                });
+                try { Error("n", opts).cause === "last"; } catch (e) { false; }
+            "#;
+            check(source);
+            let mut policy = Policy::permissive();
+            policy.set(Resource::Frames, Limit::Finite(32));
+            let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+            let realm = Realm::new(&Local, &policy);
+            assert!(matches!(
+                run(realm.execute(&program)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+            ));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

@@ -4,8 +4,7 @@
 
 use core::pin::pin;
 
-use access::Get;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::Text;
 use error_object::{Aggregate, Details};
 use heap::{Heap, HeapHost, ObjectKind, Strings};
@@ -20,10 +19,11 @@ const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(Error
 pub struct Resume(Next);
 
 impl Resume {
-    fn received(self, call: Call<'_>, value: Value) -> Work {
+    const fn received<E>(self, value: Value) -> Result<Work, Fault<E>> {
         match self.0 {
-            Next::Getter(read) => read.received(call, Some(value)),
-            Next::Convert(then, previous) => Work::Text(value, then, Some(previous)),
+            Next::Prototype(default, flavor) => Ok(Work::Prototype(default, flavor, Some(value))),
+            Next::Property(read) => read.received(value),
+            Next::Convert(then, previous) => Ok(Work::Text(value, then, Some(previous))),
         }
     }
 }
@@ -46,7 +46,8 @@ impl Preparation {
 
 #[derive(Clone, Copy, Debug)]
 enum Next {
-    Getter(Read),
+    Prototype(Intrinsic, Flavor),
+    Property(Read),
     Convert(AfterText, text_primitive::Resume),
 }
 
@@ -57,14 +58,6 @@ struct Constructor {
 }
 
 impl Constructor {
-    fn begin(self, call: Call<'_>) -> Work {
-        if let Some(target) = call.new_target {
-            Work::Read(target, Read::Prototype(self))
-        } else {
-            self.start(call)
-        }
-    }
-
     fn start(self, call: Call<'_>) -> Work {
         let message = match self.flavor {
             Flavor::Native => call.arg(0),
@@ -92,52 +85,53 @@ enum Flavor {
 
 #[derive(Clone, Copy, Debug)]
 enum Read {
-    Prototype(Constructor),
-    Cause(Constructor, Option<Value>),
+    HasCause(ObjectId, Constructor, Option<Value>),
+    Cause(ObjectId, Constructor, Option<Value>),
     Name(ObjectId),
-    Message(Option<Value>),
+    Message(ObjectId, Option<Value>),
 }
 
 impl Read {
-    fn lookup<H>(
+    async fn begin<H>(
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
-        object: ObjectId,
-    ) -> Result<Option<Get>, Fault<H::Error>>
+        heap: &mut Heap<H>,
+    ) -> Result<CallStep<()>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let key: &[u16] = match self {
-            Self::Prototype(_) => &b"prototype".map(u16::from),
-            Self::Cause(..) => &b"cause".map(u16::from),
-            Self::Name(_) => &b"name".map(u16::from),
-            Self::Message(_) => &b"message".map(u16::from),
+        let cause = b"cause".map(u16::from);
+        let (object, name): (ObjectId, &[u16]) = match self {
+            Self::HasCause(id, ..) => {
+                return pin!(proxy_trap::has_named(host, budget, heap, id, &cause)).await;
+            }
+            Self::Cause(id, ..) => (id, &cause),
+            Self::Name(id) => (id, &b"name".map(u16::from)),
+            Self::Message(id, _) => (id, &b"message".map(u16::from)),
         };
-        access::lookup_named(host, budget, heap, object, key)
+        pin!(proxy_trap::read_named(host, budget, heap, object, name)).await
     }
 
-    fn received(self, call: Call<'_>, value: Option<Value>) -> Work {
-        match self {
-            Self::Prototype(mut constructor) => {
-                if let Some(Value::Object(prototype)) = value {
-                    constructor.prototype = prototype;
+    const fn received<E>(self, value: Value) -> Result<Work, Fault<E>> {
+        let next = match self {
+            Self::HasCause(id, constructor, message) => {
+                let Value::Boolean(present) = value else {
+                    return Err(Fault::InvalidState);
+                };
+                if present {
+                    // A has trap can change the options or their prototype.
+                    // Resolve the read again from the original receiver.
+                    Work::Read(Self::Cause(id, constructor, message))
+                } else {
+                    constructor.with_cause(message, None)
                 }
-                constructor.start(call)
             }
-            Self::Cause(constructor, message) => constructor.with_cause(message, value),
-            Self::Name(object) => Work::Text(
-                value.unwrap_or(Value::Undefined),
-                AfterText::Name(object),
-                None,
-            ),
-            Self::Message(name) => Work::Text(
-                value.unwrap_or(Value::Undefined),
-                AfterText::Message(name),
-                None,
-            ),
-        }
+            Self::Cause(_, constructor, message) => constructor.with_cause(message, Some(value)),
+            Self::Name(id) => Work::Text(value, AfterText::Name(id), None),
+            Self::Message(_, name) => Work::Text(value, AfterText::Message(name), None),
+        };
+        Ok(next)
     }
 }
 
@@ -164,19 +158,20 @@ impl AfterText {
                     }
                 };
                 if let Value::Object(options) = options {
-                    Work::Read(options, Read::Cause(constructor, value))
+                    Work::Read(Read::HasCause(options, constructor, value))
                 } else {
                     constructor.with_cause(value, None)
                 }
             }
-            Self::Name(object) => Work::Read(object, Read::Message(value)),
+            Self::Name(object) => Work::Read(Read::Message(object, value)),
             Self::Message(name) => Work::Render(name, value),
         }
     }
 }
 
 enum Work {
-    Read(ObjectId, Read),
+    Prototype(Intrinsic, Flavor, Option<Value>),
+    Read(Read),
     Text(Value, AfterText, Option<text_primitive::Resume>),
     Create(ObjectId, Option<Value>, Details),
     Render(Option<Value>, Option<Value>),
@@ -202,15 +197,12 @@ where
         if method == ErrorMethod::AggregateError {
             return Err(Fault::Unsupported);
         }
-        Constructor {
-            prototype: heap.intrinsic(prototype)?,
-            flavor: if method == ErrorMethod::SuppressedError {
-                Flavor::Suppressed
-            } else {
-                Flavor::Native
-            },
-        }
-        .begin(call)
+        let flavor = if method == ErrorMethod::SuppressedError {
+            Flavor::Suppressed
+        } else {
+            Flavor::Native
+        };
+        Work::Prototype(prototype, flavor, None)
     } else if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     } else if method == ErrorMethod::IsError {
@@ -224,7 +216,7 @@ where
         let Value::Object(object) = call.receiver else {
             return Ok(TYPE_ERROR);
         };
-        Work::Read(object, Read::Name(object))
+        Work::Read(Read::Name(object))
     } else {
         return Err(Fault::InvalidState);
     };
@@ -247,7 +239,7 @@ where
         Ok(value) => value,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
     };
-    let work = resume.received(call, value);
+    let work = resume.received(value)?;
     pin!(advance(host, budget, heap, call, work)).await?.step()
 }
 
@@ -265,13 +257,9 @@ where
 {
     budget.charge(host, Resource::Fuel, 1)?;
     let work = if let Some((resume, value)) = previous {
-        resume.received(call, value)
+        resume.received(value)?
     } else {
-        Constructor {
-            prototype: heap.intrinsic(Intrinsic::AggregateErrorPrototype)?,
-            flavor: Flavor::Aggregate,
-        }
-        .begin(call)
+        Work::Prototype(Intrinsic::AggregateErrorPrototype, Flavor::Aggregate, None)
     };
     pin!(advance(host, budget, heap, call, work)).await
 }
@@ -289,20 +277,42 @@ where
     let step = loop {
         budget.charge(host, Resource::Fuel, 1)?;
         work = match work {
-            Work::Read(object, read) => {
-                let value = match read.lookup(host, budget, heap, object)? {
-                    Some(Get::Getter(callee)) => {
-                        break CallStep::Call {
-                            callee,
-                            receiver: Value::Object(object),
-                            args: Arguments::None,
-                            resume: Resume(Next::Getter(read)),
-                        };
+            Work::Prototype(default, flavor, previous) => {
+                let prototype = match (call.new_target, previous) {
+                    (Some(target), None) => {
+                        match pin!(constructor_prototype::begin(
+                            host, budget, heap, target, default
+                        ))
+                        .await?
+                        {
+                            constructor_prototype::Step::Ready(id) => id,
+                            constructor_prototype::Step::Invoke(step) => {
+                                break step
+                                    .map_resume(|()| Resume(Next::Prototype(default, flavor)));
+                            }
+                        }
                     }
-                    Some(Get::Value(value)) => Some(value),
-                    None => None,
+                    (Some(target), Some(value)) => {
+                        let Some(id) = constructor_prototype::finish(
+                            host, budget, heap, target, value, default,
+                        )?
+                        else {
+                            break TYPE_ERROR;
+                        };
+                        id
+                    }
+                    // Without new, the active built-in has an immutable prototype.
+                    (None, None) => heap.intrinsic(default)?,
+                    (None, Some(_)) => return Err(Fault::InvalidState),
                 };
-                read.received(call, value)
+                Constructor { prototype, flavor }.start(call)
+            }
+            Work::Read(read) => {
+                let step = pin!(read.begin(host, budget, heap)).await?;
+                let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                    break step.map_resume(|()| Resume(Next::Property(read)));
+                };
+                read.received(value)?
             }
             // An initially absent value selects a default. A conversion
             // method that returns undefined instead spells "undefined".
