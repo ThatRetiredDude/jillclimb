@@ -5,6 +5,7 @@ load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "rust_common", "rustfmt_aspect", "rustfmt_test")
+load("//build/toolchains:coverage.bzl", "coverage_flags")
 
 _Interpreter = provider(doc = "A library built by interpreter_library.")
 
@@ -62,13 +63,27 @@ def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
         cmd = "$(location //build:check_layout.sh) %s $(location %s) && cp $(location %s) $@" % (profile, src, flags),
         tags = ["manual"],
     )
+    if profile == "interpreter":
+        compile_data = compile_data + select({
+            "//build:source_coverage": ["//build/toolchains:profiler_metadata"],
+            "//conditions:default": [],
+        })
+    instrumentation = select({
+        "//build:source_coverage": coverage_flags("$(BINDIR)", profile == "interpreter"),
+        "//conditions:default": [],
+    })
+    if rule_fn != rust_library:
+        instrumentation = instrumentation + select({
+            "//build:source_coverage_linux": ["-Clink-arg=-Wl,--build-id=sha1"],
+            "//conditions:default": [],
+        })
     rule_fn(
         name = name,
         srcs = [src],
         crate_root = src,
         edition = "2024",
         compile_data = compile_data + [":" + layout],
-        rustc_flags = ["@$(location :%s)" % layout],
+        rustc_flags = ["@$(location :%s)" % layout] + instrumentation,
         clippy_config = "//build:" + profile + "/clippy.toml",
         **kwargs
     )

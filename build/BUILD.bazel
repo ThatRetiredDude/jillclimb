@@ -27,6 +27,17 @@ config_setting(
     values = {"platform_suffix": "hermetic"},
 )
 
+config_setting(
+    name = "source_coverage",
+    values = {"features": "jillclimb_source_coverage"},
+)
+
+config_setting(
+    name = "source_coverage_linux",
+    constraint_values = ["@platforms//os:linux"],
+    values = {"features": "jillclimb_source_coverage"},
+)
+
 host_test(
     name = "sandbox_test",
     size = "small",
