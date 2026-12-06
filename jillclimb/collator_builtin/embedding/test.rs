@@ -82,13 +82,11 @@ fn supported_collations() {
         const first = Intl.supportedValuesOf(key);
         first[0] = null;
         const orders = Intl.supportedValuesOf('collation');
-        count === 1 && first !== orders && orders.length === 4 &&
-            orders[0] === 'emoji' && orders[1] === 'eor' && orders[2] === 'phonebk' &&
-            orders[3] === 'trad' &&
-            Intl.Collator('en', { collation: orders[0] }).resolvedOptions().collation === orders[0] &&
-            Intl.Collator('en', { collation: orders[1] }).resolvedOptions().collation === orders[1] &&
-            Intl.Collator('de', { collation: orders[2] }).resolvedOptions().collation === orders[2] &&
-            Intl.Collator('es', { collation: orders[3] }).resolvedOptions().collation === orders[3];
+        const locales = ['si', 'en', 'en', 'de', 'ln', 'es'];
+        count === 1 && first !== orders && orders.length === locales.length &&
+            orders.join() === 'dict,emoji,eor,phonebk,phonetic,trad' &&
+            orders.every((collation, index) =>
+                Intl.Collator(locales[index], {collation}).resolvedOptions().collation === collation);
     ";
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
@@ -127,6 +125,45 @@ fn latin_collators() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Contractions, expansions and script ordering follow the selected
+/// specialization. Both languages inherit search without local overrides.
+#[test]
+fn lingala_and_sinhala() {
+    let source = r"
+        const ln = 'ln-u-co-phonetic';
+        const si = 'si-u-co-dict';
+        const phonetic = Intl.Collator(ln, {collation:'dict', sensitivity:'base'});
+        const dict = Intl.Collator('si-LK', {collation:'DICT'});
+        const search = Intl.Collator(si, {usage:'search'});
+        Intl.Collator.supportedLocalesOf(['LN-cd','si-LK',ln,si,'ln-CD']).join() ===
+            'ln-CD,si-LK,ln-u-co-phonetic,si-u-co-dict' &&
+            new Intl.Locale('ln').getCollations().join() === 'emoji,eor,phonetic' &&
+            new Intl.Locale('si').getCollations().join() === 'dict,emoji,eor' &&
+            phonetic.resolvedOptions().locale === ln &&
+            phonetic.compare('ngb','ngz') > 0 && phonetic.compare('NGb','ngz') < 0 &&
+            phonetic.compare('ngb','NgB') === 0 && 'ngb'.localeCompare('ngz','ln') < 0 &&
+            'ngb\u0323'.localeCompare('ngḅ',ln) === 0 &&
+            'ɔ'.localeCompare('o','ln',{sensitivity:'base'}) === 0 &&
+            'ɔ'.localeCompare('o',ln,{usage:'search',sensitivity:'base'}) > 0 &&
+            dict.resolvedOptions().locale === 'si' && dict.resolvedOptions().collation === 'dict' &&
+            dict.compare('ඥ','ඣ') < 0 && 'ඥ'.localeCompare('ඣ','si') > 0 &&
+            dict.compare('ඥ','ජ්ඤ') > 0 && 'ඥ'.localeCompare('ජ්ඤ',si,{sensitivity:'base'}) === 0 &&
+            dict.compare('අ','क') < 0 && dict.compare('क','a') < 0 &&
+            search.resolvedOptions().locale === 'si' && search.compare('क','a') > 0;
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
     }
 }
 
@@ -411,6 +448,9 @@ fn restored_comparator() {
             var sv = Intl.Collator('sv', {collation:'trad', sensitivity:'base'});
             var ja = Intl.Collator('ja');
             var japanese = ja.compare;
+            var ln = Intl.Collator('ln-u-co-phonetic-kf-upper-kn-false');
+            var si = Intl.Collator('si', {collation:'dict', sensitivity:'base'});
+            var sinhala = si.compare;
         ",
         CompileOptions::default(),
         &policy,
@@ -429,6 +469,10 @@ fn restored_comparator() {
                 sv.resolvedOptions().collation === 'trad' && sv.compare('w','v') === 0 &&
                 ja.resolvedOptions().locale === 'ja' && japanese === ja.compare &&
                 japanese('がゝ', 'ガヽ') === 0 && japanese('亜','一') < 0 &&
+                ln.resolvedOptions().locale === 'ln-u-co-phonetic-kf-upper-kn-false' &&
+                ln.compare('kp','kz') > 0 && ln.compare('KP','kp') < 0 &&
+                si.resolvedOptions().collation === 'dict' && sinhala === si.compare &&
+                sinhala('ඥ','ජ්ඤ') === 0 && sinhala('ක','a') < 0 &&
                 cmp('🏳️‍🌈', '🏳‍🌈') === 0 &&
                 cmp('Z', 'z') < 0 && cmp('!2', '10') < 0 && cmp('!2', '2') === 0;
         ",

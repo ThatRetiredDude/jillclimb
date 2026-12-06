@@ -591,10 +591,56 @@ fn numbers() {
     check(Settings::default(), "\u{20c4}", "1", Ordering::Less);
 }
 
+/// Sinhala special groups precede its reordered scripts. Search and the
+/// inherited root sort specializations leave those scripts in root order.
+#[test]
+fn sinhala_scripts() {
+    let si = Locale::Sinhala;
+    for order in [
+        Order::sort(si),
+        Order::new(si, Usage::SortBy(Collation::Dictionary)).unwrap(),
+    ] {
+        let settings = Settings {
+            order,
+            numeric: true,
+            ..Settings::default()
+        };
+        let sequence = [
+            "€", "2", "10", "අ", "ඖ", "ං", "ඃ", "ක", "ॐ", "ক", "ਕ", "ક", "କ", "க", "క", "ಕ", "ക",
+            "a", "ꯀ",
+        ];
+        for (&a, &b) in sequence.iter().zip(&sequence[1..]) {
+            check(settings, a, b, Ordering::Less);
+        }
+        check(settings, "෨", "02", Ordering::Equal);
+        check(settings, "කෝ", "කෝ", Ordering::Equal);
+    }
+    for order in [
+        Order::search(si),
+        Order::new(si, Usage::Locale(Collation::Emoji)).unwrap(),
+        Order::new(si, Usage::Locale(Collation::Eor)).unwrap(),
+    ] {
+        let settings = Settings {
+            order,
+            ..Settings::default()
+        };
+        check(settings, "අ", "a", Ordering::Greater);
+        check(settings, "अ", "අ", Ordering::Less);
+    }
+}
+
 /// Each visit to either input can be interrupted. Insufficient scratch
 /// aborts the comparison before returning any ordering.
 #[test]
 fn cancellation_and_capacity() {
+    interrupted(
+        Order::new(Locale::Lingala, Usage::Locale(Collation::Phonetic)).unwrap(),
+        "ngḅ-NgBɔ",
+    );
+    interrupted(
+        Order::new(Locale::Sinhala, Usage::SortBy(Collation::Dictionary)).unwrap(),
+        "ඥජ්ඤ෨aक",
+    );
     let emoji = Order::new(Locale::English, Usage::SortBy(Collation::Emoji)).unwrap();
     interrupted(emoji, "и\u{327}\u{306}0٢𝟛-ß각🏳️‍🌈🏳\u{fe0f}\u{200d}");
     interrupted(

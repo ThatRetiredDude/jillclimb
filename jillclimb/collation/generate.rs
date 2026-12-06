@@ -531,10 +531,28 @@ fn main() {
     let turkish = table.tailor(rules(&xml["tr"], "\"standard\""));
     let (japanese, jis) = table.japanese(&xml["ja"]);
     fs::write(directory.join("jis.bin"), jis).unwrap();
-    // FractionalUCA's first Greek, Kana and Bopomofo primaries delimit
-    // the Latin and Kana script groups used in Japanese standard order.
-    let groups = [0x391, 0x3041, 0x3105].map(|cp| table.entries[&[cp][..]][0].primary);
-    assert_eq!(groups, [Rank(0x2865, 0), Rank(0x49b0, 0), Rank(0x4b04, 0)]);
+    let lingala = table.tailor(rules(&xml["ln"], "\"standard\""));
+    let phonetic = table.tailor(rules(&xml["ln"], "\"phonetic\""));
+    let sinhala = |kind| {
+        let local = rules(&xml["si"], kind)
+            .trim_start()
+            .strip_prefix("[normalization on]")
+            .unwrap()
+            .trim_start()
+            .strip_prefix("[reorder Sinh Deva Beng Guru Gujr Orya Taml Telu Knda Mlym]")
+            .unwrap();
+        table.tailor(local)
+    };
+    let dictionary = sinhala("\"dictionary\"");
+    let sinhala = sinhala("\"standard\"");
+    // First primaries after FractionalUCA script boundaries. Deva through
+    // Mlym form one contiguous group in the requested Sinhala order.
+    let groups = [0x391, 0x3041, 0x3105, 0x61, 0x950, 0xd85, 0xabc0]
+        .map(|cp| table.entries[&[cp][..]][0].primary);
+    assert_eq!(
+        groups,
+        [0x2865, 0x49b0, 0x4b04, 0x2485, 0x2f49, 0x31c4, 0x3212].map(|p| Rank(p, 0))
+    );
     // These imports have disjoint first-point trees. Search can consult
     // them in precedence order without copying either one.
     for (language, delta, local) in [
@@ -589,6 +607,10 @@ fn main() {
         (Tailoring::TRADITIONAL_SWEDISH, traditional_sv),
         (Tailoring::TURKISH, turkish),
         (Tailoring::JAPANESE, japanese),
+        (Tailoring::LINGALA, lingala),
+        (Tailoring::PHONETIC, phonetic),
+        (Tailoring::SINHALA, sinhala),
+        (Tailoring::DICTIONARY, dictionary),
     ];
     let mut roots = BTreeSet::new();
     for (root, table) in tables {

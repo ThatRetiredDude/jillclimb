@@ -1831,6 +1831,13 @@ fn localized_collator() {
     let mut locale = String::new();
     options.write_locale(&mut locale).unwrap();
     assert_eq!(locale, "de-u-co-phonebk-kf-upper-kn-false");
+    assert!(locale.len() <= Options::LOCALE_WIDTH);
+    let mut longest = options;
+    longest.settings.order =
+        Order::new(Locale::Lingala, Usage::Locale(Collation::Phonetic)).unwrap();
+    locale.clear();
+    longest.write_locale(&mut locale).unwrap();
+    assert_eq!(locale, "ln-u-co-phonetic-kf-upper-kn-false");
     assert_eq!(locale.len(), Options::LOCALE_WIDTH);
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Provider::default();
@@ -1850,6 +1857,10 @@ fn localized_collator() {
         for (offset, token) in [
             (2, 7),
             (2, 0x89),
+            (2, 0x8a),
+            (2, 0x8b),
+            (2, 0x8c),
+            (2, 0x8d),
             (2, 0xff),
             (3, 0),
             (3, 2),

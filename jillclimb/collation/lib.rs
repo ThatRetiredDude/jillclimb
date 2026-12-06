@@ -5,9 +5,7 @@
 
 use core::cmp::Ordering;
 
-use collator_style::{
-    CaseFirst, Collation, Locale, Order, Sensitivity, Settings, Tailoring, Usage,
-};
+use collator_style::{CaseFirst, Order, Sensitivity, Settings, Tailoring, Usage};
 use normalize::{Form, combining_class};
 use policy::Fault;
 use utf16::CodePoint;
@@ -17,12 +15,16 @@ const ELEMENTS: &[[u8; 6]] = include_bytes!("elements.bin").as_chunks::<6>().0;
 const JIS: &[[u8; 4]] = include_bytes!("jis.bin").as_chunks::<4>().0;
 const JIS_LEAD: u16 = 0xfb3f;
 const ANCHORS: Anchors = {
-    let [a, b, c, d, e, f, g, h, common] = *include_bytes!("anchors.bin");
+    let [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, common] = *include_bytes!("anchors.bin");
     Anchors {
         numeric: u16::from_le_bytes([a, b]),
         greek: u16::from_le_bytes([c, d]),
         kana: u16::from_le_bytes([e, f]),
         bopomofo: u16::from_le_bytes([g, h]),
+        latin: u16::from_le_bytes([i, j]),
+        devanagari: u16::from_le_bytes([k, l]),
+        sinhala: u16::from_le_bytes([m, n]),
+        meetei: u16::from_le_bytes([o, p]),
         common,
     }
 };
@@ -32,6 +34,10 @@ struct Anchors {
     greek: u16,
     kana: u16,
     bopomofo: u16,
+    latin: u16,
+    devanagari: u16,
+    sinhala: u16,
+    meetei: u16,
     common: u8,
 }
 
@@ -56,7 +62,11 @@ impl<'a> Weights<'a> {
         level: Level,
         step: &mut impl FnMut() -> Result<(), Fault<E>>,
     ) -> Result<Option<Weight>, Fault<E>> {
-        let reorder = level == Level::Primary && settings.order == Order::sort(Locale::Japanese);
+        let reorder = if level == Level::Primary {
+            settings.order.tailoring()
+        } else {
+            None
+        };
         loop {
             step()?;
             match self.pending {
@@ -75,21 +85,22 @@ impl<'a> Weights<'a> {
                             level.weight(settings.case_first, primary, secondary, tertiary, flags);
                         if value != 0 {
                             // A continuation belongs to the preceding wide primary.
-                            return Ok(Some(Weight::new(value, reorder && tertiary != 0)));
+                            let group = if tertiary == 0 { None } else { reorder };
+                            return Ok(Some(Weight::new(value, group)));
                         }
                     }
                     continue;
                 }
                 Pending::Trail(primary) => {
                     self.pending = Pending::Elements(&[]);
-                    return Ok(Some(Weight::new(primary, false)));
+                    return Ok(Some(Weight::new(primary, None)));
                 }
                 Pending::Digits(units) => {
                     if let Some(point) = CodePoint::at(units, 0) {
                         let digit = Node::digit(point).ok_or(Fault::InvalidState)?;
                         self.pending =
                             Pending::Digits(units.get(point.width()..).ok_or(Fault::InvalidState)?);
-                        return Ok(Some(Weight::new(u16::from(digit), false)));
+                        return Ok(Some(Weight::new(u16::from(digit), None)));
                     }
                 }
                 Pending::Elements([]) => {}
@@ -104,7 +115,9 @@ impl<'a> Weights<'a> {
             }
             self.units = self.units.get(point.width()..).ok_or(Fault::InvalidState)?;
             let Some(mut node) = node else {
-                let (primary, trail) = if reorder && let Some(rank) = jis(point) {
+                let (primary, trail) = if reorder == Some(Tailoring::JAPANESE)
+                    && let Some(rank) = jis(point)
+                {
                     (JIS_LEAD, rank)
                 } else {
                     implicit(point).ok_or(Fault::Overflow)?
@@ -158,7 +171,7 @@ impl<'a> Weights<'a> {
             return Ok(Weight(0, ANCHORS.numeric, Some(length)));
         }
         let value = level.weight(case, ANCHORS.numeric, 0x20, ANCHORS.common, 0);
-        Ok(Weight::new(value, false))
+        Ok(Weight::new(value, None))
     }
 }
 
@@ -166,14 +179,27 @@ impl<'a> Weights<'a> {
 struct Weight(u8, u16, Option<usize>);
 
 impl Weight {
-    fn new(value: u16, reorder: bool) -> Self {
-        // CLDR [reorder Latn Kana Hani] leaves special groups before
-        // Latin. Order within each group is inherited from the root.
-        let group = if !reorder || value < ANCHORS.greek {
+    fn new(value: u16, reorder: Option<Tailoring>) -> Self {
+        // Only complete primary weights change script group. Preserve the
+        // special groups and the relative order inside each selected range.
+        let (before, first, second) = match reorder {
+            Some(Tailoring::JAPANESE) => (
+                ANCHORS.greek,
+                ANCHORS.kana..ANCHORS.bopomofo,
+                JIS_LEAD..0xfbc0,
+            ),
+            Some(Tailoring::SINHALA | Tailoring::DICTIONARY) => (
+                ANCHORS.latin,
+                ANCHORS.sinhala..ANCHORS.meetei,
+                ANCHORS.devanagari..ANCHORS.sinhala,
+            ),
+            _ => return Self(0, value, None),
+        };
+        let group = if value < before {
             0
-        } else if (ANCHORS.kana..ANCHORS.bopomofo).contains(&value) {
+        } else if first.contains(&value) {
             1
-        } else if (JIS_LEAD..0xfbc0).contains(&value) {
+        } else if second.contains(&value) {
             2
         } else {
             3
@@ -236,27 +262,7 @@ struct Node {
 impl Node {
     fn first(point: CodePoint, order: Order) -> Option<Self> {
         let search = order.usage() == Usage::Search;
-        let selected = match order.usage() {
-            Usage::Sort | Usage::Search => match order.locale() {
-                Locale::German => search.then_some(Tailoring::PHONEBOOK),
-                Locale::Thai => (!search).then_some(Tailoring::THAI),
-                Locale::Spanish => Some(Tailoring::SPANISH),
-                Locale::Swedish => Some(Tailoring::SWEDISH),
-                Locale::Turkish => Some(Tailoring::TURKISH),
-                Locale::Japanese => (!search).then_some(Tailoring::JAPANESE),
-                Locale::English | Locale::French | Locale::Italian => None,
-            },
-            Usage::SortBy(ordering) | Usage::Locale(ordering) => Some(match ordering {
-                Collation::Emoji => Tailoring::EMOJI,
-                Collation::Eor => Tailoring::EOR,
-                Collation::Phonebook => Tailoring::PHONEBOOK,
-                Collation::Traditional if order.locale() == Locale::Spanish => {
-                    Tailoring::TRADITIONAL_SPANISH
-                }
-                Collation::Traditional => Tailoring::TRADITIONAL_SWEDISH,
-            }),
-        };
-        if let Some(table) = selected
+        if let Some(table) = order.tailoring()
             && let Some(node) = Self::get(table.root(), point)
         {
             return Some(node);

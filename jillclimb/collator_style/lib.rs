@@ -31,14 +31,55 @@ macro_rules! choices {
     };
 }
 
+// Keep the canonical inventory sorted while preserving the two existing
+// snapshot tags for each specialization (explicit option, then keyword).
+macro_rules! collations {
+    ($($sort:literal $keyword:literal $variant:ident $text:literal;)+) => {
+        impl Collation {
+            const NAMES: &[&str] = &[$($text,)+];
+            const ALL: &[Self] = &[$(Self::$variant,)+];
+
+            pub const fn name(self) -> &'static str {
+                match self { $(Self::$variant => $text,)+ }
+            }
+        }
+
+        impl Usage {
+            pub const fn tag(self) -> u8 {
+                match self {
+                    Self::Sort => 0,
+                    Self::Search => 1,
+                    $(Self::SortBy(Collation::$variant) => $sort,
+                      Self::Locale(Collation::$variant) => $keyword,)+
+                }
+            }
+
+            pub const fn from_tag(tag: u8) -> Option<Self> {
+                match tag {
+                    0 => Some(Self::Sort),
+                    1 => Some(Self::Search),
+                    $($sort => Some(Self::SortBy(Collation::$variant)),
+                      $keyword => Some(Self::Locale(Collation::$variant)),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
 /// Canonical sort specializations in lexicographic order.
-pub const COLLATIONS: &[&str] = &[
+pub const COLLATIONS: &[&str] = Collation::NAMES;
+const ROOT_COLLATIONS: &[&str] = &[Collation::Emoji.name(), Collation::Eor.name()];
+const DICTIONARY: &[&str] = &[
+    Collation::Dictionary.name(),
     Collation::Emoji.name(),
     Collation::Eor.name(),
-    Collation::Phonebook.name(),
-    Collation::Traditional.name(),
 ];
-const ROOT_COLLATIONS: &[&str] = &[Collation::Emoji.name(), Collation::Eor.name()];
+const PHONETIC: &[&str] = &[
+    Collation::Emoji.name(),
+    Collation::Eor.name(),
+    Collation::Phonetic.name(),
+];
 const PHONEBOOK: &[&str] = &[
     Collation::Emoji.name(),
     Collation::Eor.name(),
@@ -61,7 +102,7 @@ pub struct Options {
 }
 
 impl Options {
-    pub const LOCALE_WIDTH: usize = "de-u-co-phonebk-kf-upper-kn-false".len();
+    pub const LOCALE_WIDTH: usize = "ln-u-co-phonetic-kf-upper-kn-false".len();
 
     pub fn write_locale(self, output: &mut impl Write) -> fmt::Result {
         output.write_str(self.settings.order.locale.name())?;
@@ -127,6 +168,35 @@ impl Order {
         Some(Self { locale, usage })
     }
 
+    /// Local rules precede any inherited root search and default mappings.
+    pub fn tailoring(self) -> Option<Tailoring> {
+        let search = self.usage == Usage::Search;
+        match self.usage {
+            Usage::Sort | Usage::Search => match self.locale {
+                Locale::German => search.then_some(Tailoring::PHONEBOOK),
+                Locale::Thai => (!search).then_some(Tailoring::THAI),
+                Locale::Spanish => Some(Tailoring::SPANISH),
+                Locale::Swedish => Some(Tailoring::SWEDISH),
+                Locale::Turkish => Some(Tailoring::TURKISH),
+                Locale::Japanese => (!search).then_some(Tailoring::JAPANESE),
+                Locale::Lingala => (!search).then_some(Tailoring::LINGALA),
+                Locale::Sinhala => (!search).then_some(Tailoring::SINHALA),
+                Locale::English | Locale::French | Locale::Italian => None,
+            },
+            Usage::SortBy(ordering) | Usage::Locale(ordering) => Some(match ordering {
+                Collation::Emoji => Tailoring::EMOJI,
+                Collation::Eor => Tailoring::EOR,
+                Collation::Phonetic => Tailoring::PHONETIC,
+                Collation::Dictionary => Tailoring::DICTIONARY,
+                Collation::Phonebook => Tailoring::PHONEBOOK,
+                Collation::Traditional if self.locale == Locale::Spanish => {
+                    Tailoring::TRADITIONAL_SPANISH
+                }
+                Collation::Traditional => Tailoring::TRADITIONAL_SWEDISH,
+            }),
+        }
+    }
+
     pub const fn locale(self) -> Locale {
         self.locale
     }
@@ -148,6 +218,8 @@ pub enum Locale {
     Swedish,
     Turkish,
     Japanese,
+    Lingala,
+    Sinhala,
 }
 
 impl Locale {
@@ -160,6 +232,8 @@ impl Locale {
             | Self::Turkish
             | Self::Japanese => ROOT_COLLATIONS,
             Self::German => PHONEBOOK,
+            Self::Lingala => PHONETIC,
+            Self::Sinhala => DICTIONARY,
             Self::Spanish | Self::Swedish => TRADITIONAL,
         }
     }
@@ -175,6 +249,8 @@ choices!(Locale {
     6 Swedish "sv";
     7 Turkish "tr";
     8 Japanese "ja";
+    9 Lingala "ln";
+    10 Sinhala "si";
 });
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -202,37 +278,6 @@ impl Usage {
             Self::SortBy(order) | Self::Locale(order) => order.name(),
         }
     }
-
-    pub const fn tag(self) -> u8 {
-        match self {
-            Self::Sort => 0,
-            Self::Search => 1,
-            Self::SortBy(Collation::Emoji) => 2,
-            Self::SortBy(Collation::Eor) => 3,
-            Self::Locale(Collation::Emoji) => 4,
-            Self::Locale(Collation::Eor) => 5,
-            Self::SortBy(Collation::Phonebook) => 6,
-            Self::Locale(Collation::Phonebook) => 7,
-            Self::SortBy(Collation::Traditional) => 8,
-            Self::Locale(Collation::Traditional) => 9,
-        }
-    }
-
-    pub const fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            0 => Some(Self::Sort),
-            1 => Some(Self::Search),
-            2 => Some(Self::SortBy(Collation::Emoji)),
-            3 => Some(Self::SortBy(Collation::Eor)),
-            4 => Some(Self::Locale(Collation::Emoji)),
-            5 => Some(Self::Locale(Collation::Eor)),
-            6 => Some(Self::SortBy(Collation::Phonebook)),
-            7 => Some(Self::Locale(Collation::Phonebook)),
-            8 => Some(Self::SortBy(Collation::Traditional)),
-            9 => Some(Self::Locale(Collation::Traditional)),
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -241,21 +286,23 @@ pub enum Collation {
     Eor,
     Phonebook,
     Traditional,
+    Phonetic,
+    Dictionary,
+}
+
+collations! {
+    12 13 Dictionary "dict";
+    2 4 Emoji "emoji";
+    3 5 Eor "eor";
+    6 7 Phonebook "phonebk";
+    10 11 Phonetic "phonetic";
+    8 9 Traditional "trad";
 }
 
 impl Collation {
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Emoji => "emoji",
-            Self::Eor => "eor",
-            Self::Phonebook => "phonebk",
-            Self::Traditional => "trad",
-        }
-    }
-
     pub fn parse(units: &[u16]) -> Option<Self> {
         // CanonicalizeUValue lowercases ASCII before matching.
-        for order in [Self::Emoji, Self::Eor, Self::Phonebook, Self::Traditional] {
+        for &order in Self::ALL {
             let lower = units.iter().map(|&unit| {
                 if (0x41..=0x5a).contains(&unit) {
                     unit | 0x20
@@ -289,6 +336,10 @@ impl Tailoring {
     pub const TRADITIONAL_SWEDISH: Self = Self(u16::MAX - 9);
     pub const TURKISH: Self = Self(u16::MAX - 10);
     pub const JAPANESE: Self = Self(u16::MAX - 11);
+    pub const LINGALA: Self = Self(u16::MAX - 12);
+    pub const PHONETIC: Self = Self(u16::MAX - 13);
+    pub const SINHALA: Self = Self(u16::MAX - 14);
+    pub const DICTIONARY: Self = Self(u16::MAX - 15);
 
     pub const fn root(self) -> u16 {
         self.0
