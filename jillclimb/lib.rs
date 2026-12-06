@@ -14,7 +14,9 @@ pub use buffers::{BufferHost, BufferSlot};
 pub use builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
 pub use bytecode;
 pub use bytecode::{CodeHost, CompileOptions, Goal, Program, VerificationSlot};
-pub use cache::{CacheError, CacheHeader, CacheReader, CacheRecord, export_cache, import_cache};
+pub use cache::{
+    CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, export_cache, import_cache,
+};
 pub use call::ErrorKind;
 pub use collection::{CollectionHost, CollectionSlot};
 pub use cursor::Cursor;

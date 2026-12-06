@@ -241,7 +241,21 @@ fn storage_failures() {
                 } else {
                     Fault::Capacity
                 };
-                assert_eq!(result.err(), Some(CacheError::Fault(expected)));
+                let error = result.err().unwrap();
+                let fault = error.source().unwrap();
+                assert_eq!(fault.downcast_ref(), Some(&expected));
+                if action == Action::Refuse {
+                    assert!(
+                        !error
+                            .to_string()
+                            .contains(&Injected::Host(kind).to_string())
+                    );
+                    assert_eq!(
+                        fault.source().unwrap().downcast_ref(),
+                        Some(&Injected::Host(kind))
+                    );
+                }
+                assert_eq!(error, CacheError::Fault(expected));
                 host.check_cleanup(&budget);
                 let charged = budget.used(Resource::ImportBytes);
                 retry(&host, &mut budget, &original);
@@ -355,6 +369,7 @@ fn interrupted_reader() {
                 } else {
                     let cause = error.source().unwrap().downcast_ref::<Injected>();
                     assert_eq!(cause, Some(&Injected::Codec(stop)));
+                    assert_eq!(error.to_string(), "cache codec failed");
                     retry(&host, &mut budget, &original);
                 }
             }

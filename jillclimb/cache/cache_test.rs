@@ -4,6 +4,7 @@
 use std::cell::RefCell;
 use std::collections::TryReserveError;
 use std::convert::Infallible;
+use std::error::Error;
 use std::slice::Iter;
 
 use cache::import_with_budget;
@@ -13,9 +14,9 @@ use jillclimb::bytecode::{
     Register, Sections, Target, Text,
 };
 use jillclimb::{
-    Budget, CacheError, CacheHeader, CacheReader, CacheRecord, Capability, CompileOptions,
-    ExecutionError, ExtensionHost, Fault, Goal, Host, Limit, Policy, Realm, Resource, Value,
-    compile, export_cache, import_cache,
+    Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, Capability,
+    CompileOptions, ExecutionError, ExtensionHost, Fault, Goal, Host, Limit, Policy, Realm,
+    Resource, Value, compile, export_cache, import_cache,
 };
 
 const RETURN: CacheRecord<'static> =
@@ -325,25 +326,78 @@ fn eval_is_private() {
     }
 }
 
-/// Missing, extra, misordered and nonprogressing records cannot construct
-/// a program. The verifier also checks unreachable instructions.
+/// The record reader reports how framing failed and releases any partial program.
 #[test]
 fn malformed() {
+    use CacheRecordError::{EmptySource, Layout, Order, Trailing, Truncated};
+
     let h = CacheRecord::Header(header("1"));
     let source = CacheRecord::Source(b"1");
-    for records in [
-        &[][..],
-        &[source],
-        &[h],
-        &[h, RETURN],
-        &[h, source],
-        &[h, source, h],
-        &[h, CacheRecord::Source(b""), source, RETURN],
-        &[h, source, RETURN, RETURN],
-        &[h, source, CacheRecord::Unit(0), RETURN],
+    let mut invalid = header("1");
+    invalid.layout.instructions = 0;
+    for (records, cause) in [
+        (&[][..], Truncated),
+        (&[source], Order),
+        (&[CacheRecord::Header(invalid)], Layout),
+        (&[h], Truncated),
+        (&[h, RETURN], Order),
+        (&[h, source], Truncated),
+        (&[h, source, h], Order),
+        (&[h, CacheRecord::Source(b""), source, RETURN], EmptySource),
+        (&[h, source, RETURN, RETURN], Trailing),
+        (&[h, source, CacheRecord::Unit(0), RETURN], Order),
     ] {
-        assert_eq!(reject("1", records), CacheError::Malformed);
+        let error = reject("1", records);
+        assert_eq!(error, CacheError::Record(cause));
+        assert_eq!(error.source().unwrap().downcast_ref(), Some(&cause));
+        assert_eq!(error.to_string(), cause.to_string());
     }
+}
+
+/// No table can consume a record of another kind. Failure stops at that
+/// record and releases both the reader and the reserved bytecode buffer.
+#[test]
+fn section_boundaries() {
+    let mut units = header("");
+    units.sections.text_units = 1;
+    let mut constants = header("");
+    constants.layout.constants = 1;
+    let mut functions = header("");
+    functions.sections.functions = 1;
+    functions.layout.instructions = 2;
+    let mut entries = header("");
+    entries.options.goal = Goal::Module;
+    entries.sections.module_entries = 1;
+    for policy in [Policy::default(), Policy::permissive()] {
+        for h in [units, constants, functions, entries] {
+            let records = [CacheRecord::Header(h), RETURN, RETURN];
+            let mut reader = Tape::new(&records);
+            let mut budget = Budget::new(&policy);
+            let result = run(import_with_budget(
+                &Local,
+                &mut budget,
+                "",
+                h.options,
+                &mut reader,
+            ));
+            assert_eq!(
+                result.err(),
+                Some(CacheError::Record(CacheRecordError::Order))
+            );
+            assert_eq!(reader.reads, 2);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(
+                budget.used(Resource::ImportBytes),
+                h.import_bytes().unwrap()
+            );
+        }
+    }
+}
+
+/// The verifier checks even unreachable instructions.
+#[test]
+fn invalid_operands() {
     let mut h = header("");
     h.layout.instructions = 2;
     for bad in [
