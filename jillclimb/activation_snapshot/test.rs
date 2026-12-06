@@ -414,3 +414,83 @@ fn missing_frame_at_zero_usage() {
         Err(SnapshotError::Invalid)
     ));
 }
+
+/// A derived generator method retains its home, private name and receiver
+/// when both a default parameter and a yielded closure refer to them.
+#[test]
+fn suspended_method_and_receiver() {
+    replay(
+        "
+        class Parent { read(){return this.id} }
+        class Child extends Parent {
+            #count=2;
+            constructor(){ super(); this.id=7; }
+            *walk(scale=this.#count) {
+                yield () => this.#count++;
+                return scale * (super.read()+this.#count);
+            }
+        }
+        let obj=new Child(), iter=obj.walk(); true
+        ",
+        &[
+            "let change=iter.next().value; change()===2",
+            "let answer=iter.next(); answer.done && answer.value===20",
+            "change()===3 && iter.next().done",
+        ],
+    );
+}
+
+/// Queued reactions may resume the same parked frame in order. Job and
+/// frame counts remain independent across idle checkpoints.
+#[test]
+fn queued_generator_resumes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let live = Realm::new(&Local, &policy);
+            execute(
+                &live,
+                "
+                let log='';
+                function* g() {
+                    try { log+=yield 1; log+=yield 2; }
+                    catch (e) {log+=e;}
+                    finally {log+='f';}
+                }
+                let a=g(), alias=a; a.next();
+                Promise.resolve('n').then(v=>alias.next(v));
+                Promise.resolve('e').then(v=>a.throw(v));
+            ",
+            );
+            for (remaining, observe) in [
+                (2, "log==='n' && a===alias"),
+                (1, "log==='nef' && alias.next().done"),
+            ] {
+                let mut out = Output::new(encoding);
+                let checkpoint = live.snapshot(&mut out).unwrap();
+                assert_eq!(checkpoint.budget().used(Resource::Jobs), remaining);
+                assert_eq!(checkpoint.budget().used(Resource::Frames), 1);
+                let restored = run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut out.input(),
+                ))
+                .unwrap();
+                for realm in [&live, &restored] {
+                    assert!(run(realm.run_next_job()).unwrap());
+                    assert_eq!(execute(realm, observe), Value::Boolean(true));
+                }
+                let mut first = Output::new(encoding);
+                let mut second = Output::new(encoding);
+                let a = live.snapshot(&mut first).unwrap();
+                let b = restored.snapshot(&mut second).unwrap();
+                assert_eq!(first.bytes(), second.bytes());
+                for &resource in Resource::ALL {
+                    assert_eq!(a.budget().used(resource), b.budget().used(resource));
+                }
+                assert_eq!(a.budget().used(Resource::Frames), remaining - 1);
+                assert_eq!(a.budget().used(Resource::Jobs), remaining - 1);
+            }
+        }
+    }
+}
