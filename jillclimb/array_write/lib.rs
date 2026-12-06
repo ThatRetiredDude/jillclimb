@@ -5,7 +5,7 @@
 
 use core::pin::pin;
 
-use call::ErrorKind;
+use call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind, index_units};
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -22,6 +22,24 @@ pub enum Set {
 }
 
 impl Set {
+    /// Resume after a setter's normal return. A rejection is always
+    /// an abrupt completion, even for callers in non-strict code.
+    pub const fn step<R>(self, receiver: ObjectId, value: Value, resume: R) -> Option<CallStep<R>>
+    where
+        R: Copy,
+    {
+        match self {
+            Self::Written => None,
+            Self::Error(kind) => Some(CallStep::Complete(BuiltinStep::Error(kind))),
+            Self::Setter(callee) => Some(CallStep::Call {
+                callee,
+                receiver: Value::Object(receiver),
+                args: Arguments::One(value),
+                resume,
+            }),
+        }
+    }
+
     const fn written(ok: bool) -> Self {
         if ok {
             Self::Written

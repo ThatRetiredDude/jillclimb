@@ -5,13 +5,12 @@
 
 use core::pin::pin;
 
-use access::Get;
-use array_write::Set;
+use array_copy::Range;
 use binary::to_integer_saturating;
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
 use length::Length;
-use policy::{Budget, Fault, Resource};
+use policy::{Budget, Fault};
 use primitive::Hint;
 use value::{ObjectId, Value};
 
@@ -27,7 +26,7 @@ enum Phase {
     Length(ObjectId, array_length::Resume),
     Bound(Bounds, primitive::Resume),
     Species(Slice, array_species::Resume),
-    Getter(Copying),
+    Copy(array_copy::Resume),
     Setter(ObjectId),
 }
 
@@ -110,91 +109,43 @@ impl Slice {
         let Value::Object(target) = value else {
             return Err(Fault::InvalidState);
         };
-        let copy = Copying {
-            slice: self,
+        let range = Range {
+            source: self.source,
             target,
-            index: 0,
+            from: self.start,
+            to: 0,
+            count: self.count.get(),
+            mode: array_copy::Mode::Sparse,
         };
-        pin!(copy.copy(host, budget, heap, None)).await
+        let pending = pin!(range.begin(host, budget, heap)).await?;
+        pin!(copied(host, budget, heap, range, pending)).await
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Copying {
-    slice: Slice,
-    target: ObjectId,
-    index: usize,
-}
-
-impl Copying {
-    async fn copy<H>(
-        mut self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        mut returned: Option<Value>,
-    ) -> Result<Step, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let Slice {
-            source,
-            start,
-            count,
-        } = self.slice;
-        while self.index < count.get() {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let value = if let Some(value) = returned.take() {
-                Some(value)
-            } else {
-                let index = start.checked_add(self.index).ok_or(Fault::Overflow)?;
-                match access::indexed(host, budget, heap, source, index)? {
-                    Some(Get::Getter(callee)) => {
-                        return Ok(Step::Call {
-                            callee,
-                            receiver: Value::Object(source),
-                            args: Arguments::None,
-                            resume: Resume(Phase::Getter(self)),
-                        });
-                    }
-                    Some(Get::Value(value)) => Some(value),
-                    None => None,
-                }
-            };
-            if let Some(value) = value
-                && !pin!(array_write::define(
-                    host,
-                    budget,
-                    heap,
-                    self.target,
-                    self.index,
-                    value
-                ))
-                .await?
-            {
-                return Ok(TYPE_ERROR);
-            }
-            self.index = self.index.checked_add(1).ok_or(Fault::Overflow)?;
-        }
-        let write = pin!(array_write::set_length(
-            host,
-            budget,
-            heap,
-            self.target,
-            count
-        ))
-        .await?;
-        Ok(match write {
-            Set::Written => Step::Complete(BuiltinStep::Return(Value::Object(self.target))),
-            Set::Error(error) => Step::Complete(BuiltinStep::Error(error)),
-            Set::Setter(callee) => Step::Call {
-                callee,
-                receiver: Value::Object(self.target),
-                args: Arguments::One(Value::Number(count.number())),
-                resume: Resume(Phase::Setter(self.target)),
-            },
-        })
+async fn copied<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    range: Range,
+    pending: Option<CallStep<array_copy::Resume>>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Some(step) = pending {
+        return Ok(step.map_resume(|r| Resume(Phase::Copy(r))));
     }
+    let target = range.target;
+    let count = Length::new(range.count).ok_or(Fault::InvalidState)?;
+    let write = pin!(array_write::set_length(host, budget, heap, target, count)).await?;
+    if let Some(step) = write.step(
+        target,
+        Value::Number(count.number()),
+        Resume(Phase::Setter(target)),
+    ) {
+        return Ok(step);
+    }
+    Ok(Step::Complete(BuiltinStep::Return(Value::Object(target))))
 }
 
 pub async fn begin<H>(
@@ -237,7 +188,10 @@ where
             let step = pin!(array_species::resume(host, budget, heap, next, Ok(value))).await?;
             pin!(slice.constructed(host, budget, heap, step)).await
         }
-        Phase::Getter(copy) => pin!(copy.copy(host, budget, heap, Some(value))).await,
+        Phase::Copy(copy) => {
+            let pending = pin!(copy.resume(host, budget, heap, value)).await?;
+            pin!(copied(host, budget, heap, copy.range(), pending)).await
+        }
         Phase::Setter(target) => Ok(Step::Complete(BuiltinStep::Return(Value::Object(target)))),
     }
 }

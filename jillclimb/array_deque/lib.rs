@@ -194,16 +194,7 @@ impl Edit {
     }
 
     const fn written(self, write: Set, value: Value) -> Option<Step> {
-        match write {
-            Set::Written => None,
-            Set::Error(error) => Some(Step::Complete(BuiltinStep::Error(error))),
-            Set::Setter(callee) => Some(Step::Call {
-                callee,
-                receiver: Value::Object(self.object),
-                args: Arguments::One(value),
-                resume: Resume(Phase::Setter(self)),
-            }),
-        }
+        write.step(self.object, value, Resume(Phase::Setter(self)))
     }
 }
 
