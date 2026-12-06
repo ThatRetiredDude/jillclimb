@@ -136,13 +136,17 @@
   snapshot payloads. Restore host functions unbound. Bind or revoke them
   by trusted object identity so all aliases reflect the same authority.
   Keep authorized identities outside the guest snapshot. A restored object
-  may have new aliases anywhere in the realm. Regrant a service only if the
-  entire restored realm may use it. Check callback inputs and outputs in
+  may have new aliases anywhere in the instance. Regrant a service only if
+  the entire restored instance may use it. Check callback inputs and outputs in
   the originating heap and integer store. A handle's numeric index alone
   cannot prove its provenance. Keep host failures outside guest handlers.
   Apply explicit host requests after the host operation finishes. A requested
   global script also needs the running host's string-compilation grant.
   Dispatch it on the existing guest stack under the same realm budget.
+- Use separate running instances for security isolation. Child ECMAScript
+  realms share the same heap, budget and jobs. Install only explicit
+  `RealmSetup` bindings in the same unpublished batch as the new intrinsics.
+  Never inherit grants from another realm or retain setup data in snapshots.
 - Make every resource quota configurable. Use finite defaults and offer a
   permissive preset that disables all optional quotas. Each limit has explicit
   units and scope. Zero is a real limit and unlimited is a separate choice.

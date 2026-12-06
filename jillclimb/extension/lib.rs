@@ -7,9 +7,9 @@ use core::pin::pin;
 
 use bigint_store::{BigIntHost, BigInts};
 use call::{Call, ErrorKind};
-use heap::{Heap, HeapHost, ObjectKind};
+use heap::{Batch, Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
-use policy::{Budget, Capability, Fault, Resource};
+use policy::{Budget, Capability, Fault, Host, Resource};
 use property::{Descriptor, Kind};
 use value::{BigIntId, ObjectId, PropertyKey, StringId, Value};
 
@@ -33,7 +33,7 @@ pub trait ExtensionHost: HeapHost + BigIntHost {
 }
 
 /// Defines a new, writable and configurable non-enumerable property.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostBinding {
     /// A non-constructible method with this name and length.
     Function { arity: u32, service: ExtensionId },
@@ -47,6 +47,231 @@ pub enum HostBinding {
     /// it grants no authority to load modules or create module sources.
     AbstractModuleSource,
 }
+
+impl HostBinding {
+    /// UTF-8 byte length bounds UTF-16 units. Methods also need the
+    /// property names "length" and "name", and their two descriptors.
+    fn capacity<E>(self, name: &str) -> Result<(usize, usize), Fault<E>> {
+        Ok(match self {
+            Self::Function { .. } => (7, name.len().checked_add(10).ok_or(Fault::Overflow)?),
+            Self::Object | Self::HtmlDda { .. } => (3, name.len()),
+            Self::Global | Self::AbstractModuleSource => (2, name.len()),
+        })
+    }
+
+    fn prepare<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        batch: &mut Batch<'_, H>,
+        parent: ObjectId,
+        name: &str,
+    ) -> Result<Grant, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let name = batch.intern_str(host, budget, name)?;
+        let key = PropertyKey::String(name);
+        if batch.own(host, budget, parent, key)?.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        let id = match self {
+            Self::Global => batch.intrinsic(Intrinsic::Global)?,
+            Self::AbstractModuleSource => batch.intrinsic(Intrinsic::AbstractModuleSource)?,
+            Self::Object => {
+                let proto = batch.intrinsic(Intrinsic::ObjectPrototype)?;
+                batch.create_object(host, budget, ObjectKind::Ordinary, Some(proto))?
+            }
+            Self::HtmlDda { service } => {
+                let proto = batch.intrinsic(Intrinsic::ObjectPrototype)?;
+                batch.create_object(
+                    host,
+                    budget,
+                    ObjectKind::HtmlDda(Some(service)),
+                    Some(proto),
+                )?
+            }
+            Self::Function { arity, service } => {
+                let proto = batch.intrinsic(Intrinsic::FunctionPrototype)?;
+                let kind = ObjectKind::HostFunction(Some(service));
+                let id = batch.create_object(host, budget, kind, Some(proto))?;
+                for (label, value) in [
+                    ("length", Value::Number(f64::from(arity))),
+                    ("name", Value::String(name)),
+                ] {
+                    let label = batch.intern_str(host, budget, label)?;
+                    let descriptor = Descriptor {
+                        configurable: true,
+                        enumerable: false,
+                        kind: Kind::Data {
+                            value,
+                            writable: false,
+                        },
+                    };
+                    if !batch.define(
+                        host,
+                        budget,
+                        id,
+                        PropertyKey::String(label),
+                        descriptor.into(),
+                    )? {
+                        return Err(Fault::InvalidState);
+                    }
+                }
+                id
+            }
+        };
+        let descriptor = Descriptor {
+            enumerable: false,
+            ..Descriptor::data(Value::Object(id))
+        };
+
+        Ok(Grant {
+            key,
+            id,
+            descriptor,
+        })
+    }
+
+    /// Write only to a parent created by the current batch.
+    fn attach<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        batch: &mut Batch<'_, H>,
+        parent: ObjectId,
+        name: &str,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let grant = self.prepare(host, budget, batch, parent, name)?;
+        if !batch.define(host, budget, parent, grant.key, grant.descriptor.into())? {
+            return Err(Fault::InvalidState);
+        }
+        Ok(grant.id)
+    }
+}
+
+struct Grant {
+    key: PropertyKey,
+    id: ObjectId,
+    descriptor: Descriptor,
+}
+
+/// Bindings explicitly granted to a new ECMAScript realm in this instance.
+/// The new realm uses the instance's existing budget and job queue.
+#[derive(Debug, Eq, PartialEq)]
+pub struct RealmSetup {
+    group: Option<&'static str>,
+    bindings: Bindings,
+    globals: Bindings,
+    children: &'static [(&'static str, Bindings)],
+}
+
+impl RealmSetup {
+    /// With a group name, install and return a new object on the global.
+    /// Otherwise install the bindings directly on the returned global.
+    pub const fn new(group: Option<&'static str>, bindings: Bindings) -> Self {
+        Self {
+            group,
+            bindings,
+            globals: &[],
+            children: &[],
+        }
+    }
+
+    /// Set additional bindings on the global, even when returning a group.
+    #[must_use]
+    pub const fn with_globals(mut self, globals: Bindings) -> Self {
+        self.globals = globals;
+        self
+    }
+
+    /// Set named ordinary objects on the returned object. Each child
+    /// receives only the bindings listed alongside its name.
+    #[must_use]
+    pub const fn with_children(mut self, children: &'static [(&'static str, Bindings)]) -> Self {
+        self.children = children;
+        self
+    }
+
+    /// Heap slots and UTF-16 units to reserve in addition to bootstrap.
+    pub fn capacity<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<(usize, usize), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let (mut slots, mut units) = (0usize, 0usize);
+        self.visit(host, budget, (), |_, (), name, binding| {
+            let (objects, text) = binding.capacity(name)?;
+            slots = slots.checked_add(objects).ok_or(Fault::Overflow)?;
+            units = units.checked_add(text).ok_or(Fault::Overflow)?;
+            Ok(())
+        })?;
+        Ok((slots, units))
+    }
+
+    /// The active realm's global and intrinsics must belong to this batch.
+    /// On failure the caller must discard the batch, including bootstrap.
+    pub fn install<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        batch: &mut Batch<'_, H>,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let global = batch.intrinsic(Intrinsic::Global)?;
+        self.visit(host, budget, global, |budget, parent, name, binding| {
+            binding.attach(host, budget, batch, parent, name)
+        })
+    }
+
+    /// Planning and installation visit the same properties in order,
+    /// including the group and every empty child object.
+    fn visit<H, T>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        global: T,
+        mut define: impl FnMut(&mut Budget, T, &str, HostBinding) -> Result<T, Fault<H::Error>>,
+    ) -> Result<T, Fault<H::Error>>
+    where
+        H: Host,
+        T: Copy,
+    {
+        budget.check(host)?;
+        let mut add = |target, name, binding| {
+            budget.charge(host, Resource::Fuel, 1)?;
+            define(budget, target, name, binding)
+        };
+        for &(name, binding) in self.globals {
+            add(global, name, binding)?;
+        }
+        let parent = match self.group {
+            Some(name) => add(global, name, HostBinding::Object)?,
+            None => global,
+        };
+        for &(name, binding) in self.bindings {
+            add(parent, name, binding)?;
+        }
+        for &(name, bindings) in self.children {
+            let child = add(parent, name, HostBinding::Object)?;
+            for &(key, binding) in bindings {
+                add(child, key, binding)?;
+            }
+        }
+        budget.check(host)?;
+        Ok(parent)
+    }
+}
+
+type Bindings = &'static [(&'static str, HostBinding)];
 
 /// Read-only access during a host call. Retained handles are valid only
 /// in the originating realm. The host must bound its own external work.
@@ -147,74 +372,18 @@ where
     if !matches!(heap.kind(parent)?, ObjectKind::Ordinary) || !heap.extensible(parent)? {
         return Err(Fault::InvalidState);
     }
-    let (slots, units) = match binding {
-        // Name, function, "name" and "length", two descriptors and the binding.
-        HostBinding::Function { .. } => (7, name.len().checked_add(10).ok_or(Fault::Overflow)?),
-        HostBinding::Object | HostBinding::HtmlDda { .. } => (3, name.len()),
-        HostBinding::Global | HostBinding::AbstractModuleSource => (2, name.len()),
-    };
+    if heap.realm_of(parent)? != heap.realm() {
+        return Err(Fault::InvalidState);
+    }
+    let (slots, units) = binding.capacity(name)?;
     heap.reserve(host, budget, slots, units).await?;
     let mut batch = heap.batch();
-    let name = batch.intern_str(host, budget, name)?;
-    let key = PropertyKey::String(name);
-    if batch.own(host, budget, parent, key)?.is_some() {
-        return Err(Fault::InvalidState);
-    }
-    let id = match binding {
-        HostBinding::Global => global,
-        HostBinding::AbstractModuleSource => batch.intrinsic(Intrinsic::AbstractModuleSource)?,
-        HostBinding::Object => {
-            let proto = batch.intrinsic(Intrinsic::ObjectPrototype)?;
-            batch.create_object(host, budget, ObjectKind::Ordinary, Some(proto))?
-        }
-        HostBinding::HtmlDda { service } => {
-            let proto = batch.intrinsic(Intrinsic::ObjectPrototype)?;
-            batch.create_object(
-                host,
-                budget,
-                ObjectKind::HtmlDda(Some(service)),
-                Some(proto),
-            )?
-        }
-        HostBinding::Function { arity, service } => {
-            let proto = batch.intrinsic(Intrinsic::FunctionPrototype)?;
-            let kind = ObjectKind::HostFunction(Some(service));
-            let id = batch.create_object(host, budget, kind, Some(proto))?;
-            for (label, value) in [
-                ("length", Value::Number(f64::from(arity))),
-                ("name", Value::String(name)),
-            ] {
-                let label = batch.intern_str(host, budget, label)?;
-                let descriptor = Descriptor {
-                    configurable: true,
-                    enumerable: false,
-                    kind: Kind::Data {
-                        value,
-                        writable: false,
-                    },
-                };
-                if !batch.define(
-                    host,
-                    budget,
-                    id,
-                    PropertyKey::String(label),
-                    descriptor.into(),
-                )? {
-                    return Err(Fault::InvalidState);
-                }
-            }
-            id
-        }
-    };
-    let descriptor = Descriptor {
-        enumerable: false,
-        ..Descriptor::data(Value::Object(id))
-    };
+    let grant = binding.prepare(host, budget, &mut batch, parent, name)?;
     budget.check(host)?;
-    if !batch.commit_define(host, budget, parent, key, descriptor.into())? {
+    if !batch.commit_define(host, budget, parent, grant.key, grant.descriptor.into())? {
         return Err(Fault::InvalidState);
     }
-    Ok(id)
+    Ok(grant.id)
 }
 
 /// Bind or revoke a host function by its identity. This affects all aliases.
