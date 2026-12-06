@@ -1,0 +1,154 @@
+//! Controls for the profile envelope. LLVM must still validate the payload.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+use coverage::{Action, Result};
+
+const ID: &str = "abababababababababababababababababababab";
+
+fn action() -> Action<'static> {
+    Action {
+        run: "first",
+        target: "//fixture:test",
+        index: 0,
+        shards: 2,
+    }
+}
+
+fn directory(name: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(env::var("TEST_TMPDIR")?).join(name);
+    fs::create_dir(&path)?;
+    Ok(path)
+}
+
+fn image() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for word in [
+        0xff6c_7072_6f66_7281_u64,
+        10,
+        32,
+        1,
+        0,
+        1,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2,
+        20,
+    ] {
+        bytes.extend_from_slice(&word.to_le_bytes());
+    }
+    bytes.extend_from_slice(&[0xab; 20]);
+    bytes.resize(240, 0);
+    bytes
+}
+
+/// A seal covers the exact file set and the invocation, target, shard and exit status.
+#[test]
+fn sealed_action() -> Result<()> {
+    let dir = directory("sealed")?;
+    let name = dir.join(format!("7-{ID}.profraw"));
+    fs::write(&name, image())?;
+    fs::write(dir.join("8.child"), "fixture/child\n")?;
+    action().seal(&dir, 7, 0)?;
+    let profiles = action().open(&dir)?;
+    assert_eq!(profiles.parent, 7);
+    assert_eq!(profiles.children[&8], "fixture/child\n");
+    assert_eq!(profiles.raw[&7].verify(ID)?, 240);
+    for wrong in [
+        Action {
+            run: "second",
+            ..action()
+        },
+        Action {
+            target: "//other:test",
+            ..action()
+        },
+        Action {
+            index: 1,
+            ..action()
+        },
+        Action {
+            shards: 3,
+            ..action()
+        },
+    ] {
+        assert!(wrong.open(&dir).is_err());
+    }
+    assert!(action().seal(&dir, 7, 0).is_err());
+    fs::write(dir.join("9.child"), "fixture/child\n")?;
+    assert!(action().open(&dir).is_err());
+    fs::remove_file(dir.join("9.child"))?;
+    fs::remove_file(dir.join("8.child"))?;
+    assert!(action().open(&dir).is_err());
+    fs::write(dir.join("8.child"), "fixture/child\n")?;
+    let mut changed = image();
+    changed[224] = 1;
+    fs::write(&name, changed)?;
+    assert!(action().open(&dir).is_err());
+    Ok(())
+}
+
+/// Even sealed repeated PIDs, missing parents, stray profiles and nonzero tests fail.
+#[test]
+fn process_identity() -> Result<()> {
+    let name = format!("7-{ID}.profraw");
+    for (index, extra) in [
+        "7-other.profraw",
+        "7.child",
+        "9-unregistered.profraw",
+        "07.child",
+        "0.child",
+        "unrecognized",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = directory(&format!("pid{index}"))?;
+        fs::write(dir.join(&name), image())?;
+        fs::write(dir.join(extra), b"invalid")?;
+        action().seal(&dir, 7, 0)?;
+        assert!(action().open(&dir).is_err());
+    }
+    let failed = directory("failed")?;
+    fs::write(failed.join(&name), image())?;
+    action().seal(&failed, 7, 1)?;
+    assert!(action().open(&failed).is_err());
+    let missing = directory("missing")?;
+    action().seal(&missing, 7, 0)?;
+    assert!(action().open(&missing).is_err());
+    Ok(())
+}
+
+/// LLVM can accept an empty input, appended padding or concatenated images.
+/// Only one exact-length image with the expected ELF build ID is admissible.
+#[test]
+fn single_image() -> Result<()> {
+    let good = image();
+    let mut forged = vec![Vec::new(), good[..239].to_vec(), good.repeat(2)];
+    let mut padded = good.clone();
+    padded.extend_from_slice(&[0; 8]);
+    forged.push(padded);
+    for index in [0, 8, 16, 24, 31, 40, 96 + 8, 128, 136, 159] {
+        let mut bad = good.clone();
+        bad[index] ^= 0xff;
+        forged.push(bad);
+    }
+    for (index, bad) in forged.iter().enumerate() {
+        let dir = directory(&format!("image{index}"))?;
+        fs::write(dir.join(format!("7-{ID}.profraw")), bad)?;
+        action().seal(&dir, 7, 0)?;
+        action().open(&dir)?.raw[&7].verify(ID).unwrap_err();
+    }
+    Ok(())
+}
