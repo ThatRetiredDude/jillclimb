@@ -317,3 +317,74 @@ fn conditional_and_nullish() {
         Some(Instruction::Return { src: test })
     );
 }
+
+/// A case miss reaches the earlier default. An unlabeled break targets the
+/// switch, while either enclosing label can continue the do-while at its test.
+#[test]
+fn nested_statement_jumps() {
+    let source = r"a:b:do switch (0) {default: break; case 1: continue \u0061;} while(false);";
+    let mut nodes = Vec::<Node>::new();
+    let mut add = |kind, token: &str, children: &[usize]| {
+        let start = u32::try_from(source.find(token).unwrap()).unwrap();
+        let end = start + u32::try_from(token.len()).unwrap();
+        let index = nodes.len();
+        let mut first_child = None;
+        let mut subtree_start = u32::try_from(index).unwrap();
+        for &child in children.iter().rev() {
+            nodes[child].parent = Id::new(index);
+            nodes[child].next = first_child;
+            subtree_start = nodes[child].subtree_start;
+            first_child = Id::new(child);
+        }
+        nodes.push(Node {
+            kind,
+            token: Span { start, end },
+            first_child,
+            subtree_start,
+            ..Node::default()
+        });
+        index
+    };
+    let a = add(Kind::Identifier, "a", &[]);
+    let b = add(Kind::Identifier, "b", &[]);
+    let discr = add(Kind::Number, "0", &[]);
+    let stop = add(Kind::Break, "", &[]);
+    let default = add(Kind::Default, "", &[stop]);
+    let selector = add(Kind::Number, "1", &[]);
+    let name = add(Kind::Identifier, r"\u0061", &[]);
+    let repeat = add(Kind::Continue, "", &[name]);
+    let case = add(Kind::Case, "", &[selector, repeat]);
+    let switch = add(Kind::Switch, "", &[discr, default, case]);
+    let test = add(Kind::Boolean, "false", &[]);
+    let body = add(Kind::DoWhile, "", &[switch, test]);
+    let inner = add(Kind::Label, "", &[b, body]);
+    let outer = add(Kind::Label, "", &[a, inner]);
+    add(Kind::Script, "", &[outer]);
+
+    let mut budget = Budget::new(&Policy::default());
+    let Poll::Ready(Ok(program)) = poll(lower(
+        &Storage::default(),
+        &mut budget,
+        source,
+        CompileOptions::default(),
+        &nodes,
+    )) else {
+        panic!("lowering failed")
+    };
+    for (at, target) in [(5, 9), (13, 16), (14, 12), (15, 19), (19, 7), (20, 7)] {
+        assert_eq!(
+            program.instruction(Target(at)),
+            Some(Instruction::Jump {
+                target: Target(target)
+            })
+        );
+    }
+    assert_eq!(
+        program.instruction(Target(18)),
+        Some(Instruction::Branch {
+            test: Register(2),
+            when: Condition::Falsy,
+            target: Target(14)
+        })
+    );
+}

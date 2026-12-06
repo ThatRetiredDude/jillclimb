@@ -62,6 +62,7 @@ impl Default for LowerFrame {
 steps! {
     Core(Task),
     Expression(lower_expr::Step),
+    Statement(lower_stmt::Step),
 }
 
 /// Lower the parser's postorder tree. The program retains no syntax nodes.
@@ -119,6 +120,7 @@ where
     }
     while let Some(LowerFrame { dst, step }) = pass.pop()? {
         match step {
+            Step::Statement(step) => lower_stmt::resume(&mut pass, dst, step)?,
             Step::Expression(step) => lower_expr::resume(&mut pass, dst, step)?,
             Step::Core(task) => match task {
                 Task::Finish => {
@@ -170,6 +172,19 @@ where
             pass.push(dst, Task::Emit(Instruction::Throw { src: dst }))?;
         }
         return pass.push(dst, Task::Node(child));
+    }
+    if matches!(
+        node.kind,
+        Kind::If
+            | Kind::While
+            | Kind::DoWhile
+            | Kind::For
+            | Kind::Label
+            | Kind::Break
+            | Kind::Continue
+            | Kind::Switch
+    ) {
+        return lower_stmt::start(pass, dst, node);
     }
     lower_expr::start(pass, dst, node)
 }
