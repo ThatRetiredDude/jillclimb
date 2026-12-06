@@ -10,7 +10,7 @@ use canonical_tag::{Error, canonicalize};
 use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind, index_units};
 use language_tag::LanguageTag;
-use policy::{Budget, Fault, Resource};
+use policy::{Budget, Fault, Host, Resource};
 use to_object::to_object_in;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -510,7 +510,8 @@ const fn data<E>(entry: Get) -> Result<Value, Fault<E>> {
     }
 }
 
-fn locale<H>(heap: &Heap<H>, value: Value) -> Result<Option<StringId>, Fault<H::Error>>
+/// Read a single locale request without invoking guest object conversion.
+pub fn locale<H>(heap: &Heap<H>, value: Value) -> Result<Option<StringId>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -523,6 +524,25 @@ where
         return Ok(Some(tag));
     }
     Ok(None)
+}
+
+/// Validate the entire request, then obtain its canonical primary language.
+/// Invalid spellings return `None`. No temporary tag enters the heap.
+pub fn language<H>(
+    host: &H,
+    budget: &mut Budget,
+    spelling: &[u16],
+) -> Result<Option<[u8; 8]>, Fault<H::Error>>
+where
+    H: Host,
+{
+    budget.check(host)?;
+    let mut step = || budget.charge(host, Resource::Fuel, 1);
+    let Some(tag) = LanguageTag::parse(spelling, &mut step)? else {
+        return Ok(None);
+    };
+    let language = canonical_tag::language(tag, step).map_err(canonical_fault)?;
+    Ok(Some(language))
 }
 
 fn write_tag<H>(

@@ -745,6 +745,18 @@ pub fn canonicalize<E>(
     Output::new(output, step).run(tag, Change::None)
 }
 
+/// The zero-padded primary language after all compound and simple aliases.
+/// Language matching does not require materializing the remaining subtags.
+pub fn language<E>(
+    tag: LanguageTag<'_>,
+    step: impl FnMut() -> Result<(), E>,
+) -> Result<[u8; 8], Error<E>> {
+    let mut output = Output::new(None, step);
+    output.tick()?;
+    let [language, _, _] = output.identity(tag)?.base;
+    Ok(if language == EMPTY { UND } else { language })
+}
+
 /// Test a candidate `[[Locale]]` against the canonicalized stream of
 /// its own parsed components, without allocating an output buffer.
 pub fn is_canonical<E>(

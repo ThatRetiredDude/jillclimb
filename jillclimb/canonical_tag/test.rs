@@ -25,6 +25,11 @@ fn check(pairs: &[(&str, &str)]) {
     for &(source, expected) in pairs {
         assert_eq!(run(source), expected, "{source}");
         let input: Vec<_> = source.encode_utf16().collect();
+        let language = canonical_tag::language(parse(&input), STEP).unwrap();
+        assert_eq!(
+            language.split(|byte| *byte == 0).next().unwrap(),
+            expected.split('-').next().unwrap().as_bytes()
+        );
         assert_eq!(is_canonical(&input, STEP), Ok(source == expected));
         let output: Vec<_> = expected.encode_utf16().collect();
         assert_eq!(is_canonical(&output, STEP), Ok(true));
@@ -41,6 +46,10 @@ fn check(pairs: &[(&str, &str)]) {
 #[test]
 fn aliases() {
     check(&[
+        ("eng-u-nu-latn", "en-u-nu-latn"),
+        ("tur", "tr"),
+        ("azj", "az"),
+        ("lit", "lt"),
         ("EN-lAtN-us", "en-Latn-US"),
         ("sh", "sr-Latn"),
         ("sh-CYRL-rs", "sr-Cyrl-RS"),
