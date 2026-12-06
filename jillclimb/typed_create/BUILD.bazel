@@ -18,6 +18,7 @@ interpreter_library(
         "//jillclimb/string_unit",
         "//jillclimb/to_object",
         "//jillclimb/typed_array",
+        "//jillclimb/uint8_codec",
         "//jillclimb/value",
         "//jillclimb/view_access",
     ],

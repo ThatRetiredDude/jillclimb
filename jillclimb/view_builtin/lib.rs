@@ -24,6 +24,7 @@ use view_access::Views;
 enum Action<'a> {
     Name(&'static str),
     Update(Update),
+    Codec(uint8_builtin::Plan),
     Typed(Creation<'a>),
     Return(Value),
     Read(Numeric),
@@ -76,6 +77,10 @@ where
             Value::String(id)
         }
         Ok(Action::Update(plan)) => match pin!(plan.finish(&mut state)).await {
+            Ok(value) => value,
+            Err(error) => return error.completion(),
+        },
+        Ok(Action::Codec(plan)) => match pin!(plan.finish(&mut state)).await {
             Ok(value) => value,
             Err(error) => return error.completion(),
         },
@@ -241,12 +246,8 @@ where
     if matches!(method, TypedArrayMethod::From | TypedArrayMethod::Of) {
         return Ok(Action::Typed(typed_create::factory(state, method, call)?));
     }
-    if matches!(
-        method,
-        TypedArrayMethod::FromHex | TypedArrayMethod::FromBase64
-    ) {
-        // TODO(anp) route the static Uint8Array codecs.
-        return Err(Fault::Unsupported.into());
+    if let Some(plan) = uint8_builtin::Plan::prepare(state, method, call)? {
+        return Ok(Action::Codec(plan));
     }
     if method == TypedArrayMethod::ToStringTag {
         if let Value::Object(id) = call.receiver

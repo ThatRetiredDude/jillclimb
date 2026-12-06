@@ -16,6 +16,7 @@ use length::Length;
 use policy::{Fault, Resource};
 use to_object::get_prototype_from_constructor;
 use typed_array::{Buffer, TypedArray};
+use uint8_codec::Decoded;
 use value::{ObjectId, PropertyKey, StringId, Value};
 use view_access::{Indexed, ORDER, Views, numeric};
 
@@ -108,6 +109,7 @@ pub enum Source<'a> {
     Zeros,
     Fill(Numeric),
     Text(StringId),
+    Decoded(StringId, Decoded),
     View(Indexed, Selection),
     Object(ObjectId),
     List(&'a [Value]),
@@ -125,6 +127,13 @@ impl Source<'_> {
         H: HeapHost + BufferHost + BigIntHost,
     {
         if matches!(self, Self::Zeros) {
+            return Ok(());
+        }
+        if let Self::Decoded(string, plan) = *self {
+            if element != ElementType::Uint8 || plan.invalid() {
+                return Err(Fault::InvalidState.into());
+            }
+            plan.write(input.host, input.budget, input.heap.string(string)?, bytes)?;
             return Ok(());
         }
         for (k, out) in bytes.chunks_exact_mut(element.size()).enumerate() {
@@ -201,7 +210,7 @@ impl Source<'_> {
                         value,
                     )?
                 }
-                Self::Zeros => return Err(Fault::InvalidState.into()),
+                Self::Zeros | Self::Decoded(..) => return Err(Fault::InvalidState.into()),
             };
             element
                 .set(out, ORDER, value)
