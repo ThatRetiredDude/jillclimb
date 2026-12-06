@@ -83,6 +83,12 @@ const UNIHAN: &[&str] = &[
     Collation::Eor.name(),
     Collation::Unihan.name(),
 ];
+const KOREAN: &[&str] = &[
+    Collation::Emoji.name(),
+    Collation::Eor.name(),
+    Collation::Jamo.name(),
+    Collation::Unihan.name(),
+];
 const COMPAT: &[&str] = &[
     Collation::Compat.name(),
     Collation::Emoji.name(),
@@ -217,6 +223,7 @@ impl Order {
                 Collation::Pinyin => Tailoring::PINYIN,
                 Collation::Stroke => Tailoring::STROKE,
                 Collation::Unihan => Tailoring::UNIHAN,
+                Collation::Jamo => Tailoring::JAMO,
                 Collation::Zhuyin => Tailoring::ZHUYIN,
                 Collation::Phonebook => Tailoring::PHONEBOOK,
                 Collation::Traditional if self.locale == Locale::Spanish => {
@@ -265,7 +272,8 @@ impl Locale {
             Self::English | Self::Thai | Self::French | Self::Italian | Self::Turkish => {
                 ROOT_COLLATIONS
             }
-            Self::Japanese | Self::Korean => UNIHAN,
+            Self::Japanese => UNIHAN,
+            Self::Korean => KOREAN,
             Self::German => PHONEBOOK,
             Self::Lingala => PHONETIC,
             Self::Sinhala => DICTIONARY,
@@ -341,6 +349,7 @@ pub enum Collation {
     Stroke,
     Zhuyin,
     Unihan,
+    Jamo,
 }
 
 collations! {
@@ -351,6 +360,7 @@ collations! {
     6 7 Phonebook "phonebk";
     10 11 Phonetic "phonetic";
     16 17 Pinyin "pinyin";
+    24 25 Jamo "searchjl";
     18 19 Stroke "stroke";
     8 9 Traditional "trad";
     22 23 Unihan "unihan";
@@ -407,6 +417,7 @@ impl Tailoring {
     pub const STROKE: Self = Self(u16::MAX - 22);
     pub const ZHUYIN: Self = Self(u16::MAX - 23);
     pub const UNIHAN: Self = Self(u16::MAX - 24);
+    pub const JAMO: Self = Self(u16::MAX - 25);
 
     pub const fn root(self) -> u16 {
         self.0

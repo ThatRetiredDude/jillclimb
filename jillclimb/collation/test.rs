@@ -845,10 +845,64 @@ fn unihan_order() {
     }
 }
 
+/// Korean leading-consonant search distinguishes vowels and codas only
+/// after the primary level. Repeated leading Jamo match overlapping prefixes.
+#[test]
+fn leading_jamo() {
+    let variant = Settings {
+        order: Order::new(Locale::Korean, Usage::Locale(Collation::Jamo)).unwrap(),
+        numeric: true,
+        ignore_punctuation: true,
+        ..Settings::default()
+    };
+    let base = Settings {
+        sensitivity: Sensitivity::Base,
+        ..variant
+    };
+    for syllable in '가'..='힣' {
+        let start = (u32::from(syllable) - 0xac00) / 588;
+        let lead = char::from_u32(0x1100 + start).unwrap();
+        check(
+            base,
+            syllable.encode_utf8(&mut [0; 4]),
+            lead.encode_utf8(&mut [0; 4]),
+            Ordering::Equal,
+        );
+    }
+    for (single, compound, compatibility) in [
+        ("ᄀ", "ᄁ", "ㄲ"),
+        ("ᄃ", "ᄄ", "ㄸ"),
+        ("ᄇ", "ᄈ", "ㅃ"),
+        ("ᄉ", "ᄊ", "ㅆ"),
+        ("ᄌ", "ᄍ", "ㅉ"),
+    ] {
+        check(variant, &single.repeat(2), compound, Ordering::Equal);
+        check(variant, compound, compatibility, Ordering::Less);
+        check(base, single, compatibility, Ordering::Equal);
+        let mut run = single.to_owned();
+        for _ in 1..12 {
+            let longer = format!("{run}{single}");
+            check(base, &longer, single, Ordering::Equal);
+            check(variant, &longer, &run, Ordering::Greater);
+            run = longer;
+        }
+        check(base, &run, &format!("{compound}{single}"), Ordering::Less);
+        for gap in ["-", "ᅡ", "\u{300}", "\u{200d}", "02", "𠀀"] {
+            let left = format!("{single}{gap}{single}");
+            let right = format!("{single}{gap}");
+            check(base, &left, &right, Ordering::Greater);
+        }
+    }
+}
+
 /// Each visit to either input can be interrupted. Insufficient scratch
 /// aborts the comparison before returning any ordering.
 #[test]
 fn cancellation_and_capacity() {
+    interrupted(
+        Order::new(Locale::Korean, Usage::SortBy(Collation::Jamo)).unwrap(),
+        "ᄀᄀᄀᄀ각ㄲ깎",
+    );
     interrupted(
         Order::new(Locale::Japanese, Usage::Locale(Collation::Unihan)).unwrap(),
         "\u{fdd0}幺𠀀㋿あー",

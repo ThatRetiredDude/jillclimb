@@ -20,6 +20,7 @@ const COMMON_TERTIARY: Rank = Rank(2, 0);
 #[derive(Default)]
 struct Table {
     entries: BTreeMap<Vec<u32>, Vec<Element>>,
+    repeats: BTreeSet<u32>,
 }
 
 impl Table {
@@ -60,7 +61,10 @@ impl Table {
             }
             assert!(!weights.is_empty() && entries.insert(key, weights).is_none());
         }
-        Self { entries }
+        Self {
+            entries,
+            ..Self::default()
+        }
     }
 
     fn tailor(&self, rules: &str) -> Self {
@@ -126,7 +130,16 @@ impl Table {
                     let mut tailored = weights.clone();
                     self.assign_case(&key, &mut tailored);
                     tailored.extend_from_slice(&extension);
-                    if !prefix.is_empty() {
+                    if !prefix.is_empty() && prefix == key {
+                        assert_eq!(key.len(), 1);
+                        assert_eq!(combining_class(key[0]), 0);
+                        assert!(table.repeats.insert(key[0]));
+                        // A later reset to LL must see the complete expansion.
+                        let mut combined = self.expand(&table, &key);
+                        combined.append(&mut tailored);
+                        tailored = combined;
+                        key.push(key[0]);
+                    } else if !prefix.is_empty() {
                         assert_eq!(combining_class(prefix[0]), 0);
                         assert_eq!(combining_class(key[0]), 0);
                         let mut path = prefix.clone();
@@ -150,6 +163,7 @@ impl Table {
         }
 
         self.bind_contexts(&mut table, &contexts);
+        self.bind_repeats(&mut table);
         // Copy only affected first-point subtrees. This preserves untailored
         // contractions while admitting new ones on the same starting point.
         let entries = &mut table.entries;
@@ -240,6 +254,24 @@ impl Table {
             let suffix = table.entries.get_mut(key).unwrap();
             combined.append(suffix);
             *suffix = combined;
+        }
+    }
+
+    /// A rule L|L also matches after another L|L. Keep only the suffix
+    /// at the second edge and let the reader consume one L at a time.
+    fn bind_repeats(&self, table: &mut Self) {
+        for &point in &table.repeats {
+            let pair = [point, point];
+            for key in self.entries.keys().chain(table.entries.keys()) {
+                if key.len() > 1 && key.contains(&point) {
+                    assert_eq!(key, &pair);
+                }
+            }
+            let prefix = self.expand(table, &[point]);
+            let combined = table.entries.get_mut(&pair[..]).unwrap();
+            let suffix = combined.strip_prefix(prefix.as_slice()).unwrap();
+            assert!(!suffix.is_empty());
+            *combined = suffix.to_vec();
         }
     }
 
@@ -339,6 +371,7 @@ impl Table {
     fn chinese(&self, data: &Ideographs) -> Self {
         let mut basis = Self {
             entries: self.entries.clone(),
+            ..Self::default()
         };
         for (&point, &index) in data.points() {
             basis
@@ -462,6 +495,16 @@ impl Table {
     fn anchor(&self, tailored: &Self, value: &str) -> Vec<Element> {
         if value == "[last tertiary ignorable]" {
             return vec![Element::default()];
+        }
+        if value == "[first primary ignorable]" {
+            let first = self
+                .entries
+                .values()
+                .flatten()
+                .filter(|e| e.primary == Rank(0, 0) && e.secondary != Rank(0, 0))
+                .min_by_key(|e| (e.secondary, e.tertiary))
+                .unwrap();
+            return vec![*first];
         }
         if matches!(
             value,
@@ -616,7 +659,11 @@ impl Table {
             } else {
                 let previous = edges.get_mut(paths.get(prefix).unwrap()).unwrap();
                 assert!(previous.digit == u8::MAX || root == Tailoring::EMOJI);
-                previous.extends = true;
+                if previous.repeats {
+                    assert_eq!(prefix, [point]);
+                } else {
+                    previous.extends = true;
+                }
                 previous.id
             };
             let id = u16::try_from(elements.len()).unwrap();
@@ -633,6 +680,7 @@ impl Table {
                 end,
                 digit,
                 extends: false,
+                repeats: prefix.is_empty() && self.repeats.contains(&point),
             };
             let edge = (parent, point);
             paths.insert(path, edge);
@@ -716,6 +764,7 @@ struct Node {
     end: u16,
     digit: u8,
     extends: bool,
+    repeats: bool,
 }
 
 fn main() {
@@ -835,6 +884,8 @@ fn main() {
         .strip_prefix("[import und-u-co-search]")
         .unwrap();
     let mut korean_search = table.tailor(&format!("{search_rules}\n{local}"));
+    let jamo = table.tailor(rules(&xml["ko"], "\"searchjl\""));
+    assert_eq!(jamo.repeats.len(), 5);
     for (key, weights) in &search.entries {
         assert!(korean_search.entries.remove(key).as_ref() == Some(weights));
     }
@@ -910,6 +961,7 @@ fn main() {
         (Tailoring::STROKE, stroke),
         (Tailoring::ZHUYIN, zhuyin),
         (Tailoring::UNIHAN, unihan),
+        (Tailoring::JAMO, jamo),
     ];
     let mut roots = BTreeSet::new();
     for (root, table) in tables {
@@ -923,7 +975,12 @@ fn main() {
         nodes.extend(point.to_le_bytes());
         nodes.extend(node.id.to_le_bytes());
         nodes.extend(node.end.to_le_bytes());
-        nodes.extend([node.digit, u8::from(node.extends)]);
+        let kind = if node.repeats {
+            2
+        } else {
+            u8::from(node.extends)
+        };
+        nodes.extend([node.digit, kind]);
     }
     fs::write(directory.join("nodes.bin"), nodes).unwrap();
 

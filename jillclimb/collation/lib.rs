@@ -89,6 +89,7 @@ impl Tables {
 struct Weights<'a> {
     units: &'a [u16],
     pending: Pending<'a>,
+    previous: Option<u16>,
     shifted: bool,
 }
 
@@ -97,6 +98,7 @@ impl<'a> Weights<'a> {
         Self {
             units,
             pending: Pending::Elements(&[], 0),
+            previous: None,
             shifted: false,
         }
     }
@@ -157,6 +159,7 @@ impl<'a> Weights<'a> {
             let Some(point) = CodePoint::at(self.units, 0) else {
                 return Ok(None);
             };
+            let previous = self.previous.take();
             let node = tables.first(point);
             if settings.numeric && node.is_some_and(|node| node.digit < 10) {
                 self.shifted = false;
@@ -192,6 +195,16 @@ impl<'a> Weights<'a> {
                 );
                 return Ok(Some(Weight::new(value, reorder)));
             };
+            if node.repeats {
+                // A repeated-prefix mapping tests the preceding character,
+                // even if it matched the same rule. No other contraction
+                // contains these starters, as checked by the builder.
+                self.previous = Some(node.id);
+                if previous == self.previous {
+                    step()?;
+                    node = Node::get(node.id, point).ok_or(Fault::InvalidState)?;
+                }
+            }
             while let Some((next, end)) = node.extend(self.units, 0, step)? {
                 node = next;
                 self.units = self.units.get(end..).ok_or(Fault::InvalidState)?;
@@ -345,6 +358,7 @@ struct Node {
     end: u16,
     digit: u8,
     extends: bool,
+    repeats: bool,
 }
 
 impl Node {
@@ -384,7 +398,8 @@ impl Node {
             id: u16::from_le_bytes([a, b]),
             end: u16::from_le_bytes([c, d]),
             digit,
-            extends: children != 0,
+            extends: children == 1,
+            repeats: children == 2,
         })
     }
 
