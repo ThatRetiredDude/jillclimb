@@ -425,3 +425,40 @@ fn replacement_arguments() {
         }
     }
 }
+
+/// Splitting by a guest matcher preserves object identity, negative zero
+/// and explicit undefined among the surrounding subject slices.
+#[test]
+fn guest_captures() {
+    use regexp_result::Element;
+
+    let mut f = Fixture::new(&units("abc"), &Policy::default());
+    let items = [
+        Element::Substring { start: 0, end: 1 },
+        Element::Capture(Value::Object(f.receiver)),
+        Element::Capture(Value::Number(-0.0)),
+        Element::Capture(Value::Undefined),
+        Element::Substring { start: 2, end: 3 },
+    ];
+    let mut size = List::measure(f.input);
+    for item in items {
+        size.append(&Local, &mut f.budget, &mut f.heap, item)
+            .unwrap();
+    }
+    ready(size.reserve(&Local, &mut f.budget, &mut f.heap)).unwrap();
+    let mut batch = f.heap.batch();
+    let (mut writer, id) = size.write(&Local, &mut f.budget, &mut batch).unwrap();
+    for item in items {
+        writer
+            .append(&Local, &mut f.budget, &mut batch, item)
+            .unwrap();
+    }
+    assert_eq!(writer.length(), size.length());
+    batch.commit();
+    f.array(id, 5);
+    assert_eq!(f.text(id, "0"), units("a"));
+    assert_eq!(f.get(id, "1"), Value::Object(f.receiver));
+    assert!(f.get(id, "2").same_value(Value::Number(-0.0)));
+    assert_eq!(f.get(id, "3"), Value::Undefined);
+    assert_eq!(f.text(id, "4"), units("c"));
+}

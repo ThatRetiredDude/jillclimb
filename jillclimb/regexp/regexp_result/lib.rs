@@ -271,11 +271,40 @@ impl List {
     where
         H: HeapHost,
     {
+        let element = match range {
+            Some(range) => Element::Substring {
+                start: range.start,
+                end: range.end,
+            },
+            None => Element::Capture(Value::Undefined),
+        };
+        self.append(host, budget, heap, element)
+    }
+
+    /// Custom splitters may return arbitrary captures. Preserve their
+    /// identity and type without coercing them or inspecting properties.
+    pub fn append<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        element: Element,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         budget.charge(host, Resource::Fuel, 1)?;
         let i = self.length();
         let next = i.checked_add(1).ok_or(Fault::Overflow)?;
         match &mut self.phase {
             Phase::Measure(layout) => {
+                let range = match element {
+                    Element::Substring { start, end } => Some(start..end),
+                    Element::Capture(value) => {
+                        heap.check_value(value)?;
+                        None
+                    }
+                };
                 let len = self.input.units(heap.strings()?)?.len();
                 layout.element(i, range, len, matches!(self.input, Subject::Stored(_)))?;
                 layout.length = next;
@@ -296,10 +325,11 @@ impl List {
                     heap,
                     prototype: *prototype,
                 };
-                let value = if let Some(range) = range {
-                    Value::String(builder.substring(self.input, range)?)
-                } else {
-                    Value::Undefined
+                let value = match element {
+                    Element::Substring { start, end } => {
+                        Value::String(builder.substring(self.input, start..end)?)
+                    }
+                    Element::Capture(value) => value,
                 };
                 builder.define(*array, key, value)?;
                 *length = next;
@@ -307,6 +337,13 @@ impl List {
         }
         Ok(())
     }
+}
+
+/// One entry of a measured result list.
+#[derive(Clone, Copy, Debug)]
+pub enum Element {
+    Substring { start: usize, end: usize },
+    Capture(Value),
 }
 
 #[derive(Clone, Copy)]
