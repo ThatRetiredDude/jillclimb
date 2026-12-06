@@ -35,7 +35,7 @@ pub enum Legacy {
     BodyVar,
     /// Use the lexical binding already created for an earlier block function.
     RepeatedFunction,
-    /// A later script function replaces this one, even in strict code.
+    /// A later var-scoped function replaces this one, even in strict code.
     Overridden,
 }
 

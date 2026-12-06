@@ -50,6 +50,19 @@ fn shared_parameters() {
     );
 }
 
+/// The last hoisted definition wins. Parameter captures retain their value
+/// and a block function cannot overwrite a formal through Annex B.
+#[test]
+fn replaced_functions() {
+    let source = "function outer(f=7, get=()=>f) {
+        async function* f(){yield 1}
+        function f(){return get()+2}
+        { function f(){return 99} }
+        return f();
+    } outer()";
+    assert_eq!(value(source), Value::Number(9.0));
+}
+
 /// Hoisted functions capture body lexicals. A caught exception restores
 /// the body's environment, including its parameters and variables.
 #[test]

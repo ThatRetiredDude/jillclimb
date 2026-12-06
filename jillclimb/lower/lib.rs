@@ -191,7 +191,7 @@ where
                     let node = pass.take(id)?;
                     if node.legacy == Legacy::Overridden {
                         // The early checks cover all definitions, but only
-                        // the last one creates a function (§16.1.7).
+                        // the last one creates a function (§10.2.11, §16.1.7).
                         let start =
                             usize::try_from(node.subtree_start).map_err(|_| Fault::Overflow)?;
                         if start >= id.index() || !lower_function::is_declaration(node.kind) {

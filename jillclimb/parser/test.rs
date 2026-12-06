@@ -738,11 +738,11 @@ fn block_function_bindings() {
     }
 }
 
-/// Only the last declaration of a script function creates a binding.
-/// Names are decoded, and nested scopes keep their own definitions.
+/// Only the last var-scoped function of each name is instantiated.
+/// A formal parameter still suppresses the additional Annex B binding.
 #[test]
-fn global_function_bindings() {
-    use parser::Legacy::{GlobalVar, None, Overridden};
+fn hoisted_function_bindings() {
+    use parser::Legacy::{BodyVar, GlobalVar, None, Overridden};
 
     let host = Storage::default();
     for (source, expected) in [
@@ -761,6 +761,22 @@ fn global_function_bindings() {
         (
             "function f() { function f() {} } var x = function f(){}",
             &[None, None, None],
+        ),
+        (
+            r"function outer(f, f) { function f(){} { function f(){} } function \u0066(){} }",
+            &[Overridden, None, None, None],
+        ),
+        (
+            "function outer() { function f(){} { function f(){} } function f(){} }",
+            &[Overridden, BodyVar, None, None],
+        ),
+        (
+            "'use strict'; ({f}) => { async function* f(){} var f; function f(){} }",
+            &[Overridden, None, None],
+        ),
+        (
+            "class C { static { function f(){} var f; function f(){} } }",
+            &[Overridden, None],
         ),
     ] {
         let tree = run(parse(
@@ -786,6 +802,14 @@ fn global_function_bindings() {
             (false, "function f(){} function f(){} let f"),
             (false, "let f; function f(){} function f(){}"),
             (false, "function f(){ let a; let a } function f(){}"),
+            (false, "function o(){function f(){let a, a} function f(){}}"),
+            (false, "function o(){let f; function f(){} function f(){}}"),
+            (false, "function o(){function f(){} function f(){} let f}"),
+            (false, "function o(f){function f(){} function f(){} let f}"),
+            (
+                false,
+                "function o(){'use strict'; {function f(){} function f(){}}}",
+            ),
         ],
     );
     scope_cases(true, &[(false, "function f(){} function f(){}")]);
@@ -931,11 +955,15 @@ fn module_names() {
     );
 }
 
-/// Even exhaustion at the final work unit releases the entire parse, and
-/// two deliberately colliding exported names remain distinct on retry.
+/// At every work cutoff the parser releases its storage, including
+/// entries for colliding export names and replaced function definitions.
 #[test]
 fn module_work() {
-    let source = "export {Aa, BB} from 'm'";
+    check_module_work("export {Aa, BB} from 'm'");
+    check_module_work(r"export function f(a){ function a(){} function \u0061(){} }");
+}
+
+fn check_module_work(source: &str) {
     let host = Storage::default();
     let mut policy = Policy::permissive();
     let mut budget = Budget::new(&policy);

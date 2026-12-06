@@ -141,10 +141,8 @@ impl<'a, H: Host> Scopes<'a, H> {
                 }
                 let scope = self.scope(owner)?;
                 let container = self.node(scope)?;
-                let binding = if container.kind == Kind::Script {
-                    Binding::GlobalFunction
-                } else if is_body(container.kind) {
-                    Binding::Var
+                let binding = if container.kind == Kind::Script || is_body(container.kind) {
+                    Binding::VarFunction
                 } else if container.kind != Kind::Module
                     && !container.strict
                     && kind == Kind::FunctionDeclaration
@@ -254,22 +252,12 @@ impl<'a, H: Host> Scopes<'a, H> {
         if kind == Binding::Lexical && identifier_chars(name).eq("let".chars()) {
             return Err(syntax(node));
         }
-        // Keep both accessors in the probe chain. Skip only the matching
-        // complement on insertion so a third declaration always conflicts.
-        let complement = if let Binding::Accessor { setter, is_static } = kind {
-            Some(Binding::Accessor {
-                setter: !setter,
-                is_static,
-            })
-        } else {
-            None
-        };
-        match self.entry(scope, name, complement)? {
+        match self.entry(scope, name, Some(kind))? {
             Entry::Vacant(slot) => self.store(slot, id),
             Entry::Occupied(slot, other) => {
                 if kind == other {
-                    if kind == Binding::GlobalFunction {
-                        // GlobalDeclarationInstantiation creates only the last
+                    if kind == Binding::VarFunction {
+                        // Script and function bodies instantiate only the last
                         // definition of each name, in that definition's order.
                         let previous = self.node(slot)?.scratch.ok_or_else(invalid)?;
                         let function = self.node(previous)?.parent.ok_or_else(invalid)?;
@@ -336,7 +324,7 @@ impl<'a, H: Host> Scopes<'a, H> {
                     Binding::Parameter(_)
                     | Binding::SimpleCatch
                     | Binding::Var
-                    | Binding::GlobalFunction,
+                    | Binding::VarFunction,
                 ) => {}
                 Entry::Occupied(_, Binding::Accessor { .. }) => return Err(invalid()),
                 Entry::Vacant(slot) => {
@@ -375,7 +363,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         let name = self.name(key)?;
         loop {
             if let Entry::Occupied(slot, kind) = self.entry(scope, name, None)?
-                && !matches!(kind, Binding::SimpleCatch | Binding::GlobalFunction)
+                && !matches!(kind, Binding::SimpleCatch | Binding::VarFunction)
                 && self.node(slot)?.scratch != Some(binding)
             {
                 // This also excludes formal parameters (§10.2.11).
@@ -428,7 +416,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         &mut self,
         scope: Id,
         name: &str,
-        complement: Option<Binding>,
+        inserting: Option<Binding>,
     ) -> Result<Entry, ParseError<H::Error>> {
         self.charge(name.len())?;
         let mut hash = scope.index();
@@ -456,7 +444,7 @@ impl<'a, H: Host> Scopes<'a, H> {
                 } else {
                     scope == bound
                 };
-                if same_scope && Some(kind) != complement {
+                if same_scope && !inserting.is_some_and(|new| new.keep_both(kind)) {
                     return Ok(Entry::Occupied(index, kind));
                 }
             }
@@ -507,11 +495,34 @@ enum Binding {
     Lexical,
     Unique,
     LegacyFunction,
-    GlobalFunction,
+    VarFunction,
     Parameter(Id),
     SimpleCatch,
     Var,
     Accessor { setter: bool, is_static: bool },
+}
+
+impl Binding {
+    /// Skip these earlier entries only on insertion. A parameter must
+    /// remain first for Annex B checks, and a third accessor must conflict.
+    fn keep_both(self, earlier: Self) -> bool {
+        match self {
+            Self::VarFunction => matches!(earlier, Self::Parameter(_)),
+            Self::Accessor { setter, is_static } => {
+                earlier
+                    == Self::Accessor {
+                        setter: !setter,
+                        is_static,
+                    }
+            }
+            Self::Lexical
+            | Self::Unique
+            | Self::LegacyFunction
+            | Self::Parameter(_)
+            | Self::SimpleCatch
+            | Self::Var => false,
+        }
+    }
 }
 
 enum Entry {

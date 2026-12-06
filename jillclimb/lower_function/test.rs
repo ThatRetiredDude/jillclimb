@@ -480,3 +480,17 @@ fn async_generator_awaits() {
             .any(|op| matches!(op, Instruction::Await { .. }))
     );
 }
+
+/// Replaced definitions are checked but create no code or closure, even
+/// when the winning definition uses a parameter's name.
+#[test]
+fn function_body_order() {
+    let script = r"function outer(a) { async function* \u0061(){yield 1} function b(){} function a(){return b} }";
+    let program = program(script);
+    assert_eq!(program.source(), Some(script));
+    assert_eq!(program.sections().functions, 3);
+    for (index, text) in [(1, "function b(){}"), (2, "function a(){return b}")] {
+        let function = program.function(FunctionId(index)).unwrap();
+        assert_eq!(source(&program, function), text);
+    }
+}
