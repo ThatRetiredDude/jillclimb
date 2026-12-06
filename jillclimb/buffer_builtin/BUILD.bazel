@@ -6,7 +6,6 @@ _DEPS = [
     "//jillclimb/heap",
     "//jillclimb/intrinsic",
     "//jillclimb/policy",
-    "//jillclimb/property",
     "//jillclimb/typed_array",
     "//jillclimb/value",
 ]
@@ -16,11 +15,12 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
     deps = _DEPS + [
-        "//jillclimb/access",
-        "//jillclimb/binary",
-        "//jillclimb/coerce",
+        "//jillclimb/buffer_ops",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/length",
-        "//jillclimb/to_object",
+        "//jillclimb/primitive",
+        "//jillclimb/proxy_trap",
+        "//jillclimb/species_constructor",
     ],
 )
 
@@ -32,5 +32,16 @@ host_test(
         ":buffer_builtin",
         "//jillclimb/bootstrap",
         "//jillclimb/heap_test_host",
+        "//jillclimb/property",
+    ],
+)
+
+host_test(
+    name = "script_test",
+    size = "small",
+    src = "script.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
     ],
 )

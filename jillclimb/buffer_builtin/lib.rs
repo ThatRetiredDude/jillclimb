@@ -1,413 +1,500 @@
-//! `ArrayBuffer` and single-agent `SharedArrayBuffer` built-ins.
-
+//! Resumable `ArrayBuffer` and single-agent `SharedArrayBuffer` operations.
 #![no_std]
 #![forbid(unsafe_code)]
 
-use core::fmt;
+use core::pin::pin;
 
-use binary::to_integer_saturating;
-use buffers::{BufferHost, BufferId, Buffers};
-use call::{BuiltinStep, Call, ErrorKind};
-use coerce::to_number;
-use heap::{Heap, HeapHost, ObjectKind};
+use buffer_ops::Source;
+use buffers::{BufferHost, BufferId};
+use call::BuiltinStep::{Return, Throw};
+use call::CallStep::Complete;
+use call::{Arguments, Call, CallStep, ErrorKind};
+use heap::{HeapHost, ObjectKind};
 use intrinsic::{
-    ArrayBufferMethod, Builtin, Intrinsic, SharedArrayBufferMethod, TypedArrayMethod,
-    WellKnownSymbol,
+    ArrayBufferMethod as Method, Builtin, Intrinsic, SharedArrayBufferMethod as Shared,
 };
 use length::Length;
-use policy::{Budget, Fault, Resource};
-use property::Kind;
-use to_object::get_prototype_from_constructor;
-use typed_array::{Buffer, Error, Transfer};
-use value::{ObjectId, PropertyKey, Value};
+use policy::{Fault, Resource};
+use primitive::Hint;
+use typed_array::{Buffer, Transfer};
+use value::{ObjectId, Value};
 
-/// Synchronous argument processing before requesting any storage. The VM
-/// checks incoming handles and constructibility before dispatch.
-pub struct Inputs<'a, H: HeapHost + BufferHost> {
-    pub host: &'a H,
-    pub budget: &'a mut Budget,
-    pub heap: &'a Heap<H>,
-    pub buffers: &'a Buffers<H>,
-}
+pub use buffer_ops::{Backing, Failure, Inputs, State};
 
-impl<H: HeapHost + BufferHost> Inputs<'_, H> {
-    pub fn number(&mut self, value: Value) -> Result<f64, Failure<H::Error>> {
-        to_number(self.host, self.budget, self.heap, value)?.ok_or(Failure::Guest(ErrorKind::Type))
-    }
+const TYPE_ERROR: CallStep<Resume> = Complete(call::BuiltinStep::Error(ErrorKind::Type));
 
-    pub fn integer(&mut self, value: Value) -> Result<i64, Failure<H::Error>> {
-        Ok(to_integer_saturating(self.number(value)?))
-    }
-
-    pub fn index(&mut self, value: Value) -> Result<usize, Failure<H::Error>> {
-        let n = self.number(value)?;
-        Ok(Length::from_index(n)
-            .ok_or(Failure::Guest(ErrorKind::Range))?
-            .get())
-    }
-
-    pub fn optional_index(&mut self, value: Value) -> Result<Option<usize>, Failure<H::Error>> {
-        if matches!(value, Value::Undefined) {
-            return Ok(None);
-        }
-        Ok(Some(self.index(value)?))
-    }
-
-    pub fn property(&mut self, object: ObjectId, name: &[u16]) -> Result<Value, Fault<H::Error>> {
-        match access::named(self.host, self.budget, self.heap, object, name)? {
-            access::Get::Value(value) => Ok(value),
-            // TODO(anp) resume this operation after invoking the getter in the VM.
-            access::Get::Getter(_) => Err(Fault::Unsupported),
-        }
-    }
-
-    pub fn buffer(&self, value: Value) -> Result<Backing, Failure<H::Error>> {
-        let Value::Object(object) = value else {
-            return Err(Failure::Guest(ErrorKind::Type));
-        };
-        let ObjectKind::ArrayBuffer(id) = self.heap.kind(object)? else {
-            return Err(Failure::Guest(ErrorKind::Type));
-        };
-        Ok(Backing {
-            object,
-            id,
-            shape: self.buffers.get(id)?.0,
-        })
-    }
-
-    /// Only default species construction can finish without another VM frame.
-    pub fn default_species(
-        &mut self,
-        object: ObjectId,
-        default: Intrinsic,
-    ) -> Result<(), Failure<H::Error>> {
-        let constructor = self.property(object, &b"constructor".map(u16::from))?;
-        if matches!(constructor, Value::Undefined) {
-            return Ok(());
-        }
-        let Value::Object(id) = constructor else {
-            return Err(Failure::Guest(ErrorKind::Type));
-        };
-        let key = PropertyKey::Symbol(self.heap.well_known(WellKnownSymbol::Species)?);
-        let Some(desc) = self.heap.lookup(self.host, self.budget, id, key)? else {
-            return Ok(());
-        };
-        let species = match desc.kind {
-            Kind::Data { value, .. } => value,
-            Kind::Accessor { get: None, .. } => return Ok(()),
-            Kind::Accessor { get: Some(get), .. } => {
-                if !matches!(
-                    self.heap.kind(get)?,
-                    ObjectKind::Builtin(
-                        Builtin::ArrayBuffer(ArrayBufferMethod::Species)
-                            | Builtin::SharedArrayBuffer(SharedArrayBufferMethod::Species)
-                            | Builtin::TypedArray(TypedArrayMethod::Species)
-                    )
-                ) {
-                    return Err(Failure::Fault(Fault::Unsupported));
-                }
-                constructor
-            }
-        };
-        if matches!(species, Value::Undefined | Value::Null) {
-            return Ok(());
-        }
-        let Value::Object(target) = species else {
-            return Err(Failure::Guest(ErrorKind::Type));
-        };
-        if target == self.heap.intrinsic(default)? {
-            return Ok(());
-        }
-        let kind = self.heap.kind(target)?;
-        if !kind.is_callable()
-            || matches!(kind, ObjectKind::Builtin(builtin) if !builtin.is_constructor())
-        {
-            return Err(Failure::Guest(ErrorKind::Type));
-        }
-        // TODO(anp) construct through the VM and revalidate after user code.
-        Err(Failure::Fault(Fault::Unsupported))
-    }
-
-    fn plan(&mut self, method: Builtin, call: Call<'_>) -> Result<Action, Failure<H::Error>> {
-        let (method, shared) = if let Builtin::ArrayBuffer(method) = method {
-            (method, false)
-        } else if let Builtin::SharedArrayBuffer(method) = method {
-            (
-                match method {
-                    SharedArrayBufferMethod::Constructor => ArrayBufferMethod::Constructor,
-                    SharedArrayBufferMethod::Species => ArrayBufferMethod::Species,
-                    SharedArrayBufferMethod::ByteLength => ArrayBufferMethod::ByteLength,
-                    SharedArrayBufferMethod::Grow => ArrayBufferMethod::Resize,
-                    SharedArrayBufferMethod::Growable => ArrayBufferMethod::Resizable,
-                    SharedArrayBufferMethod::MaxByteLength => ArrayBufferMethod::MaxByteLength,
-                    SharedArrayBufferMethod::Slice => ArrayBufferMethod::Slice,
-                },
-                true,
-            )
-        } else {
-            return Err(Failure::Fault(Fault::InvalidState));
-        };
-        let prototype = if shared {
-            Intrinsic::SharedArrayBufferPrototype
-        } else {
-            Intrinsic::ArrayBufferPrototype
-        };
-        let first = call.arg(0);
-        if method == ArrayBufferMethod::Constructor {
-            let target = call.new_target.ok_or(Failure::Guest(ErrorKind::Type))?;
-            let n = self.index(first)?;
-            let maximum = if let Value::Object(options) = call.arg(1) {
-                let value = self.property(options, &b"maxByteLength".map(u16::from))?;
-                self.optional_index(value)?
-            } else {
-                None
-            };
-            let shape = if shared {
-                Buffer::shared(n, maximum)?
-            } else {
-                Buffer::new(n, maximum)?
-            };
-            let prototype = get_prototype_from_constructor(
-                self.host,
-                self.budget,
-                self.heap,
-                target,
-                prototype,
-            )?;
-            return Ok(Action::Create {
-                shape,
-                prototype,
-                source: Source::Empty,
-            });
-        }
-        if call.new_target.is_some() {
-            return Err(Failure::Guest(ErrorKind::Type));
-        }
-        if method == ArrayBufferMethod::Species {
-            return Ok(Action::Return(call.receiver));
-        }
-        if method == ArrayBufferMethod::IsView {
-            let is_view = if let Value::Object(id) = first {
-                matches!(
-                    self.heap.kind(id)?,
-                    ObjectKind::DataView { .. } | ObjectKind::TypedArray { .. }
-                )
-            } else {
-                false
-            };
-            return Ok(Action::Return(Value::Boolean(is_view)));
-        }
-        let Backing { object, id, shape } = self.buffer(call.receiver)?;
-        if shape.is_shared() != shared {
-            return Err(Failure::Guest(ErrorKind::Type));
-        }
-        let length = Length::new(shape.byte_length()).ok_or(Fault::InvalidState)?;
-        let value = match method {
-            ArrayBufferMethod::ByteLength => Value::Number(length.number()),
-            ArrayBufferMethod::Detached => Value::Boolean(shape.is_detached()),
-            ArrayBufferMethod::MaxByteLength => {
-                let max = Length::new(shape.max_byte_length()).ok_or(Fault::InvalidState)?;
-                Value::Number(max.number())
-            }
-            ArrayBufferMethod::Resizable => Value::Boolean(!shape.is_fixed_length()),
-            ArrayBufferMethod::Resize => {
-                if shape.is_fixed_length() {
-                    return Err(Failure::Guest(ErrorKind::Type));
-                }
-                let n = self.index(first)?;
-                let next = if shared {
-                    shape.grown(n)?
-                } else {
-                    shape.resized(n)?
-                };
-                return Ok(Action::Resize(id, next));
-            }
-            ArrayBufferMethod::Transfer | ArrayBufferMethod::TransferToFixedLength => {
-                let n = self.optional_index(first)?;
-                let mode = if method == ArrayBufferMethod::Transfer {
-                    Transfer::Preserve
-                } else {
-                    Transfer::Fixed
-                };
-                return Ok(Action::Create {
-                    shape: shape.transferred(n, mode)?,
-                    prototype: self.heap.intrinsic(prototype)?,
-                    source: Source::Transfer(id, mode),
-                });
-            }
-            ArrayBufferMethod::Slice => {
-                if shape.is_detached() {
-                    return Err(Failure::Guest(ErrorKind::Type));
-                }
-                let start = length.clamped_index(self.integer(first)?);
-                let end = if matches!(call.arg(1), Value::Undefined) {
-                    length.get()
-                } else {
-                    length.clamped_index(self.integer(call.arg(1))?)
-                };
-                let size = end.saturating_sub(start);
-                let default = if shared {
-                    Intrinsic::SharedArrayBuffer
-                } else {
-                    Intrinsic::ArrayBuffer
-                };
-                self.default_species(object, default)?;
-                let shape = if shared {
-                    Buffer::shared(size, None)?
-                } else {
-                    Buffer::new(size, None)?
-                };
-                return Ok(Action::Create {
-                    shape,
-                    prototype: self.heap.intrinsic(prototype)?,
-                    source: Source::Slice(id, start),
-                });
-            }
-            ArrayBufferMethod::Constructor
-            | ArrayBufferMethod::IsView
-            | ArrayBufferMethod::Species => {
-                return Err(Failure::Fault(Fault::InvalidState));
-            }
-        };
-        Ok(Action::Return(value))
-    }
-}
+/// Guest calls retain only the next step and the inputs specified to
+/// precede it. Backing storage is always acquired anew on resumption.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Next);
 
 #[derive(Clone, Copy, Debug)]
-pub struct Backing {
-    pub object: ObjectId,
-    pub id: BufferId,
-    pub shape: Buffer,
+enum Next {
+    Number(Input, primitive::Resume),
+    Maximum(Constructor, usize),
+    Prototype(Buffer, ObjectId),
+    Species(Slice, species_constructor::Resume),
+    Target(Slice),
 }
 
 enum Action {
     Return(Value),
+    Convert(Input, Value),
+    Maximum(Constructor, usize, ObjectId),
+    Prototype(Buffer, ObjectId),
     Resize(BufferId, Buffer),
-    Create {
-        shape: Buffer,
-        prototype: ObjectId,
-        source: Source,
-    },
+    Create(Buffer, ObjectId, Source),
+    Species(Slice),
 }
 
-#[derive(Clone, Copy)]
-enum Source {
-    Empty,
-    Slice(BufferId, usize),
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Length(Constructor, Value),
+    Maximum(Constructor, usize),
+    Resize(BufferId),
     Transfer(BufferId, Transfer),
+    First(Slice, Value),
+    Last(Slice),
 }
 
-/// Buffer argument errors throw in guest code. Resource and storage
-/// failures always bypass guest handlers.
-#[derive(Debug)]
-pub enum Failure<E> {
-    Guest(ErrorKind),
-    Fault(Fault<E>),
-}
-
-impl<E> Failure<E> {
-    pub fn completion(self) -> Result<BuiltinStep, Fault<E>> {
+impl Input {
+    fn converted<H>(
+        self,
+        state: &mut State<'_, H>,
+        value: Value,
+    ) -> Result<Action, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost,
+    {
         match self {
-            Self::Guest(kind) => Ok(BuiltinStep::Error(kind)),
-            Self::Fault(fault) => Err(fault),
-        }
-    }
-}
-
-impl<E> From<Error> for Failure<E> {
-    fn from(error: Error) -> Self {
-        Self::Guest(match error {
-            Error::Detached | Error::ViewOutOfBounds | Error::FixedLength | Error::WrongKind => {
-                ErrorKind::Type
+            Self::Length(ctor, options) => {
+                let size = state.inputs().index(value)?;
+                if let Value::Object(id) = options {
+                    Ok(Action::Maximum(ctor, size, id))
+                } else {
+                    ctor.prepare(size, None)
+                }
             }
-            Error::InvalidLength
-            | Error::InvalidOffset
-            | Error::Misaligned
-            | Error::InvalidIndex => ErrorKind::Range,
-        })
-    }
-}
-
-impl<E> From<Fault<E>> for Failure<E> {
-    fn from(fault: Fault<E>) -> Self {
-        Self::Fault(fault)
-    }
-}
-
-impl<E: fmt::Display> fmt::Display for Failure<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Guest(kind) => kind.fmt(f),
-            Self::Fault(fault) => fault.fmt(f),
+            Self::Maximum(ctor, size) => ctor.prepare(size, Some(state.inputs().index(value)?)),
+            Self::Resize(id) => {
+                let n = state.inputs().index(value)?;
+                let shape = state.buffers.get(id)?.0;
+                let shape = if shape.is_shared() {
+                    shape.grown(n)?
+                } else {
+                    shape.resized(n)?
+                };
+                Ok(Action::Resize(id, shape))
+            }
+            Self::Transfer(id, mode) => {
+                let size = state.inputs().index(value)?;
+                transfer(state, id, Some(size), mode)
+            }
+            Self::First(mut slice, end) => {
+                slice.start = slice.length.clamped_index(state.inputs().integer(value)?);
+                if matches!(end, Value::Undefined) {
+                    slice.bound(slice.length.get())
+                } else {
+                    Ok(Action::Convert(Self::Last(slice), end))
+                }
+            }
+            Self::Last(slice) => {
+                slice.bound(slice.length.clamped_index(state.inputs().integer(value)?))
+            }
         }
     }
 }
 
-impl<E: core::error::Error + 'static> core::error::Error for Failure<E> {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Guest(kind) => Some(kind),
-            Self::Fault(fault) => Some(fault),
+#[derive(Clone, Copy, Debug)]
+struct Constructor {
+    target: ObjectId,
+    shared: bool,
+}
+
+impl Constructor {
+    fn prepare<E>(self, size: usize, maximum: Option<usize>) -> Result<Action, Failure<E>> {
+        let shape = if self.shared {
+            Buffer::shared(size, maximum)?
+        } else {
+            Buffer::new(size, maximum)?
+        };
+        Ok(Action::Prototype(shape, self.target))
+    }
+
+    fn maximum<E>(self, size: usize, value: Value) -> Result<Action, Failure<E>> {
+        if matches!(value, Value::Undefined) {
+            self.prepare(size, None)
+        } else {
+            Ok(Action::Convert(Input::Maximum(self, size), value))
         }
     }
 }
 
-pub async fn call<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    buffers: &mut Buffers<H>,
+#[derive(Clone, Copy, Debug)]
+struct Slice {
+    source: ObjectId,
+    start: usize,
+    length: Length,
+    shared: bool,
+}
+
+impl Slice {
+    /// Relative indices use the original length, even if conversion
+    /// detached or resized the source. Only the copy uses live bounds.
+    fn bound<E>(mut self, end: usize) -> Result<Action, Failure<E>> {
+        self.length = Length::new(end.saturating_sub(self.start)).ok_or(Fault::InvalidState)?;
+        Ok(Action::Species(self))
+    }
+
+    const fn default(self) -> Intrinsic {
+        if self.shared {
+            Intrinsic::SharedArrayBuffer
+        } else {
+            Intrinsic::ArrayBuffer
+        }
+    }
+
+    async fn construct<H>(
+        self,
+        state: &mut State<'_, H>,
+        step: CallStep<species_constructor::Resume>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost,
+    {
+        let Complete(Return(Value::Object(callee))) = step else {
+            return Ok(step.map_resume(|next| Resume(Next::Species(self, next))));
+        };
+        if callee != state.heap.intrinsic(self.default())? {
+            return Ok(CallStep::Forward {
+                callee,
+                receiver: Value::Undefined,
+                new_target: Some(callee),
+                args: call::Source::Values(Arguments::One(Value::Number(self.length.number()))),
+                resume: Resume(Next::Target(self)),
+            });
+        }
+        // The intrinsic constructor has a fixed prototype and receives
+        // only the integer length. No guest code can run during allocation.
+        let source = match state.inputs().buffer(Value::Object(self.source)) {
+            Ok(source) => source,
+            Err(error) => return Ok(Complete(error.completion()?)),
+        };
+        if source.shape.is_detached() {
+            return Ok(TYPE_ERROR);
+        }
+        let n = self.length.get();
+        let shape = if self.shared {
+            Buffer::shared(n, None)
+        } else {
+            Buffer::new(n, None)
+        }
+        .map_err(|_| Fault::InvalidState)?;
+        let prototype = state.heap.intrinsic(prototype(self.shared))?;
+        let value =
+            pin!(state.create(shape, prototype, Source::Slice(source.id, self.start))).await?;
+        Ok(Complete(Return(Value::Object(value))))
+    }
+
+    async fn finish<H>(
+        self,
+        state: &mut State<'_, H>,
+        value: Value,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost,
+    {
+        let target = match state.inputs().buffer(value) {
+            Ok(target) => target,
+            Err(error) => return Ok(Complete(error.completion()?)),
+        };
+        let source = match state.inputs().buffer(Value::Object(self.source)) {
+            Ok(source) => source,
+            Err(error) => return Ok(Complete(error.completion()?)),
+        };
+        if target.shape.is_shared() != self.shared
+            || target.shape.is_detached()
+            || target.id == source.id
+            || target.shape.byte_length() < self.length.get()
+            || source.shape.is_detached()
+        {
+            return Ok(TYPE_ERROR);
+        }
+        pin!(state.copy(source.id, self.start, target.id, self.length.get())).await?;
+        Ok(Complete(Return(value)))
+    }
+}
+
+pub async fn begin<H>(
+    state: &mut State<'_, H>,
     method: Builtin,
     call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
+) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BufferHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
-    let mut input = Inputs {
-        host,
-        budget,
-        heap,
-        buffers,
-    };
-    let action = match input.plan(method, call) {
-        Ok(action) => action,
-        Err(error) => return error.completion(),
-    };
-    let (shape, prototype, source) = match action {
-        Action::Return(value) => return Ok(BuiltinStep::Return(value)),
-        Action::Resize(id, shape) => {
-            buffers.resize(host, budget, id, shape).await?;
-            return Ok(BuiltinStep::Return(Value::Undefined));
+    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    let action = plan(state, method, call);
+    pin!(advance(state, action)).await
+}
+
+pub async fn resume<H>(
+    state: &mut State<'_, H>,
+    next: Resume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost,
+{
+    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            state.heap.check_value(error)?;
+            return Ok(Complete(Throw(error)));
         }
-        Action::Create {
-            shape,
-            prototype,
-            source,
-        } => (shape, prototype, source),
     };
-    let mut prepared = buffers.prepare(host, budget, shape).await?;
-    if let Source::Slice(id, start) = source {
-        prepared = prepared.initialize(|store, data, meter| {
-            let src = store.get(id)?.1.get(start..).ok_or(Fault::InvalidState)?;
-            if data.len() > src.len() {
-                return Err(Fault::InvalidState);
+    state.heap.check_value(value)?;
+    let action = match next.0 {
+        Next::Number(input, more) => {
+            let step = pin!(primitive::resume(
+                state.host,
+                state.budget,
+                state.heap,
+                more,
+                Ok(value)
+            ))
+            .await?;
+            let Complete(Return(value)) = step else {
+                return Ok(step.map_resume(|more| Resume(Next::Number(input, more))));
+            };
+            input.converted(state, value)
+        }
+        Next::Maximum(ctor, size) => ctor.maximum(size, value),
+        Next::Prototype(shape, target) => {
+            let Some(proto) = constructor_prototype::finish(
+                state.host,
+                state.budget,
+                state.heap,
+                target,
+                value,
+                prototype(shape.is_shared()),
+            )?
+            else {
+                return Ok(TYPE_ERROR);
+            };
+            Ok(Action::Create(shape, proto, Source::Empty))
+        }
+        Next::Species(slice, more) => {
+            let step = pin!(more.resume(state.host, state.budget, state.heap, Ok(value))).await?;
+            return pin!(slice.construct(state, step)).await;
+        }
+        Next::Target(slice) => return pin!(slice.finish(state, value)).await,
+    };
+    pin!(advance(state, action)).await
+}
+
+async fn advance<H>(
+    state: &mut State<'_, H>,
+    mut pending: Result<Action, Failure<H::Error>>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost,
+{
+    loop {
+        let action = match pending {
+            Ok(action) => action,
+            Err(error) => return Ok(Complete(error.completion()?)),
+        };
+        pending = match action {
+            Action::Return(value) => return Ok(Complete(Return(value))),
+            Action::Resize(id, shape) => {
+                pin!(state.buffers.resize(state.host, state.budget, id, shape)).await?;
+                return Ok(Complete(Return(Value::Undefined)));
             }
-            for (dest, byte) in data.iter_mut().zip(src) {
-                meter.charge(host, Resource::Fuel, 1)?;
-                *dest = *byte;
+            Action::Create(shape, prototype, source) => {
+                let object = pin!(state.create(shape, prototype, source)).await?;
+                return Ok(Complete(Return(Value::Object(object))));
             }
-            Ok(())
-        })?;
+            Action::Convert(input, value) => {
+                let step = pin!(primitive::begin(
+                    state.host,
+                    state.budget,
+                    state.heap,
+                    value,
+                    Hint::Number
+                ))
+                .await?;
+                let Complete(Return(value)) = step else {
+                    return Ok(step.map_resume(|more| Resume(Next::Number(input, more))));
+                };
+                input.converted(state, value)
+            }
+            Action::Maximum(ctor, size, options) => {
+                let name = b"maxByteLength".map(u16::from);
+                let step = pin!(proxy_trap::read_named(
+                    state.host,
+                    state.budget,
+                    state.heap,
+                    options,
+                    &name
+                ))
+                .await?;
+                let Complete(Return(value)) = step else {
+                    return Ok(step.map_resume(|()| Resume(Next::Maximum(ctor, size))));
+                };
+                ctor.maximum(size, value)
+            }
+            Action::Prototype(shape, target) => {
+                let step = pin!(constructor_prototype::begin(
+                    state.host,
+                    state.budget,
+                    state.heap,
+                    target,
+                    prototype(shape.is_shared())
+                ))
+                .await?;
+                match step {
+                    constructor_prototype::Step::Ready(proto) => {
+                        Ok(Action::Create(shape, proto, Source::Empty))
+                    }
+                    constructor_prototype::Step::Invoke(step) => {
+                        return Ok(step.map_resume(|()| Resume(Next::Prototype(shape, target))));
+                    }
+                }
+            }
+            Action::Species(slice) => {
+                let step = pin!(species_constructor::begin(
+                    state.host,
+                    state.budget,
+                    state.heap,
+                    slice.source,
+                    slice.default()
+                ))
+                .await?;
+                return pin!(slice.construct(state, step)).await;
+            }
+        };
     }
-    heap.reserve(host, prepared.budget(), 1, 0).await?;
-    let mut batch = heap.batch();
-    let kind = ObjectKind::ArrayBuffer(prepared.id());
-    let object = batch.create_object(host, prepared.budget(), kind, Some(prototype))?;
-    match source {
-        Source::Transfer(id, mode) => prepared.commit_transfer(id, mode)?,
-        Source::Empty | Source::Slice(..) => prepared.commit()?,
+}
+
+const fn prototype(shared: bool) -> Intrinsic {
+    if shared {
+        Intrinsic::SharedArrayBufferPrototype
+    } else {
+        Intrinsic::ArrayBufferPrototype
+    }
+}
+
+fn transfer<H>(
+    state: &State<'_, H>,
+    id: BufferId,
+    size: Option<usize>,
+    mode: Transfer,
+) -> Result<Action, Failure<H::Error>>
+where
+    H: HeapHost + BufferHost,
+{
+    let shape = state.buffers.get(id)?.0.transferred(size, mode)?;
+    Ok(Action::Create(
+        shape,
+        state.heap.intrinsic(Intrinsic::ArrayBufferPrototype)?,
+        Source::Transfer(id, mode),
+    ))
+}
+
+fn plan<H>(
+    state: &mut State<'_, H>,
+    method: Builtin,
+    call: Call<'_>,
+) -> Result<Action, Failure<H::Error>>
+where
+    H: HeapHost + BufferHost,
+{
+    let (method, shared) = if let Builtin::ArrayBuffer(method) = method {
+        (method, false)
+    } else if let Builtin::SharedArrayBuffer(method) = method {
+        let method = match method {
+            Shared::Constructor => Method::Constructor,
+            Shared::Species => Method::Species,
+            Shared::ByteLength => Method::ByteLength,
+            Shared::Grow => Method::Resize,
+            Shared::Growable => Method::Resizable,
+            Shared::MaxByteLength => Method::MaxByteLength,
+            Shared::Slice => Method::Slice,
+        };
+        (method, true)
+    } else {
+        return Err(Failure::Fault(Fault::InvalidState));
     };
-    batch.commit();
-    Ok(BuiltinStep::Return(Value::Object(object)))
+    let first = call.arg(0);
+    if method == Method::Constructor {
+        let target = call.new_target.ok_or(Failure::Guest(ErrorKind::Type))?;
+        let ctor = Constructor { target, shared };
+        return Ok(Action::Convert(Input::Length(ctor, call.arg(1)), first));
+    }
+    if call.new_target.is_some() {
+        return Err(Failure::Guest(ErrorKind::Type));
+    }
+    if method == Method::Species {
+        return Ok(Action::Return(call.receiver));
+    }
+    if method == Method::IsView {
+        let is_view = if let Value::Object(id) = first {
+            matches!(
+                state.heap.kind(id)?,
+                ObjectKind::DataView { .. } | ObjectKind::TypedArray { .. }
+            )
+        } else {
+            false
+        };
+        return Ok(Action::Return(Value::Boolean(is_view)));
+    }
+    let Backing { object, id, shape } = state.inputs().buffer(call.receiver)?;
+    if shape.is_shared() != shared {
+        return Err(Failure::Guest(ErrorKind::Type));
+    }
+    let length = Length::new(shape.byte_length()).ok_or(Fault::InvalidState)?;
+    let value = match method {
+        Method::ByteLength => Value::Number(length.number()),
+        Method::Detached => Value::Boolean(shape.is_detached()),
+        Method::MaxByteLength => {
+            let max = Length::new(shape.max_byte_length()).ok_or(Fault::InvalidState)?;
+            Value::Number(max.number())
+        }
+        Method::Resizable => Value::Boolean(!shape.is_fixed_length()),
+        Method::Resize => {
+            if shape.is_fixed_length() {
+                return Err(Failure::Guest(ErrorKind::Type));
+            }
+            return Ok(Action::Convert(Input::Resize(id), first));
+        }
+        Method::Transfer | Method::TransferToFixedLength => {
+            let mode = if method == Method::Transfer {
+                Transfer::Preserve
+            } else {
+                Transfer::Fixed
+            };
+            if matches!(first, Value::Undefined) {
+                return transfer(state, id, None, mode);
+            }
+            return Ok(Action::Convert(Input::Transfer(id, mode), first));
+        }
+        Method::Slice => {
+            if shape.is_detached() {
+                return Err(Failure::Guest(ErrorKind::Type));
+            }
+            let slice = Slice {
+                source: object,
+                start: 0,
+                length,
+                shared,
+            };
+            return Ok(Action::Convert(Input::First(slice, call.arg(1)), first));
+        }
+        Method::Constructor | Method::IsView | Method::Species => {
+            return Err(Failure::Fault(Fault::InvalidState));
+        }
+    };
+    Ok(Action::Return(value))
 }

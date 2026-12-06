@@ -29,6 +29,7 @@ pub enum Resume {
     Reflect(view_reflect::Resume),
     Atomics(atomics_builtin::Resume),
     Data(data_builtin::Resume),
+    Buffer(buffer_builtin::Resume),
 }
 
 pub fn handles<H>(heap: &Heap<H>, method: Builtin, call: Call<'_>) -> Result<bool, Fault<H::Error>>
@@ -82,31 +83,27 @@ where
             return output;
         }
     }
-    let done = if matches!(
+    if matches!(
         method,
         Builtin::ArrayBuffer(_) | Builtin::SharedArrayBuffer(_)
     ) {
-        pin!(buffer_builtin::call(
-            state.host,
-            state.budget,
-            state.heap,
-            state.buffers,
-            method,
-            call
-        ))
-        .await?
-    } else {
-        pin!(view_builtin::call(
-            state.host,
-            state.budget,
-            state.heap,
-            state.buffers,
-            state.integers,
-            method,
-            call
-        ))
-        .await?
-    };
+        invoke!(
+            output,
+            Buffer,
+            buffer_builtin::begin(&mut storage(state), method, call)
+        );
+        return output;
+    }
+    let done = pin!(view_builtin::call(
+        state.host,
+        state.budget,
+        state.heap,
+        state.buffers,
+        state.integers,
+        method,
+        call,
+    ))
+    .await?;
     Ok(CallStep::Complete(done))
 }
 
@@ -135,7 +132,24 @@ where
         ),
         Resume::Arguments(next) => invoke!(output, Arguments, next.resume(state, call, result)),
         Resume::Codec(next) => invoke!(output, Codec, uint8_builtin::resume(state, next, result)),
+        Resume::Buffer(next) => invoke!(
+            output,
+            Buffer,
+            buffer_builtin::resume(&mut storage(state), next, result)
+        ),
         Resume::Data(next) => invoke!(output, Data, data_builtin::resume(state, next, result)),
     }
     output
+}
+
+const fn storage<'a, H>(state: &'a mut Views<'_, H>) -> buffer_builtin::State<'a, H>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    buffer_builtin::State {
+        host: state.host,
+        budget: state.budget,
+        heap: state.heap,
+        buffers: state.buffers,
+    }
 }

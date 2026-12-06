@@ -4,13 +4,13 @@
 #![cfg(test)]
 
 use bootstrap::initialize;
-use buffer_builtin::call;
+use buffer_builtin::{State, begin};
 use buffers::{BufferId, Buffers};
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{ArrayBufferMethod, Builtin, Intrinsic, SharedArrayBufferMethod};
-use policy::{Budget, Fault, Policy};
+use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Descriptor;
 use typed_array::DataView;
 use value::{ObjectId, PropertyKey, Value};
@@ -23,7 +23,11 @@ struct Realm {
 
 impl Realm {
     fn new() -> Self {
-        let mut budget = Budget::new(&Policy::default());
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
         let heap = ready(initialize(&Local, &mut budget)).unwrap();
         Self {
             budget,
@@ -39,11 +43,8 @@ impl Realm {
         args: &[Value],
         target: Option<ObjectId>,
     ) -> BuiltinStep {
-        ready(call(
-            &Local,
-            &mut self.budget,
-            &mut self.heap,
-            &mut self.buffers,
+        let step = ready(begin(
+            &mut self.state(),
             method,
             Call {
                 receiver,
@@ -51,7 +52,20 @@ impl Realm {
                 args,
             },
         ))
-        .unwrap()
+        .unwrap();
+        let CallStep::Complete(done) = step else {
+            panic!("{step:?}")
+        };
+        done
+    }
+
+    const fn state(&mut self) -> State<'_, Local> {
+        State {
+            host: &Local,
+            budget: &mut self.budget,
+            heap: &mut self.heap,
+            buffers: &mut self.buffers,
+        }
     }
 
     fn construct(&mut self, shared: bool, args: &[Value]) -> BuiltinStep {
@@ -267,15 +281,8 @@ fn error_ordering() {
         args: &args,
     };
     assert!(matches!(
-        ready(call(
-            &Local,
-            &mut realm.budget,
-            &mut realm.heap,
-            &mut realm.buffers,
-            method,
-            invocation
-        )),
-        Err(Fault::Unsupported)
+        ready(begin(&mut realm.state(), method, invocation)),
+        Ok(CallStep::Call { .. })
     ));
     assert!(!realm.buffers.get(realm.id(next)).unwrap().0.is_detached());
 }
@@ -311,4 +318,47 @@ fn shared_brand() {
     assert!(shape.is_shared());
     assert!(shape.is_fixed_length());
     assert_eq!(bytes.len(), 3);
+}
+
+/// Copying into a species result charges the staged destination and each
+/// copied byte. Exhaustion must preserve both buffers and live charges.
+#[test]
+fn transactional_copy() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (resource, required) in [(Resource::MemoryBytes, 4), (Resource::Fuel, 7)] {
+            for remaining in [0, required - 1, required] {
+                let limit = 10_000_000;
+                let mut policy = policy.clone();
+                policy.set(resource, Limit::Finite(limit));
+                let mut realm = Realm::with_policy(&policy);
+                let from = object(realm.construct(false, &[Value::Number(3.0)]));
+                let to = object(realm.construct(false, &[Value::Number(4.0)]));
+                let (from, to) = (realm.id(from), realm.id(to));
+                realm
+                    .buffers
+                    .get_mut(from)
+                    .unwrap()
+                    .1
+                    .copy_from_slice(&[9, 8, 7]);
+                realm.buffers.get_mut(to).unwrap().1.fill(1);
+                let spent = realm.budget.used(resource);
+                realm
+                    .budget
+                    .charge(&Local, resource, limit - spent - remaining)
+                    .unwrap();
+                let bytes = realm.budget.used(Resource::MemoryBytes);
+                let result = ready(realm.state().copy(from, 0, to, 3));
+                if remaining < required {
+                    assert_eq!(result, Err(Fault::Exhausted(resource)));
+                    assert_eq!(realm.buffers.get(to).unwrap().1, [1, 1, 1, 1]);
+                } else {
+                    result.unwrap();
+                    assert_eq!(realm.buffers.get(to).unwrap().1, [9, 8, 7, 1]);
+                }
+                assert_eq!(realm.buffers.get(from).unwrap().1, [9, 8, 7]);
+                assert_eq!(realm.budget.used(Resource::MemoryBytes), bytes);
+                assert_eq!(realm.budget.used(Resource::HostOperations), 0);
+            }
+        }
+    }
 }
