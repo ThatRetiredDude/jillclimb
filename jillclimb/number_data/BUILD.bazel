@@ -5,6 +5,7 @@ host_binary(
     src = "generate.rs",
     deps = [
         "//jillclimb/number_data/layout_source",
+        "//jillclimb/number_data/locale_source",
         "//jillclimb/number_unit",
         "//jillclimb/ucd/cldr_xml",
     ],
@@ -24,6 +25,12 @@ filegroup(
         "@cldr//:common/main/root.xml",
         "@cldr//:common/main/zh.xml",
         "@cldr//:common/main/zh_Hant.xml",
+    ],
+    visibility = [
+        "//jillclimb/duration_format:__pkg__",
+        "//jillclimb/list_format:__pkg__",
+        "//jillclimb/list_style:__pkg__",
+        "//jillclimb/relative_format:__pkg__",
     ],
 )
 

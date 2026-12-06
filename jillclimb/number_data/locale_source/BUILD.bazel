@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "locale_source",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/duration_format:__pkg__",
+        "//jillclimb/list_format:__pkg__",
+        "//jillclimb/list_style:__pkg__",
+        "//jillclimb/number_data:__pkg__",
+        "//jillclimb/relative_format:__pkg__",
+    ],
+    deps = ["//jillclimb/ucd/cldr_xml"],
+)

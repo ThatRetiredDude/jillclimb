@@ -4,24 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
-use std::path::Path;
 
 use cldr_xml::{Element, select, without_comments};
+use locale_source::SOURCES;
 use number_unit::{Currency, Unit, available_units};
-
-// Each list ends with root. Supplemental parentLocales places en_IN
-// under en_001 and zh_Hant directly under root. zh_Hant_TW adds no data.
-const SOURCES: &[(&[&str], &str)] = &[
-    (&["de"], "de"),
-    (&["en"], "en"),
-    (&["en_IN", "en_001", "en"], "en"),
-    (&["ja"], "ja"),
-    (&["ko"], "ko"),
-    (&["pt"], "pt"),
-    (&["pt_PT", "pt"], "pt-PT"),
-    (&["zh"], "zh"),
-    (&["zh_Hant"], "zh"),
-];
 
 #[derive(Default)]
 struct Measures<'a> {
@@ -111,12 +97,7 @@ impl<'a> Measures<'a> {
 fn main() {
     let mut args = env::args_os().skip(1);
     let supplemental = without_comments(&fs::read_to_string(args.next().unwrap()).unwrap());
-    let mut files = BTreeMap::new();
-    for path in args {
-        let stem = Path::new(&path).file_stem().unwrap().to_str().unwrap();
-        let data = without_comments(&fs::read_to_string(&path).unwrap());
-        assert!(files.insert(stem.to_owned(), data).is_none());
-    }
+    let files = locale_source::load(args);
     println!("Tables {{");
     let digits = currency_data(&files["en"], &supplemental);
     let mut width = 0;
