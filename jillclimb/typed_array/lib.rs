@@ -236,6 +236,21 @@ impl TypedArray {
         self.view.end.is_some() && (buffer.is_fixed_length() || buffer.is_shared())
     }
 
+    /// A missing end preserves a tracking source. Even if a fixed
+    /// source is out of bounds, the new view starts at its stored offset.
+    pub fn subarray(self, buffer: Buffer, start: usize, end: Option<usize>) -> Result<Self, Error> {
+        let offset = start
+            .checked_mul(self.element.size())
+            .and_then(|n| n.checked_add(self.view.offset))
+            .ok_or(Error::InvalidOffset)?;
+        let length = match end {
+            None if self.view.end.is_none() => None,
+            None => Some(self.length(buffer).saturating_sub(start)),
+            Some(end) => Some(end.saturating_sub(start)),
+        };
+        Self::new(self.element, buffer, offset, length)
+    }
+
     /// Return only complete elements, including when the buffer ends mid-element.
     pub fn bounds(self, buffer: Buffer) -> Result<Range<usize>, Error> {
         let mut range = self.view.bounds(buffer)?;

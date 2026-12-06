@@ -279,6 +279,25 @@ where
         }
         return Ok(Action::Return(Value::Undefined));
     }
+    if matches!(
+        method,
+        TypedArrayMethod::Includes | TypedArrayMethod::IndexOf | TypedArrayMethod::LastIndexOf
+    ) {
+        return Ok(Action::Return(typed_methods::search(
+            state, indexed, object, method, call,
+        )?));
+    }
+    if matches!(
+        method,
+        TypedArrayMethod::Slice
+            | TypedArrayMethod::Subarray
+            | TypedArrayMethod::ToReversed
+            | TypedArrayMethod::With
+    ) {
+        return Ok(Action::Typed(typed_methods::copy(
+            state, indexed, object, method, call,
+        )?));
+    }
     // TODO(anp) dispatch remaining prototype methods and guest callbacks.
     Err(Fault::Unsupported.into())
 }

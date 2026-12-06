@@ -460,3 +460,173 @@ fn factories() {
         assert_eq!(concrete(&mut v, T::Int8Array, &[source]), type_error);
     });
 }
+
+/// Slices are independent copies while subarrays share bytes. Omission
+/// of the end tracks regrowth only for a tracking source.
+#[test]
+fn slices_and_subarrays() {
+    use TypedArrayMethod as T;
+    realm(|mut v, buffer| {
+        let backing = v.inputs().buffer(buffer).unwrap();
+        let source = returned(concrete(
+            &mut v,
+            T::Uint16Array,
+            &[buffer, Value::Number(2.0)],
+        ));
+        let args = [Value::Number(1.0), Value::Number(3.0)];
+        let slice = returned(typed(&mut v, T::Slice, source, &args));
+        let fixed = returned(typed(&mut v, T::Subarray, source, &args));
+        let tracking = returned(typed(&mut v, T::Subarray, source, &args[..1]));
+        assert_eq!(returned(typed(&mut v, T::Buffer, tracking, &[])), buffer);
+        assert_ne!(returned(typed(&mut v, T::Buffer, slice, &[])), buffer);
+        v.buffers.get_mut(backing.id).unwrap().1[4] = 31;
+        assert_eq!(
+            returned(typed(&mut v, T::At, fixed, &[])),
+            Value::Number(31.0)
+        );
+        assert_eq!(
+            returned(typed(&mut v, T::At, slice, &[])),
+            Value::Number(0.0)
+        );
+        ready(v.buffers.resize(
+            &Local,
+            v.budget,
+            backing.id,
+            backing.shape.resized(20).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            returned(typed(&mut v, T::Length, fixed, &[])),
+            Value::Number(2.0)
+        );
+        assert_eq!(
+            returned(typed(&mut v, T::Length, tracking, &[])),
+            Value::Number(8.0)
+        );
+        ready(v.buffers.resize(
+            &Local,
+            v.budget,
+            backing.id,
+            backing.shape.resized(4).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            typed(&mut v, T::Slice, fixed, &[]),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        let empty = returned(typed(&mut v, T::Subarray, fixed, &[]));
+        assert_eq!(
+            returned(typed(&mut v, T::ByteOffset, empty, &[])),
+            Value::Number(4.0)
+        );
+        assert_eq!(
+            returned(typed(&mut v, T::Length, empty, &[])),
+            Value::Number(0.0)
+        );
+    });
+}
+
+/// Change-by-copy methods ignore species, and with converts the replacement
+/// before rejecting an invalid index.
+#[test]
+fn replacement_and_reversal() {
+    use TypedArrayMethod as T;
+    realm(|mut v, _| {
+        let array = array(&mut v, &[Value::Number(3.0), Value::Number(5.0)]);
+        let source = returned(concrete(&mut v, T::Int8Array, &[array]));
+        let Value::Object(id) = source else { panic!() };
+        ready(v.heap.reserve(&Local, v.budget, 1, 0)).unwrap();
+        let key = PropertyKey::String(
+            v.heap
+                .find(&Local, v.budget, &b"constructor".map(u16::from))
+                .unwrap()
+                .unwrap(),
+        );
+        assert!(
+            v.heap
+                .define(&Local, v.budget, id, key, Partial::value(Value::Null))
+                .unwrap()
+        );
+        assert_eq!(
+            typed(&mut v, T::Slice, source, &[]),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        let reversed = returned(typed(&mut v, T::ToReversed, source, &[]));
+        let replaced = returned(typed(
+            &mut v,
+            T::With,
+            source,
+            &[Value::Number(-1.0), Value::Number(129.0)],
+        ));
+        for (receiver, first, last) in [
+            (source, 3.0, 5.0),
+            (reversed, 5.0, 3.0),
+            (replaced, 3.0, -127.0),
+        ] {
+            assert_eq!(
+                returned(typed(&mut v, T::At, receiver, &[])),
+                Value::Number(first)
+            );
+            assert_eq!(
+                returned(typed(&mut v, T::At, receiver, &[Value::Number(-1.0)])),
+                Value::Number(last)
+            );
+        }
+        let empty = returned(concrete(&mut v, T::BigInt64Array, &[]));
+        assert_eq!(
+            typed(&mut v, T::With, empty, &[]),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert_eq!(
+            typed(&mut v, T::With, empty, &[Value::Null, Value::Boolean(true)]),
+            BuiltinStep::Error(ErrorKind::Range)
+        );
+    });
+}
+
+/// Search uses the original operand without narrowing. Reverse search
+/// distinguishes omitted and explicit undefined, and only includes finds NaN.
+#[test]
+fn searches() {
+    use TypedArrayMethod as T;
+    realm(|mut v, _| {
+        let n = Value::Number(f64::NAN);
+        let zero = Value::Number(0.0);
+        let list = array(&mut v, &[Value::Number(-0.0), n, zero]);
+        let source = returned(concrete(&mut v, T::Float32Array, &[list]));
+        for (method, args, expected) in [
+            (T::Includes, vec![n], Value::Boolean(true)),
+            (T::IndexOf, vec![n], Value::Number(-1.0)),
+            (
+                T::IndexOf,
+                vec![zero, Value::Number(-1.0)],
+                Value::Number(2.0),
+            ),
+            (T::LastIndexOf, vec![zero], Value::Number(2.0)),
+            (T::LastIndexOf, vec![zero, Value::Undefined], zero),
+            (
+                T::Includes,
+                vec![zero, Value::Number(f64::INFINITY)],
+                Value::Boolean(false),
+            ),
+        ] {
+            assert_eq!(returned(typed(&mut v, method, source, &args)), expected);
+        }
+        let positive =
+            Value::BigInt(ready(v.integers.intern64(&Local, v.budget, u64::MAX, false)).unwrap());
+        let negative =
+            Value::BigInt(ready(v.integers.intern64(&Local, v.budget, u64::MAX, true)).unwrap());
+        let ctor = Value::Object(v.heap.intrinsic(Intrinsic::BigInt64Array).unwrap());
+        let signed = returned(typed(&mut v, T::Of, ctor, &[positive]));
+        for (wanted, expected) in [
+            (negative, true),
+            (positive, false),
+            (Value::Number(-1.0), false),
+        ] {
+            assert_eq!(
+                returned(typed(&mut v, T::Includes, signed, &[wanted])),
+                Value::Boolean(expected)
+            );
+        }
+    });
+}

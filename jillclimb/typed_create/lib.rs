@@ -4,7 +4,7 @@
 
 use access::Get;
 use bigint_store::{BigIntHost, BigInts};
-use binary::ElementType;
+use binary::{ElementType, Numeric};
 use buffer_builtin::{Failure, Inputs};
 use buffers::BufferHost;
 use call::{Call, ErrorKind};
@@ -104,8 +104,7 @@ impl Creation<'_> {
 
 pub enum Source<'a> {
     Zeros,
-    Copy(Indexed),
-    Iterated(Indexed),
+    View(Indexed, Selection),
     Object(ObjectId),
     List(&'a [Value]),
 }
@@ -127,17 +126,31 @@ impl Source<'_> {
         for (k, out) in bytes.chunks_exact_mut(element.size()).enumerate() {
             input.budget.charge(input.host, Resource::Fuel, 1)?;
             let value = match *self {
-                Self::Copy(indexed) | Self::Iterated(indexed) => {
+                Self::View(_, Selection::With { index, value }) if k == index => value,
+                Self::View(indexed, selection) => {
                     let shape = indexed.backing.shape;
                     let src_type = indexed.view.element();
-                    let range = indexed.view.index(shape, k).ok_or(Fault::InvalidState)?;
+                    let position = match selection {
+                        Selection::Raw { first } => first.checked_add(k).ok_or(Fault::Overflow)?,
+                        Selection::Reverse => indexed
+                            .view
+                            .length(shape)
+                            .checked_sub(k)
+                            .and_then(|n| n.checked_sub(1))
+                            .ok_or(Fault::InvalidState)?,
+                        Selection::With { .. } | Selection::Values => k,
+                    };
+                    let range = indexed
+                        .view
+                        .index(shape, position)
+                        .ok_or(Fault::InvalidState)?;
                     let raw = input
                         .buffers
                         .get(indexed.backing.id)?
                         .1
                         .get(range)
                         .ok_or(Fault::Capacity)?;
-                    if matches!(self, Self::Copy(_)) && src_type == element {
+                    if matches!(selection, Selection::Raw { .. }) && src_type == element {
                         // Both slices are one complete element. Preserve raw NaN payloads.
                         if raw.len() != out.len() {
                             return Err(Fault::InvalidState.into());
@@ -177,6 +190,14 @@ impl Source<'_> {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum Selection {
+    Raw { first: usize },
+    Values,
+    Reverse,
+    With { index: usize, value: Numeric },
 }
 
 names! {
@@ -248,7 +269,7 @@ where
         }
         (
             indexed.view.length(indexed.backing.shape),
-            Source::Copy(indexed),
+            Source::View(indexed, Selection::Raw { first: 0 }),
         )
     } else {
         elements(state, object, element)?
@@ -373,7 +394,7 @@ where
             if length != 0 && indexed.view.element().is_bigint() != element.is_bigint() {
                 return Err(Failure::Guest(ErrorKind::Type));
             }
-            return Ok((length, Source::Iterated(indexed)));
+            return Ok((length, Source::View(indexed, Selection::Values)));
         }
     }
     let mut input = state.inputs();
