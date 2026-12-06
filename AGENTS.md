@@ -87,6 +87,8 @@
   each identity once before filling cyclic namespace references. Preserve
   UTF-16 key order, including integer names, and distinguish membership
   from reading uninitialized exports.
+- Expose `%AbstractModuleSource%` only by explicit host binding. Its
+  prototype confers neither module authority nor a module source brand.
 - A realm's lock transfers exclusive ownership for one top-level operation.
   Re-entry while occupied by an evaluation returns Busy. Release temporary
   storage and check cancellation before exposing any guest return or throw.

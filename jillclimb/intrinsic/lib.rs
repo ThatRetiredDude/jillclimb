@@ -372,6 +372,8 @@ intrinsics! {
     163 DisplayNamesPrototype => ObjectPrototype;
     164 DurationFormat => FunctionPrototype;
     165 DurationFormatPrototype => ObjectPrototype;
+    166 AbstractModuleSource => FunctionPrototype;
+    167 AbstractModuleSourcePrototype => ObjectPrototype;
 }
 
 symbols! {
@@ -1199,6 +1201,14 @@ builtins! {
             2501 Next(1, "next");
             2502 Return(1, "return");
             2503 Throw(1, "throw");
+        }
+    }
+    ModuleSource(ModuleSourceMethod) {
+        AbstractModuleSource {
+            4600 Constructor(0, "AbstractModuleSource", AbstractModuleSource, AbstractModuleSourcePrototype);
+        }
+        AbstractModuleSourcePrototype {
+            4601 ToStringTag(0, get [ToStringTag]);
         }
     }
     Collator(CollatorMethod) {

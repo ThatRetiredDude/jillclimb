@@ -7,8 +7,8 @@ use core::pin::pin;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use intrinsic::{
-    ArrayMethod, AsyncIteratorMethod, Builtin, FunctionMethod, IteratorMethod, Key, Role,
-    WellKnownSymbol,
+    ArrayMethod, AsyncIteratorMethod, Builtin, FunctionMethod, IteratorMethod, Key,
+    ModuleSourceMethod, Role, WellKnownSymbol,
 };
 use policy::{Budget, Fault, Resource};
 use value::{ObjectId, Value};
@@ -225,6 +225,15 @@ where
     }
     if builtin == Builtin::Function(FunctionMethod::ThrowTypeError) {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+    }
+    if let Builtin::ModuleSource(method) = builtin {
+        let result = match method {
+            ModuleSourceMethod::Constructor => BuiltinStep::Error(ErrorKind::Type),
+            // TODO(anp) Consult the host record's source kind once hosts can
+            // provide module sources. No current object has this brand.
+            ModuleSourceMethod::ToStringTag => BuiltinStep::Return(Value::Undefined),
+        };
+        return Ok(CallStep::Complete(result));
     }
     let def = builtin.definition();
     if builtin == Builtin::Iterator(IteratorMethod::Iterator)

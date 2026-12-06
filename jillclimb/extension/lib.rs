@@ -42,6 +42,9 @@ pub enum HostBinding {
     Object,
     /// A reference to the actual global object of this realm.
     Global,
+    /// The realm's hidden `%AbstractModuleSource%` constructor. Exposing
+    /// it grants no authority to load modules or create module sources.
+    AbstractModuleSource,
 }
 
 /// Read-only access during a host call. Retained handles are valid only
@@ -116,7 +119,7 @@ where
         // Name, function, "name" and "length", two descriptors and the binding.
         HostBinding::Function { .. } => (7, name.len().checked_add(10).ok_or(Fault::Overflow)?),
         HostBinding::Object | HostBinding::HtmlDda { .. } => (3, name.len()),
-        HostBinding::Global => (2, name.len()),
+        HostBinding::Global | HostBinding::AbstractModuleSource => (2, name.len()),
     };
     heap.reserve(host, budget, slots, units).await?;
     let mut batch = heap.batch();
@@ -127,6 +130,7 @@ where
     }
     let id = match binding {
         HostBinding::Global => global,
+        HostBinding::AbstractModuleSource => batch.intrinsic(Intrinsic::AbstractModuleSource)?,
         HostBinding::Object => {
             let proto = batch.intrinsic(Intrinsic::ObjectPrototype)?;
             batch.create_object(host, budget, ObjectKind::Ordinary, Some(proto))?
