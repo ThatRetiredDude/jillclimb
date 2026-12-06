@@ -2,105 +2,200 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::pin::pin;
+
 use bigint::BigInt;
 use bigint_store::{BigIntHost, BigInts};
 use binary::to_integer_saturating;
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::to_number;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::BigIntMethod;
 use length::Length;
 use policy::{Budget, Fault, Resource};
+use primitive::Hint;
 use value::{BigIntId, Value};
+
+const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
+const RANGE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Range));
+
+/// Guest frames retain only values and conversion state across callbacks.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume {
+    primitive: primitive::Resume,
+    input: Input,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Constructor,
+    Bits { signed: bool, argument: Value },
+    Truncate(Width),
+    Radix(BigIntId),
+}
+
+impl Input {
+    async fn advance<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        integers: &mut BigInts<H>,
+        mut step: CallStep<primitive::Resume>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost + BigIntHost,
+    {
+        loop {
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|primitive| Resume {
+                    primitive,
+                    input: self,
+                }));
+            };
+            let result = match self {
+                Self::Constructor => {
+                    if let Value::Number(number) = value {
+                        let Some(id) =
+                            pin!(bigint_ops::from_number(host, budget, integers, number)).await?
+                        else {
+                            return Ok(RANGE_ERROR);
+                        };
+                        Ok(id)
+                    } else {
+                        pin!(to_bigint(host, budget, heap, integers, value)).await?
+                    }
+                }
+                Self::Bits { signed, argument } => {
+                    let Some(number) = to_number(host, budget, heap, value)? else {
+                        return Ok(TYPE_ERROR);
+                    };
+                    let Some(bits) = Length::from_index(number) else {
+                        return Ok(RANGE_ERROR);
+                    };
+                    // ToIndex must finish before ToBigInt touches the second
+                    // argument. Even a width of zero requires this conversion.
+                    self = Self::Truncate(Width {
+                        bits: bits.get(),
+                        signed,
+                    });
+                    step =
+                        pin!(primitive::begin(host, budget, heap, argument, Hint::Number)).await?;
+                    continue;
+                }
+                Self::Truncate(width) => {
+                    pin!(convert(host, budget, heap, integers, value, Some(width))).await?
+                }
+                Self::Radix(id) => {
+                    let Some(number) = to_number(host, budget, heap, value)? else {
+                        return Ok(TYPE_ERROR);
+                    };
+                    let radix = to_integer_saturating(number);
+                    if !(2..=36).contains(&radix) {
+                        return Ok(RANGE_ERROR);
+                    }
+                    let radix = u8::try_from(radix).map_err(|_| Fault::Overflow)?;
+                    let id = pin!(bigint_format::format(
+                        host,
+                        budget,
+                        heap,
+                        integers.get(id)?,
+                        radix
+                    ))
+                    .await?;
+                    return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))));
+                }
+            };
+            return Ok(CallStep::Complete(match result {
+                Ok(id) => BuiltinStep::Return(Value::BigInt(id)),
+                Err(kind) => BuiltinStep::Error(kind),
+            }));
+        }
+    }
+}
 
 /// When a width is specified, only the final wrapped integer may enter
 /// the store. Boolean and string inputs remain temporary until then.
+#[derive(Clone, Copy, Debug)]
 struct Width {
     bits: usize,
     signed: bool,
 }
 
-/// ECMA-262 §21.2. Convert arguments in specification order. Guest
-/// conversion errors remain distinct from terminal storage and budget faults.
-pub async fn call<H>(
+/// ECMA-262 §21.2. Validate receivers before invoking guest hooks. Only
+/// the constructor accepts a Number produced by a conversion.
+pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
     integers: &mut BigInts<H>,
     method: BigIntMethod,
     call: Call<'_>,
-) -> Result<BuiltinStep, Fault<H::Error>>
+) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + BigIntHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     if call.new_target.is_some() {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
+        return Ok(TYPE_ERROR);
     }
-    let first = call.arg(0);
-    let value = match method {
-        BigIntMethod::Constructor => {
-            if let Value::Number(number) = first {
-                let Some(id) = bigint_ops::from_number(host, budget, integers, number).await?
-                else {
-                    return Ok(BuiltinStep::Error(ErrorKind::Range));
-                };
-                Value::BigInt(id)
-            } else {
-                match to_bigint(host, budget, heap, integers, first).await? {
-                    Ok(id) => Value::BigInt(id),
-                    Err(error) => return Ok(BuiltinStep::Error(error)),
-                }
-            }
-        }
-        BigIntMethod::AsIntN | BigIntMethod::AsUintN => {
-            let Some(number) = to_number(host, budget, heap, first)? else {
-                return Ok(BuiltinStep::Error(ErrorKind::Type));
-            };
-            let Some(bits) = Length::from_index(number) else {
-                return Ok(BuiltinStep::Error(ErrorKind::Range));
-            };
-            // Even zero width requires converting the second argument.
-            let width = Width {
-                bits: bits.get(),
-                signed: method == BigIntMethod::AsIntN,
-            };
-            match convert(host, budget, heap, integers, call.arg(1), Some(width)).await? {
-                Ok(id) => Value::BigInt(id),
-                Err(error) => return Ok(BuiltinStep::Error(error)),
-            }
-        }
+    let mut first = call.arg(0);
+    let input = match method {
+        BigIntMethod::Constructor => Input::Constructor,
+        BigIntMethod::AsIntN | BigIntMethod::AsUintN => Input::Bits {
+            signed: method == BigIntMethod::AsIntN,
+            argument: call.arg(1),
+        },
         BigIntMethod::ValueOf | BigIntMethod::ToString | BigIntMethod::ToLocaleString => {
             let Some(id) = receiver(heap, call.receiver)? else {
-                return Ok(BuiltinStep::Error(ErrorKind::Type));
+                return Ok(TYPE_ERROR);
             };
             let integer = integers.get(id)?;
             if method == BigIntMethod::ValueOf {
-                Value::BigInt(id)
-            } else if method == BigIntMethod::ToString {
-                let radix = if matches!(first, Value::Undefined) {
-                    10
-                } else {
-                    let Some(number) = to_number(host, budget, heap, first)? else {
-                        return Ok(BuiltinStep::Error(ErrorKind::Type));
-                    };
-                    let radix = to_integer_saturating(number);
-                    if !(2..=36).contains(&radix) {
-                        return Ok(BuiltinStep::Error(ErrorKind::Range));
-                    }
-                    u8::try_from(radix).map_err(|_| Fault::Overflow)?
-                };
-                Value::String(bigint_format::format(host, budget, heap, integer, radix).await?)
-            } else {
+                return Ok(CallStep::Complete(BuiltinStep::Return(Value::BigInt(id))));
+            }
+            if method == BigIntMethod::ToLocaleString {
                 // TODO(anp) use Intl.NumberFormat for explicit locales and options.
                 if !matches!(first, Value::Undefined) || !matches!(call.arg(1), Value::Undefined) {
                     return Err(Fault::Unsupported);
                 }
-                Value::String(bigint_format::english(host, budget, heap, integer).await?)
+                let id = pin!(bigint_format::english(host, budget, heap, integer)).await?;
+                return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))));
             }
+            // An object that converts to undefined yields radix 0. Only
+            // an argument that is already undefined defaults to decimal.
+            if matches!(first, Value::Undefined) {
+                first = Value::Number(10.0);
+            }
+            Input::Radix(id)
         }
     };
-    Ok(BuiltinStep::Return(value))
+    let step = pin!(primitive::begin(host, budget, heap, first, Hint::Number)).await?;
+    pin!(input.advance(host, budget, heap, integers, step)).await
+}
+
+/// Resume an argument conversion with a guest return or throw. Terminal
+/// faults stay outside the JavaScript completion protocol.
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    integers: &mut BigInts<H>,
+    resume: Resume,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost + BigIntHost,
+{
+    let step = pin!(primitive::resume(
+        host,
+        budget,
+        heap,
+        resume.primitive,
+        result
+    ))
+    .await?;
+    pin!(resume.input.advance(host, budget, heap, integers, step)).await
 }
 
 /// Primitive `ToBigUint64`. Signed views use the same 64 bits. The
@@ -195,7 +290,7 @@ where
                 id
             }
         }
-        // TODO(anp) resume after the VM performs ToPrimitive with number hint.
+        // Callers must complete ToPrimitive before entering this operation.
         Value::Object(_) => return Err(Fault::Unsupported),
     };
     Ok(Ok(id))

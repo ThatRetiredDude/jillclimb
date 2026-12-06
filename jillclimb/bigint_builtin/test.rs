@@ -7,13 +7,14 @@ use std::future::pending;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
-use bigint_builtin::call;
+use bigint_builtin::{Resume, begin};
 use bigint_store::{BigIntHost, BigInts};
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
-use intrinsic::BigIntMethod;
+use intrinsic::{BigIntMethod, Builtin, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Policy, Resource};
-use value::{BigIntId, ObjectId, Value};
+use property::Partial;
+use value::{BigIntId, ObjectId, PropertyKey, Value};
 
 struct Realm {
     host: Provider,
@@ -46,7 +47,15 @@ impl Realm {
         method: BigIntMethod,
         frame: Call<'_>,
     ) -> Result<BuiltinStep, Fault<fmt::Error>> {
-        finish(call(
+        Ok(complete(self.start(method, frame)?))
+    }
+
+    fn start(
+        &mut self,
+        method: BigIntMethod,
+        frame: Call<'_>,
+    ) -> Result<CallStep<Resume>, Fault<fmt::Error>> {
+        finish(begin(
             &self.host,
             &mut self.budget,
             &mut self.heap,
@@ -54,6 +63,75 @@ impl Realm {
             method,
             frame,
         ))
+    }
+
+    fn resume(&mut self, state: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
+        finish(bigint_builtin::resume(
+            &self.host,
+            &mut self.budget,
+            &mut self.heap,
+            &mut self.integers,
+            state,
+            result,
+        ))
+        .unwrap()
+    }
+
+    fn with_hooks() -> (Self, [Value; 2]) {
+        let mut r = Self::new();
+        let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+        finish(r.heap.reserve(&r.host, &mut r.budget, roots + 6, 0)).unwrap();
+        r.heap.initialize_roots(&r.host, &mut r.budget).unwrap();
+        let key = r.heap.create_symbol(&r.host, &mut r.budget, None).unwrap();
+        r.heap
+            .install_symbol(WellKnownSymbol::ToPrimitive, key)
+            .unwrap();
+        let hook = r
+            .heap
+            .create_object(
+                &r.host,
+                &mut r.budget,
+                ObjectKind::Builtin(Builtin::BigInt(BigIntMethod::ValueOf)),
+                None,
+            )
+            .unwrap();
+        let args = std::array::from_fn(|_| {
+            let id = r
+                .heap
+                .create_object(&r.host, &mut r.budget, ObjectKind::Ordinary, None)
+                .unwrap();
+            assert!(
+                r.heap
+                    .define(
+                        &r.host,
+                        &mut r.budget,
+                        id,
+                        PropertyKey::Symbol(key),
+                        Partial::value(Value::Object(hook)),
+                    )
+                    .unwrap()
+            );
+            Value::Object(id)
+        });
+        (r, args)
+    }
+
+    fn requested(&self, step: CallStep<Resume>, value: Value) -> Resume {
+        let CallStep::Call {
+            receiver,
+            args,
+            resume,
+            ..
+        } = step
+        else {
+            panic!("missing conversion");
+        };
+        assert_eq!(receiver, value);
+        let [Value::String(hint)] = args.as_ref() else {
+            panic!("missing hint");
+        };
+        assert_eq!(self.heap.string(*hint).unwrap(), b"number".map(u16::from));
+        resume
     }
 
     fn text(&mut self, s: &str) -> Value {
@@ -115,6 +193,13 @@ impl BigIntHost for Provider {
         }
         Ok(vec![0; words])
     }
+}
+
+fn complete(step: CallStep<Resume>) -> BuiltinStep {
+    let CallStep::Complete(value) = step else {
+        panic!("unexpected callback");
+    };
+    value
 }
 
 fn finish<F>(future: F) -> F::Output
@@ -343,7 +428,7 @@ fn staged_width() {
                         args: &[Value::Number(1.0), value],
                     };
                     {
-                        let mut future = pin!(call(
+                        let mut future = pin!(begin(
                             &realm.host,
                             &mut realm.budget,
                             &mut realm.heap,
@@ -352,13 +437,13 @@ fn staged_width() {
                             frame
                         ));
                         let mut cx = Context::from_waker(Waker::noop());
-                        assert_eq!(future.as_mut().poll(&mut cx), Poll::Pending);
+                        assert!(future.as_mut().poll(&mut cx).is_pending());
                         if cancel {
                             realm.host.cancelled.set(true);
-                            assert_eq!(
+                            assert!(matches!(
                                 future.as_mut().poll(&mut cx),
                                 Poll::Ready(Err(Fault::Cancelled))
-                            );
+                            ));
                         }
                     }
                     assert_eq!(realm.budget.used(Resource::MemoryBytes), before);
@@ -429,5 +514,76 @@ fn typed_bits() {
             long
         ),
         Err(Fault::Exhausted(Resource::Fuel))
+    );
+}
+
+/// Convert the width before accessing the second argument, even on abrupt
+/// completion. A zero width still requires a valid `BigInt` conversion.
+#[test]
+fn width_coercion_order() {
+    let (mut r, args) = Realm::with_hooks();
+    let frame = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &args,
+    };
+    let request = r.start(BigIntMethod::AsIntN, frame).unwrap();
+    let width = r.requested(request, args[0]);
+    assert_eq!(
+        complete(r.resume(width, Ok(Value::Number(-1.0)))),
+        BuiltinStep::Error(ErrorKind::Range)
+    );
+    let second = r.resume(width, Ok(Value::Number(0.0)));
+    let input = r.requested(second, args[1]);
+    assert_eq!(
+        complete(r.resume(input, Err(args[0]))),
+        BuiltinStep::Throw(args[0])
+    );
+    assert_eq!(
+        complete(r.resume(input, Ok(Value::Number(1.0)))),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    let second = r.resume(width, Ok(Value::Number(8.0)));
+    let input = r.requested(second, args[1]);
+    let decimal = r.text("255");
+    let result = complete(r.resume(input, Ok(decimal)));
+    assert_eq!(result, BuiltinStep::Return(r.integer(Value::Number(-1.0))));
+}
+
+/// Number results of guest hooks are accepted only by the constructor.
+/// A radix of undefined after coercion differs from an omitted argument.
+#[test]
+fn constructor_and_radix_hooks() {
+    let (mut r, args) = Realm::with_hooks();
+    let mut frame = Call {
+        receiver: Value::Undefined,
+        new_target: None,
+        args: &args,
+    };
+    let step = r.start(BigIntMethod::Constructor, frame).unwrap();
+    let state = r.requested(step, args[0]);
+    let integer = r.integer(Value::Number(255.0));
+    assert_eq!(
+        complete(r.resume(state, Ok(Value::Number(255.0)))),
+        BuiltinStep::Return(integer)
+    );
+    assert_eq!(
+        complete(r.resume(state, Ok(Value::Number(1.5)))),
+        BuiltinStep::Error(ErrorKind::Range)
+    );
+    assert_eq!(
+        r.invoke(BigIntMethod::ToString, frame).unwrap(),
+        BuiltinStep::Error(ErrorKind::Type)
+    );
+    frame.receiver = integer;
+    let step = r.start(BigIntMethod::ToString, frame).unwrap();
+    let state = r.requested(step, args[0]);
+    assert_eq!(
+        complete(r.resume(state, Ok(Value::Undefined))),
+        BuiltinStep::Error(ErrorKind::Range)
+    );
+    assert_eq!(
+        complete(r.resume(state, Ok(Value::Number(16.3)))),
+        BuiltinStep::Return(r.text("ff"))
     );
 }
