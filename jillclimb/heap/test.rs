@@ -120,8 +120,8 @@ fn failed_growth() {
         let host = Provider::default();
         let mut heap = Heap::new();
         let mut budget = Budget::new(&policy);
-        finish(heap.reserve(&host, &mut budget, 1, 1)).unwrap();
-        let text = heap.intern(&host, &mut budget, &[0xd800]).unwrap();
+        finish(heap.reserve(&host, &mut budget, 1, 2)).unwrap();
+        let text = heap.intern(&host, &mut budget, &[0xd800, 0x7f]).unwrap();
         let bytes = budget.used(Resource::MemoryBytes);
         for target in [&host.slots, &host.units] {
             for request in [
@@ -149,11 +149,14 @@ fn failed_growth() {
                 assert_eq!(host.live.get(), 2);
                 assert_eq!(budget.used(Resource::MemoryBytes), bytes);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
-                assert_eq!(heap.string(text).unwrap(), [0xd800]);
+                assert_eq!(heap.string(text).unwrap(), [0xd800, 0x7f]);
             }
         }
         finish(heap.reserve(&host, &mut budget, 5, 2)).unwrap();
-        assert_eq!(heap.intern(&host, &mut budget, &[0xd800]).unwrap(), text);
+        assert_eq!(
+            heap.intern(&host, &mut budget, &[0xd800, 0x7f]).unwrap(),
+            text
+        );
         drop(heap);
         assert_eq!(host.live.get(), 0);
     }
@@ -232,7 +235,7 @@ fn rollback() {
                 assert_eq!(strings.get(text), Some(&[0xd800][..]));
                 assert_eq!(dest, [0, 0, 0]);
                 dest[0] = 0xdc00;
-                Ok(1)
+                Ok(2)
             })
             .unwrap();
         assert_eq!(
@@ -256,7 +259,7 @@ fn rollback() {
     let next = batch.intern(&host, &mut budget, &[0xdfff]).unwrap();
     batch.commit();
     assert_eq!(heap.string(next).unwrap(), [0xdfff]);
-    assert_eq!(heap.find(&host, &mut budget, &[0xdc00]).unwrap(), None);
+    assert_eq!(heap.find(&host, &mut budget, &[0xdc00, 0]).unwrap(), None);
 }
 
 /// Root links are installed once. Prototype mutation rejects cycles,
@@ -375,7 +378,7 @@ fn registry() {
     let host = Provider::default();
     let mut heap = Heap::new();
     let mut budget = Budget::new(&Policy::default());
-    finish(heap.reserve(&host, &mut budget, 3, 1)).unwrap();
+    finish(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
     let key = heap.intern(&host, &mut budget, &[0xd800]).unwrap();
     assert_eq!(heap.strings().unwrap().get(key), Some(&[0xd800][..]));
     let plain = heap.create_symbol(&host, &mut budget, Some(key)).unwrap();
@@ -508,5 +511,73 @@ fn index_names() {
             String::from_utf16(heap::index_units(i, &mut buffer).unwrap()).unwrap(),
             i.to_string()
         );
+    }
+}
+
+/// Single units are canonical immutable literals even with zero heap
+/// storage. Forged IDs adjacent to their range remain invalid.
+#[test]
+fn all_units() {
+    let host = Provider::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::MemoryBytes, Limit::Finite(0));
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    for unit in 0..=u16::MAX {
+        let id = heap.intern(&host, &mut budget, &[unit]).unwrap();
+        assert_eq!(heap.find(&host, &mut budget, &[unit]), Ok(Some(id)));
+        assert_eq!(heap.string(id).unwrap(), [unit]);
+    }
+    assert_eq!(host.live.get(), 0);
+    for raw in [0xfffd_ffff, 0xffff_0000, u32::MAX] {
+        assert_eq!(heap.string(StringId::new(raw)), Err(Fault::InvalidState));
+    }
+    assert_eq!(
+        finish(heap.reserve(&host, &mut budget, 0xfffe_0001, 0)),
+        Err(Fault::Overflow)
+    );
+}
+
+/// String wrappers expose non-writable indexed UTF-16 units. Reading,
+/// compatible redefinition and rejecting deletion need no spare capacity.
+#[test]
+fn string_exotic_units() {
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, 2, 2)).unwrap();
+    let input = heap.intern(&host, &mut budget, &[0xd800, 0xdc00]).unwrap();
+    let wrapper = heap
+        .create_object(&host, &mut budget, ObjectKind::String(input), None)
+        .unwrap();
+    for (i, unit) in [(0, 0xd800), (1, 0xdc00)] {
+        let name = heap.intern_index(&host, &mut budget, i).unwrap();
+        let key = PropertyKey::String(name);
+        let own = heap.own(&host, &mut budget, wrapper, key).unwrap().unwrap();
+        assert!(!own.configurable && own.enumerable);
+        let Kind::Data {
+            value: Value::String(value),
+            writable: false,
+        } = own.kind
+        else {
+            panic!("expected immutable string index")
+        };
+        assert_eq!(heap.string(value).unwrap(), [unit]);
+        assert!(
+            heap.define(&host, &mut budget, wrapper, key, own.into())
+                .unwrap()
+        );
+        assert!(
+            !heap
+                .define(
+                    &host,
+                    &mut budget,
+                    wrapper,
+                    key,
+                    Partial::value(Value::Null)
+                )
+                .unwrap()
+        );
+        assert!(!heap.delete(&host, &mut budget, wrapper, key).unwrap());
     }
 }

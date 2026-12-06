@@ -65,11 +65,13 @@ impl<H: HeapHost> Heap<H> {
             self.slots.as_ref().map_or(0, |s| s.as_ref().len()),
             self.cursor.slots,
             slots,
+            string_unit::BASE,
         )?;
         let mut units = Growth::new(
             self.units.as_ref().map_or(0, |s| s.as_ref().len()),
             self.cursor.units,
             units,
+            u32::MAX,
         )?;
         if slots.next == 0 && units.next == 0 {
             return Ok(());
@@ -413,6 +415,10 @@ impl<H: HeapHost> Heap<H> {
         budget: &mut Budget,
         units: &[u16],
     ) -> Result<StringId, Fault<H::Error>> {
+        if let [unit] = units {
+            budget.charge(host, Resource::Fuel, 1)?;
+            return Ok(string_unit::id(*unit));
+        }
         self.create_string(host, budget, units.len(), |_, dest, budget| {
             copy(host, budget, units, dest)?;
             Ok(units.len())
@@ -612,10 +618,7 @@ impl<H: HeapHost> Heap<H> {
                     if let Some(index) = array_index(units)
                         && let Some(unit) = text.get(offset(index)?)
                     {
-                        // TODO(anp) materialize missing single-unit strings during VM property reads.
-                        let string = self
-                            .find(host, budget, core::slice::from_ref(unit))?
-                            .ok_or(Fault::Unsupported)?;
+                        let string = string_unit::id(*unit);
                         let descriptor = Descriptor {
                             configurable: false,
                             enumerable: true,
@@ -819,6 +822,9 @@ pub struct Strings<'a> {
 
 impl<'a> Strings<'a> {
     pub fn get(self, id: StringId) -> Option<&'a [u16]> {
+        if id.index() >= string_unit::BASE {
+            return string_unit::get(id);
+        }
         let index = usize::try_from(id.index()).ok()?;
         let Entry::String { start, end, .. } = self.slots.get(index)?.0 else {
             return None;
@@ -837,6 +843,9 @@ impl<'a> Strings<'a> {
         H: Host,
     {
         budget.check(host)?;
+        if let [unit] = units {
+            return Ok(Some(string_unit::id(*unit)));
+        }
         let mut next = self.last;
         while let Some(id) = next {
             budget.charge(host, Resource::Fuel, 1)?;
@@ -993,7 +1002,7 @@ struct Growth {
 }
 
 impl Growth {
-    fn new<E>(old: usize, used: usize, additional: usize) -> Result<Self, Fault<E>> {
+    fn new<E>(old: usize, used: usize, additional: usize, bound: u32) -> Result<Self, Fault<E>> {
         if used > old {
             return Err(Fault::Capacity);
         }
@@ -1001,7 +1010,7 @@ impl Growth {
         if minimum <= old {
             return Ok(Self::default());
         }
-        let bound = offset(u32::MAX)?;
+        let bound = offset(bound)?;
         if minimum > bound {
             return Err(Fault::Overflow);
         }

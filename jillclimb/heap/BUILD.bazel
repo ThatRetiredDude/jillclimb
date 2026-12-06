@@ -9,6 +9,7 @@ interpreter_library(
         "//jillclimb/object_kind",
         "//jillclimb/policy",
         "//jillclimb/property",
+        "//jillclimb/string_unit",
         "//jillclimb/value",
     ],
 )
