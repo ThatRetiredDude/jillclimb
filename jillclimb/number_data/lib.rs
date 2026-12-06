@@ -6,6 +6,7 @@ use core::iter::Copied;
 use core::slice::Iter;
 
 use number_locale::Locale;
+use plural_rules::Category;
 
 const TABLES: &Tables = &include!("tables.in");
 
@@ -100,6 +101,16 @@ pub struct Compact {
     pub other: &'static str,
 }
 
+impl Compact {
+    pub fn label(&self, category: Category) -> &'static str {
+        singular(category, self.one, self.other)
+    }
+
+    pub fn varies(&self) -> bool {
+        self.one != self.other
+    }
+}
+
 pub struct CurrencyPattern {
     pub placement: Placement,
     pub parentheses: bool,
@@ -133,6 +144,14 @@ impl Currency {
     pub fn get(code: &str) -> Option<&'static Self> {
         TABLES.en.currency(code)
     }
+
+    pub fn name(&self, category: Category) -> &'static str {
+        singular(category, self.one, self.other)
+    }
+
+    pub fn varies(&self) -> bool {
+        self.one != self.other
+    }
 }
 
 pub struct Unit {
@@ -146,6 +165,31 @@ pub struct Patterns {
     pub one: Label,
     pub other: Label,
     pub per: Label,
+}
+
+impl Patterns {
+    pub fn label(&self, category: Category) -> Label {
+        singular(category, self.one, self.other)
+    }
+}
+
+/// A localized value and the plural categories that override its default.
+/// Generated tables include each differing category at most once.
+#[derive(Clone, Copy, Debug)]
+pub struct Forms<T: 'static> {
+    pub other: T,
+    pub more: &'static [(Category, T)],
+}
+
+impl<T: Copy> Forms<T> {
+    pub fn get(&self, category: Category) -> T {
+        for &(key, value) in self.more {
+            if key == category {
+                return value;
+            }
+        }
+        self.other
+    }
 }
 
 /// A pattern split at its numeric placeholder, including spacing.
@@ -168,6 +212,15 @@ struct Tables {
     pt_pt: Table,
     zh: Table,
     zh_hant: Table,
+}
+
+// TODO(anp) Use Forms when the label generator emits additional categories.
+fn singular<T>(category: Category, one: T, other: T) -> T {
+    if category == Category::One {
+        one
+    } else {
+        other
+    }
 }
 
 /// Currencies with an open-ended tender record in the pinned data.

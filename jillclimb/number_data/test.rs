@@ -2,9 +2,10 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use number_data::{Currency, LABEL_WIDTH, Table, available_currencies};
+use number_data::{Currency, Forms, LABEL_WIDTH, Table, available_currencies};
 use number_locale::Locale;
 use number_unit::available_units;
+use plural_rules::Category;
 
 /// Currency defaults include fractional, whole, and three-place amounts.
 /// English names, root symbols and open-ended tenders remain distinct.
@@ -87,4 +88,43 @@ fn layouts() {
     assert_eq!(india.compact(11, false).unwrap().power, 10);
     assert_eq!(india.compact(11, true).unwrap().power, 7);
     assert_eq!(Table::get(Locale::Taiwan).nan, "非數值");
+}
+
+/// Missing categories use the default. Compact scales, currency names
+/// and unit labels can make different choices for the same category.
+#[test]
+fn categories() {
+    let forms = Forms {
+        other: "other",
+        more: &[(Category::Many, "many"), (Category::Few, "few")],
+    };
+    assert_eq!(forms.get(Category::Many), "many");
+    assert_eq!(forms.get(Category::Few), "few");
+    for category in [
+        Category::Zero,
+        Category::One,
+        Category::Two,
+        Category::Other,
+    ] {
+        assert_eq!(forms.get(category), "other");
+    }
+    let en = Table::get(Locale::English);
+    let currency = en.currency("USD").unwrap();
+    let unit = &en.unit("foot").unwrap().long;
+    let scale = en.compact(3, false).unwrap();
+    assert!(currency.varies());
+    assert!(!scale.varies());
+    assert_eq!(currency.name(Category::One), "US dollar");
+    assert_eq!(unit.label(Category::One).after, " foot");
+    for category in [
+        Category::Zero,
+        Category::Two,
+        Category::Few,
+        Category::Many,
+        Category::Other,
+    ] {
+        assert_eq!(currency.name(category), "US dollars");
+        assert_eq!(unit.label(category).after, " feet");
+        assert_eq!(scale.label(category), "K");
+    }
 }
