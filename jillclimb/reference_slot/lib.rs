@@ -21,10 +21,9 @@ pub fn read<E>(registers: &[Value], key: Cursor) -> Result<(StringId, Option<u32
     let target = match registers.get(base) {
         Some(Value::Null) => None,
         Some(Value::Number(value)) => {
-            let id = to_uint32(*value);
-            if f64::from(id).to_bits() != value.to_bits() {
+            let Some(id) = scope_index(*value) else {
                 return Err(Fault::InvalidState);
-            }
+            };
             Some(id)
         }
         _ => return Err(Fault::InvalidState),
@@ -51,6 +50,13 @@ pub fn write<E>(
         Value::Null
     };
     Ok(())
+}
+
+/// Decode the numeric half of a live or parked reference. Only the exact
+/// bits written for a u32 are valid, including positive zero for global scope.
+pub fn scope_index(value: f64) -> Option<u32> {
+    let id = to_uint32(value);
+    (f64::from(id).to_bits() == value.to_bits()).then_some(id)
 }
 
 fn positions<E>(key: Cursor, len: usize) -> Result<[usize; 2], Fault<E>> {

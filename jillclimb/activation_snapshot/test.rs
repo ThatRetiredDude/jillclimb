@@ -494,6 +494,10 @@ fn saved_name_reference() {
         for (at, word) in [
             (name + 1, Atom::U32(y.index())),
             (base + 1, Atom::U64((-0.0_f64).to_bits())),
+            (base + 1, Atom::U64(0.5_f64.to_bits())),
+            (base + 1, Atom::U64(4_294_967_296.0_f64.to_bits())),
+            (base + 1, Atom::U64(f64::NAN.to_bits())),
+            (base + 1, Atom::U64(f64::INFINITY.to_bits())),
             (base + 1, Atom::U64(f64::from(u32::MAX).to_bits())),
         ] {
             let mut bad = stream.clone();

@@ -5,11 +5,11 @@ interpreter_library(
     src = "lib.rs",
     visibility = ["//jillclimb/activation_snapshot:__pkg__"],
     deps = [
-        "//jillclimb/binary",
         "//jillclimb/bytecode",
         "//jillclimb/environment",
         "//jillclimb/heap",
         "//jillclimb/policy",
+        "//jillclimb/reference_slot",
         "//jillclimb/snapshot",
         "//jillclimb/suspension",
         "//jillclimb/value",
