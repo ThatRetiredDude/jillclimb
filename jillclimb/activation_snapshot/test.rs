@@ -871,3 +871,35 @@ fn malformed_unmapped_callee() {
         Value::Boolean(true)
     );
 }
+
+/// An omitted rightmost duplicate never aliases an earlier argument. Deleting or
+/// redefining an index detaches it permanently, even across another restore.
+#[test]
+fn argument_aliases_survive_restore() {
+    replay(
+        "function pair(x,x){
+             const args=arguments;
+             arguments=null;
+             return {args, read:()=>x, set:v=>x=v};
+         }
+         const a=pair(1,2), b=pair(3), c=pair(4,5), d=pair(6,7);
+         const later={a};
+         a.set(later); a.args.callee=0; a.args.length=0;
+         c.args[1]=88888888888888888888n;
+         a.args[1]===later && b.read()===undefined && c.read()===c.args[1]",
+        &[
+            "b.set(42); b.args[1]=21;
+             c.set(d.args);
+             Object.defineProperty(c.args, '1', { writable: false });
+             Object.defineProperty(d.args, '1', {get(){return a.args[1]}});
+             delete a.args[1];
+             b.args[0]===3 && b.read()===42 && c.args[1]===d.args && d.read()===7",
+            "a.args[1]=c.args; c.set(a); d.set(99999999999999999999n);
+             a.args[0]===1 && a.args.callee===0 && a.args.length===0 &&
+             a.read().a===a && c.read()===a && c.args[1]===d.args &&
+             d.args[1]===c.args && d.read()===99999999999999999999n",
+            "Object.defineProperty(c.args,'1',{ writable: true }); c.args[1]=false;
+             a.read()===later && c.read()===a && d.args[1][1]===false",
+        ],
+    );
+}
