@@ -78,18 +78,18 @@ impl Run {
 
     fn start(&mut self, replacement: Replacement) -> WorkStep<Resume> {
         let count = self.registers.len();
-        ready(regexp_replace_results::begin(
-            &Local,
-            &mut self.budget,
-            &mut self.heap,
-            &mut self.registers,
-            Subject {
-                input: self.input,
-                replacement,
-            },
-            count,
-        ))
-        .unwrap()
+        let subject = Subject {
+            input: self.input,
+            replacement,
+        };
+        let WorkStep::Prepare { slots, resume } =
+            regexp_replace_results::begin::<()>(subject, count).unwrap()
+        else {
+            panic!()
+        };
+        assert!(slots > self.registers.len());
+        self.registers.resize(slots, Value::Undefined);
+        self.send(resume, Ok(Value::Undefined))
     }
 
     fn send(&mut self, resume: Resume, value: Result<Value, Value>) -> WorkStep<Resume> {

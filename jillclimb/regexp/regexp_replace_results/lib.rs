@@ -21,10 +21,17 @@ pub struct Resume {
 
 #[derive(Clone, Copy, Debug)]
 enum After {
-    Prepared(usize, Option<Names>),
+    Prepared(usize, Preparation),
     Read(Field, regexp_steps::Resume),
     Named(Names),
     Called,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Preparation {
+    Start,
+    Row,
+    Named(Names),
 }
 
 /// Object identities occupy the first `total` registers. Starting at
@@ -124,7 +131,7 @@ impl Rows {
                     .and_then(|i| i.checked_add(tail))
                     .ok_or(Fault::Overflow)?;
                 if registers.len() < end {
-                    return Ok(Action::Prepare(end, None));
+                    return Ok(Action::Prepare(end, Preparation::Row));
                 }
                 self.ready(registers)
             }
@@ -204,26 +211,25 @@ enum Target {
 
 enum Action {
     Row,
-    Prepare(usize, Option<Names>),
+    Prepare(usize, Preparation),
     Read(Field, Op),
     Names(Names),
     Call(ObjectId, Value),
     TypeError,
 }
-pub async fn begin<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    registers: &mut [Value],
-    subject: Subject,
-    total: usize,
-) -> Result<WorkStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if total > registers.len() {
-        return Err(Fault::Capacity);
+
+/// Every completed row needs at least its header and groups flag or
+/// the callback arguments. Request that space before entering the
+/// reader, so collection and reading never nest on the native stack.
+pub fn begin<E>(subject: Subject, total: usize) -> Result<WorkStep<Resume>, Fault<E>> {
+    if total == 0 {
+        return Err(Fault::InvalidState);
     }
+    let width = match subject.replacement {
+        Replacement::Function(_) => 6,
+        Replacement::Template(_) => 4,
+    };
+    let slots = total.checked_add(width).ok_or(Fault::Overflow)?;
     let rows = Rows {
         subject,
         total,
@@ -231,7 +237,13 @@ where
         at: total,
         captures: 0,
     };
-    pin!(drive(host, budget, heap, registers, rows, Action::Row)).await
+    Ok(WorkStep::Prepare {
+        slots,
+        resume: Resume {
+            rows,
+            after: After::Prepared(slots, Preparation::Start),
+        },
+    })
 }
 
 pub async fn resume<H>(
@@ -253,17 +265,17 @@ where
     }
     let mut rows = resume.rows;
     let action = match resume.after {
-        After::Prepared(slots, names) => {
+        After::Prepared(slots, purpose) => {
             if slots != registers.len() {
                 return Err(Fault::Capacity);
             }
             if !matches!(value, Value::Undefined) {
                 return Err(Fault::InvalidState);
             }
-            if let Some(names) = names {
-                Action::Names(names)
-            } else {
-                rows.ready(registers)?
+            match purpose {
+                Preparation::Start => Action::Row,
+                Preparation::Row => rows.ready(registers)?,
+                Preparation::Named(names) => Action::Names(names),
             }
         }
         After::Read(field, pending) => {
@@ -312,12 +324,12 @@ where
                 }
                 Action::Read(Field::Length, Op::GetLength(rows.object(registers)?))
             }
-            Action::Prepare(slots, names) => {
+            Action::Prepare(slots, purpose) => {
                 return Ok(WorkStep::Prepare {
                     slots,
                     resume: Resume {
                         rows,
-                        after: After::Prepared(slots, names),
+                        after: After::Prepared(slots, purpose),
                     },
                 });
             }
@@ -332,7 +344,7 @@ where
                 let next = pin!(names.next(host, budget, heap, registers.len())).await?;
                 match next {
                     Read::End(at) => rows.next(at)?,
-                    Read::Prepare(slots) => Action::Prepare(slots, Some(names)),
+                    Read::Prepare(slots) => Action::Prepare(slots, Preparation::Named(names)),
                     Read::Value(value) => {
                         rows.receive(heap, registers, Field::Raw(Target::Named(names)), value)?
                     }
