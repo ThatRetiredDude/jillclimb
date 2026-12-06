@@ -682,6 +682,7 @@ fn cancelled_timer_scan() {
 
 /// Interrupt each storage site while registering a deadline, expiring it
 /// through the embedder, and invoking the resulting guest reaction.
+/// Fill the UTF-16 store so expiration must grow it before waking the waiter.
 #[test]
 fn finite_wait_storage() {
     let setup = "
@@ -690,7 +691,8 @@ fn finite_wait_storage() {
         try {
             const wait=Atomics.waitAsync(a,0,0,1);
             wait.value.then(v=>{ observed=v; });
-        } catch (_) { observed='caught'; }";
+        } catch (_) { observed='caught'; }
+        'w'.repeat(40000);";
     for (preset, policy) in presets() {
         let options = CompileOptions::default();
         let code = run(compile(&Local, setup, options, &policy)).unwrap();
@@ -707,10 +709,16 @@ fn finite_wait_storage() {
                 let trial = async {
                     pin!(realm.execute(&code)).await?;
                     host.clock.set(Some(1));
+                    let start = host.trace.borrow().len();
                     assert!(matches!(
                         pin!(realm.poll_timeout()).await?,
                         jillclimb::Timeout::Fired
                     ));
+                    assert!(
+                        host.trace.borrow()[start..]
+                            .iter()
+                            .any(|(name, _)| *name == "string_units")
+                    );
                     assert!(pin!(realm.run_next_job()).await?);
                     pin!(realm.execute(&check)).await
                 };
