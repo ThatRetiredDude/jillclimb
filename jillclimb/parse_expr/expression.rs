@@ -201,7 +201,11 @@ impl State {
             return Err(Error::Syntax(operator.start));
         }
         let next = reader.peek()?;
-        if next.newline || matches!(next.raw, "" | "," | ";" | ")" | "]" | "}" | ":") {
+        // Annex B.3.5 allows a sloppy for-in initializer to end in a bare yield.
+        if next.newline
+            || (!self.allow_in && next.raw == "in")
+            || matches!(next.raw, "" | "," | ";" | ")" | "]" | "}" | ":")
+        {
             reader.leaf(Kind::Yield, operator)?;
             self.phase = Phase::Comma;
             return Ok(Action::Next);

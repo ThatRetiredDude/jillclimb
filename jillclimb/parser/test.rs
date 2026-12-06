@@ -350,6 +350,36 @@ fn operators() {
     }
 }
 
+/// A sloppy for-in initializer can end with a bare yield. Parentheses
+/// and the middle arm of a conditional each re-enable the binary in operator.
+#[test]
+fn yield_in_loop_head() {
+    let host = Storage::default();
+    for (head, bare) in [
+        ("yield", true),
+        ("a ? b in c : yield", true),
+        ("yield (b in c)", false),
+    ] {
+        let source = format!("function* f() {{ for (var x = {head} in obj) ; }}");
+        let mut budget = Budget::new(&Policy::default());
+        let tree = run(parse(&host, &mut budget, &source, false, false)).unwrap();
+        let nodes = tree.nodes().unwrap();
+        assert!(nodes.iter().any(|n| n.kind == Kind::ForIn));
+        let value = nodes.iter().find(|n| n.kind == Kind::Yield).unwrap();
+        assert_eq!(value.first_child.is_none(), bare);
+        assert!(matches!(
+            run(parse(
+                &host,
+                &mut Budget::new(&Policy::default()),
+                &source,
+                false,
+                true
+            )),
+            Err(ParseError::Syntax(_))
+        ));
+    }
+}
+
 /// Identical async heads resolve to argument values or bindings after the closing token.
 #[test]
 fn arrow_cover() {
@@ -419,6 +449,11 @@ fn restricted_expressions() {
         "new -x",
         "new ++x",
         "async () => new await x",
+        "function* f(){ yield in x; }",
+        "function* f(){ for (var x = yield* in obj); }",
+        "'use strict'; a() = b",
+        "new (a)?.b",
+        "![x] = y",
     ] {
         let mut budget = Budget::new(&Policy::default());
         let result = run(parse(&host, &mut budget, source, false, false));
