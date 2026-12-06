@@ -5,6 +5,7 @@ use std::collections::TryReserveError;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
+use bigint_store::BigIntHost;
 use environment::{EnvironmentHost, EnvironmentSlot};
 use heap::{HeapHost, HeapSlot};
 use jobs::{JobHost, JobSlot};
@@ -52,6 +53,14 @@ impl JobHost for Local {
 
     async fn job_buffer(&self, count: usize) -> Result<Self::JobBuffer, Self::Error> {
         slots(count)
+    }
+}
+
+impl BigIntHost for Local {
+    type BigIntBuffer = Vec<u32>;
+
+    async fn bigint_buffer(&self, words: usize) -> Result<Self::BigIntBuffer, Self::Error> {
+        slots(words)
     }
 }
 
