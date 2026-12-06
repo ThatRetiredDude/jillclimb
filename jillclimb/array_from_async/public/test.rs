@@ -1,0 +1,265 @@
+//! Array.fromAsync effects and job delivery through the public VM.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use host::{Local, run};
+use jillclimb::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
+
+fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap_or_else(|err| panic!("{source} failed compilation with {err:?}"));
+    run(realm.execute(&program))
+        .unwrap_or_else(|err| panic!("{source} failed execution with {err:?}"))
+}
+
+fn drain(realm: &Realm<'_, Local>, max: usize) {
+    for _ in 0..max {
+        if !run(realm.run_next_job()).unwrap() {
+            return;
+        }
+    }
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+fn check(source: &str) {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(execute(&realm, source), Value::Boolean(true), "{source}");
+        drain(&realm, 64);
+        assert_eq!(execute(&realm, "ok"), Value::Boolean(true), "{source}");
+    }
+}
+
+/// A genuine async iterator is acquired before construction. Only the
+/// result of next is awaited. Its unmapped value retains its identity.
+#[test]
+fn async_iterator_order() {
+    check(
+        "var ok=false, s={}, a={}, i=0, trace=0, p=Promise.resolve(7);
+         function mark(v){trace=10*trace+v}
+         var iter={ get next(){
+             mark(3);
+             return function(){
+                 if(this!==iter||arguments.length)throw 1;
+                 mark(5);
+                 if(i++)return {done:true,get value(){throw 2}};
+                 return {then(resolve){mark(6);resolve({value:p})}}
+             }
+         }};
+         Object.defineProperty(s,Symbol.asyncIterator,{get(){
+             mark(1);
+             return function(){mark(2);return this===s && iter}
+         }});
+         Object.defineProperty(s,Symbol.iterator,{get(){throw 3}});
+         function C(){
+             mark(4);
+             if(arguments.length)throw 4;
+             Object.defineProperty(iter,'next',{value:0});
+             return a
+         }
+         var pending=Array.fromAsync.call(C,s);
+         pending.then(v=>{ok=v===a&&v.length===1&&v[0]===p&&trace===1234565});
+         pending instanceof Promise && trace===12345 && !ok",
+    );
+}
+
+/// A nullish async method falls back to the synchronous iterator. The
+/// wrapper awaits each value before invoking the optional mapper.
+#[test]
+fn sync_fallback() {
+    check(
+        "var ok=false, a=[Promise.resolve(40),2], self={};
+         a[Symbol.asyncIterator]=null;
+         Array.fromAsync(a,function(v,i){
+             if(this!==self||arguments.length!==2)throw 1;
+             return Promise.resolve(v+i)
+         },self).then(v=>{ok=v.length===2&&v[0]===40&&v[1]===3});
+         !ok",
+    );
+    check(
+        "var ok=false;
+         Array.fromAsync('a🦭b').then(v=>{ok=v.length===3&&v[1]==='🦭'});
+         !ok",
+    );
+}
+
+/// Array-like length is captured once. Items and mapped values each
+/// yield a job, and later reads observe mutations by earlier mappers.
+#[test]
+fn array_like_jobs() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let source = "var ok=false, trace=0, target={}, items={
+        get length(){trace=1;return 2}, get 0(){trace=10*trace+3;return 20}
+     };
+     function C(n){trace=10*trace+2;if(n!==2||arguments.length!==1)throw 1;return target}
+     Array.fromAsync.call(C,items,function(v,i){
+        trace=10*trace+4+i;
+        items[1]=22;
+        return v
+     }).then(a=>{ok=a===target&&a.length===2&&a[0]===20&&a[1]===22});
+     trace";
+    assert_eq!(execute(&realm, source), Value::Number(123.0));
+    for trace in [1234.0, 1234.0, 12345.0, 12345.0] {
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(execute(&realm, "trace"), Value::Number(trace));
+        assert_eq!(execute(&realm, "ok"), Value::Boolean(false));
+    }
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(execute(&realm, "ok"), Value::Boolean(true));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// An invalid mapper rejects before method lookup. Invalid async
+/// methods reject without consulting the synchronous protocol.
+#[test]
+fn immediate_rejections() {
+    check(
+        "var ok=false, s={}, seen=0;
+         Object.defineProperty(s,Symbol.asyncIterator,{get(){seen++;return 3}});
+         Object.defineProperty(s,Symbol.iterator,{get(){throw 1}});
+         Array.fromAsync(s,null).then(null,e=>{ok=e instanceof TypeError&&seen===0});
+         seen===0 && !ok",
+    );
+    check(
+        "var ok=false, s={};
+         s[Symbol.asyncIterator]=3;
+         Object.defineProperty(s,Symbol.iterator,{get(){throw 1}});
+         Array.fromAsync(s).then(null,e=>{ok=e instanceof TypeError});!ok",
+    );
+}
+
+/// A mapper rejection closes the iterator using the current return
+/// method. A rejected close is awaited and preserves the first error.
+#[test]
+fn late_async_close() {
+    check(
+        "var ok=false, token={}, trace=0, s={next(){return {value:7}}};
+         s[Symbol.asyncIterator]=function(){return this};
+         Array.fromAsync(s,function(v){
+             trace=v;
+             s.return=function(){
+                 trace=trace*10+2;
+                 return {then(resolve,reject){trace=trace*10+3;reject(9)}}
+             };
+             return Promise.reject(token)
+         }).then(null,e=>{ok=e===token&&trace===723});
+         trace===0 && !ok",
+    );
+}
+
+/// Synchronous `PromiseResolve` failure before the first suspension
+/// rejects the original promise and does not close a failed next step.
+#[test]
+fn abrupt_await() {
+    check(
+        "var ok=false, token={}, closed=false, p=Promise.resolve({});
+         Object.defineProperty(p,'constructor',{get(){throw token}});
+         var s={next(){return p},return(){closed=true}};
+         s[Symbol.asyncIterator]=function(){return this};
+         var result=Array.fromAsync(s);
+         result.then(null,e=>{ok=e===token&&!closed});
+         result instanceof Promise && !ok",
+    );
+}
+
+/// A ready value still requires a job, and the caller cannot catch
+/// quota exhaustion even when every other limit is disabled.
+#[test]
+fn job_limit() {
+    let program = run(compile(
+        &Local,
+        "try{Array.fromAsync({ length: 1 })}catch(e){false}",
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Jobs, Limit::Finite(0));
+        let realm = Realm::new(&Local, &policy);
+        assert!(matches!(
+            run(realm.execute(&program)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Jobs)))
+        ));
+        policy.set(Resource::Jobs, Limit::Finite(1));
+        let realm = Realm::new(&Local, &policy);
+        run(realm.execute(&program)).unwrap();
+        assert!(run(realm.run_next_job()).unwrap());
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
+
+/// An indexed getter re-enters the factory before its caller can park.
+/// Later jobs resume all the independent frames on a small native stack.
+#[test]
+fn nested_getters() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let realm = Realm::new(&Local, &Policy::permissive());
+            execute(
+                &realm,
+                "var answer;
+                 function next(n){
+                     return Array.fromAsync({length:1,get 0(){
+                         return n===0 ? 0 : next(n-1).then(a=>a[0]+1)
+                     }})
+                 }
+                 next(128).then(a=>answer=a[0])",
+            );
+            drain(&realm, 258);
+            assert_eq!(execute(&realm, "answer"), Value::Number(128.0));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A rejected element of a synchronous iterator runs its close method.
+/// Rejection of a genuine async next result does not trigger close.
+#[test]
+fn rejected_steps() {
+    check(
+        "var ok=false, token={}, calls=0;
+         var src={next(){return {value:Promise.reject(token)}},
+                  return(){calls++;throw 9}};
+         src[Symbol.iterator]=function(){return this};
+         Array.fromAsync(src).then(null,e=>{ok=e===token&&calls===1});
+         !ok && calls===0",
+    );
+    check(
+        "var ok=false, token={}, calls=0;
+         var src={next(){return Promise.reject(token)},return(){calls++;throw 9}};
+         src[Symbol.asyncIterator]=function(){return this};
+         Array.fromAsync(src).then(null,e=>{ok=e===token&&calls===0});
+         !ok && calls===0",
+    );
+}
+
+/// Failed property creation closes the iterator. Failure to set the
+/// final length after a done result cannot call return.
+#[test]
+fn destination_errors() {
+    check(
+        "var ok=false, calls=0;
+         var src={next(){return {value:1}},return(){calls++;return {}}};
+         function C(){return Object.preventExtensions({})}
+         src[Symbol.asyncIterator]=function(){return this};
+         Array.fromAsync.call(C,src).then(null,e=>{ok=e instanceof TypeError&&calls===1});
+         !ok",
+    );
+    check(
+        "var ok=false, calls=0, token={};
+         var src={next(){return {done:true}},return(){calls++;return {}}};
+         function C(){return {set length(v){throw token}}}
+         src[Symbol.asyncIterator]=function(){return this};
+         Array.fromAsync.call(C,src).then(null,e=>{ok=e===token&&calls===0});
+         !ok",
+    );
+}

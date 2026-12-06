@@ -18,7 +18,9 @@ use extension::{ExtensionHost, HostResult};
 use frames::{Arguments, FrameHost, Stack};
 use functions::{Closure, Construction, Invocation};
 use heap::{ArgumentList, Heap, HeapHost, ObjectKind};
-use intrinsic::{AsyncFunctionMethod, Builtin, FunctionMethod, GeneratorMethod, Intrinsic};
+use intrinsic::{
+    ArrayMethod, AsyncFunctionMethod, Builtin, FunctionMethod, GeneratorMethod, Intrinsic,
+};
 use jobs::{JobHost, Jobs};
 use policy::{Budget, Fault, Resource};
 use programs::{CodeId, Pending, ProgramHost, Programs};
@@ -69,6 +71,12 @@ impl Native {
     /// A native builtin that returns a promise may take its destination
     /// and expose the promise only at its first successful suspension.
     pub const fn park_output<E>(&mut self) -> Result<(Option<Register>, Value), Fault<E>> {
+        if let Some(Resume::Method(Method::ArrayAsync(state))) = self.resume.as_mut() {
+            let Some(target) = self.target.as_mut() else {
+                return Err(Fault::InvalidState);
+            };
+            return Ok((target.destination.take(), state.take_output()));
+        }
         if self.resume.is_none() || self.target.is_some() || self.destination.is_some() {
             return Err(Fault::InvalidState);
         }
@@ -102,6 +110,7 @@ pub enum Resume {
 pub enum Method {
     Temporal(temporal_builtin::Resume),
     Buffer(view_vm::Resume),
+    ArrayAsync(array_from_async::Resume),
     Promise(promise_builtin::Resume),
     ProxyCall(proxy_call::Resume),
     AsyncIterator(async_iterator::Resume),
@@ -630,6 +639,9 @@ where
         if let ObjectKind::Await { .. } = kind {
             return Self::resume_await(stack, target.callee);
         }
+        if let ObjectKind::Builtin(Builtin::Array(ArrayMethod::FromAsync)) = kind {
+            return pin!(self.async_array(stack, None)).await;
+        }
         // Proxy creation and revocation never invoke guest code.
         if matches!(kind, ObjectKind::ProxyRevoker(_)) {
             self.heap
@@ -960,6 +972,43 @@ where
         advance(host, stack, &output?)
     }
 
+    async fn async_array(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        next: Option<(array_from_async::Resume, Result<Value, Value>)>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        let view = stack.top()?;
+        let Activation::Native(native) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        let call = native.call(view.arguments)?;
+        if next.is_none() {
+            builtin::check_call(host, view.budget, self.heap, call)?;
+        }
+        let check = constructor_check(host, self.programs);
+        let step = pin!(array_from_async::invoke(
+            host,
+            view.budget,
+            self.heap,
+            call,
+            check,
+            next
+        ))
+        .await?;
+        match step {
+            array_from_async::Step::Run(step) => advance(
+                host,
+                stack,
+                &step.map_resume(|next| Resume::Method(Method::ArrayAsync(next))),
+            ),
+            array_from_async::Step::Await(value, resume) => {
+                native.resume = Some(Resume::Method(Method::ArrayAsync(resume)));
+                Ok(Flow::Async(Async::Value(value)))
+            }
+        }
+    }
+
     async fn resume_method(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
@@ -983,6 +1032,9 @@ where
                     result
                 )
             ),
+            Method::ArrayAsync(next) => {
+                return pin!(self.async_array(stack, Some((next, result)))).await;
+            }
             Method::Builtin(next) => {
                 let call = native.call(view.arguments)?;
                 invoke!(

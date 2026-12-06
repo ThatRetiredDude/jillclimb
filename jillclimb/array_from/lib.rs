@@ -37,6 +37,19 @@ impl Operation {
     }
 }
 
+impl<R: Copy> Operation<R> {
+    /// Preserve the callback or await while adding the caller's state.
+    pub fn map_resume<T>(self, map: impl FnOnce(R) -> T) -> Operation<T>
+    where
+        T: Copy,
+    {
+        match self {
+            Self::Run(step) => Operation::Run(step.map_resume(map)),
+            Self::Await(value, next) => Operation::Await(value, map(next)),
+        }
+    }
+}
+
 /// The host and realm are borrowed only for the duration of one native step.
 pub struct Factory<'a, H: HeapHost, C> {
     host: &'a H,

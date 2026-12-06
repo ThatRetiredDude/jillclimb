@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "array_from_async",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/access",
+        "//jillclimb/array_from",
+        "//jillclimb/async_iterator",
+        "//jillclimb/bootstrap",
+        "//jillclimb/call",
+        "//jillclimb/heap",
+        "//jillclimb/intrinsic",
+        "//jillclimb/iterator_record",
+        "//jillclimb/policy",
+        "//jillclimb/promise_objects",
+        "//jillclimb/value",
+    ],
+)
