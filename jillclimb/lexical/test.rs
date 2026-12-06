@@ -400,8 +400,27 @@ fn mapped_parameters_and_capture() {
     let name = heap.intern_str(&READY, &mut budget, "arg").unwrap();
     let index = heap.intern_index(&READY, &mut budget, 0).unwrap();
     run(env.reserve(&READY, &mut budget, 3)).unwrap();
+    let callee = heap
+        .create_object(
+            &READY,
+            &mut budget,
+            ObjectKind::Function {
+                program: 0,
+                function: 0,
+                environment: 0,
+            },
+            None,
+        )
+        .unwrap();
     let params = env
-        .nest_function(EnvironmentId::GLOBAL, Value::Null, None)
+        .nest_callee(
+            &READY,
+            &mut budget,
+            EnvironmentId::GLOBAL,
+            callee,
+            Value::Null,
+            None,
+        )
         .unwrap();
     let binding = env
         .create(&READY, &mut budget, params, name, BindingKind::Mutable)

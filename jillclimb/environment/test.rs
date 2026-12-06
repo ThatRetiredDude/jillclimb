@@ -572,6 +572,7 @@ fn function_scope() {
         env.this(&host, &mut budget, arrow),
         Ok(Some(environment::FunctionBinding {
             this: Value::Undefined,
+            callee: None,
             new_target: target
         }))
     );
@@ -579,6 +580,7 @@ fn function_scope() {
         env.this(&host, &mut budget, nested),
         Ok(Some(environment::FunctionBinding {
             this: Value::Null,
+            callee: None,
             new_target: None
         }))
     );
@@ -675,7 +677,16 @@ fn parameter_mapping_is_atomic() {
         let mut budget = Budget::new(&policy);
         let mut env = Environments::new();
         done(env.reserve(&host, &mut budget, 5)).unwrap();
-        let base = env.nest_function(GLOBAL, Value::Null, None).unwrap();
+        let base = env
+            .nest_callee(
+                &host,
+                &mut budget,
+                GLOBAL,
+                ObjectId::new(1),
+                Value::Null,
+                None,
+            )
+            .unwrap();
         let x = env
             .create(&host, &mut budget, base, X, BindingKind::Mutable)
             .unwrap();
@@ -736,7 +747,16 @@ fn interrupted_parameter_mapping() {
         let mut budget = Budget::new(&Policy::default());
         let mut env = Environments::new();
         done(env.reserve(&host, &mut budget, 3)).unwrap();
-        let base = env.nest_function(GLOBAL, Value::Null, None).unwrap();
+        let base = env
+            .nest_callee(
+                &host,
+                &mut budget,
+                GLOBAL,
+                ObjectId::new(1),
+                Value::Null,
+                None,
+            )
+            .unwrap();
         let mut batch = env.declarations(base).unwrap();
         let x = batch
             .create(
@@ -951,4 +971,133 @@ fn snapshot_of_deleted_eval_bindings() {
     );
     assert_eq!(copy.get(deleted), Err(Fault::InvalidState));
     assert_eq!(env.resolve(&host, &mut budget, child, X), Ok(Some(active)));
+}
+
+/// Links survive a captured with environment and parameter ID reordering.
+/// A duplicate, a wrong brand or an invalid owner rejects the entire restore.
+#[test]
+fn mapped_scope_snapshot() {
+    use value::ParameterId;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 6)).unwrap();
+        let callee = ObjectId::new(31);
+        let target = ObjectId::new(32);
+        let object = ObjectId::new(33);
+        let base = env
+            .nest_callee(
+                &host,
+                &mut budget,
+                GLOBAL,
+                callee,
+                Value::Null,
+                Some(target),
+            )
+            .unwrap();
+        let mut group = env.declarations(base).unwrap();
+        for name in [X, Y] {
+            group
+                .create(
+                    &host,
+                    &mut budget,
+                    name,
+                    BindingKind::Mutable,
+                    Some(Value::Null),
+                )
+                .unwrap()
+                .unwrap();
+        }
+        group.commit(&host, &mut budget).unwrap();
+        env.map_arguments(&host, &mut budget, base, |_, key| {
+            Ok(ParameterId::new(if key == X { 20 } else { 10 }))
+        })
+        .unwrap();
+        assert_eq!(env.parameter_count(), 2);
+        let with = env.nest_with(&host, &mut budget, base, object).unwrap();
+        assert!(env.declarations(with).is_err());
+        let closure = env.nest_checked(&host, &mut budget, with).unwrap();
+        let mut data = Tape::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let valid = |v| {
+            v == Value::Null
+                || matches!(v,Value::Object(o) if [callee,target,object].contains(&o))
+                || matches!(v,Value::String(n) if [X,Y].contains(&n))
+        };
+        for mutation in [
+            Some((5, 32)),
+            Some((8, 31)),
+            Some((10, 0)),
+            Some((12, 0)),
+            Some((12, 21)),
+            Some((15, 0)),
+            Some((16, 20)),
+            Some((19, 34)),
+            None,
+        ] {
+            let mut tape = data.clone();
+            if let Some((i, n)) = mutation {
+                tape.0[i] = Atom::U32(n);
+            }
+            let (mut input, mut staged) =
+                Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+            let result = done(Environments::read_mapped_snapshot(
+                &host,
+                &mut staged,
+                &mut input,
+                valid,
+                |meter, id| {
+                    meter.work(1)?;
+                    Ok(id == target)
+                },
+                |id| [10, 20].contains(&id.index()),
+                |id| id == callee,
+            ));
+            if mutation.is_some() {
+                assert!(
+                    matches!(result, Err(SnapshotError::Invalid)),
+                    "{mutation:?}"
+                );
+                assert_eq!(staged.used(Resource::MemoryBytes), 0);
+                continue;
+            }
+            let copy = result.unwrap();
+            input.finish().unwrap();
+            assert_eq!(copy.with_object(with), Ok(Some(object)));
+            let receiver = copy.this(&host, &mut staged, closure).unwrap().unwrap();
+            assert_eq!(receiver.callee, Some(callee));
+            assert_eq!(receiver.new_target, Some(target));
+            assert_eq!(copy.parameter_count(), 2);
+            let id = copy.own(&host, &mut staged, base, Y).unwrap().unwrap();
+            assert_eq!(copy.parameter(id).unwrap(), ParameterId::new(10));
+        }
+    }
+}
+
+/// Scope creation checks cancellation after obtaining the mutable view.
+/// A cancelled call cannot leak a new scope, receiver or with-object ID.
+#[test]
+fn cancelled_scope_creation() {
+    let callee = ObjectId::new(1);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for kind in 0..4 {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, 1)).unwrap();
+            host.views.set(Some(1));
+            let result = match kind {
+                0 => env.nest_checked(&host, &mut budget, GLOBAL),
+                1 => env.nest_callee(&host, &mut budget, GLOBAL, callee, Value::Null, None),
+                2 => env.nest_module(&host, &mut budget),
+                _ => env.nest_with(&host, &mut budget, GLOBAL, callee),
+            };
+            assert_eq!(result, Err(Fault::Cancelled));
+            assert_eq!(env.environment(1), Err(Fault::InvalidState));
+        }
+    }
 }

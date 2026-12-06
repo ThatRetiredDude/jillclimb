@@ -120,6 +120,7 @@ fn constructor_objects() {
         .unwrap()
         .unwrap();
     assert_eq!(binding.new_target, Some(f));
+    assert_eq!(binding.callee, Some(f));
     assert_eq!(binding.this, Value::Object(instance));
     let arrow = Closure {
         environment: cursor.base,
@@ -147,6 +148,7 @@ fn constructor_objects() {
         .unwrap()
         .unwrap();
     assert_eq!(inherited.this, binding.this);
+    assert_eq!(inherited.callee, Some(f));
     assert_eq!(inherited.new_target, binding.new_target);
     assert_eq!(lexical.returned(Value::Null), Value::Null);
     let invalid = Invocation {

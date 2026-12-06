@@ -27,6 +27,7 @@ pub struct Environments<H: EnvironmentHost> {
     slots: Option<H::EnvironmentBuffer>,
     len: usize,
     capacity: usize,
+    parameters: u32,
 }
 
 impl<H: EnvironmentHost> Environments<H> {
@@ -35,11 +36,12 @@ impl<H: EnvironmentHost> Environments<H> {
             global: Scope {
                 outer: None,
                 head: None,
-                this: None,
+                kind: ScopeKind::Lexical,
             },
             slots: None,
             len: 0,
             capacity: 0,
+            parameters: 0,
         }
     }
 
@@ -100,7 +102,7 @@ impl<H: EnvironmentHost> Environments<H> {
     }
 
     pub fn nest(&mut self, outer: EnvironmentId) -> Result<EnvironmentId, Fault<H::Error>> {
-        self.push_scope(outer, None)
+        self.push_scope(outer, ScopeKind::Lexical, || Ok(()))
     }
 
     pub fn nest_function(
@@ -109,20 +111,88 @@ impl<H: EnvironmentHost> Environments<H> {
         this: Value,
         new_target: Option<ObjectId>,
     ) -> Result<EnvironmentId, Fault<H::Error>> {
-        self.push_scope(outer, Some(FunctionBinding { this, new_target }))
+        self.push_scope(
+            outer,
+            ScopeKind::Function(FunctionBinding {
+                this,
+                new_target,
+                callee: None,
+            }),
+            || Ok(()),
+        )
+    }
+
+    pub fn nest_checked(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        outer: EnvironmentId,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        self.push_scope(outer, ScopeKind::Lexical, || budget.check(host))
+    }
+
+    pub fn nest_callee(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        outer: EnvironmentId,
+        callee: ObjectId,
+        this: Value,
+        new_target: Option<ObjectId>,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        let binding = FunctionBinding {
+            callee: Some(callee),
+            this,
+            new_target,
+        };
+        self.push_scope(outer, ScopeKind::Function(binding), || budget.check(host))
+    }
+
+    pub fn nest_module(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        let binding = FunctionBinding {
+            callee: None,
+            this: Value::Undefined,
+            new_target: None,
+        };
+        self.push_scope(EnvironmentId::GLOBAL, ScopeKind::Function(binding), || {
+            budget.check(host)
+        })
+    }
+
+    pub fn nest_with(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        outer: EnvironmentId,
+        object: ObjectId,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        self.push_scope(outer, ScopeKind::With(object), || budget.check(host))
+    }
+
+    pub fn with_object(&self, id: EnvironmentId) -> Result<Option<ObjectId>, Fault<H::Error>> {
+        Ok(match self.scope(id)?.kind {
+            ScopeKind::With(object) => Some(object),
+            ScopeKind::Lexical | ScopeKind::Function(_) => None,
+        })
     }
 
     fn push_scope(
         &mut self,
         outer: EnvironmentId,
-        this: Option<FunctionBinding>,
+        kind: ScopeKind,
+        check: impl FnOnce() -> Result<(), Fault<H::Error>>,
     ) -> Result<EnvironmentId, Fault<H::Error>> {
         self.scope(outer)?;
         let (index, len) = self.stage(Record::Scope(Scope {
             outer: Some(outer),
-            this,
+            kind,
             head: None,
         }))?;
+        check()?;
         self.len = len;
         Ok(EnvironmentId(index.get()))
     }
@@ -146,8 +216,8 @@ impl<H: EnvironmentHost> Environments<H> {
         while let Some(id) = next {
             budget.charge(host, Resource::Fuel, 1)?;
             let scope = self.scope(id)?;
-            if scope.this.is_some() {
-                return Ok(scope.this);
+            if let ScopeKind::Function(binding) = scope.kind {
+                return Ok(Some(binding));
             }
             next = scope.outer;
         }
@@ -164,7 +234,7 @@ impl<H: EnvironmentHost> Environments<H> {
     ) -> Result<EnvironmentId, Fault<H::Error>> {
         let scope = *self.scope(id)?;
         let outer = scope.outer.ok_or(Fault::InvalidState)?;
-        if scope.this.is_some() {
+        if !matches!(scope.kind, ScopeKind::Lexical) {
             return Err(Fault::InvalidState);
         }
         let mut count = 1usize;
@@ -180,7 +250,7 @@ impl<H: EnvironmentHost> Environments<H> {
         }
         self.reserve(host, budget, count).await?;
         let saved = self.len;
-        let sibling = self.nest(outer)?;
+        let sibling = self.nest_checked(host, budget, outer)?;
         let mut batch = self.declarations(sibling)?;
         batch.saved = saved;
         next = scope.head;
@@ -270,6 +340,9 @@ impl<H: EnvironmentHost> Environments<H> {
         &mut self,
         id: EnvironmentId,
     ) -> Result<Declarations<'_, H>, Fault<H::Error>> {
+        if self.with_object(id)?.is_some() {
+            return Err(Fault::InvalidState);
+        }
         Ok(Declarations {
             lexical: Chain {
                 scope: id,
@@ -291,14 +364,18 @@ impl<H: EnvironmentHost> Environments<H> {
         variable: EnvironmentId,
     ) -> Result<Declarations<'_, H>, Fault<H::Error>> {
         let scope = self.scope(lexical)?;
-        if lexical == EnvironmentId::GLOBAL || scope.this.is_some() || scope.head.is_some() {
+        if lexical == EnvironmentId::GLOBAL
+            || !matches!(scope.kind, ScopeKind::Lexical)
+            || scope.head.is_some()
+            || self.with_object(variable)?.is_some()
+        {
             return Err(Fault::InvalidState);
         }
         let mut id = lexical;
         while id != variable {
             budget.charge(host, Resource::Fuel, 1)?;
             let current = self.scope(id)?;
-            if current.this.is_some() {
+            if matches!(current.kind, ScopeKind::Function(_)) {
                 return Err(Fault::InvalidState);
             }
             id = current.outer.ok_or(Fault::InvalidState)?;
@@ -325,7 +402,7 @@ impl<H: EnvironmentHost> Environments<H> {
     ) -> Result<bool, Fault<H::Error>> {
         while from != variable {
             let current = self.scope(from)?;
-            if current.this.is_some() {
+            if matches!(current.kind, ScopeKind::Function(_)) {
                 return Err(Fault::InvalidState);
             }
             if self.own(host, budget, from, name)?.is_some() {
@@ -347,7 +424,7 @@ impl<H: EnvironmentHost> Environments<H> {
         mut link: impl FnMut(&mut Budget, StringId) -> Result<Option<ParameterId>, Fault<H::Error>>,
     ) -> Result<(), Fault<H::Error>> {
         let record = self.scope(scope)?;
-        if record.this.is_none() {
+        if !record.accepts_parameters() {
             return Err(Fault::InvalidState);
         }
         let Some(last) = record.head else {
@@ -374,6 +451,7 @@ impl<H: EnvironmentHost> Environments<H> {
                 return Err(Fault::InvalidState);
             }
         }
+        let mut parameters = self.parameters;
         let result = (|| {
             for slot in slots.iter_mut() {
                 budget.charge(host, Resource::Fuel, 1)?;
@@ -384,6 +462,7 @@ impl<H: EnvironmentHost> Environments<H> {
                     if b.kind != BindingKind::Mutable || b.value.is_none() {
                         return Err(Fault::InvalidState);
                     }
+                    parameters = parameters.checked_add(1).ok_or(Fault::Overflow)?;
                     b.parameter = Some(id);
                 }
             }
@@ -401,7 +480,15 @@ impl<H: EnvironmentHost> Environments<H> {
                 }
             }
         }
-        result
+        result?;
+        self.parameters = parameters;
+        Ok(())
+    }
+
+    /// Compare against the heap's parameter count before accepting a
+    /// restored realm. Each validated link must have a distinct cell.
+    pub const fn parameter_count(&self) -> u32 {
+        self.parameters
     }
 
     /// Mapped bindings read and write the heap's live parameter cell.
@@ -561,23 +648,14 @@ impl<H: EnvironmentHost> Environments<H> {
         for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
             match slot.0 {
                 Record::Vacant => return Err(Fault::InvalidState.into()),
-                Record::Scope(scope) => {
-                    out.u8(0)?;
-                    out.u32(scope.outer.ok_or(Fault::InvalidState)?.index())?;
-                    out.flag(scope.this.is_some())?;
-                    if let Some(binding) = scope.this {
-                        out.value(binding.this)?;
-                        out.flag(binding.new_target.is_some())?;
-                        if let Some(target) = binding.new_target {
-                            out.u32(target.index())?;
-                        }
-                    }
-                }
+                Record::Scope(scope) => scope.write(out)?,
                 Record::Binding(binding) => {
-                    // TODO(anp) encode parameter links once the heap decoder
-                    // can validate them against restored arguments cells.
-                    if binding.parameter.is_some() {
-                        return Err(Fault::Unsupported.into());
+                    if let Some(parameter) = binding.parameter {
+                        out.u8(6)?;
+                        out.u32(binding.owner.index())?;
+                        out.u32(binding.name.index())?;
+                        out.u32(parameter.index())?;
+                        continue;
                     }
                     out.u8(match binding.kind {
                         BindingKind::Mutable => 1,
@@ -601,14 +679,42 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(())
     }
 
-    /// Restore in creation order. Only previously verified scopes and
-    /// direct binding cells can be referenced by a later row.
-    pub async fn read_snapshot<R>(
+    /// Restore scopes without external function or parameter links.
+    pub fn read_snapshot<R>(
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
         valid_value: impl Fn(Value) -> bool,
         is_constructor: impl Fn(ObjectId) -> bool,
+    ) -> impl Future<Output = Result<Self, SnapshotError<H::Error, R::Error>>>
+    where
+        R: Reader,
+    {
+        Self::read_mapped_snapshot(
+            host,
+            budget,
+            input,
+            valid_value,
+            move |_, id| Ok(is_constructor(id)),
+            |_| false,
+            |_| false,
+        )
+    }
+
+    /// Restore in creation order using the provisionally restored heap.
+    /// Parents and import targets must have been verified already. The
+    /// realm must also compare parameter counts before publication.
+    pub async fn read_mapped_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        valid_value: impl Fn(Value) -> bool,
+        is_constructor: impl Fn(
+            &mut Decoder<'_, H, R>,
+            ObjectId,
+        ) -> Result<bool, SnapshotError<H::Error, R::Error>>,
+        valid_parameter: impl Fn(ParameterId) -> bool,
+        is_function: impl Fn(ObjectId) -> bool,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -632,39 +738,27 @@ impl<H: EnvironmentHost> Environments<H> {
             .await?;
         env.slots = Some(slots);
         env.capacity = capacity;
+        let mut largest_parameter = 0;
         for _ in 0..len {
             let tag = input.u8()?;
             let parent = env
                 .environment(input.u32()?)
                 .map_err(|_| SnapshotError::Invalid)?;
-            if tag == 0 {
-                let binding = if input.flag()? {
-                    let this = input.value()?;
-                    if !valid_value(this) {
-                        return Err(SnapshotError::Invalid);
-                    }
-                    let new_target = if input.flag()? {
-                        let target = ObjectId::new(input.u32()?);
-                        if !valid_value(Value::Object(target)) || !is_constructor(target) {
-                            return Err(SnapshotError::Invalid);
-                        }
-                        Some(target)
-                    } else {
-                        None
-                    };
-                    Some(FunctionBinding { this, new_target })
-                } else {
-                    None
-                };
-                env.push_scope(parent, binding)?;
+            if matches!(tag, 0 | 7 | 8) {
+                let kind =
+                    ScopeKind::read(tag, input, &valid_value, &is_constructor, &is_function)?;
+                env.push_scope(parent, kind, || guard.check(host))?;
                 continue;
+            }
+            if env.with_object(parent)?.is_some() {
+                return Err(SnapshotError::Invalid);
             }
             let name = StringId::new(input.u32()?);
             if !valid_value(Value::String(name)) {
                 return Err(SnapshotError::Invalid);
             }
             let kind = match tag {
-                1 => BindingKind::Mutable,
+                1 | 6 => BindingKind::Mutable,
                 2 => BindingKind::Immutable,
                 3 => BindingKind::FunctionName,
                 4 => BindingKind::Import(BindingId(
@@ -673,7 +767,33 @@ impl<H: EnvironmentHost> Environments<H> {
                 5 => BindingKind::EvalVar,
                 _ => return Err(SnapshotError::Invalid),
             };
-            let value = if input.flag()? {
+            let parameter = if tag == 6 {
+                let id = ParameterId::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
+                if !env.scope(parent)?.accepts_parameters() || !valid_parameter(id) {
+                    return Err(SnapshotError::Invalid);
+                }
+                // A newly highest ID cannot have appeared earlier. For
+                // reordered links, check all preceding bindings explicitly.
+                if id.index() <= largest_parameter {
+                    let prior = env.slots.as_ref().ok_or(Fault::Capacity)?.as_ref();
+                    for slot in prior.get(..env.len).ok_or(Fault::Capacity)? {
+                        input.work(1)?;
+                        if matches!(slot.0, Record::Binding(b) if b.parameter == Some(id)) {
+                            return Err(SnapshotError::Invalid);
+                        }
+                    }
+                } else {
+                    largest_parameter = id.index();
+                }
+                env.parameters = env
+                    .parameters
+                    .checked_add(1)
+                    .ok_or(SnapshotError::Invalid)?;
+                Some(id)
+            } else {
+                None
+            };
+            let value = if parameter.is_none() && input.flag()? {
                 let v = input.value()?;
                 if !valid_value(v) {
                     return Err(SnapshotError::Invalid);
@@ -688,7 +808,12 @@ impl<H: EnvironmentHost> Environments<H> {
                     return Err(SnapshotError::Invalid);
                 }
                 Err(e) => return Err(e),
-                Ok(Some(_)) => batch.commit(host, &mut guard)?,
+                Ok(Some(id)) => {
+                    if parameter.is_some() {
+                        batch.env.binding_mut(id)?.parameter = parameter;
+                    }
+                    batch.commit(host, &mut guard)?;
+                }
             }
         }
         guard.check(host)?;
@@ -913,6 +1038,7 @@ impl<H: EnvironmentHost> Drop for Declarations<'_, H> {
 pub struct FunctionBinding {
     pub this: Value,
     pub new_target: Option<ObjectId>,
+    pub callee: Option<ObjectId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -967,9 +1093,122 @@ enum Record {
 
 #[derive(Clone, Copy)]
 struct Scope {
-    this: Option<FunctionBinding>,
+    kind: ScopeKind,
     outer: Option<EnvironmentId>,
     head: Option<BindingId>,
+}
+
+impl Scope {
+    const fn accepts_parameters(self) -> bool {
+        matches!(
+            self.kind,
+            ScopeKind::Function(FunctionBinding {
+                callee: Some(_),
+                ..
+            })
+        )
+    }
+
+    fn write<H, W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        let parent = self.outer.ok_or(Fault::InvalidState)?.index();
+        match self.kind {
+            ScopeKind::Lexical => {
+                out.u8(0)?;
+                out.u32(parent)?;
+                out.flag(false)
+            }
+            ScopeKind::Function(binding) => {
+                if let Some(callee) = binding.callee {
+                    out.u8(7)?;
+                    out.u32(parent)?;
+                    out.u32(callee.index())?;
+                } else {
+                    out.u8(0)?;
+                    out.u32(parent)?;
+                    out.flag(true)?;
+                }
+                out.value(binding.this)?;
+                out.flag(binding.new_target.is_some())?;
+                if let Some(target) = binding.new_target {
+                    out.u32(target.index())?;
+                }
+                Ok(())
+            }
+            ScopeKind::With(id) => {
+                out.u8(8)?;
+                out.u32(parent)?;
+                out.u32(id.index())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScopeKind {
+    Lexical,
+    Function(FunctionBinding),
+    With(ObjectId),
+}
+
+impl ScopeKind {
+    fn read<H, R>(
+        tag: u8,
+        input: &mut Decoder<'_, H, R>,
+        valid_value: impl Fn(Value) -> bool,
+        is_constructor: impl Fn(
+            &mut Decoder<'_, H, R>,
+            ObjectId,
+        ) -> Result<bool, SnapshotError<H::Error, R::Error>>,
+        is_function: impl Fn(ObjectId) -> bool,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let callee = match tag {
+            0 if !input.flag()? => return Ok(Self::Lexical),
+            0 => None,
+            7 | 8 => {
+                let id = ObjectId::new(input.u32()?);
+                if !valid_value(Value::Object(id)) {
+                    return Err(SnapshotError::Invalid);
+                }
+                if tag == 8 {
+                    return Ok(Self::With(id));
+                }
+                if !is_function(id) {
+                    return Err(SnapshotError::Invalid);
+                }
+                Some(id)
+            }
+            _ => return Err(SnapshotError::Invalid),
+        };
+        let this = input.value()?;
+        if !valid_value(this) {
+            return Err(SnapshotError::Invalid);
+        }
+        let new_target = if input.flag()? {
+            let target = ObjectId::new(input.u32()?);
+            if !valid_value(Value::Object(target)) || !is_constructor(input, target)? {
+                return Err(SnapshotError::Invalid);
+            }
+            Some(target)
+        } else {
+            None
+        };
+        Ok(Self::Function(FunctionBinding {
+            callee,
+            this,
+            new_target,
+        }))
+    }
 }
 
 #[derive(Clone, Copy)]

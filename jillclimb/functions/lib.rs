@@ -169,7 +169,7 @@ impl Closure {
         let mut construct = None;
         let base = if meta.kind == FunctionKind::Arrow {
             // Lexical this and new.target resolve through the captured scope.
-            scopes.nest(self.environment)?
+            scopes.nest_checked(host, budget, self.environment)?
         } else {
             let receiver = if let Some(target) = call.new_target {
                 let prototype = get_prototype_from_constructor(
@@ -191,7 +191,14 @@ impl Closure {
             } else {
                 Value::Object(heap.intrinsic(Intrinsic::Global)?)
             };
-            scopes.nest_function(self.environment, receiver, call.new_target)?
+            scopes.nest_callee(
+                host,
+                budget,
+                self.environment,
+                call.callee,
+                receiver,
+                call.new_target,
+            )?
         };
         Ok(Some(Cursor {
             pc: meta.entry,
