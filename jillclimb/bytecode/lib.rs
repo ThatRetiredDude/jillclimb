@@ -30,20 +30,20 @@ pub const BYTECODE_VERSION: u32 = 13;
 /// The two slice views must refer to the same exclusively owned, stable bytes.
 /// Dropping the buffer or a pending allocation must release its reservation.
 pub trait CodeHost: PatternHost {
-    type BytecodeBuffer: AsRef<[u8]> + AsMut<[u8]>;
-    type VerificationSlots: AsRef<[VerificationSlot]> + AsMut<[VerificationSlot]>;
+    type BytecodeBuffer: AsRef<[u8]> + AsMut<[u8]> + Send + Sync;
+    type VerificationSlots: AsRef<[VerificationSlot]> + AsMut<[VerificationSlot]> + Send;
 
     fn bytecode_buffer(
         &self,
         bytes: usize,
-    ) -> impl Future<Output = Result<Self::BytecodeBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::BytecodeBuffer, Self::Error>> + Send;
 
     /// Temporary worklist for scope and reachability checks. Compilation
     /// can omit this allocation when every instruction preserves depth zero.
     fn verification_slots(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::VerificationSlots, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::VerificationSlots, Self::Error>> + Send;
 }
 
 /// An immutable, structurally verified program. Only the verifier can create one.

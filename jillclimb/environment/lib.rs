@@ -14,12 +14,12 @@ use value::{ExportId, ObjectId, ParameterId, PrivateId, RealmId, StringId, Value
 
 /// Buffers must be exclusive and both views must expose the same storage.
 pub trait EnvironmentHost: Host {
-    type EnvironmentBuffer: AsRef<[EnvironmentSlot]> + AsMut<[EnvironmentSlot]>;
+    type EnvironmentBuffer: AsRef<[EnvironmentSlot]> + AsMut<[EnvironmentSlot]> + Send;
 
     fn environment_buffer(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::EnvironmentBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::EnvironmentBuffer, Self::Error>> + Send;
 }
 
 /// Index zero is the primary declarative global environment. Each

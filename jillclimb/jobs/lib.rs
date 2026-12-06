@@ -15,12 +15,12 @@ use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, RealmId, Value};
 
 pub trait JobHost: Host {
-    type JobBuffer: AsRef<[JobSlot]> + AsMut<[JobSlot]>;
+    type JobBuffer: AsRef<[JobSlot]> + AsMut<[JobSlot]> + Send;
 
     fn job_buffer(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::JobBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::JobBuffer, Self::Error>> + Send;
 }
 
 /// Reactions waiting for a promise and ready jobs share one arena. The

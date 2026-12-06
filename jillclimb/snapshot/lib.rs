@@ -19,7 +19,7 @@ pub trait Writer {
 
 /// Return `None` only at the end of the stream. A partial encoded field
 /// must produce a codec error. The codec is responsible for framing.
-pub trait Reader {
+pub trait Reader: Send {
     type Error: Error + 'static;
 
     fn read(&mut self) -> Result<Option<Atom>, Self::Error>;

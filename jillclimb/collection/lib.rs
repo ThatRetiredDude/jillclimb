@@ -12,12 +12,12 @@ use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, SymbolId, Value};
 
 pub trait CollectionHost: Host {
-    type CollectionBuffer: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>;
+    type CollectionBuffer: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]> + Send;
 
     fn collection_buffer(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::CollectionBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::CollectionBuffer, Self::Error>> + Send;
 }
 
 /// Flat storage shared by the realm's collections. The heap owns objects,

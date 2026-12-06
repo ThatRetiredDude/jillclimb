@@ -55,7 +55,7 @@ pub trait Runtime:
     + DynamicHost
     + CollectionHost
 {
-    type Lock<T>: Lock<T>;
+    type Lock<T: Send>: Lock<T> + Send + Sync;
 }
 
 /// One isolated guest instance. Cumulative execution charges survive calls.
@@ -362,7 +362,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// Concurrent or recursive calls on this realm fail immediately.
     pub async fn execute<B>(&self, program: &Program<B>) -> Result<Value, ExecutionError<H::Error>>
     where
-        B: AsRef<[u8]>,
+        B: AsRef<[u8]> + Sync,
     {
         let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(ExecutionError::Busy);
@@ -415,7 +415,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         loader: &L,
     ) -> Result<Value, ModuleError<H::Error>>
     where
-        B: AsRef<[u8]>,
+        B: AsRef<[u8]> + Sync,
         L: ModuleLoader<Error = H::Error>,
     {
         let Some(mut lease) = WriteLease::new(&self.state) else {
@@ -452,7 +452,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         changes: &mut Changes,
     ) -> Result<Evaluation<L::ModuleBuffer>, LinkError<H::Error>>
     where
-        B: AsRef<[u8]>,
+        B: AsRef<[u8]> + Sync,
         L: ModuleLoader<Error = H::Error>,
     {
         let host = self.host;

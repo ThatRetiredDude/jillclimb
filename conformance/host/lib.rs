@@ -4,9 +4,10 @@
 use std::collections::TryReserveError;
 use std::future::Future;
 use std::pin::pin;
+use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
-use jillclimb::Host;
+use jillclimb::{Host, Lock};
 
 /// Share fallible, exclusively owned storage between test hosts. Each host
 /// provides its own capabilities and cancellation policy. The optional
@@ -111,13 +112,16 @@ macro_rules! implement_storage {
 
         impl<C> jillclimb::FrameHost<C> for $host
         where
-            C: Copy,
+            C: Copy + Send,
         {
             $storage!(Frames, frames, jillclimb::Frame<C>);
             $storage!(Registers, registers, jillclimb::Value);
         }
 
-        impl<C: Copy> jillclimb::SuspensionHost<C> for $host {
+        impl<C> jillclimb::SuspensionHost<C> for $host
+        where
+            C: Copy + Send,
+        {
             $storage!(
                 Suspensions,
                 suspensions,
@@ -126,7 +130,7 @@ macro_rules! implement_storage {
         }
 
         impl jillclimb::Runtime for $host {
-            type Lock<T> = std::cell::Cell<Option<T>>;
+            type Lock<T: Send> = $crate::RealmSlot<T>;
         }
     };
 
@@ -158,6 +162,25 @@ impl Host for Local {
 impl jillclimb::ExtensionHost for Local {}
 
 implement_storage!(Local);
+
+/// Lock only long enough to move state out or back. Callbacks and suspended
+/// evaluations leave the slot empty so re-entry returns Busy on any thread.
+pub struct RealmSlot<T>(Mutex<Option<T>>);
+
+impl<T> Lock<T> for RealmSlot<T> {
+    fn occupied(value: T) -> Self {
+        Self(Mutex::new(Some(value)))
+    }
+
+    fn acquire(&self) -> Option<T> {
+        self.0.lock().expect("poisoned realm slot").take()
+    }
+
+    fn release(&self, value: T) {
+        let previous = self.0.lock().expect("poisoned realm slot").replace(value);
+        assert!(previous.is_none(), "realm slot already occupied");
+    }
+}
 
 /// Drive a computation whose host services promise immediate completion.
 ///

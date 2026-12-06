@@ -43,12 +43,12 @@ const COMPLETION: Register = Register(0);
 
 /// Scratch buffers must expose the same initialized slots through both views.
 pub trait LowerHost: CodeHost {
-    type LowerFrames: AsRef<[LowerFrame]> + AsMut<[LowerFrame]>;
+    type LowerFrames: AsRef<[LowerFrame]> + AsMut<[LowerFrame]> + Send;
 
     fn lower_frames(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::LowerFrames, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::LowerFrames, Self::Error>> + Send;
 }
 
 /// One suspended operation on the lowering stack.

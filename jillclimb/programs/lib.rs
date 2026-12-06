@@ -17,12 +17,13 @@ use value::ObjectId;
 /// the same stable storage. A pending request must release storage on drop.
 pub trait ProgramHost: CodeHost {
     type ProgramBuffer: AsRef<[ProgramSlot<Self::BytecodeBuffer>]>
-        + AsMut<[ProgramSlot<Self::BytecodeBuffer>]>;
+        + AsMut<[ProgramSlot<Self::BytecodeBuffer>]>
+        + Send;
 
     fn program_buffer(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::ProgramBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::ProgramBuffer, Self::Error>> + Send;
 }
 
 /// Code references are local to this realm and remain stable across growth.

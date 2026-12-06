@@ -17,12 +17,12 @@ pub trait SuspensionHost<C>: FrameHost<C>
 where
     C: Copy,
 {
-    type Suspensions: AsRef<[Slot<C, Self::Registers>]> + AsMut<[Slot<C, Self::Registers>]>;
+    type Suspensions: AsRef<[Slot<C, Self::Registers>]> + AsMut<[Slot<C, Self::Registers>]> + Send;
 
     fn suspensions(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::Suspensions, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::Suspensions, Self::Error>> + Send;
 }
 
 /// Each live frame belongs to exactly one object. Moving an entry in this

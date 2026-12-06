@@ -20,18 +20,19 @@ pub trait BufferHost: Host {
     /// Optional quotas belong to the policy. Allocation can still fail.
     const ADDRESSABLE_BYTES: usize = usize::MAX;
 
-    type BufferBytes: AsRef<[u8]> + AsMut<[u8]>;
+    type BufferBytes: AsRef<[u8]> + AsMut<[u8]> + Send;
     type BufferSlots: AsRef<[BufferSlot<Self::BufferBytes>]>
-        + AsMut<[BufferSlot<Self::BufferBytes>]>;
+        + AsMut<[BufferSlot<Self::BufferBytes>]>
+        + Send;
 
     fn buffer_slots(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::BufferSlots, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::BufferSlots, Self::Error>> + Send;
     fn buffer_bytes(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::BufferBytes, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::BufferBytes, Self::Error>> + Send;
 }
 
 pub struct Buffers<H: BufferHost> {

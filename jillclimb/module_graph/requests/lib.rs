@@ -15,14 +15,14 @@ use table::{LinkError, ModuleKey, ModuleSlot, Position, Table, attribute};
 /// Only the selected loader may name a dependency. There is no implicit
 /// search path, URL resolver or fallback. A key denotes one module within
 /// this evaluation. Both storage views must expose the same stable slots.
-pub trait ModuleLoader {
-    type Error: Error + 'static;
-    type ModuleBuffer: AsRef<[ModuleSlot]> + AsMut<[ModuleSlot]>;
+pub trait ModuleLoader: Sync {
+    type Error: Error + Send + 'static;
+    type ModuleBuffer: AsRef<[ModuleSlot]> + AsMut<[ModuleSlot]> + Send;
 
     fn module_buffer(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::ModuleBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::ModuleBuffer, Self::Error>> + Send;
 
     /// Validate all attributes and the exact
     /// UTF-16 specifier before granting access. Pending requests must release
@@ -31,7 +31,7 @@ pub trait ModuleLoader {
         &self,
         referrer: ModuleKey,
         request: ModuleRequest<'_>,
-    ) -> impl Future<Output = Result<ModuleResolution, Self::Error>>;
+    ) -> impl Future<Output = Result<ModuleResolution, Self::Error>> + Send;
 }
 
 /// A denial is terminal. A loader may report a guest error such as a

@@ -16,12 +16,17 @@ pub trait FrameHost<C>: Host
 where
     C: Copy,
 {
-    type Frames: AsRef<[Frame<C>]> + AsMut<[Frame<C>]>;
-    type Registers: AsRef<[Value]> + AsMut<[Value]>;
+    type Frames: AsRef<[Frame<C>]> + AsMut<[Frame<C>]> + Send;
+    type Registers: AsRef<[Value]> + AsMut<[Value]> + Send;
 
-    fn frames(&self, slots: usize) -> impl Future<Output = Result<Self::Frames, Self::Error>>;
-    fn registers(&self, slots: usize)
-    -> impl Future<Output = Result<Self::Registers, Self::Error>>;
+    fn frames(
+        &self,
+        slots: usize,
+    ) -> impl Future<Output = Result<Self::Frames, Self::Error>> + Send;
+    fn registers(
+        &self,
+        slots: usize,
+    ) -> impl Future<Output = Result<Self::Registers, Self::Error>> + Send;
 }
 
 /// Stack of one evaluation. The active frame is inline. Deeper calls use

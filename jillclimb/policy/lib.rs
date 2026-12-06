@@ -56,8 +56,8 @@ macro_rules! resources {
 }
 
 /// Services shared by all host interfaces.
-pub trait Host {
-    type Error: Error + 'static;
+pub trait Host: Sync {
+    type Error: Error + Send + 'static;
 
     /// Polled even when every quota is unlimited. Wake suspended tasks when
     /// requesting cancellation so the interpreter can observe it.
@@ -79,13 +79,13 @@ pub trait Host {
 
     /// Opt into a clock by returning UTC milliseconds since the Unix epoch.
     /// `None` denies the request. Only the executing realm may ask.
-    fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> {
+    fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> + Send {
         ready(Ok(None))
     }
 
     /// Opt into `Math.random` by providing uniform bits for the current
     /// realm. `None` denies the request. The host owns the random source.
-    fn random_bits(&self) -> impl Future<Output = Result<Option<u64>, Self::Error>> {
+    fn random_bits(&self) -> impl Future<Output = Result<Option<u64>, Self::Error>> + Send {
         ready(Ok(None))
     }
 }

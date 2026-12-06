@@ -16,17 +16,17 @@ pub use parse_regexp::{PatternHost, PatternSlot};
 pub use syntax::{Id, Kind, Legacy, Node, Span};
 
 pub trait ParseHost: PatternHost {
-    type ParseNodes: AsRef<[Node]> + AsMut<[Node]>;
-    type ParseFrames: AsRef<[ParseFrame]> + AsMut<[ParseFrame]>;
+    type ParseNodes: AsRef<[Node]> + AsMut<[Node]> + Send;
+    type ParseFrames: AsRef<[ParseFrame]> + AsMut<[ParseFrame]> + Send;
 
     fn parse_nodes(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::ParseNodes, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::ParseNodes, Self::Error>> + Send;
     fn parse_frames(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::ParseFrames, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::ParseFrames, Self::Error>> + Send;
 }
 
 pub struct Tree<B> {

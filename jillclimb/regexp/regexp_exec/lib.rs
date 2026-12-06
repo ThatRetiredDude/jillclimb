@@ -26,12 +26,12 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 /// Scratch storage for one match.
 /// Each request must expose exactly the requested capacity in both views.
 pub trait MatchHost: PatternHost {
-    type MatchBuffer: AsRef<[MatchFrame]> + AsMut<[MatchFrame]>;
+    type MatchBuffer: AsRef<[MatchFrame]> + AsMut<[MatchFrame]> + Send;
 
     fn regexp_match(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::MatchBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::MatchBuffer, Self::Error>> + Send;
 }
 
 /// A guest frame awaiting a getter, an override, or primitive conversion.

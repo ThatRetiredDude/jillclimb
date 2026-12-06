@@ -22,12 +22,12 @@ pub use json_output::{Children, Key};
 
 /// Storage for JSON parse and serialization records, live only for the duration of the call.
 pub trait JsonHost: HeapHost {
-    type JsonBuffer: AsRef<[JsonRecord]> + AsMut<[JsonRecord]>;
+    type JsonBuffer: AsRef<[JsonRecord]> + AsMut<[JsonRecord]> + Send;
 
     fn json_buffer(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::JsonBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::JsonBuffer, Self::Error>> + Send;
 }
 
 /// Host and optional read-only integer table for the current step. A

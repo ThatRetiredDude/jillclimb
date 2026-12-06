@@ -42,17 +42,17 @@ const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 /// Both views must expose the same stable, initialized storage. Only the
 /// caller's requested number of slots may be exposed.
 pub trait HeapHost: Host {
-    type HeapSlots: AsRef<[HeapSlot]> + AsMut<[HeapSlot]>;
-    type StringUnits: AsRef<[u16]> + AsMut<[u16]>;
+    type HeapSlots: AsRef<[HeapSlot]> + AsMut<[HeapSlot]> + Send + Sync;
+    type StringUnits: AsRef<[u16]> + AsMut<[u16]> + Send + Sync;
 
     fn heap_slots(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::HeapSlots, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::HeapSlots, Self::Error>> + Send;
     fn string_units(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::StringUnits, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::StringUnits, Self::Error>> + Send;
 }
 
 pub struct Heap<H: HeapHost> {

@@ -24,7 +24,7 @@ pub trait ExtensionHost: HeapHost + BigIntHost {
         &self,
         _service: ExtensionId,
         _call: HostCall<'_, Self>,
-    ) -> impl Future<Output = Result<Option<HostResult>, Self::Error>>
+    ) -> impl Future<Output = Result<Option<HostResult>, Self::Error>> + Send
     where
         Self: Sized,
     {

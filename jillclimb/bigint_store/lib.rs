@@ -18,12 +18,12 @@ const MAX_LIMBS: usize = 0x7fff_ffff;
 
 /// Storage for signed integer tables and temporary arithmetic limbs.
 pub trait BigIntHost: Host {
-    type BigIntBuffer: AsRef<[u32]> + AsMut<[u32]>;
+    type BigIntBuffer: AsRef<[u32]> + AsMut<[u32]> + Send + Sync;
 
     fn bigint_buffer(
         &self,
         words: usize,
-    ) -> impl Future<Output = Result<Self::BigIntBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::BigIntBuffer, Self::Error>> + Send;
 }
 
 /// An append-only table. Each nonzero integer has one packed end offset
