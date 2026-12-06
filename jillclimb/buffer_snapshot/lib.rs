@@ -64,8 +64,17 @@ where
             else {
                 return Err(SnapshotError::Invalid);
             };
-            if pair != Promise::new(ObjectId::new(slot)).1 {
+            let promise = ObjectId::new(slot);
+            if pair != Promise::new(promise).1 {
                 return Err(SnapshotError::Invalid);
+            }
+            // The shared buffer may come from any realm. The intrinsic
+            // resolver is created alongside the promise and enters its realm.
+            if heap.has_secondary() {
+                input.work(2)?;
+                if heap.realm_of(promise)? != heap.realm_of(waiter.resolve)? {
+                    return Err(SnapshotError::Invalid);
+                }
             }
         }
         let Some(ObjectKind::TypedArray { buffer, .. } | ObjectKind::DataView { buffer, .. }) =

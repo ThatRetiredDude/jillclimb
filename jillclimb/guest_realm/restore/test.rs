@@ -9,7 +9,7 @@ use host::{Local, run};
 use jillclimb::{
     Atom, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, Resource, SnapshotError,
-    SnapshotReader, SnapshotWriter, Value, compile,
+    SnapshotReader, SnapshotWriter, Timeout, Value, compile,
 };
 use snapshot_examples::{Encoding, Output};
 
@@ -30,6 +30,7 @@ static SETUP: RealmSetup = RealmSetup::new(
 struct Services {
     grant: Cell<bool>,
     signals: Cell<u32>,
+    clock: Cell<Option<i64>>,
 }
 
 impl Services {
@@ -54,6 +55,10 @@ impl Host for Services {
 
     fn cancelled(&self) -> bool {
         false
+    }
+
+    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
+        Ok(self.clock.get())
     }
 
     fn allow_secondary_realms(&self) -> bool {
@@ -441,5 +446,96 @@ fn private_names_follow_the_eval_caller() {
             check(&restored);
         }
         check(&live);
+    }
+}
+
+/// A pending wait can share a foreign buffer, but its intrinsic resolver
+/// belongs to the same realm as its promise, with or without a deadline.
+#[test]
+fn waiter_resolver_owners() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        host.clock.set(Some(0));
+        let live = host.start(&policy);
+        eval(
+            &live,
+            "let a = child(), b = child(), view = new Int32Array(new SharedArrayBuffer(4));
+             let first = a.Atomics.waitAsync(view, 0, 0).value;
+             let second = b.Atomics.waitAsync(view, 0, 0, 1).value;",
+        )
+        .unwrap();
+        let mut original = Output::new(Encoding::Fixed);
+        let checkpoint = live.snapshot(&mut original).unwrap();
+        assert_eq!(checkpoint.budget().used(Resource::Jobs), 1);
+        let mut fields = Vec::new();
+        let mut input = original.input();
+        while let Some(field) = input.read().unwrap() {
+            fields.push(field);
+        }
+        let mut owners = Vec::new();
+        for (index, record) in fields.windows(7).enumerate() {
+            // Secondary object header, then PromiseFunction::Resolve.
+            if matches!(
+                record,
+                [
+                    Atom::U8(91),
+                    Atom::U32(_),
+                    Atom::U8(1),
+                    Atom::U8(1),
+                    Atom::U32(_),
+                    Atom::U8(15),
+                    Atom::U8(0)
+                ]
+            ) {
+                owners.push(index + 1);
+            }
+        }
+        let [first, second] = *owners.as_slice() else {
+            panic!("expected two secondary wait resolvers");
+        };
+        assert_ne!(fields[first], fields[second]);
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            for (at, replacement) in [(first, second), (second, first)] {
+                let mut changed = Output::new(encoding);
+                for (index, &field) in fields.iter().enumerate() {
+                    let value = if index == at {
+                        fields[replacement]
+                    } else {
+                        field
+                    };
+                    changed.write(value).unwrap();
+                }
+                let result = run(Realm::restore(
+                    &host,
+                    &policy,
+                    &checkpoint,
+                    &mut changed.input(),
+                ));
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+            }
+            let mut saved = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut saved).unwrap();
+            let restored = run(Realm::restore(
+                &host,
+                &policy,
+                &checkpoint,
+                &mut saved.input(),
+            ))
+            .unwrap();
+            let subscribe = "let events = ''; first.then(v => { events += v; });
+                             second.then(v => { events += v; });
+                             first instanceof a.Promise && second instanceof b.Promise &&
+                             Atomics.notify(view, 0, 1) === 1";
+            assert_eq!(eval(&restored, subscribe).unwrap(), Value::Boolean(true));
+            host.clock.set(Some(1));
+            assert_eq!(run(restored.poll_timeout()).unwrap(), Timeout::Fired);
+            assert!(run(restored.run_next_job()).unwrap());
+            assert!(run(restored.run_next_job()).unwrap());
+            assert!(!run(restored.run_next_job()).unwrap());
+            assert_eq!(
+                eval(&restored, "events === 'oktimed-out'").unwrap(),
+                Value::Boolean(true)
+            );
+        }
     }
 }
