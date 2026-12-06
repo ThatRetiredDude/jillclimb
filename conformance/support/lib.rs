@@ -165,7 +165,7 @@ impl Support {
         report.flush()?;
         let mut languages = BTreeMap::new();
         let mut any = BTreeSet::new();
-        let mut enumerated = BTreeSet::new();
+        let mut enumerated: BTreeSet<_> = LANGUAGES.iter().copied().collect();
         writeln!(locales, "service\tlanguage\tlookup\tresolved")?;
         for &service in SERVICES {
             let mut supported = BTreeSet::new();
@@ -176,9 +176,8 @@ impl Support {
                 if lookup == language && resolved.split('-').next() == Some(language) {
                     supported.insert(language);
                     any.insert(language);
-                    if ENUMERATED.contains(&service) {
-                        enumerated.insert(language);
-                    }
+                } else if ENUMERATED.contains(&service) {
+                    enumerated.remove(language);
                 }
             }
             languages.insert(service, supported);
@@ -189,13 +188,24 @@ impl Support {
         Ok(Self { missing, languages })
     }
 
-    /// Apply only declared features, clauses and human languages. Fail
-    /// closed if this pin contains any language missing from the preflight.
+    /// Without a consumer declaration, enumeration requires all its services.
     pub fn missing(
         &self,
         esid: &str,
         features: &[&str],
         locales: &[&str],
+    ) -> Result<Option<String>, Box<dyn Error>> {
+        self.missing_in(esid, features, locales, "")
+    }
+
+    /// Check declared features, clauses, consumers and human languages.
+    /// Any language missing from the preflight invalidates the run.
+    pub fn missing_in(
+        &self,
+        esid: &str,
+        features: &[&str],
+        locales: &[&str],
+        frontmatter: &str,
     ) -> Result<Option<String>, Box<dyn Error>> {
         let section = esid.strip_prefix("sec-").unwrap_or("").to_ascii_lowercase();
         let mut names = Vec::new();
@@ -205,7 +215,7 @@ impl Support {
             }
         }
         if !locales.is_empty() {
-            let service = service_for(&section);
+            let service = service_for(&section, frontmatter);
             let supported = self.languages.get(service).ok_or("missing locale probes")?;
             for tag in locales {
                 let language = tag.split_once('-').map_or(*tag, |(base, _)| base);
@@ -357,10 +367,33 @@ fn language_probe(
     }
 }
 
-/// Use the named ECMA-402 service or abstract operation. Intl.Locale
-/// itself has no supportedLocalesOf. With no specific service, only a
-/// language absent across all relevant services can veto a match.
-fn service_for(section: &str) -> &'static str {
+/// Match a single service named in the enumeration description. Ignore
+/// other fields, including quotations of unrelated specification algorithms.
+fn consumer(frontmatter: &str) -> Option<&'static str> {
+    let mut lines = frontmatter_lines(frontmatter);
+    let first = lines.find_map(|line| line.strip_prefix("description:"))?;
+    let rest = lines.take_while(|line| line.is_empty() || line.starts_with([' ', '\t']));
+    let mut found = None;
+    for line in std::iter::once(first).chain(rest) {
+        for word in line.split(|c: char| {
+            c.is_ascii_whitespace() || (c.is_ascii_punctuation() && !matches!(c, '_' | '$'))
+        }) {
+            for &service in ENUMERATED {
+                if service.strip_prefix("Intl.") == Some(word) {
+                    if found.is_some_and(|other| other != service) {
+                        return None;
+                    }
+                    found = Some(service);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Require the consumer's languages for enumeration. Intl.Locale has
+/// no supportedLocalesOf and still uses the union across all services.
+fn service_for(section: &str, frontmatter: &str) -> &'static str {
     for &service in SERVICES {
         if let Some(tail) = section.strip_prefix(&service.to_ascii_lowercase())
             && (tail.is_empty() || tail.starts_with(['.', '-']))
@@ -369,7 +402,7 @@ fn service_for(section: &str) -> &'static str {
         }
     }
     match section {
-        "intl.supportedvaluesof" => "Intl.supportedValuesOf",
+        "intl.supportedvaluesof" => consumer(frontmatter).unwrap_or("Intl.supportedValuesOf"),
         "collator-comparestrings" => "Intl.Collator",
         "createdatetimeformat"
         | "date-time-style-pattern"

@@ -14,6 +14,7 @@ use support::{Support, frontmatter_lines};
 type Files = BTreeMap<String, Vec<u8>>;
 
 struct Metadata<'a> {
+    frontmatter: &'a str,
     esid: &'a str,
     features: Vec<&'a str>,
     locales: Vec<&'a str>,
@@ -29,6 +30,7 @@ impl<'a> Metadata<'a> {
         let (_, rest) = source.split_once("/*---").ok_or("missing frontmatter")?;
         let (frontmatter, _) = rest.split_once("---*/").ok_or("unterminated frontmatter")?;
         let mut meta = Self {
+            frontmatter,
             esid: "",
             features: Vec::new(),
             locales: Vec::new(),
@@ -145,7 +147,7 @@ fn execute(
     fixtures: Option<&Files>,
 ) -> Result<()> {
     let meta = Metadata::parse(source)?;
-    let missing = support.missing(meta.esid, &meta.features, &meta.locales)?;
+    let missing = support.missing_in(meta.esid, &meta.features, &meta.locales, meta.frontmatter)?;
     let asynchronous = meta.flags.contains(&"async");
     let mode = match (meta.flags.contains(&"module"), asynchronous) {
         (true, true) => "async-module",
