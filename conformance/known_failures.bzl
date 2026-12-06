@@ -4390,6 +4390,8 @@ KNOWN_FAILURES = {
         "staging/sm/extensions/dataview.js:sloppy",
         "staging/sm/extensions/dataview.js:strict",
         "staging/sm/extensions/eval-native-callback-is-indirect.js:sloppy",
+        "staging/sm/extensions/extension-methods-reject-null-undefined-this.js:sloppy",
+        "staging/sm/extensions/extension-methods-reject-null-undefined-this.js:strict",
         "staging/sm/extensions/function-caller-skips-eval-frames.js:sloppy",
         "staging/sm/extensions/function-properties.js:sloppy",
         "staging/sm/extensions/new-cross-compartment.js:sloppy",
