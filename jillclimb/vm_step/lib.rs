@@ -59,8 +59,6 @@ impl<'a> Action<'a> {
             // TODO(anp) Supply the remaining object and iteration operations.
             Instruction::AsyncFromSync { .. }
             | Instruction::YieldResult { .. }
-            | Instruction::AddField { .. }
-            | Instruction::RunField { .. }
             | Instruction::ResolveName { .. }
             | Instruction::GetResolved { .. }
             | Instruction::PutResolved { .. }
@@ -86,7 +84,17 @@ impl<'a> Action<'a> {
                 key,
                 function,
                 kind,
-            } => return Self::method(slots, object, key, function, kind),
+            } => return Self::member(slots, object, key, function, Some(kind)),
+            Instruction::AddField {
+                class,
+                key,
+                function,
+            } => {
+                return Self::member(slots, class, key, function, None);
+            }
+            Instruction::RunField { index } => {
+                Self::Heap(HeapAction::Function(FunctionAction::RunField(index)))
+            }
             Instruction::Arguments { dst, mapped } => {
                 Self::Heap(HeapAction::Function(FunctionAction::Arguments(dst, mapped)))
             }
@@ -295,21 +303,23 @@ impl<'a> Action<'a> {
         ))))
     }
 
-    fn method<E>(
+    fn member<E>(
         slots: &[Value],
         object: Register,
         key: Register,
         function: FunctionId,
-        kind: MethodKind,
+        kind: Option<MethodKind>,
     ) -> Result<Self, Fault<E>> {
         let Value::Object(object) = read(slots, object)? else {
             return Err(Fault::InvalidState);
         };
         let key = property_key(read(slots, key)?)?;
-        let definition = Definition { object, key, kind };
-        Ok(Self::Heap(HeapAction::Function(FunctionAction::Method(
-            function, definition,
-        ))))
+        let action = if let Some(kind) = kind {
+            FunctionAction::Method(function, Definition { object, key, kind })
+        } else {
+            FunctionAction::Field(function, object, key)
+        };
+        Ok(Self::Heap(HeapAction::Function(action)))
     }
 
     fn copy<E>(

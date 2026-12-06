@@ -17,10 +17,11 @@ pub struct Step(Operation);
 #[derive(Clone, Copy)]
 enum Operation {
     Element(Elements),
+    Define(Elements),
     Static(Id, Register),
     Initializer(Id),
-    EndInitializer(Target),
-    DefaultConstructor(Span, Option<ConstantId>),
+    EndInitializer(FunctionKind, Target),
+    DefaultConstructor(Span, Option<ConstantId>, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -88,13 +89,19 @@ where
 {
     let (kind, entry, span, name) = match step.0 {
         Operation::Element(cursor) => return element(pass, dst, cursor),
+        Operation::Define(cursor) => return define(pass, dst, cursor),
         Operation::Static(id, scratch) => return statics(pass, dst, id, scratch),
         Operation::Initializer(id) => return initializer(pass, dst, id),
         // ClassFieldDefinitionEvaluation and ClassStaticBlockDefinitionEvaluation
         // give their synthetic functions empty source text.
-        Operation::EndInitializer(entry) => (FunctionKind::Method, entry, Span::default(), None),
-        Operation::DefaultConstructor(span, name) => {
-            (FunctionKind::Class, pass.current(), span, name)
+        Operation::EndInitializer(kind, entry) => (kind, entry, Span::default(), None),
+        Operation::DefaultConstructor(span, name, count) => {
+            let entry = pass.current();
+            for index in 0..count {
+                pass.charge(1)?;
+                pass.emit(Instruction::RunField { index })?;
+            }
+            (FunctionKind::Class, entry, span, name)
         }
     };
     pass.load(dst, Constant::Undefined)?;
@@ -211,22 +218,59 @@ where
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
     let mut next = body.first_child;
+    let mut count = 0u32;
+    let mut explicit = None;
     while let Some(id) = next {
         pass.charge(1)?;
         let member = pass.node(id)?;
         if member.kind == Kind::Constructor {
             let key = pass.take(member.first_child.ok_or(Fault::InvalidState)?)?;
-            return lower_function::method(pass, key.next.ok_or(Fault::InvalidState)?, name);
+            explicit = Some(key.next.ok_or(Fault::InvalidState)?);
+        } else if member.kind == Kind::Field {
+            count = count.checked_add(1).ok_or(Fault::Overflow)?;
         }
         next = member.next;
     }
-    pass.defer(
-        Register(0),
-        Step(Operation::DefaultConstructor(source, name)),
-    )
+    if let Some(id) = explicit {
+        lower_function::constructor(pass, id, name, count)
+    } else {
+        pass.defer(
+            Register(0),
+            Step(Operation::DefaultConstructor(source, name, count)),
+        )
+    }
 }
 
 fn element<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    class: Register,
+    cursor: Elements,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step>,
+{
+    let outer = pass.take(cursor.current)?;
+    let member = if outer.kind == Kind::Static {
+        pass.take(outer.first_child.ok_or(Fault::InvalidState)?)?
+    } else {
+        outer
+    };
+    // A key can contain nested definitions. Keep only one pending step
+    // until it is evaluated, even for a minimal one-field class.
+    pass.push(class, Step(Operation::Define(cursor)))?;
+    if !matches!(member.kind, Kind::Constructor | Kind::StaticBlock) {
+        let property = member.first_child.ok_or(Fault::InvalidState)?;
+        if pass.node(property)?.kind == Kind::PrivateIdentifier {
+            // TODO(anp) bind private elements to their class's private environment.
+            return Err(Fault::Unsupported);
+        }
+        pass.push(cursor.key, Task::Node(property))?;
+    }
+    Ok(())
+}
+
+fn define<H, F>(
     pass: &mut Pass<'_, H, F>,
     class: Register,
     mut cursor: Elements,
@@ -235,79 +279,69 @@ where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
-    let outer = pass.take(cursor.current)?;
+    let outer = pass.node(cursor.current)?;
     let is_static = outer.kind == Kind::Static;
     let member = if is_static {
-        pass.take(outer.first_child.ok_or(Fault::InvalidState)?)?
+        pass.node(outer.first_child.ok_or(Fault::InvalidState)?)?
     } else {
         outer
     };
     let key = cursor.key;
-    let field = member.kind == Kind::Field;
-    if field {
-        if !is_static {
-            // TODO(anp) retain evaluated keys and initializers for construction.
-            return Err(Fault::Unsupported);
+    if member.kind == Kind::StaticBlock {
+        cursor.statics.get_or_insert(cursor.current);
+    } else if member.kind != Kind::Constructor {
+        let name = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
+        if !matches!(name.kind, Kind::PropertyName | Kind::String) {
+            pass.emit(Instruction::ToPropertyKey { dst: key, src: key })?;
         }
-        // Later key evaluations may clobber higher registers. Retain each
-        // static field key below the next one until all names are evaluated.
-        cursor.key = pass.after(key)?;
-    }
-    if (field || member.kind == Kind::StaticBlock) && cursor.statics.is_none() {
-        cursor.statics = Some(cursor.current);
+        if member.kind == Kind::Field {
+            if is_static {
+                // Keep the key below any scratch registers used by later
+                // elements until static initialization starts.
+                cursor.statics.get_or_insert(cursor.current);
+                cursor.key = pass.after(key)?;
+            } else {
+                let function =
+                    pass.defer(Register(0), Step(Operation::Initializer(cursor.current)))?;
+                pass.emit(Instruction::AddField {
+                    class,
+                    key,
+                    function,
+                })?;
+            }
+        } else {
+            let object = if is_static { class } else { pass.after(class)? };
+            let kind = if member.kind == Kind::Method {
+                MethodKind::ClassMethod
+            } else if member.kind == Kind::Getter {
+                MethodKind::ClassGetter
+            } else if member.kind == Kind::Setter {
+                MethodKind::ClassSetter
+            } else {
+                return Err(Fault::InvalidState);
+            };
+            let function =
+                lower_function::method(pass, name.next.ok_or(Fault::InvalidState)?, None)?;
+            pass.emit(Instruction::DefineMethod {
+                object,
+                key,
+                function,
+                kind,
+            })?;
+        }
     }
     if let Some(next) = outer.next {
         cursor.current = next;
         pass.push(class, Step(Operation::Element(cursor)))?;
     } else {
+        if let Some(name) = cursor.binding {
+            pass.emit(Instruction::Initialize { name, src: class })?;
+        }
         if let Some(first) = cursor.statics {
             pass.push(class, Step(Operation::Static(first, cursor.key)))?;
         }
-        if let Some(name) = cursor.binding {
-            pass.push(
-                class,
-                Task::Emit(Instruction::Initialize { name, src: class }),
-            )?;
-        }
     }
-    if matches!(member.kind, Kind::Constructor | Kind::StaticBlock) {
-        return Ok(());
-    }
-    let property = member.first_child.ok_or(Fault::InvalidState)?;
-    let name = pass.node(property)?;
-    if name.kind == Kind::PrivateIdentifier {
-        // TODO(anp) bind private elements to their class's private environment.
-        return Err(Fault::Unsupported);
-    }
-    if !field {
-        let object = if is_static { class } else { pass.after(class)? };
-        let kind = if member.kind == Kind::Method {
-            MethodKind::ClassMethod
-        } else if member.kind == Kind::Getter {
-            MethodKind::ClassGetter
-        } else if member.kind == Kind::Setter {
-            MethodKind::ClassSetter
-        } else {
-            return Err(Fault::InvalidState);
-        };
-        let function = lower_function::method(pass, name.next.ok_or(Fault::InvalidState)?, None)?;
-        pass.push(
-            key,
-            Task::Emit(Instruction::DefineMethod {
-                object,
-                key,
-                function,
-                kind,
-            }),
-        )?;
-    }
-    if !matches!(name.kind, Kind::PropertyName | Kind::String) {
-        pass.push(
-            key,
-            Task::Emit(Instruction::ToPropertyKey { dst: key, src: key }),
-        )?;
-    }
-    pass.push(key, Task::Node(property))
+    Ok(())
 }
 
 /// Once the inner class binding is initialized, run static fields and
@@ -396,10 +430,20 @@ where
     let node = pass.node(id)?;
     let child = node.first_child.ok_or(Fault::InvalidState)?;
     let entry = pass.current();
-    pass.push(dst, Step(Operation::EndInitializer(entry)))?;
     if node.kind == Kind::StaticBlock {
+        pass.push(
+            dst,
+            Step(Operation::EndInitializer(FunctionKind::Method, entry)),
+        )?;
+        pass.emit(Instruction::EnterBody {
+            parameter_expressions: false,
+        })?;
         return pass.push(dst, Task::FunctionBody(child, false));
     }
+    pass.push(
+        dst,
+        Step(Operation::EndInitializer(FunctionKind::Initializer, entry)),
+    )?;
     let key = pass.after(dst)?;
     let value = pass.after(key)?;
     pass.emit(Instruction::This { dst })?;
@@ -412,6 +456,9 @@ where
             value,
         }),
     )?;
-    let expr = pass.node(child)?.next.ok_or(Fault::InvalidState)?;
-    pass.push(value, Task::Computed(expr, key))
+    if let Some(expr) = pass.node(child)?.next {
+        pass.push(value, Task::Computed(expr, key))
+    } else {
+        pass.load(value, Constant::Undefined)
+    }
 }

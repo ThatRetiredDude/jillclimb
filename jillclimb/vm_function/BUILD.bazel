@@ -1,4 +1,4 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//build:rust.bzl", "host_test", "interpreter_library")
 
 interpreter_library(
     name = "vm_function",
@@ -17,5 +17,16 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/value",
         "//jillclimb/vm_flow",
+    ],
+)
+
+host_test(
+    name = "vm_function_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+        "//jillclimb/bytecode",
     ],
 )
