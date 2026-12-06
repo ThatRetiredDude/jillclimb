@@ -65,7 +65,7 @@ where
         tag: Value,
         options: Value,
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
-        let step = match tag {
+        let mut step = match tag {
             Value::String(_) => Step::Ready(Some(tag)),
             Value::Object(id) => {
                 if let ObjectKind::Locale(name) = self.heap.kind(id)? {
@@ -88,20 +88,21 @@ where
             | Value::Symbol(_)
             | Value::BigInt(_) => return Ok(CallStep::Complete(TYPE)),
         };
-        pin!(self.advance(Input::Tag { prototype, options }, step)).await
+        let mut input = Input::Tag { prototype, options };
+        pin!(self.advance(&mut input, &mut step)).await
     }
 
     async fn advance(
         &mut self,
-        mut input: Input,
-        mut step: Step,
+        input: &mut Input,
+        step: &mut Step,
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
-        loop {
+        let result = loop {
             self.budget.charge(self.host, Resource::Fuel, 1)?;
             let supplied = match step {
-                Step::Ready(supplied) => supplied,
+                Step::Ready(supplied) => *supplied,
                 Step::Invoke(call) => {
-                    return Ok(call.map_resume(|next| Resume(Next::Argument(input, next))));
+                    return Ok(call.map_resume(|next| Resume(Next::Argument(*input, next))));
                 }
             };
             let absent = matches!(
@@ -111,30 +112,30 @@ where
                     ..
                 }
             );
-            let mut progress = match self.accept(input, supplied)? {
+            let progress = match self.accept(input, supplied)? {
                 Ok(progress) => progress,
-                Err(error) => return Ok(CallStep::Complete(BuiltinStep::Error(error))),
+                Err(error) => break BuiltinStep::Error(error),
             };
             if !absent && let Some(name) = progress.settings.name() {
-                step = pin!(self.get(&mut progress, name)).await?;
-                input = Input::Option(progress);
+                *step = pin!(self.get(progress, name)).await?;
                 continue;
             }
-            let result =
-                pin!(self.create(progress.prototype, Source::New(&progress.settings))).await?;
-            return Ok(CallStep::Complete(result));
-        }
+            break pin!(self.create(progress.prototype, Source::New(&progress.settings))).await?;
+        };
+        Ok(CallStep::Complete(result))
     }
 
-    fn accept(
+    /// Borrow the retained settings across runtime polls to keep full
+    /// copies of the continuation off the native stack.
+    fn accept<'a>(
         &mut self,
-        input: Input,
+        input: &'a mut Input,
         mut supplied: Option<Value>,
-    ) -> Result<Result<Progress, ErrorKind>, Fault<H::Error>> {
-        let progress = match input {
+    ) -> Result<Result<&'a mut Progress, ErrorKind>, Fault<H::Error>> {
+        match input {
             Input::Tag { prototype, options } => {
                 let value = supplied.ok_or(Fault::InvalidState)?;
-                let Some(options) = Options::coerce(options) else {
+                let Some(options) = Options::coerce(*options) else {
                     return Ok(Err(ErrorKind::Type));
                 };
                 let settings =
@@ -142,13 +143,13 @@ where
                         Ok(settings) => settings,
                         Err(error) => return Ok(Err(error)),
                     };
-                Progress {
-                    prototype,
+                *input = Input::Option(Progress {
+                    prototype: *prototype,
                     options,
                     settings,
-                }
+                });
             }
-            Input::Option(mut progress) => {
+            Input::Option(progress) => {
                 if progress.settings.numeric()
                     && let Some(value) = supplied
                 {
@@ -162,8 +163,10 @@ where
                 )? {
                     return Ok(Err(error));
                 }
-                progress
             }
+        }
+        let Input::Option(progress) = input else {
+            return Err(Fault::InvalidState);
         };
         Ok(Ok(progress))
     }
@@ -277,10 +280,7 @@ where
 {
     budget.charge(host, Resource::Fuel, 1)?;
     let mut context = Context { host, budget, heap };
-    if method == LocaleMethod::Constructor {
-        let Some(target) = call.new_target else {
-            return Ok(CallStep::Complete(TYPE));
-        };
+    if let (LocaleMethod::Constructor, Some(target)) = (method, call.new_target) {
         let tag = call.arg(0);
         let options = call.arg(1);
         let step = pin!(constructor_prototype::begin(
@@ -302,16 +302,16 @@ where
             })),
         };
     }
-    if call.new_target.is_some() {
-        return Ok(CallStep::Complete(TYPE));
-    }
-    let Value::Object(receiver) = call.receiver else {
-        return Ok(CallStep::Complete(TYPE));
+    let result = if method != LocaleMethod::Constructor
+        && call.new_target.is_none()
+        && let Value::Object(receiver) = call.receiver
+        && let ObjectKind::Locale(tag) = context.heap.kind(receiver)?
+    {
+        pin!(context.method(method, tag)).await?
+    } else {
+        TYPE
     };
-    let ObjectKind::Locale(tag) = context.heap.kind(receiver)? else {
-        return Ok(CallStep::Complete(TYPE));
-    };
-    Ok(CallStep::Complete(pin!(context.method(method, tag)).await?))
+    Ok(CallStep::Complete(result))
 }
 
 /// Propagate a guest throw unchanged. A conversion may request another
@@ -320,7 +320,7 @@ pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    waiting: Resume,
+    mut waiting: Resume,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
@@ -352,8 +352,8 @@ where
             };
             pin!(context.start(id, tag, options)).await
         }
-        Next::Argument(input, next) => {
-            let step = pin!(intl_option::resume(
+        Next::Argument(ref mut input, next) => {
+            let mut step = pin!(intl_option::resume(
                 host,
                 context.budget,
                 context.heap,
@@ -361,7 +361,7 @@ where
                 Ok(value)
             ))
             .await?;
-            pin!(context.advance(input, step)).await
+            pin!(context.advance(input, &mut step)).await
         }
     }
 }
