@@ -402,6 +402,27 @@ impl Reservation<'_> {
         Ok(buffer)
     }
 
+    /// Take responsibility for a nested operation's already charged storage.
+    /// Claim exactly the bytes that operation transferred with `keep`.
+    /// The live count and all work charges are unchanged.
+    pub fn reclaim_storage<E>(&mut self, bytes: usize) -> Result<(), Fault<E>> {
+        if self.resource != Resource::MemoryBytes {
+            return Err(self.stop(Stop::InvalidState));
+        }
+        let Some(amount) = self.amount.checked_add(bytes) else {
+            return Err(self.stop(Stop::Overflow));
+        };
+        let Some(reserved) = self.previous.checked_add(amount) else {
+            return Err(self.stop(Stop::Overflow));
+        };
+        if reserved > self.budget.used(Resource::MemoryBytes) {
+            return Err(self.stop(Stop::InvalidState));
+        }
+        self.budget.reserved.set(Resource::MemoryBytes, reserved);
+        self.amount = amount;
+        Ok(())
+    }
+
     /// Add units to this guard before requesting additional storage.
     pub fn grow<H>(&mut self, host: &H, amount: usize) -> Result<(), Fault<H::Error>>
     where

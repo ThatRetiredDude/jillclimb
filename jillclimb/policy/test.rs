@@ -401,6 +401,63 @@ fn staged_storage() {
     }
 }
 
+/// An outer guard takes ownership of kept nested buffers without charging
+/// twice at an exact limit. Only its own bytes are freed when it drops.
+#[test]
+fn reclaim_nested_storage() {
+    let host = TestHost(false);
+    let bytes = Resource::MemoryBytes;
+    let mut policy = Policy::default();
+    policy.set(bytes, Limit::Finite(10));
+    for policy in [policy, Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        budget.charge(&host, bytes, 1).unwrap();
+        {
+            let mut parent = budget.reserve(&host, bytes, 2).unwrap();
+            {
+                let mut outer = parent.reserve(&host, bytes, 3).unwrap();
+                outer.charge(&host, Resource::ParseWork, 7).unwrap();
+                outer.reserve(&host, bytes, 4).unwrap().keep();
+                outer.reclaim_storage::<Infallible>(4).unwrap();
+                assert_eq!(outer.used(bytes), 10);
+            }
+            assert_eq!(parent.used(bytes), 3);
+        }
+        assert_eq!(budget.used(bytes), 1);
+        assert_eq!(budget.used(Resource::ParseWork), 7);
+        budget.check(&host).unwrap();
+    }
+}
+
+/// Reclaiming an already guarded or absent charge is terminal and atomic.
+/// A work counter or a frame guard cannot be converted to a storage guard.
+#[test]
+fn reject_invalid_reclaims() {
+    let host = TestHost(false);
+    let bytes = Resource::MemoryBytes;
+    for resource in [bytes, Resource::Frames] {
+        let mut budget = Budget::new(&Policy::permissive());
+        {
+            let mut parent = budget.reserve(&host, bytes, 2).unwrap();
+            let mut outer = parent.reserve(&host, resource, 1).unwrap();
+            assert_eq!(
+                outer.reclaim_storage::<Infallible>(1),
+                Err(Fault::InvalidState)
+            );
+        }
+        assert_eq!(budget.used(bytes), 0);
+        assert_eq!(budget.used(Resource::Frames), 0);
+        assert_eq!(budget.check(&host), Err(Fault::InvalidState));
+    }
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut outer = budget.reserve(&host, bytes, 1).unwrap();
+    assert_eq!(
+        outer.reclaim_storage::<Infallible>(usize::MAX),
+        Err(Fault::Overflow)
+    );
+    assert_eq!(outer.used(bytes), 1);
+}
+
 /// Growth respects representation bounds and peak memory. Rejecting
 /// speculative doubling never stops an otherwise feasible request.
 #[test]
