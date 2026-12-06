@@ -5,12 +5,79 @@
 use core::pin::pin;
 
 use coerce::Text;
-use heap::{Heap, HeapHost};
-use policy::{Budget, Fault, Resource};
+use heap::{Heap, HeapHost, ObjectKind};
+use policy::{Budget, Fault, Host, Resource};
+use regexp_match::Match;
 use regexp_record::Subject;
-use value::{StringId, Value};
+use value::{ObjectId, StringId, Value};
 
-pub use regexp_record::Field;
+pub use regexp_record::{Field, History};
+
+/// Native execution only affects the current realm's statics. Keep at most
+/// one candidate, then publish it after the host has released its scratch.
+#[derive(Clone, Copy, Debug)]
+pub enum Tracking {
+    Preserve,
+    Invalidate,
+    Save(Subject),
+}
+
+impl Tracking {
+    pub fn receiver<H>(heap: &Heap<H>, id: ObjectId, input: Value) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let ObjectKind::RegExp { legacy, .. } = heap.kind(id)? else {
+            return Err(Fault::InvalidState);
+        };
+        if heap.realm_of(id)? != heap.realm() {
+            return Ok(Self::Preserve);
+        }
+        if !legacy {
+            return Ok(Self::Invalidate);
+        }
+        Self::intrinsic(input)
+    }
+
+    /// A fresh intrinsic species clone participates even when its source
+    /// came from a derived instance.
+    pub fn intrinsic<E>(input: Value) -> Result<Self, Fault<E>> {
+        let subject = if let Value::String(id) = input {
+            Subject::String(id)
+        } else {
+            let text = Text::new(input)?.ok_or(Fault::InvalidState)?;
+            Subject::inline(text.inline().ok_or(Fault::InvalidState)?)?
+        };
+        Ok(Self::Save(subject))
+    }
+
+    pub fn matched<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        count: u32,
+        matched: &Match<'_>,
+    ) -> Result<Option<History>, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        match self {
+            Self::Preserve => Ok(None),
+            Self::Invalidate => Ok(Some(History::invalid())),
+            Self::Save(subject) => {
+                let size = usize::try_from(count.min(10)).map_err(|_| Fault::Overflow)?;
+                budget.charge(
+                    host,
+                    Resource::Fuel,
+                    size.checked_add(1).ok_or(Fault::Overflow)?,
+                )?;
+                Ok(Some(History::matched(subject, count, |n| {
+                    matched.capture(n)
+                })?))
+            }
+        }
+    }
+}
 
 /// Resolve a capture lazily. Invalidation makes it unavailable, even if
 /// the input accessor was subsequently set to another string.

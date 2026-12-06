@@ -42,6 +42,18 @@ struct Construction {
 }
 
 impl Construction {
+    fn fresh<H>(self, heap: &Heap<H>, prototype: ObjectId) -> Result<Next, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let legacy = if let Some(id) = self.new_target {
+            id == heap.intrinsic(Intrinsic::RegExp)?
+        } else {
+            true
+        };
+        Ok(Next::Initialize(Target::Fresh { prototype, legacy }))
+    }
+
     fn pattern<H>(
         &mut self,
         heap: &Heap<H>,
@@ -128,7 +140,7 @@ impl Construction {
                 }
                 Next::Prototype => {
                     let Some(id) = self.new_target else {
-                        next = Next::Initialize(Target::Fresh(heap.intrinsic(PROTOTYPE)?));
+                        next = self.fresh(heap, heap.intrinsic(PROTOTYPE)?)?;
                         continue;
                     };
                     let step = pin!(constructor_prototype::begin(
@@ -137,7 +149,7 @@ impl Construction {
                     .await?;
                     match step {
                         constructor_prototype::Step::Ready(proto) => {
-                            next = Next::Initialize(Target::Fresh(proto));
+                            next = self.fresh(heap, proto)?;
                         }
                         constructor_prototype::Step::Invoke(step) => {
                             return Ok(step.map_resume(|()| Resume(After::Prototype(self, id))));
@@ -267,7 +279,7 @@ fn pattern<H>(heap: &Heap<H>, id: ObjectId, matched: bool) -> Result<Pattern, Fa
 where
     H: HeapHost,
 {
-    if let ObjectKind::RegExp { source, flags } = heap.kind(id)? {
+    if let ObjectKind::RegExp { source, flags, .. } = heap.kind(id)? {
         return Ok(Pattern::Original(source, flags));
     }
     if matched {
@@ -318,7 +330,7 @@ where
         }
         // Annex B inspects internal slots without getting Symbol.match.
         if let Value::Object(pattern) = state.source
-            && let ObjectKind::RegExp { source, flags } = heap.kind(pattern)?
+            && let ObjectKind::RegExp { source, flags, .. } = heap.kind(pattern)?
         {
             if !matches!(state.flags, Value::Undefined) {
                 return Ok(CallStep::Complete(TYPE_ERROR));
@@ -360,7 +372,7 @@ where
             else {
                 return Ok(CallStep::Complete(TYPE_ERROR));
             };
-            let next = Next::Initialize(Target::Fresh(proto));
+            let next = state.fresh(heap, proto)?;
             pin!(state.drive(host, budget, heap, next)).await
         }
         After::Text(mut operands, field, state) => {

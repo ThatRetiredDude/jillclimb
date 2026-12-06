@@ -276,7 +276,11 @@ fn inert_flags_allocate_nothing() {
         .create_object(
             &Local,
             &mut f.budget,
-            ObjectKind::RegExp { source, flags },
+            ObjectKind::RegExp {
+                source,
+                flags,
+                legacy: true,
+            },
             Some(proto),
         )
         .unwrap();
@@ -329,7 +333,11 @@ fn one_string_publication() {
             .create_object(
                 &Local,
                 &mut f.budget,
-                ObjectKind::RegExp { source, flags },
+                ObjectKind::RegExp {
+                    source,
+                    flags,
+                    legacy: true,
+                },
                 Some(proto),
             )
             .unwrap();

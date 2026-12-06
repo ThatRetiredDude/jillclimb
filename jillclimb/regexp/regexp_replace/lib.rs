@@ -459,7 +459,7 @@ async fn native<H>(
 where
     H: HeapHost + MatchHost,
 {
-    let ObjectKind::RegExp { source, flags } = heap.kind(id)? else {
+    let ObjectKind::RegExp { source, flags, .. } = heap.kind(id)? else {
         return Ok(None);
     };
     let last = LastIndex::get(host, budget, heap, id)?;

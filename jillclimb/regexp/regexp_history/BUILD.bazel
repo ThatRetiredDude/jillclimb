@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/policy",
+        "//jillclimb/regexp/regexp_match",
         "//jillclimb/regexp/regexp_record",
         "//jillclimb/value",
     ],
@@ -19,6 +20,7 @@ host_test(
     deps = [
         ":regexp_history",
         "//jillclimb/bootstrap",
+        "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",
         "//jillclimb/policy",

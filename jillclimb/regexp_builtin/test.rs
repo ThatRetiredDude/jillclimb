@@ -355,7 +355,11 @@ fn getters_check_receiver() {
     let ordinary = realm.object(ObjectKind::Ordinary);
     let source = realm.string("a/b");
     let flags = realm.string("iygv");
-    let regexp = realm.object(ObjectKind::RegExp { source, flags });
+    let regexp = realm.object(ObjectKind::RegExp {
+        source,
+        flags,
+        legacy: true,
+    });
     for (method, expected) in [
         (RegExpMethod::HasIndices, false),
         (RegExpMethod::Global, true),
@@ -448,7 +452,7 @@ fn instance_identity() {
     assert_ne!(fresh, id);
     let kind = realm.heap.kind(id).unwrap();
     assert_eq!(realm.heap.kind(fresh).unwrap(), kind);
-    let ObjectKind::RegExp { source, flags } = kind else {
+    let ObjectKind::RegExp { source, flags, .. } = kind else {
         panic!()
     };
     let literal = run(regexp_builtin::create(
@@ -785,6 +789,7 @@ fn cancel_on_scratch_release() {
             realm.define(id, name, Partial::value(flags));
             let key = realm.last_index(id).key;
             realm.define(id, key, Partial::value(Value::Number(-0.0)));
+            let history = realm.heap.regexp_history().unwrap();
             realm.host.cancel_on_release.set(true);
             assert_eq!(
                 realm.invoke(method, Value::Object(id), &arg),
@@ -796,6 +801,7 @@ fn cancel_on_scratch_release() {
             let mut inspect = Budget::new(&policy);
             let last = LastIndex::get(&realm.host, &mut inspect, &realm.heap, id).unwrap();
             assert!(last.value.same_value(Value::Number(-0.0)));
+            assert_eq!(realm.heap.regexp_history().unwrap(), history);
             assert!(
                 realm
                     .heap
@@ -990,6 +996,7 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
     run(realm.heap.reserve(&realm.host, &mut realm.budget, 128, 256)).unwrap();
     let memory = realm.budget.used(Resource::MemoryBytes);
     let slots = realm.heap.slot_count().unwrap();
+    let history = realm.heap.regexp_history().unwrap();
     realm.host.views.target.set(target);
     let result = realm.invoke(method, receiver, &args);
     assert_eq!(realm.host.views.live.get(), 0);
@@ -1007,6 +1014,7 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
         Change::Cancel | Change::LongCancel => Fault::Cancelled,
     };
     assert_eq!(result, Err(expected), "{method:?} {at} {change:?}");
+    assert_eq!(realm.heap.regexp_history().unwrap(), history);
     assert_eq!(realm.heap.slot_count().unwrap(), slots);
     realm.host.cancelled.set(false);
     let mut inspect = Budget::new(policy);

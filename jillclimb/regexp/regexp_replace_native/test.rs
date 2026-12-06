@@ -170,7 +170,14 @@ fn frozen_matches() {
             let source = r.heap.intern_str(&Local, &mut r.budget, "never").unwrap();
             let flags = r.heap.intern_str(&Local, &mut r.budget, "").unwrap();
             r.heap
-                .set_kind(r.object, ObjectKind::RegExp { source, flags })
+                .set_kind(
+                    r.object,
+                    ObjectKind::RegExp {
+                        source,
+                        flags,
+                        legacy: true,
+                    },
+                )
                 .unwrap();
             assert!(
                 index

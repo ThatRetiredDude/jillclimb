@@ -38,7 +38,7 @@ fn define(
 }
 
 fn slots(heap: &Heap<Local>, id: ObjectId) -> (StringId, StringId) {
-    let ObjectKind::RegExp { source, flags } = heap.kind(id).unwrap() else {
+    let ObjectKind::RegExp { source, flags, .. } = heap.kind(id).unwrap() else {
         panic!("wrong kind")
     };
     (source, flags)

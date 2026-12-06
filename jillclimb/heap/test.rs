@@ -2419,7 +2419,16 @@ fn regexp_last_index() {
         let flags = heap.intern_str(&host, &mut live, "yg").unwrap();
         let key = heap.intern_str(&host, &mut live, name).unwrap();
         let object = heap
-            .create_object(&host, &mut live, ObjectKind::RegExp { source, flags }, None)
+            .create_object(
+                &host,
+                &mut live,
+                ObjectKind::RegExp {
+                    source,
+                    flags,
+                    legacy: true,
+                },
+                None,
+            )
             .unwrap();
         let descriptor = Descriptor {
             configurable,

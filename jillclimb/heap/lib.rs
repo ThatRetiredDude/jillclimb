@@ -3959,7 +3959,7 @@ impl<H: HeapHost> Heap<H> {
                     return Err(SnapshotError::Invalid);
                 }
             }
-            ObjectKind::RegExp { source, flags } => {
+            ObjectKind::RegExp { source, flags, .. } => {
                 if !external(object.kind)? {
                     return Err(SnapshotError::Invalid);
                 }
@@ -5059,6 +5059,11 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         write: Option<(ObjectId, PropertyKey, Value)>,
         done: Option<ObjectId>,
     ) -> Result<(), Fault<H::Error>> {
+        if history.is_none() && write.is_none() && done.is_none() {
+            budget.check(host)?;
+            self.commit();
+            return Ok(());
+        }
         let mut fields = 0..0;
         if let Some(history) = history {
             budget.charge(host, Resource::Fuel, 11)?;

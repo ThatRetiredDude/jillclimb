@@ -156,7 +156,7 @@ where
     // Look up exec anew for each step. A guest can change the prototype
     // between calls, even while the matcher itself is inaccessible.
     native_exec(host, budget, heap, regexp)?;
-    let ObjectKind::RegExp { source, flags } = heap.kind(regexp)? else {
+    let ObjectKind::RegExp { source, flags, .. } = heap.kind(regexp)? else {
         return Ok(TYPE_ERROR);
     };
     let last = LastIndex::get(host, budget, heap, regexp)?;

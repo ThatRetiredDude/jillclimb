@@ -322,6 +322,7 @@ fn rejection() {
             ObjectKind::RegExp {
                 source: empty,
                 flags: empty,
+                legacy: true,
             },
             None,
         )

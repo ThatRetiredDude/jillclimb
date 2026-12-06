@@ -664,8 +664,13 @@ where
             function.write_snapshot(out)
         }
         ObjectKind::BigInt(id) => write_words(out, 16, [id.index()]),
-        ObjectKind::RegExp { source, flags } => {
-            write_words(out, 17, [source.index(), flags.index()])
+        ObjectKind::RegExp {
+            source,
+            flags,
+            legacy,
+        } => {
+            let tag = if legacy { 17 } else { 104 };
+            write_words(out, tag, [source.index(), flags.index()])
         }
         ObjectKind::RegExpStringIterator {
             regexp,
@@ -873,7 +878,8 @@ where
         14 => ObjectKind::Promise(jobs::Promise::read_snapshot(input)?),
         15 => ObjectKind::PromiseFunction(jobs::Function::read_snapshot(input)?),
         16 => ObjectKind::BigInt(BigIntId::new(input.u32()?)),
-        17 => ObjectKind::RegExp {
+        tag @ (17 | 104) => ObjectKind::RegExp {
+            legacy: tag == 17,
             source: StringId::new(input.u32()?),
             flags: StringId::new(input.u32()?),
         },

@@ -1029,7 +1029,7 @@ impl<H: Runtime> State<H> {
                 if kind.is_some_and(activation_snapshot::parked) {
                     unclaimed = unclaimed.checked_sub(1).ok_or(SnapshotError::Invalid)?;
                 }
-                if let Some(ObjectKind::RegExp { source, flags }) = kind {
+                if let Some(ObjectKind::RegExp { source, flags, .. }) = kind {
                     pin!(regexp_snapshot::check(
                         host,
                         &mut self.budget,

@@ -12,6 +12,7 @@ use intrinsic::Intrinsic;
 use policy::{Budget, Fault, Resource};
 use property::Descriptor;
 use regexp::{Pattern, Slot};
+use regexp_history::History;
 use regexp_match::Match;
 use utf16::CodePoint;
 use value::{ObjectId, PropertyKey, StringId, Value};
@@ -31,13 +32,14 @@ where
 {
     /// Release pattern and matcher scratch before publishing. The host may
     /// request cancellation while dropping those buffers.
-    pub fn commit(self, host: &H, budget: &mut Budget) -> Result<ObjectId, Fault<H::Error>> {
-        budget.check(host)?;
-        if let Some((id, key, value)) = self.update {
-            self.batch.commit_set(host, budget, id, key, value)?;
-        } else {
-            self.batch.commit();
-        }
+    pub fn commit(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        history: Option<&History>,
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        self.batch
+            .commit_regexp(host, budget, history, self.update, None)?;
         Ok(self.result)
     }
 }

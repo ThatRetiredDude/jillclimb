@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/proxy_trap",
         "//jillclimb/regexp",
         "//jillclimb/regexp/regexp_get",
+        "//jillclimb/regexp/regexp_history",
         "//jillclimb/regexp/regexp_host",
         "//jillclimb/regexp/regexp_instance",
         "//jillclimb/regexp/regexp_match",

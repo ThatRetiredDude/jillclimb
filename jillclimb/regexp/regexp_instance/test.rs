@@ -289,7 +289,12 @@ fn observable_constructor_order() {
         let y = r.text("y");
         let id = returned(r.send(state, Ok(y)));
         assert_eq!(r.heap.prototype(id).unwrap(), Some(proto));
-        let ObjectKind::RegExp { source, flags } = r.heap.kind(id).unwrap() else {
+        let ObjectKind::RegExp {
+            source,
+            flags,
+            legacy: false,
+        } = r.heap.kind(id).unwrap()
+        else {
             panic!()
         };
         assert_eq!(r.heap.string(source).unwrap(), b"undefined".map(u16::from));

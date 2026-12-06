@@ -1,6 +1,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::num::NonZeroU32;
+
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
@@ -9,7 +11,7 @@ use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind, Partial};
 use regexp_exec::{MatchFrame, MatchStack, Resume, begin, begin_primitive, method, resume};
 use regexp_instance::{LastIndex, compile, create};
-use value::{ObjectId, PropertyKey, StringId, Value};
+use value::{ObjectId, PropertyKey, RealmId, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const FUNCTION: ObjectKind = ObjectKind::Builtin(Builtin::Object(ObjectMethod::ValueOf));
@@ -274,14 +276,18 @@ fn primitive_subjects() {
         let mut f = Realm::with_policy(&policy);
         let id = f.regexp("^7", "g");
         let before = f.heap.slot_count().unwrap();
+        let initial = f.heap.regexp_history().unwrap();
         assert_eq!(
             finish(f.method(id, RegExpMethod::Test, input)),
             BuiltinStep::Return(Value::Boolean(true))
         );
+        let updated = f.heap.regexp_history().unwrap();
+        assert_ne!(initial, updated);
         assert_eq!(
             finish(f.method(id, RegExpMethod::Exec, input)),
             BuiltinStep::Return(Value::Null)
         );
+        assert_eq!(f.heap.regexp_history().unwrap(), updated);
         assert_eq!(f.heap.slot_count().unwrap(), before);
 
         let start = f.budget.used(Resource::Fuel);
@@ -324,6 +330,7 @@ fn primitive_subjects() {
             let mut inspect = Budget::new(&Policy::default());
             let last = LastIndex::get(&Local, &mut inspect, &f.heap, id).unwrap();
             if allowance == cost {
+                assert_eq!(f.heap.regexp_history().unwrap(), updated);
                 assert!(matches!(
                     finish(step.unwrap()),
                     BuiltinStep::Return(Value::Object(_))
@@ -331,10 +338,58 @@ fn primitive_subjects() {
                 assert_eq!(last.value, Value::Number(1.0));
             } else {
                 assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                assert_eq!(f.heap.regexp_history().unwrap(), initial);
                 assert_eq!(f.heap.slot_count().unwrap(), before);
                 assert_eq!(last.value, Value::Number(0.0));
             }
         }
+    }
+}
+
+/// Intrinsic execution with a foreign receiver preserves both histories.
+/// Dynamic execution must call a foreign builtin in its own realm.
+#[test]
+fn foreign_match_history() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Realm::with_policy(&policy);
+        let re = f.regexp("(.)", "");
+        let one = Value::Number(1.0);
+        let two = Value::Number(2.0);
+        let yes = BuiltinStep::Return(Value::Boolean(true));
+        assert_eq!(finish(f.method(re, RegExpMethod::Test, one)), yes);
+        let primary = f.heap.regexp_history().unwrap();
+        let (slots, units) = bootstrap::additional_capacity().unwrap();
+        ready(f.heap.reserve(&Local, &mut f.budget, slots, units)).unwrap();
+        let mut batch = f.heap.batch();
+        let child =
+            bootstrap::populate(&Local, &mut f.budget, &mut batch, NonZeroU32::MIN).unwrap();
+        batch.commit();
+        ready(f.heap.reserve(&Local, &mut f.budget, 32, 64)).unwrap();
+        let native = f.regexp("(.)", "");
+        assert_eq!(finish(f.method(native, RegExpMethod::Test, two)), yes);
+        let own = f.heap.regexp_history().unwrap();
+        assert_ne!(primary, own);
+        let three = Value::Number(3.0);
+        assert!(matches!(
+            finish(f.method(re, RegExpMethod::Exec, three)),
+            BuiltinStep::Return(Value::Object(_))
+        ));
+        assert_eq!(f.heap.regexp_history().unwrap(), own);
+        let CallStep::Call {
+            callee, receiver, ..
+        } = f.method(re, RegExpMethod::Test, three)
+        else {
+            panic!("foreign exec");
+        };
+        assert_eq!(receiver, Value::Object(re));
+        assert_eq!(f.heap.realm_of(callee).unwrap(), RealmId::PRIMARY);
+        assert_eq!(
+            f.heap.kind(callee).unwrap(),
+            ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Exec))
+        );
+        assert_eq!(f.heap.realm(), child);
+        f.heap.enter_realm(RealmId::PRIMARY).unwrap();
+        assert_eq!(f.heap.regexp_history().unwrap(), primary);
     }
 }
 

@@ -83,6 +83,8 @@ pub enum ObjectKind {
     RegExp {
         source: StringId,
         flags: StringId,
+        /// The constructor used the executing realm’s original new target.
+        legacy: bool,
     },
     RegExpStringIterator {
         regexp: ObjectId,

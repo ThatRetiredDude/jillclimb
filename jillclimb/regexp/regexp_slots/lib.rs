@@ -150,7 +150,7 @@ impl LastIndex {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Target {
-    Fresh(ObjectId),
+    Fresh { prototype: ObjectId, legacy: bool },
     Recompile(ObjectId),
 }
 
@@ -186,7 +186,7 @@ impl Target {
         }
         let mut slots: usize = 0;
         let mut units: usize = 0;
-        if let Self::Fresh(_) = self {
+        if let Self::Fresh { .. } = self {
             // Object, lastIndex key and lastIndex property.
             slots = 3;
             units = LAST_INDEX.len();
@@ -203,9 +203,13 @@ impl Target {
         let mut batch = heap.batch();
         let source = source.intern(host, budget, &mut batch)?;
         let flags = flags.intern(host, budget, &mut batch)?;
-        let kind = ObjectKind::RegExp { source, flags };
         match self {
-            Self::Fresh(prototype) => {
+            Self::Fresh { prototype, legacy } => {
+                let kind = ObjectKind::RegExp {
+                    source,
+                    flags,
+                    legacy,
+                };
                 let id = batch.create_object(host, budget, kind, Some(prototype))?;
                 let key =
                     PropertyKey::String(batch.intern(host, budget, &LAST_INDEX.map(u16::from))?);
@@ -225,6 +229,14 @@ impl Target {
                 Ok(BuiltinStep::Return(Value::Object(id)))
             }
             Self::Recompile(id) => {
+                let ObjectKind::RegExp { legacy, .. } = batch.kind(id)? else {
+                    return Err(Fault::InvalidState);
+                };
+                let kind = ObjectKind::RegExp {
+                    source,
+                    flags,
+                    legacy,
+                };
                 let last = LastIndex::get(host, budget, &batch, id)?;
                 if last.writable {
                     let reset = (id, last.key, Value::Number(0.0));
@@ -301,13 +313,19 @@ where
 {
     budget.check(host)?;
     let prototype = heap.intrinsic(Intrinsic::RegExpPrototype)?;
-    pin!(Target::Fresh(prototype).initialize(
-        host,
-        budget,
-        heap,
-        Some(Value::String(source)),
-        Some(Value::String(flags))
-    ))
+    pin!(
+        Target::Fresh {
+            prototype,
+            legacy: true
+        }
+        .initialize(
+            host,
+            budget,
+            heap,
+            Some(Value::String(source)),
+            Some(Value::String(flags))
+        )
+    )
     .await
 }
 

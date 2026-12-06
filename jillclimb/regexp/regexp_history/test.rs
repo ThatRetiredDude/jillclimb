@@ -20,6 +20,7 @@ fn read(heap: &mut Heap<Local>, budget: &mut Budget, field: Field) -> Option<Vec
 /// Lookaround captures can lie outside the match and can split surrogates.
 #[test]
 fn views() {
+    assert_eq!(regexp_record::INLINE, coerce::Text::INLINE_UNITS);
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();

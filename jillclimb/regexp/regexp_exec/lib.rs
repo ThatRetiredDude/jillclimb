@@ -12,6 +12,7 @@ use intrinsic::{Builtin, RegExpMethod};
 use policy::{Budget, Fault, Reservation, Resource};
 use regexp::Pattern;
 use regexp_get::immediate;
+use regexp_history::Tracking;
 use regexp_host::PatternHost;
 use regexp_instance::{LastIndex, PatternSource, fault, read};
 use regexp_match::{Matcher, Outcome};
@@ -127,7 +128,7 @@ impl Search {
         H: HeapHost + MatchHost,
     {
         let Self { id, input, output } = self;
-        let ObjectKind::RegExp { source, flags } = heap.kind(id)? else {
+        let ObjectKind::RegExp { source, flags, .. } = heap.kind(id)? else {
             return Ok(TYPE_ERROR);
         };
         // Coercion is observable even if neither g nor y is set.
@@ -136,6 +137,7 @@ impl Search {
         };
         let original = PatternSource::new(heap.string(source)?, heap.string(flags)?)
             .ok_or(Fault::InvalidState)?;
+        let mut history = None;
         let finished = {
             let (mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
             let pattern = original
@@ -161,25 +163,33 @@ impl Search {
                     };
                     Finished::Scalar(value, update.then_some(0))
                 }
-                Some(matched) => match output {
-                    Output::Boolean => {
-                        let end = matched.capture(0).ok_or(Fault::InvalidState)?.end;
-                        let end = u32::try_from(end).map_err(|_| Fault::Overflow)?;
-                        Finished::Scalar(Value::Boolean(true), update.then_some(end))
+                Some(matched) => {
+                    history = Tracking::receiver(heap, id, input)?.matched(
+                        host,
+                        &mut guard,
+                        pattern.captures(),
+                        &matched,
+                    )?;
+                    match output {
+                        Output::Boolean => {
+                            let end = matched.capture(0).ok_or(Fault::InvalidState)?.end;
+                            let end = u32::try_from(end).map_err(|_| Fault::Overflow)?;
+                            Finished::Scalar(Value::Boolean(true), update.then_some(end))
+                        }
+                        Output::ResultArray => Finished::Pending(
+                            pin!(regexp_result::prepare_primitive(
+                                host,
+                                &mut guard,
+                                heap,
+                                input,
+                                pattern,
+                                matched,
+                                update.then_some((id, last.key)),
+                            ))
+                            .await?,
+                        ),
                     }
-                    Output::ResultArray => Finished::Pending(
-                        pin!(regexp_result::prepare_primitive(
-                            host,
-                            &mut guard,
-                            heap,
-                            input,
-                            pattern,
-                            matched,
-                            update.then_some((id, last.key)),
-                        ))
-                        .await?,
-                    ),
-                },
+                }
             }
         };
         // Host storage destruction may request cancellation. Publish only
@@ -189,16 +199,18 @@ impl Search {
             Finished::ReadOnly => Ok(TYPE_ERROR),
             Finished::Scalar(value, next) => {
                 drop(finished);
-                if let Some(end) = next
-                    && !last.set(host, budget, heap, id, Value::Number(f64::from(end)))?
-                {
-                    return Ok(TYPE_ERROR);
+                if history.is_some() || next.is_some() {
+                    let write = next.map(|end| (id, last.key, Value::Number(f64::from(end))));
+                    heap.batch()
+                        .commit_regexp(host, budget, history.as_ref(), write, None)?;
                 }
                 Ok(BuiltinStep::Return(value))
             }
-            Finished::Pending(pending) => Ok(BuiltinStep::Return(Value::Object(
-                pending.commit(host, budget)?,
-            ))),
+            Finished::Pending(pending) => Ok(BuiltinStep::Return(Value::Object(pending.commit(
+                host,
+                budget,
+                history.as_ref(),
+            )?))),
         }
     }
 }
@@ -520,14 +532,14 @@ where
         return Ok(None);
     };
     let kind = heap.kind(id)?;
-    if kind.is_callable()
-        && !matches!(
-            kind,
-            ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Exec))
-        )
-    {
-        Ok(Some(id))
-    } else {
-        Ok(None)
+    if !kind.is_callable() {
+        return Ok(None);
     }
+    // A different realm's intrinsic must run in its own realm.
+    if kind == ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Exec))
+        && heap.realm_of(id)? == heap.realm()
+    {
+        return Ok(None);
+    }
+    Ok(Some(id))
 }

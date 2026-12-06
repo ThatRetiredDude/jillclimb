@@ -87,7 +87,7 @@ impl Fixture {
             update,
         ))?;
         drop((slots, frames));
-        pending.commit(&Local, &mut self.budget)
+        pending.commit(&Local, &mut self.budget, None)
     }
 
     fn descriptor(&self, id: ObjectId, key: &str) -> Option<Descriptor> {
@@ -292,7 +292,7 @@ fn cancellation_before_commit() {
             } else {
                 assert!(matches!(f.budget.check(&Cancelled), Err(Fault::Cancelled)));
                 assert!(matches!(
-                    pending.commit(&Local, &mut f.budget),
+                    pending.commit(&Local, &mut f.budget, None),
                     Err(Fault::Cancelled)
                 ));
             }
@@ -496,7 +496,7 @@ fn primitive_publication() {
             ))
             .unwrap();
             if commit {
-                let result = pending.commit(&Local, &mut f.budget).unwrap();
+                let result = pending.commit(&Local, &mut f.budget, None).unwrap();
                 assert_eq!(f.text(result, "input"), subject);
                 assert_eq!(f.get(result, "0"), f.get(result, "input"));
                 assert_eq!(f.get(result, "1"), f.get(result, "input"));

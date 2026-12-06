@@ -39,7 +39,7 @@ impl Operation {
     where
         H: HeapHost + MatchHost,
     {
-        let ObjectKind::RegExp { source, flags } = heap.kind(receiver)? else {
+        let ObjectKind::RegExp { source, flags, .. } = heap.kind(receiver)? else {
             let write = match self {
                 Self::Collect { .. } => true,
                 Self::Search => !read(host, budget, heap, receiver, &b"lastIndex".map(u16::from))?

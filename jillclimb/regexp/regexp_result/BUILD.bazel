@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/policy",
         "//jillclimb/property",
         "//jillclimb/regexp",
+        "//jillclimb/regexp/regexp_history",
         "//jillclimb/regexp/regexp_match",
         "//jillclimb/utf16",
         "//jillclimb/value",
