@@ -8,7 +8,7 @@ use std::collections::TryReserveError;
 use host::{Local, run};
 use jillclimb::{
     Atom, Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
-    HostBinding, HostCall, HostResult, Policy, Realm, RealmSetup, Resource, SnapshotError,
+    HostBinding, HostCall, HostResult, Limit, Policy, Realm, RealmSetup, Resource, SnapshotError,
     SnapshotReader, SnapshotWriter, Timeout, Value, compile,
 };
 use snapshot_examples::{Encoding, Output};
@@ -556,6 +556,70 @@ fn borrowed_wait_and_mapped_parameter() {
             }
         }
         finish(&live, false);
+    }
+}
+
+/// Restore counts two generator requests, one timer and one ready reaction.
+/// Firing replaces the timer with two reactions, taking one more slot.
+#[test]
+fn timeout_and_reactions_share_the_restored_job_limit() {
+    let setup = r"
+        let a = child(), b = child(), log = '';
+        let view = new Int32Array(new SharedArrayBuffer(4));
+        a.wait = a.Atomics.waitAsync(view, 0, 0, 2).value;
+        let gen = a.eval('(async function*(){ yield wait })()');
+        gen.next().then(r => { log += !r.done && r.value === 'timed-out' ? 'Y' : '!' });
+        gen.next().then(r => { log += r.done ? 'D' : '!' });
+        let pair = Proxy.revocable(b.Object, {});
+        a.wait.then(pair.proxy).catch(e => { log += e instanceof a.TypeError ? 'A' : '!' });
+        let ready = Promise.resolve().then(pair.proxy);
+        ready.catch(e => { log += e instanceof b.TypeError ? 'B' : '!' });
+        pair.revoke();
+    ";
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Jobs, Limit::Finite(5));
+        let host = Services::default();
+        host.clock.set(Some(40));
+        let live = host.start(&policy);
+        eval(&live, setup).unwrap();
+        host.clock.set(Some(42));
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut image = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut image).unwrap();
+            assert_eq!(checkpoint.budget().used(Resource::Jobs), 4);
+            let restore = |limit| {
+                let mut tighter = policy.clone();
+                tighter.set(Resource::Jobs, Limit::Finite(limit));
+                run(Realm::restore(
+                    &host,
+                    &tighter,
+                    &checkpoint,
+                    &mut image.input(),
+                ))
+            };
+            assert!(matches!(
+                restore(3),
+                Err(SnapshotError::Fault(Fault::Exhausted(Resource::Jobs)))
+            ));
+            assert!(matches!(
+                run(restore(4).unwrap().poll_timeout()),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Jobs)))
+            ));
+            let restored = restore(5).unwrap();
+            assert_eq!(run(restored.poll_timeout()).unwrap(), Timeout::Fired);
+            let fired = restored.snapshot(&mut Output::new(encoding)).unwrap();
+            assert_eq!(fired.budget().used(Resource::Jobs), 5);
+            for _ in 0..7 {
+                assert!(run(restored.run_next_job()).unwrap());
+            }
+            assert!(!run(restored.run_next_job()).unwrap());
+            assert_eq!(
+                eval(&restored, "log === 'BYDA'").unwrap(),
+                Value::Boolean(true)
+            );
+            let end = restored.snapshot(&mut Output::new(encoding)).unwrap();
+            assert_eq!(end.budget().used(Resource::Jobs), 0);
+        }
     }
 }
 
