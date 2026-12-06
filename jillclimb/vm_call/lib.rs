@@ -119,7 +119,7 @@ where
                 let frame = Activation::Native(Native::new(Some(target)));
                 pin!(stack.push(host, frame, 0, Arguments::Values(&[]))).await?;
                 let step = pin!(vm_forward::begin(host, self.heap, stack, target, object)).await?;
-                return Ok(Flow::Native(step.map_resume(Resume::Forward)));
+                return advance(host, stack, step.map_resume(Resume::Forward));
             }
         };
         if let ObjectKind::Function {
@@ -172,7 +172,7 @@ where
         pin!(stack.push(host, Activation::Native(Native::new(Some(target))), 0, args)).await?;
         if matches!(kind, ObjectKind::BoundFunction { .. }) {
             let step = pin!(vm_forward::bound(host, self.heap, stack, target)).await?;
-            return Ok(Flow::Native(step.map_resume(Resume::Forward)));
+            return advance(host, stack, step.map_resume(Resume::Forward));
         }
         let view = stack.top()?;
         let call = Call {
