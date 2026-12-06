@@ -8,6 +8,7 @@ use core::pin::pin;
 use bytecode::{Goal, Program};
 use environment::{EnvironmentHost, Environments};
 use heap::{Heap, HeapHost};
+use heap_storage::Storage;
 use modules::Instance;
 use policy::{Budget, Fault, Host, Reservation, Resource};
 use programs::{ProgramHost, Programs};
@@ -19,7 +20,7 @@ pub use table::{LinkError, ModuleKey, ModuleSlot};
 /// References are fully resolved before any guest environments are created.
 pub struct Plan<'a, B, S> {
     sources: &'a [Program<B>],
-    slots: S,
+    slots: Storage<S>,
     first: ModuleKey,
     search: resolver::Search,
 }
@@ -49,12 +50,13 @@ where
         drop(budget.reserve(host, Resource::Modules, 1)?);
         let capacity = Table::capacity(host, budget, sources)?;
         budget.charge(host, Resource::Fuel, capacity)?;
-        let (mut slots, mut memory) =
+        let (buffer, mut memory) =
             pin!(budget.storage(host, capacity, || loader.module_buffer(capacity))).await?;
+        let mut slots = Storage::accepted(buffer, capacity);
         let mut table = Table {
             host,
             sources,
-            slots: slots.as_mut(),
+            slots: slots.write()?,
         };
         table.initialize(&mut memory)?;
         let first = pin!(requests::load(&mut table, &mut memory, root, loader)).await?;
@@ -87,7 +89,7 @@ where
         let mut table = Table {
             host,
             sources: self.sources,
-            slots: self.slots.as_mut(),
+            slots: self.slots.write()?,
         };
         let mut next = Some(self.first);
         while let Some(key) = next {
@@ -137,7 +139,7 @@ where
 /// The caller holds the realm lease until evaluation ends and the temporary
 /// graph is released. Abandoned evaluations retire their entire realm.
 pub struct Evaluation<S> {
-    slots: S,
+    slots: Storage<S>,
     next: Option<ModuleKey>,
     bytes: usize,
 }
@@ -158,7 +160,7 @@ where
             return Ok(None);
         };
         let index = usize::try_from(key.0).map_err(|_| Fault::Overflow)?;
-        let node = self.slots.as_ref().get(index).ok_or(Fault::Capacity)?;
+        let node = self.slots.read()?.get(index).ok_or(Fault::Capacity)?;
         let (module, next) = table::instance(node).ok_or(Fault::InvalidState)?;
         budget.charge(host, Resource::Fuel, 1)?;
         self.next = next;
