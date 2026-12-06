@@ -7,7 +7,7 @@ use std::thread;
 use host::{Local, run};
 use jillclimb::{
     CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value,
-    compile,
+    compile, export_cache, import_cache,
 };
 use snapshot_examples::{Encoding, Output};
 
@@ -308,6 +308,55 @@ fn restored_comparator() {
             run(restricted.execute(&after)),
             Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
         ));
+    }
+}
+
+/// A cache hit must charge the same work as a fresh compilation. Even
+/// under the permissive preset, comparison fuel failures bypass guest catch.
+#[test]
+fn cached_comparison_fuel() {
+    let policy = Policy::permissive();
+    let options = CompileOptions::default();
+    let source = String::from(
+        r"
+        const cmp = Intl.Collator('en-u-kn').compare;
+        const left = 'é𝟐'.repeat(512);
+        const right = 'e\u030102'.repeat(512);
+        let done = false;
+        try { done = cmp(left, right) === 0; }
+        catch (error) { done = false; }
+        done;
+    ",
+    );
+    let fresh = run(compile(&Local, &source, options, &policy)).unwrap();
+    let cached = run(import_cache(
+        &Local,
+        &source,
+        options,
+        &policy,
+        &mut export_cache(&fresh),
+    ))
+    .unwrap();
+    drop(source);
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&fresh)).unwrap(), Value::Boolean(true));
+    let checkpoint = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+    let used = checkpoint.budget().used(Resource::Fuel);
+    for code in [&fresh, &cached] {
+        for mut preset in [Policy::default(), Policy::permissive()] {
+            preset.set(Resource::Fuel, Limit::Finite(used));
+            let exact = Realm::new(&Local, &preset);
+            assert_eq!(run(exact.execute(code)).unwrap(), Value::Boolean(true));
+            // Exhaust within the comparison and at the final charged unit.
+            for remaining in [used - 512, used - 1] {
+                preset.set(Resource::Fuel, Limit::Finite(remaining));
+                let short = Realm::new(&Local, &preset);
+                assert!(matches!(
+                    run(short.execute(code)),
+                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+                ));
+            }
+        }
     }
 }
 

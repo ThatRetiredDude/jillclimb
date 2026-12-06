@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::future::pending;
 use std::pin::pin;
+use std::rc::Rc;
 use std::str::ParseBoolError;
 use std::task::{Context, Waker};
 
@@ -27,7 +28,7 @@ const PAIR: Call<'static> = Call {
 struct Probe {
     mode: Cell<Mode>,
     requests: Cell<usize>,
-    stopped: Cell<bool>,
+    stopped: Rc<Cell<bool>>,
 }
 
 impl Host for Probe {
@@ -54,12 +55,13 @@ impl HeapHost for Probe {
             Mode::Long => count + 1,
             Mode::Refuse => return Err("refused".parse::<bool>().unwrap_err()),
             Mode::Suspend => pending().await,
-            Mode::Ready | Mode::Grow | Mode::Shrink => count,
+            Mode::Ready | Mode::Grow | Mode::Shrink | Mode::CancelOnDrop => count,
         };
         Ok(Scratch {
             data: vec![0xffff; len],
             mode: self.mode.get(),
             admitted: false,
+            stopped: Rc::clone(&self.stopped),
         })
     }
 }
@@ -68,6 +70,15 @@ struct Scratch {
     data: Vec<u16>,
     mode: Mode,
     admitted: bool,
+    stopped: Rc<Cell<bool>>,
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if matches!(self.mode, Mode::CancelOnDrop) {
+            self.stopped.set(true);
+        }
+    }
 }
 
 impl AsRef<[u16]> for Scratch {
@@ -102,6 +113,7 @@ enum Mode {
     Shrink,
     Refuse,
     Suspend,
+    CancelOnDrop,
 }
 
 fn setup(host: &Probe, policy: &Policy) -> (Budget, Heap<Probe>, ObjectId) {
@@ -178,6 +190,26 @@ fn scratch_failures() {
         assert_eq!(budget.used(Resource::MemoryBytes), before);
         assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(heap.slot_count().unwrap(), 1);
+    }
+}
+
+/// A scratch destructor can signal cancellation after the final comparison.
+/// Release the buffer and observe that cancellation before returning a value.
+#[test]
+fn cancellation_on_release() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Probe::default();
+        let (mut budget, mut heap, id) = setup(&host, &policy);
+        let before = budget.used(Resource::MemoryBytes);
+        host.mode.set(Mode::CancelOnDrop);
+        assert!(matches!(
+            ready(invoke(&host, &mut budget, &mut heap, id, PAIR)),
+            Err(Fault::Cancelled)
+        ));
+        host.stopped.set(false);
+        assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
