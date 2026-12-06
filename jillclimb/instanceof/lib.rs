@@ -96,63 +96,76 @@ fn check<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
-    target: ObjectId,
+    mut target: ObjectId,
     value: Value,
-    operation: Check,
+    mut operation: Check,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let handler = match operation {
-        Check::Operator => {
-            let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::HasInstance)?);
-            match access::get(host, budget, heap, target, key)? {
-                Get::Getter(callee) => {
-                    return Ok(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(target),
-                        args: Arguments::None,
-                        resume: Resume(Phase::Method { target, value }),
-                    });
-                }
-                Get::Value(method) => Some(method),
-            }
-        }
-        Check::Method(method) => Some(method),
-        Check::Ordinary => None,
-    };
-    let kind = heap.kind(target)?;
-    if let Some(method) = handler {
-        match method {
-            Value::Null | Value::Undefined if kind.is_callable() => {}
-            Value::Object(callee) => {
-                let callee_kind = heap.kind(callee)?;
-                if !callee_kind.is_callable() {
-                    return Ok(TYPE_ERROR);
-                }
-                if !matches!(
-                    callee_kind,
-                    ObjectKind::Builtin(Builtin::Function(FunctionMethod::HasInstance))
-                ) {
-                    return Ok(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(target),
-                        args: Arguments::One(value),
-                        resume: Resume(Phase::Result),
-                    });
+    // OrdinaryHasInstance on a bound function delegates to the full
+    // operator on its target, even when the instance is a primitive.
+    loop {
+        let handler = match operation {
+            Check::Operator => {
+                let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::HasInstance)?);
+                match access::get(host, budget, heap, target, key)? {
+                    Get::Getter(callee) => {
+                        return Ok(CallStep::Call {
+                            callee,
+                            receiver: Value::Object(target),
+                            args: Arguments::None,
+                            resume: Resume(Phase::Method { target, value }),
+                        });
+                    }
+                    Get::Value(method) => Some(method),
                 }
             }
-            Value::Undefined
-            | Value::Null
-            | Value::Boolean(_)
-            | Value::Number(_)
-            | Value::String(_)
-            | Value::Symbol(_)
-            | Value::BigInt(_) => return Ok(TYPE_ERROR),
+            Check::Method(method) => Some(method),
+            Check::Ordinary => None,
+        };
+        let kind = heap.kind(target)?;
+        if let Some(method) = handler {
+            match method {
+                Value::Null | Value::Undefined if kind.is_callable() => {}
+                Value::Object(callee) => {
+                    let callee_kind = heap.kind(callee)?;
+                    if !callee_kind.is_callable() {
+                        return Ok(TYPE_ERROR);
+                    }
+                    if !matches!(
+                        callee_kind,
+                        ObjectKind::Builtin(Builtin::Function(FunctionMethod::HasInstance))
+                    ) {
+                        return Ok(CallStep::Call {
+                            callee,
+                            receiver: Value::Object(target),
+                            args: Arguments::One(value),
+                            resume: Resume(Phase::Result),
+                        });
+                    }
+                }
+                Value::Undefined
+                | Value::Null
+                | Value::Boolean(_)
+                | Value::Number(_)
+                | Value::String(_)
+                | Value::Symbol(_)
+                | Value::BigInt(_) => return Ok(TYPE_ERROR),
+            }
         }
-    }
-    if !kind.is_callable() {
-        return Ok(boolean(false));
+        if !kind.is_callable() {
+            return Ok(boolean(false));
+        }
+        let ObjectKind::BoundFunction { target: inner, .. } = kind else {
+            break;
+        };
+        budget.charge(host, Resource::Fuel, 1)?;
+        if inner.index() >= target.index() {
+            return Err(Fault::InvalidState);
+        }
+        target = inner;
+        operation = Check::Operator;
     }
     let Value::Object(object) = value else {
         return Ok(boolean(false));

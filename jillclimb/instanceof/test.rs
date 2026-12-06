@@ -239,3 +239,52 @@ fn bounded_chain() {
         }
     }
 }
+
+/// Ordinary checks delegate bound functions back to the full operator even
+/// for a primitive left operand. Deep delegation never recurses natively.
+#[test]
+fn bound_delegation() {
+    let mut realm = Realm::new();
+    let inner = realm.intrinsic(Intrinsic::Object);
+    let proto = realm.intrinsic(Intrinsic::FunctionPrototype);
+    let symbol = PropertyKey::Symbol(realm.heap.well_known(WellKnownSymbol::HasInstance).unwrap());
+    let method = realm.intrinsic(Intrinsic::Array);
+    let mut outer = inner;
+    ready(realm.heap.reserve(&Local, &mut realm.budget, 4001, 0)).unwrap();
+    for _ in 0..2000 {
+        outer = realm
+            .heap
+            .create_bound_function(
+                &Local,
+                &mut realm.budget,
+                outer,
+                Some(proto),
+                Value::Undefined,
+                &[],
+            )
+            .unwrap();
+    }
+    let value = Value::Boolean(true);
+    assert_eq!(done(realm.op(value, Value::Object(outer))), returned(false));
+    realm.define(
+        inner,
+        symbol,
+        Kind::Data {
+            value: Value::Object(method),
+            writable: true,
+        },
+    );
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume,
+    } = realm.ordinary(Value::Object(outer), value)
+    else {
+        panic!("missing inner @@hasInstance");
+    };
+    assert_eq!(callee, method);
+    assert_eq!(receiver, Value::Object(inner));
+    assert_eq!(args.as_ref(), [value]);
+    assert_eq!(done(realm.resume(resume, Ok(value))), returned(true));
+}
