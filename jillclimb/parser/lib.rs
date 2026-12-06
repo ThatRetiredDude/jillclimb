@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use core::future::Future;
+use core::pin::pin;
 
 use parse_core::{Action, Context, Cursor, Error, Reader, Rule};
 use policy::{Budget, Fault, Host, Reservation, Resource};
@@ -154,12 +155,10 @@ where
     let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
     let mut cursor = Cursor::new(source, module);
     let initial = source.len().clamp(1, 8);
-    let mut nodes = memory
-        .extend_storage(host, initial, || host.parse_nodes(initial))
-        .await?;
-    let mut frames = memory
-        .extend_storage(host, initial, || host.parse_frames(initial))
-        .await?;
+    let mut nodes =
+        pin!(memory.extend_storage(host, initial, || host.parse_nodes(initial))).await?;
+    let mut frames =
+        pin!(memory.extend_storage(host, initial, || host.parse_frames(initial))).await?;
     let mut used = 0;
     let mut depth = 1_usize;
     let mut patterns = false;
@@ -181,9 +180,9 @@ where
         if let Some(node) = pending {
             patterns |= node.kind == Kind::RegExp;
             if used == nodes.as_ref().len() {
-                grow(host, &mut memory, &mut nodes, |slots| {
+                pin!(grow(host, &mut memory, &mut nodes, |slots| {
                     host.parse_nodes(slots)
-                })
+                }))
                 .await?;
             }
             *nodes.as_mut().get_mut(used).ok_or(Fault::Capacity)? = node;
@@ -199,9 +198,9 @@ where
             Action::CallIn(rule, context) => (rule, context),
         };
         if depth == frames.as_ref().len() {
-            grow(host, &mut memory, &mut frames, |slots| {
+            pin!(grow(host, &mut memory, &mut frames, |slots| {
                 host.parse_frames(slots)
-            })
+            }))
             .await?;
         }
         *frames.as_mut().get_mut(depth).ok_or(Fault::Capacity)? = ParseFrame::new(rule, context);
@@ -232,7 +231,7 @@ where
     }
     if patterns {
         let syntax = tree.nodes().ok_or(Fault::Capacity)?;
-        parse_regexp::check(host, &mut memory, source, syntax).await?;
+        pin!(parse_regexp::check(host, &mut memory, source, syntax)).await?;
     }
     memory.check(host)?;
     memory.keep();
@@ -256,9 +255,7 @@ where
     let required = used.checked_add(1).ok_or(Fault::Overflow)?;
     let capacity = memory.growth::<T, _>(used, required, usize::MAX)?;
     memory.charge(host, Resource::ParseWork, used)?;
-    let mut next = memory
-        .extend_storage(host, capacity, || request(capacity))
-        .await?;
+    let mut next = pin!(memory.extend_storage(host, capacity, || request(capacity))).await?;
     let src = buffer.as_ref().get(..used).ok_or(Fault::Capacity)?;
     let size = size_of_val(src);
     next.as_mut()
