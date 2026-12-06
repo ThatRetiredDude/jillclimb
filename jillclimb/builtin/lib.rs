@@ -12,6 +12,17 @@ use value::Value;
 
 pub use json_builtin::{JsonHost, JsonRecord};
 
+// Mutually exclusive operations use the storage of the active future.
+// A nested poll returns only unit, avoiding a separate CallStep temporary
+// for every arm on the native stack even in unoptimized builds.
+macro_rules! invoke {
+    ($family:ident, $handler:expr) => {{
+        let mut output = Err(Fault::InvalidState);
+        pin!(wrap(pin!($handler), Next::$family, &mut output)).await;
+        output
+    }};
+}
+
 /// Storage services used by built-ins, always supplied by the executing realm.
 pub trait BuiltinHost: JsonHost {}
 
@@ -72,49 +83,43 @@ where
     }
     if let Builtin::Array(method) = builtin {
         if array_callback::handles(method) {
-            return wrap(
-                pin!(array_callback::call(host, budget, heap, method, call)).await,
-                Next::Array,
+            return invoke!(
+                Array,
+                array_callback::call(host, budget, heap, method, call)
             );
         }
         if matches!(
             method,
             ArrayMethod::Keys | ArrayMethod::Values | ArrayMethod::Entries | ArrayMethod::Next
         ) {
-            return wrap(
-                pin!(array_iterator::begin(host, budget, heap, method, call)).await,
-                Next::ArrayIterator,
+            return invoke!(
+                ArrayIterator,
+                array_iterator::begin(host, budget, heap, method, call)
             );
         }
     }
     if let Builtin::Error(method) = builtin {
-        return wrap(
-            pin!(error_builtin::begin(host, budget, heap, method, call)).await,
-            Next::Error,
+        return invoke!(
+            Error,
+            error_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::String(method) = builtin {
-        return wrap(
-            pin!(string_call::begin(host, budget, heap, method, call)).await,
-            Next::String,
-        );
+        return invoke!(String, string_call::begin(host, budget, heap, method, call));
     }
     if let Builtin::Math(method) = builtin {
-        return wrap(
-            pin!(math_builtin::begin(host, budget, heap, method, call)).await,
-            Next::Math,
-        );
+        return invoke!(Math, math_builtin::begin(host, budget, heap, method, call));
     }
     if let Builtin::Object(method) = builtin {
-        return wrap(
-            pin!(object_builtin::begin(host, budget, heap, method, call)).await,
-            Next::Object,
+        return invoke!(
+            Object,
+            object_builtin::begin(host, budget, heap, method, call)
         );
     }
     if let Builtin::Reflect(method) = builtin {
-        return wrap(
-            pin!(reflect_builtin::call(host, budget, heap, method, call)).await,
-            Next::Reflect,
+        return invoke!(
+            Reflect,
+            reflect_builtin::call(host, budget, heap, method, call)
         );
     }
     let outcome = pin!(direct(host, budget, heap, builtin, call)).await?;
@@ -142,51 +147,47 @@ where
             Ok(value) => BuiltinStep::Return(value),
             Err(thrown) => BuiltinStep::Throw(thrown),
         })),
-        Next::Array(next) => wrap(
-            pin!(array_callback::resume(host, budget, heap, next, result)).await,
-            Next::Array,
+        Next::Array(next) => invoke!(
+            Array,
+            array_callback::resume(host, budget, heap, next, result)
         ),
-        Next::ArrayIterator(next) => wrap(
-            pin!(array_iterator::resume(host, budget, heap, next, result)).await,
-            Next::ArrayIterator,
+        Next::ArrayIterator(next) => invoke!(
+            ArrayIterator,
+            array_iterator::resume(host, budget, heap, next, result)
         ),
-        Next::Error(next) => wrap(
-            pin!(error_builtin::resume(
-                host, budget, heap, next, call, result
-            ))
-            .await,
-            Next::Error,
+        Next::Error(next) => invoke!(
+            Error,
+            error_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::String(next) => wrap(
-            pin!(string_call::resume(host, budget, heap, next, call, result)).await,
-            Next::String,
+        Next::String(next) => invoke!(
+            String,
+            string_call::resume(host, budget, heap, next, call, result)
         ),
-        Next::Math(next) => wrap(
-            pin!(math_builtin::resume(host, budget, heap, next, call, result)).await,
-            Next::Math,
+        Next::Math(next) => invoke!(
+            Math,
+            math_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::Object(next) => wrap(
-            pin!(object_builtin::resume(
-                host, budget, heap, next, call, result
-            ))
-            .await,
-            Next::Object,
+        Next::Object(next) => invoke!(
+            Object,
+            object_builtin::resume(host, budget, heap, next, call, result)
         ),
-        Next::Reflect(next) => wrap(
-            pin!(reflect_builtin::resume(host, budget, heap, next, result)).await,
-            Next::Reflect,
+        Next::Reflect(next) => invoke!(
+            Reflect,
+            reflect_builtin::resume(host, budget, heap, next, result)
         ),
     }
 }
 
-fn wrap<R, E>(
-    step: Result<CallStep<R>, Fault<E>>,
+async fn wrap<R, E>(
+    step: impl Future<Output = Result<CallStep<R>, Fault<E>>>,
     family: impl FnOnce(R) -> Next,
-) -> Result<CallStep<Resume>, Fault<E>>
-where
+    output: &mut Result<CallStep<Resume>, Fault<E>>,
+) where
     R: Copy,
 {
-    Ok(step?.map_resume(|next| Resume(family(next))))
+    *output = step
+        .await
+        .map(|step| step.map_resume(|next| Resume(family(next))));
 }
 
 fn check_call<H>(
