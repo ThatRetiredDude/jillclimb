@@ -1,0 +1,57 @@
+//! Immediately ready, fallible storage for tests of individual built-ins.
+#![forbid(unsafe_code)]
+
+use std::collections::TryReserveError;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use heap::{HeapHost, HeapSlot};
+use policy::Host;
+
+pub struct Local;
+
+impl Host for Local {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+impl HeapHost for Local {
+    type HeapSlots = Vec<HeapSlot>;
+    type StringUnits = Vec<u16>;
+
+    async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+        slots(count)
+    }
+
+    async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
+        slots(count)
+    }
+}
+
+fn slots<T>(count: usize) -> Result<Vec<T>, TryReserveError>
+where
+    T: Default,
+{
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(count)?;
+    buffer.resize_with(count, T::default);
+    Ok(buffer)
+}
+
+/// Poll an operation backed only by immediately ready test services.
+///
+/// # Panics
+///
+/// Panics if the future suspends.
+pub fn ready<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    let Poll::Ready(value) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("test host unexpectedly suspended");
+    };
+    value
+}
