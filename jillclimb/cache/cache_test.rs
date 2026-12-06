@@ -1,0 +1,369 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::TryReserveError;
+use std::convert::Infallible;
+use std::slice::Iter;
+
+use cache::import_with_budget;
+use host::{Local, run};
+use jillclimb::bytecode::{
+    BYTECODE_VERSION, Constant, ConstantId, Instruction, Layout, ModuleEntry, Register, Sections,
+    Target, Text,
+};
+use jillclimb::{
+    Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CompileOptions, ExecutionError,
+    Fault, Goal, Limit, Policy, Realm, Resource, Value, compile, export_cache, import_cache,
+};
+
+const RETURN: CacheRecord<'static> =
+    CacheRecord::Instruction(Instruction::Return { src: Register(0) });
+
+struct Tape<'a> {
+    records: Iter<'a, CacheRecord<'a>>,
+    reads: usize,
+}
+
+impl<'a> Tape<'a> {
+    fn new(records: &'a [CacheRecord<'a>]) -> Self {
+        Self {
+            records: records.iter(),
+            reads: 0,
+        }
+    }
+}
+
+impl CacheReader for Tape<'_> {
+    type Error = Infallible;
+
+    fn next_record(&mut self) -> Result<Option<CacheRecord<'_>>, Self::Error> {
+        self.reads += 1;
+        Ok(self.records.next().copied())
+    }
+}
+
+fn header(source: &str) -> CacheHeader {
+    CacheHeader {
+        version: BYTECODE_VERSION,
+        options: CompileOptions::default(),
+        layout: Layout {
+            registers: 1,
+            constants: 0,
+            instructions: 1,
+        },
+        sections: Sections::default(),
+        source_bytes: source.len(),
+    }
+}
+
+fn reject(source: &str, records: &[CacheRecord<'_>]) -> CacheError<TryReserveError, Infallible> {
+    let mut budget = Budget::new(&Policy::default());
+    let error = run(import_with_budget(
+        &Local,
+        &mut budget,
+        source,
+        CompileOptions::default(),
+        &mut Tape::new(records),
+    ))
+    .err()
+    .unwrap();
+    assert_eq!(budget.used(Resource::HostOperations), 0);
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    error
+}
+
+/// Compiled and imported functions retain source and literal pool data.
+/// Execution always uses the receiving realm's limits.
+#[test]
+fn isolated_reuse() {
+    let source = r"function read() { return '\ud800🚀'; } read()";
+    let options = CompileOptions::default();
+    let policy = Policy::default();
+    let temporary = source.to_owned();
+    let original = run(compile(&Local, &temporary, options, &policy)).unwrap();
+    drop(temporary);
+    let imported = run(import_cache(
+        &Local,
+        source,
+        options,
+        &policy,
+        &mut export_cache(&original),
+    ))
+    .unwrap();
+    assert!(imported.sections().functions > 0);
+    assert!(imported.sections().text_units > 0);
+    assert_eq!(original.source(), imported.source());
+    assert_eq!(original.verify_work(), imported.verify_work());
+    for program in [&original, &imported] {
+        let realm = Realm::new(&Local, &policy);
+        let Value::String(id) = run(realm.execute(program)).unwrap() else {
+            panic!("expected string");
+        };
+        realm
+            .with_string(id, |units| assert_eq!(units, [0xd800, 0xd83d, 0xde80]))
+            .unwrap();
+    }
+    drop(original);
+    for resource in [
+        Resource::Fuel,
+        Resource::SourceBytes,
+        Resource::BytecodeBytes,
+        Resource::VerifyWork,
+    ] {
+        let mut restricted = Policy::permissive();
+        restricted.set(resource, Limit::Finite(0));
+        let realm = Realm::new(&Local, &restricted);
+        assert!(matches!(
+            run(realm.execute(&imported)),
+            Err(ExecutionError::Fault(Fault::Exhausted(which))) if which == resource
+        ));
+    }
+}
+
+/// Source chunks are byte strings, so a codec may split even a single
+/// character. Empty input has no chunks and EOF is stable.
+#[test]
+fn source_chunks() {
+    for source in ["", "//💡α"] {
+        let h = header(source);
+        let mut records = vec![CacheRecord::Header(h)];
+        for byte in source.as_bytes().chunks(1) {
+            records.push(CacheRecord::Source(byte));
+        }
+        records.push(RETURN);
+        let mut tape = Tape::new(&records);
+        let program = run(import_cache(
+            &Local,
+            source,
+            h.options,
+            &Policy::default(),
+            &mut tape,
+        ))
+        .unwrap();
+        assert_eq!(tape.reads, records.len() + 1);
+        assert_eq!(program.source(), Some(source));
+        let mut export = export_cache(&program);
+        assert_eq!(export.next_record().unwrap(), Some(CacheRecord::Header(h)));
+        if !source.is_empty() {
+            assert_eq!(
+                export.next_record().unwrap(),
+                Some(CacheRecord::Source(source.as_bytes()))
+            );
+        }
+        assert_eq!(export.next_record().unwrap(), Some(RETURN));
+        assert_eq!(export.next_record().unwrap(), None);
+        assert_eq!(export.next_record().unwrap(), None);
+    }
+}
+
+/// Module requests are typed literal references. No host module, capability
+/// or linked environment crosses the cache boundary.
+#[test]
+fn module_records() {
+    let source = "import 'x'";
+    let mut h = header(source);
+    h.options.goal = Goal::Module;
+    h.sections.module_entries = 1;
+    h.sections.text_units = 1;
+    h.layout.constants = 1;
+    let records = [
+        CacheRecord::Header(h),
+        CacheRecord::Source(source.as_bytes()),
+        CacheRecord::Unit(120),
+        CacheRecord::Constant(Constant::String(Text { start: 0, len: 1 })),
+        CacheRecord::ModuleEntry(ModuleEntry::Request {
+            specifier: ConstantId(0),
+        }),
+        RETURN,
+    ];
+    let p = run(import_cache(
+        &Local,
+        source,
+        h.options,
+        &Policy::default(),
+        &mut Tape::new(&records),
+    ))
+    .unwrap();
+    let mut exported = export_cache(&p);
+    for expected in records {
+        assert_eq!(exported.next_record().unwrap(), Some(expected));
+    }
+    assert_eq!(exported.next_record().unwrap(), None);
+    let mut wrong = records;
+    wrong[4] = CacheRecord::ModuleEntry(ModuleEntry::Request {
+        specifier: ConstantId(1),
+    });
+    let result = run(import_cache(
+        &Local,
+        source,
+        h.options,
+        &Policy::default(),
+        &mut Tape::new(&wrong),
+    ));
+    assert!(matches!(result, Err(CacheError::Malformed)));
+}
+
+/// Callers must match the version, exact options and source bytes. Checking
+/// the source length alone would admit the same-size replacement below.
+#[test]
+fn compatibility() {
+    let h = header("1");
+    let mut changed = h;
+    changed.version ^= 1;
+    assert_eq!(
+        reject("1", &[CacheRecord::Header(changed)]),
+        CacheError::Version
+    );
+    changed = h;
+    changed.options.goal = Goal::Module;
+    assert_eq!(
+        reject("1", &[CacheRecord::Header(changed)]),
+        CacheError::Options
+    );
+    changed = h;
+    changed.options.strict = true;
+    assert_eq!(
+        reject("1", &[CacheRecord::Header(changed)]),
+        CacheError::Options
+    );
+    changed = h;
+    changed.source_bytes = usize::MAX;
+    assert_eq!(changed.import_bytes(), None);
+    assert_eq!(
+        reject("1", &[CacheRecord::Header(changed)]),
+        CacheError::Source
+    );
+    for source in [b"2".as_slice(), b"\xff", b"12"] {
+        assert_eq!(
+            reject(
+                "1",
+                &[CacheRecord::Header(h), CacheRecord::Source(source), RETURN]
+            ),
+            CacheError::Source
+        );
+    }
+}
+
+/// Internal evaluation goals are denied even if the caller and cache agree.
+#[test]
+fn eval_is_private() {
+    let mut h = header("");
+    h.options.goal = Goal::Eval;
+    let records = [CacheRecord::Header(h), RETURN];
+    assert_eq!(reject("", &records), CacheError::Options);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut tape = Tape::new(&records);
+        let result = run(import_cache(&Local, "", h.options, &policy, &mut tape));
+        assert_eq!(result.err(), Some(CacheError::Options));
+        assert_eq!(tape.reads, 0);
+    }
+}
+
+/// Missing, extra, misordered and nonprogressing records cannot construct
+/// a program. The verifier also checks unreachable instructions.
+#[test]
+fn malformed() {
+    let h = CacheRecord::Header(header("1"));
+    let source = CacheRecord::Source(b"1");
+    for records in [
+        &[][..],
+        &[source],
+        &[h],
+        &[h, RETURN],
+        &[h, source],
+        &[h, source, h],
+        &[h, CacheRecord::Source(b""), source, RETURN],
+        &[h, source, RETURN, RETURN],
+        &[h, source, CacheRecord::Unit(0), RETURN],
+    ] {
+        assert_eq!(reject("1", records), CacheError::Malformed);
+    }
+    let mut h = header("");
+    h.layout.instructions = 2;
+    for bad in [
+        Instruction::Jump {
+            target: Target(u32::MAX),
+        },
+        Instruction::Return { src: Register(1) },
+        Instruction::LoadConstant {
+            dst: Register(0),
+            constant: ConstantId(0),
+        },
+    ] {
+        assert_eq!(
+            reject(
+                "",
+                &[
+                    CacheRecord::Header(h),
+                    RETURN,
+                    CacheRecord::Instruction(bad)
+                ]
+            ),
+            CacheError::Malformed
+        );
+    }
+}
+
+/// Every declared requirement is checked before reading a body record.
+/// Both presets enforce zero and inclusive boundaries without double charging.
+#[test]
+fn quotas() {
+    let h = header("0");
+    let records = [CacheRecord::Header(h), CacheRecord::Source(b"0"), RETURN];
+    let bytes = h.layout.byte_len(h.source_bytes, h.sections).unwrap();
+    let minimum = h.layout.minimum_work(h.sections, h.options.goal).unwrap();
+    assert_eq!(h.import_bytes(), Some(38 + bytes));
+    let reference = run(import_cache(
+        &Local,
+        "0",
+        h.options,
+        &Policy::default(),
+        &mut Tape::new(&records),
+    ))
+    .unwrap();
+    for base in [Policy::default(), Policy::permissive()] {
+        for (resource, amount) in [
+            (Resource::SourceBytes, 1),
+            (Resource::ImportBytes, 38 + bytes),
+            (Resource::VerifyWork, 2 + reference.verify_work()),
+            (Resource::BytecodeBytes, bytes),
+            (Resource::MemoryBytes, bytes),
+            (Resource::HostOperations, 1),
+        ] {
+            for limit in [0, amount - 1, amount] {
+                let mut policy = base.clone();
+                policy.set(resource, Limit::Finite(limit));
+                let mut budget = Budget::new(&policy);
+                let mut tape = Tape::new(&records);
+                let result = run(import_with_budget(
+                    &Local,
+                    &mut budget,
+                    "0",
+                    h.options,
+                    &mut tape,
+                ));
+                if limit == amount {
+                    let program = result.unwrap();
+                    assert_eq!(budget.used(Resource::VerifyWork), 2 + program.verify_work());
+                    assert_eq!(budget.used(Resource::ImportBytes), 38 + bytes);
+                    assert_eq!(budget.used(Resource::BytecodeBytes), bytes);
+                    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+                    drop(program);
+                    budget
+                        .release::<Infallible>(Resource::MemoryBytes, bytes)
+                        .unwrap();
+                } else {
+                    assert_eq!(
+                        result.err(),
+                        Some(CacheError::Fault(Fault::Exhausted(resource)))
+                    );
+                    if resource != Resource::VerifyWork || limit < 2 + minimum {
+                        assert!(tape.reads <= 1);
+                    }
+                }
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            }
+        }
+    }
+}

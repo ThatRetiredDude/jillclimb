@@ -36,6 +36,13 @@
   source, compilation options, script or module goal and bytecode version.
   Structural verification cannot prove that instructions implement a source.
   The embedder must control cache provenance.
+- Stream caches through typed `CacheReader` records and require exact end
+  of input. Preflight section sizes and quotas before decoding the body.
+  Charge `ImportBytes` for 38 header bytes and the packed program size,
+  independent of the codec. Charge `VerifyWork` for the header, source
+  bytes and structural verification. The embedder bounds its own transport,
+  decompression and codec work. Bump `BYTECODE_VERSION` on incompatible
+  changes to records or instruction semantics.
 - Verify every instruction in its function region, including unreachable code.
   Keep private cursor slots disjoint from public registers and call windows.
   Derive lexical depths on reachable paths with temporary, metered

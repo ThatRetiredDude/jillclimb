@@ -36,6 +36,13 @@ impl Layout {
     pub fn byte_len(self, source_bytes: usize, sections: Sections) -> Option<usize> {
         Some(Image::new(source_bytes, self, sections)?.bytes)
     }
+
+    /// Invalid section counts cannot describe an executable program.
+    /// Successful preflight still requires verification of the payload.
+    pub fn minimum_work(self, sections: Sections, goal: Goal) -> Option<usize> {
+        let image = Image::new(0, self, sections)?;
+        image.valid_for(goal).then_some(image.work)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
