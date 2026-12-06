@@ -1,0 +1,113 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use heap::{Heap, ObjectKind};
+use heap_test_host::{Local, ready};
+use policy::{Budget, Fault, Policy};
+use property::{Descriptor, Partial};
+use value::{ObjectId, PropertyKey, Value};
+
+fn take(heap: &mut Heap<Local>, budget: &mut Budget, id: ObjectId) -> Vec<PropertyKey> {
+    let mut keys = heap.own_keys(&Local, budget, id).unwrap();
+    let mut result = Vec::new();
+    while let Some(key) = keys.next(&Local, budget, heap).unwrap() {
+        result.push(key);
+    }
+    result
+}
+
+/// Array indices precede string and symbol names. Deleting and
+/// recreating a property changes its chronological position.
+#[test]
+fn mixed_order() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(heap.reserve(&Local, &mut budget, 30, 100)).unwrap();
+    let obj = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let [large, last, zero, padded, one, zed] = ["4294967295", "4294967294", "0", "02", "1", "z"]
+        .map(|name| PropertyKey::String(heap.intern_str(&Local, &mut budget, name).unwrap()));
+    let [left, right] =
+        [0, 1].map(|_| PropertyKey::Symbol(heap.create_symbol(&Local, &mut budget, None).unwrap()));
+    for key in [left, large, last, zero, right, padded, one, zed] {
+        assert!(
+            heap.define(
+                &Local,
+                &mut budget,
+                obj,
+                key,
+                Descriptor::data(Value::Null).into()
+            )
+            .unwrap()
+        );
+    }
+    assert_eq!(
+        take(&mut heap, &mut budget, obj),
+        [zero, one, last, large, padded, zed, left, right]
+    );
+    for key in [large, left] {
+        assert!(heap.delete(&Local, &mut budget, obj, key).unwrap());
+        assert!(
+            heap.define(&Local, &mut budget, obj, key, Partial::value(Value::Null))
+                .unwrap()
+        );
+    }
+    assert_eq!(
+        take(&mut heap, &mut budget, obj),
+        [zero, one, last, padded, zed, large, right, left]
+    );
+}
+
+/// Array and String virtual length is the earliest non-index string key.
+/// Missing virtual key spellings require explicit, retryable capacity.
+#[test]
+fn virtual_names() {
+    let mut heap = Heap::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(heap.reserve(&Local, &mut budget, 4, 11)).unwrap();
+    let text = heap.intern_str(&Local, &mut budget, "abcdefghijk").unwrap();
+    let obj = heap
+        .create_object(&Local, &mut budget, ObjectKind::String(text), None)
+        .unwrap();
+    let mut cursor = heap.own_keys(&Local, &mut budget, obj).unwrap();
+    for i in 0..10 {
+        let expected = PropertyKey::String(heap.intern_index(&Local, &mut budget, i).unwrap());
+        assert_eq!(
+            cursor.next(&Local, &mut budget, &mut heap),
+            Ok(Some(expected))
+        );
+    }
+    assert_eq!(
+        cursor.next(&Local, &mut budget, &mut heap),
+        Err(Fault::Capacity)
+    );
+    ready(heap.reserve(&Local, &mut budget, 12, 40)).unwrap();
+    let ten = PropertyKey::String(heap.intern_index(&Local, &mut budget, 10).unwrap());
+    assert_eq!(cursor.next(&Local, &mut budget, &mut heap), Ok(Some(ten)));
+    let length = PropertyKey::String(heap.intern_str(&Local, &mut budget, "length").unwrap());
+    assert_eq!(
+        cursor.next(&Local, &mut budget, &mut heap),
+        Ok(Some(length))
+    );
+    assert_eq!(cursor.next(&Local, &mut budget, &mut heap), Ok(None));
+    let array = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Array {
+                length: 11,
+                writable: true,
+            },
+            None,
+        )
+        .unwrap();
+    let name = PropertyKey::String(text);
+    for key in [name, ten] {
+        assert!(
+            heap.define(&Local, &mut budget, array, key, Partial::default())
+                .unwrap()
+        );
+    }
+    assert_eq!(take(&mut heap, &mut budget, array), [ten, length, name]);
+}

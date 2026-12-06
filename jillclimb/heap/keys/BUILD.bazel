@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "keys_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/heap",
+        "//jillclimb/heap_test_host",
+        "//jillclimb/policy",
+        "//jillclimb/property",
+        "//jillclimb/value",
+    ],
+)

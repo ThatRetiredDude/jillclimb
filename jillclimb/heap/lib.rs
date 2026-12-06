@@ -590,6 +590,35 @@ impl<H: HeapHost> Heap<H> {
             .map(|p| p.descriptor))
     }
 
+    /// Create an ordered cursor. Collect its keys before mutating the
+    /// object or running guest code that could change its properties.
+    pub fn own_keys(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        id: ObjectId,
+    ) -> Result<OwnKeys, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let object = self.object(id)?;
+        let virtual_length = matches!(
+            object.kind,
+            ObjectKind::Array { .. } | ObjectKind::String(_)
+        );
+        let units = if let ObjectKind::String(text) = object.kind {
+            encode(self.string(text)?.len())?
+        } else {
+            0
+        };
+        Ok(OwnKeys {
+            id,
+            head: object.last,
+            after: None,
+            virtual_length,
+            unit: 0,
+            units,
+        })
+    }
+
     fn locate(
         &self,
         host: &H,
@@ -1250,6 +1279,95 @@ impl<H: HeapHost> Default for Heap<H> {
 /// Opaque typed storage for one heap record.
 #[derive(Clone, Copy, Default)]
 pub struct HeapSlot(Entry);
+
+/// Cursor over own keys in ECMAScript order. The cursor contains no
+/// borrowed data or hidden storage and only applies to its original heap.
+#[derive(Clone, Copy)]
+pub struct OwnKeys {
+    id: ObjectId,
+    head: Option<u32>,
+    after: Option<Rank>,
+    virtual_length: bool,
+    unit: u32,
+    units: u32,
+}
+
+impl OwnKeys {
+    /// A virtual key that is not interned needs one spare slot and at
+    /// most ten UTF-16 units. On failure the cursor does not advance.
+    pub fn next<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Option<PropertyKey>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        if self.unit < self.units {
+            let next = self.unit.checked_add(1).ok_or(Fault::Overflow)?;
+            let id = if let Some(id) = heap.find_index(host, budget, self.unit)? {
+                id
+            } else {
+                heap.intern_index(host, budget, self.unit)?
+            };
+            self.unit = next;
+            return Ok(Some(PropertyKey::String(id)));
+        }
+        let mut best: Option<(Rank, PropertyKey)> = None;
+        let mut next = self.head;
+        while let Some(index) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let Entry::Property(p) = heap.slot(index)? else {
+                return Err(Fault::InvalidState);
+            };
+            next = p.previous_for(self.id, index)?;
+            if p.descriptor.is_none() {
+                continue;
+            }
+            let rank = match p.key {
+                PropertyKey::String(name) => {
+                    if let Some(n) = array_index(heap.string(name)?) {
+                        Rank::Index(n)
+                    } else {
+                        Rank::Name(index)
+                    }
+                }
+                PropertyKey::Symbol(_) => Rank::Symbol(index),
+            };
+            if self.after.is_none_or(|after| rank > after)
+                && best.is_none_or(|(candidate, _)| rank < candidate)
+            {
+                best = Some((rank, p.key));
+            }
+        }
+        // Array and String length was created before any user property.
+        if self.virtual_length && !matches!(best, Some((Rank::Index(_), _))) {
+            let id = if let Some(id) = heap.find(host, budget, LENGTH)? {
+                id
+            } else {
+                heap.intern(host, budget, LENGTH)?
+            };
+            self.virtual_length = false;
+            return Ok(Some(PropertyKey::String(id)));
+        }
+        if let Some((rank, key)) = best {
+            self.after = Some(rank);
+            Ok(Some(key))
+        } else {
+            self.head = None;
+            Ok(None)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Rank {
+    Index(u32),
+    Name(u32),
+    Symbol(u32),
+}
 
 /// A view limited to published strings. Lone surrogates round-trip unchanged.
 #[derive(Clone, Copy)]
