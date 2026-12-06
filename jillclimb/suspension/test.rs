@@ -702,3 +702,58 @@ fn variable_snapshot_windows() {
     }
     assert_eq!(host.state.live.get(), 0);
 }
+
+/// Refusal, cancellation or a dropped future during verification of the
+/// second site must release the first window and both frame reservations.
+#[test]
+fn suspended_site_verification_is_transactional() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (data, checkpoint) = two_frames(&policy);
+        for failure in [
+            Failure::Refuse,
+            Failure::Short,
+            Failure::Long,
+            Failure::Cancel,
+            Failure::Drop,
+        ] {
+            let host = Storage::default();
+            host.failure.set(Some((3, failure)));
+            let mut tape = data.clone();
+            let (mut input, mut budget) =
+                Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+            injected(&host, failure, async {
+                let result = Suspensions::read_linked_snapshot(
+                    &host,
+                    &mut budget,
+                    &mut input,
+                    async |meter, input, owner, _| {
+                        if owner == SECOND {
+                            let _scratch =
+                                pin!(meter.storage(&host, 1, || host.registers(1))).await?;
+                        }
+                        input.u32()
+                    },
+                    |_, prefix, saved| {
+                        assert_eq!(saved.owner, FIRST);
+                        assert!(prefix.is_empty());
+                        Ok(())
+                    },
+                )
+                .await;
+                match result {
+                    Err(SnapshotError::Fault(error)) => Err(error),
+                    Err(error) => panic!("unexpected snapshot error {error}"),
+                    Ok(table) => Ok(table),
+                }
+            });
+            assert_eq!(host.state.live.get(), 0);
+            for resource in [
+                Resource::Frames,
+                Resource::HostOperations,
+                Resource::MemoryBytes,
+            ] {
+                assert_eq!(budget.used(resource), 0);
+            }
+        }
+    }
+}

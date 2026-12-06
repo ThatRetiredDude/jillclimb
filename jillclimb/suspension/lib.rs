@@ -393,6 +393,38 @@ where
     where
         R: Reader,
     {
+        pin!(Self::read_linked_snapshot(
+            host,
+            budget,
+            input,
+            async |_, input, owner, registers| context(input, owner, registers),
+            |input, _, saved| validate(input, saved),
+        ))
+        .await
+    }
+
+    /// A realm can verify each continuation with temporary host storage
+    /// before reserving its window. Links to other frames are checked against
+    /// the already validated prefix while both reservations are still armed.
+    pub async fn read_linked_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        context: impl AsyncFn(
+            &mut Budget,
+            &mut Decoder<'_, H, R>,
+            ObjectId,
+            usize,
+        ) -> Result<C, SnapshotError<H::Error, R::Error>>,
+        validate: impl Fn(
+            &mut Decoder<'_, H, R>,
+            &Self,
+            &Saved<'_, C>,
+        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
         let capacity = input.size()?;
         let len = input.size()?;
         if capacity < len
@@ -425,10 +457,14 @@ where
             memory.check(host)?;
             slot.0 = None;
         }
+        let mut staged = Self {
+            slots: Some(slots),
+            capacity,
+            len: 0,
+        };
         for index in 0..len {
             let owner = ObjectId::new(input.u32()?);
-            let earlier = slots.as_ref().get(..index).ok_or(Fault::Capacity)?;
-            for slot in earlier {
+            for slot in staged.live().ok_or(Fault::Capacity)? {
                 input.work(1)?;
                 if slot.0.as_ref().ok_or(Fault::InvalidState)?.owner == owner {
                     return Err(SnapshotError::Invalid);
@@ -436,7 +472,7 @@ where
             }
             let arguments = input.size()?;
             let registers = input.size()?;
-            let context = context(input, owner, registers)?;
+            let context = pin!(context(&mut memory, input, owner, registers)).await?;
             let total = arguments
                 .checked_add(registers)
                 .ok_or(SnapshotError::Invalid)?;
@@ -461,6 +497,7 @@ where
                 .ok_or(Fault::InvalidState)?;
             validate(
                 input,
+                &staged,
                 &Saved {
                     owner,
                     context,
@@ -468,7 +505,7 @@ where
                     registers: regs,
                 },
             )?;
-            let table = slots.as_mut();
+            let table = staged.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
             if table.len() != capacity {
                 return Err(Fault::Capacity.into());
             }
@@ -481,15 +518,12 @@ where
                 total,
                 values,
             });
+            staged.len = index.checked_add(1).ok_or(Fault::Overflow)?;
         }
         memory.check(host)?;
         memory.keep();
         frames.keep();
-        Ok(Self {
-            slots: Some(slots),
-            capacity,
-            len,
-        })
+        Ok(staged)
     }
 }
 
