@@ -959,6 +959,175 @@ fn restored_date_formatter() {
     }
 }
 
+/// Number formatter locale keywords must agree with the system in use.
+/// Cached functions can point only to their own formatter.
+#[test]
+fn number_formatter_links() {
+    use number_style::Options;
+    use numbering_system::System;
+
+    let object = |kind| Record::Object {
+        kind,
+        prototype: None,
+        extensible: true,
+    };
+    let image = |text: &str, system, bound, target, valid| {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        check_image(
+            &[
+                Record::String {
+                    end: units.len().try_into().unwrap(),
+                },
+                object(ObjectKind::NumberFormat {
+                    locale: StringId::new(0),
+                    options: Options {
+                        system,
+                        ..Options::default()
+                    },
+                    bound,
+                }),
+                object(ObjectKind::FormatFunction(ObjectId::new(target))),
+            ],
+            &units,
+            valid,
+        );
+    };
+    let bound = Some(ObjectId::new(2));
+    for name in numbering_system::available() {
+        let name: Vec<_> = name.encode_utf16().collect();
+        let system = System::parse(&name).unwrap();
+        image(system.locale(), system, bound, 1, true);
+        image("en", system, bound, 1, true);
+    }
+    for bad in [
+        "en-u-nu-arab",
+        "en-u-nu-LATN",
+        "EN",
+        "en-US",
+        "en-u-nu-latn-x-a",
+    ] {
+        image(bad, System::Latn, bound, 1, false);
+    }
+    image("en", System::Latn, None, 1, false);
+    image("en", System::Latn, Some(ObjectId::new(1)), 1, false);
+    image("en", System::Latn, bound, 2, false);
+}
+
+/// Each option variant round-trips through stable fields. Reject malformed
+/// payloads even when no quotas are active and release all staged storage.
+#[test]
+fn restored_number_options() {
+    use number_style::{
+        CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, Options,
+        Precision, Range, RoundingMode, Sign, Style, TrailingZero, UnitDisplay,
+    };
+    use number_unit::{Currency, Unit};
+
+    let currency = Style::Currency {
+        code: Currency::parse(&b"EUR".map(u16::from)).unwrap(),
+        display: CurrencyDisplay::NarrowSymbol,
+        sign: CurrencySign::Accounting,
+    };
+    let unit = Style::Unit {
+        unit: Unit::parse(&b"mile-scandinavian-per-mile-scandinavian".map(u16::from)).unwrap(),
+        display: UnitDisplay::Long,
+    };
+    let significant = Range { min: 1, max: 21 };
+    let fraction = Range { min: 100, max: 100 };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        for (style, precision, increment) in [
+            (Style::Decimal, Precision::Fraction(fraction), 5000),
+            (Style::Percent, Precision::Significant(significant), 1),
+            (
+                currency,
+                Precision::More {
+                    fraction,
+                    significant,
+                },
+                1,
+            ),
+            (
+                unit,
+                Precision::Less {
+                    fraction,
+                    significant,
+                },
+                1,
+            ),
+        ] {
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            finish(heap.reserve(&host, &mut budget, 2, 2)).unwrap();
+            let locale = heap.intern_str(&host, &mut budget, "en").unwrap();
+            let options = Options {
+                style,
+                notation: Notation::Compact(CompactDisplay::Long),
+                digits: DigitOptions::new(21, precision, increment).unwrap(),
+                mode: RoundingMode::HalfEven,
+                sign: Sign::Negative,
+                grouping: Grouping::Off,
+                trailing: TrailingZero::StripIfInteger,
+                ..Options::default()
+            };
+            let kind = ObjectKind::NumberFormat {
+                locale,
+                options,
+                bound: None,
+            };
+            let object = heap.create_object(&host, &mut budget, kind, None).unwrap();
+            let (saved, checkpoint) = Packet::capture(&host, &budget, &heap);
+            drop(heap);
+
+            let mut data = saved.clone();
+            let (mut input, mut resumed) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            let heap = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+            input.finish().unwrap();
+            assert_eq!(heap.kind(object).unwrap(), kind);
+            assert_eq!(Packet::capture(&host, &resumed, &heap).0.0, saved.0);
+            drop(heap);
+
+            let start = saved.0.iter().position(|a| *a == Atom::U8(26)).unwrap();
+            let reject = |mut data: Packet| {
+                let (mut input, mut staging) =
+                    Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+                assert!(matches!(
+                    finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+                    Err(SnapshotError::Invalid
+                        | SnapshotError::Version
+                        | SnapshotError::Incomplete)
+                ));
+                assert_eq!(staging.used(Resource::MemoryBytes), 0);
+                assert_eq!(host.live.get(), 0);
+            };
+            for i in start + 1..saved.0.len() {
+                let mut truncated = saved.clone();
+                truncated.0.truncate(i);
+                reject(truncated);
+                let mut invalid = saved.clone();
+                invalid.0[i] = match saved.0[i] {
+                    Atom::U8(_) => Atom::U8(u8::MAX),
+                    Atom::U16(_) => Atom::U16(u16::MAX),
+                    _ => Atom::U32(u32::MAX),
+                };
+                reject(invalid);
+            }
+            for (i, field) in saved.0.iter().enumerate().skip(start) {
+                let replacement = match field {
+                    Atom::U8(b'l') => Atom::U8(b'L'),
+                    Atom::U8(b'E') => Atom::U8(b'e'),
+                    Atom::U16(1) => Atom::U16(2), // requires fixed fraction precision
+                    _ => continue,
+                };
+                let mut noncanonical = saved.clone();
+                noncanonical.0[i] = replacement;
+                reject(noncanonical);
+            }
+        }
+    }
+}
+
 /// A Locale retains a canonical string handle. Reject wrong slot kinds,
 /// malformed and noncanonical spelling, and interrupted validation.
 #[test]

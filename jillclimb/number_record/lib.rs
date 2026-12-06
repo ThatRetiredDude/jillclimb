@@ -1,0 +1,281 @@
+//! Logical snapshot fields of a resolved number formatter.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use number_style::{
+    CompactDisplay, CurrencyDisplay, CurrencySign, DigitOptions, Grouping, Notation, Options,
+    Precision, Range, RoundingMode, Sign, Style, TrailingZero, UnitDisplay,
+};
+use number_unit::{Currency, UNIT_WIDTH, Unit};
+use numbering_system::System;
+use policy::Host;
+use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+
+// Stable tags have no dependency on Rust enum layouts. Identifiers are
+// encoded by name so adding a currency, unit or digit block cannot change
+// the interpretation of an existing snapshot.
+macro_rules! tags {
+    ($ty:ident, $($tag:literal => $variant:ident $(($payload:path))?),+ $(,)?) => {
+        impl Tagged for $ty {
+            fn tag(self) -> u8 {
+                match self { $(Self::$variant $(($payload))? => $tag,)+ }
+            }
+
+            fn decode(tag: u8) -> Option<Self> {
+                match tag {
+                    $($tag => Some(Self::$variant $(($payload))?),)+
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+const VERSION: u8 = 1;
+
+trait Tagged: Sized {
+    fn tag(self) -> u8;
+    fn decode(tag: u8) -> Option<Self>;
+}
+
+tags!(CurrencyDisplay, 0 => Symbol, 1 => NarrowSymbol, 2 => Code, 3 => Name);
+tags!(CurrencySign, 0 => Standard, 1 => Accounting);
+tags!(UnitDisplay, 0 => Short, 1 => Narrow, 2 => Long);
+tags!(
+    Notation,
+    0 => Standard,
+    1 => Scientific,
+    2 => Engineering,
+    3 => Compact(CompactDisplay::Short),
+    4 => Compact(CompactDisplay::Long),
+);
+tags!(Grouping, 0 => Auto, 1 => Always, 2 => Min2, 3 => Off);
+tags!(Sign, 0 => Auto, 1 => Never, 2 => Always, 3 => ExceptZero, 4 => Negative);
+tags!(
+    RoundingMode,
+    0 => Ceil,
+    1 => Floor,
+    2 => Expand,
+    3 => Trunc,
+    4 => HalfCeil,
+    5 => HalfFloor,
+    6 => HalfExpand,
+    7 => HalfTrunc,
+    8 => HalfEven,
+);
+tags!(TrailingZero, 0 => Auto, 1 => StripIfInteger);
+
+/// A locale can retain the numbering system extension only when the
+/// formatter uses that same system.
+pub fn valid_locale(units: &[u16], options: Options) -> bool {
+    units == b"en".map(u16::from)
+        || options
+            .system
+            .locale()
+            .encode_utf16()
+            .eq(units.iter().copied())
+}
+
+/// Encode options without exposing private IDs or representation bytes.
+pub fn write<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    options: Options,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    out.u8(VERSION)?;
+    write_name(out, options.system.name())?;
+    match options.style {
+        Style::Decimal => out.u8(0)?,
+        Style::Percent => out.u8(1)?,
+        Style::Currency {
+            code,
+            display,
+            sign,
+        } => {
+            out.u8(2)?;
+            write_name(out, code.code().ok_or(SnapshotError::Invalid)?)?;
+            out.u8(display.tag())?;
+            out.u8(sign.tag())?;
+        }
+        Style::Unit { unit, display } => {
+            out.u8(3)?;
+            let mut name = [0; UNIT_WIDTH];
+            write_name(
+                out,
+                unit.identifier(&mut name).ok_or(SnapshotError::Invalid)?,
+            )?;
+            out.u8(display.tag())?;
+        }
+    }
+    out.u8(options.notation.tag())?;
+    out.u8(options.grouping.tag())?;
+    out.u8(options.sign.tag())?;
+    out.u8(options.mode.tag())?;
+    out.u8(options.trailing.tag())?;
+    out.u8(options.digits.integer())?;
+    out.u16(options.digits.increment())?;
+    let (tag, first, second) = match options.digits.precision() {
+        Precision::Fraction(r) => (0, r, None),
+        Precision::Significant(r) => (1, r, None),
+        Precision::More {
+            fraction,
+            significant,
+        } => (2, fraction, Some(significant)),
+        Precision::Less {
+            fraction,
+            significant,
+        } => (3, fraction, Some(significant)),
+    };
+    out.u8(tag)?;
+    out.u8(first.min)?;
+    out.u8(first.max)?;
+    if let Some(range) = second {
+        out.u8(range.min)?;
+        out.u8(range.max)?;
+    }
+    Ok(())
+}
+
+/// Import only accepted canonical spellings and valid option combinations.
+/// The heap also verifies the resolved locale and any bound function link.
+pub fn read<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<Options, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    if input.u8()? != VERSION {
+        return Err(SnapshotError::Version);
+    }
+    let mut buffer = [0; 8];
+    let name = read_name(input, &mut buffer)?;
+    let system = System::parse(name).ok_or(SnapshotError::Invalid)?;
+    if !system.name().encode_utf16().eq(name.iter().copied()) {
+        return Err(SnapshotError::Invalid);
+    }
+    let style = match input.u8()? {
+        0 => Style::Decimal,
+        1 => Style::Percent,
+        2 => {
+            let mut buffer = [0; 3];
+            let name = read_name(input, &mut buffer)?;
+            let code = Currency::parse(name).ok_or(SnapshotError::Invalid)?;
+            if !code
+                .code()
+                .ok_or(SnapshotError::Invalid)?
+                .encode_utf16()
+                .eq(name.iter().copied())
+            {
+                return Err(SnapshotError::Invalid);
+            }
+            Style::Currency {
+                code,
+                display: read_tag(input)?,
+                sign: read_tag(input)?,
+            }
+        }
+        3 => {
+            let mut buffer = [0; UNIT_WIDTH];
+            let name = read_name(input, &mut buffer)?;
+            let unit = Unit::parse(name).ok_or(SnapshotError::Invalid)?;
+            Style::Unit {
+                unit,
+                display: read_tag(input)?,
+            }
+        }
+        _ => return Err(SnapshotError::Invalid),
+    };
+    let notation = read_tag(input)?;
+    let grouping = read_tag(input)?;
+    let sign = read_tag(input)?;
+    let mode = read_tag(input)?;
+    let trailing = read_tag(input)?;
+    let integer = input.u8()?;
+    let increment = input.u16()?;
+    let precision = match input.u8()? {
+        0 => Precision::Fraction(read_range(input)?),
+        1 => Precision::Significant(read_range(input)?),
+        2 => Precision::More {
+            fraction: read_range(input)?,
+            significant: read_range(input)?,
+        },
+        3 => Precision::Less {
+            fraction: read_range(input)?,
+            significant: read_range(input)?,
+        },
+        _ => return Err(SnapshotError::Invalid),
+    };
+    let digits =
+        DigitOptions::new(integer, precision, increment).map_err(|_| SnapshotError::Invalid)?;
+    Ok(Options {
+        system,
+        style,
+        notation,
+        grouping,
+        sign,
+        mode,
+        trailing,
+        digits,
+    })
+}
+
+fn write_name<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    name: &str,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    out.u8(u8::try_from(name.len()).map_err(|_| SnapshotError::Invalid)?)?;
+    for byte in name.bytes() {
+        out.u8(byte)?;
+    }
+    Ok(())
+}
+
+fn read_name<'a, H, R>(
+    input: &mut Decoder<'_, H, R>,
+    dest: &'a mut [u16],
+) -> Result<&'a [u16], SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let len = usize::from(input.u8()?);
+    let name = dest.get_mut(..len).ok_or(SnapshotError::Invalid)?;
+    for unit in name.iter_mut() {
+        let byte = input.u8()?;
+        if !byte.is_ascii() {
+            return Err(SnapshotError::Invalid);
+        }
+        *unit = u16::from(byte);
+    }
+    Ok(name)
+}
+
+fn read_tag<T, H, R>(input: &mut Decoder<'_, H, R>) -> Result<T, SnapshotError<H::Error, R::Error>>
+where
+    T: Tagged,
+    H: Host,
+    R: Reader,
+{
+    T::decode(input.u8()?).ok_or(SnapshotError::Invalid)
+}
+
+fn read_range<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<Range, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    Ok(Range {
+        min: input.u8()?,
+        max: input.u8()?,
+    })
+}

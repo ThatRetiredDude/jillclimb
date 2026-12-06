@@ -2412,6 +2412,16 @@ impl<H: HeapHost> Heap<H> {
                 self.check_bound(index, bound)?;
             }
             ObjectKind::FormatFunction(formatter) => self.check_formatter(index, formatter)?,
+            ObjectKind::NumberFormat {
+                locale,
+                options,
+                bound,
+            } => {
+                if !number_record::valid_locale(self.string(locale)?, options) {
+                    return Err(SnapshotError::Invalid);
+                }
+                self.check_bound(index, bound)?;
+            }
             ObjectKind::Symbol(id) => {
                 self.symbol(id)?;
             }
@@ -2504,8 +2514,7 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Generator(_)
             | ObjectKind::Arguments { .. }
             | ObjectKind::Collection(_)
-            | ObjectKind::CollectionIterator(_)
-            | ObjectKind::NumberFormat { .. } => {
+            | ObjectKind::CollectionIterator(_) => {
                 return Err(SnapshotError::Invalid);
             }
         }
