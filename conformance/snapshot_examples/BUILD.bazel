@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "round_trip",
+    src = "round_trip.rs",
+    deps = [
+        "//conformance/host",
+        "//jillclimb",
+    ],
+)

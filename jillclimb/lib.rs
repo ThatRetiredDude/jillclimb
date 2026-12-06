@@ -7,7 +7,6 @@ use core::fmt;
 use core::pin::pin;
 
 use parser::ParseError;
-use policy::Budget;
 
 pub use bootstrap::Pristine;
 pub use builtin::{JsonHost, JsonRecord};
@@ -20,8 +19,11 @@ pub use heap::{HeapHost, HeapSlot};
 pub use jobs::{JobHost, JobSlot};
 pub use lower::{LowerFrame, LowerHost};
 pub use parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Tree};
-pub use policy::{Capability, Fault, Host, Limit, Policy, Resource};
+pub use policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
 pub use programs::{ProgramHost, ProgramSlot};
+pub use snapshot::{
+    Atom, Checkpoint, Reader as SnapshotReader, SnapshotError, Writer as SnapshotWriter,
+};
 pub use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 pub use vm::{ExecutionError, Lock, Realm, Runtime};
 pub use vm_call::Activation;

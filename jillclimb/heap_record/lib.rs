@@ -84,6 +84,10 @@ impl Record {
                     out.flag(d.enumerable)?;
                     match d.kind {
                         Kind::Data { value, writable } => {
+                            // TODO(anp) Remove when the realm restores BigInt storage.
+                            if matches!(value, Value::BigInt(_)) {
+                                return Err(Fault::Unsupported.into());
+                            }
                             out.u8(0)?;
                             out.flag(writable)?;
                             out.value(value)?;
@@ -246,6 +250,14 @@ where
                 ArrayIteration::Entry => 2,
             })
         }
+        ObjectKind::Promise(promise) => {
+            out.u8(14)?;
+            promise.write_snapshot(out)
+        }
+        ObjectKind::PromiseFunction(function) => {
+            out.u8(15)?;
+            function.write_snapshot(out)
+        }
         ObjectKind::Segmenter {
             granularity,
             locale,
@@ -267,12 +279,9 @@ where
         ObjectKind::RawJson => out.u8(21),
         // TODO(anp) Add these brands when the corresponding store or
         // internal-slot validator is available.
-        ObjectKind::Function { .. }
-        | ObjectKind::BigInt(_)
-        | ObjectKind::RegExp { .. }
-        | ObjectKind::Arguments { .. }
-        | ObjectKind::Promise(_)
-        | ObjectKind::PromiseFunction(_) => Err(Fault::Unsupported.into()),
+        ObjectKind::Function { .. } | ObjectKind::BigInt(_) | ObjectKind::Arguments { .. } | ObjectKind::RegExp { .. } => {
+            Err(Fault::Unsupported.into())
+        }
     }
 }
 
@@ -321,6 +330,8 @@ where
             };
             ObjectKind::ArrayIterator { array, index, kind }
         }
+        14 => ObjectKind::Promise(jobs::Promise::read_snapshot(input)?),
+        15 => ObjectKind::PromiseFunction(jobs::Function::read_snapshot(input)?),
         18 => ObjectKind::Segmenter {
             granularity: StringId::new(input.u32()?),
             locale: StringId::new(input.u32()?),

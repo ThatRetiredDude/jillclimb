@@ -95,7 +95,16 @@
 - Support snapshots only between top-level evaluations. Preserve all guest
   state, including heap identity, closures, modules, pending jobs and remaining
   budgets. Let embedders choose the format. Validate restored state and
-  explicitly rebind host capabilities.
+  explicitly rebind host capabilities. Hold the same exclusive lease for
+  export as for execution. Restore into a fresh instance. Authenticate or
+  protect the checkpoint separately from the guest stream, restrict each
+  saved limit with the embedder's current ceiling, retain cumulative usage
+  and charge live resources for the reconstructed state. A checkpoint
+  cannot prevent rollback on its own. The host controls which checkpoints
+  are authorized and must bound external codec work and encoded bytes.
+  Meter logical snapshot field widths and validation work independently of
+  the chosen format. Discard partial output from failed exports. Bump the
+  snapshot schema version when changing field order or interpretation.
 
 ## Testing
 

@@ -18,6 +18,7 @@ interpreter_library(
         "//jillclimb/parser",
         "//jillclimb/policy",
         "//jillclimb/programs",
+        "//jillclimb/snapshot",
         "//jillclimb/value",
         "//jillclimb/vm",
         "//jillclimb/vm_call",

@@ -1208,11 +1208,26 @@ impl<H: HeapHost> Heap<H> {
         Ok(())
     }
 
-    /// Stage both allocations until the final heap reference check succeeds.
-    pub async fn read_snapshot<R>(
+    /// A standalone heap cannot contain references to other stores.
+    pub fn read_snapshot<R>(
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
+    ) -> impl Future<Output = Result<Self, SnapshotError<H::Error, R::Error>>>
+    where
+        R: Reader,
+    {
+        Self::stage_snapshot(host, budget, input, |_| false)
+    }
+
+    /// Check heap references and stage provisional records. The caller must
+    /// validate every accepted external reference and link its store before
+    /// publishing the realm. Discard this heap when any later section fails.
+    pub async fn stage_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        external: impl Fn(ObjectKind) -> bool,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -1252,7 +1267,9 @@ impl<H: HeapHost> Heap<H> {
             }
             heap.units = Some(storage);
         }
-        if let Err(error) = heap.read_slots(host, &mut memory, input, slot_count, unit_count) {
+        if let Err(error) =
+            heap.read_slots(host, &mut memory, input, slot_count, unit_count, external)
+        {
             return Err(
                 if matches!(error, SnapshotError::Fault(Fault::InvalidState)) {
                     SnapshotError::Invalid
@@ -1273,6 +1290,7 @@ impl<H: HeapHost> Heap<H> {
         input: &mut Decoder<'_, H, R>,
         slot_count: usize,
         unit_count: usize,
+        external: impl Fn(ObjectKind) -> bool,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -1375,7 +1393,9 @@ impl<H: HeapHost> Heap<H> {
             input.work(1)?;
             match slot.0 {
                 Entry::Root(Some(id)) => self.check_root(input, index, id)?,
-                Entry::Object(object) => self.check_object(input, encode(index)?, object)?,
+                Entry::Object(object) => {
+                    self.check_object(input, encode(index)?, object, &external)?
+                }
                 Entry::Property(Property {
                     descriptor: Some(d),
                     ..
@@ -1498,6 +1518,7 @@ impl<H: HeapHost> Heap<H> {
         input: &mut Decoder<'_, H, R>,
         index: u32,
         object: Object,
+        external: &impl Fn(ObjectKind) -> bool,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -1584,12 +1605,14 @@ impl<H: HeapHost> Heap<H> {
                 Segments::at_boundary(kind, self.string(text)?, index, || input.work(1))?
                     .ok_or(SnapshotError::Invalid)?;
             }
-            ObjectKind::Function { .. }
-            | ObjectKind::BigInt(_)
-            | ObjectKind::RegExp { .. }
-            | ObjectKind::Arguments { .. }
-            | ObjectKind::Promise(_)
-            | ObjectKind::PromiseFunction(_) => return Err(SnapshotError::Invalid),
+            ObjectKind::Promise(_) | ObjectKind::PromiseFunction(_) => {
+                if !external(object.kind) {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
+            ObjectKind::Function { .. } | ObjectKind::BigInt(_) | ObjectKind::Arguments { .. } | ObjectKind::RegExp { .. } => {
+                return Err(SnapshotError::Invalid);
+            }
         }
         Ok(())
     }

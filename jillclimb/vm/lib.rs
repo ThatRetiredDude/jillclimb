@@ -21,11 +21,14 @@ use intrinsic::{Builtin, JsonMethod};
 use jobs::{JobHost, Jobs};
 use lexical::Bindings;
 use policy::{Budget, Fault, Limit, Policy, Resource};
-use programs::{ProgramHost, Programs};
+use programs::{CodeId, ProgramHost, Programs};
+use snapshot::{Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, StringId, Value};
 use vm_call::{Activation, Calls, Flow};
 use vm_flow::{Step, write};
 use vm_step::Action;
+
+const SNAPSHOT_VERSION: u32 = 1;
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
@@ -66,16 +69,14 @@ pub struct Realm<'h, H: Runtime> {
 
 impl<'h, H: Runtime> Realm<'h, H> {
     pub fn new(host: &'h H, policy: &Policy) -> Self {
+        Self::with_state(host, State::new(policy))
+    }
+
+    fn with_state(host: &'h H, state: State<H>) -> Self {
         Self {
             host,
             template: None,
-            state: H::Lock::occupied(Some(State {
-                budget: Budget::new(policy),
-                heap: None,
-                environments: Environments::new(),
-                programs: Programs::new(),
-                jobs: Jobs::new(),
-            })),
+            state: H::Lock::occupied(Some(state)),
         }
     }
 
@@ -85,6 +86,55 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let mut realm = Self::new(host, policy);
         realm.template = Some(template);
         realm
+    }
+
+    /// Export an idle realm. Store the returned checkpoint separately from
+    /// untrusted guest data. Discard partial output after any error.
+    pub fn snapshot<W>(
+        &self,
+        writer: &mut W,
+    ) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>>
+    where
+        W: Writer,
+    {
+        let lease = Lease::new(&self.state).ok_or(SnapshotError::Busy)?;
+        let State {
+            budget,
+            heap,
+            environments,
+            programs,
+            jobs,
+        } = lease.owned.as_ref().ok_or(Fault::InvalidState)?;
+        // TODO(anp) Write and verify retained code when Programs supports snapshots.
+        if programs.get(CodeId(0)).is_some() {
+            return Err(Fault::Unsupported.into());
+        }
+        let mut out = Encoder::new(self.host, writer, budget, SNAPSHOT_VERSION)?;
+        out.flag(heap.is_some())?;
+        if let Some(heap) = heap {
+            heap.write_snapshot(&mut out)?;
+            job_snapshot::write_snapshot(&mut out, heap, jobs)?;
+        } else if jobs.capacity() != 0 {
+            return Err(Fault::InvalidState.into());
+        }
+        environments.write_snapshot(&mut out)?;
+        out.finish()
+    }
+
+    /// Bind host services explicitly and validate a guest snapshot in
+    /// isolation. Publish no realm until all sections and EOF are checked.
+    pub async fn restore<R>(
+        host: &'h H,
+        policy: &Policy,
+        checkpoint: &Checkpoint,
+        reader: &mut R,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let mut state = State::new(policy);
+        pin!(state.restore(host, policy, checkpoint, reader)).await?;
+        Ok(Self::with_state(host, state))
     }
 
     /// Inspect UTF-16 code units, including unpaired surrogates. The handle
@@ -510,6 +560,81 @@ struct State<H: Runtime> {
 }
 
 impl<H: Runtime> State<H> {
+    fn new(policy: &Policy) -> Self {
+        Self {
+            budget: Budget::new(policy),
+            heap: None,
+            environments: Environments::new(),
+            programs: Programs::new(),
+            jobs: Jobs::new(),
+        }
+    }
+
+    async fn restore<R>(
+        &mut self,
+        host: &H,
+        policy: &Policy,
+        checkpoint: &Checkpoint,
+        reader: &mut R,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let (mut input, budget) = Decoder::new(host, reader, checkpoint, policy, SNAPSHOT_VERSION)?;
+        self.budget = budget;
+        if input.flag()? {
+            let mut heap = pin!(Heap::stage_snapshot(
+                host,
+                &mut self.budget,
+                &mut input,
+                |kind| {
+                    matches!(
+                        kind,
+                        ObjectKind::Promise(_) | ObjectKind::PromiseFunction(_)
+                    )
+                }
+            ))
+            .await?;
+            heap.check_realm(&mut input)?;
+            self.jobs = pin!(job_snapshot::read_snapshot(
+                host,
+                &mut self.budget,
+                &mut input,
+                &mut heap,
+                |_| false,
+            ))
+            .await?;
+            self.heap = Some(heap);
+        }
+        let heap = self.heap.as_ref();
+        let valid_value = |value| match value {
+            Value::Undefined | Value::Null | Value::Boolean(_) | Value::Number(_) => true,
+            Value::Object(_) | Value::String(_) | Value::Symbol(_) => {
+                heap.is_some_and(|h| h.check_value(value).is_ok())
+            }
+            Value::BigInt(_) => false,
+        };
+        let is_constructor = |id| {
+            heap.is_some_and(
+                |h| matches!(h.kind(id), Ok(ObjectKind::Builtin(b)) if b.is_constructor()),
+            )
+        };
+        self.environments = pin!(Environments::read_snapshot(
+            host,
+            &mut self.budget,
+            &mut input,
+            valid_value,
+            is_constructor,
+        ))
+        .await?;
+        for &resource in Resource::ALL {
+            if self.budget.used(resource) != checkpoint.budget().used(resource) {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        input.finish()
+    }
+
     fn finish(
         &mut self,
         host: &H,

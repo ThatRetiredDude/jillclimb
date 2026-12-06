@@ -16,7 +16,7 @@ use intrinsic::{Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Change, Descriptor, Kind, Partial};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, ParameterId, PropertyKey, StringId, Value};
+use value::{BigIntId, ObjectId, ParameterId, PropertyKey, StringId, Value};
 
 #[derive(Default)]
 struct Provider {
@@ -474,6 +474,25 @@ fn hostile_heap_records() {
     ] {
         check_image(&records, &[], false);
     }
+}
+
+/// A snapshot cannot preserve data handles into a store the realm has
+/// not installed. Reject them instead of producing an unusable checkpoint.
+#[test]
+fn missing_bigint_store() {
+    let host = Provider::default();
+    let budget = Budget::new(&Policy::permissive());
+    let mut packet = Packet::default();
+    let mut out = Encoder::new(&host, &mut packet, &budget, 1).unwrap();
+    let row = Record::Property {
+        owner: ObjectId::new(0),
+        key: PropertyKey::String(StringId::new(1)),
+        descriptor: Some(Descriptor::data(Value::BigInt(BigIntId::new(0)))),
+    };
+    assert!(matches!(
+        row.write(&mut out),
+        Err(SnapshotError::Fault(Fault::Unsupported))
+    ));
 }
 
 /// Every restore allocation can fail, supply invalid capacity, suspend or
