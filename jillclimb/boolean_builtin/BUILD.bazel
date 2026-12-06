@@ -7,10 +7,10 @@ interpreter_library(
     deps = [
         "//jillclimb/call",
         "//jillclimb/coerce",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )

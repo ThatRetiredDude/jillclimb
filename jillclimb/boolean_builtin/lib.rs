@@ -4,16 +4,19 @@
 
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
+use constructor_prototype::Step;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{BooleanMethod, Intrinsic};
 use policy::{Budget, Fault, Resource};
-use to_object::{Prototype, prototype, prototype_value};
 use value::{ObjectId, Value};
 
 /// Boolean data computed before looking up the new target's prototype.
 #[derive(Clone, Copy, Debug)]
-pub struct Resume(bool);
+pub struct Resume {
+    target: ObjectId,
+    boolean: bool,
+}
 
 impl Resume {
     async fn construct<H>(
@@ -27,8 +30,12 @@ impl Resume {
         H: HeapHost,
     {
         pin!(heap.reserve(host, budget, 1, 0)).await?;
-        let object =
-            heap.create_object(host, budget, ObjectKind::Boolean(self.0), Some(prototype))?;
+        let object = heap.create_object(
+            host,
+            budget,
+            ObjectKind::Boolean(self.boolean),
+            Some(prototype),
+        )?;
         Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
             object,
         ))))
@@ -72,15 +79,18 @@ where
                     boolean,
                 ))));
             };
-            let resume = Resume(boolean);
-            match prototype(host, budget, heap, target, Intrinsic::BooleanPrototype)? {
-                Prototype::Ready(id) => pin!(resume.construct(host, budget, heap, id)).await,
-                Prototype::Getter(callee) => Ok(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(target),
-                    args: Arguments::None,
-                    resume,
-                }),
+            let resume = Resume { target, boolean };
+            let step = pin!(constructor_prototype::begin(
+                host,
+                budget,
+                heap,
+                target,
+                Intrinsic::BooleanPrototype,
+            ))
+            .await?;
+            match step {
+                Step::Ready(id) => pin!(resume.construct(host, budget, heap, id)).await,
+                Step::Invoke(step) => Ok(step.map_resume(|()| resume)),
             }
         }
         BooleanMethod::ValueOf | BooleanMethod::ToString => {
@@ -108,8 +118,8 @@ where
     }
 }
 
-/// Only a normal getter return creates a wrapper. Non-objects use the
-/// current realm's original Boolean prototype.
+/// Only a normal return creates a wrapper. Primitive prototype values
+/// require a live constructor realm after the property read.
 pub async fn resume<H>(
     host: &H,
     budget: &mut Budget,
@@ -123,7 +133,17 @@ where
     budget.charge(host, Resource::Fuel, 1)?;
     match result {
         Ok(value) => {
-            let id = prototype_value(heap, value, Intrinsic::BooleanPrototype)?;
+            let Some(id) = constructor_prototype::finish(
+                host,
+                budget,
+                heap,
+                next.target,
+                value,
+                Intrinsic::BooleanPrototype,
+            )?
+            else {
+                return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+            };
             pin!(next.construct(host, budget, heap, id)).await
         }
         Err(thrown) => {
