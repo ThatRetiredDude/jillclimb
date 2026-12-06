@@ -469,3 +469,32 @@ fn restore_dormant_mapper() {
          !ok&&trace==='NCV'",
     );
 }
+
+/// `Array.fromAsync` boxes an array-like source once. Both inherited
+/// accessors must observe the same object, including its negative zero.
+#[test]
+fn boxed_source_identity() {
+    check_parked(
+        2,
+        "let ok=false, box;
+         Object.defineProperty(Number.prototype,'length',{get(){box=this;return 1}});
+         Object.defineProperty(Number.prototype,'0',{get(){return this}});
+         Array.fromAsync(-0).then(a=>{ok=a[0]===box && Object.is(+box,-0)});
+         !ok",
+    );
+}
+
+/// A throw from the captured `next` method rejects without closing.
+/// Restore must preserve revocation even though the first step succeeded.
+#[test]
+fn revoked_next_does_not_close() {
+    check_parked(
+        2,
+        "let ok=false, closed=false, n=0;
+         const step=Proxy.revocable(()=>({done:++n>1}),{});
+         const src={ [Symbol.asyncIterator](){return this}, next:step.proxy,
+                     return(){closed=true;return {}} };
+         Array.fromAsync(src).catch(e=>{ok=e instanceof TypeError && !closed});
+         step.revoke(); !ok",
+    );
+}
