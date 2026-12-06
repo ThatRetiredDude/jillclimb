@@ -144,3 +144,90 @@ fn recursive_input_conversion() {
         .join()
         .unwrap();
 }
+
+/// All aliases project the original subject in UTF-16 code units. The
+/// last group can fall past the ninth capture or outside the whole match.
+#[test]
+fn aliases_and_capture_spans() {
+    check(
+        r#"
+        const C = RegExp, subject = "\uD800abcdefghi🐛\uDC00";
+        if (!/(a)(b)(c)(d)(e)(f)(g)(h)(i)(🐛)/u.test(subject)) throw 1;
+        if (C.input !== subject || C.$_ !== subject ||
+            C.lastMatch !== "abcdefghi🐛" || C["$&"] !== C.lastMatch ||
+            C.lastParen !== "🐛" || C["$+"] !== C.lastParen ||
+            C.leftContext !== "\uD800" || C["$\x60"] !== C.leftContext ||
+            C.rightContext !== "\uDC00" || C["$'"] !== C.rightContext) throw 2;
+        for (let i=1; i<=9; ++i) {
+            if (C["$"+i] !== subject[i]) throw 3;
+        }
+        C.$_ = null;
+        const saved = !/x/.test(subject) && C.input === "null" &&
+            C.lastParen === "🐛" && C.$9 === "i" && C.leftContext === "\uD800";
+        const result = /(?<=(🐛))(b)(?=(🐜))/u.exec("🐛b🐜");
+        saved && result.index === 2 && C.input === "🐛b🐜" && C.lastMatch === "b" &&
+            C.$1 === "🐛" && C.$2 === "b" && C.$3 === "🐜" && C.$4 === "" &&
+            C.lastParen === "🐜" && C.leftContext === "🐛" && C.rightContext === "🐜"
+    "#,
+    );
+}
+
+/// A successful subclass match invalidates the private slots. Mutation,
+/// recompilation and input assignment cannot turn the feature back on.
+#[test]
+fn disabled_history() {
+    check(
+        r#"
+        class Derived extends RegExp {}
+        const rx = new Derived("x");
+        rx.constructor = RegExp;
+        Object.setPrototypeOf(rx, RegExp.prototype);
+        if (rx.compile("(y)") !== rx) throw 1;
+        if (!/(a)/.test("a") || rx.test("z") || RegExp.$1 !== "a") throw 2;
+        if (rx.exec("y")[1] !== "y") throw 3;
+        const names = ["input", "$_", "lastMatch", "lastParen", "leftContext",
+            "rightContext", "$1", "$9", "$&", "$+", "$\x60", "$'"];
+        let caught = 0;
+        for (let i=0; i<names.length; ++i) {
+            try { RegExp[names[i]]; } catch(e) { if (e instanceof TypeError) ++caught; }
+        }
+        RegExp.$_ = "replacement";
+        if (RegExp.input !== "replacement" || caught !== names.length) throw 4;
+        try { RegExp.$1; } catch(e) { if (e instanceof TypeError) ++caught; }
+        const ordinary = /12(3)/;
+        ordinary.constructor = Derived;
+        ordinary.test(123) && caught === names.length + 1 &&
+            RegExp.input === "123" && RegExp.$1 === "3" && RegExp.$9 === ""
+    "#,
+    );
+}
+
+/// A conversion can update the match before returning or throwing. A
+/// successful outer setter replaces only the input.
+#[test]
+fn input_assignment_keeps_nested_match() {
+    check(
+        r#"
+        let read = 0;
+        const marker = {};
+        const v = {toString() {
+            ++read;
+            if (!/(a)/.test("Xab")) throw 1;
+            return 42;
+        }};
+        RegExp.input = v;
+        if (read !== 1 || RegExp.$_ !== "42" || RegExp.$1 !== "a" ||
+            RegExp.leftContext !== "X" || RegExp.rightContext !== "b") throw 2;
+        let caught = false;
+        try {
+            RegExp.$_ = {toString() {
+                if (!/b(x)?/.test("abc")) throw 3;
+                throw marker;
+            }};
+        } catch(e) { caught = e === marker; }
+        caught && RegExp.input === "abc" && RegExp.$1 === "" &&
+            RegExp.lastParen === "" && RegExp.lastMatch === "b" &&
+            RegExp.leftContext === "a" && RegExp.rightContext === "c"
+    "#,
+    );
+}
