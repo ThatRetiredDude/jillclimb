@@ -1,13 +1,41 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use array_join::{begin, resume};
+use std::collections::TryReserveError;
+
+use array_join::{Resume, begin};
+use bigint_store::BigInts;
+use buffers::Buffers;
 use call::{BuiltinStep, Call, CallStep, WorkStep};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{ArrayMethod, Intrinsic, WellKnownSymbol};
 use policy::{Budget, Fault, Limit, Policy, Resource};
 use value::Value;
+use view_access::Views;
+
+fn prepared(
+    budget: &mut Budget,
+    heap: &mut Heap<Local>,
+    call: Call<'_>,
+    slots: &mut [Value],
+    next: Resume,
+) -> Result<WorkStep<Resume>, Fault<TryReserveError>> {
+    let mut views = Views {
+        host: &Local,
+        budget,
+        heap,
+        integers: &mut BigInts::new(),
+        buffers: &mut Buffers::new(),
+    };
+    ready(array_join::resume(
+        &mut views,
+        call,
+        slots,
+        next,
+        Ok(Value::Undefined),
+    ))
+}
 
 /// Scratch space has an exact, checked width. A primitive String
 /// contributes its UTF-16 code units, including unpaired surrogates.
@@ -42,15 +70,7 @@ fn capacity_and_virtual_elements() {
     for n in [0, 2, 4] {
         let mut slots = vec![Value::Undefined; n];
         assert!(matches!(
-            ready(resume(
-                &Local,
-                &mut budget,
-                &mut heap,
-                call,
-                &mut slots,
-                next,
-                Ok(Value::Undefined)
-            )),
+            prepared(&mut budget, &mut heap, call, &mut slots, next,),
             Err(Fault::Capacity)
         ));
     }
@@ -58,27 +78,10 @@ fn capacity_and_virtual_elements() {
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, Limit::Finite(0));
     assert!(matches!(
-        ready(resume(
-            &Local,
-            &mut Budget::new(&policy),
-            &mut heap,
-            call,
-            &mut slots,
-            next,
-            Ok(Value::Undefined)
-        )),
+        prepared(&mut Budget::new(&policy), &mut heap, call, &mut slots, next,),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
-    let step = ready(resume(
-        &Local,
-        &mut budget,
-        &mut heap,
-        call,
-        &mut slots,
-        next,
-        Ok(Value::Undefined),
-    ))
-    .unwrap();
+    let step = prepared(&mut budget, &mut heap, call, &mut slots, next).unwrap();
     let WorkStep::Run(CallStep::Complete(BuiltinStep::Return(Value::String(id)))) = step else {
         panic!("unexpected {step:?}")
     };
@@ -142,15 +145,13 @@ fn unpublished_until_complete() {
             let mut limited = policy.clone();
             limited.set(Resource::Fuel, Limit::Finite(fuel));
             let mut budget = Budget::new(&limited);
-            let result = ready(resume(
-                &Local,
+            let result = prepared(
                 &mut budget,
                 &mut heap,
                 call,
                 &mut [Value::Undefined; 2],
                 next,
-                Ok(Value::Undefined),
-            ));
+            );
             assert_eq!(budget.used(Resource::HostOperations), 0);
             match result {
                 Err(Fault::Exhausted(Resource::Fuel)) => {

@@ -7,13 +7,18 @@
 use core::pin::pin;
 
 use access::Get;
+use bigint_store::BigIntHost;
+use buffers::BufferHost;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use coerce::Text;
 use heap::{Heap, HeapHost, ObjectKind};
-use intrinsic::{ArrayMethod, Intrinsic};
+use intrinsic::{ArrayMethod, Intrinsic, TypedArrayMethod};
+use length::Length;
 use object_receiver::Receiver;
 use policy::{Budget, Fault, Resource};
+use typed_index::Index;
 use value::{ObjectId, Value};
+use view_access::Views;
 
 const TYPE_ERROR: Step = Step::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 
@@ -82,23 +87,22 @@ impl Join {
     /// before the next index. No element is read a second time on resume.
     async fn collect<H>(
         mut self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
+        views: &mut Views<'_, H>,
         call: Call<'_>,
         registers: &mut [Value],
         mut input: Input,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: HeapHost,
+        H: HeapHost + BufferHost + BigIntHost,
     {
+        let host = views.host;
         while self.index < self.length {
+            let budget = &mut *views.budget;
+            let heap = &mut *views.heap;
             budget.charge(host, Resource::Fuel, 1)?;
             input = match input {
                 Input::Read => {
-                    let mut digits = [0; 20];
-                    let key = heap::index_units(self.index, &mut digits).ok_or(Fault::Overflow)?;
-                    let get = pin!(self.receiver.lookup(host, budget, heap, key)).await?;
+                    let get = pin!(self.read(views)).await?;
                     match get {
                         Some(Get::Getter(callee)) => {
                             return Ok(invoke(
@@ -165,7 +169,28 @@ impl Join {
                 }
             }
         }
-        pin!(self.render(host, budget, heap, registers)).await
+        pin!(self.render(host, views.budget, views.heap, registers)).await
+    }
+
+    async fn read<H>(&mut self, views: &mut Views<'_, H>) -> Result<Option<Get>, Fault<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        // Integer-indexed access masks prototype properties even after a
+        // resize or detach, including when borrowing Array.prototype.join.
+        if let Value::Object(object) = self.receiver.value()
+            && matches!(views.heap.kind(object)?, ObjectKind::TypedArray { .. })
+        {
+            let value = pin!(views.get(object, Index::At(self.index))).await?;
+            return Ok(value.map(Get::Value));
+        }
+        let mut digits = [0; 20];
+        let key = heap::index_units(self.index, &mut digits).ok_or(Fault::Overflow)?;
+        pin!(
+            self.receiver
+                .lookup(views.host, views.budget, views.heap, key)
+        )
+        .await
     }
 
     fn converting(self, step: CallStep<text_primitive::Resume>) -> Step {
@@ -230,6 +255,53 @@ pub const fn handles(method: ArrayMethod) -> bool {
     )
 }
 
+pub const fn handles_typed(method: TypedArrayMethod) -> bool {
+    matches!(
+        method,
+        TypedArrayMethod::Join | TypedArrayMethod::ToLocaleString
+    )
+}
+
+/// Typed methods validate and sample the internal length before converting
+/// the separator. Generic Array methods read the public length instead.
+pub async fn begin_typed<H>(
+    views: &mut Views<'_, H>,
+    method: TypedArrayMethod,
+    call: Call<'_>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    views.budget.charge(views.host, Resource::Fuel, 1)?;
+    if !handles_typed(method) {
+        return Err(Fault::Unsupported);
+    }
+    let Value::Object(object) = call.receiver else {
+        return Ok(TYPE_ERROR);
+    };
+    if call.new_target.is_some()
+        || !matches!(views.heap.kind(object)?, ObjectKind::TypedArray { .. })
+    {
+        return Ok(TYPE_ERROR);
+    }
+    let indexed = views.indexed(object)?;
+    let shape = indexed.backing.shape;
+    if indexed.view.bounds(shape).is_err() {
+        return Ok(TYPE_ERROR);
+    }
+    let count = Length::new(indexed.view.length(shape)).ok_or(Fault::Overflow)?;
+    pin!(length(
+        views.host,
+        views.budget,
+        views.heap,
+        Receiver::from(object),
+        method == TypedArrayMethod::ToLocaleString,
+        call.arg(0),
+        array_length::Step::Length(count)
+    ))
+    .await
+}
+
 pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
@@ -279,17 +351,18 @@ where
 }
 
 pub async fn resume<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
+    views: &mut Views<'_, H>,
     call: Call<'_>,
     registers: &mut [Value],
     resume: Resume,
     result: Result<Value, Value>,
 ) -> Result<Step, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + BufferHost + BigIntHost,
 {
+    let host = views.host;
+    let budget = &mut *views.budget;
+    let heap = &mut *views.heap;
     budget.charge(host, Resource::Fuel, 1)?;
     let expected = if let Phase::Collect(state, _) = resume.0 {
         state.length
@@ -347,7 +420,7 @@ where
                     Input::Text(value)
                 }
             };
-            pin!(state.collect(host, budget, heap, call, registers, input)).await
+            pin!(state.collect(views, call, registers, input)).await
         }
     }
 }

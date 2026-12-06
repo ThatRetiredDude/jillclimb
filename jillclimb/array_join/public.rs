@@ -73,6 +73,62 @@ fn locales() {
     );
 }
 
+/// Typed methods use intrinsic length even with a conflicting property.
+/// Borrowed Array methods use that property but read the same live bytes.
+#[test]
+fn typed_length_and_indices() {
+    check(
+        "var a = new Uint8Array([7,8]); \
+         Object.defineProperty(a, 'length', {value: 4}); Uint8Array.prototype[2]=9; \
+         a.join('-') === '7-8' && Array.prototype.join.call(a, '-') === '7-8--' && \
+         a.toString === Array.prototype.toString && a.toString() === '7,8'",
+    );
+    check(
+        "BigInt.prototype.toString = function(){throw 17}; \
+         var a = new BigUint64Array([-1n, 0n]); \
+         a.join(2n) === '1844674407370955161520' && a.toString() === '18446744073709551615,0'",
+    );
+}
+
+/// Separator conversion can resize or detach a validated view. A second
+/// invocation rejects the now-detached receiver before converting again.
+#[test]
+fn typed_separator_effects() {
+    check(
+        "var b = new ArrayBuffer(4, {maxByteLength: 8}), a = new Uint8Array(b); \
+         a.set([1,2,3,4]); var n=0; \
+         var first = a.join({toString:function(){b.resize(2);a[1]=7;return '-'}}); \
+         var sep = {toString:function(){n++;b.transfer();return '*'}}; \
+         var second = a.join(sep); \
+         try { a.join(sep); false } catch(e) { \
+            e instanceof TypeError && n === 1 && first === '1-7--' && second === '*' \
+         }",
+    );
+    check(
+        "var sep={toString:function(){throw 17}}, n=0; \
+         try { Uint8Array.prototype.join.call([],sep); } catch(e) { if(e instanceof TypeError) n++; } \
+         try { new Int32Array(0).join(sep); } catch(e) { if(e===17) n++; } n===2",
+    );
+}
+
+/// Locale invocations receive each primitive, locales and options. Later
+/// reads see earlier writes, and missing elements skip the locale call.
+#[test]
+fn typed_locale_effects() {
+    check(
+        "var a = new Int8Array([1,2,3]), opts={}, n=0; \
+         Number.prototype.toLocaleString=function(lang,o){'use strict'; \
+            if(o!==opts || lang!=='en' || typeof this!=='number') throw 42; \
+            if (++n===1) a[1]=8; else a.buffer.transfer(); return this; \
+         }; a.toLocaleString('en',opts)==='1,8,' && n===2",
+    );
+    check(
+        "var a = new BigInt64Array([-2n,3n]); \
+         BigInt.prototype.toLocaleString=function(){'use strict'; return this+1n}; \
+         a.toLocaleString() === '-1,4'",
+    );
+}
+
 /// A nested join retains its caller's work window. Reloading the same
 /// bytecode under a restrictive frame limit still stops outside guest catch.
 #[test]

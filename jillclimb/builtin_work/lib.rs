@@ -77,6 +77,7 @@ pub enum Method {
     Aggregate,
     ToArray,
     Join(ArrayMethod),
+    TypedJoin(TypedArrayMethod),
     Sum,
     RegExp(RegExpMethod),
     From(ArrayMethod),
@@ -158,10 +159,13 @@ pub const fn resolve(builtin: Builtin) -> Option<Method> {
             return Some(Method::String(method));
         }
     }
-    if let Builtin::TypedArray(method) = builtin
-        && typed_sort::handles(method)
-    {
-        return Some(Method::TypedSort(method));
+    if let Builtin::TypedArray(method) = builtin {
+        if typed_sort::handles(method) {
+            return Some(Method::TypedSort(method));
+        }
+        if array_join::handles_typed(method) {
+            return Some(Method::TypedJoin(method));
+        }
     }
     None
 }
@@ -193,6 +197,11 @@ where
             output,
             Resume::Join,
             array_join::begin(host, budget, heap, method, call)
+        ),
+        Method::TypedJoin(method) => invoke!(
+            output,
+            Resume::Join,
+            array_join::begin_typed(&mut context.views(budget, heap), method, call)
         ),
         Method::Sum => invoke!(
             output,
@@ -295,7 +304,13 @@ where
         Resume::Join(next) => invoke!(
             output,
             Resume::Join,
-            array_join::resume(host, budget, heap, call, registers, next, result)
+            array_join::resume(
+                &mut context.views(budget, heap),
+                call,
+                registers,
+                next,
+                result
+            )
         ),
         Resume::Sum(next) => {
             let step = math_sum::resume(host, budget, heap, registers, next, result)?;

@@ -7,17 +7,22 @@ interpreter_library(
     deps = [
         "//jillclimb/access",
         "//jillclimb/array_length",
+        "//jillclimb/bigint_store",
+        "//jillclimb/buffers",
         "//jillclimb/call",
         "//jillclimb/coerce",
         "//jillclimb/heap",
         "//jillclimb/intrinsic",
+        "//jillclimb/length",
         "//jillclimb/object_receiver",
         "//jillclimb/object_tag",
         "//jillclimb/policy",
         "//jillclimb/string_unit",
         "//jillclimb/text_primitive",
         "//jillclimb/to_object",
+        "//jillclimb/typed_index",
         "//jillclimb/value",
+        "//jillclimb/view_access",
     ],
 )
 
@@ -28,13 +33,16 @@ host_test(
     deps = [
         ":array_join",
         "//jillclimb/array_write",
+        "//jillclimb/bigint_store",
         "//jillclimb/bootstrap",
+        "//jillclimb/buffers",
         "//jillclimb/call",
         "//jillclimb/heap",
         "//jillclimb/heap_test_host",
         "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/value",
+        "//jillclimb/view_access",
     ],
 )
 
