@@ -1,0 +1,342 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::convert::Infallible;
+use std::ops::Range;
+
+use regexp::{Error, Flags, Pattern, Slot, capacity, parse};
+use regexp_match::{Frame, Matcher, Outcome};
+
+const UNMETERED: fn() -> Result<(), Infallible> = || Ok(());
+
+type Captures = Option<Vec<Option<Range<usize>>>>;
+
+#[derive(Debug, Eq, PartialEq)]
+struct Cancelled;
+
+fn units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+fn pattern<'a>(text: &str, flags: &str, slots: &'a mut Vec<Slot>) -> Pattern<'a> {
+    let source = units(text);
+    let flags = Flags::parse(&units(flags)).unwrap();
+    slots.resize(capacity(source.len()).unwrap(), Slot::default());
+    parse(&source, flags, slots, UNMETERED).unwrap()
+}
+
+fn run(pattern: Pattern<'_>, subject: &[u16], last: usize, room: usize) -> (Captures, usize) {
+    let mut matcher = Matcher::new(pattern, subject, last);
+    let mut stack = vec![Frame::default(); room];
+    let mut charged = 0;
+    let mut step = || {
+        charged += 1;
+        assert!(charged < 1_000_000);
+        UNMETERED()
+    };
+    loop {
+        match matcher.run(&mut stack, &mut step).unwrap() {
+            Outcome::NoMatch => return (None, charged),
+            Outcome::Matched(found) => {
+                let mut result = Vec::new();
+                for i in 0..=pattern.captures() {
+                    result.push(found.capture(i));
+                }
+                assert_eq!(found.capture(u32::MAX), None);
+                return (Some(result), charged);
+            }
+            Outcome::NeedSpace(n) => {
+                assert!(n > stack.len());
+                stack.resize(n, Frame::default());
+            }
+        }
+    }
+}
+
+fn exec(source: &str, flags: &str, input: &str, last: usize) -> Captures {
+    let mut slots = Vec::new();
+    let re = pattern(source, flags, &mut slots);
+    run(re, &units(input), last, 0).0
+}
+
+fn whole(source: &str, flags: &str, input: &str) -> Option<Range<usize>> {
+    exec(source, flags, input, 0)?.remove(0)
+}
+
+/// Alternatives are left-biased, even when the chosen branch consumes less text.
+#[test]
+fn alternatives() {
+    assert_eq!(whole("a|ab", "", "abc"), Some(0..1));
+    assert_eq!(whole("ab|a", "", "a"), Some(0..1));
+    assert_eq!(whole("a|", "", "b"), Some(0..0));
+    assert_eq!(
+        exec("((a)|(ab))((c)|(bc))", "", "abc", 0),
+        Some(vec![
+            Some(0..3),
+            Some(0..1),
+            Some(0..1),
+            None,
+            Some(1..3),
+            None,
+            Some(1..3)
+        ])
+    );
+}
+
+/// Repetition clears nested captures and restores them when an iteration is undone.
+#[test]
+fn repetitions() {
+    assert_eq!(whole("a[b-z]{2,4}", "", "abcdef"), Some(0..5));
+    assert_eq!(whole("a[b-z]{2,4}?", "", "abcdef"), Some(0..3));
+    assert_eq!(whole("a+?b", "", "aaab"), Some(0..4));
+    assert_eq!(
+        exec("(a|(b))+c", "", "bac", 0),
+        Some(vec![Some(0..3), Some(1..2), None])
+    );
+    assert_eq!(
+        exec("(a|(b))+a", "", "ba", 0),
+        Some(vec![Some(0..2), Some(0..1), Some(0..1)])
+    );
+}
+
+/// Zero-width iterations may satisfy the minimum but never extend an optional repetition.
+#[test]
+fn empty_iterations() {
+    assert_eq!(exec("()*", "", "", 0), Some(vec![Some(0..0), None]));
+    assert_eq!(exec("()+", "", "", 0), Some(vec![Some(0..0), Some(0..0)]));
+    assert_eq!(exec("(){3}", "", "", 0), Some(vec![Some(0..0), Some(0..0)]));
+    assert_eq!(whole("(|x)*", "", "xx"), Some(0..2));
+    assert_eq!(whole("a{0,0}", "", "abc"), Some(0..0));
+}
+
+/// Assertions commit the first successful branch and restore the outer cursor.
+/// Their captures are still subject to rollback by an outer alternative.
+#[test]
+fn assertions() {
+    assert_eq!(
+        exec(r"(?=(a+))a*b\1", "", "baaabac", 0),
+        Some(vec![Some(3..6), Some(3..4)])
+    );
+    assert_eq!(
+        exec(r"(?=(a|ab))x|\1b", "", "ab", 0),
+        Some(vec![Some(1..2), None])
+    );
+    assert_eq!(
+        exec(r"(?!(a)b)a\1", "", "ac", 0),
+        Some(vec![Some(0..1), None])
+    );
+    assert_eq!(
+        exec("(?<=([ab]+)([bc]+))$", "", "abc", 0),
+        Some(vec![Some(3..3), Some(0..1), Some(1..3)])
+    );
+    assert_eq!(
+        exec(r"(?<=\1(ab))c", "", "ababc", 0),
+        Some(vec![Some(4..5), Some(2..4)])
+    );
+    assert_eq!(whole("(?<!b)a(?=(?<=a)c)", "", "bacac"), Some(3..4));
+}
+
+/// Unmatched backreferences consume nothing, and participating duplicate names
+/// refer to the active alternative.
+#[test]
+fn references() {
+    assert_eq!(whole(r"(a)?b\1", "", "b"), Some(0..1));
+    assert_eq!(whole(r"\1(a)", "", "a"), Some(0..1));
+    assert_eq!(whole(r"(?<x>ab)\k<x>", "i", "aaBAB"), Some(1..5));
+    assert_eq!(
+        exec(r"(?:(?<x>a)|(?<x>b))+\k<x>", "", "abb", 0),
+        Some(vec![Some(0..3), None, Some(1..2)])
+    );
+}
+
+/// Only global or sticky patterns take a starting index. Sticky never scans.
+#[test]
+fn starting_position() {
+    assert_eq!(exec("a", "", "aba", usize::MAX), Some(vec![Some(0..1)]));
+    assert_eq!(exec("a", "g", "aba", 1), Some(vec![Some(2..3)]));
+    assert_eq!(exec("a", "gy", "aba", 1), None);
+    assert_eq!(exec("$", "y", "aba", 3), Some(vec![Some(3..3)]));
+    assert_eq!(exec("", "g", "aba", usize::MAX), None);
+}
+
+/// Without Unicode flags, surrogate halves match independently. With them,
+/// boundaries and capture indices remain offsets into the original UTF-16.
+#[test]
+fn surrogate_units() {
+    assert_eq!(whole(".", "", "🪺"), Some(0..1));
+    assert_eq!(whole(".", "u", "🪺"), Some(0..2));
+    assert_eq!(
+        exec("(.)", "uy", "🪺", 1),
+        Some(vec![Some(0..2), Some(0..2)])
+    );
+    assert_eq!(
+        exec("(?<=(.))x", "v", "🪺x", 0),
+        Some(vec![Some(2..3), Some(0..2)])
+    );
+    let mut slots = Vec::new();
+    let re = pattern(r"(\uD800)\1", "u", &mut slots);
+    assert_eq!(
+        run(re, &[0xd800, 0xd800], 0, 0).0,
+        Some(vec![Some(0..2), Some(0..1)])
+    );
+    assert_eq!(run(re, &[0xd800, 0xdc00], 0, 0).0, None);
+}
+
+/// Line terminators, word boundaries and inline modifiers use local flags.
+#[test]
+fn local_flags() {
+    assert_eq!(whole("(?m:^abc$)", "", "z\u{2028}abc\r"), Some(2..5));
+    assert_eq!(whole("abc$", "", "abc\n"), None);
+    assert_eq!(whole("(?s:.)", "", "\u{2029}"), Some(0..1));
+    assert_eq!(whole("(?i:a)(?-i:B)", "i", "AbAB"), Some(2..4));
+    assert_eq!(whole(r"\b\w+\b", "iu", "Kſ"), Some(0..2));
+    assert_eq!(whole(r"\B\W+\B", "i", "Kſ"), Some(0..2));
+    assert_eq!(whole(r"[\s\d]{3}", "", "1\u{feff}\n"), Some(0..3));
+    assert_eq!(whole(r"\s", "", "\u{0085}"), None);
+}
+
+/// Unicode and legacy case folding differ. Property negation changes order
+/// relative to folding between u and v.
+#[test]
+fn folding() {
+    assert_eq!(whole("[a-z]", "iu", "ſ"), Some(0..1));
+    assert_eq!(whole("[a-z]", "i", "ſ"), None);
+    assert_eq!(whole(r"(k)\1", "iu", "Kk"), Some(0..2));
+    assert_eq!(whole(r"\P{Lowercase_Letter}", "iu", "a"), Some(0..1));
+    assert_eq!(whole(r"\P{Lowercase_Letter}", "iv", "a"), None);
+    assert_eq!(whole(r"[^\p{Lowercase_Letter}]", "iu", "A"), None);
+    assert_eq!(whole(r"[[a-z]--[k]]", "iv", "K"), None);
+}
+
+/// Unicode set strings use longest-first ordering, retain shorter alternatives,
+/// and compare complete spans in both directions, including the empty string.
+#[test]
+fn sets() {
+    assert_eq!(whole(r"[\q{a|ab|}]", "v", "ab"), Some(0..2));
+    assert_eq!(whole(r"[\q{ab|a}]b", "v", "ab"), Some(0..2));
+    assert_eq!(whole(r"[\q{x|}]", "v", "z"), Some(0..0));
+    assert_eq!(whole(r"[\q{a|ab}--\q{a}]", "v", "a"), None);
+    assert_eq!(whole(r"[\q{Ks}&&\q{kſ}]", "iv", "Ks"), Some(0..2));
+    assert_eq!(
+        exec(r"(?<=([\q{b|ab}]))$", "v", "ab", 0),
+        Some(vec![Some(2..2), Some(0..2)])
+    );
+    assert_eq!(whole(r"\p{RGI_Emoji_Flag_Sequence}", "v", "🇺🇸"), Some(0..4));
+    assert_eq!(
+        whole(r"(?<=\p{RGI_Emoji_Flag_Sequence})$", "v", "🇺🇸"),
+        Some(4..4)
+    );
+    assert_eq!(whole(r"[\q{🪺x}--\q{🪺y}]", "v", "🪺x"), Some(0..3));
+}
+
+/// Resuming after every frame request preserves results and work accounting.
+#[test]
+fn storage_growth() {
+    let mut slots = Vec::new();
+    let re = pattern(r"((?=(a+))[\q{a|aa}]|b)+a$", "v", &mut slots);
+    let input = units("aabaa");
+    let ample = run(re, &input, 0, 256);
+    assert!(ample.0.is_some());
+    assert_eq!(run(re, &input, 0, 0), ample);
+    let mut matcher = Matcher::new(re, &input, 0);
+    assert!(matches!(
+        matcher.run(&mut [], UNMETERED),
+        Ok(Outcome::NeedSpace(2))
+    ));
+    assert!(matches!(
+        matcher.run(&mut [Frame::default()], UNMETERED),
+        Err(Error::Capacity)
+    ));
+}
+
+/// Meter refusal is terminal even during exponential backtracking. No partial
+/// match escapes, and a later independent search can reuse the same pattern.
+#[test]
+fn interrupted() {
+    let mut slots = Vec::new();
+    let re = pattern("(a+)+$", "", &mut slots);
+    let input = units("aaaaaaaaaaaaaaaaaaaaaab");
+    let mut scratch = vec![Frame::default(); 256];
+    for limit in [0, 1, 3000] {
+        let mut remaining = limit;
+        let mut matcher = Matcher::new(re, &input, 0);
+        let result = matcher.run(&mut scratch, || {
+            if remaining == 0 {
+                return Err(Cancelled);
+            }
+            remaining -= 1;
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::Work(Cancelled))));
+        assert_eq!(remaining, 0);
+        assert!(matches!(
+            matcher.run(&mut scratch, UNMETERED),
+            Err(Error::InvalidState)
+        ));
+    }
+    assert!(run(re, &units("aa"), 0, 0).0.is_some());
+}
+
+/// Deeply nested lookarounds and sets use explicit frames even with a small native stack.
+#[test]
+fn deep_nesting() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let source = format!("{}a{}", "(?=".repeat(4000), ")".repeat(4000));
+            assert_eq!(whole(&source, "", "a"), Some(0..0));
+            let source = format!("{}a{}", "[^".repeat(4000), "]".repeat(4000));
+            assert_eq!(whole(&source, "v", "a"), Some(0..1));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Reduced differential cases. `AdvanceStringIndex` skips whole pairs, and
+/// `CompileAtom` matches folded singleton and backward string alternatives.
+#[test]
+fn unicode_regressions() {
+    assert_eq!(whole("(?!.)", "u", "😀"), Some(2..2));
+    assert_eq!(whole(r"[\q{a}]", "iv", "A"), Some(0..1));
+    assert_eq!(
+        exec(r"(?<=([\q{ab|}]))", "v", "", 0),
+        Some(vec![Some(0..0), Some(0..0)])
+    );
+    assert_eq!(whole(r"(?<=([\q{ab}]))\1", "v", "ab"), None);
+}
+
+/// Refusing any charged step, including a charge after resumption, must
+/// propagate the original failure. The exact work boundary permits success.
+#[test]
+fn every_step_can_be_refused() {
+    let mut slots = Vec::new();
+    let re = pattern(r"(?<a>a|b)+[\q{b|bc}]\k<a>$", "v", &mut slots);
+    let input = units("abbcb");
+    let (expected, total) = run(re, &input, 0, 256);
+    assert!(expected.is_some());
+    for allowance in 0..=total {
+        let mut left = allowance;
+        let mut step = || {
+            left = left.checked_sub(1).ok_or(Cancelled)?;
+            Ok(())
+        };
+        let mut matcher = Matcher::new(re, &input, 0);
+        let mut stack = Vec::new();
+        loop {
+            match matcher.run(&mut stack, &mut step) {
+                Ok(Outcome::NeedSpace(n)) => stack.resize(n, Frame::default()),
+                Ok(Outcome::Matched(_)) => {
+                    assert_eq!(allowance, total);
+                    break;
+                }
+                Err(Error::Work(Cancelled)) => {
+                    assert!(allowance < total);
+                    break;
+                }
+                result => panic!("unexpected outcome {result:?}"),
+            }
+        }
+        assert_eq!(left, 0);
+    }
+}
