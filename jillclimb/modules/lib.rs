@@ -49,7 +49,7 @@ impl Instance {
             }
         }
         pin!(environments.reserve(host, budget, slots)).await?;
-        let scope = environments.nest_function(EnvironmentId::GLOBAL, Value::Undefined, None)?;
+        let scope = environments.nest_module(host, budget)?;
         let mut batch = environments.declarations(scope)?;
         for index in 0..count {
             budget.charge(host, Resource::Fuel, 1)?;
