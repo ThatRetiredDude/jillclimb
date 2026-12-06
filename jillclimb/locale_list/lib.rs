@@ -4,15 +4,13 @@
 #![no_std]
 
 use access::Get;
+use array_like::{array_from_list, create_index, length_of, list_capacity};
 use call::{BuiltinStep, ErrorKind};
 use canonical_tag::{Error, canonicalize};
-use coerce::{Text, to_number};
-use heap::{Heap, HeapHost, ObjectKind, index_units};
-use intrinsic::Intrinsic;
+use coerce::Text;
+use heap::{Heap, HeapHost, index_units};
 use language_tag::LanguageTag;
-use length::Length;
 use policy::{Budget, Fault, Resource};
-use property::Descriptor;
 use to_object::to_object;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -60,11 +58,10 @@ impl List {
         let Some(object) = to_object(host, budget, heap, locales).await? else {
             return Ok(Err(ErrorKind::Type));
         };
-        let value = get(host, budget, heap, object, "length").await?;
-        let Some(number) = to_number(host, budget, heap, value)? else {
+        let Some(length) = length_of(host, budget, heap, object).await? else {
             return Ok(Err(ErrorKind::Type));
         };
-        let length = Length::from_number(number).get();
+        let length = length.get();
         if length == 0 {
             return Ok(Ok(Self::Empty));
         }
@@ -131,14 +128,6 @@ impl List {
         H: HeapHost,
     {
         let mut size = Size::default();
-        if goal == Goal::Array {
-            size.slots = 1;
-            if matches!(self, Self::Indexed { .. }) {
-                // Reuse the index scratch after publishing each element.
-                size.slots = 2;
-                size.units = INDEX_UNITS;
-            }
-        }
         for index in 0..self.len() {
             let source = match self.at(host, budget, heap, index)? {
                 Ok(Some(tag)) => tag,
@@ -156,17 +145,20 @@ impl List {
             let length = canonicalize(tag, None, || budget.charge(host, Resource::Fuel, 1))
                 .map_err(canonical_fault)?;
             if goal == Goal::Array {
-                // Each retained locale needs a string, at most ten digits
-                // for its uint32 index, and an own data property.
-                size.slots = size.slots.checked_add(3).ok_or(Fault::Overflow)?;
-                size.units = size
-                    .units
-                    .checked_add(length)
-                    .and_then(|n| n.checked_add(10))
-                    .ok_or(Fault::Overflow)?;
+                size.slots = size.slots.checked_add(1).ok_or(Fault::Overflow)?;
+                size.units = size.units.checked_add(length).ok_or(Fault::Overflow)?;
             } else {
                 size.slots = 1;
                 size.units = size.units.max(length);
+            }
+        }
+        if goal == Goal::Array {
+            let (slots, units) = list_capacity(size.slots).ok_or(Fault::Overflow)?;
+            size.slots = size.slots.checked_add(slots).ok_or(Fault::Overflow)?;
+            size.units = size.units.checked_add(units).ok_or(Fault::Overflow)?;
+            if matches!(self, Self::Indexed { .. }) {
+                size.slots = size.slots.checked_add(1).ok_or(Fault::Overflow)?;
+                size.units = size.units.checked_add(INDEX_UNITS).ok_or(Fault::Overflow)?;
             }
         }
         Ok(Ok(size))
@@ -183,16 +175,7 @@ impl List {
         H: HeapHost,
     {
         let mut batch = heap.batch();
-        let prototype = batch.intrinsic(Intrinsic::ArrayPrototype)?;
-        let object = batch.create_object(
-            host,
-            budget,
-            ObjectKind::Array {
-                length: 0,
-                writable: true,
-            },
-            Some(prototype),
-        )?;
+        let object = array_from_list(host, budget, &mut batch, &[])?;
         let mut count = 0u32;
         for index in 0..self.len() {
             let Some(id) = self.canonical(host, budget, &mut batch, index, english)? else {
@@ -212,17 +195,8 @@ impl List {
             if present {
                 continue;
             }
-            let key = batch.intern_index(host, budget, count)?;
+            create_index(host, budget, &mut batch, object, count, value)?;
             count = count.checked_add(1).ok_or(Fault::Overflow)?;
-            if !batch.define(
-                host,
-                budget,
-                object,
-                PropertyKey::String(key),
-                Descriptor::data(value).into(),
-            )? {
-                return Err(Fault::InvalidState);
-            }
         }
         budget.check(host)?;
         batch.commit();

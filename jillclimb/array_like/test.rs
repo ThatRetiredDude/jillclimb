@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use array_like::{array_from_list, element, index_key, length_key, length_of, list_capacity};
+use array_like::{
+    array_from_list, create_index, element, index_key, length_key, length_of, list_capacity,
+};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, WellKnownSymbol};
@@ -159,4 +161,48 @@ fn absent_property_cleanup() {
             );
         }
     }
+}
+
+/// The final array index remains legal. The next integer must never
+/// silently become an ordinary non-index property.
+#[test]
+fn last_array_index() {
+    let (mut budget, mut heap, _) = realm();
+    let (slots, units) = list_capacity(1).unwrap();
+    ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
+    let mut batch = heap.batch();
+    let array = array_from_list(&Local, &mut budget, &mut batch, &[]).unwrap();
+    create_index(
+        &Local,
+        &mut budget,
+        &mut batch,
+        array,
+        u32::MAX - 1,
+        Value::Null,
+    )
+    .unwrap();
+    assert_eq!(
+        batch.kind(array).unwrap(),
+        ObjectKind::Array {
+            length: u32::MAX,
+            writable: true
+        }
+    );
+    assert!(matches!(
+        create_index(
+            &Local,
+            &mut budget,
+            &mut batch,
+            array,
+            u32::MAX,
+            Value::Null
+        ),
+        Err(Fault::Overflow)
+    ));
+    assert!(
+        batch
+            .find_index(&Local, &mut budget, u32::MAX)
+            .unwrap()
+            .is_none()
+    );
 }

@@ -194,16 +194,30 @@ where
         Some(prototype),
     )?;
     for (index, &value) in (0..length).zip(items) {
-        let key = heap.intern_index(host, budget, index)?;
-        if !heap.define(
-            host,
-            budget,
-            object,
-            PropertyKey::String(key),
-            Descriptor::data(value).into(),
-        )? {
-            return Err(Fault::InvalidState);
-        }
+        create_index(host, budget, heap, object, index, value)?;
     }
     Ok(object)
+}
+
+/// Install a data property on a fresh array inside a reserved batch.
+/// Reject 2^32 - 1, which would create a non-index property.
+pub fn create_index<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    object: ObjectId,
+    index: u32,
+    value: Value,
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if index == u32::MAX {
+        return Err(Fault::Overflow);
+    }
+    let key = PropertyKey::String(heap.intern_index(host, budget, index)?);
+    if !heap.define(host, budget, object, key, Descriptor::data(value).into())? {
+        return Err(Fault::InvalidState);
+    }
+    Ok(())
 }

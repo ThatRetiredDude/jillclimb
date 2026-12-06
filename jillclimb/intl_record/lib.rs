@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use array_like::{array_from_list, list_capacity};
+use array_like::{array_from_list, create_index, list_capacity};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::Intrinsic;
 use policy::{Budget, Fault};
@@ -118,11 +118,7 @@ impl Parts {
             return Err(Fault::Overflow);
         }
         let value = record(host, budget, heap, part_fields(kind, text, source))?;
-        let key = PropertyKey::String(heap.intern_index(host, budget, length)?);
-        if !heap.define(host, budget, self.0, key, Descriptor::data(value).into())? {
-            return Err(Fault::InvalidState);
-        }
-        Ok(())
+        create_index(host, budget, heap, self.0, length, value)
     }
 
     pub const fn value(&self) -> Value {
