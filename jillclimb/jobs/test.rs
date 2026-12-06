@@ -334,3 +334,43 @@ fn exact_capacity_at_peak_memory_boundary() {
         ));
     }
 }
+
+/// Intrinsic disposal promises ignore stale resolution, retain the rejection
+/// identity and queue a later reaction directly without a thenable job.
+#[test]
+fn completed_promises() {
+    let host = Store::default();
+    let id = ObjectId::new(1);
+    let other = ObjectId::new(2);
+    let reason = Value::Object(other);
+    let (_, stale) = Promise::new(id);
+    for (result, expected) in [
+        (Ok(()), Settlement::Fulfilled(Value::Undefined)),
+        (Err(reason), Settlement::Rejected(reason)),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let mut jobs = Jobs::new();
+        let mut promise = Promise::completed(id, result);
+        assert!(!promise.claim(stale));
+        assert!(!promise.start_thenable(stale));
+        assert!(promise.valid_idle(id, 3));
+        assert!(!promise.valid_idle(other, 3));
+        assert_eq!(promise.result(), Some(expected));
+        assert!(!promise.handled());
+        assert_eq!(promise.dormant().count(), 0);
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        let reactions = Reactions::default();
+        jobs.then(&host, &mut budget, &mut promise, reactions)
+            .unwrap();
+        assert!(promise.handled());
+        assert_eq!(promise.result(), Some(expected));
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Reaction {
+                promise: id,
+                reactions,
+            })
+        );
+        assert_eq!(jobs.ready(), 0);
+    }
+}

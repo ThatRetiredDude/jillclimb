@@ -329,6 +329,17 @@ impl Promise {
         )
     }
 
+    /// A fresh, settled intrinsic promise with no reactions. Only undefined
+    /// can fulfill it here, so a thenable can never bypass assimilation.
+    pub const fn completed(id: ObjectId, result: Result<(), Value>) -> Self {
+        let (mut promise, _) = Self::new(id);
+        promise.state = State::Settled(match result {
+            Ok(()) => Settlement::Fulfilled(Value::Undefined),
+            Err(reason) => Settlement::Rejected(reason),
+        });
+        promise
+    }
+
     /// Consume a resolving pair before any observable Get(then). The VM
     /// writes the slot back and reloads it after the getter, which may have
     /// attached additional reactions. Duplicate calls are ignored.
