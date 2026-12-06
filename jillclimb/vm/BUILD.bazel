@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/frames",
         "//jillclimb/handler",
         "//jillclimb/heap",
+        "//jillclimb/intrinsic",
         "//jillclimb/policy",
         "//jillclimb/value",
         "//jillclimb/vm_step",

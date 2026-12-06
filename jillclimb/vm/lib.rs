@@ -9,13 +9,14 @@ use core::fmt;
 use bootstrap::Pristine;
 use builtin::BuiltinHost;
 use bytecode::{Goal, Program};
-use call::ErrorKind;
+use call::{BuiltinStep, Call, ErrorKind};
 use cursor::Cursor;
 use environment::{EnvironmentHost, Environments};
 use frames::{Arguments, FrameHost, Stack, View};
 use handler::Handler;
 use heap::{Heap, ObjectKind};
-use policy::{Budget, Fault, Policy, Resource};
+use intrinsic::{Builtin, JsonMethod};
+use policy::{Budget, Fault, Limit, Policy, Resource};
 use value::{StringId, Value};
 use vm_step::{Action, Step, write};
 
@@ -130,6 +131,55 @@ impl<'h, H: Runtime> Realm<'h, H> {
             });
         }
         heap.as_mut().ok_or(Fault::InvalidState)
+    }
+
+    /// Decode UTF-8 JSON data using the original realm intrinsic. Invalid
+    /// UTF-8 and invalid JSON both produce guest syntax errors. The input is
+    /// data, never JavaScript source or a call to an overridable property.
+    pub async fn parse_json(&self, bytes: &[u8]) -> Result<Value, ExecutionError<H::Error>> {
+        let mut lease = Lease::new(&self.state).ok_or(ExecutionError::Busy)?;
+        let state = lease.owned.as_mut().ok_or(Fault::InvalidState)?;
+        let host = self.host;
+        state.budget.check(host)?;
+        if let Limit::Finite(limit) = state.budget.policy().limit(Resource::SourceBytes)
+            && bytes.len() > limit
+        {
+            return Err(Fault::Exhausted(Resource::SourceBytes).into());
+        }
+        let mut frame = state.budget.reserve(host, Resource::Frames, 1)?;
+        frame.charge(host, Resource::Fuel, bytes.len())?;
+        let heap = self.heap(&mut frame, &mut state.heap).await?;
+        let step = if let Ok(text) = str::from_utf8(bytes) {
+            heap.reserve(host, &mut frame, 1, text.len()).await?;
+            let input = Value::String(heap.intern_str(host, &mut frame, text)?);
+            lease.dirty = true;
+            builtin::dispatch(
+                host,
+                &mut frame,
+                heap,
+                Builtin::Json(JsonMethod::Parse),
+                Call {
+                    receiver: Value::Undefined,
+                    new_target: None,
+                    args: &[input],
+                },
+            )
+            .await?
+        } else {
+            BuiltinStep::Error(ErrorKind::Syntax)
+        };
+        let result = match step {
+            BuiltinStep::Return(value) => Ok(value),
+            BuiltinStep::Throw(value) => Err(ExecutionError::Exception(value)),
+            BuiltinStep::Error(kind) => {
+                let value = bootstrap::guest_error(host, &mut frame, heap, kind).await?;
+                lease.dirty = true;
+                Err(ExecutionError::Exception(value))
+            }
+        };
+        frame.check(host)?;
+        lease.dirty = false;
+        result
     }
 
     /// Run verified instructions without consuming or reparsing the program.

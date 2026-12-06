@@ -49,3 +49,27 @@ fn string_read_excludes_execution() {
         .unwrap();
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::String(id));
 }
+
+/// JSON input is strictly decoded data. Errors in either encoding or grammar
+/// produce intrinsic exceptions without poisoning subsequent requests.
+#[test]
+fn decode_json_data() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    for bytes in [b"\"\xff\"".as_slice(), b"1 + 2", b"["] {
+        let Err(ExecutionError::Exception(value)) = run(realm.parse_json(bytes)) else {
+            panic!("expected a JSON exception");
+        };
+        assert_eq!(
+            realm.error_kind(value).unwrap(),
+            Some(jillclimb::ErrorKind::Syntax)
+        );
+    }
+    assert_eq!(run(realm.parse_json(b"1.25")).unwrap(), Value::Number(1.25));
+    let Value::String(id) = run(realm.parse_json(br#""\udfff""#)).unwrap() else {
+        panic!("expected JSON string");
+    };
+    realm
+        .with_string(id, |units| assert_eq!(units, [0xdfff]))
+        .unwrap();
+}
