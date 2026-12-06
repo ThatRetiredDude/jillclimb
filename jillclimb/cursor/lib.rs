@@ -2,9 +2,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use bytecode::Target;
+use bytecode::{FunctionId, Register, Target};
 use environment::{EnvironmentHost, EnvironmentId, Environments};
 use policy::{Budget, Fault, Resource};
+use programs::CodeId;
+use value::{ObjectId, Value};
 
 /// Suspended callers retain the position of the pending instruction so a
 /// guest exception can find the same handler as a synchronous throw.
@@ -14,6 +16,14 @@ pub struct Cursor {
     pub base: EnvironmentId,
     pub current: EnvironmentId,
     pub depth: u32,
+    /// Absent until the current top-level program is retained by the realm.
+    pub code: Option<CodeId>,
+    pub function: Option<FunctionId>,
+    pub callee: Option<ObjectId>,
+    /// Initial receiver supplied to a base constructor.
+    pub construct: Option<ObjectId>,
+    /// A caller instruction's result, or no register for a host or builtin.
+    pub destination: Option<Register>,
 }
 
 impl Cursor {
@@ -23,7 +33,23 @@ impl Cursor {
             base: EnvironmentId::GLOBAL,
             current: EnvironmentId::GLOBAL,
             depth: 0,
+            code: None,
+            function: None,
+            callee: None,
+            construct: None,
+            destination: None,
         }
+    }
+
+    /// A base constructor returning a primitive yields its initial receiver.
+    /// Guest exceptions and terminal faults must bypass this operation.
+    pub const fn returned(&self, value: Value) -> Value {
+        if let Some(object) = self.construct
+            && !matches!(value, Value::Object(_))
+        {
+            return Value::Object(object);
+        }
+        value
     }
 
     pub fn advance<E>(&mut self) -> Result<(), Fault<E>> {

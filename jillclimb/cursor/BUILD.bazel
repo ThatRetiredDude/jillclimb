@@ -8,6 +8,8 @@ interpreter_library(
         "//jillclimb/bytecode",
         "//jillclimb/environment",
         "//jillclimb/policy",
+        "//jillclimb/programs",
+        "//jillclimb/value",
     ],
 )
 
