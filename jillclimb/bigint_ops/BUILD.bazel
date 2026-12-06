@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "host_test", "interpreter_library")
+
+_DEPS = [
+    "//jillclimb/bigint",
+    "//jillclimb/bigint_store",
+    "//jillclimb/bytecode",
+    "//jillclimb/call",
+    "//jillclimb/policy",
+    "//jillclimb/value",
+]
+
+interpreter_library(
+    name = "bigint_ops",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = _DEPS + [
+        "//jillclimb/bigint_bits",
+        "//jillclimb/bigint_convert",
+    ],
+)
+
+host_test(
+    name = "bigint_ops_test",
+    src = "test.rs",
+    deps = [":bigint_ops"] + _DEPS,
+)

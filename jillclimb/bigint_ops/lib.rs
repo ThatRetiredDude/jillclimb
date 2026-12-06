@@ -1,0 +1,332 @@
+//! `BigInt` operations on evaluated primitive operands in one realm.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::cmp::Ordering;
+
+use bigint::{Arithmetic, BigInt, Error};
+use bigint_bits::{Bitwise, Width};
+use bigint_store::{BigIntHost, BigInts};
+use bytecode::{BinaryOp, UnaryOp};
+use call::{BuiltinStep, ErrorKind};
+use policy::{Budget, Fault, Resource};
+use value::{BigIntId, Value};
+
+/// The three primitive cases that can be compared mathematically with an
+/// integer after the caller has performed any required coercions.
+#[derive(Clone, Copy)]
+pub enum Operand<'a> {
+    BigInt(BigIntId),
+    Number(f64),
+    String(&'a [u16]),
+}
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Arithmetic(Arithmetic),
+    Bitwise(Bitwise),
+}
+
+impl Operation {
+    fn capacity(self, left: BigInt<'_>, right: BigInt<'_>) -> Result<usize, Error> {
+        match self {
+            Self::Arithmetic(op) => op.capacity(left, right),
+            Self::Bitwise(op) => op.capacity(left, right),
+        }
+    }
+
+    fn apply<'a, E>(
+        self,
+        left: BigInt<'_>,
+        right: BigInt<'_>,
+        dest: &'a mut [u32],
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<BigInt<'a>, Error<E>> {
+        match self {
+            Self::Arithmetic(op) => op.apply(left, right, dest, tick),
+            Self::Bitwise(op) => op.apply(left, right, dest, tick),
+        }
+    }
+}
+
+/// Decode a validated source token, including the trailing n.
+pub async fn literal<H>(
+    host: &H,
+    budget: &mut Budget,
+    store: &mut BigInts<H>,
+    raw: &[u8],
+) -> Result<BigIntId, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    let size = bigint_convert::parse_capacity(raw.len());
+    store
+        .create(host, budget, size, |_, dest, meter| {
+            bigint_convert::literal(raw, dest, &mut || meter.charge(host, Resource::Fuel, 1))
+        })
+        .await
+        .map_err(fault)
+}
+
+/// An ill-formed string returns `None`. Host and quota errors are terminal.
+pub async fn from_string<H>(
+    host: &H,
+    budget: &mut Budget,
+    store: &mut BigInts<H>,
+    units: &[u16],
+) -> Result<Option<BigIntId>, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    let size = bigint_convert::parse_capacity(units.len());
+    let result = store
+        .create(host, budget, size, |_, dest, meter| {
+            bigint_convert::parse(units, dest, &mut || meter.charge(host, Resource::Fuel, 1))
+        })
+        .await;
+    match result {
+        Ok(id) => Ok(Some(id)),
+        Err(Error::InvalidSyntax) => Ok(None),
+        Err(error) => Err(fault(error)),
+    }
+}
+
+/// Explicit conversion by the `BigInt` function. A non-integral Number
+/// returns `None` for the caller to raise a guest range error.
+pub async fn from_number<H>(
+    host: &H,
+    budget: &mut Budget,
+    store: &mut BigInts<H>,
+    number: f64,
+) -> Result<Option<BigIntId>, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    budget.check(host)?;
+    let size = match bigint_convert::number_capacity(number) {
+        Ok(size) => size,
+        Err(Error::NonIntegral) => return Ok(None),
+        Err(error) => return Err(planning_fault(error)),
+    };
+    let id = store
+        .create(host, budget, size, |_, dest, meter| {
+            bigint_convert::from_number(number, dest, &mut || meter.charge(host, Resource::Fuel, 1))
+        })
+        .await
+        .map_err(fault)?;
+    Ok(Some(id))
+}
+
+/// Explicit rounding by the Number function.
+pub fn to_number<H>(
+    host: &H,
+    budget: &mut Budget,
+    store: &BigInts<H>,
+    id: BigIntId,
+) -> Result<f64, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    bigint_convert::to_number(store.get(id)?, &mut || {
+        budget.charge(host, Resource::Fuel, 1)
+    })
+    .map_err(fault)
+}
+
+pub async fn truncate<H>(
+    host: &H,
+    budget: &mut Budget,
+    store: &mut BigInts<H>,
+    id: BigIntId,
+    bits: usize,
+    signed: bool,
+) -> Result<BigIntId, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    let width = if signed {
+        Width::Signed(bits)
+    } else {
+        Width::Unsigned(bits)
+    };
+    budget.check(host)?;
+    let size = width.capacity(store.get(id)?);
+    // Only unsigned conversion of a negative integer can extend its
+    // magnitude. In this case every extra word is significant.
+    if size > bigint_store::MAX_LIMBS {
+        return Err(Fault::Overflow);
+    }
+    store
+        .create(host, budget, size, |store, dest, meter| {
+            width.apply(
+                store.get(id).map_err(Error::Interrupted)?,
+                dest,
+                &mut || meter.charge(host, Resource::Fuel, 1),
+            )
+        })
+        .await
+        .map_err(fault)
+}
+
+/// No new guest value is retained for a comparison. NaN and non-integer
+/// strings are unordered, including for <= and >=.
+pub async fn compare<H>(
+    host: &H,
+    budget: &mut Budget,
+    store: &BigInts<H>,
+    left: BigIntId,
+    right: Operand<'_>,
+) -> Result<Option<Ordering>, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    let lhs = store.get(left)?;
+    let mut tick = || budget.charge(host, Resource::Fuel, 1);
+    match right {
+        Operand::BigInt(id) => Ok(Some(lhs.compare(store.get(id)?, &mut tick).map_err(fault)?)),
+        Operand::Number(number) => {
+            bigint_convert::compare_number(lhs, number, &mut tick).map_err(fault)
+        }
+        Operand::String(units) => {
+            let size = bigint_convert::parse_capacity(units.len());
+            let (mut scratch, mut guard) = budget
+                .storage(host, size, || host.bigint_buffer(size))
+                .await?;
+            let mut tick = || guard.charge(host, Resource::Fuel, 1);
+            match bigint_convert::parse(units, scratch.as_mut(), &mut tick) {
+                Ok(rhs) => Ok(Some(lhs.compare(rhs, &mut tick).map_err(fault)?)),
+                Err(Error::InvalidSyntax) => Ok(None),
+                Err(error) => Err(fault(error)),
+            }
+        }
+    }
+}
+
+pub async fn unary<H>(
+    host: &H,
+    budget: &mut Budget,
+    store: &mut BigInts<H>,
+    op: UnaryOp,
+    id: BigIntId,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    budget.check(host)?;
+    let value = store.get(id)?;
+    let (operation, lhs) = match op {
+        UnaryOp::Plus => return Ok(BuiltinStep::Error(ErrorKind::Type)),
+        UnaryOp::Void => return Ok(BuiltinStep::Return(Value::Undefined)),
+        UnaryOp::Not => {
+            return Ok(BuiltinStep::Return(Value::Boolean(
+                value.limbs().is_empty(),
+            )));
+        }
+        UnaryOp::ToNumeric => return Ok(BuiltinStep::Return(Value::BigInt(id))),
+        UnaryOp::Increment => (Arithmetic::Add, BigInt::ONE),
+        UnaryOp::Decrement => (Arithmetic::Add, BigInt::NEG_ONE),
+        UnaryOp::Minus => (Arithmetic::Subtract, BigInt::ZERO),
+        UnaryOp::BitNot => (Arithmetic::Subtract, BigInt::NEG_ONE),
+        // typeof is handled by the string-aware operator dispatcher.
+        UnaryOp::Typeof => return Err(Fault::Unsupported),
+        _ => return Err(Fault::InvalidState),
+    };
+    let size = operation.capacity(lhs, value).map_err(planning_fault)?;
+    let id = store
+        .create(host, budget, size, |store, dest, meter| {
+            operation.apply(
+                lhs,
+                store.get(id).map_err(Error::Interrupted)?,
+                dest,
+                &mut || meter.charge(host, Resource::Fuel, 1),
+            )
+        })
+        .await
+        .map_err(fault)?;
+    Ok(BuiltinStep::Return(Value::BigInt(id)))
+}
+
+/// Apply a numeric binary operator after both operands have been converted
+/// to the same numeric type. Guest errors bypass storage requests.
+pub async fn binary<H>(
+    host: &H,
+    budget: &mut Budget,
+    store: &mut BigInts<H>,
+    op: BinaryOp,
+    left: BigIntId,
+    right: BigIntId,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    budget.check(host)?;
+    let lhs = store.get(left)?;
+    let rhs = store.get(right)?;
+    let op = match op {
+        BinaryOp::Add => Operation::Arithmetic(Arithmetic::Add),
+        BinaryOp::Subtract => Operation::Arithmetic(Arithmetic::Subtract),
+        BinaryOp::Multiply => Operation::Arithmetic(Arithmetic::Multiply),
+        BinaryOp::Divide => Operation::Arithmetic(Arithmetic::Divide),
+        BinaryOp::Remainder => Operation::Arithmetic(Arithmetic::Remainder),
+        BinaryOp::BitAnd => Operation::Bitwise(Bitwise::And),
+        BinaryOp::BitOr => Operation::Bitwise(Bitwise::Or),
+        BinaryOp::BitXor => Operation::Bitwise(Bitwise::Xor),
+        BinaryOp::UnsignedRightShift => return Ok(BuiltinStep::Error(ErrorKind::Type)),
+        // TODO(anp) Add signed shifts and exponentiation.
+        BinaryOp::LeftShift | BinaryOp::RightShift | BinaryOp::Exponentiate => {
+            return Err(Fault::Unsupported);
+        }
+        // The caller handles operations involving comparison or objects.
+        BinaryOp::StrictEqual
+        | BinaryOp::StrictNotEqual
+        | BinaryOp::Equal
+        | BinaryOp::NotEqual
+        | BinaryOp::Less
+        | BinaryOp::LessEqual
+        | BinaryOp::Greater
+        | BinaryOp::GreaterEqual
+        | BinaryOp::In
+        | BinaryOp::InstanceOf => return Err(Fault::Unsupported),
+        _ => return Err(Fault::InvalidState),
+    };
+    let size = match op.capacity(lhs, rhs) {
+        Ok(size) => size,
+        Err(Error::ZeroDivisor | Error::NegativeExponent) => {
+            return Ok(BuiltinStep::Error(ErrorKind::Range));
+        }
+        Err(error) => return Err(planning_fault(error)),
+    };
+    let id = store
+        .create(host, budget, size, |store, dest, meter| {
+            op.apply(
+                store.get(left).map_err(Error::Interrupted)?,
+                store.get(right).map_err(Error::Interrupted)?,
+                dest,
+                &mut || meter.charge(host, Resource::Fuel, 1),
+            )
+        })
+        .await
+        .map_err(fault)?;
+    Ok(BuiltinStep::Return(Value::BigInt(id)))
+}
+
+fn planning_fault<E>(error: Error) -> Fault<E> {
+    if error == Error::SizeOverflow {
+        Fault::Overflow
+    } else {
+        Fault::InvalidState
+    }
+}
+
+fn fault<E>(error: Error<Fault<E>>) -> Fault<E> {
+    match error {
+        Error::Interrupted(cause) => cause,
+        Error::SizeOverflow => Fault::Overflow,
+        Error::Capacity => Fault::Capacity,
+        Error::InvalidRadix
+        | Error::InvalidSyntax
+        | Error::NonIntegral
+        | Error::ZeroDivisor
+        | Error::NegativeExponent => Fault::InvalidState,
+    }
+}

@@ -1,0 +1,226 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use bigint_ops::{
+    Operand, binary, compare, from_number, from_string, literal, to_number, truncate, unary,
+};
+use bigint_store::{BigIntHost, BigInts};
+use bytecode::{BinaryOp, UnaryOp};
+use call::{BuiltinStep, ErrorKind};
+use policy::{Budget, Fault, Host, Policy, Resource};
+use value::{BigIntId, Value};
+
+struct Runtime;
+
+impl Host for Runtime {
+    type Error = fmt::Error;
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+impl BigIntHost for Runtime {
+    type BigIntBuffer = Vec<u32>;
+    async fn bigint_buffer(&self, count: usize) -> Result<Vec<u32>, fmt::Error> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(count).map_err(|_| fmt::Error)?;
+        v.resize(count, u32::MAX);
+        Ok(v)
+    }
+}
+
+fn finish<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    let Poll::Ready(value) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("unexpected suspension");
+    };
+    value
+}
+
+fn returned(step: BuiltinStep) -> BigIntId {
+    let BuiltinStep::Return(Value::BigInt(id)) = step else {
+        panic!("unexpected result {step:?}");
+    };
+    id
+}
+
+/// A source token can be loaded, updated, operated on and narrowed in one
+/// realm. Repeated results have canonical IDs, including zero.
+#[test]
+fn dispatch() {
+    let mut meter = Budget::new(&Policy::default());
+    let mut store = BigInts::new();
+    let value = finish(literal(&Runtime, &mut meter, &mut store, b"0xF_Fn")).unwrap();
+    let minus_one = finish(truncate(&Runtime, &mut meter, &mut store, value, 8, true)).unwrap();
+    let zero = BigIntId::new(0);
+    for (op, input, expected) in [
+        (UnaryOp::BitNot, minus_one, zero),
+        (UnaryOp::ToNumeric, value, value),
+        (UnaryOp::Increment, minus_one, zero),
+        (UnaryOp::Decrement, zero, minus_one),
+    ] {
+        assert_eq!(
+            returned(finish(unary(&Runtime, &mut meter, &mut store, op, input)).unwrap()),
+            expected
+        );
+    }
+    assert_eq!(
+        finish(truncate(
+            &Runtime, &mut meter, &mut store, minus_one, 8, false
+        ))
+        .unwrap(),
+        value
+    );
+    for (op, x, y, expected) in [
+        (BinaryOp::Subtract, value, value, zero),
+        (BinaryOp::BitAnd, value, minus_one, value),
+        (BinaryOp::BitOr, value, minus_one, minus_one),
+        (BinaryOp::Remainder, value, minus_one, zero),
+    ] {
+        assert_eq!(
+            returned(finish(binary(&Runtime, &mut meter, &mut store, op, x, y)).unwrap()),
+            expected
+        );
+    }
+}
+
+/// Division by zero and unary plus are guest errors. Invalid IDs are
+/// terminal and can never masquerade as guest exceptions.
+#[test]
+fn failures() {
+    let mut meter = Budget::new(&Policy::default());
+    let mut store = BigInts::new();
+    let zero = BigIntId::new(0);
+    for (op, kind) in [
+        (BinaryOp::Divide, ErrorKind::Range),
+        (BinaryOp::UnsignedRightShift, ErrorKind::Type),
+    ] {
+        assert_eq!(
+            finish(binary(&Runtime, &mut meter, &mut store, op, zero, zero)),
+            Ok(BuiltinStep::Error(kind))
+        );
+    }
+    assert_eq!(
+        finish(unary(&Runtime, &mut meter, &mut store, UnaryOp::Plus, zero)),
+        Ok(BuiltinStep::Error(ErrorKind::Type))
+    );
+    assert_eq!(
+        finish(unary(
+            &Runtime,
+            &mut meter,
+            &mut store,
+            UnaryOp::Plus,
+            BigIntId::new(1)
+        )),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(meter.used(Resource::MemoryBytes), 0);
+}
+
+/// Mixed comparisons use the mathematical value, including a rounded Number
+/// tie. Ill-formed strings are unordered and never survive in the realm.
+#[test]
+fn conversions() {
+    let mut meter = Budget::new(&Policy::default());
+    let mut store = BigInts::new();
+    let a = finish(literal(
+        &Runtime,
+        &mut meter,
+        &mut store,
+        b"9007199254740993n",
+    ))
+    .unwrap();
+    let rounded = 9_007_199_254_740_992.0;
+    let b = finish(from_number(&Runtime, &mut meter, &mut store, rounded))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        to_number(&Runtime, &mut meter, &store, a)
+            .unwrap()
+            .to_bits(),
+        rounded.to_bits()
+    );
+    let memory = meter.used(Resource::MemoryBytes);
+    let text: Vec<_> = "9007199254740993".encode_utf16().collect();
+    for (right, expected) in [
+        (Operand::BigInt(b), Some(Ordering::Greater)),
+        (Operand::Number(rounded), Some(Ordering::Greater)),
+        (Operand::Number(f64::INFINITY), Some(Ordering::Less)),
+        (Operand::Number(f64::NAN), None),
+        (Operand::String(&text), Some(Ordering::Equal)),
+        (Operand::String(&[0xd800]), None),
+        (Operand::String(&[]), Some(Ordering::Greater)),
+    ] {
+        assert_eq!(
+            finish(compare(&Runtime, &mut meter, &store, a, right)),
+            Ok(expected)
+        );
+    }
+    assert_eq!(
+        finish(from_string(&Runtime, &mut meter, &mut store, &text)),
+        Ok(Some(a))
+    );
+    assert_eq!(
+        finish(from_string(&Runtime, &mut meter, &mut store, &[0xd800])),
+        Ok(None)
+    );
+    assert_eq!(
+        finish(from_number(&Runtime, &mut meter, &mut store, 1.5)),
+        Ok(None)
+    );
+    assert_eq!(meter.used(Resource::MemoryBytes), memory);
+}
+
+/// The representable result determines storage needs even under the
+/// permissive preset. Huge sign extension is rejected before allocation.
+#[test]
+fn maximum_width() {
+    let mut meter = Budget::new(&Policy::permissive());
+    let mut store = BigInts::new();
+    let minus = finish(from_number(&Runtime, &mut meter, &mut store, -1.0))
+        .unwrap()
+        .unwrap();
+    let plus = finish(from_number(&Runtime, &mut meter, &mut store, 1.0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        finish(truncate(
+            &Runtime,
+            &mut meter,
+            &mut store,
+            minus,
+            usize::MAX,
+            false
+        )),
+        Err(Fault::Overflow)
+    );
+    assert_eq!(
+        finish(truncate(
+            &Runtime,
+            &mut meter,
+            &mut store,
+            minus,
+            usize::MAX,
+            true
+        )),
+        Ok(minus)
+    );
+    assert_eq!(
+        finish(truncate(
+            &Runtime,
+            &mut meter,
+            &mut store,
+            plus,
+            usize::MAX,
+            false
+        )),
+        Ok(plus)
+    );
+}

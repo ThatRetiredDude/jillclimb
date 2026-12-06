@@ -11,6 +11,9 @@ use bigint::{BigInt, Error};
 use policy::{Budget, Fault, Host, Resource};
 use value::BigIntId;
 
+/// Maximum total number of retained limbs addressable by packed end offsets.
+pub const MAX_LIMBS: usize = 0x7fff_ffff;
+
 /// Storage for signed integer tables and temporary arithmetic limbs.
 pub trait BigIntHost: Host {
     type BigIntBuffer: AsRef<[u32]> + AsMut<[u32]>;
@@ -185,8 +188,11 @@ struct Parts<'a> {
 }
 
 fn encode<E>(end: usize, negative: bool) -> Result<u32, Fault<E>> {
+    if end > MAX_LIMBS {
+        return Err(Fault::Overflow);
+    }
     let offset = u32::try_from(end).map_err(|_| Fault::Overflow)?;
-    Ok(offset.checked_mul(2).ok_or(Fault::Overflow)? | u32::from(negative))
+    Ok((offset << 1) | u32::from(negative))
 }
 
 fn offset<E>(word: u32) -> Result<usize, Fault<E>> {
