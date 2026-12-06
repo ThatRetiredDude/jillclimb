@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/canonical_tag",
         "//jillclimb/coerce",
         "//jillclimb/heap",
+        "//jillclimb/intl_available",
         "//jillclimb/language_tag",
         "//jillclimb/numbering_system",
         "//jillclimb/policy",

@@ -486,3 +486,53 @@ fn numbering_system_extension() {
             .is_none()
     );
 }
+
+/// Canonical inspection only borrows the selected spelling. Roll back
+/// temporary IDs on success, a consumer failure or budget exhaustion.
+#[test]
+fn selected_lease() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::new(&policy);
+        let id = r.text("PT-pt-u-NU-arab");
+        let slots = r.heap.slot_count().unwrap();
+        let expected = b"pt-PT-u-nu-arab".map(u16::from);
+        let mut checks = 0;
+        for limit in 0..10_000 {
+            let mut limits = policy.clone();
+            limits.set(Resource::Fuel, Limit::Finite(limit));
+            let mut budget = Budget::new(&limits);
+            let result = ready(locale_list::with_selected(
+                &Local,
+                &mut budget,
+                &mut r.heap,
+                Some(id),
+                |budget, tag| {
+                    assert_eq!(tag, expected);
+                    locale_list::system_keyword(&Local, budget, tag)
+                },
+            ));
+            assert_eq!(r.heap.slot_count().unwrap(), slots);
+            match result {
+                Err(Fault::Exhausted(Resource::Fuel)) => checks += 1,
+                Ok(Some(Some(System::Arab))) => break,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(checks > 0 && checks < 10_000);
+        let result = ready(locale_list::with_selected(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            Some(id),
+            |_, _| Err::<(), _>(Fault::InvalidState),
+        ));
+        assert!(matches!(result, Err(Fault::InvalidState)));
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+        assert!(
+            r.heap
+                .find(&Local, &mut r.budget, &expected)
+                .unwrap()
+                .is_none()
+        );
+    }
+}

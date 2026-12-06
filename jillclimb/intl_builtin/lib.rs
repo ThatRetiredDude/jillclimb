@@ -559,7 +559,7 @@ where
                 IntlMethod::SupportedLocalesOf | IntlMethod::GetCanonicalLocales
             ) {
                 let kind = if method == IntlMethod::SupportedLocalesOf {
-                    Locales::Supported(call.arg(1))
+                    Locales::Supported(locale_list::Available::English, call.arg(1))
                 } else {
                     Locales::Canonical
                 };

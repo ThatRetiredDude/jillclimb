@@ -23,6 +23,7 @@ pub enum Goal {
     Validate,
     First,
     English,
+    Available(locale_list::Available),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +67,8 @@ impl Selection {
                     let matched = match self.goal {
                         Goal::Validate => false,
                         Goal::First => true,
-                        Goal::English => &language == b"en\0\0\0\0\0\0",
+                        Goal::English => locale_list::Available::English.supports(language),
+                        Goal::Available(service) => service.supports(language),
                     };
                     if matched && self.selected.is_none() {
                         self.selected = Some(tag);

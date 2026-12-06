@@ -15,18 +15,20 @@ use policy::{Budget, Fault, Host, Resource};
 use to_object::to_object_in;
 use value::{ObjectId, PropertyKey, StringId, Value};
 
+pub use intl_available::Available;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Matcher {
     BestFit,
     Lookup,
 }
 
-/// All available services resolve to English. Both matchers use prefix
-/// lookup. Successful filtering retains the entire canonical request.
+/// Both matchers use prefix lookup. Successful filtering retains the
+/// entire canonical request.
 #[derive(Clone, Copy, Debug)]
 pub enum Locales {
     Canonical,
-    Supported(Value),
+    Supported(Available, Value),
 }
 
 #[derive(Clone, Copy)]
@@ -166,7 +168,7 @@ impl List {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        english: bool,
+        available: Option<Available>,
     ) -> Result<ObjectId, Fault<H::Error>>
     where
         H: HeapHost,
@@ -175,7 +177,7 @@ impl List {
         let object = array_from_list(host, budget, &mut batch, &[])?;
         let mut count = 0u32;
         for index in 0..self.len() {
-            let Some(id) = self.canonical(host, budget, &mut batch, index, english)? else {
+            let Some(id) = self.canonical(host, budget, &mut batch, index, available)? else {
                 continue;
             };
             let value = Value::String(id);
@@ -208,7 +210,7 @@ impl List {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         index: usize,
-        english: bool,
+        available: Option<Available>,
     ) -> Result<Option<StringId>, Fault<H::Error>>
     where
         H: HeapHost,
@@ -230,7 +232,9 @@ impl List {
             }
             Ok(used)
         })?;
-        if english && !matches!(batch.string(id)?, [0x65, 0x6e] | [0x65, 0x6e, 0x2d, ..]) {
+        if let Some(service) = available
+            && !service.matches(batch.string(id)?)
+        {
             return Ok(None);
         }
         budget.check(host)?;
@@ -248,10 +252,9 @@ impl List {
     where
         H: HeapHost,
     {
+        let available = (goal == Goal::FirstEnglish).then_some(Available::English);
         for index in 0..self.len() {
-            if let Some(tag) =
-                self.canonical(host, budget, heap, index, goal == Goal::FirstEnglish)?
-            {
+            if let Some(tag) = self.canonical(host, budget, heap, index, available)? {
                 return Ok(Some(tag));
             }
         }
@@ -345,6 +348,31 @@ where
     Ok(Ok(result))
 }
 
+/// Inspect an already selected request in canonical form. The temporary
+/// string cannot escape the batch, even if its inspection fails.
+pub async fn with_selected<H, T>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    selected: Option<StringId>,
+    inspect: impl FnOnce(&mut Budget, &[u16]) -> Result<T, Fault<H::Error>>,
+) -> Result<Option<T>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let Some(id) = selected else { return Ok(None) };
+    let len = write_tag(host, budget, heap.string(id)?, None)?;
+    heap.reserve(host, budget, 1, len).await?;
+    let mut scratch = heap.batch();
+    let tag = List::Single(id)
+        .canonical(host, budget, &mut scratch, 0, None)?
+        .ok_or(Fault::InvalidState)?;
+    let result = inspect(budget, scratch.string(tag)?)?;
+    budget.check(host)?;
+    Ok(Some(result))
+}
+
 /// Extract a supported Unicode numbering system from the original spelling
 /// of an already validated request. Release temporary canonical text.
 pub async fn numbering_system<H>(
@@ -356,20 +384,31 @@ pub async fn numbering_system<H>(
 where
     H: HeapHost,
 {
-    budget.check(host)?;
-    let Some(id) = selected else {
-        return Ok(None);
-    };
-    with_english(host, budget, heap, Value::String(id), |budget, tag| {
-        let Some(tag) = tag else { return Ok(None) };
-        let mut step = || budget.charge(host, Resource::Fuel, 1);
-        let tag = LanguageTag::parse(tag, &mut step)?.ok_or(Fault::InvalidState)?;
-        Ok(tag
-            .keyword(Keyword::NumberingSystem, step)?
-            .and_then(System::parse))
+    let system = with_selected(host, budget, heap, selected, |budget, tag| {
+        if Available::English.matches(tag) {
+            system_keyword(host, budget, tag)
+        } else {
+            Ok(None)
+        }
     })
-    .await?
-    .map_err(|_| Fault::InvalidState)
+    .await?;
+    Ok(system.flatten())
+}
+
+/// Read the numbering system from an already canonicalized tag.
+pub fn system_keyword<H>(
+    host: &H,
+    budget: &mut Budget,
+    units: &[u16],
+) -> Result<Option<System>, Fault<H::Error>>
+where
+    H: Host,
+{
+    let mut step = || budget.charge(host, Resource::Fuel, 1);
+    let tag = LanguageTag::parse(units, &mut step)?.ok_or(Fault::InvalidState)?;
+    Ok(tag
+        .keyword(Keyword::NumberingSystem, step)?
+        .and_then(System::parse))
 }
 
 async fn select<H>(
@@ -424,7 +463,13 @@ pub fn supported<H>(
 where
     H: HeapHost,
 {
-    array(host, budget, heap, locales, Locales::Supported(options))
+    array(
+        host,
+        budget,
+        heap,
+        locales,
+        Locales::Supported(Available::English, options),
+    )
 }
 
 /// Create a fresh array in request order, removing canonical duplicates.
@@ -446,7 +491,7 @@ where
         Ok(size) => size,
         Err(error) => return Ok(BuiltinStep::Error(error)),
     };
-    if let Locales::Supported(options) = kind
+    if let Locales::Supported(_, options) = kind
         && !matches!(options, Value::Undefined)
     {
         let Some(entry) = access::named_v(
@@ -467,7 +512,11 @@ where
         }
     }
     heap.reserve(host, budget, size.slots, size.units).await?;
-    let result = list.collect(host, budget, heap, matches!(kind, Locales::Supported(_)))?;
+    let available = match kind {
+        Locales::Canonical => None,
+        Locales::Supported(service, _) => Some(service),
+    };
+    let result = list.collect(host, budget, heap, available)?;
     Ok(BuiltinStep::Return(Value::Object(result)))
 }
 

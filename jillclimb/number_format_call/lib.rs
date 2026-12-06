@@ -9,6 +9,7 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use constructor_prototype::Step as Prototype;
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, NumberFormatMethod, PluralRulesMethod};
+use locale_list::{Available, Locales};
 use number_format_builtin::{Output, Values};
 use number_options::Service;
 use number_style::Options;
@@ -192,12 +193,12 @@ where
         return Ok(TYPE_ERROR);
     }
     if method == NumberFormatMethod::SupportedLocalesOf {
-        let outcome = pin!(locale_list::supported(
+        let outcome = pin!(locale_list::array(
             host,
             budget,
             heap,
             call.arg(0),
-            call.arg(1)
+            Locales::Supported(Available::Number, call.arg(1))
         ))
         .await?;
         return Ok(CallStep::Complete(outcome));
@@ -266,12 +267,12 @@ where
         return Ok(TYPE_ERROR);
     }
     if method == PluralRulesMethod::SupportedLocalesOf {
-        let outcome = pin!(locale_list::supported(
+        let outcome = pin!(locale_list::array(
             host,
             budget,
             heap,
             call.arg(0),
-            call.arg(1)
+            Locales::Supported(Available::Plural, call.arg(1))
         ))
         .await?;
         return Ok(CallStep::Complete(outcome));
