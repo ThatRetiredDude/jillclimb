@@ -9,11 +9,13 @@ use std::sync::{Arc, Mutex};
 use fixtures::Fixtures;
 use host::run;
 use jillclimb::{
-    CompileError, ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall,
+    CompileError, ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostCall,
     HostResult, ModuleError, Policy, Pristine, Program, Realm, Value, compile, parse,
 };
 
-pub use jillclimb::{Capability, CompileOptions, ErrorKind, Goal, Kind, Node, Resource, Tree};
+pub use jillclimb::{
+    Capability, CompileOptions, ErrorKind, Fault, Goal, Kind, Node, Resource, Tree,
+};
 
 const WRITE: ExtensionId = ExtensionId::new(0);
 const ASSERT: ExtensionId = ExtensionId::new(1);
