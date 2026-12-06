@@ -2,7 +2,7 @@
 #![cfg(test)]
 
 use call::BuiltinStep::Return;
-use call::{BuiltinStep, Call, ErrorKind};
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
@@ -128,6 +128,34 @@ impl Realm {
             panic!()
         };
         self.items(array)
+    }
+
+    fn begin(&mut self, method: ObjectMethod, call: Call<'_>) -> CallStep<object_builtin::Resume> {
+        ready(object_builtin::begin(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            method,
+            call,
+        ))
+        .unwrap()
+    }
+
+    fn resume(
+        &mut self,
+        state: object_builtin::Resume,
+        call: Call<'_>,
+        result: Result<Value, Value>,
+    ) -> CallStep<object_builtin::Resume> {
+        ready(object_builtin::resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            state,
+            call,
+            result,
+        ))
+        .unwrap()
     }
 }
 
@@ -512,4 +540,103 @@ fn enumerate_accessor() {
         realm.object(Value::Null).index(),
         marker.index().checked_add(1).unwrap()
     );
+}
+
+/// The @@toStringTag getter receives a boxed object. A non-string result
+/// uses the original built-in tag and an abrupt completion propagates.
+#[test]
+fn tag_getter() {
+    let mut realm = Realm::new();
+    let getter = realm.heap.intrinsic(Intrinsic::Object).unwrap();
+    let proto = Value::Object(realm.heap.intrinsic(Intrinsic::BooleanPrototype).unwrap());
+    let key = Value::Symbol(realm.heap.well_known(WellKnownSymbol::ToStringTag).unwrap());
+    assert_eq!(
+        realm.call(
+            ObjectMethod::DefineGetter,
+            proto,
+            &[key, Value::Object(getter)]
+        ),
+        Return(Value::Undefined)
+    );
+    let call = Call {
+        receiver: Value::Boolean(true),
+        new_target: None,
+        args: &[],
+    };
+    let custom_tag = realm.text("Customer");
+    for (result, expected) in [
+        (Ok(custom_tag), Return(realm.text("[object Customer]"))),
+        (Ok(Value::Null), Return(realm.text("[object Boolean]"))),
+        (Err(Value::Null), BuiltinStep::Throw(Value::Null)),
+    ] {
+        let CallStep::Call {
+            callee,
+            receiver: Value::Object(id),
+            args: Arguments::None,
+            resume,
+        } = realm.begin(ObjectMethod::ToString, call)
+        else {
+            panic!()
+        };
+        assert_eq!(callee, getter);
+        assert_eq!(realm.heap.kind(id).unwrap(), ObjectKind::Boolean(true));
+        let CallStep::Complete(step) = realm.resume(resume, call, result) else {
+            panic!()
+        };
+        assert_eq!(step, expected);
+    }
+}
+
+/// Both the toString getter and the method it returns receive the original
+/// primitive. The method receives no arguments and its result is uncoerced.
+#[test]
+fn locale_invoke() {
+    let mut realm = Realm::new();
+    let getter = realm.heap.intrinsic(Intrinsic::Number).unwrap();
+    let method = realm.heap.intrinsic(Intrinsic::Object).unwrap();
+    let proto = Value::Object(realm.heap.intrinsic(Intrinsic::NumberPrototype).unwrap());
+    let key = realm.text("toString");
+    assert_eq!(
+        realm.call(
+            ObjectMethod::DefineGetter,
+            proto,
+            &[key, Value::Object(getter)]
+        ),
+        Return(Value::Undefined)
+    );
+    let call = Call {
+        receiver: Value::Number(7.0),
+        new_target: None,
+        args: &[Value::Null],
+    };
+    let CallStep::Call {
+        callee,
+        receiver,
+        args: Arguments::None,
+        resume,
+    } = realm.begin(ObjectMethod::ToLocaleString, call)
+    else {
+        panic!()
+    };
+    assert_eq!(callee, getter);
+    assert_eq!(receiver, call.receiver);
+    let CallStep::Complete(step) = realm.resume(resume, call, Ok(Value::Null)) else {
+        panic!()
+    };
+    assert_eq!(step, TYPE_ERROR);
+    let CallStep::Call {
+        callee,
+        receiver,
+        args: Arguments::None,
+        resume,
+    } = realm.resume(resume, call, Ok(Value::Object(method)))
+    else {
+        panic!()
+    };
+    assert_eq!(callee, method);
+    assert_eq!(receiver, call.receiver);
+    let CallStep::Complete(step) = realm.resume(resume, call, Ok(proto)) else {
+        panic!()
+    };
+    assert_eq!(step, Return(proto));
 }

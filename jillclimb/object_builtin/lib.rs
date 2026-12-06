@@ -4,8 +4,10 @@
 
 use core::pin::pin;
 
+use access::Get;
 use call::BuiltinStep::Return;
-use call::{BuiltinStep, Call, ErrorKind};
+use call::CallStep::Complete;
+use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::to_property_key;
 use descriptor_value::Definition;
 use heap::{Heap, HeapHost, Integrity, ObjectKind};
@@ -18,7 +20,19 @@ use value::{PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
-/// Run with the same heap and budget as the calling guest frame.
+/// Opaque state retained by the calling guest frame.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Action);
+
+#[derive(Clone, Copy, Debug)]
+enum Action {
+    Return,
+    InvokeToString,
+    Tag(&'static str),
+}
+
+/// Synchronous guest operations can be used without a guest call stack.
+/// Embedders with a guest frame dispatcher must use `begin`.
 pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
@@ -29,9 +43,29 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
+    let Complete(step) = pin!(begin(host, budget, heap, method, call)).await? else {
+        return Err(Fault::Unsupported);
+    };
+    Ok(step)
+}
+
+/// Run with the same heap and budget as the calling guest frame.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: ObjectMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
     budget.check(host)?;
+    if call.new_target.is_some() && method != ObjectMethod::Constructor {
+        return Ok(Complete(TYPE_ERROR));
+    }
     let arg = call.arg(0);
-    match method {
+    let step = match method {
         ObjectMethod::Constructor => pin!(construct(host, budget, heap, call)).await,
         ObjectMethod::Create => {
             let prototype = if let Value::Object(id) = arg {
@@ -39,10 +73,10 @@ where
             } else if matches!(arg, Value::Null) {
                 None
             } else {
-                return Ok(TYPE_ERROR);
+                return Ok(Complete(TYPE_ERROR));
             };
             if matches!(call.arg(1), Value::Null) {
-                return Ok(TYPE_ERROR);
+                return Ok(Complete(TYPE_ERROR));
             }
             if !matches!(call.arg(1), Value::Undefined) {
                 // TODO(anp) stage the descriptor list for ObjectDefineProperties.
@@ -98,10 +132,10 @@ where
                 call.receiver
             };
             let Some(id) = pin!(to_object(host, budget, heap, target)).await? else {
-                return Ok(TYPE_ERROR);
+                return Ok(Complete(TYPE_ERROR));
             };
             if method == ObjectMethod::ValueOf {
-                return Ok(Return(Value::Object(id)));
+                return Ok(Complete(Return(Value::Object(id))));
             }
             Ok(Return(
                 heap.prototype(id)?.map_or(Value::Null, Value::Object),
@@ -112,15 +146,15 @@ where
         }
         ObjectMethod::IsPrototypeOf => {
             let Value::Object(mut current) = arg else {
-                return Ok(Return(Value::Boolean(false)));
+                return Ok(Complete(Return(Value::Boolean(false))));
             };
             let Some(prototype) = pin!(to_object(host, budget, heap, call.receiver)).await? else {
-                return Ok(TYPE_ERROR);
+                return Ok(Complete(TYPE_ERROR));
             };
             while let Some(parent) = heap.prototype(current)? {
                 budget.charge(host, Resource::Fuel, 1)?;
                 if parent == prototype {
-                    return Ok(Return(Value::Boolean(true)));
+                    return Ok(Complete(Return(Value::Boolean(true))));
                 }
                 current = parent;
             }
@@ -139,7 +173,9 @@ where
         | ObjectMethod::LookupSetter => {
             pin!(legacy_accessor(host, budget, heap, method, call)).await
         }
-        ObjectMethod::ToString => pin!(object_string(host, budget, heap, call.receiver)).await,
+        ObjectMethod::ToString | ObjectMethod::ToLocaleString => {
+            return pin!(object_string(host, budget, heap, method, call.receiver)).await;
+        }
         ObjectMethod::GetOwnPropertyNames => {
             pin!(own_properties(host, budget, heap, arg, Properties::Names)).await
         }
@@ -167,8 +203,35 @@ where
         ObjectMethod::Assign
         | ObjectMethod::DefineProperties
         | ObjectMethod::FromEntries
-        | ObjectMethod::GroupBy
-        | ObjectMethod::ToLocaleString => Err(Fault::Unsupported),
+        | ObjectMethod::GroupBy => Err(Fault::Unsupported),
+    }?;
+    Ok(Complete(step))
+}
+
+pub async fn resume<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    state: Resume,
+    call: Call<'_>,
+    result: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let value = match result {
+        Ok(value) => value,
+        Err(error) => {
+            heap.check_value(error)?;
+            return Ok(Complete(BuiltinStep::Throw(error)));
+        }
+    };
+    heap.check_value(value)?;
+    match state.0 {
+        Action::Return => Ok(Complete(Return(value))),
+        Action::InvokeToString => invoke(heap, value, call.receiver),
+        Action::Tag(fallback) => pin!(tag_string(host, budget, heap, value, fallback)).await,
     }
 }
 
@@ -365,58 +428,114 @@ async fn object_string<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
+    method: ObjectMethod,
     receiver: Value,
-) -> Result<BuiltinStep, Fault<H::Error>>
+) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     let object = pin!(to_object(host, budget, heap, receiver)).await?;
-    let tag = if let Some(object) = object {
+    if method == ObjectMethod::ToLocaleString {
+        let Some(object) = object else {
+            return Ok(Complete(TYPE_ERROR));
+        };
+        let Some(name) = heap.find(host, budget, &b"toString".map(u16::from))? else {
+            return Ok(Complete(TYPE_ERROR));
+        };
+        // Invoke uses GetV, preserving the original receiver for both calls.
+        return match access::get(host, budget, heap, object, PropertyKey::String(name))? {
+            Get::Value(target) => invoke(heap, target, receiver),
+            Get::Getter(callee) => Ok(CallStep::Call {
+                callee,
+                receiver,
+                args: Arguments::None,
+                resume: Resume(Action::InvokeToString),
+            }),
+        };
+    }
+
+    let (tag, fallback) = if let Some(object) = object {
         let fallback = builtin_tag(heap.kind(object)?);
         let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::ToStringTag)?);
-        if let Some(descriptor) = heap.lookup(host, budget, object, key)? {
-            if let Kind::Data {
-                value: Value::String(tag),
-                ..
-            } = descriptor.kind
-            {
-                let count = heap
-                    .string(tag)?
-                    .len()
-                    .checked_add("[object ]".len())
-                    .ok_or(Fault::Overflow)?;
-                pin!(heap.reserve(host, budget, 1, count)).await?;
-                let id = heap.create_string(host, budget, count, |strings, output, budget| {
-                    let text = strings.get(tag).ok_or(Fault::InvalidState)?;
-                    let mut dest = output.iter_mut();
-                    for unit in "[object "
-                        .encode_utf16()
-                        .chain(text.iter().copied())
-                        .chain("]".encode_utf16())
-                    {
-                        budget.charge(host, Resource::Fuel, 1)?;
-                        *dest.next().ok_or(Fault::Capacity)? = unit;
-                    }
-                    if dest.next().is_some() {
-                        return Err(Fault::InvalidState);
-                    }
-                    Ok(count)
-                })?;
-                return Ok(Return(Value::String(id)));
-            }
-            // TODO(anp) resume after evaluating an inherited Symbol.toStringTag getter.
-            if matches!(descriptor.kind, Kind::Accessor { get: Some(_), .. }) {
-                return Err(Fault::Unsupported);
+        match access::get(host, budget, heap, object, key)? {
+            Get::Value(value) => (value, fallback),
+            Get::Getter(callee) => {
+                return Ok(CallStep::Call {
+                    callee,
+                    receiver: Value::Object(object),
+                    args: Arguments::None,
+                    resume: Resume(Action::Tag(fallback)),
+                });
             }
         }
-        fallback
     } else if matches!(receiver, Value::Undefined) {
-        "[object Undefined]"
+        (Value::Undefined, "[object Undefined]")
     } else {
-        "[object Null]"
+        (Value::Undefined, "[object Null]")
     };
-    pin!(heap.reserve(host, budget, 1, tag.len())).await?;
-    Ok(Return(Value::String(heap.intern_str(host, budget, tag)?)))
+    pin!(tag_string(host, budget, heap, tag, fallback)).await
+}
+
+fn invoke<H>(
+    heap: &Heap<H>,
+    target: Value,
+    receiver: Value,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Value::Object(callee) = target
+        && heap.kind(callee)?.is_callable()
+    {
+        return Ok(CallStep::Call {
+            callee,
+            receiver,
+            args: Arguments::None,
+            resume: Resume(Action::Return),
+        });
+    }
+    Ok(Complete(TYPE_ERROR))
+}
+
+async fn tag_string<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    value: Value,
+    fallback: &'static str,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let Value::String(tag) = value else {
+        pin!(heap.reserve(host, budget, 1, fallback.len())).await?;
+        return Ok(Complete(Return(Value::String(
+            heap.intern_str(host, budget, fallback)?,
+        ))));
+    };
+    let count = heap
+        .string(tag)?
+        .len()
+        .checked_add("[object ]".len())
+        .ok_or(Fault::Overflow)?;
+    pin!(heap.reserve(host, budget, 1, count)).await?;
+    let id = heap.create_string(host, budget, count, |strings, output, budget| {
+        let text = strings.get(tag).ok_or(Fault::InvalidState)?;
+        let mut dest = output.iter_mut();
+        for unit in "[object "
+            .encode_utf16()
+            .chain(text.iter().copied())
+            .chain("]".encode_utf16())
+        {
+            budget.charge(host, Resource::Fuel, 1)?;
+            *dest.next().ok_or(Fault::Capacity)? = unit;
+        }
+        if dest.next().is_some() {
+            return Err(Fault::InvalidState);
+        }
+        Ok(count)
+    })?;
+    Ok(Complete(Return(Value::String(id))))
 }
 
 const fn builtin_tag(kind: ObjectKind) -> &'static str {
