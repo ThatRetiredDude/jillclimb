@@ -212,6 +212,26 @@ impl<'a> Scenario<'a> {
             &mut history.input(codec),
         ))
         .unwrap();
+        // The new checkpoint must carry the *stricter* ceiling even when
+        // the next host changes codec and asks for unlimited execution.
+        let other = match codec {
+            Encoding::Fixed => Encoding::Varint,
+            Encoding::Varint => Encoding::Fixed,
+        };
+        let mut out = Output::new(other);
+        let restricted = exhausted.snapshot(&mut out).unwrap();
+        assert_eq!(restricted.budget().used(Resource::Fuel), spent);
+        assert_eq!(
+            restricted.budget().policy().limit(Resource::Fuel),
+            Limit::Finite(spent)
+        );
+        let resumed = run(Realm::restore(
+            &Local,
+            &Policy::permissive(),
+            &restricted,
+            &mut out.input(),
+        ))
+        .unwrap();
         let script = run(compile(
             &Local,
             self.check,
@@ -219,10 +239,32 @@ impl<'a> Scenario<'a> {
             &policy,
         ))
         .unwrap();
+        for instance in [&exhausted, &resumed] {
+            assert!(matches!(
+                run(instance.execute(&script)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+        }
+
+        // The historical size fits exactly but the additional current
+        // fields do not. A failed export must leave the idle realm usable.
+        assert!(restricted.bytes() > history.bytes());
+        let mut policy = Policy::permissive();
+        policy.set(Resource::SnapshotBytes, Limit::Finite(history.bytes()));
+        let bounded = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut history.input(codec),
+        ))
+        .unwrap();
         assert!(matches!(
-            run(exhausted.execute(&script)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            bounded.snapshot(&mut Output::new(other)),
+            Err(SnapshotError::Fault(Fault::Exhausted(
+                Resource::SnapshotBytes
+            )))
         ));
+        self.finish(&bounded);
     }
 }
 
