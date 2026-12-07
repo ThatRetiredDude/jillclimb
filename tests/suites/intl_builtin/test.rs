@@ -235,6 +235,14 @@ fn normalize() {
     let bad = js.text("nfC");
     assert_eq!(js.normalize(input, bad).unwrap(), RANGE_ERROR);
     assert_eq!(js.normalize(Value::Null, bad).unwrap(), TYPE_ERROR);
+    ready(js.heap.reserve(&js.host, &mut js.budget, 1, 0)).unwrap();
+    let symbol = Value::Symbol(
+        js.heap
+            .create_symbol(&js.host, &mut js.budget, None)
+            .unwrap(),
+    );
+    assert_eq!(js.normalize(symbol, bad).unwrap(), TYPE_ERROR);
+    assert_eq!(js.normalize(input, symbol).unwrap(), TYPE_ERROR);
     let number = result(
         js.normalize(Value::Number(-1.25), Value::Undefined)
             .unwrap(),
@@ -425,14 +433,11 @@ fn refused_next() {
     }
 }
 
-/// Fuel exhaustion in lookahead or record construction must not advance
-/// the iterator or publish a partly populated result.
-#[test]
-fn limited_result() {
+fn check_iterator_limits(input: &str, next_index: usize) {
     let prepare = |policy: &Policy| {
         let mut js = Fixture::new(policy);
         let s = result(js.construct(&[]));
-        let text = js.text("ab");
+        let text = js.text(input);
         let segments = js.invoke(IntlMethod::Segment, s, &[text]);
         let it = js.invoke(IntlMethod::Iterator, segments, &[]);
         (js, it)
@@ -440,15 +445,13 @@ fn limited_result() {
     for mut policy in [Policy::default(), Policy::permissive()] {
         let (mut js, it) = prepare(&policy);
         let start = js.budget.used(Resource::Fuel);
-        assert!(matches!(
-            js.invoke(IntlMethod::Next, it, &[]),
-            Value::Object(_)
-        ));
+        let first = js.invoke(IntlMethod::Next, it, &[]);
         let end = js.budget.used(Resource::Fuel);
+        assert_eq!(js.get(first, "done"), Value::Boolean(input.is_empty()));
         assert!(end > start);
         assert!(matches!(
             js.heap.kind(id(it)).unwrap(),
-            ObjectKind::SegmentIterator { index: 1, .. }
+            ObjectKind::SegmentIterator { index, .. } if index == next_index
         ));
         for limit in start..=end {
             policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(limit));
@@ -470,9 +473,72 @@ fn limited_result() {
                 assert_eq!(js.budget.used(Resource::Fuel), limit);
                 assert!(matches!(
                     js.heap.kind(id(it)).unwrap(),
-                    ObjectKind::SegmentIterator { index: 1, .. }
+                    ObjectKind::SegmentIterator { index, .. } if index == next_index
                 ));
             }
+        }
+    }
+}
+
+/// Exhaustion in a boundary scan or even a final, empty iterator result
+/// cannot advance the cursor or publish a partly populated record.
+#[test]
+fn limited_result() {
+    check_iterator_limits("ab", 1);
+    check_iterator_limits("", 0);
+}
+
+/// Recheck stored iterator links and reject offsets inside a grapheme,
+/// inside a surrogate pair or past the end, without advancing the cursor.
+#[test]
+fn invalid_iterator_state() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut js = Fixture::new(&policy);
+        let s = result(js.construct(&[]));
+        let text = js.text("a\u{301}𐐀");
+        let Value::String(input) = text else {
+            panic!("string input")
+        };
+        let valid = js.invoke(IntlMethod::Segment, s, &[text]);
+        let iterator = js.invoke(IntlMethod::Iterator, valid, &[]);
+        ready(js.heap.reserve(&js.host, &mut js.budget, 6, 0)).unwrap();
+        let wrong = js
+            .heap
+            .create_object(
+                &js.host,
+                &mut js.budget,
+                ObjectKind::Segments {
+                    segmenter: id(valid),
+                    input,
+                },
+                None,
+            )
+            .unwrap();
+        for (segments, index) in [
+            (id(s), 0),
+            (wrong, 0),
+            (id(valid), 1),
+            (id(valid), 3),
+            (id(valid), usize::MAX),
+        ] {
+            let kind = ObjectKind::SegmentIterator { segments, index };
+            let it = js
+                .heap
+                .create_object(&js.host, &mut js.budget, kind, None)
+                .unwrap();
+            let slots = js.heap.slot_count().unwrap();
+            assert!(matches!(
+                js.method(IntlMethod::Next, Value::Object(it), &[]),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(js.heap.slot_count().unwrap(), slots);
+            assert_eq!(js.heap.kind(it).unwrap(), kind);
+        }
+        for index in [0.0, 2.0] {
+            let row = js.invoke(IntlMethod::Next, iterator, &[]);
+            let part = js.get(row, "value");
+            assert_eq!(js.get(part, "input"), text);
+            assert_eq!(js.get(part, "index"), Value::Number(index));
         }
     }
 }

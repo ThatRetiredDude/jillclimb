@@ -8,7 +8,7 @@ use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intl_builtin::{Resume, begin, resume};
 use jillclimb_intrinsic::{IntlMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Policy};
+use jillclimb_policy::{Budget, Fault, Policy};
 use jillclimb_property::{Change, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -241,12 +241,32 @@ fn method_conversion() {
         ObjectKind::Array { length: 45, .. }
     ));
     call.receiver = Value::Object(segmenter);
+    // The single-step adapter cannot silently skip a guest conversion.
+    assert!(matches!(
+        ready(jillclimb_intl_builtin::call(
+            &Local,
+            &mut g.budget,
+            &mut g.heap,
+            IntlMethod::Segment,
+            call
+        )),
+        Err(Fault::Unsupported)
+    ));
     let next = pending(
         g.begin(IntlMethod::Segment, call),
         function,
         input,
         &[string],
     );
+    // Neither brand established before suspension applies to a changed receiver.
+    let wrong = Call {
+        receiver: Value::Object(input),
+        ..call
+    };
+    assert!(matches!(
+        g.resume(next, wrong, Ok(text)),
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
     let segments = returned(g.resume(next, call, Ok(text)));
     call.receiver = Value::Object(segments);
     let next = pending(
@@ -255,6 +275,10 @@ fn method_conversion() {
         input,
         &[number],
     );
+    assert!(matches!(
+        g.resume(next, wrong, Ok(Value::Number(2.0))),
+        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+    ));
     let _ = returned(g.resume(next, call, Ok(Value::Number(2.0))));
     assert!(matches!(
         g.resume(next, call, Ok(Value::Number(3.0))),
