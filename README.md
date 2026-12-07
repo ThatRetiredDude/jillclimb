@@ -16,6 +16,7 @@ unset TMPDIR
 bazel build //jillclimb
 bazel test --nocache_test_results \
   //tests/suites/host:example //tests/suites/host:functions \
+  //tests/suites/module_graph:graph_test //tests/suites/module_jobs:module_jobs_test \
   //tests/suites/cache:cache_test //tests/suites/extension/integration:extension_api_test \
   //tests/suites/bytecode:bytecode_test //tests/suites/threads:threads_test \
   //tests/suites/shared_store:shared_store_test //tests/suites/shared_effect:shared_effect_test \
@@ -63,10 +64,20 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   originating realm.
 - **Authority and scheduling.** Clock, randomness and guest string compilation
   require host opt-in. Grant only the [extensions](tests/suites/extension/integration/test.rs)
-  the guest may use. Authorize module access through the loader supplied to
-  `Realm::execute_module`. Drive [promise jobs](tests/suites/host/functions.rs)
+  the guest may use. Drive [promise jobs](tests/suites/host/functions.rs)
   with `Realm::run_next_job`. Signal cancellation through `Host::cancelled`
   and wake pending operations. Interruption can retire the realm.
+- **Modules.** Supply a registry of compiled modules and a loader to
+  [`Realm::execute_module`](tests/suites/module_graph/test.rs). For an async
+  graph, advance jobs and check the returned promise with `Realm::promise_result`.
+  It can still be pending when the job queue is empty. To service
+  [dynamic imports](tests/suites/module_jobs/test.rs), enable
+  `Host::allow_dynamic_import`. On each turn, try `Realm::run_next_module_job`.
+  If it returns `Ok(false)`, call `Realm::run_next_job`.
+  `ModuleLoader::resolve_dynamic` must authorize each load, even for
+  repeated requests or after restore. Keep referrer IDs local to the running
+  instance and registry. Matching source text cannot supply a missing
+  referrer for legacy code.
 - **Sharing.** Agents are isolated by default. [Bind a shared buffer](tests/suites/shared_store/test.rs)
   with `Realm::bind_shared` or [authorize attachment during a host call](tests/suites/shared_effect/test.rs).
   Attachment replaces the local bytes and preserves aliases. Never redirect a
@@ -84,24 +95,24 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   trusted code, which can then run forever or exhaust process resources.
   Verification, cancellation and capability checks still apply.
 - **Caches.** [Export and import](tests/suites/cache/cache_test.rs) use typed
-  records. Import accepts the current bytecode version and checks source,
-  options, script or module goal and bytecode structure under the caller's
-  limits. Authenticate cache entries.
-  Verification cannot prove that the instructions implement the source.
+  records. Import checks the exact source, options and script or module goal.
+  It upgrades supported older records and verifies every program under the
+  caller's import budget. Authenticate cache entries. Structural verification
+  cannot prove that the instructions implement the source.
   For [hand-built bytecode](tests/suites/bytecode/bytecode_test.rs), resolve
   forward patches within the issuing `Builder::writer` callback. Finishing
   the builder still verifies the entire image.
 - **Snapshots.** [Snapshot between evaluations](tests/suites/snapshot_examples/round_trip.rs)
   using a [host-selected encoding](tests/suites/snapshot_examples/lib.rs).
-  Exporting a live module namespace returns `Fault::Unsupported`. Discard
-  partial output. Keep the checkpoint separate from the guest stream.
+  Snapshots can preserve live module namespaces and pending jobs.
+  Discard partial output. Keep the checkpoint separate from the guest stream.
   Authenticate the pair outside Jillclimb and prevent rollback. Restore
   into a fresh realm under the tighter of saved and current limits. Host
   functions start unbound. [Rebind by trusted identity](tests/suites/snapshot_examples/rebind.rs)
   with `Realm::bind_function` only if every alias may use the service.
-  [Historical upgrades](tests/suites/snapshot_history/realms/test.rs) also
-  require authenticated writer identity and storage widths. Earlier realm
-  schemas currently require an empty heap.
+  For [historical upgrades](tests/suites/snapshot_history/realms/test.rs),
+  authenticate the writer revision and storage widths along with the pair.
+  Replay of initialized heaps from older writers is incomplete.
 
 ## Limits
 
