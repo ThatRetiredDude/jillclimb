@@ -3,6 +3,7 @@
 
 use std::collections::TryReserveError;
 use std::io;
+use std::pin::pin;
 use std::sync::OnceLock;
 
 use jillclimb_host::{Local, run};
@@ -91,6 +92,11 @@ impl<H: Runtime<Error = TryReserveError>> Requests<'_, '_, H> {
     /// Prepare only dependencies of the next authorized request. The
     /// actual loader call repeats the exact name check before granting it.
     pub fn drain(&mut self) -> Result<(), ExecutionError<TryReserveError>> {
+        run(pin!(self.ready_jobs()))
+    }
+
+    /// Keep the mutually exclusive job futures in one pinned frame.
+    async fn ready_jobs(&mut self) -> Result<(), ExecutionError<TryReserveError>> {
         let registry = &mut self.registry;
         loop {
             let pending = self
@@ -102,10 +108,10 @@ impl<H: Runtime<Error = TryReserveError>> Requests<'_, '_, H> {
                     registry.prepare(index)?;
                     registry.discover(start)?;
                 }
-                if !run(self.realm.run_next_module_job(&registry.programs, registry))? {
+                if !pin!(self.realm.run_next_module_job(&registry.programs, registry)).await? {
                     return Err(Fault::InvalidState.into());
                 }
-            } else if !run(self.realm.run_next_job())? {
+            } else if !pin!(self.realm.run_next_job()).await? {
                 return Ok(());
             }
         }
@@ -155,7 +161,7 @@ impl<'a> Registry<'a> {
             .map_err(|_| Fault::InvalidState)?;
         self.root_key = Some(key);
         self.discover(start)?;
-        run(realm.execute_module(key, &self.programs, self))
+        run(pin!(realm.execute_module(key, &self.programs, self)))
     }
 
     /// Stable registry keys distinguish even byte-identical named files.
