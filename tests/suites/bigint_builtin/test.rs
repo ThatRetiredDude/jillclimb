@@ -7,14 +7,14 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_bigint_builtin::{Resume, begin};
+use jillclimb_bigint_builtin::{Resume, begin, to_bigint, to_biguint64, to_i128};
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_intrinsic::{BigIntMethod, Builtin, Intrinsic, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
 use jillclimb_property::Partial;
-use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
+use jillclimb_value::{BigIntId, ObjectId, PropertyKey, StringId, Value};
 
 struct Realm {
     host: Provider,
@@ -717,5 +717,72 @@ fn bounded_integers() {
         assert_eq!(r.host.delay.load(Relaxed), 1);
         assert_eq!(r.budget.used(Resource::MemoryBytes), before);
         assert!(!r.integers.contains(BigIntId::new(3)));
+    }
+}
+
+/// Primitive-only paths cannot bypass guest coercion or turn failed lookups
+/// into guest exceptions. A prior stop wins even over an invalid handle.
+#[test]
+fn primitive_entry_errors_are_terminal() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut r, [object, _]) = Realm::with_policy(&policy);
+        let memory = r.budget.used(Resource::MemoryBytes);
+        let missing = Value::String(StringId::new(u32::MAX));
+        r.host.delay.store(1, Relaxed);
+        for (input, cause) in [
+            (object, Fault::Unsupported),
+            (missing, Fault::InvalidState),
+            (Value::BigInt(BigIntId::new(1)), Fault::InvalidState),
+        ] {
+            assert_eq!(
+                to_i128(&r.host, &mut r.budget, &r.heap, &r.integers, input).unwrap_err(),
+                cause
+            );
+            assert_eq!(
+                to_biguint64(&r.host, &mut r.budget, &r.heap, &r.integers, input).unwrap_err(),
+                cause
+            );
+        }
+        assert_eq!(
+            finish(to_bigint(
+                &r.host,
+                &mut r.budget,
+                &r.heap,
+                &mut r.integers,
+                object
+            )),
+            Err(Fault::Unsupported)
+        );
+        // Only the VM's Intl dispatcher can interpret these guest options.
+        let frame = Call {
+            receiver: Value::BigInt(BigIntId::new(0)),
+            new_target: None,
+            args: &[Value::Undefined, object],
+        };
+        assert_eq!(
+            r.start(BigIntMethod::ToLocaleString, frame).unwrap_err(),
+            Fault::Unsupported
+        );
+
+        r.host.cancelled.store(true, Relaxed);
+        assert_eq!(
+            to_i128(&r.host, &mut r.budget, &r.heap, &r.integers, missing),
+            Err(Fault::Cancelled)
+        );
+        r.host.cancelled.store(false, Relaxed);
+        assert_eq!(
+            to_biguint64(
+                &r.host,
+                &mut r.budget,
+                &r.heap,
+                &r.integers,
+                Value::Boolean(true)
+            ),
+            Err(Fault::Cancelled)
+        );
+        assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
+        assert_eq!(r.budget.used(Resource::HostOperations), 0);
+        assert_eq!(r.host.delay.load(Relaxed), 1);
+        assert!(!r.integers.contains(BigIntId::new(1)));
     }
 }

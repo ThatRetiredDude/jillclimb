@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint::BigInt;
-use jillclimb_bigint_format::format;
+use jillclimb_bigint_format::{capacity, concatenate, format};
 use jillclimb_heap::{Heap, HeapHost, HeapSlot};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_value::StringId;
@@ -228,6 +228,70 @@ fn concatenate_once() {
             };
             assert_eq!(heap.string(id).unwrap(), expected);
             assert!(heap.find(&host, &mut budget, &digits).unwrap().is_none());
+        }
+    }
+}
+
+/// At each fuel boundary on either side of a concatenation, the old UTF-16
+/// value survives. Only the complete result can acquire a string identity.
+#[test]
+fn concatenate_fuel_boundaries() {
+    let host = Provider::default();
+    let value = BigInt::new(true, &[0, 1]).unwrap();
+    let digits = b"-4294967296".map(u16::from);
+    let units = [0xd800, 0, 0xdc00];
+    let size = 2 * units.len() + capacity::<fmt::Error>(value, 10).unwrap();
+    let seed = |policy: &Policy| {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(policy);
+        finish(heap.reserve(&host, &mut budget, 2, size)).unwrap();
+        let text = heap.intern(&host, &mut budget, &units).unwrap();
+        (heap, budget, text)
+    };
+    for first in [true, false] {
+        let expected = if first {
+            [digits.as_slice(), units.as_slice()].concat()
+        } else {
+            [units.as_slice(), digits.as_slice()].concat()
+        };
+        let (mut heap, mut budget, text) = seed(&Policy::permissive());
+        let start = budget.used(Resource::Fuel);
+        let id = finish(concatenate(
+            &host,
+            &mut budget,
+            &mut heap,
+            value,
+            text,
+            first,
+        ))
+        .unwrap();
+        let end = budget.used(Resource::Fuel);
+        assert!(end > start);
+        assert_eq!(heap.string(id).unwrap(), expected);
+        for mut policy in [Policy::default(), Policy::permissive()] {
+            for fuel in start..=end {
+                policy.set(Resource::Fuel, Limit::Finite(fuel));
+                let (mut heap, mut budget, text) = seed(&policy);
+                let memory = budget.used(Resource::MemoryBytes);
+                let result = finish(concatenate(
+                    &host,
+                    &mut budget,
+                    &mut heap,
+                    value,
+                    text,
+                    first,
+                ));
+                if fuel == end {
+                    assert_eq!(result, Ok(id));
+                    assert_eq!(heap.string(id).unwrap(), expected);
+                } else {
+                    assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+                    assert_eq!(heap.string(id), Err(Fault::InvalidState));
+                }
+                assert_eq!(heap.string(text).unwrap(), units);
+                assert_eq!(budget.used(Resource::MemoryBytes), memory);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+            }
         }
     }
 }

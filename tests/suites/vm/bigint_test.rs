@@ -275,6 +275,8 @@ fn integer_operators() {
     for source in [
         "(-3n)**5n === -243n",
         "(1n << 128n) - 1n === 0xffffffffffffffffffffffffffffffffn",
+        "const carry = 0xffffffffffffffffn + 1n; \
+         (carry ^ -1n) === -0x10000000000000001n && (carry ^ -carry) === -0x20000000000000000n",
         "-11n / 3n === -3n && -11n % 3n === -2n",
         "-1n < -0.5 && 9007199254740993n > 9007199254740992",
         "-2147483647n > -2147483648",
