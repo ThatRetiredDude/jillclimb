@@ -22,7 +22,7 @@ struct TestHost {
     inject: Mutex<Option<(Request, Failure)>>,
     cancelled: Arc<AtomicBool>,
     cancel_on_drop: Arc<AtomicBool>,
-    substitute: Arc<AtomicBool>,
+    substitute: Arc<Mutex<Option<Substitute>>>,
     requests: AtomicUsize,
     live: Arc<AtomicUsize>,
 }
@@ -41,23 +41,35 @@ impl TestHost {
             .map(|(_, failure)| failure);
         let len = match failure {
             Some(Failure::Refuse) => return Err(io::ErrorKind::OutOfMemory.into()),
-            Some(Failure::Short) => slots - 1,
-            Some(Failure::Long) => slots + 1,
-            _ => slots,
+            Some(Failure::Short) => slots.checked_sub(1).ok_or(io::ErrorKind::InvalidInput)?,
+            Some(Failure::Long) => slots.checked_add(1).ok_or(io::ErrorKind::OutOfMemory)?,
+            Some(Failure::Pending) | None => slots,
         };
-        self.live.fetch_add(1, Relaxed);
-        let buffer = Buffer {
-            data: vec![initial; len],
-            live: Arc::clone(&self.live),
-            cancelled: Arc::clone(&self.cancelled),
-            cancel_on_drop: Arc::clone(&self.cancel_on_drop),
-            substitute: Arc::clone(&self.substitute),
-            blank: [initial],
-        };
+        let buffer = self.reserve(len, initial)?;
         if matches!(failure, Some(Failure::Pending)) {
             std::future::pending::<()>().await;
         }
         Ok(buffer)
+    }
+
+    fn reserve<T>(&self, len: usize, initial: T) -> io::Result<Buffer<T>>
+    where
+        T: Copy,
+    {
+        // Keep the substitute in the same allocation, outside the normal view.
+        let extent = len.checked_add(1).ok_or(io::ErrorKind::OutOfMemory)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(extent)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
+        data.resize(extent, initial);
+        self.live.fetch_add(1, Relaxed);
+        Ok(Buffer {
+            data,
+            live: Arc::clone(&self.live),
+            cancelled: Arc::clone(&self.cancelled),
+            cancel_on_drop: Arc::clone(&self.cancel_on_drop),
+            substitute: Arc::clone(&self.substitute),
+        })
     }
 }
 
@@ -96,27 +108,34 @@ enum Failure {
     Pending,
 }
 
+#[derive(Clone, Copy)]
+enum Substitute {
+    Blank,
+    Overlong,
+}
+
 struct Buffer<T> {
     data: Vec<T>,
     live: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     cancel_on_drop: Arc<AtomicBool>,
-    substitute: Arc<AtomicBool>,
-    blank: [T; 1],
+    substitute: Arc<Mutex<Option<Substitute>>>,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
     fn as_ref(&self) -> &[T] {
-        &self.data
+        self.data.split_last().unwrap().1
     }
 }
 
 impl<T> AsMut<[T]> for Buffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
-        if self.substitute.load(Relaxed) {
-            return &mut self.blank;
+        let substitute = *self.substitute.lock().unwrap();
+        match substitute {
+            Some(Substitute::Blank) => std::slice::from_mut(self.data.last_mut().unwrap()),
+            Some(Substitute::Overlong) => &mut self.data,
+            None => self.data.split_last_mut().unwrap().1,
         }
-        &mut self.data
     }
 }
 
@@ -137,6 +156,17 @@ where
         panic!("unexpected suspension");
     };
     value
+}
+
+fn prepare_reused_window(host: &TestHost, stack: &mut Stack<'_, TestHost, usize>) {
+    ready(stack.push(host, 1, 1, NONE)).unwrap();
+    stack.top().unwrap().registers[0] = Value::Null;
+    ready(stack.push(host, 2, 6, NONE)).unwrap();
+    stack.top().unwrap().registers.fill(Value::Boolean(true));
+    stack.pop().unwrap();
+    ready(stack.push(host, 3, 0, Arguments::Registers { first: 0, count: 1 })).unwrap();
+    ready(stack.prepare(host, 1)).unwrap();
+    stack.top().unwrap().registers[0] = Value::Number(-0.0);
 }
 
 fn clean(host: &TestHost, budget: &Budget) {
@@ -329,6 +359,7 @@ fn invalid_ranges() {
 
 /// One substituted slot still fits the live window but violates its charged
 /// extent. An empty caller in a correctly sized slot also blocks a return.
+/// An extra slot must be rejected even when all live values are intact.
 #[test]
 fn changed_live_views() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -347,12 +378,17 @@ fn changed_live_views() {
         ready(stack.push(&host, 2, 0, Arguments::Registers { first: 0, count: 1 })).unwrap();
         let bytes = stack.budget().used(Resource::MemoryBytes);
         assert_eq!(bytes, 2 * size_of::<Value>() + size_of::<Frame<usize>>());
-        host.substitute.store(true, Relaxed);
-        assert!(matches!(stack.top(), Err(Fault::Capacity)));
-        assert!(matches!(stack.pop(), Err(Fault::InvalidState)));
-        assert_eq!(stack.budget().used(Resource::Frames), 2);
-        assert_eq!(stack.budget().used(Resource::MemoryBytes), bytes);
-        host.substitute.store(false, Relaxed);
+        for change in [Substitute::Blank, Substitute::Overlong] {
+            *host.substitute.lock().unwrap() = Some(change);
+            assert!(matches!(stack.top(), Err(Fault::Capacity)));
+            match change {
+                Substitute::Blank => assert!(matches!(stack.pop(), Err(Fault::InvalidState))),
+                Substitute::Overlong => assert!(matches!(stack.pop(), Err(Fault::Capacity))),
+            }
+            assert_eq!(stack.budget().used(Resource::Frames), 2);
+            assert_eq!(stack.budget().used(Resource::MemoryBytes), bytes);
+        }
+        *host.substitute.lock().unwrap() = None;
         assert_eq!(stack.top().unwrap().arguments, [Value::Number(42.0)]);
         assert_eq!(stack.pop().unwrap(), 2);
         assert_eq!(stack.top().unwrap().registers[0], Value::Number(42.0));
@@ -691,14 +727,7 @@ fn extend_native_registers() {
             ready(stack.grow(&host, 1)),
             Err(Fault::InvalidState)
         ));
-        ready(stack.push(&host, 1, 1, NONE)).unwrap();
-        stack.top().unwrap().registers[0] = Value::Null;
-        ready(stack.push(&host, 2, 6, NONE)).unwrap();
-        stack.top().unwrap().registers.fill(Value::Boolean(true));
-        stack.pop().unwrap();
-        ready(stack.push(&host, 3, 0, Arguments::Registers { first: 0, count: 1 })).unwrap();
-        ready(stack.prepare(&host, 1)).unwrap();
-        stack.top().unwrap().registers[0] = Value::Number(-0.0);
+        prepare_reused_window(&host, &mut stack);
         let requests = host.requests.load(Relaxed);
         ready(stack.grow(&host, 5)).unwrap();
         let top = stack.top().unwrap();
