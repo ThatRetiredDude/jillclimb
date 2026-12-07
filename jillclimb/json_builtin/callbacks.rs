@@ -691,6 +691,82 @@ fn cycles_after_hooks_and_nested_stringify() {
     assert_eq!(d.scope.split().1.end(), 0);
 }
 
+/// If storage loses a container or the suspended frame across a callback,
+/// the nested call must reject it and leave the enclosing reviver resumable.
+#[test]
+fn missing_scratch_records_do_not_consume_outer_callbacks() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut d = Driver::new(&mut budget);
+        let callback = Value::Object(d.callback);
+        let array = d.parse("[1,2]", false).returned();
+        let outer = d.parse("false", true);
+        d.visit(outer, "", Some("false"));
+        let (budget, work) = d.scope.split();
+        let base = work.end();
+        assert!(matches!(
+            work.guard(budget, base + 1),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            work.truncate::<TryReserveError>(budget, base + 1),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(work.end(), base);
+
+        for method in [JsonMethod::Parse, JsonMethod::Stringify] {
+            for container in [true, false] {
+                let step = if method == JsonMethod::Parse {
+                    let step = d.parse("[1,2]", true);
+                    assert_eq!(d.visit(step, "0", Some("1")).1, Value::Number(1.0));
+                    step
+                } else {
+                    let step = d.start(method, [array, callback, Value::Undefined]);
+                    d.replaced(step, "", array);
+                    let step = d.reply(step, array);
+                    d.replaced(step, "0", Value::Number(1.0));
+                    step
+                };
+                let (budget, work) = d.scope.split();
+                let end = work.end();
+                let records = work.records_mut(&Local, budget, base..end).unwrap();
+                assert!(records.len() >= 2);
+                let slot = if container {
+                    records.first_mut()
+                } else {
+                    records.last_mut()
+                };
+                let slot = slot.unwrap();
+                assert_eq!(
+                    slot.parsed().is_some(),
+                    container && method == JsonMethod::Parse
+                );
+                *slot = json_builtin::JsonRecord::default();
+                assert!(matches!(
+                    d.try_reply(step, Ok(Value::Number(1.0))),
+                    Err(Fault::InvalidState)
+                ));
+                let (budget, work) = d.scope.split();
+                assert_eq!(work.end(), base);
+                assert!(matches!(work.records(base..end), Err(Fault::InvalidState)));
+                assert!(matches!(
+                    work.records_mut(&Local, budget, base..end),
+                    Err(Fault::InvalidState)
+                ));
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+                assert!(!d.heap.has_work());
+            }
+        }
+        let retried = d.start(
+            JsonMethod::Stringify,
+            [array, Value::Undefined, Value::Undefined],
+        );
+        assert_eq!(d.output(retried), "[1,2]");
+        assert_eq!(d.reply(outer, array).returned(), array);
+        assert_eq!(d.scope.split().1.end(), 0);
+    }
+}
+
 /// A primitive bigint's getter and method receive the primitive itself.
 /// The returned raw JSON spelling is emitted exactly, without quoting.
 #[test]

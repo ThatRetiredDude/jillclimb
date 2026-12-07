@@ -1119,6 +1119,58 @@ fn first_reviver_stays_transactional() {
     }
 }
 
+/// Exhaustion during scanning, decoding or property creation is terminal.
+/// No shorter fuel allowance can publish part of either kind of object.
+#[test]
+fn object_publication_requires_the_full_fuel_charge() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (method, text) in [
+            (JsonMethod::Parse, r#"{"x":"\ud800"}"#),
+            (JsonMethod::RawJson, "1e400"),
+        ] {
+            let prepare = |policy: &Policy| {
+                let mut test = Fixture::new(policy);
+                let argument = Value::String(test.source(text));
+                ready(test.heap.reserve(&test.host, &mut test.budget, 8, 16)).unwrap();
+                (test, argument)
+            };
+            let (mut test, input) = prepare(&policy);
+            let start = test.budget.used(Resource::Fuel);
+            let BuiltinStep::Return(value) = test.invoke(method, &[input]).unwrap() else {
+                panic!("expected a complete object")
+            };
+            let finish = test.budget.used(Resource::Fuel);
+            assert!(finish > start);
+            assert_eq!(
+                stringify(&mut test, &[value]),
+                text.encode_utf16().collect::<Vec<_>>()
+            );
+            for limit in start..=finish {
+                let mut ceiling = policy.clone();
+                ceiling.set(Resource::Fuel, policy::Limit::Finite(limit));
+                let (mut test, input) = prepare(&ceiling);
+                let slots = test.heap.slot_count().unwrap();
+                let memory = test.budget.used(Resource::MemoryBytes);
+                let result = test.invoke(method, &[input]);
+                assert_eq!(test.budget.used(Resource::HostOperations), 0);
+                assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
+                if limit == finish {
+                    assert!(matches!(result, Ok(BuiltinStep::Return(Value::Object(_)))));
+                    assert_eq!(test.budget.used(Resource::Fuel), limit);
+                    assert!(test.heap.slot_count().unwrap() > slots);
+                } else {
+                    assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+                    assert_eq!(test.heap.slot_count().unwrap(), slots);
+                    assert_eq!(
+                        test.budget.status::<Refusal>(),
+                        Err(Fault::Exhausted(Resource::Fuel))
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Every reviver on a deep chain runs in postorder without growing
 /// the native stack, including callbacks on the ancestor containers.
 #[test]
