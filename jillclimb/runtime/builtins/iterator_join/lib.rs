@@ -6,6 +6,7 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::Text;
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_iterator_record::{Progress, Record};
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -37,13 +38,12 @@ impl Resume {
         if registers.len() != join.count {
             return Err(Fault::Capacity);
         }
-        match self.stage {
+        let step = match self.stage {
             Stage::Text(next) => {
-                let step = pin!(jillclimb_text_primitive::resume(
+                pin!(jillclimb_text_primitive::resume(
                     host, budget, heap, next, result
                 ))
-                .await?;
-                join.text(host, budget, heap, step)
+                .await?
             }
             Stage::Store(value) => {
                 if !matches!(result, Ok(Value::Undefined)) {
@@ -51,7 +51,7 @@ impl Resume {
                 }
                 *registers.last_mut().ok_or(Fault::Capacity)? = value;
                 let item = join.record.step(host, budget, heap)?;
-                join.request(host, budget, heap, item)
+                return join.request(host, budget, heap, item);
             }
             Stage::Read(next) => match next.resume(host, budget, heap, result)? {
                 Progress::Done => {
@@ -64,30 +64,30 @@ impl Resume {
                         ))
                         .await?
                     };
-                    Ok(Step::Run(CallStep::Complete(BuiltinStep::Return(value))))
+                    return Ok(Step::Run(CallStep::Complete(BuiltinStep::Return(value))));
                 }
                 Progress::Value(value) => {
                     // Only original nullish elements are empty. If object
                     // conversion returns null or undefined, spell it out.
-                    let step = if matches!(value, Value::Null | Value::Undefined) {
+                    if matches!(value, Value::Null | Value::Undefined) {
                         CallStep::Complete(BuiltinStep::Return(jillclimb_join_text::empty(heap)?))
                     } else {
                         pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await?
-                    };
-                    join.text(host, budget, heap, step)
+                    }
                 }
                 item @ (Progress::Opened(_) | Progress::Step(_)) => {
-                    join.request(host, budget, heap, item)
+                    return join.request(host, budget, heap, item);
                 }
             },
-        }
+        };
+        pin!(join.text(host, budget, heap, step)).await
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Join {
     record: Record,
-    separator: Option<Separator>,
+    separator: Option<Part>,
     count: usize,
     units: usize,
 }
@@ -95,11 +95,11 @@ struct Join {
 impl Join {
     /// Close on abrupt conversion, including before `GetIteratorDirect`.
     /// Failures of `IteratorStepValue` propagate without another close.
-    fn text<H>(
-        mut self,
+    async fn text<H>(
+        self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         step: CallStep<jillclimb_text_primitive::Resume>,
     ) -> Result<Step, Fault<H::Error>>
     where
@@ -111,36 +111,59 @@ impl Join {
                 stage: Stage::Text(next),
             })));
         };
-        let error = if let BuiltinStep::Return(value) = completion {
-            if let Some(text) = Text::new(value)? {
-                let width = text.units(heap.strings()?)?.len();
-                let Some(separator) = self.separator else {
-                    self.separator = Some(Separator { value, width });
-                    let item = Record::direct(host, budget, heap, self.record.iterator())?;
-                    return self.request(host, budget, heap, item);
-                };
-                if self.count != 0 {
-                    self.units = self
-                        .units
-                        .checked_add(separator.width)
-                        .ok_or(Fault::Overflow)?;
+        let issue = match completion {
+            BuiltinStep::Return(value) => {
+                if let Some(text) = Text::new(value)? {
+                    let width = text.units(heap.strings()?)?.len();
+                    return self.accept(host, budget, heap, Part { value, width });
                 }
-                self.units = self.units.checked_add(width).ok_or(Fault::Overflow)?;
-                self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
-                return Ok(Step::Prepare {
-                    slots: self.count,
-                    resume: Resume {
-                        join: self,
-                        stage: Stage::Store(value),
-                    },
-                });
+                heap.check_value(value)?;
+                Some(Diagnostic::Type("Cannot convert symbol to string"))
             }
-            TYPE_ERROR
+            BuiltinStep::Error(kind) => (kind == ErrorKind::Type)
+                .then_some(Diagnostic::Type("Cannot convert object to primitive value")),
+            BuiltinStep::Throw(_) => None,
+        };
+        let error = if let Some(issue) = issue {
+            let object = pin!(issue.create(host, budget, heap)).await?;
+            BuiltinStep::Throw(Value::Object(object))
         } else {
             completion
         };
         let item = self.record.close(host, budget, heap, error)?;
         self.request(host, budget, heap, item)
+    }
+
+    fn accept<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        part: Part,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let Some(separator) = self.separator else {
+            self.separator = Some(part);
+            let item = Record::direct(host, budget, heap, self.record.iterator())?;
+            return self.request(host, budget, heap, item);
+        };
+        if self.count != 0 {
+            self.units = self
+                .units
+                .checked_add(separator.width)
+                .ok_or(Fault::Overflow)?;
+        }
+        self.units = self.units.checked_add(part.width).ok_or(Fault::Overflow)?;
+        self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(Step::Prepare {
+            slots: self.count,
+            resume: Resume {
+                join: self,
+                stage: Stage::Store(part.value),
+            },
+        })
     }
 
     fn request<H>(
@@ -167,8 +190,10 @@ impl Join {
     }
 }
 
+/// A primitive and its measured UTF-16 width. Rendering checks the
+/// retained spellings against the reserved capacity again.
 #[derive(Clone, Copy, Debug)]
-struct Separator {
+struct Part {
     value: Value,
     width: usize,
 }
@@ -209,5 +234,5 @@ where
         ))
         .await?
     };
-    join.text(host, budget, heap, step)
+    pin!(join.text(host, budget, heap, step)).await
 }

@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/string_unit",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/text_primitive",
