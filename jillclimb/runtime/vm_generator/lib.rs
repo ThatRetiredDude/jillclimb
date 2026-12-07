@@ -235,28 +235,36 @@ where
             return Err(Fault::InvalidState);
         }
         let here = site(self.heap, self.programs, *cursor, view.registers.len())?;
-        let continuation = here.sync_resume(state).ok_or(Fault::InvalidState)?;
+        let Some(continuation) = here.sync_resume(state) else {
+            return Err(Fault::InvalidState);
+        };
         cursor.destination = target.destination;
         cursor.resumer = Some(self.heap.realm());
         self.heap.transition(self.host, view.budget, owner, |_| {
             Ok(ObjectKind::Generator(GeneratorState::Executing))
         })?;
-        match continuation {
-            SyncResume::Start => cursor.advance()?,
+        // The remaining register and PC operations cannot call the host.
+        let delivery = match continuation {
+            SyncResume::Start => cursor.advance(),
             SyncResume::Yield { dst, returned } => {
                 let sent = match request {
                     Resumption::Next(value) | Resumption::Return(value) => value,
                     Resumption::Throw(reason) => return Ok(Flow::Complete(None, Err(reason))),
                 };
-                write(view.registers, dst, sent)?;
-                if matches!(request, Resumption::Return(_)) {
-                    cursor.pc = returned;
-                } else {
-                    cursor.advance()?;
+                match write(view.registers, dst, sent) {
+                    Err(fault) => Err(fault),
+                    Ok(()) if matches!(request, Resumption::Return(_)) => {
+                        cursor.pc = returned;
+                        Ok(())
+                    }
+                    Ok(()) => cursor.advance(),
                 }
             }
+        };
+        match delivery {
+            Ok(()) => Ok(Flow::Run),
+            Err(fault) => Err(fault.widen()),
         }
-        Ok(Flow::Run)
     }
 
     fn executing(&self, cursor: Cursor) -> Result<ObjectId, Fault<H::Error>> {

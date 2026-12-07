@@ -78,6 +78,35 @@ fn resume_across_programs() {
     assert_eq!(execute(&realm, "read()"), Value::Number(14.0));
 }
 
+/// If a return parks inside finally, the next request can finish it,
+/// replace it, or throw into the surrounding handler at that exact yield.
+#[test]
+fn interrupt_suspended_return() {
+    check(
+        "const pending = {}, token = {}, replacement = {};
+        let log = '';
+        function* body() {
+            try {
+                try { yield token; log += 'continued' }
+                finally {
+                    const sent = yield pending;
+                    if (sent !== token) throw 1;
+                    log += 'resumed';
+                }
+            } catch (e) { log += 'caught'; return e }
+        }
+        function finish(key, value, expected) {
+            const g = body(), first = g.next(), middle = g.return(pending);
+            const last = g[key](value);
+            return first.value === token && !first.done &&
+                middle.value === pending && !middle.done &&
+                last.value === expected && last.done && g.next().done;
+        }
+        finish('next', token, pending) && finish('return', replacement, replacement) &&
+            finish('throw', token, token) && log === 'resumedcaught'",
+    );
+}
+
 /// Neither return nor throw into a fresh generator executes its body.
 /// Subsequent calls follow the completed-state rules.
 #[test]
