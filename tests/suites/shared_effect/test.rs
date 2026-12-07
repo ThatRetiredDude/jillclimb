@@ -14,9 +14,9 @@ use std::thread;
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     BindingError, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost,
-    ExtensionId, Fault, Goal, Host, HostBinding, HostCall, HostResult, Policy, Program, Realm,
-    SharedArgument, SharedError, SharedId, SharedMemory, Value, compile, export_cache,
-    import_cache,
+    ExtensionId, Fault, Goal, Host, HostBinding, HostCall, HostResult, Limit, Policy, Program,
+    Realm, Resource, SharedArgument, SharedError, SharedId, SharedMemory, SnapshotError, Value,
+    compile, export_cache, import_cache,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -598,6 +598,89 @@ fn cancel_between_module_jobs() {
             thread::scope(|scope| {
                 scope.spawn(|| check(&peer, expected));
             });
+        });
+    }
+}
+
+/// A parked module retains its aliases and spent fuel. Only an explicit
+/// regrant may attach its private view to a peer's current bytes after restore.
+#[test]
+fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
+    let options = CompileOptions {
+        goal: Goal::Module,
+        strict: false,
+    };
+    let source = "const attach = joinBlock, tail = new Uint8Array(block, 1);
+                  await 0;
+                  try {
+                      if (attach(null, block) !== block) throw 1;
+                      if (Atomics.add(tail, 7, 1) !== 255) throw 2;
+                  } catch (error) { throw 3; }";
+    let code = run(compile(&Local, source, options, &Policy::default())).unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        scenarios(|host, policy| {
+            let peer = host.realm(policy);
+            check(&peer, &format!("{LOCAL} {EXPORTED}"));
+            let original = host.realm(policy);
+            let Value::Object(callback) =
+                immediate(&original, &script(&format!("{LOCAL} joinBlock"))).unwrap()
+            else {
+                panic!("expected the installed callback")
+            };
+            let Value::Object(root) = run(pin!(original.execute(&code))).unwrap() else {
+                panic!("expected a pending module")
+            };
+            let mut image = Output::new(encoding);
+            let saved = original.snapshot(&mut image).unwrap();
+            let restore = |limit: &Policy| {
+                run(pin!(Realm::restore(
+                    host,
+                    limit,
+                    &saved,
+                    &mut image.input()
+                )))
+                .unwrap()
+            };
+            let denied = restore(policy);
+            assert!(matches!(
+                run(pin!(denied.run_next_job())),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::Extension
+                )))
+            ));
+            check(&peer, UNCHANGED);
+
+            let mut limit = policy.clone();
+            // Rebinding and observing the queue each spend one unit.
+            let fuel = saved.budget().used(Resource::Fuel).checked_add(2).unwrap();
+            limit.set(Resource::Fuel, Limit::Finite(fuel));
+            let limited = restore(&limit);
+            limited.bind_function(callback, Some(JOIN)).unwrap();
+            assert!(limited.has_ready_job().unwrap());
+            assert!(matches!(
+                run(pin!(limited.run_next_job())),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+            check(&peer, UNCHANGED);
+
+            let granted = restore(policy);
+            granted.bind_function(callback, Some(JOIN)).unwrap();
+            for worker in [&original, &granted] {
+                assert_eq!(worker.promise_result(root).unwrap(), None);
+                assert!(worker.has_ready_job().unwrap());
+                thread::scope(|s| {
+                    s.spawn(|| check(&peer, "bytes[8]=255; bytes[8]===255"));
+                });
+                assert!(run(pin!(worker.run_next_job())).unwrap());
+                check(&peer, "bytes.toHex()==='102030405060708000'");
+                assert!(run(pin!(worker.run_next_job())).unwrap());
+                assert!(!worker.has_ready_job().unwrap());
+                assert_eq!(worker.promise_result(root).unwrap(), Some(Value::Undefined));
+                assert!(matches!(
+                    worker.snapshot(&mut Output::new(encoding)),
+                    Err(SnapshotError::Fault(Fault::Unsupported))
+                ));
+            }
         });
     }
 }
