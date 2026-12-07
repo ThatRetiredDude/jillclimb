@@ -178,6 +178,31 @@ fn synchronous_returns_do_not_inspect_then() {
     );
 }
 
+/// A directly throwing async disposer runs once. A pending empty resource
+/// still defers the synchronous disposer without replacing the thrown value.
+#[test]
+fn throwing_async_method_preserves_pending_await() {
+    for (empty, initial, end) in [
+        ("", "ASC|", "ASC|"),
+        ("await using c = undefined;", "A|", "A|SC"),
+    ] {
+        disposal_order(
+            &format!(
+                "try {{
+                    using a = {{ [Symbol.dispose]() {{ events += 'S'; }} }};
+                    await using b = {{ [Symbol.asyncDispose]() {{ events += 'A'; throw 5; }} }};
+                    {empty}
+                }} catch (reason) {{
+                    events += 'C';
+                    return reason === 5;
+                }}"
+            ),
+            initial,
+            end,
+        );
+    }
+}
+
 /// Modules, async functions and generator loops compile both outcomes of
 /// the sync fallback. Synchronous-only scopes emit no await instruction.
 #[test]
