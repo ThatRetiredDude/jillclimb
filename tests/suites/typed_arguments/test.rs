@@ -3,7 +3,10 @@
 #![cfg(test)]
 
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb_interpreter::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
+use jillclimb_snapshot_examples::{Encoding, Output};
 
 fn cases(programs: &[&str]) {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -106,4 +109,127 @@ fn replacement() {
         "var a=new Int16Array([1]),r;try{ a.with(0,{valueOf:function(){a.buffer.transfer();return 2;}}); } \
          catch(e){r=e;} r instanceof RangeError",
     ]);
+}
+
+/// Invalid receivers fail before any index conversion. Regrowing a
+/// fixed-length view makes its original indices usable again.
+#[test]
+fn validate_before_conversion() {
+    cases(&[r#"
+        const b = new ArrayBuffer(4, {maxByteLength: 4});
+        const fixed = new Uint8Array(b, 2, 2);
+        let calls = 0;
+        const from = { valueOf() { ++calls; return 0; } };
+        function rejected(receiver) {
+            try { Uint8Array.prototype.indexOf.call(receiver, 0, from); }
+            catch (e) { return e instanceof TypeError; }
+            return false;
+        }
+        const invalid = rejected(null) && rejected(new Proxy(fixed, {}));
+        b.resize(3);
+        const short = rejected(fixed);
+        b.resize(4);
+        invalid && short && calls === 0 && fixed.indexOf(0, from) === 0 && calls === 1
+    "#]);
+}
+
+/// An index must convert to `Number` even on a `BigInt` view. Failure
+/// prevents value conversion and preserves the original element.
+#[test]
+fn invalid_bigint_index() {
+    cases(&[r#"
+        const a = new BigInt64Array([2n]);
+        let log = '';
+        const index = { [Symbol.toPrimitive](hint) { log += hint; return 0n; } };
+        const value = { valueOf() { log += 'value'; return 7n; } };
+        let rejected = false;
+        try { a.with(index, value); }
+        catch (e) { rejected = e instanceof TypeError; }
+        rejected && log === 'number' && a[0] === 2n
+    "#]);
+}
+
+/// Nested index conversions keep their captured lengths. Search
+/// compares the original needle without invoking its coercion hooks.
+#[test]
+fn nested_search() {
+    cases(&[r#"
+        const b = new ArrayBuffer(1, {maxByteLength: 2});
+        const a = new Uint8Array(b);
+        let log = '';
+        const grow = { valueOf() { log += 'g'; b.resize(2); a[1] = 8; return 1; } };
+        const from = { valueOf() {
+            log += 'f';
+            if (a.at(grow) !== undefined) throw 1;
+            return 0;
+        }};
+        const needle = { valueOf() { throw 2; } };
+        !a.includes(8, from) && a.at(1) === 8 && log === 'fg' &&
+            !a.includes(needle) && a.indexOf(needle) === -1 && a.lastIndexOf(needle) === -1
+    "#]);
+}
+
+/// After either restore, the budget for a first-element match still
+/// stops a resumed full scan outside the guest catch and retires the realm.
+#[test]
+fn restored_search_fuel() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let code = |source: &str| {
+            run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap()
+        };
+        let setup = code(
+            r#"
+            const a = new Uint8Array(1024);
+            const from = { valueOf() { a[0] = 7; return 0; } };
+            function search(n) {
+                try { return a.includes(n, from); }
+                catch (e) { return -1; }
+            }
+        "#,
+        );
+        let hit = code("search(7)");
+        let miss = code("search(8)");
+        let live = Realm::new(&Local, &policy);
+        run(live.execute(&setup)).unwrap();
+        let saved = [Encoding::Fixed, Encoding::Varint].map(|encoding| {
+            let mut bytes = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut bytes).unwrap();
+            (bytes, checkpoint)
+        });
+        assert_eq!(run(live.execute(&hit)).unwrap(), Value::Boolean(true));
+        let after = live.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+        let mut limited = policy.clone();
+        limited.set(
+            Resource::Fuel,
+            Limit::Finite(after.budget().used(Resource::Fuel)),
+        );
+        for (bytes, checkpoint) in saved {
+            let restore = |ceiling: &Policy| {
+                run(Realm::restore(
+                    &Local,
+                    ceiling,
+                    &checkpoint,
+                    &mut bytes.input(),
+                ))
+                .unwrap()
+            };
+            assert_eq!(
+                run(restore(&policy).execute(&miss)).unwrap(),
+                Value::Boolean(false)
+            );
+            assert_eq!(
+                run(restore(&limited).execute(&hit)).unwrap(),
+                Value::Boolean(true)
+            );
+            let realm = restore(&limited);
+            assert!(matches!(
+                run(realm.execute(&miss)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+            assert!(matches!(
+                run(realm.execute(&hit)),
+                Err(ExecutionError::Fault(Fault::InvalidState))
+            ));
+        }
+    }
 }
