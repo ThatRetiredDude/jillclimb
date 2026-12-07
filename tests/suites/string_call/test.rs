@@ -142,6 +142,22 @@ impl Realm {
         .unwrap()
     }
 
+    fn reject_resume(&mut self, state: Resume, call: Call<'_>, reply: Result<Value, Value>) {
+        let slots = self.heap.slot_count().unwrap();
+        let bytes = self.budget.used(Resource::MemoryBytes);
+        let result = ready(jillclimb_string_call::resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            state,
+            call,
+            reply,
+        ));
+        assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+        assert_eq!(self.heap.slot_count().unwrap(), slots);
+        assert_eq!(self.budget.used(Resource::MemoryBytes), bytes);
+    }
+
     fn pending(&self, step: CallStep<Resume>, subject: Value, hint: &str) -> Resume {
         let CallStep::Call {
             callee,
@@ -328,6 +344,35 @@ fn symbol_and_throw() {
     assert_eq!(
         done(realm.begin(StringMethod::Slice, invoke(symbol, &args))),
         TYPE
+    );
+}
+
+/// A pending receiver conversion cannot turn concat into construction.
+/// A valid retry still joins the two halves of a surrogate pair.
+#[test]
+fn changed_concat_target() {
+    let mut realm = Realm::new();
+    let receiver = realm.object();
+    let [head, tail] = [0xd800, 0xdc00].map(|unit| {
+        Value::String(
+            realm
+                .heap
+                .intern(&Local, &mut realm.budget, &[unit])
+                .unwrap(),
+        )
+    });
+    let args = [tail];
+    let call = invoke(receiver, &args);
+    let step = realm.begin(StringMethod::Concat, call);
+    let pending = realm.pending(step, receiver, "string");
+    let construct = Call {
+        new_target: Some(realm.convert),
+        ..call
+    };
+    realm.reject_resume(pending, construct, Ok(head));
+    assert_eq!(
+        done(realm.resume(pending, call, Ok(head))),
+        BuiltinStep::Return(realm.text("\u{10000}"))
     );
 }
 
@@ -636,6 +681,18 @@ fn prototype_after_conversion() {
     let pending = realm.pending(step, args[0], "string");
     let step = realm.resume(pending, call, Ok(text));
     let pending = realm.called(step, Value::Object(target), &[]);
+    // Neither a lost target nor a forged result may publish a wrapper.
+    let missing = ObjectId::new(u32::MAX);
+    for new_target in [None, Some(missing)] {
+        realm.reject_resume(
+            pending,
+            Call { new_target, ..call },
+            Ok(Value::Object(parent)),
+        );
+    }
+    for reply in [Ok(Value::Object(missing)), Err(Value::Object(missing))] {
+        realm.reject_resume(pending, call, reply);
+    }
     let BuiltinStep::Return(Value::Object(wrapper)) =
         done(realm.resume(pending, call, Ok(Value::Object(parent))))
     else {
@@ -697,6 +754,20 @@ fn replacement_callbacks_follow_hook_and_argument_coercion() {
     let text = realm.text("abb");
     let needle = realm.text("b");
     let dollar = realm.text("$&");
+    // The single-call interface cannot supply the window for two callbacks.
+    let primitive_args = [needle, Value::Object(realm.convert)];
+    let before = realm.heap.slot_count().unwrap();
+    assert!(matches!(
+        ready(jillclimb_string_call::begin(
+            &Local,
+            &mut realm.budget,
+            &mut realm.heap,
+            StringMethod::ReplaceAll,
+            invoke(text, &primitive_args),
+        )),
+        Err(Fault::Unsupported)
+    ));
+    assert_eq!(realm.heap.slot_count().unwrap(), before);
     realm.add_getter(search, WellKnownSymbol::Replace);
     let args = [search, Value::Object(realm.convert)];
     let call = invoke(subject, &args);
