@@ -1,0 +1,17 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_quickjs_ng",
+    files = {
+        "LICENSE": "96f73f9d2a16c21a36b418f06073be26e7d6d5e7c1bc99756b21a4f2c74ef171",
+        "tests.conf": "57f961d32962ab57941dc5fabb3f9263eaa1286229374b00d5c3c2a9df773019",
+        "tests/assert.js": "b6981d62c9dee2c704c6394ae11f2323fa3d073020e614e6661ce963efa95a03",
+        "tests/fixture_string_exports.js": "fe4942d367f2213a0a43b186950be56dfc36919ad03675e7490a8fcb93355368",
+        "tests/test_bigint.js": "6f6dafce3f7d3de2cec2be47e86ff22c1b51729f6e833ebc2127a83b63e38aab",
+        "tests/test_closure.js": "9d30e68da217a6a9a5153bd4c12c6625adb6b5e89ec6f83fb82cbd47b57da954",
+        "tests/test_loop.js": "81d143113fad1bfb1f2051bab368252339ff5b084014a7eff330c6d24ab53adf",
+        "tests/test_string_exports.js": "510096a392c73dbb4d8daad7b5e05ddf09392f79140fe612dcb0c1fdbcfa7113",
+    },
+    project = "quickjs-ng/quickjs",
+    revision = "6ec23107805f2bec02cd06d70eceee037c6095b9",
+)
