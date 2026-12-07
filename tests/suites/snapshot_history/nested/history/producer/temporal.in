@@ -1,0 +1,59 @@
+fn encode(out: &mut Encoder<'_, Local, Tape>, value: temporal::Temporal) {
+    temporal_record::write(out, value).unwrap();
+}
+
+fn decode(input: &mut Decoder<'_, Local, Tape>) -> temporal::Temporal {
+    temporal_record::read(input).unwrap()
+}
+
+fn cases() -> Vec<temporal::Temporal> {
+    use temporal::{Calendar, Instant, Slots, Temporal, Zone};
+
+    let mut values = Vec::new();
+    let mut add = |slots| values.push(Temporal::new(slots).unwrap());
+    let last = 8_640_000_000_000_000_000_000;
+    for ns in [-last, -1, 0, 1, last] {
+        add(Slots::Instant(Instant::new(ns).unwrap()));
+    }
+    let epoch = Instant::new(-1).unwrap();
+    let dt = epoch.utc();
+    add(Slots::PlainTime(dt.time));
+    add(Slots::PlainDateTime(dt, Calendar::Iso));
+    add(Slots::PlainYearMonth(dt.date, Calendar::Gregory));
+    add(Slots::PlainMonthDay(dt.date, Calendar::Gregory));
+    for name in [
+        "UTC",
+        "+00:00",
+        "-23:59",
+        "+23:59",
+        "US/Eastern",
+        "Australia/Lord_Howe",
+    ] {
+        if let Some(zone) = Zone::parse(&name.encode_utf16().collect::<Vec<_>>()) {
+            add(Slots::ZonedDateTime(epoch, zone, Calendar::Iso));
+        }
+    }
+    for name in [
+        "iso8601",
+        "gregory",
+        "buddhist",
+        "roc",
+        "japanese",
+        "coptic",
+        "ethiopic",
+        "ethioaa",
+        "indian",
+        "persian",
+        "hebrew",
+        "islamic-civil",
+        "islamic-tbla",
+        "islamic-umalqura",
+        "chinese",
+        "dangi",
+    ] {
+        if let Some(calendar) = Calendar::parse(&name.encode_utf16().collect::<Vec<_>>()) {
+            add(Slots::PlainDate(dt.date, calendar));
+        }
+    }
+    values
+}

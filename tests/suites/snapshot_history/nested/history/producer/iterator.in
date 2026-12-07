@@ -1,0 +1,41 @@
+fn encode(out: &mut Encoder<'_, Local, Tape>, value: iterator_state::State) {
+    value.write(out).unwrap();
+}
+
+fn decode(input: &mut Decoder<'_, Local, Tape>) -> iterator_state::State {
+    iterator_state::State::read(input).unwrap()
+}
+
+fn cases() -> Vec<iterator_state::State> {
+    use iterator_state::{Cursor, Operation, State};
+    use value::ObjectId;
+
+    let mut values = vec![State::Completed];
+    let callback = ObjectId::new(6);
+    let inner = Operation::Inner {
+        mapper: callback,
+        iterator: ObjectId::new(27),
+        next: ObjectId::new(28),
+    };
+    for (operation, yielded, count) in [
+        (Operation::Take, false, f64::INFINITY),
+        (Operation::Take, true, 9_007_199_254_740_990.0),
+        (Operation::Drop, false, 9.0),
+        (Operation::Drop, true, 0.0),
+        (Operation::Map(callback), false, 0.0),
+        (Operation::Map(callback), true, 9_007_199_254_740_992.0),
+        (Operation::Filter(callback), true, 7.0),
+        (Operation::FlatMap(callback), false, 0.0),
+        (inner, true, 1.0),
+    ] {
+        values.push(State::Suspended(Cursor {
+            iterator: ObjectId::new(5),
+            next: yielded.then_some(ObjectId::new(7)),
+            operation,
+            count,
+            yielded,
+        }));
+    }
+    values.extend(buffered());
+    values
+}

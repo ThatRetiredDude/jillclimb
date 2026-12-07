@@ -185,6 +185,25 @@ fn restore(
     ))
 }
 
+/// Read one line of typed fields from an archived record producer.
+///
+/// # Panics
+/// Fails the test if the width or numeric value is invalid.
+pub fn record_fields(line: &str) -> Vec<Atom> {
+    let mut fields = Vec::new();
+    for unit in line.split_ascii_whitespace() {
+        let (tag, number) = unit.strip_suffix(')').unwrap().split_once('(').unwrap();
+        fields.push(match tag {
+            "U8" => Atom::U8(number.parse().unwrap()),
+            "U16" => Atom::U16(number.parse().unwrap()),
+            "U32" => Atom::U32(number.parse().unwrap()),
+            "U64" => Atom::U64(number.parse().unwrap()),
+            _ => panic!("unexpected archive field"),
+        });
+    }
+    fields
+}
+
 fn budget(lines: &mut std::str::Lines<'_>) -> Budget {
     let mut policy = Policy::default();
     let mut usage = Vec::new();

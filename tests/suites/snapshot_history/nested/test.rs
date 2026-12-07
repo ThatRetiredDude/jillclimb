@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{fmt, io, thread};
 
@@ -14,8 +15,21 @@ use jillclimb_snapshot::{
     SnapshotError, SnapshotOrigin, SnapshotRecordError, Writer, WriterLayout,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
+use jillclimb_snapshot_history::record_fields;
 
 const ENCODINGS: [Encoding; 2] = [Encoding::Fixed, Encoding::Varint];
+
+const TEMPORAL: &[(u16, usize, &str)] = &[
+    (736, 15, include_str!("history/736.txt")),
+    (737, 17, include_str!("history/737.txt")),
+    (740, 20, include_str!("history/740.txt")),
+    (757, 31, include_str!("history/757.txt")),
+];
+
+const ITERATOR: &[(u16, usize, &str)] = &[
+    (994, 10, include_str!("history/994.txt")),
+    (1189, 16, include_str!("history/1189.txt")),
+];
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -306,6 +320,39 @@ fn check_metering() {
                     image.check(&Local, &policy).unwrap();
                 }
             }
+        }
+    }
+}
+
+/// Actual writers must retain every prior field sequence at each adjacent
+/// widening. New sequences must fail on the preceding writer. Re-export
+/// from every first writer and both encodings uses the current schema.
+#[test]
+fn historical_records() {
+    for (kind, versions) in [(Kind::Temporal, TEMPORAL), (Kind::Helper, ITERATOR)] {
+        let mut previous = BTreeSet::new();
+        let mut prior = None;
+        for &(writer, count, records) in versions {
+            let current: BTreeSet<_> = records.lines().collect();
+            assert_eq!(records.lines().count(), count);
+            assert_eq!(current.len(), count);
+            assert!(previous.is_subset(&current));
+            for line in records.lines() {
+                let fields = record_fields(line);
+                for encoding in ENCODINGS {
+                    Image::new(kind, writer, &fields, encoding)
+                        .check(&Local, &Policy::default())
+                        .unwrap();
+                    if let Some(step) = prior
+                        && !previous.contains(line)
+                    {
+                        Image::new(kind, writer - 1, &fields, encoding)
+                            .rejects(step, MigrationIssue::WriterMismatch);
+                    }
+                }
+            }
+            prior = Some(writer);
+            previous = current;
         }
     }
 }
