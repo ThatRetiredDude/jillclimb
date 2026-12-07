@@ -50,9 +50,17 @@
 //! External lint runners must still pass. They do not emit Rust profiles.
 //!
 //! `members.tsv` and `objects.sha256` identify the executable and archive inputs.
-//! Compare `coverage.json`, `archive.json`, the LCOV exports and `lines.tsv`
-//! against all first-party source roots. Report generic instantiations, physical
-//! lines outside the maps, wholly unmapped sources and missing branch metrics.
+//! The LCOV exports include all functions. `coverage.json` holds the global
+//! file segments and summaries. To keep LLVM's JSON exporter within memory,
+//! full function records are in `archive.json` and `functions/*/coverage.json`.
+//! `functions/objects.tsv` assigns each executable to one partition by build
+//! ID. Compare the partitions' `profiles.txt` files with the global list.
+//! For shared function identities, require identical locations and add the
+//! counters across partitions. Check the union and counts against global
+//! FN/FNDA entries. Use the global summaries for grouped function and region
+//! totals. Compare all these maps and `lines.tsv` against every first-party
+//! source root. Report generic instantiations, physical lines outside the
+//! maps, wholly unmapped sources and missing branch metrics.
 //! The reporter measures the union of mapped lines per source. Its exit codes
 //! are 0 for a measured ratio strictly above 99%, 1 below or equal, 2 for
 //! unmapped libraries and 3 for rejected input. A passing observed ratio still
@@ -70,6 +78,8 @@ use std::process::Command;
 use coverage::{Action, Raw, Result, hex, sha256};
 
 const TOOLS: &str = "bazel-bin/build/toolchains";
+// LLVM assembles complete JSON documents in memory before writing them.
+const EXECUTABLES_PER_EXPORT: usize = 16;
 
 struct Target<'a> {
     label: &'a str,
@@ -163,9 +173,7 @@ struct Collection {
     run: String,
     dir: PathBuf,
     receipts: File,
-    raw: Vec<PathBuf>,
-    ids: BTreeSet<String>,
-    total: u128,
+    raw: Vec<Profile>,
 }
 
 impl Collection {
@@ -186,8 +194,6 @@ impl Collection {
             dir,
             receipts,
             raw: Vec::new(),
-            ids: BTreeSet::new(),
-            total: 0,
         })
     }
 
@@ -236,11 +242,6 @@ impl Collection {
         raw: &Raw,
     ) -> Result<()> {
         let measured = raw.verify(&program.id)?;
-        self.total = self
-            .total
-            .checked_add(measured.hits)
-            .ok_or("counter sum overflow")?;
-        self.ids.insert(program.id.clone());
         writeln!(
             self.receipts,
             "{}\t{index}\t{pid}\t{}\t{}\t{}\t{}\t{}\t{}",
@@ -252,18 +253,26 @@ impl Collection {
             raw.sha256,
             raw.path.display()
         )?;
-        self.raw.push(raw.path.clone());
+        self.raw.push(Profile {
+            path: raw.path.clone(),
+            id: program.id.clone(),
+            hits: measured.hits,
+        });
         Ok(())
     }
 
-    fn merge(&self) -> Result<PathBuf> {
-        let output = self.dir.join("coverage.profdata");
-        let list = self.dir.join("profiles.txt");
+    fn merge<'a>(dir: &Path, profiles: impl IntoIterator<Item = &'a Profile>) -> Result<PathBuf> {
+        let output = dir.join("coverage.profdata");
+        let list = dir.join("profiles.txt");
         let mut paths = File::create_new(&list)?;
-        for path in &self.raw {
-            writeln!(paths, "{}", path.display())?;
+        let mut expected = BTreeSet::new();
+        let mut hits = 0_u128;
+        for raw in profiles {
+            writeln!(paths, "{}", raw.path.display())?;
+            expected.insert(raw.id.as_str());
+            hits = hits.checked_add(raw.hits).ok_or("counter sum overflow")?;
         }
-        if self.raw.is_empty() || output.try_exists()? {
+        if expected.is_empty() || output.try_exists()? {
             return Err("empty collection or pre-existing merged profile".into());
         }
         checked(
@@ -279,23 +288,69 @@ impl Collection {
                 .arg(&output),
         )?)?;
         let (_, ids) = summary.split_once("Binary IDs:").ok_or("no merged IDs")?;
-        let found = ids
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>();
+        let found = ids.split_whitespace().collect::<BTreeSet<_>>();
         let total = summary
             .lines()
             .find_map(|s| s.strip_prefix("Total count: "))
             .ok_or("missing LLVM counter sum")?
             .parse::<u128>()?;
-        if total != self.total {
+        if total != hits {
             return Err("merged counter sum differs from raw profiles".into());
         }
-        if found != self.ids {
+        if found != expected {
             return Err("merged binary IDs differ from action inventory".into());
         }
-        File::create_new(self.dir.join("merged.txt"))?.write_all(summary.as_bytes())?;
+        File::create_new(dir.join("merged.txt"))?.write_all(summary.as_bytes())?;
         Ok(output)
+    }
+
+    fn functions(&self, targets: &BTreeMap<&str, Target<'_>>) -> Result<()> {
+        let mut images = BTreeMap::new();
+        for target in targets.values() {
+            if target.kind == "library" {
+                continue;
+            }
+            if images
+                .insert(target.id.as_str(), (target.path, Vec::new()))
+                .is_some()
+            {
+                return Err("ambiguous executable build ID".into());
+            }
+        }
+        for raw in &self.raw {
+            let (_, profiles) = images.get_mut(raw.id.as_str()).ok_or("unknown build ID")?;
+            profiles.push(raw);
+        }
+        let dir = self.dir.join("functions");
+        fs::create_dir(&dir)?;
+        let mut manifest = File::create_new(dir.join("objects.tsv"))?;
+        writeln!(manifest, "partition\tbuild_id\tobject")?;
+        let images = images.into_iter().collect::<Vec<_>>();
+        for (index, group) in images.chunks(EXECUTABLES_PER_EXPORT).enumerate() {
+            let part = dir.join(index.to_string());
+            fs::create_dir(&part)?;
+            let mut objects = Vec::new();
+            let mut profiles = Vec::new();
+            for (id, (object, raw)) in group {
+                writeln!(manifest, "{index}\t{id}\t{object}")?;
+                objects.push(PathBuf::from(object));
+                profiles.extend_from_slice(raw);
+            }
+            let profile = if profiles.is_empty() {
+                // Built but unused programs still contribute executable regions.
+                File::create_new(part.join("profiles.txt"))?;
+                None
+            } else {
+                Some(Self::merge(&part, profiles)?)
+            };
+            self.export(
+                &objects,
+                profile.as_deref(),
+                &["export", "--format=text"],
+                &format!("functions/{index}/coverage.json"),
+            )?;
+        }
+        Ok(())
     }
 
     fn export(
@@ -322,6 +377,12 @@ impl Collection {
         checked(command.stdout(File::create_new(self.dir.join(name))?))?;
         Ok(())
     }
+}
+
+struct Profile {
+    path: PathBuf,
+    id: String,
+    hits: u128,
 }
 
 fn main() -> Result<()> {
@@ -395,19 +456,13 @@ fn main() -> Result<()> {
             .args(&objects)
             .stdout(File::create_new(dir.join("objects.sha256"))?),
     )?;
-    let prof = collection.merge()?;
+    let prof = Collection::merge(&dir, &collection.raw)?;
     let lcov = ["export", "--format=lcov"];
     collection.export(&objects, None, &lcov, "archive.lcov")?;
     collection.export(&objects, None, &["export", "--format=text"], "archive.json")?;
     executables.extend(objects);
     collection.export(&executables, None, &lcov, "empty.lcov")?;
     collection.export(&executables, Some(&prof), &lcov, "coverage.lcov")?;
-    collection.export(
-        &executables,
-        Some(&prof),
-        &["export", "--format=text"],
-        "coverage.json",
-    )?;
     collection.export(
         &executables,
         Some(&prof),
@@ -419,6 +474,13 @@ fn main() -> Result<()> {
             "--use-color=false",
         ],
         "llvm-report.txt",
+    )?;
+    collection.functions(&targets)?;
+    collection.export(
+        &executables,
+        Some(&prof),
+        &["export", "--format=text", "--skip-functions"],
+        "coverage.json",
     )?;
     println!("Collected {} profiles.", collection.raw.len());
     Ok(())
