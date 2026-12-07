@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
 use jillclimb_iterator_record::{Await, Closing, Progress, Record, Resume, Strings};
@@ -154,16 +154,20 @@ fn getter_order_and_receivers() {
             next,
             Value::Object(iterator),
         );
+        assert!(matches!(r.parked(), Some(Await::Next)));
         let r = call(
             t.resume(r, Ok(Value::Object(result))),
             done,
             Value::Object(result),
         );
+        assert!(!r.awaits_result());
+        assert!(r.parked().is_none());
         let progress = t.resume(r, Ok(Value::Boolean(finished)));
         if finished {
             assert!(matches!(progress, Progress::Done));
         } else {
             let r = call(progress, value, Value::Object(result));
+            assert!(r.parked().is_none());
             assert!(matches!(
                 t.resume(r, Ok(Value::Undefined)),
                 Progress::Value(Value::Undefined)
@@ -361,6 +365,30 @@ fn bad_iterator() {
     let record = Record::captured(ObjectId::new(u32::MAX), None);
     assert!(matches!(
         record.step(&Local, &mut t.budget, &t.heap),
+        Err(Fault::InvalidState)
+    ));
+}
+
+/// A bare heap without an interned return key can conclude ordinary
+/// absence. An intercepted lookup must not silently skip a proxy trap.
+#[test]
+fn missing_key_cannot_hide_interception() {
+    let mut t = Test::new();
+    let target = t.object();
+    let handler = t.object();
+    let kind = ObjectKind::Proxy {
+        kind: ProxyKind::Object,
+        slots: Some(ProxySlots { target, handler }),
+    };
+    let proxy = t
+        .heap
+        .create_object(&Local, &mut t.budget, kind, None)
+        .unwrap();
+    let original = BuiltinStep::Throw(Value::Null);
+    let step = Closing::begin(&Local, &mut t.budget, &t.heap, target, original).unwrap();
+    assert!(matches!(step, CallStep::Complete(actual) if actual == original));
+    assert!(matches!(
+        Closing::begin(&Local, &mut t.budget, &t.heap, proxy, original),
         Err(Fault::InvalidState)
     ));
 }

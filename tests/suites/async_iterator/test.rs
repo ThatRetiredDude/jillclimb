@@ -444,6 +444,75 @@ fn async_disposal() {
     assert!(!run(realm.run_next_job()).unwrap());
 }
 
+/// Borrowed disposal returns a promise even when `GetMethod` fails.
+/// Absent methods fulfill with undefined. Reactions observe invocation order.
+#[test]
+fn dispose_lookup_outcomes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let pending = eval(
+            &realm,
+            r"
+            const dispose = (async function*(){})()[Symbol.asyncDispose], token = {};
+            let trace = '';
+            dispose.call(null).catch(e=>{trace += e instanceof TypeError ? 'n' : '?'});
+            dispose.call({}).then(v=>{trace += v===undefined ? 'a' : '?'});
+            dispose.call({ return: false }).catch(e=>{trace += e instanceof TypeError ? 't' : '?'});
+            dispose.call({ get return(){trace += 'g'; throw token} })
+                .catch(e=>{trace += e===token ? 'e' : '?'});
+            trace==='g'
+            ",
+        );
+        assert_eq!(pending, Value::Boolean(true));
+        for _ in 0..4 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(eval(&realm, "trace==='gnate'"), Value::Boolean(true));
+    }
+}
+
+/// A verified program can expose the normally hidden adapter. Borrowed
+/// methods reject unrelated receivers, and a non-callable throw never closes.
+#[test]
+fn adapter_brand_and_invalid_methods() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        wrap(
+            &realm,
+            r"
+            let w, trace='', i={
+                next(){trace+='n'; return 7},
+                get throw(){trace+='t'; return {}},
+                get return(){trace+='r'; return 1}
+            };
+            ",
+        );
+        let pending = eval(
+            &realm,
+            r"
+            let bad=0;
+            for (const target of [null,i]) {
+                try { w.next.call(target) } catch(e) { if(e instanceof TypeError) ++bad }
+            }
+            for (const name of ['next','throw','return']) {
+                w[name]().catch(e=>{trace += e instanceof TypeError ? name : '?'});
+            }
+            bad===2 && trace==='ntr'
+            ",
+        );
+        assert_eq!(pending, Value::Boolean(true));
+        for _ in 0..3 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(
+            eval(&realm, "trace==='ntrnextthrowreturn'"),
+            Value::Boolean(true)
+        );
+    }
+}
+
 /// Intercepted return and throw are looked up at invocation. Result
 /// fields retain receiver identity and read value even on completion.
 #[test]
