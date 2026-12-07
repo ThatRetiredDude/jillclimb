@@ -388,7 +388,9 @@ impl Budget {
         Ok((buffer, guard))
     }
 
-    fn poll<H>(&mut self, host: &H) -> Result<(), Stop>
+    /// Check cancellation without charging work. After a terminal failure,
+    /// repeat its original cause without calling the host again.
+    pub fn poll<H>(&mut self, host: &H) -> Result<(), Stop>
     where
         H: Host,
     {
@@ -609,6 +611,24 @@ pub enum Fault<E> {
     Overflow,
     InvalidState,
     Unsupported,
+}
+
+impl Fault<Infallible> {
+    /// Forward a synchronous failure at a boundary that also admits host
+    /// errors. Pure inner operations need no space for the host's payload.
+    pub const fn widen<E>(self) -> Fault<E> {
+        match self {
+            Self::Host(never) => match never {},
+            Self::Bytecode(error) => Fault::Bytecode(error),
+            Self::MissingCapability(capability) => Fault::MissingCapability(capability),
+            Self::Cancelled => Fault::Cancelled,
+            Self::Exhausted(resource) => Fault::Exhausted(resource),
+            Self::Capacity => Fault::Capacity,
+            Self::Overflow => Fault::Overflow,
+            Self::InvalidState => Fault::InvalidState,
+            Self::Unsupported => Fault::Unsupported,
+        }
+    }
 }
 
 impl<E> Display for Fault<E> {
