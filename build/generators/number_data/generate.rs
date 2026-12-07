@@ -107,6 +107,7 @@ fn main() {
     let digits = currency_data(&files["en"], &supplemental);
     println!("families: Families {{");
     let mut width = 0;
+    let mut canonical = Vec::new();
     for &(parents, plural) in SOURCES {
         let field = parents[0].to_ascii_lowercase();
         println!(
@@ -123,11 +124,15 @@ fn main() {
             measures.read(source);
         }
         jillclimb_layout_source::emit(&numbers);
-        currencies(&numbers, &digits);
+        let named = currencies(&numbers, &digits);
+        if field == "en" {
+            canonical = named;
+        }
         width = width.max(measures.emit());
         println!("}},");
     }
-    println!("}}, width: {width} }}");
+    assert!(!canonical.is_empty());
+    println!("}}, width: {width}, canonical: &{canonical:?} }}");
 }
 
 fn currency_data<'a>(english: &'a str, supplemental: &'a str) -> BTreeMap<&'a str, u8> {
@@ -162,7 +167,7 @@ fn currency_data<'a>(english: &'a str, supplemental: &'a str) -> BTreeMap<&'a st
     digits
 }
 
-fn currencies(sources: &[&str], digits: &BTreeMap<&str, u8>) {
+fn currencies<'a>(sources: &[&'a str], digits: &BTreeMap<&'a str, u8>) -> Vec<&'a str> {
     let mut fields = BTreeMap::<_, Vec<_>>::new();
     for source in sources {
         if let Some(section) = select(source, "currencies").next() {
@@ -178,6 +183,7 @@ fn currencies(sources: &[&str], digits: &BTreeMap<&str, u8>) {
         fields.entry(key).or_default();
     }
     println!("currencies: &[");
+    let mut named = Vec::new();
     for (code, entries) in fields {
         let currency = Currency::parse(&code.encode_utf16().collect::<Vec<_>>()).unwrap();
         assert_eq!(Some(code), currency.code());
@@ -193,6 +199,9 @@ fn currencies(sources: &[&str], digits: &BTreeMap<&str, u8>) {
         };
         let display = name(None);
         let display = display.as_deref();
+        if display.is_some() {
+            named.push(code);
+        }
         let other = name(Some("other"));
         let other = other.as_deref().or(display).unwrap_or(code);
         let forms =
@@ -203,4 +212,5 @@ fn currencies(sources: &[&str], digits: &BTreeMap<&str, u8>) {
         );
     }
     println!("],");
+    named
 }

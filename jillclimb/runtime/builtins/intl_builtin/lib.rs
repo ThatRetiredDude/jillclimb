@@ -144,7 +144,7 @@ where
         let values = if name == b"unit".map(u16::from) {
             Inventory::Unit
         } else if name == b"currency".map(u16::from) {
-            Inventory::Currency
+            Inventory::Fixed(jillclimb_number_data::CANONICAL_CURRENCIES)
         } else if name == b"calendar".map(u16::from) {
             Inventory::Fixed(Calendar::NAMES)
         } else if name == b"numberingSystem".map(u16::from) {
@@ -383,7 +383,6 @@ struct Advance {
 #[derive(Clone, Copy)]
 enum Inventory {
     Unit,
-    Currency,
     NumberingSystem,
     Fixed(&'static [&'static str]),
 }
@@ -392,7 +391,6 @@ impl Inventory {
     fn names(self) -> impl ExactSizeIterator<Item = &'static str> {
         match self {
             Self::Unit => jillclimb_number_unit::available_units(),
-            Self::Currency => jillclimb_number_data::available_currencies(),
             Self::NumberingSystem => jillclimb_numbering_system::available(),
             Self::Fixed(names) => names.iter().copied(),
         }

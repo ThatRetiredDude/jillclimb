@@ -12,6 +12,10 @@ const TABLES: &Tables = &include!("tables.in");
 /// Maximum UTF-8 storage needed to compose a numerator and denominator.
 pub const LABEL_WIDTH: usize = TABLES.width;
 
+/// ECMA-402 `AvailableCanonicalCurrencies`. Enumerate the sorted formatting
+/// records with an English display name, including historical currencies.
+pub const CANONICAL_CURRENCIES: &[&str] = TABLES.canonical;
+
 pub struct Table {
     pub plural: &'static [u16],
     pub decimal: &'static str,
@@ -188,6 +192,7 @@ pub struct Label {
 
 struct Tables {
     active: &'static [&'static str],
+    canonical: &'static [&'static str],
     width: usize,
     families: Families<Table>,
 }

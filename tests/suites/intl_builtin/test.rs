@@ -1021,7 +1021,7 @@ fn failed_locale_publication() {
     assert!(matches!(js.heap.string(tag), Err(Fault::InvalidState)));
 }
 
-/// The currency list follows the pinned tender inventory. Refused
+/// Enumeration includes former currencies with translated names. Refused
 /// backing storage must roll back before the same request can succeed.
 #[test]
 fn supported_values() {
@@ -1038,9 +1038,11 @@ fn supported_values() {
         assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
         js.host.refuse.store(false, Relaxed);
         let codes = js.invoke(method, Value::Null, &[currency]);
-        assert_eq!(js.get(codes, "length"), Value::Number(153.0));
-        assert_eq!(js.get(codes, "0"), js.text("AED"));
-        assert_eq!(js.get(codes, "152"), js.text("ZWG"));
+        assert_eq!(js.get(codes, "length"), Value::Number(306.0));
+        assert_eq!(js.get(codes, "0"), js.text("ADP"));
+        assert_eq!(js.get(codes, "1"), js.text("AED"));
+        assert_eq!(js.get(codes, "303"), js.text("ZWG"));
+        assert_eq!(js.get(codes, "305"), js.text("ZWR"));
         let key = js.text("calendar");
         let calendars = js.invoke(method, Value::Null, &[key]);
         assert_eq!(js.get(calendars, "length"), Value::Number(16.0));

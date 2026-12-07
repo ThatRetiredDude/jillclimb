@@ -2,7 +2,9 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use jillclimb_number_data::{Currency, Forms, LABEL_WIDTH, Table, available_currencies};
+use jillclimb_number_data::{
+    CANONICAL_CURRENCIES, Currency, Forms, LABEL_WIDTH, Table, available_currencies,
+};
 use jillclimb_number_locale::Locale;
 use jillclimb_number_unit::available_units;
 use jillclimb_plural_rules::Category;
@@ -23,6 +25,8 @@ fn currencies() {
     let active = available_currencies();
     assert_eq!(active.len(), 153);
     assert!(active.clone().is_sorted());
+    assert_eq!(active.clone().next(), Some("AED"));
+    assert_eq!(active.clone().next_back(), Some("ZWG"));
     for &locale in Locale::ALL {
         for code in active.clone() {
             let data = Table::get(locale).currency(code).unwrap();
@@ -52,6 +56,28 @@ fn currencies() {
     assert!(Currency::get("DEM").is_some());
     assert!(!available_currencies().any(|c| c == "DEM"));
     assert!(Currency::get("ZZZ").is_none());
+}
+
+/// Enumeration agrees with the shared formatting and display rows for every
+/// well-formed currency. A fraction-digits entry alone is insufficient.
+#[test]
+fn canonical_currencies() {
+    let mut named = CANONICAL_CURRENCIES.iter().copied();
+    for a in b'A'..=b'Z' {
+        for b in b'A'..=b'Z' {
+            for c in b'A'..=b'Z' {
+                let bytes = [a, b, c];
+                let code = str::from_utf8(&bytes).unwrap();
+                if let Some(name) = Currency::get(code).and_then(|c| c.display) {
+                    assert!(!name.is_empty());
+                    assert_eq!(named.next(), Some(code));
+                }
+            }
+        }
+    }
+    assert!(named.next().is_none());
+    assert!(CANONICAL_CURRENCIES.contains(&"DEM"));
+    assert!(!CANONICAL_CURRENCIES.contains(&"XAD"));
 }
 
 /// All sanctioned units fit the generated bound, with compound-specific

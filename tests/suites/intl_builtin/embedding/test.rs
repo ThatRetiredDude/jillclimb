@@ -60,6 +60,36 @@ fn canonical_lists() {
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
 
+/// Enumeration includes supported historical codes and omits unnamed codes.
+/// Mutating a returned list cannot change later lists or formatting services.
+#[test]
+fn supported_currency_names() {
+    let source = r"
+        const names = new Intl.DisplayNames('en', {type: 'currency', fallback: 'none'});
+        const codes = Intl.supportedValuesOf('currency');
+        for (const c of ['ADP', 'DEM', 'USD', 'ZWR']) {
+            const fmt = new Intl.NumberFormat('en', {style: 'currency', currency: c});
+            if (!codes.includes(c) || typeof names.of(c) !== 'string' ||
+                    fmt.resolvedOptions().currency !== c) throw c;
+        }
+        codes[0] = 'XAD';
+        const fresh = Intl.supportedValuesOf('currency');
+        fresh[0] === 'ADP' && names.of('ADP') === 'Andorran Peseta' &&
+            names.of('XAD') === undefined && !fresh.includes('XAD');
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// A proxy's prototype trap precedes locale reads. A revoked new target
 /// can provide an object but cannot supply the realm for a default prototype.
 #[test]
