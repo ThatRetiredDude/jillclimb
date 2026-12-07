@@ -8,12 +8,35 @@
 - Use the macros in `build/rust.bzl`. Keep libraries small and dependencies
   narrow so a change rebuilds as little as possible. Use no third-party Rust
   dependencies.
+- Put build tools and generators in `build/`, the front end in
+  `jillclimb/compiler/` and execution and storage in `jillclimb/runtime/`,
+  including its `builtins/` and `bytecode/` libraries. Require the core-only
+  platform throughout `jillclimb/`, including any optional Web or Node
+  extensions. Expose services through purpose-specific host traits.
+- Use the selected host platform throughout `tests/`. Keep pinned upstream
+  suites and their host in `tests/conformance/`, pinned test engines in
+  `tests/oracles/` and first-party integration tests in `tests/suites/`.
+  Preserve authentic historical fixture bytes and their producer identities.
+- Keep `//jillclimb` as the public entry label for `jillclimb_interpreter`.
+  Give every first-party Rust crate, including tools and tests, a unique
+  name beginning with exactly one `jillclimb_` prefix. Check actual compiler
+  names, source inventories and platform boundaries in Bazel. Keep forwarding
+  test labels free of duplicates.
 - Keep project constraints here, external constraints in code comments,
   executable requirements in tests and operational procedures in skills.
   Do not add standalone documentation or comments about rejected approaches.
 
 ## Rust
 
+- Require `-Funsafe_code` on interpreter rustc and Clippy invocations,
+  including execution-tool and coverage configurations. Keep literal
+  `#![forbid(unsafe_code)]` in every host crate root. Retain interpreter
+  source attributes until independent checks prove uniform build enforcement.
+  Standalone compilation does not inherit Bazel flags.
+- Check toolchain selection, effective arguments and response files. Reject
+  lint caps and forced warnings. Without a source forbid, prove that safe
+  code compiles, unsafe declarations fail and both `allow` and `expect`
+  overrides fail. Test imports of `std` and `alloc` separately.
 - Present public traits first, then primary types in order of importance,
   then helpers. Keep impls with their type. Put constructors first, other
   inherent impls from most to least generic next, and trait impls last.
@@ -100,11 +123,22 @@
 - Keep every interpreter and host service future `Send`, including compilation,
   module linking, jobs, cache import and snapshot restore. Use `Send` for
   owned state and exclusively borrowed readers, and `Sync` for shared
-  references that cross a suspension. Keep the generic client checks in
+  references that cross a suspension. Prove the generic API without boxing or
+  unsafe implementations. Keep the generic client checks in
   `//tests/suites/send_futures` current. Poll and drop suspended operations
   on different threads in tests. A thread switch preserves the exclusive
   realm lease, cancellation and budget. Hold the host's realm lock only
   while transferring state, never while calling a service or polling a future.
+- Share memory across agents only by explicit host grant. Synchronize all
+  access to the same backing store, including overlapping views, ordinary
+  accesses of different widths and growth. Make atomic updates linearizable.
+  Complete conversions and reserve result storage before committing an update.
+  Specify what cancellation or refusal can observe on either side of commit.
+  Require explicit rebinding or authorized coherent capture for snapshots.
+- Serialize waiter registration with comparison and notification. Resolve
+  races with timeout and cancellation exactly once, preserve waiter order
+  and deliver effects in the owning agent. The host grants blocking permission
+  and controls time and scheduling. Keep the default isolated.
 - Isolate untrusted scripts in-process. Keep execution deterministic by
   default. All I/O, clocks, entropy, module access, scheduling and other
   external or nondeterministic effects require explicit capabilities from
@@ -155,8 +189,10 @@
   queued async generator requests and pending finite atomic timeouts
   against `Resource::Jobs`. Count
   dormant promise reactions against memory until they become ready.
-- Treat each instance as one nonblocking agent. Match atomic waits by shared
-  backing object and absolute byte offset. Notify in registration order.
+- Each instance is one agent. By default it cannot block. A permitted
+  `Atomics.wait` suspends guest execution without blocking an executor
+  thread. Match atomic waits by shared backing store and absolute byte
+  offset. Notify in registration order.
   A matching `Atomics.waitAsync` with a finite positive delay needs the
   host's UTC clock. Round up to whole milliseconds. Keep the absolute
   deadline and queued job charge on restore. Only the embedder advances
@@ -295,6 +331,10 @@
 - Compare trusted probes with the pinned test-only engines. Use seeded
   simulations to reproduce inputs, host responses and scheduling. Minimize
   disagreements, consult the specification and add regression tests.
+- Assert that futures are `Send` in generic clients. Poll suspended public
+  operations across OS threads and check cancellation, drop and re-entry.
+  Pair synchronized races between independent guest evaluations with isolated
+  controls and deterministic schedules for wakeups and missed notifications.
 - Maintain a schema history with real first-writer commits, changes, support
   gaps and reproducible hashed fixtures. Exercise each adjacent upgrade and
   every origin to current. Start each feature at its earliest supported
