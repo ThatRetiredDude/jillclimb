@@ -32,15 +32,11 @@ builtins/Iterator/Iterator.zip.js::errors::mode is not valid
 builtins/Iterator/Iterator.zip.js::errors::padding is not valid
 builtins/Iterator/Iterator.zip.js::errors::@@iterator is not callable
 builtins/Iterator/Iterator.zip.js::errors::@@iterator returns a non-Object
-builtins/Iterator/Iterator.zip.js::errors::strict mode with unbalanced iterator values
-builtins/Iterator/Iterator.zip.js::normal behavior::value is not accessed when iterator is immediately done
 builtins/Iterator/Iterator.zipKeyed.js::errors::called with non-Object
 builtins/Iterator/Iterator.zipKeyed.js::errors::mode is not valid
 builtins/Iterator/Iterator.zipKeyed.js::errors::padding is not valid
 builtins/Iterator/Iterator.zipKeyed.js::errors::@@iterator is not callable
 builtins/Iterator/Iterator.zipKeyed.js::errors::@@iterator returns a non-Object
-builtins/Iterator/Iterator.zipKeyed.js::errors::strict mode with unbalanced iterator values
-builtins/Iterator/Iterator.zipKeyed.js::normal behavior::value is not accessed when iterator is immediately done
 builtins/Proxy/Proxy.handler-apply.js::[[Call]] invariants::target must have a [[Call]] slot
 builtins/Proxy/Proxy.handler-construct.js::[[Construct]] invariants::target must have a [[Construct]] slot
 builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap can't return false
