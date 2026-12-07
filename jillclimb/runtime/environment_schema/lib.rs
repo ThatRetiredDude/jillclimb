@@ -4,7 +4,7 @@
 use core::num::NonZeroU8;
 
 use jillclimb_snapshot_schema::{
-    MigrationError, MigrationIssue, Section, SnapshotOrigin, SnapshotVersion,
+    MigrationError, MigrationIssue, Section, SnapshotOrigin, SnapshotRevision, SnapshotVersion,
 };
 
 const CALLS_WRITER: u16 = 495;
@@ -36,10 +36,11 @@ impl Prefix {
     where
         E: From<MigrationError>,
     {
-        let Some(writer) = origin.writer() else {
+        let Some(revision) = origin.key() else {
             return Ok(self);
         };
-        let mut schema = Schema::at(origin.version(), writer)?;
+        let writer = revision.ordinal();
+        let mut schema = Schema::at(revision)?;
         if self.introduced(writer)? > schema {
             return Err(error(writer, MigrationIssue::WriterMismatch).into());
         }
@@ -98,10 +99,11 @@ enum Schema {
 }
 
 impl Schema {
-    /// First-parent writer ordinals distinguish schemas that reused a header.
-    /// Only `SnapshotOrigin` can pair a writer with a realm version.
-    const fn at(version: SnapshotVersion, writer: u16) -> Result<Self, MigrationError> {
-        match version {
+    /// The module layout assigns program and evaluation identities to the
+    /// receiver prefix. Only its qualified writers can supply these fields.
+    const fn at(revision: SnapshotRevision) -> Result<Self, MigrationError> {
+        let writer = revision.ordinal();
+        match revision.version() {
             SnapshotVersion::V1 if writer < 299 => Ok(Self::Bindings),
             SnapshotVersion::V1 | SnapshotVersion::V2 => Ok(Self::Eval),
             SnapshotVersion::V3 if writer < CALLS_WRITER => Ok(Self::Eval),
@@ -110,6 +112,7 @@ impl Schema {
             SnapshotVersion::V4 | SnapshotVersion::V5 => Ok(Self::Classes),
             SnapshotVersion::V8 if writer < 983 => Ok(Self::Classes),
             SnapshotVersion::V8 | SnapshotVersion::V9 | SnapshotVersion::V11 => Ok(Self::Derived),
+            SnapshotVersion::V13 if revision.is_module_history() => Ok(Self::Modules),
             SnapshotVersion::V12 | SnapshotVersion::V13 => {
                 Err(error(writer, MigrationIssue::Schema))
             }

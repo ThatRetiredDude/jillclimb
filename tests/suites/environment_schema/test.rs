@@ -83,6 +83,81 @@ fn unlinked_receiver() {
     assert!(size_of::<Prefix>() <= 2);
 }
 
+/// An older receiver lacks a module identity. Coincident ordinals on
+/// independent histories cannot grant the newer export and catch tags.
+#[test]
+fn older_branches_cannot_supply_module_records() {
+    use jillclimb_interpreter::{SnapshotAnchor, SnapshotVersion};
+
+    for (anchor, writers) in [
+        (SnapshotAnchor::Stack, 743..=746),
+        (SnapshotAnchor::Realms, 1316..=1465),
+        (SnapshotAnchor::Threaded, 1326..=1377),
+        (SnapshotAnchor::Integrated, 1326..=1463),
+    ] {
+        for writer in writers {
+            let origin = SnapshotOrigin::at(anchor, writer).unwrap();
+            let (receiver, tagged, steps) = if origin.version() == SnapshotVersion::V12 {
+                (
+                    SnapshotMigrationIssue::Schema,
+                    SnapshotMigrationIssue::Schema,
+                    0,
+                )
+            } else {
+                let calls = if anchor == SnapshotAnchor::Stack {
+                    4
+                } else {
+                    2
+                };
+                (
+                    SnapshotMigrationIssue::LostInformation,
+                    SnapshotMigrationIssue::WriterMismatch,
+                    calls,
+                )
+            };
+            let mut count = 0;
+            let result = Prefix::Receiver.upgrade(origin, || {
+                count += 1;
+                Ok(())
+            });
+            assert_eq!(result, Err(error(writer, receiver)));
+            assert_eq!(count, steps);
+            for tag in [11, 12, 16, 17] {
+                let prefix = Prefix::Tagged(NonZeroU8::new(tag).unwrap());
+                let result = prefix.upgrade(origin, || panic!("unexpected edge"));
+                assert_eq!(result, Err(error(writer, tagged)));
+            }
+        }
+    }
+}
+
+/// The first module writer recorded both zero layouts and a finite set of
+/// tagged records. Its prefixes need no conversion. Unknown tags still fail.
+#[test]
+fn qualified_module_prefixes() {
+    use jillclimb_interpreter::{SnapshotAnchor, SnapshotVersion};
+
+    let writer = 1605;
+    let origin = SnapshotOrigin::at(SnapshotAnchor::Integrated, writer).unwrap();
+    assert_eq!(origin.version(), SnapshotVersion::V13);
+    let check = |prefix: Prefix| {
+        prefix.upgrade::<SnapshotMigrationError>(origin, || panic!("unexpected edge"))
+    };
+    assert_eq!(check(Prefix::Receiver), Ok(Prefix::Receiver));
+    for tag in u8::MIN..=u8::MAX {
+        let prefix = match NonZeroU8::new(tag) {
+            Some(n) => Prefix::Tagged(n),
+            None => Prefix::Lexical,
+        };
+        let expected = if matches!(tag, 0..=12 | 16 | 17) {
+            Ok(prefix)
+        } else {
+            Err(error(writer, SnapshotMigrationIssue::Malformed))
+        };
+        assert_eq!(check(prefix), expected, "tag {tag}");
+    }
+}
+
 /// No record is returned after an interrupted edge, even when the next
 /// step would reject the receiver for a different reason.
 #[test]
