@@ -1418,6 +1418,7 @@ fn unresolved_reference_retains_its_base() {
     assert_eq!(r.target(), None);
     run(b.store(name, Value::Number(4.0), false)).unwrap();
     let saved = b.reference(r.name(), None).unwrap();
+    assert_eq!(b.delete_resolved(saved), Ok(true));
     assert_eq!(
         run(b.put_resolved(saved, Value::Number(2.0), true)).unwrap(),
         Access::Error(ErrorKind::Reference)
@@ -1510,6 +1511,7 @@ fn reference_survives_nested_declarations() {
     };
     assert_eq!(inner.target(), Some(parent));
     assert!(b.delete_resolved(inner).unwrap());
+    assert_eq!(b.delete_resolved(inner), Ok(true));
     assert_eq!(b.load(name, false).unwrap(), Access::Value(value));
     let stale = b.reference(name, Some(parent.index())).unwrap();
     assert_eq!(
@@ -1602,4 +1604,86 @@ fn with_candidate_and_fallback() {
         b.resolve_from(child, name).unwrap(),
         Candidate::With(r, object)
     );
+}
+
+/// Global declarations and inherited with-properties keep their accessors.
+/// Deferred calls use the binding object even when it inherits the property.
+#[test]
+fn lexical_accessors_keep_the_original_receiver() {
+    use jillclimb_bytecode::{Declaration, Target};
+    use jillclimb_lexical::Candidate;
+
+    let (mut heap, mut env, mut budget) = global();
+    let getter = callee(&mut heap, &mut budget);
+    let setter = callee(&mut heap, &mut budget);
+    let object = heap.intrinsic(Intrinsic::Global).unwrap();
+    let child = heap
+        .create_object(&READY, &mut budget, ObjectKind::Ordinary, Some(object))
+        .unwrap();
+    let name = heap.intern_str(&READY, &mut budget, "x").unwrap();
+    let key = PropertyKey::String(name);
+    let descriptor = Descriptor {
+        configurable: true,
+        enumerable: false,
+        kind: Kind::Accessor {
+            get: Some(getter),
+            set: Some(setter),
+        },
+    };
+    assert!(
+        heap.define(&READY, &mut budget, object, key, descriptor.into())
+            .unwrap()
+    );
+    heap.prevent_extensions(&READY, &mut budget, object)
+        .unwrap();
+    run(env.reserve(&READY, &mut budget, 1)).unwrap();
+    let root = EnvironmentId::GLOBAL;
+    let nested = env.nest_with(&READY, &mut budget, root, child).unwrap();
+    let mut b = Bindings {
+        host: &READY,
+        budget: &mut budget,
+        heap: &mut heap,
+        env: &mut env,
+        scope: root,
+    };
+    let code = prologue(Goal::Script, &[(b'x', Declaration::LegacyVar)]);
+    assert_eq!(run(b.instantiate(&code, Target(0))), Ok(Ok(Target(1))));
+    let get = |receiver| {
+        Ok(Access::Call {
+            function: getter,
+            receiver,
+        })
+    };
+    let set = |receiver| {
+        Ok(Access::Call {
+            function: setter,
+            receiver,
+        })
+    };
+    assert_eq!(b.load(name, false), get(object));
+    assert_eq!(
+        run(b.store_block_function(root, name, Value::Object(getter))),
+        set(object)
+    );
+
+    b.scope = nested;
+    let Candidate::With(r, receiver) = b.resolve_from(nested, name).unwrap() else {
+        panic!("inherited accessor must participate in with lookup")
+    };
+    assert_eq!(receiver, child);
+    assert_eq!(b.get_resolved(r, true, false), get(child));
+    assert_eq!(run(b.put_resolved(r, Value::Null, true)), set(child));
+    assert!(b.heap.own(b.host, b.budget, child, key).unwrap().is_none());
+    assert_eq!(b.delete_resolved(r), Ok(true));
+    assert_eq!(b.get_resolved(r, true, false), get(child));
+    assert!(b.heap.delete(b.host, b.budget, object, key).unwrap());
+    assert_eq!(
+        b.get_resolved(r, true, false),
+        Ok(Access::Error(ErrorKind::Reference))
+    );
+    assert_eq!(
+        run(b.put_resolved(r, Value::Null, true)),
+        Ok(Access::Error(ErrorKind::Reference))
+    );
+    assert_eq!(b.delete(name), Ok(true));
 }
