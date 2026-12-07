@@ -52,3 +52,36 @@ fn invalid_targets_are_early_errors() {
         );
     }
 }
+
+/// Line terminators and comments do not split the initial async-of token
+/// pair. Parentheses around the identifier change the first token.
+#[test]
+fn lookahead_across_line_terminators() {
+    let policy = Policy::default();
+    for strict in [false, true] {
+        let options = CompileOptions {
+            strict,
+            ..CompileOptions::default()
+        };
+        for separator in ["\n", "\r", "\u{2028}", "\u{2029}", "/*\n*/", "//\r\n"] {
+            let bare = format!(
+                "(function(async) {{ for (async{separator}of [4,5]) {{}} return async; }})(0)"
+            );
+            assert!(
+                matches!(
+                    run(compile(&Local, &bare, options, &policy)),
+                    Err(CompileError::Syntax { .. })
+                ),
+                "{bare:?}"
+            );
+            let grouped = bare.replace("for (async", "for ((async)");
+            let code = run(compile(&Local, &grouped, options, &policy)).unwrap();
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(
+                run(realm.execute(&code)).unwrap(),
+                Value::Number(5.0),
+                "{grouped:?}"
+            );
+        }
+    }
+}
