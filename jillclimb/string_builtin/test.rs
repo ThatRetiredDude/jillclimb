@@ -10,7 +10,7 @@ use std::task::{Context, Waker};
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Intrinsic, StringMethod, WellKnownSymbol};
+use intrinsic::{Builtin, Intrinsic, StringMethod, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use string_builtin::Wrapper;
@@ -150,6 +150,14 @@ impl State {
             );
         }
         object
+    }
+
+    fn string_constructor(&mut self, parent: Option<ObjectId>) -> ObjectId {
+        ready(self.heap.reserve(&self.host, &mut self.budget, 1, 0)).unwrap();
+        let kind = ObjectKind::Builtin(Builtin::String(StringMethod::Constructor));
+        self.heap
+            .create_object(&self.host, &mut self.budget, kind, parent)
+            .unwrap()
     }
 
     fn array(&mut self, values: &[Value]) -> Value {
@@ -338,6 +346,96 @@ fn constructor_and_brand() {
     assert_eq!(state.call(StringMethod::Trim, Value::Null, &[]), TYPE);
 }
 
+/// Immediate construction uses the inherited data prototype or the intrinsic.
+/// A Symbol fails before prototype lookup. A getter requires a guest continuation.
+#[test]
+fn immediate_construction() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut state = State::new(&policy);
+        state.install(&[Intrinsic::StringPrototype]);
+        let fallback = state.heap.intrinsic(Intrinsic::StringPrototype).unwrap();
+        let parent = state.object(None, &[]);
+        let payload = state.input(&[0xdc00, 0, 0xd800]);
+        let Value::String(name) = state.input(&b"prototype".map(u16::from)) else {
+            panic!()
+        };
+        let ctor = StringMethod::Constructor;
+        let target = state.string_constructor(Some(parent));
+        ready(state.heap.reserve(&state.host, &mut state.budget, 2, 0)).unwrap();
+        let symbol = state
+            .heap
+            .create_symbol(&state.host, &mut state.budget, None)
+            .unwrap();
+        let set = |state: &mut State, descriptor: Descriptor| {
+            assert!(
+                state
+                    .heap
+                    .define(
+                        &state.host,
+                        &mut state.budget,
+                        parent,
+                        PropertyKey::String(name),
+                        descriptor.into()
+                    )
+                    .unwrap()
+            );
+        };
+        let construct = |state: &mut State, method, arg| {
+            ready(string_builtin::call(
+                &state.host,
+                &mut state.budget,
+                &mut state.heap,
+                method,
+                Call {
+                    receiver: Value::Undefined,
+                    new_target: Some(target),
+                    args: &[arg],
+                },
+            ))
+        };
+        set(
+            &mut state,
+            Descriptor {
+                configurable: true,
+                enumerable: false,
+                kind: Kind::Accessor {
+                    get: Some(target),
+                    set: None,
+                },
+            },
+        );
+        let slots = state.heap.slot_count().unwrap();
+        let memory = state.budget.used(Resource::MemoryBytes);
+        assert_eq!(
+            construct(&mut state, ctor, Value::Symbol(symbol)).unwrap(),
+            TYPE
+        );
+        assert_eq!(
+            construct(&mut state, StringMethod::FromCodePoint, Value::Number(65.)).unwrap(),
+            TYPE
+        );
+        assert!(matches!(
+            construct(&mut state, ctor, Value::Number(12.5)),
+            Err(Fault::Unsupported)
+        ));
+        assert_eq!(state.heap.slot_count().unwrap(), slots);
+        assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+        for (value, prototype) in [(Value::Object(parent), parent), (Value::Null, fallback)] {
+            set(&mut state, Descriptor::data(value));
+            let BuiltinStep::Return(Value::Object(id)) =
+                construct(&mut state, ctor, payload).unwrap()
+            else {
+                panic!()
+            };
+            assert_eq!(state.heap.prototype(id).unwrap(), Some(prototype));
+            assert_eq!(
+                state.call(StringMethod::ValueOf, Value::Object(id), &[]),
+                BuiltinStep::Return(payload)
+            );
+        }
+    }
+}
+
 /// Invalid payload and prototype handles cannot turn into valid handles
 /// during growth or publish a String wrapper with an unresolved slot.
 #[test]
@@ -431,6 +529,33 @@ fn inline_subjects() {
             );
             assert_eq!(state.heap.slot_count().unwrap(), slots);
         }
+    }
+}
+
+/// Both the ECMAScript length bound and machine overflow reject a repeat
+/// before reserving output. An empty subject needs no output at either count.
+#[test]
+fn repeat_representation_bounds() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut state = State::new(&policy);
+        let empty = state.input(&[]);
+        let slots = state.heap.slot_count().unwrap();
+        let memory = state.budget.used(Resource::MemoryBytes);
+        state.host.request.set(Request::Refuse);
+        for count in [2.0_f64.powi(51), 2.0_f64.powi(62)] {
+            let args = [Value::Number(count)];
+            // The four units in "true" would yield lengths 2^53 and 2^64.
+            assert_eq!(
+                state.call(StringMethod::Repeat, Value::Boolean(true), &args),
+                RANGE
+            );
+            assert_eq!(
+                state.call(StringMethod::Repeat, empty, &args),
+                BuiltinStep::Return(empty)
+            );
+        }
+        assert_eq!(state.heap.slot_count().unwrap(), slots);
+        assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
     }
 }
 
@@ -1063,7 +1188,37 @@ fn symbol_descriptions() {
         state.units(StringMethod::Constructor, Value::Undefined, &[symbol]),
         &[83, 121, 109, 98, 111, 108, 40, 0xd800, 41]
     );
+    let slots = state.heap.slot_count().unwrap();
     assert_eq!(state.call(StringMethod::Trim, symbol, &[]), TYPE);
+    assert_eq!(state.call(StringMethod::Concat, symbol, &[]), TYPE);
+    for method in [StringMethod::Slice, StringMethod::Link] {
+        assert_eq!(state.call(method, Value::Boolean(false), &[symbol]), TYPE);
+    }
+    assert_eq!(state.heap.slot_count().unwrap(), slots);
+}
+
+/// Immediate methods cannot run guest coercions or string-pattern hooks.
+/// They must decline the operation before publishing a partial result.
+#[test]
+fn immediate_methods_require_primitive_operands() {
+    let mut state = State::new(&Policy::default());
+    let callable = state.string_constructor(None);
+    let pattern = Value::Object(state.object(None, &[("toString", Value::Object(callable))]));
+    let slots = state.heap.slot_count().unwrap();
+    let memory = state.budget.used(Resource::MemoryBytes);
+    for method in [StringMethod::Match, StringMethod::Includes] {
+        assert!(matches!(
+            ready(state.start(method, Value::Number(1.), &[pattern])),
+            Err(Fault::Unsupported)
+        ));
+    }
+    let args = [Value::Number(128_512.), pattern];
+    assert!(matches!(
+        ready(state.start(StringMethod::FromCodePoint, Value::Undefined, &args)),
+        Err(Fault::Unsupported)
+    ));
+    assert_eq!(state.heap.slot_count().unwrap(), slots);
+    assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
 }
 
 /// Locale-sensitive casing validates the entire locale list. Only its
