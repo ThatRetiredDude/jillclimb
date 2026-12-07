@@ -1,14 +1,83 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, UriMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_property::Partial;
 use jillclimb_uri_builtin::{begin, call, resume};
 use jillclimb_value::{BigIntId, PropertyKey, Value};
+
+#[derive(Clone, Copy)]
+enum Change {
+    Replace(u16),
+    Cancel,
+}
+
+struct ChangingHost {
+    change: Change,
+    armed: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl Host for &ChangingHost {
+    type Error = <Local as Host>::Error;
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+}
+
+impl<'a> HeapHost for &'a ChangingHost {
+    type HeapSlots = <Local as HeapHost>::HeapSlots;
+    type StringUnits = Units<'a>;
+
+    async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+        Local.heap_slots(count).await
+    }
+
+    async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
+        Ok(Units {
+            host: self,
+            original: Local.string_units(count).await?,
+            alternate: Local.string_units(count).await?,
+        })
+    }
+}
+
+struct Units<'a> {
+    host: &'a ChangingHost,
+    original: Vec<u16>,
+    alternate: Vec<u16>,
+}
+
+impl AsRef<[u16]> for Units<'_> {
+    fn as_ref(&self) -> &[u16] {
+        &self.original
+    }
+}
+
+impl AsMut<[u16]> for Units<'_> {
+    fn as_mut(&mut self) -> &mut [u16] {
+        if self.host.armed.swap(false, Relaxed) {
+            match self.host.change {
+                Change::Replace(unit) => {
+                    // Violate the stable-view contract without changing capacity.
+                    self.alternate.copy_from_slice(&self.original);
+                    assert_eq!(&self.alternate[..2], &b"A?".map(u16::from));
+                    self.alternate[1] = unit;
+                    return &mut self.alternate;
+                }
+                Change::Cancel => self.host.cancelled.store(true, Relaxed),
+            }
+        }
+        &mut self.original
+    }
+}
 
 fn frame(args: &[Value]) -> Call<'_> {
     Call {
@@ -244,6 +313,65 @@ fn fuel_cutoffs() {
         } else {
             assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
             assert!(matches!(heap.string(output), Err(Fault::InvalidState)));
+        }
+    }
+}
+
+/// Reject a shorter, longer or malformed second encoding after sizing.
+/// Cancellation while obtaining the output window must also prevent publication.
+#[test]
+fn recheck_output_after_view_changes() {
+    let initial = b"A?".map(u16::from);
+    let encoded = b"A%3F".map(u16::from);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (change, expected) in [
+            (Change::Replace(u16::from(b'B')), Fault::InvalidState),
+            (Change::Replace(0xf1), Fault::Capacity),
+            (Change::Replace(0xd800), Fault::InvalidState),
+            (Change::Cancel, Fault::Cancelled),
+        ] {
+            let host = &ChangingHost {
+                change,
+                armed: AtomicBool::new(false),
+                cancelled: AtomicBool::new(false),
+            };
+            let mut heap = Heap::new();
+            let mut budget = Budget::new(&policy);
+            ready(heap.reserve(&host, &mut budget, 2, initial.len() + encoded.len())).unwrap();
+            let text = heap.intern(&host, &mut budget, &initial).unwrap();
+            let args = [Value::String(text)];
+            let method = UriMethod::EncodeUriComponent;
+            let before = heap.slot_count().unwrap();
+            let memory = budget.used(Resource::MemoryBytes);
+            let fuel = budget.used(Resource::Fuel);
+            host.armed.store(true, Relaxed);
+            let error =
+                ready(call(&host, &mut budget, &mut heap, method, frame(&args))).unwrap_err();
+            assert_eq!(error, expected);
+            assert!(!host.armed.load(Relaxed));
+            assert_eq!(heap.string(text).unwrap(), initial);
+            assert_eq!(heap.slot_count().unwrap(), before);
+            assert_eq!(budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert!(budget.used(Resource::Fuel) > fuel);
+            if matches!(change, Change::Cancel) {
+                host.cancelled.store(false, Relaxed);
+                assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+                let mut retry = Budget::new(&policy);
+                for &resource in Resource::ALL {
+                    retry
+                        .charge(&host, resource, budget.used(resource))
+                        .unwrap();
+                }
+                budget = retry;
+            }
+            assert_eq!(heap.find(&host, &mut budget, &encoded).unwrap(), None);
+            let result = ready(call(&host, &mut budget, &mut heap, method, frame(&args))).unwrap();
+            let BuiltinStep::Return(Value::String(output)) = result else {
+                panic!("expected encoded text")
+            };
+            assert_eq!(heap.string(output).unwrap(), encoded);
+            assert_eq!(heap.string(text).unwrap(), initial);
         }
     }
 }
