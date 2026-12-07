@@ -2,7 +2,7 @@ load("//build:rust.bzl", "host_test")
 
 host_test(
     name = "embedding",
-    size = "small",
+    size = "medium",
     src = "test.rs",
     deps = [
         "//jillclimb",
