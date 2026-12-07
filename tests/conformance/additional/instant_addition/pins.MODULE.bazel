@@ -1,0 +1,13 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_instant_addition",
+    files = {
+        "polyfill/LICENSE": "ffc4aee7f1279fc0494ff2b27f6829e6b4d16c20aa93aa008c3bd8d8af176387",
+        "polyfill/test/thorough/instantaddition.mjs": "f2049f98fdff8c45289433ccd6826c833dda850192b954119f899245a647597d",
+        "polyfill/test/thorough/instantaddition.snapshot.json": "94040d1da99bb24811a120ee48291f394dbca60fbe620bc6a73e388d3f03ee0c",
+        "polyfill/test/thorough/support.mjs": "55b5ae9c01c9bf1794ec70167fb5fe1803a16de31979c11b5d2ce88121b55d37",
+    },
+    project = "tc39/proposal-temporal",
+    revision = "b038883fe9c6aa871ccab3238c90daf9eb5e9b17",
+)

@@ -9,6 +9,7 @@ _PROFILES = [
     "double_conversion",
     "ryu",
     "fast_float",
+    "instant_addition",
 ]
 
 test_suite(
