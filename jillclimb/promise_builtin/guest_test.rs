@@ -20,6 +20,57 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
     run(realm.execute(&program)).unwrap_or_else(|error| panic!("cannot execute {source}: {error}"))
 }
 
+/// The species getter returns its receiver unchanged. A primitive species
+/// must stop chaining before a reaction is registered.
+#[test]
+fn primitive_species_stops_chaining() {
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        eval(
+            &realm,
+            r#"
+        const get = Object.getOwnPropertyDescriptor(Promise, Symbol.species).get;
+        const p = Promise.resolve(3);
+        let reads = 0;
+        p.constructor = { get [Symbol.species]() { reads++; return 3; } };
+        let blocked = false;
+        try { p.then(() => { throw 1; }); }
+        catch (e) { blocked = e instanceof TypeError; }
+        blocked && reads === 1 && get.call(null) === null && Object.is(get.call(-0), -0);
+    "#,
+        ),
+        Value::Boolean(true),
+    );
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// A revoked thenable rejects on lookup without queuing an adoption job.
+/// A later call to either resolver cannot replace that rejection.
+#[test]
+fn revoked_thenable_consumes_the_resolving_pair() {
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        eval(
+            &realm,
+            r#"
+        const revoked = Proxy.revocable({}, {});
+        revoked.revoke();
+        let seen = 0;
+        const d = Promise.withResolvers();
+        d.promise.then(() => { seen = -1; }, e => { seen = e instanceof TypeError ? 1 : -2; });
+        d.resolve(revoked.proxy);
+        d.reject(42);
+        d.resolve(0);
+        seen;
+    "#,
+        ),
+        Value::Number(0.0),
+    );
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(eval(&realm, "seen"), Value::Number(1.0));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
 /// Try passes arbitrarily many arguments in order, calls synchronously,
 /// and preserves the identity of a returned promise of the same constructor.
 #[test]

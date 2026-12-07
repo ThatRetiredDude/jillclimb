@@ -120,7 +120,10 @@ impl Instance {
 
     fn deferred(&mut self) -> [ObjectId; 3] {
         let step = self.start(PromiseMethod::WithResolvers, Value::Object(self.ctor), &[]);
-        let record = returned_object(step);
+        self.read_capability(returned_object(step))
+    }
+
+    fn read_capability(&mut self, record: ObjectId) -> [ObjectId; 3] {
         ["promise", "resolve", "reject"].map(|key| {
             let descriptor = self.own(record, key);
             assert!(descriptor.enumerable && descriptor.configurable);
@@ -806,4 +809,162 @@ fn revoked_during_prototype_lookup() {
             assert_eq!(i.heap.prototype(promise).unwrap(), Some(ctor));
         }
     }
+}
+
+/// A queued adoption needs the current resolver round. A reaction needs
+/// a settled source. Rejection before dispatch preserves the queue and charge.
+#[test]
+fn invalid_job_source_preserves_the_pending_job() {
+    fn check_source(i: &mut Instance, source: ObjectId) {
+        let valid = i.heap.kind(source).unwrap();
+        let head = i.jobs.peek().unwrap().unwrap();
+        let slots = i.heap.slot_count().unwrap();
+        for invalid in [
+            ObjectKind::Ordinary,
+            ObjectKind::Promise(Promise::new(source).0),
+        ] {
+            i.heap.set_kind(source, invalid).unwrap();
+            assert!(matches!(
+                ready(next_job(&Local, &mut i.budget, &mut i.heap, &mut i.jobs)),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(i.heap.slot_count().unwrap(), slots);
+            assert_eq!(i.heap.kind(source).unwrap(), invalid);
+            assert_eq!(i.jobs.peek().unwrap(), Some(head));
+            assert_eq!(i.budget.used(Resource::Jobs), 1);
+        }
+        i.heap.set_kind(source, valid).unwrap();
+    }
+
+    let mut i = Instance::new();
+    let [source, resolve, _] = i.deferred();
+    let child = i.attach(source, &[]);
+    let target = i.thenable(i.ctor);
+    let Step::Call { resume, .. } = i.invoke(resolve, &[Value::Object(target)]) else {
+        panic!("missing then getter");
+    };
+    undefined(i.resume(resume, Ok(Value::Object(i.ctor))));
+    check_source(&mut i, source);
+    let Step::Call {
+        receiver,
+        args: Arguments::Two([Value::Object(fresh), _]),
+        resume,
+        ..
+    } = i.next().unwrap()
+    else {
+        panic!("missing thenable job");
+    };
+    assert_eq!(receiver, Value::Object(target));
+    undefined(i.invoke(fresh, &[Value::Number(5.0)]));
+    undefined(i.resume(resume, Ok(Value::Undefined)));
+    check_source(&mut i, source);
+    let Step::Call { callee, args, .. } = i.next().unwrap() else {
+        panic!("missing reaction");
+    };
+    undefined(i.invoke(callee, args.as_ref()));
+    assert_eq!(
+        i.result(child),
+        Some(Settlement::Fulfilled(Value::Number(5.0)))
+    );
+    assert!(i.next().is_none());
+    assert_eq!(i.budget.used(Resource::Jobs), 0);
+}
+
+/// The custom constructor must return an object and retain its captured
+/// executor until resumption. Neither invalid input can publish a capability.
+#[test]
+fn invalid_capability_completion_preserves_the_executor() {
+    let mut i = Instance::new();
+    let ctor = i.heap.intrinsic(Intrinsic::Array).unwrap();
+    let Step::Forward {
+        args: call::Source::Values(Arguments::One(Value::Object(executor))),
+        resume: continuation,
+        ..
+    } = i.start(PromiseMethod::WithResolvers, Value::Object(ctor), &[])
+    else {
+        panic!("missing capability constructor");
+    };
+    let [p, yes, no] = i.deferred();
+    undefined(i.invoke(executor, &[Value::Object(yes), Value::Object(no)]));
+    let saved = i.heap.kind(executor).unwrap();
+    let slots = i.heap.slot_count().unwrap();
+    for (kind, value) in [
+        (saved, Value::Null),
+        (ObjectKind::Ordinary, Value::Object(p)),
+    ] {
+        i.heap.set_kind(executor, kind).unwrap();
+        assert!(matches!(
+            ready(resume(
+                &Local,
+                &mut i.budget,
+                &mut i.heap,
+                &mut i.jobs,
+                continuation,
+                Ok(value),
+                builtin_constructor
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(i.heap.kind(executor).unwrap(), kind);
+        assert_eq!(i.heap.slot_count().unwrap(), slots);
+        assert!(i.jobs.peek().unwrap().is_none());
+    }
+    i.heap.set_kind(executor, saved).unwrap();
+    let record = returned_object(i.resume(continuation, Ok(Value::Object(p))));
+    assert_eq!(i.read_capability(record), [p, yes, no]);
+}
+
+/// Construction fails with a guest `TypeError`. A mismatched promise brand
+/// instead stops dispatch with a fault. Neither consumes the resolving pair.
+#[test]
+fn invalid_dispatch_does_not_consume_the_resolver() {
+    let mut i = Instance::new();
+    let [p, yes, _] = i.deferred();
+    let ObjectKind::PromiseFunction(function) = i.heap.kind(yes).unwrap() else {
+        panic!("missing resolving function");
+    };
+    let mut input = Call {
+        receiver: Value::Object(i.ctor),
+        new_target: Some(i.ctor),
+        args: &[Value::Null],
+    };
+    let original = i.heap.kind(p).unwrap();
+    let slots = i.heap.slot_count().unwrap();
+    assert!(matches!(
+        ready(call(
+            &Local,
+            &mut i.budget,
+            &mut i.heap,
+            &mut i.jobs,
+            PromiseMethod::Resolve,
+            input,
+            builtin_constructor
+        )),
+        Ok(Step::Complete(BuiltinStep::Error(ErrorKind::Type)))
+    ));
+    let dispatch = |i: &mut Instance, input: Call<'_>| {
+        ready(invoke(
+            &Local,
+            &mut i.budget,
+            &mut i.heap,
+            &mut i.jobs,
+            function,
+            input,
+            builtin_constructor,
+        ))
+    };
+    assert!(matches!(
+        dispatch(&mut i, input),
+        Ok(Step::Complete(BuiltinStep::Error(ErrorKind::Type)))
+    ));
+    assert_eq!(i.heap.kind(p).unwrap(), original);
+    input.new_target = None;
+    i.heap.set_kind(p, ObjectKind::Ordinary).unwrap();
+    assert!(matches!(dispatch(&mut i, input), Err(Fault::InvalidState)));
+    assert_eq!(i.heap.kind(p).unwrap(), ObjectKind::Ordinary);
+    assert_eq!(i.heap.slot_count().unwrap(), slots);
+    assert!(i.jobs.peek().unwrap().is_none());
+    i.heap.set_kind(p, original).unwrap();
+    undefined(dispatch(&mut i, input).unwrap());
+    assert_eq!(i.result(p), Some(Settlement::Fulfilled(Value::Null)));
 }
