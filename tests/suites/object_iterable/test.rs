@@ -9,7 +9,7 @@ use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
 use jillclimb_object_iterable::{Resume, begin, resume};
-use jillclimb_policy::{Budget, Fault, Policy};
+use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -75,15 +75,7 @@ impl Test {
             .own(&Local, &mut self.budget, object, key)
             .unwrap()
             .unwrap();
-        assert!(d.enumerable && d.configurable);
-        let Kind::Data {
-            value,
-            writable: true,
-        } = d.kind
-        else {
-            panic!()
-        };
-        value
+        data_value(d)
     }
 
     fn start(
@@ -117,6 +109,27 @@ impl Test {
             Some(ObjectKind::Ordinary)
         );
         (ObjectId::new(index), step)
+    }
+
+    // Suspend both consumers while converting the entry to its property key.
+    fn key_conversion(&mut self, method: ObjectMethod) -> (ObjectId, StringId, Resume) {
+        let key = self.text("group");
+        let entry = Value::Object(self.result);
+        self.set(self.result, "value", entry);
+        self.set(self.result, "0", entry);
+        self.set(self.result, "1", Value::Boolean(true));
+        self.set(self.result, "toString", Value::Object(self.f));
+        let (target, mut r) = self.begin_hidden(method);
+        if method == ObjectMethod::GroupBy {
+            r = requested(
+                self.resume(r, Ok(entry)),
+                self.f,
+                Value::Undefined,
+                &[entry, Value::Number(0.0)],
+            );
+        }
+        let r = requested(self.resume(r, Ok(entry)), self.f, entry, &[]);
+        (target, key, r)
     }
 
     fn resume(&mut self, r: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
@@ -164,6 +177,18 @@ fn call(args: &[Value]) -> Call<'_> {
         new_target: None,
         args,
     }
+}
+
+fn data_value(d: Descriptor) -> Value {
+    assert!(d.enumerable && d.configurable);
+    let Kind::Data {
+        value,
+        writable: true,
+    } = d.kind
+    else {
+        panic!()
+    };
+    value
 }
 
 fn requested(step: CallStep<Resume>, expected: ObjectId, this: Value, values: &[Value]) -> Resume {
@@ -417,22 +442,7 @@ fn nonextensible_result_after_key_conversion() {
     for policy in [Policy::default(), Policy::permissive()] {
         for method in [ObjectMethod::FromEntries, ObjectMethod::GroupBy] {
             let mut t = Test::with_policy(&policy);
-            let key = t.text("group");
-            let entry = Value::Object(t.result);
-            t.set(t.result, "value", entry);
-            t.set(t.result, "0", entry);
-            t.set(t.result, "1", Value::Boolean(true));
-            t.set(t.result, "toString", Value::Object(t.f));
-            let (target, mut r) = t.begin_hidden(method);
-            if method == ObjectMethod::GroupBy {
-                r = requested(
-                    t.resume(r, Ok(entry)),
-                    t.f,
-                    Value::Undefined,
-                    &[entry, Value::Number(0.0)],
-                );
-            }
-            let r = requested(t.resume(r, Ok(entry)), t.f, entry, &[]);
+            let (target, key, r) = t.key_conversion(method);
             t.heap
                 .prevent_extensions(&Local, &mut t.budget, target)
                 .unwrap();
@@ -568,4 +578,68 @@ fn admission_before_iterator_lookup() {
     assert!(
         matches!(t.resume(r, Err(f)), CallStep::Complete(BuiltinStep::Throw(value)) if value == f)
     );
+}
+
+/// The last two fuel charges publish an own property and request the next
+/// item. A failed definition must roll back even the group's staged array.
+#[test]
+fn publication_budget() {
+    for method in [ObjectMethod::GroupBy, ObjectMethod::FromEntries] {
+        let mut complete = Test::new();
+        let (target, key, r) = complete.key_conversion(method);
+        let before = complete.heap.slot_count().unwrap();
+        let r = complete.next(r, Ok(Value::String(key)));
+        let fuel = complete.budget.used(Resource::Fuel);
+        let after = complete.heap.slot_count().unwrap();
+        assert!(after > before);
+        assert_eq!(complete.finish(r), target);
+
+        for mut policy in [Policy::default(), Policy::permissive()] {
+            for missing in [2, 1, 0] {
+                policy.set(Resource::Fuel, Limit::Finite(fuel - missing));
+                let mut t = Test::with_policy(&policy);
+                let (target, key, r) = t.key_conversion(method);
+                let step = t.reply(r, Ok(Value::String(key)));
+                if missing == 0 {
+                    requested(step.unwrap(), t.f, Value::Object(t.items), &[]);
+                } else {
+                    assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                    assert!(matches!(
+                        t.budget.check(&Local),
+                        Err(Fault::Exhausted(Resource::Fuel))
+                    ));
+                }
+                assert_eq!(t.budget.used(Resource::Fuel), fuel - missing);
+
+                // Inspect the hidden heap through read-only methods. The
+                // stopped meter of the iterator must remain untouched.
+                let mut inspection = Budget::new(&Policy::default());
+                let property = t
+                    .heap
+                    .own(&Local, &mut inspection, target, PropertyKey::String(key))
+                    .unwrap();
+                if missing == 2 {
+                    assert!(property.is_none());
+                    assert_eq!(t.heap.slot_count().unwrap(), before);
+                    continue;
+                }
+                assert_eq!(t.heap.slot_count().unwrap(), after);
+                let value = data_value(property.unwrap());
+                if method == ObjectMethod::GroupBy {
+                    let Value::Object(group) = value else {
+                        panic!()
+                    };
+                    let mut member = [Value::Undefined];
+                    assert!(
+                        t.heap
+                            .try_copy_dense_array(&Local, &mut inspection, group, &mut member)
+                            .unwrap()
+                    );
+                    assert_eq!(member, [Value::Object(t.result)]);
+                } else {
+                    assert_eq!(value, Value::Boolean(true));
+                }
+            }
+        }
+    }
 }
