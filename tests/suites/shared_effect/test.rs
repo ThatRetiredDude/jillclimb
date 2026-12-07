@@ -556,3 +556,48 @@ fn resumed_module_checks_shared_grant() {
         });
     }
 }
+
+/// Cancellation cannot authorize a pending atomic write or undo a committed one.
+/// The peer can still read the whole block, including the last partial word.
+#[test]
+fn cancel_between_module_jobs() {
+    let source = "await 0; Atomics.xor(bytes, 8, 255);";
+    let options = CompileOptions {
+        goal: Goal::Module,
+        strict: false,
+    };
+    let code = run(compile(&Local, source, options, &Policy::default())).unwrap();
+    for commit in [false, true] {
+        scenarios(|host, policy| {
+            let peer = host.realm(policy);
+            check(&peer, &format!("{LOCAL} {EXPORTED}"));
+            let worker = host.realm(policy);
+            check(&worker, &format!("{LOCAL} joinBlock(null,block)===block"));
+            let Value::Object(root) = run(pin!(worker.execute(&code))).unwrap() else {
+                panic!("expected a module evaluation promise");
+            };
+            if commit {
+                assert!(run(pin!(worker.run_next_job())).unwrap());
+            }
+            assert_eq!(worker.promise_result(root).unwrap(), None);
+            host.cancelled.store(true, SeqCst);
+            assert!(matches!(
+                run(pin!(worker.run_next_job())),
+                Err(ExecutionError::Fault(Fault::Cancelled))
+            ));
+            host.cancelled.store(false, SeqCst);
+            assert!(matches!(
+                run(pin!(worker.run_next_job())),
+                Err(ExecutionError::Fault(Fault::Cancelled))
+            ));
+            let expected = if commit {
+                "bytes.toHex()==='10203040506070806f'"
+            } else {
+                UNCHANGED
+            };
+            thread::scope(|scope| {
+                scope.spawn(|| check(&peer, expected));
+            });
+        });
+    }
+}
