@@ -21,6 +21,7 @@ _PROFILES = [
     "testfloat",
     "go_big",
     "cldr",
+    "uca",
     "icu4c",
     "icu4x",
     "formatjs",
@@ -29,12 +30,12 @@ _PROFILES = [
 ]
 
 test_suite(
-    name = "available_suites",
+    name = "all_suites",
     tests = ["//tests/conformance/additional/" + name for name in _PROFILES],
 )
 
 test_suite(
-    name = "available_strict",
+    name = "all_strict",
     tags = ["manual"],
     tests = ["//tests/conformance/additional/%s:%s_strict" % (name, name) for name in _PROFILES],
 )
