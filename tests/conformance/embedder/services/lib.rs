@@ -48,6 +48,7 @@ pub struct Services {
     fault: Mutex<Option<Fault<TryReserveError>>>,
     random: AtomicU64,
     secondary_realms: AtomicBool,
+    module_requests: AtomicBool,
 }
 
 impl Services {
@@ -77,6 +78,12 @@ impl Services {
         let global = global.ok_or(ExecutionError::Fault(Fault::InvalidState))?;
         self.secondary_realms.store(true, Ordering::Release);
         Ok(global)
+    }
+
+    /// Allow requests after harness setup. Each load still requires a
+    /// separate grant from this subject's in-memory fixture registry.
+    pub fn enable_module_requests(&self) {
+        self.module_requests.store(true, Ordering::Release);
     }
 
     /// Completion state for this request, including duplicate signals.
@@ -133,6 +140,10 @@ impl Host for Services {
 
     fn allow_secondary_realms(&self) -> bool {
         self.secondary_realms.load(Ordering::Acquire)
+    }
+
+    fn allow_dynamic_import(&self) -> bool {
+        self.module_requests.load(Ordering::Acquire)
     }
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {

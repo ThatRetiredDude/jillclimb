@@ -251,6 +251,312 @@ fn module_phases() {
     }
 }
 
+/// Fixture identity follows the exact decoded name. Equivalent escapes
+/// reuse a key, while byte-identical modules with different names stay distinct.
+#[test]
+fn fixture_identities() {
+    let source = r"
+        import {id as first} from './é.js';
+        import {id as again} from './\u00e9.js';
+        import {id as second} from './e\u0301.js';
+        if (first !== again || first === second) throw new Error();";
+    let dependency = "export const id = {};";
+    assert_eq!(
+        request_parts(
+            "module",
+            &[
+                source,
+                "root.js",
+                "default",
+                "./é.js",
+                dependency,
+                "./e\u{301}.js",
+                dependency
+            ]
+        ),
+        "ok\n"
+    );
+}
+
+/// Unrequested files remain inert in both goals. An ambiguous fixture
+/// frame cannot masquerade as a guest parse error, even for a script.
+#[test]
+fn fixture_frame_validation() {
+    for mode in ["script", "module"] {
+        let mut bytes = frame(mode, &["42;", "root.js", "default", "./unused.js", "x"]);
+        *bytes.last_mut().unwrap() = 0xff;
+        let result = send(&bytes);
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"ok\n");
+        let bytes = frame(
+            mode,
+            &["/*", "root.js", "default", "./a.js", "", "./a.js", ""],
+        );
+        let result = send(&bytes);
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+    }
+}
+
+/// Concurrent and chained requests reuse the same namespace and live
+/// bindings. The dependency body runs only once in either root goal.
+#[test]
+fn dynamic_fixture_identity() {
+    let source = r"
+        globalThis.count = 0;
+        Promise.all([import('./a.js'), import('./\u0061.js')]).then(pair => {
+            if (pair[0] !== pair[1] || count !== 1) throw new Error();
+            return import('./a.js').then(third => {
+                pair[0].advance();
+                if (third === pair[0] && third.value === 42 && count === 1)
+                    print('Test262:AsyncTestComplete');
+            });
+        });";
+    for mode in ["async-script", "async-module"] {
+        assert_eq!(
+            request_parts(
+                mode,
+                &[
+                    source,
+                    "root.js",
+                    "default",
+                    "./a.js",
+                    "export {value, advance} from './b.js';",
+                    "./b.js",
+                    "globalThis.count++; export let value = 41; export function advance(){ value++ }",
+                    "./unused.js",
+                    "/*",
+                ]
+            ),
+            "ok\n"
+        );
+    }
+}
+
+/// Separate evaluation graphs cannot execute a shared dependency twice.
+/// Early success, a guest throw and byte-identical referrers cannot hide it.
+#[test]
+fn dynamic_overlap() {
+    for dependency in ["import './c.js';", "import('./c.js');"] {
+        for finish in [
+            "print('Test262:AsyncTestComplete')",
+            "throw new TypeError()",
+        ] {
+            let source = format!("import('./a.js'); import('./b.js'); {finish}");
+            assert_eq!(
+                request_parts(
+                    "async-script",
+                    &[
+                        &source,
+                        "root.js",
+                        "default",
+                        "./a.js",
+                        dependency,
+                        "./b.js",
+                        dependency,
+                        "./c.js",
+                        "globalThis.ran = true;",
+                    ]
+                ),
+                "unsupported\n",
+                "{dependency} {finish}"
+            );
+        }
+    }
+    assert_eq!(
+        request_parts("module", &["import('./root.js')", "root.js", "default"],),
+        "unsupported\n"
+    );
+    assert_eq!(
+        request_parts(
+            "script",
+            &[
+                "import('./missing.js'); throw new TypeError()",
+                "root.js",
+                "default",
+                "./granted.js",
+                "",
+            ]
+        ),
+        "unsupported\n"
+    );
+}
+
+/// Separate names with identical images still denote distinct modules.
+/// Repeat grants to the same importing source preserve namespace identity.
+#[test]
+fn distinct_named_images() {
+    let source = "
+        Promise.all([import('./a.js'), import('./b.js'), import('./a.js')]).then(([a,b,c]) => {
+            if (a !== b && a === c && a.x !== b.x) print('Test262:AsyncTestComplete');
+        });";
+    let module = "export const x = {};";
+    assert_eq!(
+        request_parts(
+            "async-script",
+            &[
+                source, "root.js", "default", "./a.js", module, "./b.js", module
+            ],
+        ),
+        "ok\n"
+    );
+}
+
+/// Each invocation authorizes its own fixture bytes. A stale registry
+/// or program from the preceding request cannot answer a new import.
+#[test]
+fn dynamic_grant_lifetime() {
+    let subject = "import('./dep.js').then(m => {
+        if (m.value === 42) print('Test262:AsyncTestComplete');
+        else print('Test262:AsyncTestFailure:wrong value');
+    })";
+    let mut frames = Vec::new();
+    for dependency in ["export let value = 42;", "export let value = 41;"] {
+        frames.extend(frame(
+            "async-script",
+            &[subject, "root.js", "default", "./dep.js", dependency],
+        ));
+    }
+    frames.extend(frame("async-script", &[subject, "root.js", "default"]));
+    let result = send(&frames);
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"ok\nfailure\nunsupported\n");
+}
+
+/// Calling a primary closure from a child preserves its referrer. A
+/// child closure cannot borrow the caller's grant or hide a denial.
+#[test]
+fn fixture_grants_follow_defining_realm() {
+    let primary = r"
+        const child = $262.createRealm();
+        child.global.load = () => import('./dep.js');
+        Promise.all([child.evalScript('load()'), import('./dep.js')]).then(pair => {
+            if (pair[0] === pair[1] && pair[0].owner === $262)
+                print('Test262:AsyncTestComplete');
+            else print('Test262:AsyncTestFailure:wrong owner');
+        });";
+    let foreign = r#"
+        const load = $262.createRealm().evalScript("() => import('./dep.js')");
+        print('Test262:AsyncTestComplete');
+        Promise.resolve().then(load);"#;
+    for mode in ["async-script", "async-module"] {
+        let mut frames = Vec::new();
+        for (source, file) in [
+            (primary, "export const owner = $262;"),
+            (primary, "export const owner = null;"),
+            (foreign, "export const owner = $262;"),
+        ] {
+            frames.extend(frame(
+                mode,
+                &[source, "root.js", "default", "./dep.js", file],
+            ));
+        }
+        frames.extend(frame("script", &["import('./dep.js');"]));
+        let output = send(&frames);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"ok\nfailure\nunsupported\nunsupported\n");
+        assert!(output.stderr.is_empty());
+    }
+}
+
+/// A malformed request target or a missing export rejects the import
+/// promise. Only a genuine body throw can supply an evaluation error.
+#[test]
+fn dynamic_fixture_errors() {
+    for (dependency, kind) in [
+        ("/*", "SyntaxError"),
+        ("import {absent} from './ok.js';", "SyntaxError"),
+        ("throw new RangeError();", "RangeError"),
+    ] {
+        let subject = format!(
+            "import('./dep.js').catch(e => {{
+                 if (e.constructor === {kind}) print('Test262:AsyncTestComplete');
+             }});"
+        );
+        assert_eq!(
+            request_parts(
+                "async-script",
+                &[
+                    &subject, "root.js", "default", "./dep.js", dependency, "./ok.js", "",
+                ]
+            ),
+            "ok\n"
+        );
+    }
+}
+
+/// An explicit denial cannot become a guest success or an ordinary
+/// rejected promise. Unpaired surrogates cannot alias replacement characters.
+#[test]
+fn dynamic_fixture_denials() {
+    for name in [
+        "../dep.js",
+        "dep.js",
+        "./absent.js",
+        "./root.js",
+        "./file.json",
+        "./data.txt",
+        r"./\ud800.js",
+    ] {
+        let source = format!(
+            "import('{name}').catch(() => print('Test262:AsyncTestComplete'));
+             print('Test262:AsyncTestComplete');"
+        );
+        assert_eq!(
+            request_parts(
+                "async-script",
+                &[
+                    &source,
+                    "root.js",
+                    "default",
+                    "./dep.js",
+                    "1;",
+                    "./file.json",
+                    "1;",
+                    "./data.txt",
+                    "1;",
+                    "./\u{fffd}.js",
+                    "1;",
+                ]
+            ),
+            "unsupported\n",
+            "{name}"
+        );
+    }
+    let mut invalid = frame(
+        "async-script",
+        &[
+            "import('./dep.js').catch(() => print('Test262:AsyncTestComplete'));",
+            "root.js",
+            "default",
+            "./dep.js",
+            "x",
+        ],
+    );
+    *invalid.last_mut().unwrap() = 0xff;
+    let output = send(&invalid);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"unsupported\n");
+}
+
+/// Harness setup cannot queue a granted fixture request or satisfy
+/// a negative evaluation with an error from a prelude.
+#[test]
+fn prelude_fixture_grant() {
+    let parts = [
+        "throw new TypeError();",
+        "root.js",
+        "default",
+        "harness/prelude.js",
+        "import('./dep.js');",
+        "./dep.js",
+        "throw new TypeError();",
+    ];
+    for mode in ["script", "module"] {
+        assert_eq!(request_parts(mode, &parts), "unsupported\n");
+    }
+}
+
 /// Reused helper code must execute in each fresh global environment.
 /// A changed script under the same filename must never use the old code.
 #[test]
@@ -887,6 +1193,37 @@ fn immediate_throw_precedes_job_mutation() {
         assert_eq!(
             request_parts(mode, &[subject, "root.js", "default"]),
             "throw TypeError\n"
+        );
+    }
+}
+
+/// A granted import cannot hide a failed assertion in its dependency.
+/// Draining the same queue lets a later handler settle before observation.
+#[test]
+fn dynamic_fixture_rejection() {
+    for mode in ["script", "module"] {
+        let mut bytes = Vec::new();
+        for dependency in [
+            "Promise.reject(4); export const value = 1;",
+            "let p = Promise.reject(4); Promise.resolve().then(() => p.catch(() => {})); export const value = 1;",
+        ] {
+            bytes.extend(frame(
+                mode,
+                &[
+                    "import('./dep.js');",
+                    "root.js",
+                    "default",
+                    "./dep.js",
+                    dependency,
+                ],
+            ));
+        }
+        let output = send(&bytes);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"unsupported\nok\n");
+        assert_eq!(
+            output.stderr,
+            b"request 1: unhandled promise rejection after ok\n"
         );
     }
 }

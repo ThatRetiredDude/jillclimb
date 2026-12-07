@@ -443,9 +443,7 @@ fn test262(
         if path.starts_with("harness/") && str::from_utf8(bytes).is_err() {
             return Err(invalid());
         }
-        if subject.goal == Goal::Module
-            && let Some(name) = path.strip_prefix("./")
-        {
+        if let Some(name) = path.strip_prefix("./") {
             modules.add(name, bytes)?;
         }
     }
@@ -487,10 +485,16 @@ fn test262(
         Ok(class) => class,
         Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
     };
-    let result = match subject.goal {
-        Goal::Module => modules.execute(realm, program, policy),
-        Goal::Script => run(realm.execute(&program)).map_err(ModuleError::Execution),
-        Goal::Eval => return Ok(Reply::Terminal(Fault::InvalidState)),
+    let mut requests = if subject.goal == Goal::Module || modules.has_files() {
+        services.enable_module_requests();
+        Some(modules.requests(realm, policy))
+    } else {
+        None
+    };
+    let result = match (subject.goal, &mut requests) {
+        (Goal::Module, Some(modules)) => modules.execute(program),
+        (Goal::Script, _) => run(realm.execute(&program)).map_err(ModuleError::Execution),
+        (Goal::Module, None) | (Goal::Eval, _) => return Ok(Reply::Terminal(Fault::InvalidState)),
     };
     let capture = |error: ExecutionError<TryReserveError>| {
         // Terminal faults cannot resume. An explicit async failure is final.
@@ -525,7 +529,12 @@ fn test262(
             Err(reply) => return Ok(reply),
         },
     };
-    if let Err(error) = drain_jobs(realm) {
+    // A synchronous throw must not mask a queued, denied module request.
+    let drained = match &mut requests {
+        Some(modules) => modules.drain(),
+        None => drain_jobs(realm),
+    };
+    if let Err(error) = drained {
         return Ok(match observation {
             Observation::Immediate(Completion::Normal) | Observation::Module(_) => {
                 Reply::execution(realm, Err(error)).setup()
