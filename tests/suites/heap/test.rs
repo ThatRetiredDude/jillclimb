@@ -6398,3 +6398,63 @@ fn snapshot_key_types() {
         ));
     }
 }
+
+/// A slot scan can observe internal await records but guest object lookups
+/// cannot. Neither operation may trust the extent seen by an earlier read.
+#[test]
+fn compact_reads_check_identity_and_each_host_view() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        finish(heap.reserve(&host, &mut budget, 3, 2)).unwrap();
+        let id = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let text = heap.intern(&host, &mut budget, &[65, 66]).unwrap();
+        let internal = heap
+            .create_object(
+                &host,
+                &mut budget,
+                ObjectKind::Await {
+                    source: id,
+                    peer: id,
+                    rejected: false,
+                    linked: false,
+                    output: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(heap.slot_count_compact(), Ok(3));
+        assert!(matches!(heap.object_at_compact(text.index()), Ok(None)));
+        assert!(matches!(
+            heap.kind_compact(ObjectId::new(text.index())),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            heap.object_at_compact(internal.index()),
+            Ok(Some(ObjectKind::Await { .. }))
+        ));
+        assert!(matches!(
+            heap.kind_compact(internal),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            heap.object_at_compact(3),
+            Err(Fault::InvalidState)
+        ));
+        host.short_read.store(2, Relaxed);
+        assert!(matches!(heap.kind_compact(id), Ok(ObjectKind::Ordinary)));
+        assert!(matches!(
+            heap.object_at_compact(id.index()),
+            Err(Fault::Capacity)
+        ));
+        host.short_read.store(1, Relaxed);
+        assert!(matches!(heap.kind_compact(id), Err(Fault::Capacity)));
+        assert!(matches!(
+            heap.object_at(id.index()),
+            Ok(Some(ObjectKind::Ordinary))
+        ));
+    }
+}

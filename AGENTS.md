@@ -139,6 +139,13 @@
   Recheck the address after guest conversions. After suspension, resolve
   the grant again before accessing the store and reject a changed identity.
   Require explicit rebinding or authorized coherent capture for snapshots.
+- During evaluation, accept `HostResult::BindShared` only for the isolated
+  buffer selected in the current `HostCall`. Recheck the argument, storage,
+  grant and pending waits before replacing the backing. Preserve all views.
+  Attachment discards isolated bytes. The host must bound any initialization
+  of a fresh block and confirm attachment before distributing it. Keep
+  registry keys stable and out of guest data. Waiter scheduling and idle
+  rebinding of restored identities need separate authorization.
 - Atomic loads and failed guest comparisons take effect at the sampled read.
   Stage result storage, check charges and check cancellation before the
   irreversible atomic write. On a contested update, meter each retry and

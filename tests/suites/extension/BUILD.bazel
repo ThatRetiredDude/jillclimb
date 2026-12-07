@@ -6,6 +6,7 @@ host_test(
     deps = [
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/buffers",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/extension",
         "//jillclimb/runtime/heap",

@@ -362,6 +362,7 @@ impl From<Fault<TryReserveError>> for Error {
             Fault::Exhausted(resource) => Self::Quota(resource),
             Fault::Host(_)
             | Fault::Bytecode(_)
+            | Fault::SharedBinding(_)
             | Fault::Cancelled
             | Fault::Capacity
             | Fault::Overflow

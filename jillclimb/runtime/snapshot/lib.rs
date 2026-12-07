@@ -561,6 +561,7 @@ impl<E, C> SnapshotError<E, C> {
             Fault::InvalidState => Self::Invalid,
             Fault::Host(_)
             | Fault::Bytecode(_)
+            | Fault::SharedBinding(_)
             | Fault::MissingCapability(_)
             | Fault::Cancelled
             | Fault::Exhausted(_)

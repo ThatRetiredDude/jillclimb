@@ -10,7 +10,7 @@ use jillclimb_parser::ParseError;
 pub use jillclimb_bigint_store::BigIntHost;
 pub use jillclimb_bootstrap::Pristine;
 pub use jillclimb_buffers::{
-    BindError, BufferHost, BufferSlot, SharedError, SharedId, SharedMemory,
+    BindError, BindingError, BufferHost, BufferSlot, SharedError, SharedId, SharedMemory,
 };
 pub use jillclimb_builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
 pub use jillclimb_bytecode as bytecode;
@@ -25,8 +25,8 @@ pub use jillclimb_cursor::Cursor;
 pub use jillclimb_dynamic::DynamicHost;
 pub use jillclimb_environment::{EnvironmentHost, EnvironmentSlot};
 pub use jillclimb_extension::{
-    BigInt, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, OrdinaryProperty,
-    OwnValue, RealmSetup,
+    BigInt, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, IsolatedShared,
+    OrdinaryProperty, OwnValue, RealmSetup, SharedArgument, SharedRequest,
 };
 pub use jillclimb_frames::{Frame, FrameHost};
 pub use jillclimb_heap::{HeapHost, HeapSlot};

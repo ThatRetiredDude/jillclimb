@@ -4,18 +4,21 @@
 
 #![no_std]
 
+use core::convert::Infallible;
 use core::mem::{size_of_val, swap};
 use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_heap_storage::Storage;
-use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_shared_lane::Lane;
 use jillclimb_shared_memory::Grant;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_typed_array::{Buffer, Transfer};
 
-pub use jillclimb_shared_memory::{BindError, Block, Resized, SharedError, SharedId, SharedMemory};
+pub use jillclimb_shared_memory::{
+    BindError, BindingError, Block, Resized, SharedError, SharedId, SharedMemory,
+};
 
 /// Storage for one agent. Private slots and bytes are exclusively owned.
 /// Other agents can share a block only through an explicit binding.
@@ -117,8 +120,8 @@ impl<H: BufferHost> Buffers<H> {
         budget: &mut Budget,
         id: BufferId,
         key: SharedId,
-    ) -> Result<(), BindError<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
+    ) -> Result<(), BindError<Infallible>> {
+        budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
         let slot = self.slot_mut(id)?;
         let entry = match slot {
             Slot::Local(entry) => entry,
@@ -133,9 +136,13 @@ impl<H: BufferHost> Buffers<H> {
             .shared_memory(key)
             .ok_or(Fault::MissingCapability(Capability::SharedMemory))?;
         let (grant, size) = Grant::bind(key, block, entry.shape)?;
-        let mut memory = budget.reserve(host, Resource::MemoryBytes, size)?;
-        memory.release(Resource::MemoryBytes, bytes)?;
+        let mut memory = budget
+            .reserve_live(host, Resource::MemoryBytes, size)
+            .map_err(Stop::fault)?;
+        // Keep the charge for the old bytes through their host destructor.
+        memory.reclaim_storage(bytes)?;
         *slot = Slot::Shared(grant);
+        memory.shrink(bytes)?;
         memory.keep();
         Ok(())
     }
@@ -226,7 +233,7 @@ impl<H: BufferHost> Buffers<H> {
     }
 
     /// Return a checked local registry key only for externally shared storage.
-    pub fn shared_id(&self, host: &H, id: BufferId) -> Result<Option<SharedId>, Fault<H::Error>> {
+    pub fn shared_id<E>(&self, host: &H, id: BufferId) -> Result<Option<SharedId>, Fault<E>> {
         match self.slot(id)? {
             Slot::Local(_) => Ok(None),
             Slot::Shared(grant) => {
@@ -412,13 +419,13 @@ impl<H: BufferHost> Buffers<H> {
         }
     }
 
-    fn slot(&self, id: BufferId) -> Result<&Slot<H::BufferBytes>, Fault<H::Error>> {
+    fn slot<E>(&self, id: BufferId) -> Result<&Slot<H::BufferBytes>, Fault<E>> {
         let index = id.slot(self.count)?;
         let slot = self.slots.read()?.get(index).ok_or(Fault::Capacity)?;
         Ok(&slot.0)
     }
 
-    fn slot_mut(&mut self, id: BufferId) -> Result<&mut Slot<H::BufferBytes>, Fault<H::Error>> {
+    fn slot_mut<E>(&mut self, id: BufferId) -> Result<&mut Slot<H::BufferBytes>, Fault<E>> {
         let index = id.slot(self.count)?;
         let slot = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
         Ok(&mut slot.0)

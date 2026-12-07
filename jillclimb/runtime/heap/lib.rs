@@ -2,6 +2,7 @@
 //! require native recursion, even during destruction.
 #![no_std]
 
+use core::convert::Infallible;
 use core::num::NonZeroU32;
 use core::ops::{Deref, DerefMut, Range};
 use core::pin::pin;
@@ -65,6 +66,11 @@ pub struct Heap<H: HeapHost> {
 impl<H: HeapHost> Heap<H> {
     /// Domain for validating references that cross snapshot sections.
     pub fn slot_count(&self) -> Result<u32, Fault<H::Error>> {
+        self.slot_count_compact().map_err(Fault::widen)
+    }
+
+    /// Count logical slots. Each subsequent access checks the host view.
+    pub fn slot_count_compact(&self) -> Result<u32, Fault<Infallible>> {
         encode(self.cursor.slots)
     }
 
@@ -78,6 +84,11 @@ impl<H: HeapHost> Heap<H> {
     }
 
     pub fn object_at(&self, index: u32) -> Result<Option<ObjectKind>, Fault<H::Error>> {
+        self.object_at_compact(index).map_err(Fault::widen)
+    }
+
+    /// Inspect a slot, including internal objects, during a metered scan.
+    pub fn object_at_compact(&self, index: u32) -> Result<Option<ObjectKind>, Fault<Infallible>> {
         if let Entry::Object(object) = self.slot(index)? {
             Ok(Some(object.kind))
         } else {
@@ -234,7 +245,7 @@ impl<H: HeapHost> Heap<H> {
         }
     }
 
-    fn slots(&self) -> Result<&[HeapSlot], Fault<H::Error>> {
+    fn slots<E>(&self) -> Result<&[HeapSlot], Fault<E>> {
         let all: &[HeapSlot] = self.slots.read()?;
         all.get(..self.cursor.slots).ok_or(Fault::Capacity)
     }
@@ -244,7 +255,7 @@ impl<H: HeapHost> Heap<H> {
         all.get(..self.cursor.units).ok_or(Fault::Capacity)
     }
 
-    fn slot(&self, index: u32) -> Result<Entry, Fault<H::Error>> {
+    fn slot<E>(&self, index: u32) -> Result<Entry, Fault<E>> {
         let slot = self
             .slots()?
             .get(offset(index)?)
@@ -1389,7 +1400,7 @@ impl<H: HeapHost> Heap<H> {
         Ok(())
     }
 
-    fn object(&self, id: ObjectId) -> Result<Object, Fault<H::Error>> {
+    fn object<E>(&self, id: ObjectId) -> Result<Object, Fault<E>> {
         let object = self.raw_object(id)?;
         // Await handlers belong to one internal Promise reaction. Even
         // typed guest edges such as a bound target cannot refer to them.
@@ -1399,7 +1410,7 @@ impl<H: HeapHost> Heap<H> {
         Ok(object)
     }
 
-    fn raw_object(&self, id: ObjectId) -> Result<Object, Fault<H::Error>> {
+    fn raw_object<E>(&self, id: ObjectId) -> Result<Object, Fault<E>> {
         let Entry::Object(object) = self.slot(id.index())? else {
             return Err(Fault::InvalidState);
         };
@@ -1604,6 +1615,11 @@ impl<H: HeapHost> Heap<H> {
     }
 
     pub fn kind(&self, id: ObjectId) -> Result<ObjectKind, Fault<H::Error>> {
+        self.kind_compact(id).map_err(Fault::widen)
+    }
+
+    /// Resolve a guest object without space for a host-service payload.
+    pub fn kind_compact(&self, id: ObjectId) -> Result<ObjectKind, Fault<Infallible>> {
         Ok(self.object(id)?.kind)
     }
 

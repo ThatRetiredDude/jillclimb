@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "shared_effect_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+compile_fail_test(
+    name = "shared_clients",
+    src = "clients.rs",
+    deps = ["//jillclimb"],
+)

@@ -1,7 +1,7 @@
 //! Exclusive ownership during a top-level realm operation.
 #![no_std]
 
-use jillclimb_policy::{Budget, Fault, Host};
+use jillclimb_policy::{Budget, Fault, Host, Stop};
 
 /// An initially occupied slot. Both operations must be atomic with respect
 /// to each other. The interpreter owns the state while the slot is vacant,
@@ -88,7 +88,15 @@ impl Changes {
     where
         H: Host,
     {
-        budget.check(host)?;
+        self.publish_compact(host, budget).map_err(Stop::fault)
+    }
+
+    /// Synchronous publication can only fail with a terminal budget stop.
+    pub fn publish_compact<H>(&mut self, host: &H, budget: &mut Budget) -> Result<(), Stop>
+    where
+        H: Host,
+    {
+        budget.poll(host)?;
         self.pending = false;
         Ok(())
     }

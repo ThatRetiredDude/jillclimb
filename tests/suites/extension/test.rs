@@ -11,6 +11,7 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bootstrap::{additional_capacity, initialize, populate};
+use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_call::{Call, ErrorKind};
 use jillclimb_extension::{
     ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, OwnValue, RealmSetup, bind,
@@ -56,6 +57,19 @@ impl BigIntHost for Services {
 
     async fn bigint_buffer(&self, count: usize) -> Result<Self::BigIntBuffer, Self::Error> {
         Local.bigint_buffer(count).await
+    }
+}
+
+impl BufferHost for Services {
+    type BufferBytes = <Local as BufferHost>::BufferBytes;
+    type BufferSlots = <Local as BufferHost>::BufferSlots;
+
+    async fn buffer_slots(&self, count: usize) -> Result<Self::BufferSlots, Self::Error> {
+        Local.buffer_slots(count).await
+    }
+
+    async fn buffer_bytes(&self, count: usize) -> Result<Self::BufferBytes, Self::Error> {
+        Local.buffer_bytes(count).await
     }
 }
 
@@ -247,6 +261,7 @@ fn installation_and_binding() {
 /// capability denial bypass guest exception handling.
 #[test]
 fn explicit_completions() {
+    let buffers = Buffers::new();
     let integers = BigInts::new();
     let host = Services::default();
     let mut budget = Budget::new(&Policy::permissive());
@@ -269,6 +284,7 @@ fn explicit_completions() {
             &mut budget,
             &heap,
             &integers,
+            &buffers,
             Some(ExtensionId::new(1)),
             construct
         ))
@@ -276,7 +292,15 @@ fn explicit_completions() {
         HostResult::Error(ErrorKind::Type)
     );
     assert!(matches!(
-        ready(invoke(&host, &mut budget, &heap, &integers, None, call)),
+        ready(invoke(
+            &host,
+            &mut budget,
+            &heap,
+            &integers,
+            &buffers,
+            None,
+            call
+        )),
         Err(Fault::MissingCapability(Capability::Extension))
     ));
     assert_eq!(host.calls.load(Relaxed), 0);
@@ -286,6 +310,7 @@ fn explicit_completions() {
             &mut budget,
             &heap,
             &integers,
+            &buffers,
             Some(ExtensionId::new(i)),
             call,
         ))
@@ -308,6 +333,7 @@ fn explicit_completions() {
 /// call releases its reservation even with optional limits disabled.
 #[test]
 fn suspension_and_quota() {
+    let buffers = Buffers::new();
     let integers = BigInts::new();
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
@@ -323,13 +349,29 @@ fn suspension_and_quota() {
         };
         let service = Some(ExtensionId::new(6));
         assert!(matches!(
-            ready(invoke(&host, &mut blocked, &heap, &integers, service, call)),
+            ready(invoke(
+                &host,
+                &mut blocked,
+                &heap,
+                &integers,
+                &buffers,
+                service,
+                call
+            )),
             Err(Fault::Exhausted(Resource::HostOperations))
         ));
         assert_eq!(host.calls.load(Relaxed), 0);
         {
             let mut cx = Context::from_waker(Waker::noop());
-            let mut future = pin!(invoke(&host, &mut budget, &heap, &integers, service, call));
+            let mut future = pin!(invoke(
+                &host,
+                &mut budget,
+                &heap,
+                &integers,
+                &buffers,
+                service,
+                call
+            ));
             assert!(future.as_mut().poll(&mut cx).is_pending());
             host.cancel.store(true, Relaxed);
             assert!(matches!(
@@ -345,6 +387,7 @@ fn suspension_and_quota() {
 /// Invalid arguments and receivers cannot reach a host callback.
 #[test]
 fn validate_before_effects() {
+    let buffers = Buffers::new();
     let integers = BigInts::new();
     let host = Services::default();
     let mut budget = Budget::new(&Policy::permissive());
@@ -367,6 +410,7 @@ fn validate_before_effects() {
             &mut budget,
             &heap,
             &integers,
+            &buffers,
             Some(ExtensionId::new(2)),
             call,
         ))
@@ -380,6 +424,7 @@ fn validate_before_effects() {
 /// Each restored identity needs an explicit grant from the new host.
 #[test]
 fn snapshot_omits_authority() {
+    let buffers = Buffers::new();
     let integers = BigInts::new();
     let old = Services::default();
     let limits = Policy::default();
@@ -454,6 +499,7 @@ fn snapshot_omits_authority() {
             &mut resumed,
             &restored,
             &integers,
+            &buffers,
             unbound,
             call
         )),
@@ -477,6 +523,7 @@ fn snapshot_omits_authority() {
             &mut resumed,
             &restored,
             &integers,
+            &buffers,
             grant,
             call
         ))

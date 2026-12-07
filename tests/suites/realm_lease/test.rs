@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use jillclimb_interpreter::{Budget, Fault, Host, Lock, Policy};
+use jillclimb_interpreter::{Budget, Fault, Host, Lock, Policy, Stop};
 use jillclimb_realm_lease::{ReadLease, WriteLease};
 
 struct Slot<T> {
@@ -87,6 +87,10 @@ fn cancelled_publication_retires_the_slot() {
             changes.publish(&Gate(true), budget),
             Err(Fault::Cancelled)
         ));
+        assert_eq!(
+            changes.publish_compact(&Gate(false), budget),
+            Err(Stop::Cancelled)
+        );
         assert!(matches!(
             changes.publish(&Gate(false), budget),
             Err(Fault::Cancelled)

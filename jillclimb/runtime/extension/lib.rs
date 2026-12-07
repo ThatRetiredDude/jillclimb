@@ -5,6 +5,7 @@ use core::future::{Future, ready};
 use core::pin::pin;
 
 use jillclimb_bigint_store::{BigIntHost, BigInts};
+use jillclimb_buffers::{BindingError, BufferHost, Buffers};
 use jillclimb_call::{Call, ErrorKind};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
@@ -14,10 +15,11 @@ use jillclimb_value::{BigIntId, ObjectId, PropertyKey, StringId, Value};
 
 pub use jillclimb_bigint::BigInt;
 pub use jillclimb_object_kind::ExtensionId;
+pub use jillclimb_shared_object::{IsolatedShared, SharedArgument, SharedRequest};
 
 /// Async services are disabled until explicitly implemented by the host
 /// and installed by the embedder. A host error bypasses guest handlers.
-pub trait ExtensionHost: HeapHost + BigIntHost {
+pub trait ExtensionHost: HeapHost + BigIntHost + BufferHost {
     /// Return `None` to deny the request, even if the service was installed.
     fn extension(
         &self,
@@ -277,6 +279,9 @@ type Bindings = &'static [(&'static str, HostBinding)];
 pub struct HostCall<'a, H: ExtensionHost> {
     heap: &'a Heap<H>,
     integers: &'a BigInts<H>,
+    host: &'a H,
+    buffers: &'a Buffers<H>,
+    pending: &'a mut Option<SharedRequest>,
     receiver: Value,
     args: &'a [Value],
 }
@@ -288,6 +293,22 @@ impl<H: ExtensionHost> HostCall<'_, H> {
 
     pub const fn arguments(&self) -> &[Value] {
         self.args
+    }
+
+    /// Inspect a direct shared buffer argument without following proxies or
+    /// invoking guest properties. Dormant or revoked grants remain denied.
+    pub fn shared_buffer(
+        &mut self,
+        index: usize,
+    ) -> Result<Option<SharedArgument<'_>>, Fault<H::Error>> {
+        SharedArgument::get(
+            self.host,
+            self.heap,
+            self.buffers,
+            self.args,
+            index,
+            self.pending,
+        )
     }
 
     /// Read exact UTF-16 units, including any unpaired surrogate.
@@ -317,6 +338,9 @@ pub enum HostResult {
     /// `Host::allow_secondary_realms`. Instance-wide services, resources
     /// and guest identities remain shared. Only explicit bindings are added.
     CreateRealm(&'static RealmSetup),
+    /// Bind one isolated shared array buffer argument to a live host grant.
+    /// Return that object to the guest. No data is copied into other agents.
+    BindShared(SharedRequest),
     /// Detach an ordinary `ArrayBuffer` after the host call finishes.
     /// An absent key is distinct from a present `undefined`.
     DetachArrayBuffer {
@@ -478,6 +502,7 @@ pub async fn invoke<H>(
     budget: &mut Budget,
     heap: &Heap<H>,
     integers: &BigInts<H>,
+    buffers: &Buffers<H>,
     service: Option<ExtensionId>,
     call: Call<'_>,
 ) -> Result<HostResult, Fault<H::Error>>
@@ -491,9 +516,13 @@ where
     let service = service.ok_or(Fault::MissingCapability(Capability::Extension))?;
     check_inputs(host, budget, heap, integers, call.receiver, call.args)?;
     let check_value = |value| check_value(heap, integers, value);
+    let mut pending = None;
     let view = HostCall {
         heap,
         integers,
+        host,
+        buffers,
+        pending: &mut pending,
         receiver: call.receiver,
         args: call.args,
     };
@@ -503,6 +532,13 @@ where
     match result {
         HostResult::Return(value) | HostResult::Throw(value) => check_value(value)?,
         HostResult::Error(_) | HostResult::CreateRealm(_) => {}
+        HostResult::BindShared(request) => {
+            // A cached response cannot authorize a later call. Publication
+            // rechecks the argument and the current backing separately.
+            if pending != Some(request) {
+                return Err(Fault::SharedBinding(BindingError::WrongArgument));
+            }
+        }
         HostResult::EvaluateScript(source) => check_value(Value::String(source))?,
         HostResult::DetachArrayBuffer { buffer, key } => {
             check_value(buffer)?;

@@ -1,6 +1,7 @@
 //! Asynchronous execution in an isolated realm with persistent resource accounting.
 #![no_std]
 
+use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
 use core::pin::pin;
@@ -227,28 +228,26 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// are discarded, never copied into another agent's memory. Only grant
     /// known objects from this instance. This is a one-time operation.
     pub fn bind_shared(&self, object: ObjectId, key: SharedId) -> Result<(), BindError<H::Error>> {
+        self.bind_shared_inner(object, key)
+            .map_err(|e| e.map_fault(Fault::widen))
+    }
+
+    fn bind_shared_inner(
+        &self,
+        object: ObjectId,
+        key: SharedId,
+    ) -> Result<(), BindError<Infallible>> {
         let Some(mut lease) = WriteLease::new(&self.state) else {
             return Err(BindError::Busy);
         };
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_ref().ok_or(BindError::WrongKind)?;
-        state.budget.check(self.host)?;
-        let ObjectKind::ArrayBuffer(id) = heap.kind(object)? else {
-            return Err(BindError::WrongKind);
-        };
-        // Registrations belong to a block and byte offset. Replacing a
-        // block with an outstanding local wait would orphan the waiter.
-        for slot in 0..heap.slot_count()? {
-            state.budget.charge(self.host, Resource::Fuel, 1)?;
-            if let Some(ObjectKind::Promise(promise)) = heap.object_at(slot)?
-                && promise.waiter().is_some_and(|wait| wait.buffer == object)
-            {
-                return Err(BindError::PendingWait);
-            }
-        }
+        let id = jillclimb_shared_object::eligible(self.host, &mut state.budget, heap, object)?;
         state.buffers.bind(self.host, &mut state.budget, id, key)?;
         changes.mark();
-        changes.publish(self.host, &mut state.budget)?;
+        changes
+            .publish_compact(self.host, &mut state.budget)
+            .map_err(jillclimb_policy::Stop::fault)?;
         Ok(())
     }
 

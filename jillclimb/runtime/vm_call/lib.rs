@@ -580,6 +580,17 @@ where
                 let script = Eval::script(source, target.destination);
                 return Ok(Flow::Dynamic(Dynamic::Eval(script)));
             }
+            HostResult::BindShared(request) => {
+                let view = stack.top()?;
+                let object = request.apply(
+                    self.host,
+                    view.budget,
+                    self.heap,
+                    self.buffers,
+                    view.arguments,
+                )?;
+                BuiltinStep::Return(Value::Object(object))
+            }
             HostResult::DetachArrayBuffer { buffer, key } => {
                 match self.views(stack.budget()).inputs().buffer(buffer) {
                     // Ordinary buffers have an empty [[ArrayBufferDetachKey]].
@@ -1096,6 +1107,7 @@ where
                 view.budget,
                 self.heap,
                 self.integers,
+                self.buffers,
                 service,
                 call
             ))

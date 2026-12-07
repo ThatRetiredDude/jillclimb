@@ -9,6 +9,7 @@ use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
 use jillclimb_errors::BytecodeError;
+use jillclimb_shared_binding::BindingError;
 
 // Keep the inventory, finite defaults and exhaustive field access in sync.
 // New resources automatically participate in both presets and boundary tests.
@@ -296,8 +297,23 @@ impl Budget {
     where
         H: Host,
     {
+        self.reserve_live(host, resource, amount)
+            .map_err(Stop::fault)
+    }
+
+    /// Reserve live units with a compact terminal cause. Admission only
+    /// polls cancellation. It cannot return a storage or service error.
+    pub fn reserve_live<H>(
+        &mut self,
+        host: &H,
+        resource: Resource,
+        amount: usize,
+    ) -> Result<Reservation<'_>, Stop>
+    where
+        H: Host,
+    {
         if !resource.is_live() {
-            return Err(self.stop(Stop::InvalidState));
+            return Err(self.latch(Stop::InvalidState));
         }
         let previous = self.reserved.get(resource);
         let mut guard = Reservation {
@@ -306,7 +322,7 @@ impl Budget {
             amount: 0,
             previous,
         };
-        guard.grow(host, amount)?;
+        guard.grow_live(host, amount)?;
         Ok(guard)
     }
 
@@ -409,7 +425,7 @@ impl Budget {
     {
         self.poll(host)?;
         self.after_charge(resource, amount)
-            .map_err(|stop| *self.stopped.get_or_insert(stop))
+            .map_err(|stop| self.latch(stop))
     }
 
     fn after_charge(&self, resource: Resource, amount: usize) -> Result<usize, Stop> {
@@ -425,8 +441,12 @@ impl Budget {
         Ok(next)
     }
 
+    fn latch(&mut self, stop: Stop) -> Stop {
+        *self.stopped.get_or_insert(stop)
+    }
+
     fn stop<E>(&mut self, stop: Stop) -> Fault<E> {
-        self.stopped.get_or_insert(stop).fault()
+        self.latch(stop).fault()
     }
 }
 
@@ -505,13 +525,20 @@ impl Reservation<'_> {
     where
         H: Host,
     {
+        self.grow_live(host, amount).map_err(Stop::fault)
+    }
+
+    fn grow_live<H>(&mut self, host: &H, amount: usize) -> Result<(), Stop>
+    where
+        H: Host,
+    {
         let Some(next) = self.amount.checked_add(amount) else {
-            return Err(self.budget.stop(Stop::Overflow));
+            return Err(self.budget.latch(Stop::Overflow));
         };
         let Some(reserved) = self.previous.checked_add(next) else {
-            return Err(self.budget.stop(Stop::Overflow));
+            return Err(self.budget.latch(Stop::Overflow));
         };
-        self.budget.charge(host, self.resource, amount)?;
+        self.budget.spend(host, self.resource, amount)?;
         self.budget.reserved.set(self.resource, reserved);
         self.amount = next;
         Ok(())
@@ -603,6 +630,7 @@ impl Error for Stop {}
 pub enum Fault<E> {
     Host(E),
     Bytecode(BytecodeError),
+    SharedBinding(BindingError),
     MissingCapability(Capability),
     Cancelled,
     Exhausted(Resource),
@@ -619,6 +647,7 @@ impl Fault<Infallible> {
         match self {
             Self::Host(never) => match never {},
             Self::Bytecode(error) => Fault::Bytecode(error),
+            Self::SharedBinding(error) => Fault::SharedBinding(error),
             Self::MissingCapability(capability) => Fault::MissingCapability(capability),
             Self::Cancelled => Fault::Cancelled,
             Self::Exhausted(resource) => Fault::Exhausted(resource),
@@ -635,6 +664,7 @@ impl<E> Display for Fault<E> {
         match self {
             Self::Host(_) => f.write_str("host failure"),
             Self::Bytecode(error) => error.fmt(f),
+            Self::SharedBinding(error) => error.fmt(f),
             Self::MissingCapability(capability) => {
                 write!(f, "missing host capability: {capability:?}")
             }
@@ -653,6 +683,7 @@ impl<E: Error + 'static> Error for Fault<E> {
         match self {
             Self::Host(error) => Some(error),
             Self::Bytecode(error) => Some(error),
+            Self::SharedBinding(error) => Some(error),
             Self::MissingCapability(_)
             | Self::Cancelled
             | Self::Exhausted(_)

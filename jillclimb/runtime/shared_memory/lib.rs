@@ -14,6 +14,8 @@ use jillclimb_shared_lane::Lane;
 use jillclimb_shared_wait::{Place, WaitBlock, WaitQueue};
 use jillclimb_typed_array::Buffer;
 
+pub use jillclimb_shared_binding::{BindingError, SharedId};
+
 /// The host creates a block once, before distributing references to agents.
 /// The host owns the storage. Each binding also charges its full size to the
 /// receiving instance, including the header and all currently inactive bytes.
@@ -32,14 +34,34 @@ impl<'a> SharedMemory<'a> {
         length: usize,
         maximum: Option<usize>,
     ) -> Result<Self, SharedError> {
+        Self::initialize(words, length, maximum, &[])
+    }
+
+    /// Initialize a fresh block from private data before granting access.
+    /// The exclusive borrow prevents publication into a live shared block.
+    pub fn from_bytes(
+        words: &'a mut [AtomicU64],
+        data: &[u8],
+        maximum: Option<usize>,
+    ) -> Result<Self, SharedError> {
+        Self::initialize(words, data.len(), maximum, data)
+    }
+
+    fn initialize(
+        words: &'a mut [AtomicU64],
+        length: usize,
+        maximum: Option<usize>,
+        data: &[u8],
+    ) -> Result<Self, SharedError> {
         let initial = Buffer::shared(length, maximum).map_err(|_| SharedError::InvalidLength)?;
         if words.len() != Self::word_count(initial) {
             return Err(SharedError::Capacity);
         }
         // Zero inactive bytes as well. Growth must never overwrite bytes
         // published by a competing agent, including a partial final word.
+        let mut chunks = data.chunks(8);
         for word in &mut *words {
-            *word.get_mut() = 0;
+            *word.get_mut() = chunks.next().map_or(0, bits);
         }
         Ok(Self {
             initial,
@@ -98,20 +120,6 @@ impl<'a> SharedMemory<'a> {
             Some(capacity) => block.checked_add(WaitQueue::bytes(capacity)?),
             None => Some(block),
         }
-    }
-}
-
-/// An explicit host-local authority. Never store the key in guest data.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct SharedId(u64);
-
-impl SharedId {
-    pub const fn new(key: u64) -> Self {
-        Self(key)
-    }
-
-    pub const fn index(self) -> u64 {
-        self.0
     }
 }
 
@@ -337,47 +345,7 @@ impl fmt::Display for SharedError {
 
 impl Error for SharedError {}
 
-#[derive(Debug, Eq, PartialEq)]
-pub enum BindError<E> {
-    Busy,
-    WrongKind,
-    Incompatible,
-    AlreadyBound,
-    PendingWait,
-    Fault(Fault<E>),
-}
-
-impl<E> From<Fault<E>> for BindError<E> {
-    fn from(error: Fault<E>) -> Self {
-        Self::Fault(error)
-    }
-}
-
-impl<E: fmt::Display> fmt::Display for BindError<E> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Busy => "realm is busy",
-            Self::WrongKind => "expected a shared array buffer",
-            Self::Incompatible => "incompatible shared memory shape",
-            Self::AlreadyBound => "shared memory already bound",
-            Self::PendingWait => "buffer has a pending atomic wait",
-            Self::Fault(error) => return error.fmt(f),
-        })
-    }
-}
-
-impl<E: Error + 'static> Error for BindError<E> {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Fault(error) => Some(error),
-            Self::Busy
-            | Self::WrongKind
-            | Self::Incompatible
-            | Self::AlreadyBound
-            | Self::PendingWait => None,
-        }
-    }
-}
+pub type BindError<E> = BindingError<Fault<E>>;
 
 fn load(lane: Lane<'_>, out: &mut [u8]) {
     for (byte, value) in out.iter_mut().zip(lane.load().to_le_bytes()) {

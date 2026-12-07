@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use jillclimb_interpreter::BindingError;
 use jillclimb_interpreter::bytecode::BytecodeError;
 use jillclimb_observations::{Outcome, text};
 use jillclimb_subject::{Error, Fault, Observed, Subject};
@@ -239,4 +240,16 @@ fn bytecode_faults_are_infrastructure_errors() {
         assert!(matches!(error, Error::Fault(Fault::Bytecode(actual)) if actual == cause));
         assert!(matches!(Outcome::from(error), Outcome::Infrastructure(_)));
     }
+}
+
+/// A host binding rejection cannot satisfy a guest error expectation.
+/// Preserve the original cause and invalidate the observation.
+#[test]
+fn rejected_shared_request_invalidates_the_observation() {
+    let error = Error::from(Fault::SharedBinding(BindingError::WrongArgument));
+    assert!(matches!(
+        error,
+        Error::Fault(Fault::SharedBinding(BindingError::WrongArgument))
+    ));
+    assert!(matches!(Outcome::from(error), Outcome::Infrastructure(_)));
 }
