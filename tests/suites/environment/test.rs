@@ -154,6 +154,34 @@ impl Reader for Tape {
     }
 }
 
+struct Interruptible {
+    tape: Tape,
+    stop: Option<usize>,
+}
+
+impl Reader for Interruptible {
+    type Error = Interrupted;
+
+    fn read(&mut self) -> Result<Option<Atom>, Interrupted> {
+        let remaining = self.tape.0.len();
+        if self.stop == Some(remaining) {
+            return Err(Interrupted([remaining; 12]));
+        }
+        Ok(self.tape.0.pop_front())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Interrupted([usize; 12]);
+
+impl fmt::Display for Interrupted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("interrupted snapshot")
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
 /// A restored closure reads the same live import and inherited function
 /// receiver. The original and restored cells are independently mutable.
 #[test]
@@ -432,6 +460,57 @@ fn historical_alias_rechecks_provisional_views() {
             }
         }
     }
+}
+
+/// A 96-byte codec failure at any section field releases staged storage
+/// and preserves its payload. A fresh retry also fits this OS thread.
+#[test]
+fn historical_alias_with_wide_codec_errors() {
+    std::thread::Builder::new()
+        .stack_size(64 * 1024)
+        .spawn(|| {
+            let host = TestHost::default();
+            for policy in [Policy::default(), Policy::permissive()] {
+                let (checkpoint, tape) = historical_alias(&host, &policy, 48);
+                for stop in (1..tape.0.len()).map(Some).chain([None]) {
+                    let mut reader = Interruptible {
+                        tape: tape.clone(),
+                        stop,
+                    };
+                    let (mut input, mut budget) =
+                        Decoder::realm(&host, &mut reader, &checkpoint, &policy).unwrap();
+                    let future = Environments::read_snapshot(
+                        &host,
+                        &mut budget,
+                        &mut input,
+                        |_| true,
+                        |_| false,
+                    );
+                    assert!(size_of_val(&future) <= 1024);
+                    let result = done(future);
+                    assert_eq!(budget.used(Resource::HostOperations), 0);
+                    assert_eq!(budget.used(Resource::Fuel), 42);
+                    if let Some(remaining) = stop {
+                        assert_eq!(
+                            result.err(),
+                            Some(SnapshotError::Codec(Interrupted([remaining; 12])))
+                        );
+                        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                    } else {
+                        let env = result.unwrap();
+                        input.reconcile(&budget).unwrap();
+                        input.finish().unwrap();
+                        let scope = env.environment(2).unwrap();
+                        let alias = env.resolve(&host, &mut budget, scope, Y).unwrap().unwrap();
+                        assert_eq!(alias.index(), 3);
+                        assert_eq!(env.get(alias).unwrap(), None);
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 /// Malformed binding owners and targets fail before publication. Refusal,

@@ -1161,6 +1161,60 @@ impl<H: EnvironmentHost> Environments<H> {
     where
         R: Reader,
     {
+        let (capacity, len) = Self::read_capacity(input, budget)?;
+        let mut env = Self::new();
+        if capacity == 0 {
+            return Ok(env);
+        }
+        let (slots, mut guard) =
+            pin!(budget.storage(host, capacity, || host.environment_buffer(capacity))).await?;
+        env.slots = Storage::accepted(slots, capacity);
+        let mut links = SnapshotLinks {
+            valid_value,
+            valid_link,
+            largest_parameter: 0,
+        };
+        for _ in 0..len {
+            match env.read_header(input, &links.valid_value)? {
+                Header::Global(realm) => {
+                    let scope = env.next_index()?;
+                    SnapshotError::require_link((links.valid_link)(SnapshotLink::Global {
+                        realm,
+                        scope,
+                    }))?;
+                    env.create_global(host, &mut guard, realm)?;
+                }
+                Header::Scope(parent, prefix) => {
+                    let kind = ScopeKind::read(prefix, input, &links.valid_value, &is_constructor)?;
+                    if let ScopeKind::Function(binding) = kind {
+                        if let Some(callee) = binding.callee {
+                            SnapshotError::require_link(valid_callee(parent, callee, &binding))?;
+                        } else if parent != EnvironmentId::GLOBAL
+                            || binding.this != Some(Value::Undefined)
+                            || binding.new_target.is_some()
+                        {
+                            return Err(SnapshotError::Invalid);
+                        }
+                    }
+                    env.push_scope(host, &mut guard, parent, kind)?;
+                }
+                Header::Binding(record) => {
+                    env.read_binding(host, &mut guard, input, record, &mut links)?;
+                }
+            }
+        }
+        guard.check(host)?;
+        guard.keep();
+        Ok(env)
+    }
+
+    fn read_capacity<R>(
+        input: &mut Decoder<'_, H, R>,
+        budget: &Budget,
+    ) -> Result<(usize, usize), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
         let capacity = usize::try_from(input.u32()?).map_err(|_| SnapshotError::Invalid)?;
         let len = usize::try_from(input.u32()?).map_err(|_| SnapshotError::Invalid)?;
         if len > capacity {
@@ -1169,133 +1223,146 @@ impl<H: EnvironmentHost> Environments<H> {
         input.require_remaining(len.checked_mul(6).ok_or(SnapshotError::Invalid)?)?;
         // Binding and scope IDs index the same ordered slots after migration.
         input.require_store::<EnvironmentSlot>(budget, Store::Environment, capacity, capacity)?;
-        let mut env = Self::new();
-        if capacity == 0 {
-            return Ok(env);
-        }
-        let (slots, mut guard) =
-            pin!(budget.storage(host, capacity, || host.environment_buffer(capacity))).await?;
-        env.slots = Storage::accepted(slots, capacity);
-        let mut largest_parameter = 0;
-        for _ in 0..len {
-            let number = NonZeroU8::new(input.u8()?);
-            let owner = input.u32()?;
-            let prefix = match number {
-                Some(number) => Prefix::Tagged(number),
-                None if input.flag()? => Prefix::Receiver,
-                None => Prefix::Lexical,
-            };
-            let prefix = prefix.upgrade(input.origin(), || input.work(1))?;
-            let tag = prefix.tag();
-            if tag == 16 {
-                let realm = RealmId::new(owner);
-                if input.flag()? || realm == RealmId::PRIMARY {
-                    return Err(SnapshotError::Invalid);
-                }
-                let scope = env.next_index()?;
-                SnapshotError::require_link(valid_link(SnapshotLink::Global { realm, scope }))?;
-                env.create_global(host, &mut guard, realm)?;
-                continue;
-            }
-            let parent = env.environment(owner).map_err(SnapshotError::link)?;
-            if matches!(tag, 0 | 7 | 8 | 10) {
-                let kind = ScopeKind::read(prefix, input, &valid_value, &is_constructor)?;
-                if let ScopeKind::Function(binding) = kind {
-                    if let Some(callee) = binding.callee {
-                        SnapshotError::require_link(valid_callee(parent, callee, &binding))?;
-                    } else if parent != EnvironmentId::GLOBAL
-                        || binding.this != Some(Value::Undefined)
-                        || binding.new_target.is_some()
-                    {
-                        return Err(SnapshotError::Invalid);
-                    }
-                }
-                env.push_scope(host, &mut guard, parent, kind)?;
-                continue;
-            }
-            if env.with_object(parent)?.is_some() {
+        Ok((capacity, len))
+    }
+
+    fn read_header<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        valid_value: impl Fn(Value) -> Result<bool, Fault<H::Error>>,
+    ) -> Result<Header, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let number = NonZeroU8::new(input.u8()?);
+        let owner = input.u32()?;
+        let prefix = match number {
+            Some(number) => Prefix::Tagged(number),
+            None if input.flag()? => Prefix::Receiver,
+            None => Prefix::Lexical,
+        };
+        let prefix = prefix.upgrade(input.origin(), || input.work(1))?;
+        let tag = prefix.tag();
+        if tag == 16 {
+            let realm = RealmId::new(owner);
+            if input.flag()? || realm == RealmId::PRIMARY {
                 return Err(SnapshotError::Invalid);
             }
-            let name = StringId::new(input.u32()?);
-            SnapshotError::require_link(valid_value(Value::String(name)))?;
-            if tag == 9 {
-                SnapshotError::require_link(valid_link(SnapshotLink::PrivateName(name)))?;
-                let mut group = env.declarations(parent)?;
-                match group.private_with(name, || input.work(1)) {
-                    Ok(None) | Err(SnapshotError::Fault(Fault::InvalidState)) => {
-                        return Err(SnapshotError::Invalid);
-                    }
-                    Err(e) => return Err(e),
-                    Ok(Some(_)) => group.commit(host, &mut guard)?,
-                }
-                continue;
-            }
-            let kind = match tag {
-                1 | 6 => BindingKind::Mutable,
-                2 => BindingKind::Immutable,
-                3 => BindingKind::FunctionName,
-                4 => BindingKind::Import(BindingId(
-                    NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
-                )),
-                5 => BindingKind::EvalVar,
-                _ => return Err(SnapshotError::Invalid),
-            };
-            let parameter = if tag == 6 {
-                let id = ParameterId::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
-                let ScopeKind::Function(FunctionBinding {
-                    callee: Some(callee),
-                    ..
-                }) = env.scope(parent)?.kind
-                else {
-                    return Err(SnapshotError::Invalid);
-                };
-                SnapshotError::require_link(valid_link(SnapshotLink::Parameter { id, callee }))?;
-                // A newly highest ID cannot have appeared earlier. For
-                // reordered links, check all preceding bindings explicitly.
-                if id.index() <= largest_parameter {
-                    let prior = env.slots.read()?;
-                    for slot in prior.get(..env.len).ok_or(Fault::Capacity)? {
-                        input.work(1)?;
-                        if matches!(slot.0, Record::Binding(b) if b.shared == Some(Shared::Parameter(id)))
-                        {
-                            return Err(SnapshotError::Invalid);
-                        }
-                    }
-                } else {
-                    largest_parameter = id.index();
-                }
-                env.parameters = env
-                    .parameters
-                    .checked_add(1)
-                    .ok_or(SnapshotError::Invalid)?;
-                Some(id)
-            } else {
-                None
-            };
-            let value = if parameter.is_none() && input.flag()? {
-                let v = input.value()?;
-                SnapshotError::require_link(valid_value(v))?;
-                Some(v)
-            } else {
-                None
-            };
-            let mut batch = env.declarations(parent)?;
-            match batch.create_with(name, kind, value, || input.work(1)) {
+            return Ok(Header::Global(realm));
+        }
+        let parent = self.environment(owner).map_err(SnapshotError::link)?;
+        if matches!(tag, 0 | 7 | 8 | 10) {
+            return Ok(Header::Scope(parent, prefix));
+        }
+        if self.with_object(parent)?.is_some() {
+            return Err(SnapshotError::Invalid);
+        }
+        let name = StringId::new(input.u32()?);
+        SnapshotError::require_link(valid_value(Value::String(name)))?;
+        Ok(Header::Binding(BindingHeader { parent, name, tag }))
+    }
+
+    fn read_binding<R, V, L>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        record: BindingHeader,
+        links: &mut SnapshotLinks<V, L>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+        V: Fn(Value) -> Result<bool, Fault<H::Error>>,
+        L: Fn(SnapshotLink) -> Result<bool, Fault<H::Error>>,
+    {
+        let BindingHeader { parent, name, tag } = record;
+        if tag == 9 {
+            SnapshotError::require_link((links.valid_link)(SnapshotLink::PrivateName(name)))?;
+            let mut group = self.declarations(parent)?;
+            match group.private_with(name, || input.work(1)) {
                 Ok(None) | Err(SnapshotError::Fault(Fault::InvalidState)) => {
                     return Err(SnapshotError::Invalid);
                 }
                 Err(e) => return Err(e),
-                Ok(Some(id)) => {
-                    if let Some(parameter) = parameter {
-                        batch.env.binding_mut(id)?.shared = Some(Shared::Parameter(parameter));
-                    }
-                    batch.commit(host, &mut guard)?;
+                Ok(Some(_)) => group.commit(host, budget)?,
+            }
+            return Ok(());
+        }
+        let kind = match tag {
+            1 | 6 => BindingKind::Mutable,
+            2 => BindingKind::Immutable,
+            3 => BindingKind::FunctionName,
+            4 => BindingKind::Import(BindingId(
+                NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
+            )),
+            5 => BindingKind::EvalVar,
+            _ => return Err(SnapshotError::Invalid),
+        };
+        let parameter = if tag == 6 {
+            Some(self.read_parameter(input, parent, links)?)
+        } else {
+            None
+        };
+        let value = if parameter.is_none() && input.flag()? {
+            let v = input.value()?;
+            SnapshotError::require_link((links.valid_value)(v))?;
+            Some(v)
+        } else {
+            None
+        };
+        let mut batch = self.declarations(parent)?;
+        match batch.create_with(name, kind, value, || input.work(1)) {
+            Ok(None) | Err(SnapshotError::Fault(Fault::InvalidState)) => {
+                return Err(SnapshotError::Invalid);
+            }
+            Err(e) => return Err(e),
+            Ok(Some(id)) => {
+                if let Some(parameter) = parameter {
+                    batch.env.binding_mut(id)?.shared = Some(Shared::Parameter(parameter));
                 }
+                batch.commit(host, budget)?;
             }
         }
-        guard.check(host)?;
-        guard.keep();
-        Ok(env)
+        Ok(())
+    }
+
+    fn read_parameter<R, V, L>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        parent: EnvironmentId,
+        links: &mut SnapshotLinks<V, L>,
+    ) -> Result<ParameterId, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+        L: Fn(SnapshotLink) -> Result<bool, Fault<H::Error>>,
+    {
+        let id = ParameterId::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
+        let ScopeKind::Function(FunctionBinding {
+            callee: Some(callee),
+            ..
+        }) = self.scope(parent)?.kind
+        else {
+            return Err(SnapshotError::Invalid);
+        };
+        SnapshotError::require_link((links.valid_link)(SnapshotLink::Parameter { id, callee }))?;
+        // A newly highest ID cannot have appeared earlier. For
+        // reordered links, check all preceding bindings explicitly.
+        if id.index() <= links.largest_parameter {
+            let prior = self.slots.read()?;
+            for slot in prior.get(..self.len).ok_or(Fault::Capacity)? {
+                input.work(1)?;
+                if matches!(slot.0, Record::Binding(b) if b.shared == Some(Shared::Parameter(id))) {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
+        } else {
+            links.largest_parameter = id.index();
+        }
+        self.parameters = self
+            .parameters
+            .checked_add(1)
+            .ok_or(SnapshotError::Invalid)?;
+        Ok(id)
     }
 }
 
@@ -1584,6 +1651,26 @@ pub struct ParameterBinding {
     pub callee: ObjectId,
     pub scope: EnvironmentId,
     pub name: StringId,
+}
+
+/// Link checks and monotone IDs within one unpublished environment table.
+struct SnapshotLinks<V, L> {
+    valid_value: V,
+    valid_link: L,
+    largest_parameter: u32,
+}
+
+enum Header {
+    Global(RealmId),
+    Scope(EnvironmentId, Prefix),
+    Binding(BindingHeader),
+}
+
+#[derive(Clone, Copy)]
+struct BindingHeader {
+    parent: EnvironmentId,
+    name: StringId,
+    tag: u8,
 }
 
 /// External links for which the realm must check the target's kind.
