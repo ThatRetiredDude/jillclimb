@@ -365,6 +365,60 @@ fn scratch_is_released() {
     }
 }
 
+/// Numeric option conversion must charge the entire string. A stop during
+/// conversion is terminal and leaves no partial options or reservations.
+#[test]
+fn digit_option_fuel() {
+    let spelling = format!("2{}", " ".repeat(4096));
+    let fixture = |policy: &Policy| {
+        let mut realm = Realm {
+            budget: Budget::new(policy),
+            heap: Heap::new(),
+        };
+        let options = Value::Object(realm.object(&[("maximumFractionDigits", &spelling)]));
+        (realm, options)
+    };
+    let expected = Precision::Fraction(Range { min: 0, max: 2 });
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let (mut realm, options) = fixture(&policy);
+        let start = realm.budget.used(Resource::Fuel);
+        let result = realm.parse(Value::Undefined, options).unwrap();
+        assert_eq!(result.options.digits.precision(), expected);
+        let end = realm.budget.used(Resource::Fuel);
+        assert!(end - start >= spelling.len());
+
+        for limit in [start, start.midpoint(end), end - 1, end] {
+            policy.set(Resource::Fuel, Limit::Finite(limit));
+            let (mut realm, options) = fixture(&policy);
+            let slots = realm.heap.slot_count().unwrap();
+            let memory = realm.budget.used(Resource::MemoryBytes);
+            let result = ready(number_options::resolve(
+                &Local,
+                &mut realm.budget,
+                &mut realm.heap,
+                Value::Undefined,
+                options,
+            ));
+            if limit == end {
+                assert_eq!(
+                    result.unwrap().unwrap().options.digits.precision(),
+                    expected
+                );
+                assert_eq!(realm.budget.used(Resource::Fuel), end);
+            } else {
+                assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+                assert!(matches!(
+                    realm.budget.check(&Local),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                ));
+            }
+            assert_eq!(realm.heap.slot_count().unwrap(), slots);
+            assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(realm.budget.used(Resource::HostOperations), 0);
+        }
+    }
+}
+
 /// Plural rules skip currency and digit-system fields. The same compact
 /// defaults and active bounds apply to both services.
 #[test]

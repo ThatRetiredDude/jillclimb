@@ -6,9 +6,9 @@ use bigint_store::BigInts;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Intrinsic, NumberFormatMethod as Method, WellKnownSymbol};
+use intrinsic::{Intrinsic, NumberFormatMethod as Method, PluralRulesMethod, WellKnownSymbol};
 use number_style::{PluralKind, PluralOptions};
-use policy::{Budget, Policy};
+use policy::{Budget, Fault, Policy};
 use property::{Change, Descriptor, Partial};
 use value::{ObjectId, PropertyKey, Value};
 
@@ -138,6 +138,28 @@ impl Realm {
             .unwrap(),
         )
     }
+
+    fn supported(&mut self, call: Call<'_>) -> [BuiltinStep; 2] {
+        let number = ready(number_format_call::begin(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            &self.integers,
+            Method::SupportedLocalesOf,
+            call,
+        ))
+        .unwrap();
+        let plural = ready(number_format_call::plural(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            &self.integers,
+            PluralRulesMethod::SupportedLocalesOf,
+            call,
+        ))
+        .unwrap();
+        [complete(number), complete(plural)]
+    }
 }
 
 fn complete(step: CallStep<number_format_call::Resume>) -> BuiltinStep {
@@ -145,6 +167,73 @@ fn complete(step: CallStep<number_format_call::Resume>) -> BuiltinStep {
         panic!("{step:?}")
     };
     value
+}
+
+/// Both static methods ignore the receiver and return fresh arrays with
+/// canonical request tags. Locale validation precedes options validation.
+#[test]
+fn supported_locales() {
+    let mut js = Realm::new();
+    let locale = js.text("EN-us-u-nu-arab");
+    let call = Call {
+        receiver: Value::Null,
+        new_target: None,
+        args: &[locale],
+    };
+    let results = js.supported(call).map(output);
+    assert_ne!(results[0], results[1]);
+    for array in results {
+        assert_eq!(js.get(array, "length"), Value::Number(1.0));
+        assert_eq!(js.get(array, "0"), js.text("en-US-u-nu-arab"));
+    }
+    let invalid = js.text("en_US");
+    for (request, expected) in [(invalid, ErrorKind::Range), (locale, ErrorKind::Type)] {
+        let call = Call {
+            args: &[request, Value::Null],
+            ..call
+        };
+        assert_eq!(js.supported(call), [BuiltinStep::Error(expected); 2]);
+    }
+}
+
+/// Non-constructible methods reject a new target before locale or brand
+/// checks. A corrupt bound formatter link on an ordinary call is terminal.
+#[test]
+fn invalid_formatter_dispatch() {
+    let mut js = Realm::new();
+    let constructor = js.heap.intrinsic(Intrinsic::NumberFormat).unwrap();
+    let call = Call {
+        receiver: Value::Number(7.0),
+        new_target: Some(constructor),
+        args: &[js.text("en_US")],
+    };
+    let slots = js.heap.slot_count().unwrap();
+    let expected = BuiltinStep::Error(ErrorKind::Type);
+    assert_eq!(js.supported(call), [expected; 2]);
+    let step = ready(number_format_call::locale(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        &js.integers,
+        call.receiver,
+        call,
+    ))
+    .unwrap();
+    assert_eq!(complete(step), expected);
+
+    let mut invoke = |new_target| {
+        ready(number_format_call::invoke(
+            &Local,
+            &mut js.budget,
+            &mut js.heap,
+            &js.integers,
+            constructor,
+            Call { new_target, ..call },
+        ))
+    };
+    assert_eq!(complete(invoke(call.new_target).unwrap()), expected);
+    assert!(matches!(invoke(None), Err(Fault::InvalidState)));
+    assert_eq!(js.heap.slot_count().unwrap(), slots);
 }
 
 /// A derived constructor's prototype is obtained before locale validation.

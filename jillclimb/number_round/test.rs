@@ -2,11 +2,12 @@
 #![forbid(unsafe_code)]
 
 use std::convert::Infallible;
+use std::error::Error;
 
-use number_round::{Magnitude, Rounded, WIDTH, integer_capacity};
+use number_round::{Invalid, Magnitude, Rounded, WIDTH, compact, compact_label, integer_capacity};
 use number_style::{
-    CompactDisplay, DigitOptions, Notation, Options, Precision, Range, RoundingMode, Style,
-    TrailingZero,
+    CompactDisplay, DigitOptions, Notation, OptionError, Options, Precision, Range, RoundingMode,
+    Style, TrailingZero,
 };
 use policy::Fault;
 
@@ -272,4 +273,63 @@ fn interrupted_integer() {
         });
         assert_eq!(result, Err(Fault::Cancelled));
     }
+}
+
+/// Reject malformed finite prefixes before rounding. Only a full-width
+/// prefix may carry a sticky bit. Zero has one spelling and exponent.
+#[test]
+fn finite_magnitude_boundaries() {
+    let digits = [b'1'; WIDTH + 1];
+    for (prefix, exponent, sticky) in [
+        (&b""[..], 0, false),
+        (&digits[..], 0, false),
+        (&digits[..WIDTH - 1], 0, true),
+        (b"1", -325, false),
+        (b"1", 309, false),
+        (b"12.5", 1, false),
+        (b"01", 0, false),
+        (b"0", 1, false),
+    ] {
+        let error = Magnitude::new(prefix, exponent, sticky).unwrap_err();
+        assert_eq!(error, Invalid);
+        assert_eq!(error.to_string(), "invalid Intl decimal representation");
+        assert!(error.source().is_none());
+    }
+    let mut output = [0; WIDTH];
+    let scientific = Options {
+        notation: Notation::Scientific,
+        ..Options::default()
+    };
+    for (digit, exponent) in [(b"0", 0), (b"5", -324), (b"1", 308)] {
+        let value = Magnitude::new(digit, exponent, false).unwrap();
+        let rounded = value.round(false, scientific, &mut output).unwrap();
+        assert_eq!(rounded.digits, digit);
+        assert_eq!(rounded.exponent, 0);
+        assert_eq!(rounded.power, exponent);
+        assert!(compact_label(scientific, rounded.power, rounded.exponent).is_none());
+    }
+    assert!(compact(Options::default(), 6).is_none());
+}
+
+/// A disallowed increment fails before any incompatibility with significant
+/// precision. Both option errors remain distinguishable without input data.
+#[test]
+fn increment_error_precedence() {
+    let precision = Precision::Significant(Range { min: 1, max: 3 });
+    let range = DigitOptions::new(1, precision, 3).unwrap_err();
+    assert_eq!(range, OptionError::Range);
+    assert_eq!(
+        range.to_string(),
+        "invalid number formatting range or increment"
+    );
+    let conflict = DigitOptions::new(1, precision, 5).unwrap_err();
+    assert_eq!(conflict, OptionError::Type);
+    assert_eq!(
+        conflict.to_string(),
+        "rounding increment requires fraction digits"
+    );
+    assert_eq!(
+        DigitOptions::new(1, precision, 1).unwrap().precision(),
+        precision
+    );
 }
