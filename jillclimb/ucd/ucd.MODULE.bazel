@@ -8,6 +8,13 @@ UCD = BASE + "ucd/18.0.0/"
 EMOJI = BASE + "emoji/18.0/"
 
 http_file(
+    name = "uca_allkeys",
+    downloaded_file_path = "allkeys.txt",
+    sha256 = "9b7539f54715e9b9f6686eee87fd846185e689eef7f182ac23fd5eae1eca5814",
+    url = BASE + "uca/18.0.0/allkeys.txt",
+)
+
+http_file(
     name = "ucd_case_folding",
     downloaded_file_path = "CaseFolding.txt",
     sha256 = "a004797658a457bec4dc11683e39f69249ea3b595b752dbea6721c4c9f587b0d",

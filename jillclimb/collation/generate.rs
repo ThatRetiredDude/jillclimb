@@ -1,4 +1,4 @@
-//! Compile the CLDR root order and locale tailorings into sparse prefix tries.
+//! Compile DUCET, the CLDR root order and locale tailorings into sparse prefix tries.
 
 #![forbid(unsafe_code)]
 
@@ -28,7 +28,10 @@ impl Table {
         let mut entries = BTreeMap::new();
         for line in allkeys.lines() {
             let line = line.split('#').next().unwrap().trim();
-            if line.is_empty() || line == "@version 18.0.0" {
+            // The runtime derives implicit weights for the assigned points
+            // in each siniform range according to UTS #10 table 16.
+            if line.is_empty() || line == "@version 18.0.0" || line.starts_with("@implicitweights ")
+            {
                 continue;
             }
             let (points, text) = line.split_once(';').unwrap();
@@ -50,6 +53,7 @@ impl Table {
                     secondary: Rank(secondary, 0),
                     tertiary: Rank(tertiary, 0),
                     variable,
+                    ducet_variable: false,
                     // UTS #35 "Case Parameters" for untailored mappings.
                     case: if matches!(tertiary, 0x08..=0x0c | 0x0e | 0x11 | 0x12 | 0x1d) {
                         Case::Upper
@@ -63,6 +67,29 @@ impl Table {
         Self {
             entries,
             ..Self::default()
+        }
+    }
+
+    /// Share the untailored trie and its order-preserving ranks only if
+    /// both sources have the same keys and significant weights. A few
+    /// DUCET musical symbols have extra, completely ignorable elements.
+    fn share_ducet(&mut self, ducet: Self) {
+        assert_eq!(self.entries.len(), ducet.entries.len());
+        for (key, weights) in ducet.entries {
+            let mut entries = weights.into_iter();
+            for cldr in self.entries.get_mut(&key).unwrap() {
+                let entry = entries.next().unwrap();
+                assert_eq!(cldr.primary, entry.primary);
+                assert_eq!(cldr.secondary, entry.secondary);
+                assert_eq!(cldr.tertiary, entry.tertiary);
+                cldr.ducet_variable = entry.variable;
+            }
+            for extra in entries {
+                assert_eq!(extra.primary, Rank(0, 0));
+                assert_eq!(extra.secondary, Rank(0, 0));
+                assert_eq!(extra.tertiary, Rank(0, 0));
+                assert!(!extra.variable);
+            }
         }
     }
 
@@ -656,6 +683,7 @@ struct Element {
     secondary: Rank,
     tertiary: Rank,
     variable: bool,
+    ducet_variable: bool,
     case: Case,
 }
 
@@ -731,6 +759,7 @@ struct Node {
 fn main() {
     let mut args = env::args_os().skip(1);
     let allkeys = fs::read_to_string(args.next().unwrap()).unwrap();
+    let ducet = fs::read_to_string(args.next().unwrap()).unwrap();
     let fractional = fs::read_to_string(args.next().unwrap()).unwrap();
     let unicode = fs::read_to_string(args.next().unwrap()).unwrap();
     let directory = PathBuf::from(args.next().unwrap());
@@ -740,7 +769,7 @@ fn main() {
         let data = fs::read_to_string(&path).unwrap();
         assert!(xml.insert(language.to_owned(), data).is_none());
     }
-    let table = Table::parse(&allkeys);
+    let mut table = Table::parse(&allkeys);
     let search_rules = rules(&xml["root"], "\"search\"");
     let search = table.tailor(search_rules);
     let emoji = table.tailor(rules(&xml["root"], "'emoji'"));
@@ -924,6 +953,7 @@ fn main() {
             matches!(key[0], 0x32ff | 0x337b..=0x337e)
         );
     }
+    table.share_ducet(Table::parse(&ducet));
     let tables = [
         (Tailoring::ROOT, table),
         (Tailoring::SEARCH, search),
@@ -1003,7 +1033,7 @@ fn main() {
             Case::Upper => 2,
             Case::Mixed => 4,
         };
-        data.push(u8::from(element.variable) | case);
+        data.push(u8::from(element.variable) | case | (u8::from(element.ducet_variable) << 3));
     }
     fs::write(directory.join("elements.bin"), data).unwrap();
 }

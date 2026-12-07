@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/bytecode",
         "//jillclimb/cache",
         "//jillclimb/call",
+        "//jillclimb/collation",
         "//jillclimb/collection",
         "//jillclimb/cursor",
         "//jillclimb/dynamic",

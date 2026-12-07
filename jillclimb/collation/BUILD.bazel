@@ -44,6 +44,7 @@ genrule(
         ":rules",
         "@cldr//:common/uca/FractionalUCA.txt",
         "@cldr//:common/uca/allkeys_CLDR.txt",
+        "@uca_allkeys//file",
         "@ucd_unicode_data//file",
     ],
     outs = [
@@ -58,7 +59,7 @@ genrule(
         "zhuyin.bin",
     ],
     cmd = "$(location :generate) $(location @cldr//:common/uca/allkeys_CLDR.txt) " +
-          "$(location @cldr//:common/uca/FractionalUCA.txt) " +
+          "$(location @uca_allkeys//file) $(location @cldr//:common/uca/FractionalUCA.txt) " +
           "$(location @ucd_unicode_data//file) $(@D) $(locations :rules)",
     tools = [":generate"],
 )

@@ -1,4 +1,4 @@
-//! UTS #10 collation with the CLDR root order and locale tailorings.
+//! UTS #10 default collation, CLDR root order and locale tailorings.
 
 #![forbid(unsafe_code)]
 #![no_std]
@@ -7,7 +7,7 @@ use core::cmp::Ordering;
 
 use collator_style::{CaseFirst, Order, Sensitivity, Settings, Tailoring, Usage};
 use normalize::{Form, combining_class};
-use policy::Fault;
+use policy::{Budget, Fault, Host, Resource};
 use utf16::CodePoint;
 use wide_primary::{HAN, Wide};
 
@@ -20,6 +20,127 @@ const STROKE: &[[u8; 6]] = include_bytes!("stroke.bin").as_chunks::<6>().0;
 const ZHUYIN: &[[u8; 6]] = include_bytes!("zhuyin.bin").as_chunks::<6>().0;
 const UNIHAN: &[[u8; 6]] = include_bytes!("unihan.bin").as_chunks::<6>().0;
 const ANCHORS: Anchors = include!("anchors.in");
+
+/// Unicode 18 Default Unicode Collation Element Table at identical strength.
+/// This order is independent of locale selection and `Intl.Collator`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ducet {
+    NonIgnorable,
+    Shifted,
+}
+
+impl Ducet {
+    /// Measure the required scratch space in UTF-16 units. Charge the
+    /// scan to fuel and check memory admission without reserving storage.
+    pub fn capacity<H>(
+        host: &H,
+        budget: &mut Budget,
+        left: &[u16],
+        right: &[u16],
+    ) -> Result<usize, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let size = capacity(left, right, || budget.charge(host, Resource::Fuel, 1))?;
+        budget.check(host)?;
+        budget.growth::<u16, _>(0, size, usize::MAX)
+    }
+
+    /// Compare UTF-16 strings, including lone surrogates. Supply private
+    /// scratch of exactly the measured size. Its contents are unspecified
+    /// on return. The comparison charges fuel and reserves scratch bytes
+    /// against the current memory budget for the duration of this call.
+    pub fn compare<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        left: &[u16],
+        right: &[u16],
+        scratch: &mut [u16],
+    ) -> Result<Ordering, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        let mut guard = budget.reserve(host, Resource::MemoryBytes, size_of_val(scratch))?;
+        let order = Profile::Ducet(self).compare(left, right, scratch, || {
+            guard.charge(host, Resource::Fuel, 1)
+        })?;
+        guard.check(host)?;
+        Ok(order)
+    }
+}
+
+enum Profile {
+    Cldr(Settings),
+    Ducet(Ducet),
+}
+
+impl Profile {
+    fn compare<E>(
+        self,
+        left: &[u16],
+        right: &[u16],
+        scratch: &mut [u16],
+        mut step: impl FnMut() -> Result<(), Fault<E>>,
+    ) -> Result<Ordering, Fault<E>> {
+        let used = Form::Nfd.write(left, scratch, &mut step).map_err(fault)?;
+        let (a, b) = scratch.split_at_mut_checked(used).ok_or(Fault::Capacity)?;
+        let used = Form::Nfd.write(right, b, &mut step).map_err(fault)?;
+        let (settings, variable_mask, fallback) = match self {
+            Self::Cldr(settings) => (
+                settings,
+                u8::from(settings.ignore_punctuation),
+                Ordering::Equal,
+            ),
+            Self::Ducet(mode) => {
+                if used != b.len() {
+                    return Err(Fault::Capacity);
+                }
+                // S3.10 uses the original NFD sequence. Save the tie
+                // breaker before bringing discontiguous contractions together.
+                let fallback = identical(a, b, &mut step)?;
+                let mask = match mode {
+                    Ducet::NonIgnorable => 0,
+                    Ducet::Shifted => 8,
+                };
+                (Settings::default(), mask, fallback)
+            }
+        };
+        let b = b.get_mut(..used).ok_or(Fault::Capacity)?;
+        let tables = match self {
+            Self::Cldr(settings) => Tables::new(settings.order),
+            Self::Ducet(_) => Tables::ROOT,
+        };
+        contract(a, tables, &mut step)?;
+        contract(b, tables, &mut step)?;
+        let levels: &[Level] = match settings.sensitivity {
+            Sensitivity::Base => &[Level::Primary],
+            Sensitivity::Accent => &[Level::Primary, Level::Secondary],
+            Sensitivity::Case => &[Level::Primary, Level::Case],
+            Sensitivity::Variant if matches!(self, Self::Ducet(Ducet::Shifted)) => &[
+                Level::Primary,
+                Level::Secondary,
+                Level::Tertiary,
+                Level::Quaternary,
+            ],
+            Sensitivity::Variant => &[Level::Primary, Level::Secondary, Level::Tertiary],
+        };
+        for &level in levels {
+            let mut a = Weights::new(a, variable_mask);
+            let mut b = Weights::new(b, variable_mask);
+            loop {
+                let x = a.next(settings, tables, level, &mut step)?;
+                let y = b.next(settings, tables, level, &mut step)?;
+                match x.cmp(&y) {
+                    Ordering::Equal if x.is_none() => break,
+                    Ordering::Equal => {}
+                    order @ (Ordering::Less | Ordering::Greater) => return Ok(order),
+                }
+            }
+        }
+        Ok(fallback)
+    }
+}
 
 struct Anchors {
     numeric: u16,
@@ -50,6 +171,12 @@ struct Tables {
 }
 
 impl Tables {
+    const ROOT: Self = Self {
+        local: None,
+        imported: None,
+        scripts: None,
+    };
+
     fn new(order: Order) -> Self {
         let local = order.tailoring();
         let (imported, scripts) = match local {
@@ -92,15 +219,17 @@ struct Weights<'a> {
     units: &'a [u16],
     pending: Pending<'a>,
     previous: Option<u16>,
+    variable_mask: u8,
     shifted: bool,
 }
 
 impl<'a> Weights<'a> {
-    const fn new(units: &'a [u16]) -> Self {
+    const fn new(units: &'a [u16], variable_mask: u8) -> Self {
         Self {
             units,
             pending: Pending::Elements(&[], 0),
             previous: None,
+            variable_mask,
             shifted: false,
         }
     }
@@ -124,23 +253,29 @@ impl<'a> Weights<'a> {
                     self.pending = Pending::Elements(rest, after);
                     let [p, q, s, t, tertiary, flags] = *first;
                     let primary = u16::from_le_bytes([p, q]);
-                    // Shift variable weights and any following primary
-                    // ignorables past the last level used by Intl.Collator.
+                    // UTS #10 table 11. Variables retain their primary
+                    // weight only at level four. Following primary
+                    // ignorables vanish, even at level four.
                     if primary != 0 {
-                        self.shifted = settings.ignore_punctuation && flags & 1 != 0;
+                        self.shifted = flags & self.variable_mask != 0;
                     }
-                    if !self.shifted {
-                        let secondary = u16::from_le_bytes([s, t]);
-                        let value =
-                            level.weight(settings.case_first, primary, secondary, tertiary, flags);
-                        if value != 0 {
-                            if level == Level::Secondary && rest.is_empty() && after != 0 {
-                                return Ok(Some(Weight(0, value, Some(usize::from(after)))));
-                            }
-                            // A continuation belongs to the preceding wide primary.
-                            let group = if tertiary == 0 { None } else { reorder };
-                            return Ok(Some(Weight::new(value, group)));
+                    let value = if self.shifted {
+                        if level == Level::Quaternary {
+                            primary
+                        } else {
+                            0
                         }
+                    } else {
+                        let secondary = u16::from_le_bytes([s, t]);
+                        level.weight(settings.case_first, primary, secondary, tertiary, flags)
+                    };
+                    if value != 0 {
+                        if level == Level::Secondary && rest.is_empty() && after != 0 {
+                            return Ok(Some(Weight(0, value, Some(usize::from(after)))));
+                        }
+                        // A continuation belongs to the preceding wide primary.
+                        let group = if tertiary == 0 { None } else { reorder };
+                        return Ok(Some(Weight::new(value, group)));
                     }
                     continue;
                 }
@@ -186,6 +321,9 @@ impl<'a> Weights<'a> {
                     .split();
                 if level == Level::Primary {
                     self.pending = Pending::Trail(trail);
+                } else if level == Level::Quaternary {
+                    // Both elements of the implicit pair are non-variable.
+                    self.pending = Pending::Trail(u16::MAX);
                 }
                 self.shifted = false;
                 let value = level.weight(
@@ -324,6 +462,7 @@ enum Level {
     Secondary,
     Case,
     Tertiary,
+    Quaternary,
 }
 
 impl Level {
@@ -351,6 +490,8 @@ impl Level {
             Self::Tertiary if tertiary == 0 || first == CaseFirst::False => u16::from(tertiary),
             Self::Tertiary if primary == 0 && secondary == 0 => u16::from_le_bytes([tertiary, 3]),
             Self::Tertiary => u16::from_le_bytes([tertiary, case]),
+            Self::Quaternary if primary == 0 && secondary == 0 && tertiary == 0 => 0,
+            Self::Quaternary => u16::MAX,
         }
     }
 }
@@ -430,35 +571,32 @@ pub fn compare<E>(
     left: &[u16],
     right: &[u16],
     scratch: &mut [u16],
-    mut step: impl FnMut() -> Result<(), Fault<E>>,
+    step: impl FnMut() -> Result<(), Fault<E>>,
 ) -> Result<Ordering, Fault<E>> {
-    let used = Form::Nfd.write(left, scratch, &mut step).map_err(fault)?;
-    let (a, b) = scratch.split_at_mut_checked(used).ok_or(Fault::Capacity)?;
-    let used = Form::Nfd.write(right, b, &mut step).map_err(fault)?;
-    let b = b.get_mut(..used).ok_or(Fault::Capacity)?;
-    let tables = Tables::new(settings.order);
-    contract(a, tables, &mut step)?;
-    contract(b, tables, &mut step)?;
-    let levels: &[Level] = match settings.sensitivity {
-        Sensitivity::Base => &[Level::Primary],
-        Sensitivity::Accent => &[Level::Primary, Level::Secondary],
-        Sensitivity::Case => &[Level::Primary, Level::Case],
-        Sensitivity::Variant => &[Level::Primary, Level::Secondary, Level::Tertiary],
-    };
-    for &level in levels {
-        let mut a = Weights::new(a);
-        let mut b = Weights::new(b);
-        loop {
-            let x = a.next(settings, tables, level, &mut step)?;
-            let y = b.next(settings, tables, level, &mut step)?;
-            match x.cmp(&y) {
-                Ordering::Equal if x.is_none() => break,
-                Ordering::Equal => {}
-                order @ (Ordering::Less | Ordering::Greater) => return Ok(order),
-            }
+    Profile::Cldr(settings).compare(left, right, scratch, step)
+}
+
+/// UTS #10 S3.10 and §10.1.5. Compare code points, giving the sort
+/// key separator U+FFFE a unique weight below even U+0000.
+fn identical<E>(
+    left: &[u16],
+    right: &[u16],
+    step: &mut impl FnMut() -> Result<(), Fault<E>>,
+) -> Result<Ordering, Fault<E>> {
+    let weight = |point: CodePoint| (point.value() != 0xfffe, point.value());
+    let mut at = 0;
+    loop {
+        step()?;
+        let a = CodePoint::at(left, at);
+        let b = CodePoint::at(right, at);
+        if a != b {
+            return Ok(a.map(weight).cmp(&b.map(weight)));
         }
+        let Some(point) = a else {
+            return Ok(Ordering::Equal);
+        };
+        at = at.checked_add(point.width()).ok_or(Fault::Overflow)?;
     }
-    Ok(Ordering::Equal)
 }
 
 /// UTS #10 S2.1. Bring each discontiguous contraction together in the

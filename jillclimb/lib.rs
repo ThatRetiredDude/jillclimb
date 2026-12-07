@@ -18,6 +18,7 @@ pub use cache::{
     CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, export_cache, import_cache,
 };
 pub use call::ErrorKind;
+pub use collation::Ducet;
 pub use collection::{CollectionHost, CollectionSlot};
 pub use cursor::Cursor;
 pub use dynamic::DynamicHost;
