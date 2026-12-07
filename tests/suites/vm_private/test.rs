@@ -72,6 +72,23 @@ fn receiver_checks() {
     );
 }
 
+/// Without a private method brand the duplicate field is detected only after
+/// its initializer has run. Rejection must preserve the original field value.
+#[test]
+fn field_stamp_evaluates_before_duplicate_check() {
+    check(
+        "let calls = 0, duplicate = false, receiver = Object.freeze({});
+         class Substitute { constructor(o) { return o } }
+         class Stamp extends Substitute {
+             #value = ++calls;
+             static read(o) { return o.#value }
+         }
+         new Stamp(receiver);
+         try { new Stamp(receiver) } catch(e) { duplicate = e instanceof TypeError }
+         duplicate && calls === 2 && Stamp.read(receiver) === 1",
+    );
+}
+
 /// Nested classes retain other private names from the enclosing class.
 /// Static and instance initialization use the same decoded spellings.
 #[test]
@@ -180,9 +197,17 @@ fn undeclared_operand() {
 }
 
 /// A verified cache can rearrange valid operations. Only a class in
-/// the declaring scope may install a method on its own private name.
+/// the declaring scope may install a method, once, on its own private name.
 #[test]
 fn private_method_authority() {
+    enum Expected {
+        Installed,
+        InvalidState,
+        TypeError,
+    }
+    use Expected::{Installed, InvalidState, TypeError};
+    use FunctionKind::{Class, Normal};
+
     let dst = Register(0);
     let name = ConstantId(0);
     let enter = Instruction::EnterScope;
@@ -191,18 +216,33 @@ fn private_method_authority() {
         dst,
         function: FunctionId(0),
     };
-    let define = Instruction::DefinePrivateMethod {
+    let member = |kind| Instruction::DefinePrivateMethod {
         class: dst,
         name,
         function: FunctionId(1),
-        kind: PrivateMethodKind::StaticMethod,
+        kind,
     };
-    for (kind, sequence, valid) in [
-        (FunctionKind::Class, [enter, leave, class, define], true),
-        (FunctionKind::Class, [class, enter, define, leave], false),
-        (FunctionKind::Class, [enter, class, define, leave], false),
-        (FunctionKind::Class, [enter, class, leave, define], false),
-        (FunctionKind::Normal, [enter, leave, class, define], false),
+    let define = member(PrivateMethodKind::StaticMethod);
+    let instance = member(PrivateMethodKind::InstanceMethod);
+    let get = member(PrivateMethodKind::StaticGetter);
+    let set = member(PrivateMethodKind::StaticSetter);
+    let instance_set = member(PrivateMethodKind::InstanceSetter);
+    let spelling = Instruction::LoadConstant {
+        dst,
+        constant: name,
+    };
+    for (kind, sequence, expected) in [
+        (Class, [enter, leave, class, define], Installed),
+        (Class, [class, enter, define, leave], InvalidState),
+        (Class, [enter, class, define, leave], InvalidState),
+        (Class, [enter, class, leave, define], InvalidState),
+        (Class, [enter, leave, spelling, define], InvalidState),
+        (Normal, [enter, leave, class, define], InvalidState),
+        (Class, [spelling, class, define, define], TypeError),
+        (Class, [spelling, class, instance, instance], TypeError),
+        (Class, [spelling, class, get, set], Installed),
+        (Class, [spelling, class, get, instance_set], TypeError),
+        (Class, [spelling, class, instance_set, get], TypeError),
     ] {
         let options = CompileOptions::default();
         let mut budget = Budget::new(&Policy::default());
@@ -271,13 +311,21 @@ fn private_method_authority() {
             .unwrap();
             let realm = Realm::new(&Local, &policy);
             let result = run(realm.execute(&imported));
-            if valid {
-                assert_eq!(result.unwrap(), Value::Boolean(true));
-            } else {
-                assert!(matches!(
+            match expected {
+                Installed => assert_eq!(result.unwrap(), Value::Boolean(true)),
+                InvalidState => assert!(matches!(
                     result,
                     Err(ExecutionError::Fault(Fault::InvalidState))
-                ));
+                )),
+                TypeError => {
+                    let Err(ExecutionError::Exception(error)) = result else {
+                        panic!("duplicate private method definition: {result:?}")
+                    };
+                    assert_eq!(
+                        realm.error_kind(error).unwrap(),
+                        Some(jillclimb_interpreter::ErrorKind::Type)
+                    );
+                }
             }
         }
     }
