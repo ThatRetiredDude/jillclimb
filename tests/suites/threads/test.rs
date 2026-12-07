@@ -239,6 +239,87 @@ fn transfer_suspended_extension() {
     }
 }
 
+/// A failed zip step closes live inputs in reverse order even when a
+/// return getter suspends across threads. Guest errors cannot mask a stop.
+#[test]
+fn transfer_during_iterator_close() {
+    let script = program(
+        r"
+        const cause = {};
+        let trace = '';
+        const left = {
+            next(){ return {value: undefined} },
+            return(){ trace += 'L'; throw 1 }
+        };
+        const middle = {
+            next(){ return {get value(){ trace += 'M'; throw cause }} },
+            return(){ trace += '!' }
+        };
+        const right = {
+            next(){ trace += '!' },
+            get return(){
+                trace += 'R';
+                pause(42);
+                return function(){ trace += this === right ? 'r' : '!'; return 0 };
+            }
+        };
+        const it = Iterator.zip([left, middle, right], {mode:'strict'});
+        let caught;
+        try { it.next() } catch(e) { caught = e }
+        caught === cause && it.next().done && it.return().done
+        ",
+        Goal::Script,
+    );
+    let read = program(
+        "trace === 'MRrL' ? 1 : trace === 'MRL' ? 2 : 0",
+        Goal::Script,
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        for action in [Action::Resume, Action::Throw, Action::Cancel, Action::Drop] {
+            let host = Agent {
+                throws: matches!(action, Action::Throw),
+                ..Agent::default()
+            };
+            let realm = Realm::new(&host, &policy);
+            install(&realm);
+            {
+                let mut execution = pin!(realm.execute(&script));
+                start(execution.as_mut());
+                busy(&realm, &read);
+                assert_eq!(host.started.load(SeqCst), 1);
+                assert_eq!(host.finished.load(SeqCst), 0);
+                match action {
+                    Action::Resume | Action::Throw => {
+                        assert_eq!(run(execution).unwrap(), Value::Boolean(true));
+                    }
+                    Action::Cancel => {
+                        host.cancelled.store(true, SeqCst);
+                        assert!(matches!(
+                            run(execution),
+                            Err(ExecutionError::Fault(Fault::Cancelled))
+                        ));
+                    }
+                    Action::Drop => {}
+                }
+            }
+            host.cancelled.store(false, SeqCst);
+            let result = run(pin!(realm.execute(&read)));
+            match action {
+                Action::Resume => assert_eq!(result.unwrap(), Value::Number(1.)),
+                Action::Throw => assert_eq!(result.unwrap(), Value::Number(2.)),
+                Action::Cancel | Action::Drop => assert!(matches!(
+                    result,
+                    Err(ExecutionError::Fault(Fault::InvalidState))
+                )),
+            }
+            assert_eq!(
+                host.finished.load(SeqCst),
+                usize::from(matches!(action, Action::Resume | Action::Throw))
+            );
+        }
+    }
+}
+
 /// Changing the poller cannot replenish fuel. A budget one unit short
 /// produces a fuel fault after the extension resumes in either preset.
 #[test]
