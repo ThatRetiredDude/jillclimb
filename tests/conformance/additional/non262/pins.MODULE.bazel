@@ -1,0 +1,24 @@
+# SpiderMonkey non262/RegExp scripts that use u or v. All other directory
+# entries are listed in exclusions.tsv. The global manifest has no overrides
+# for these paths. The host uses the assertion and output contract of shell.js.
+#
+# Mozilla retains file-specific terms. The harness and U+180E script carry
+# MPL-2.0 notices. The CWCF and folding scripts have public domain dedications.
+# unicode-index.js has no individual notice. Download only, do not redistribute.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_non262",
+    files = {
+        "LICENSE": "a799adf18bfb1911f16086dc0e2a6d1cd0e31272f47e7ee6841b465b74d249de",
+        "js/src/tests/jstests.list": "e60aa11df526678c000202f6ba7510a301f3e4a3baee227fef4f79bf879c7391",
+        "js/src/tests/non262/RegExp/character-escape-class-s-mongolian-vowel-separator.js": "8d354396e0ea15d8050ac9279dfc7ece5171f01f36f6facdb6ea8f7188097715",
+        "js/src/tests/non262/RegExp/regress-2018582.js": "5b8142a17f20b99a466adc7334b70d702908c6312f3abceb1f1cbb00d0db0b0e",
+        "js/src/tests/non262/RegExp/unicode-ignoreCase.js": "32e661cb73958ee4e191fffdbb08ff37eb2b57238fad65d9f893f80866146fe3",
+        "js/src/tests/non262/RegExp/unicode-index.js": "1c6f82a55ca2d33dbcd8d8fa9860027a082807d5b5b17fd4e3f11af1e43d38f5",
+        "js/src/tests/shell.js": "91b8853ac1eea6aa394b2d034ef863356045f981191098293c8d230e6cdafcd8",
+        "toolkit/content/license.html.mako": "6fc3136a08cdf9590e00f3be223e0007e3841f406e1d1f3a0bfbb42fcc638acd",
+    },
+    project = "mozilla-firefox/firefox",
+    revision = "bc2fd94327402b85e44e1b47866d88fd420b0b05",
+)

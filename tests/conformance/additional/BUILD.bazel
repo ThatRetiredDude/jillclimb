@@ -5,6 +5,7 @@ upstream_files_test(name = "upstream_files_test")
 _PROFILES = [
     "jerry",
     "mjsunit",
+    "non262",
     "chakra",
     "boa",
     "double_conversion",
