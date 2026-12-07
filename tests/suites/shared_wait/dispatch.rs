@@ -4,13 +4,14 @@
 
 use std::io;
 use std::pin::{Pin, pin};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    BindError, Capability, CompileOptions, ExecutionError, Fault, Limit, Policy, Program, Realm,
+    BindError, Capability, CompileOptions, DynamicRequest, ExecutionError, Fault, Goal, Limit,
+    ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm,
     Resource, SharedId, SharedMemory, SnapshotError, Timeout, Value, WaitQueue, WaitSlot, compile,
 };
 use jillclimb_shared_probe::Probe;
@@ -23,6 +24,33 @@ enum Boundary {
     Inspect,
     Rejections,
     RepeatJoin,
+}
+
+#[derive(Default)]
+struct Loader {
+    requests: AtomicUsize,
+}
+
+impl ModuleLoader for Loader {
+    type Error = io::Error;
+    type ModuleBuffer = Vec<ModuleSlot>;
+
+    async fn module_buffer(&self, slots: usize) -> io::Result<Self::ModuleBuffer> {
+        jillclimb_host::storage(slots).map_err(io::Error::other)
+    }
+
+    async fn resolve(&self, _: ModuleKey, _: ModuleRequest<'_>) -> io::Result<ModuleResolution> {
+        Ok(ModuleResolution::Denied)
+    }
+
+    async fn resolve_dynamic(&self, request: DynamicRequest<'_>) -> io::Result<ModuleResolution> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if request.specifier().iter().copied().eq("dep".encode_utf16()) {
+            Ok(ModuleResolution::Module(ModuleKey(0)))
+        } else {
+            Ok(ModuleResolution::Denied)
+        }
+    }
 }
 
 fn script(source: &str) -> Program<Vec<u8>> {
@@ -463,6 +491,119 @@ fn cancellation_before_guest_mutation_retires_registrations() {
                 Err(ExecutionError::Fault(Fault::Cancelled))
             ));
             assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
+        }
+    }
+}
+
+/// A remote wake cannot bypass a queued import or its loader. Cancellation
+/// at any module entry releases the selected ticket without dispatching it.
+#[test]
+fn selected_wait_preserves_the_import_fifo() {
+    enum Cancel {
+        Inspect,
+        Load,
+        Result,
+        Rejections,
+    }
+    let modules = [run(pin!(compile(
+        &Local,
+        "export const digit = await 2;",
+        CompileOptions {
+            goal: Goal::Module,
+            strict: false
+        },
+        &Policy::default(),
+    )))
+    .unwrap()];
+    let register = script(
+        "var trace = 0, waiting = Atomics.waitAsync(a,0,0).value;
+         waiting.then(() => { trace = trace * 10 + 3 });
+         Promise.resolve().then(() => { trace = 1 });
+         import('dep').then(m => { trace = trace * 10 + m.digit });
+         waiting;",
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut slots = [WaitSlot::default()];
+        let queue = WaitQueue::new(&mut slots);
+        let mut words = [AtomicU64::new(0)];
+        let block = SharedMemory::new(&mut words, 8, None)
+            .unwrap()
+            .with_waiters(&queue)
+            .unwrap();
+        let peer_host = Probe::new(&block, &block);
+        let mut peer = Realm::new(&peer_host, &policy);
+        peer.join_wait_queue(&queue).unwrap();
+        setup(&peer);
+        for cancel in [
+            None,
+            Some(Cancel::Inspect),
+            Some(Cancel::Load),
+            Some(Cancel::Result),
+            Some(Cancel::Rejections),
+        ] {
+            let host = Probe::new(&block, &block).with_imports();
+            let mut owner = Realm::new(&host, &policy);
+            owner.join_wait_queue(&queue).unwrap();
+            setup(&owner);
+            let loader = Loader::default();
+            let Value::Object(wait) = try_eval(&owner, &register).unwrap() else {
+                panic!("expected a pending wait");
+            };
+            assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
+            assert!(owner.pending_module(|_| ()).unwrap().is_none());
+            assert!(next_job(&owner));
+            assert_eq!(eval(&owner, "trace"), Value::Number(1.0));
+            assert_eq!(owner.pending_module(|_| ()).unwrap(), Some(()));
+            assert!(matches!(
+                run(pin!(owner.run_next_job())),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::ModuleLoader
+                )))
+            ));
+            assert_eq!(owner.promise_result(wait).unwrap(), None);
+            if let Some(boundary) = cancel {
+                host.cancel();
+                let error = match boundary {
+                    Cancel::Inspect => owner
+                        .pending_module(|_| panic!("cancelled request"))
+                        .unwrap_err(),
+                    Cancel::Load => {
+                        run(pin!(owner.run_next_module_job(&modules, &loader))).unwrap_err()
+                    }
+                    Cancel::Result => owner.promise_result(wait).unwrap_err(),
+                    Cancel::Rejections => owner.unhandled_rejections().unwrap_err(),
+                };
+                assert!(matches!(error, ExecutionError::Fault(Fault::Cancelled)));
+                assert_eq!(loader.requests.load(Ordering::Relaxed), 0);
+                host.reset_cancellation();
+                assert_eq!(
+                    eval(&peer, "Atomics.waitAsync(a,0,0).async"),
+                    Value::Boolean(true)
+                );
+                assert!(matches!(
+                    run(pin!(owner.run_next_job())),
+                    Err(ExecutionError::Fault(Fault::Cancelled))
+                ));
+                drop(owner);
+                assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
+                continue;
+            }
+            assert!(run(pin!(owner.run_next_module_job(&modules, &loader))).unwrap());
+            assert_eq!(loader.requests.load(Ordering::Relaxed), 1);
+            for _ in 0..16 {
+                assert!(next_job(&owner));
+                if owner.promise_result(wait).unwrap().is_some() {
+                    break;
+                }
+            }
+            assert!(matches!(
+                owner.promise_result(wait).unwrap(),
+                Some(Value::String(_))
+            ));
+            assert_eq!(eval(&owner, "trace"), Value::Number(12.0));
+            jobs(&owner, 1);
+            assert_eq!(eval(&owner, "trace"), Value::Number(123.0));
+            assert!(!owner.has_unhandled_rejection().unwrap());
         }
     }
 }

@@ -56,6 +56,7 @@ pub struct Probe<'a> {
     revoked: AtomicBool,
     retargeted: AtomicBool,
     cancel_lookup: AtomicBool,
+    imports: bool,
 }
 
 impl<'a> Probe<'a> {
@@ -68,7 +69,14 @@ impl<'a> Probe<'a> {
             revoked: AtomicBool::new(false),
             retargeted: AtomicBool::new(false),
             cancel_lookup: AtomicBool::new(false),
+            imports: false,
         }
+    }
+
+    /// Permit queued dynamic requests. Each still needs a separate loader.
+    pub fn with_imports(mut self) -> Self {
+        self.imports = true;
+        self
     }
 
     /// Inject one fault at the next request of this purpose.
@@ -135,6 +143,10 @@ impl<'a> Probe<'a> {
 
 impl Host for Probe<'_> {
     type Error = io::Error;
+
+    fn allow_dynamic_import(&self) -> bool {
+        self.imports
+    }
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
