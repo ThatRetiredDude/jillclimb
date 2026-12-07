@@ -1,6 +1,7 @@
 //! Proxy `[[GetOwnProperty]]` and `[[DefineOwnProperty]]`.
 #![no_std]
 
+use core::convert::Infallible;
 use core::pin::pin;
 
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
@@ -8,6 +9,7 @@ use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, CallStep, ErrorKind};
 use jillclimb_descriptor_read::Read;
 use jillclimb_descriptor_value::Exposure;
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -115,7 +117,9 @@ impl Action {
                 | Value::Number(_)
                 | Value::String(_)
                 | Value::Symbol(_)
-                | Value::BigInt(_) => return Ok(TYPE_ERROR),
+                | Value::BigInt(_) => {
+                    return pin!(Violation::InvalidResult.reject(host, budget, heap)).await;
+                }
             },
             Self::Define(update) => {
                 if !jillclimb_coerce::to_boolean(heap, value)? {
@@ -174,7 +178,7 @@ impl Answer {
                 return Ok(ABSENT);
             };
             if !descriptor.configurable {
-                return Ok(TYPE_ERROR);
+                return pin!(Violation::HiddenFixed.reject(host, budget, heap)).await;
             }
         }
         if matches!(heap.kind(target)?, ObjectKind::Proxy { .. }) {
@@ -203,12 +207,12 @@ impl Answer {
         H: HeapHost,
     {
         match self {
-            Self::Absent => Ok(if check.extensible { ABSENT } else { TYPE_ERROR }),
-            Self::Defined(update) => Ok(if check.compatible(update)? {
-                Complete(Return(Value::Boolean(true)))
-            } else {
-                TYPE_ERROR
-            }),
+            Self::Absent if check.extensible => Ok(ABSENT),
+            Self::Absent => pin!(Violation::HiddenOnNonExtensible.reject(host, budget, heap)).await,
+            Self::Defined(update) => match check.conflict(update) {
+                None => Ok(Complete(Return(Value::Boolean(true)))),
+                Some(reason) => pin!(Violation::Define(reason).reject(host, budget, heap)).await,
+            },
             Self::Reported(id) => {
                 let read = jillclimb_descriptor_read::read(host, budget, heap, id)?;
                 pin!(check.attributes(host, budget, heap, read)).await
@@ -226,23 +230,26 @@ struct Check {
 }
 
 impl Check {
-    fn compatible<E>(self, update: Partial) -> Result<bool, Fault<E>> {
-        if update
-            .apply(self.current, self.extensible, |a, b| Ok(a.same_value(b)))?
-            .is_none()
-        {
-            return Ok(false);
+    /// Apply the shared compatibility rule first. A Proxy cannot report a
+    /// stronger restriction until the trap has actually imposed it.
+    fn conflict(self, update: Partial) -> Option<Conflict> {
+        let Ok(applied) =
+            update.apply::<Infallible>(self.current, self.extensible, |a, b| Ok(a.same_value(b)));
+        if applied.is_none() {
+            return Some(if self.current.is_none() {
+                Conflict::NonExtensible
+            } else {
+                Conflict::Incompatible
+            });
         }
-        let Some(Descriptor {
-            configurable: false,
-            kind,
-            ..
-        }) = self.current
-        else {
-            return Ok(update.configurable != Some(false));
+        let Some(current) = self.current else {
+            return (update.configurable == Some(false)).then_some(Conflict::Missing);
         };
-        Ok(!matches!(
-            (kind, update.change),
+        if current.configurable {
+            return (update.configurable == Some(false)).then_some(Conflict::Configurable);
+        }
+        matches!(
+            (current.kind, update.change),
             (
                 Kind::Data { writable: true, .. },
                 Change::Data {
@@ -250,7 +257,8 @@ impl Check {
                     ..
                 }
             )
-        ))
+        )
+        .then_some(Conflict::Writable)
     }
 
     async fn attributes<H>(
@@ -281,8 +289,8 @@ impl Check {
             }),
             Read::Complete(update) => {
                 let full = update.complete().into();
-                if !self.compatible(full)? {
-                    return Ok(TYPE_ERROR);
+                if let Some(reason) = self.conflict(full) {
+                    return pin!(Violation::Report(reason).reject(host, budget, heap)).await;
                 }
                 let id = pin!(jillclimb_descriptor_value::publish(
                     host,
@@ -295,6 +303,105 @@ impl Check {
                 Ok(Complete(Return(Value::Object(id))))
             }
         }
+    }
+}
+
+enum Conflict {
+    NonExtensible,
+    Incompatible,
+    Missing,
+    Configurable,
+    Writable,
+}
+
+enum Violation {
+    InvalidResult,
+    HiddenFixed,
+    HiddenOnNonExtensible,
+    Report(Conflict),
+    Define(Conflict),
+}
+
+impl Violation {
+    /// Diagnostics describe the rule without reading the property key, the
+    /// rejected value, or any guest Error constructor.
+    async fn reject<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        macro_rules! message {
+            (get, $reason:literal) => {
+                concat!(
+                    "Proxy handler's getOwnPropertyDescriptor trap violates invariant: ",
+                    $reason
+                )
+            };
+            (define, $reason:literal) => {
+                concat!(
+                    "Proxy handler's defineProperty trap violates invariant: ",
+                    $reason
+                )
+            };
+        }
+        let message = match self {
+            Self::InvalidResult => message!(get, "must return an object or undefined"),
+            Self::HiddenFixed => message!(
+                get,
+                "cannot return undefined for a property on the target which is a \
+                 non-configurable property"
+            ),
+            Self::HiddenOnNonExtensible => message!(
+                get,
+                "cannot report a property as being undefined if it exists as an own property \
+                 of the target and the target is non-extensible"
+            ),
+            Self::Report(Conflict::NonExtensible) => message!(
+                get,
+                "cannot report a new property on a non-extensible target"
+            ),
+            Self::Report(Conflict::Incompatible) => message!(
+                get,
+                "invalid property descriptor for existing property on the target"
+            ),
+            Self::Report(Conflict::Missing | Conflict::Configurable) => message!(
+                get,
+                "cannot report target's property as non-configurable if the property does not \
+                 exist, or if it is configurable"
+            ),
+            Self::Report(Conflict::Writable) => message!(
+                get,
+                "cannot report a non-configurable writable data property as non-writable"
+            ),
+            Self::Define(Conflict::NonExtensible) => message!(
+                define,
+                "a property cannot be reported as being defined if the property does not \
+                 exist on the target and the target is non-extensible"
+            ),
+            Self::Define(Conflict::Incompatible) => {
+                message!(define, "incompatible descriptor for an existing property")
+            }
+            Self::Define(Conflict::Missing) => message!(
+                define,
+                "a property cannot be defined as non-configurable if it does not already \
+                 exist on the target object"
+            ),
+            Self::Define(Conflict::Configurable) => message!(
+                define,
+                "a property cannot be defined as non-configurable if it already exists on the \
+                 target object as a configurable property"
+            ),
+            Self::Define(Conflict::Writable) => message!(
+                define,
+                "cannot report a non-configurable writable data property as non-writable"
+            ),
+        };
+        let object = pin!(Diagnostic::Type(message).create(host, budget, heap)).await?;
+        Ok(Complete(Throw(Value::Object(object))))
     }
 }
 

@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/runtime/coerce",
         "//jillclimb/runtime/descriptor_read",
         "//jillclimb/runtime/descriptor_value",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
