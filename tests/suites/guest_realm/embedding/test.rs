@@ -312,6 +312,48 @@ fn disposable_prototypes() {
     }
 }
 
+/// A prototype trap revokes its own proxy before suspending. After a thread
+/// switch only a primitive result requires walking the revoked new target.
+#[test]
+fn suspended_disposable_prototype() {
+    let source = r"
+        function construct(name, primitive) {
+            let other, calls = 0, stack, thrown;
+            const pair = Proxy.revocable(function() {}, {
+                get(target, key, receiver) {
+                    if (key !== 'prototype' || receiver !== pair.proxy) throw 1;
+                    calls++;
+                    pair.revoke();
+                    other = create(true);
+                    return primitive ? null : other[name].prototype;
+                }
+            });
+            try { stack = Reflect.construct(globalThis[name], [], pair.proxy); }
+            catch (e) { thrown = e; }
+            if (calls !== 1 || !other) return false;
+            if (primitive) return thrown instanceof TypeError && stack === undefined;
+            return Object.getPrototypeOf(stack) === other[name].prototype && stack.disposed === false;
+        }
+    ";
+    for name in ["DisposableStack", "AsyncDisposableStack"] {
+        for primitive in [false, true] {
+            let code = program(&format!("{source} construct('{name}', {primitive})"));
+            for policy in [Policy::default(), Policy::permissive()] {
+                let host = Services::default();
+                let realm = host.start(&policy);
+                let mut pending = pin!(realm.execute(&code));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(pending.as_mut().poll(&mut cx).is_pending());
+                assert!(matches!(realm.has_ready_job(), Err(ExecutionError::Busy)));
+                host.pause.store(false, Relaxed);
+                let result =
+                    std::thread::scope(|scope| scope.spawn(move || run(pending)).join().unwrap());
+                assert_eq!(result.unwrap(), Value::Boolean(true), "{name} {primitive}");
+            }
+        }
+    }
+}
+
 /// A borrowed copying method chooses its own realm and the receiver's
 /// element type, even after a comparator calls back into a different realm.
 #[test]
