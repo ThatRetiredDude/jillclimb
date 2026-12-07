@@ -22,7 +22,7 @@ use jillclimb_functions::Invocation;
 use jillclimb_handler::Handler;
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind};
 use jillclimb_intrinsic::{Builtin, JsonMethod};
-use jillclimb_jobs::{JobHost, Jobs};
+use jillclimb_jobs::{JobHost, Jobs, Settlement};
 use jillclimb_lexical::Bindings;
 use jillclimb_module_graph::{Evaluation, LinkError, ModuleKey, ModuleLoader, Plan};
 use jillclimb_modules::Instance;
@@ -288,6 +288,25 @@ impl<'h, H: Runtime> Realm<'h, H> {
             object,
             key,
         )?)
+    }
+
+    /// Check stored native promises for an unhandled rejection, including
+    /// detached promises and promises in secondary globals. This reports
+    /// current state without keeping history or running guest code.
+    /// A later handler or ready job can change the answer. Each heap slot
+    /// inspected costs one unit of execution fuel. No promise is marked
+    /// handled and no rejection reason escapes this observation.
+    pub fn has_unhandled_rejection(&self) -> Result<bool, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
+        let Some((state, _)) = lease.edit() else {
+            return Err(ExecutionError::Fault(Fault::InvalidState));
+        };
+        match state.has_unhandled_rejection(self.host) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(ExecutionError::Fault(error.widen())),
+        }
     }
 
     /// Classify an intrinsic error object by its internal slot and direct
@@ -934,6 +953,32 @@ impl<H: Runtime> State<H> {
             buffers: Buffers::new(),
             collections: Collections::new(),
         }
+    }
+
+    fn has_unhandled_rejection(&mut self, host: &H) -> Result<bool, Fault<Infallible>> {
+        self.budget
+            .poll(host)
+            .map_err(jillclimb_policy::Stop::fault)?;
+        let Some(heap) = &self.heap else {
+            return Ok(false);
+        };
+        let mut rejected = false;
+        for index in 0..heap.slot_count_compact()? {
+            self.budget
+                .spend(host, Resource::Fuel, 1)
+                .map_err(jillclimb_policy::Stop::fault)?;
+            if let Some(ObjectKind::Promise(promise)) = heap.object_at_compact(index)?
+                && !promise.handled()
+                && matches!(promise.result(), Some(Settlement::Rejected(_)))
+            {
+                rejected = true;
+                break;
+            }
+        }
+        self.budget
+            .poll(host)
+            .map_err(jillclimb_policy::Stop::fault)?;
+        Ok(rejected)
     }
 
     async fn restore<R>(
