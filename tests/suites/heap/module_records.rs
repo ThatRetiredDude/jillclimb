@@ -130,7 +130,7 @@ fn export_initialization_and_cost() {
 }
 
 /// A forged module tag in an older image must identify the writer and section
-/// before the codec is asked for even the owner field.
+/// before reading its payload, including a namespace object's program.
 #[test]
 fn old_heap_rejects_module_tags_before_payload() {
     for encoding in MODES {
@@ -138,10 +138,16 @@ fn old_heap_rejects_module_tags_before_payload() {
         let budget = Budget::new(&policy);
         for writer in [266, 1325] {
             let origin = SnapshotOrigin::historical(writer).unwrap();
-            for tag in [16, 17] {
+            for tag in [16, 17, 55] {
                 let mut data = Output::new(encoding);
                 let mut out =
                     Encoder::new(&Local, &mut data, &budget, origin.version().number()).unwrap();
+                if tag == 55 {
+                    // The primary realm's non-extensible object with a null prototype.
+                    out.u8(4).unwrap();
+                    out.flag(false).unwrap();
+                    out.flag(false).unwrap();
+                }
                 out.u8(tag).unwrap();
                 out.u32(389).unwrap();
                 let bytes = out.finish().unwrap().bytes();
