@@ -38,6 +38,7 @@ pub use jillclimb_module_graph::{
 pub use jillclimb_parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Tree};
 pub use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
 pub use jillclimb_programs::{ProgramHost, ProgramSlot};
+pub use jillclimb_shared_wait::{WaitQueue, WaitSignal, WaitSlot};
 pub use jillclimb_snapshot::{
     Atom, Checkpoint, LayoutError as SnapshotLayoutError, MigrationError as SnapshotMigrationError,
     MigrationIssue as SnapshotMigrationIssue, Reader as SnapshotReader, Section as SnapshotSection,

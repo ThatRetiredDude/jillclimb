@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_binary::ElementType;
-use jillclimb_buffers::{BufferHost, BufferId, BufferSlot, Buffers, Prepared};
+use jillclimb_buffers::{BufferHost, BufferId, BufferSlot, Buffers, Prepared, SharedMemory};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
     Atom, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
@@ -962,4 +962,29 @@ fn later_slot_capacity() {
         assert!(buffers.get(id).unwrap().0.is_detached());
         host.check(&budget, 4 * SLOT + 3);
     }
+}
+
+/// The same charge applies before and after growth. A recorded extent
+/// must describe a shared block and fit the queue's notification count.
+#[test]
+fn shared_extent_without_a_grant() {
+    let bytes = SharedMemory::bytes::<Infallible>;
+    let header = size_of::<SharedMemory<'_>>();
+    let empty = Buffer::shared(0, None).unwrap();
+    assert_eq!(bytes(empty, None), Ok(header));
+    let growable = Buffer::shared(0, Some(9)).unwrap();
+    for shape in [
+        growable,
+        growable.grown(9).unwrap(),
+        Buffer::shared(9, None).unwrap(),
+    ] {
+        assert_eq!(bytes(shape, None), Ok(header + 16));
+    }
+    let ordinary = Buffer::new(0, None).unwrap();
+    assert_eq!(bytes(ordinary, None), Err(Fault::InvalidState));
+    let maximum = usize::try_from(u32::MAX).unwrap();
+    let base = bytes(empty, Some(0)).unwrap();
+    let stride = bytes(empty, Some(1)).unwrap() - base;
+    assert_eq!(bytes(empty, Some(maximum)), Ok(base + maximum * stride));
+    assert_eq!(bytes(empty, Some(maximum + 1)), Err(Fault::Overflow));
 }

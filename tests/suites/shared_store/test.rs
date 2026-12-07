@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     BindError, Capability, CompileOptions, ExecutionError, Fault, Limit, ObjectId, Policy, Program,
-    Realm, Resource, SharedError, SharedId, SharedMemory, Value, compile,
+    Realm, Resource, SharedError, SharedId, SharedMemory, Value, WaitQueue, WaitSlot, compile,
 };
 use jillclimb_shared_probe::{Action, Probe, Purpose};
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -211,21 +211,36 @@ fn cancellation_at_grant_admission_is_terminal() {
     }
 }
 
-/// A restored instance must fund the whole padded block and its header,
-/// including the peak while the old private allocation still exists.
+/// Binding must fund the whole padded block and any waiter queue, including
+/// both headers, while the restored object's private allocation still exists.
 #[test]
 fn restored_policy_bounds_the_binding_peak() {
     // Retain the slot extent of this host's historical snapshots.
     assert_eq!(size_of::<jillclimb_interpreter::BufferSlot<Vec<u8>>>(), 56);
     let setup = script("let b = new SharedArrayBuffer(1, {maxByteLength: 65537}); b");
     let mut words = jillclimb_host::storage::<AtomicU64>(8193).unwrap();
-    let bytes = size_of_val(words.as_slice());
-    let block = SharedMemory::new(&mut words, 1, Some(65537)).unwrap();
-    let services = Probe::new(&block, &block);
+    let backing = size_of_val(words.as_slice());
+    for capacity in [None, Some(0), Some(31)] {
+        let mut slots = jillclimb_host::storage::<WaitSlot>(capacity.unwrap_or(0)).unwrap();
+        let slot_bytes = size_of_val(slots.as_slice());
+        let queue = WaitQueue::new(&mut slots);
+        let mut block = SharedMemory::new(&mut words, 1, Some(65537)).unwrap();
+        let mut bytes = backing + size_of_val(&block);
+        if capacity.is_some() {
+            block = block.with_waiters(&queue).unwrap();
+            bytes += size_of_val(&queue) + slot_bytes;
+        }
+        assert_eq!(block.waiter_capacity(), capacity);
+        check_binding_peak(&setup, &block, bytes);
+    }
+}
+
+fn check_binding_peak(setup: &Program<Vec<u8>>, block: &SharedMemory<'_>, bytes: usize) {
+    let services = Probe::new(block, block);
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let initial = Realm::new(&Local, &policy);
-            let id = object(run(pin!(initial.execute(&setup))).unwrap());
+            let id = object(run(pin!(initial.execute(setup))).unwrap());
             assert!(matches!(
                 initial.bind_shared(id, KEY),
                 Err(BindError::Fault(Fault::MissingCapability(
@@ -234,8 +249,7 @@ fn restored_policy_bounds_the_binding_peak() {
             ));
             let mut output = Output::new(encoding);
             let checkpoint = initial.snapshot(&mut output).unwrap();
-            let peak =
-                checkpoint.budget().used(Resource::MemoryBytes) + bytes + size_of_val(&block);
+            let peak = checkpoint.budget().used(Resource::MemoryBytes) + bytes;
             for limit in [peak - 1, peak] {
                 let mut ceiling = policy.clone();
                 ceiling.set(Resource::MemoryBytes, Limit::Finite(limit));
@@ -329,5 +343,65 @@ fn shared_words_do_not_grant_scheduling() {
                 )))
             ));
         }
+    }
+}
+
+/// Shared views compare after the last coercion. An immediate async return
+/// requires no job slot, while synchronous denial still observes conversions.
+#[test]
+fn shared_wait_samples_after_conversion() {
+    let source = script(
+        r"
+        let order = '';
+        const i = {valueOf() {order += 'i'; return 1;}};
+        const v = {valueOf() {order += 'v'; return 4294967295;}};
+        const t = {valueOf() {
+            order += 't';
+            Atomics.store(wide, 0, -1n);
+            return -Infinity;
+        }};
+        let first = Atomics.waitAsync(a, i, v, t);
+        let second = Atomics.waitAsync(wide, 0, 18446744073709551615n, -0);
+        let third = Atomics.waitAsync(a, 1, 0, 0);
+        let rejected = false;
+        try {Atomics.wait(a, i, v, t);}
+        catch (e) {rejected = e instanceof TypeError;}
+        let count = Atomics.notify(a, 0, {valueOf() {order += 'n'; return Infinity;}});
+        order === 'ivtivtn' && rejected && !first.async && first.value === 'timed-out' &&
+            !second.async && second.value === 'timed-out' &&
+            !third.async && third.value === 'not-equal' && count === 0;
+        ",
+    );
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Jobs, Limit::Finite(0));
+        let mut words = [AtomicU64::new(0)];
+        let block = SharedMemory::new(&mut words, 8, None).unwrap();
+        let host = Probe::new(&block, &block);
+        let realm = Realm::new(&host, &policy);
+        let a = object(eval(
+            &realm,
+            "const a = new Int32Array(new SharedArrayBuffer(8)); a.buffer",
+        ));
+        let b = object(eval(
+            &realm,
+            "const wide = new BigInt64Array(new SharedArrayBuffer(8)); wide.buffer",
+        ));
+        realm.bind_shared(a, KEY).unwrap();
+        realm.bind_shared(b, SharedId::new(1)).unwrap();
+        assert_eq!(
+            run(pin!(realm.execute(&source))).unwrap(),
+            Value::Boolean(true)
+        );
+        let wait = script("try { Atomics.waitAsync(a, 1, -1, NaN); } catch (e) { 17; }");
+        assert!(matches!(
+            run(pin!(realm.execute(&wait))),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::AtomicWait
+            )))
+        ));
+        assert!(matches!(
+            run(pin!(realm.execute(&wait))),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
     }
 }

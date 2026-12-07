@@ -2,15 +2,16 @@
 //! physical extent and prevents any non-atomic access through aliasing slices.
 #![no_std]
 
+use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
-use core::mem::size_of_val;
 use core::ops::Range;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
 use jillclimb_shared_lane::Lane;
+use jillclimb_shared_wait::{Place, WaitBlock, WaitQueue};
 use jillclimb_typed_array::Buffer;
 
 /// The host creates a block once, before distributing references to agents.
@@ -20,6 +21,7 @@ pub struct SharedMemory<'a> {
     initial: Buffer,
     length: AtomicUsize,
     words: &'a [AtomicU64],
+    waiters: Option<WaitBlock<'a>>,
 }
 
 impl<'a> SharedMemory<'a> {
@@ -31,7 +33,7 @@ impl<'a> SharedMemory<'a> {
         maximum: Option<usize>,
     ) -> Result<Self, SharedError> {
         let initial = Buffer::shared(length, maximum).map_err(|_| SharedError::InvalidLength)?;
-        if words.len() != initial.max_byte_length().div_ceil(8) {
+        if words.len() != Self::word_count(initial) {
             return Err(SharedError::Capacity);
         }
         // Zero inactive bytes as well. Growth must never overwrite bytes
@@ -43,7 +45,37 @@ impl<'a> SharedMemory<'a> {
             initial,
             length: AtomicUsize::new(length),
             words,
+            waiters: None,
         })
+    }
+
+    /// Attach one waiter list service before distributing references.
+    /// The block's queue and identity cannot change while it is shared.
+    pub fn with_waiters(mut self, queue: &'a WaitQueue<'a>) -> Result<Self, SharedError> {
+        self.waiters =
+            Some(WaitBlock::new(queue, self.words).ok_or(SharedError::IdentityExhausted)?);
+        Ok(self)
+    }
+
+    pub fn waiters(&self) -> Option<&'a WaitQueue<'a>> {
+        self.waiters.as_ref().map(WaitBlock::queue)
+    }
+
+    /// An attached empty queue still occupies a header and has an identity.
+    pub fn waiter_capacity(&self) -> Option<usize> {
+        self.waiters().map(WaitQueue::capacity)
+    }
+
+    /// Charge each local binding for the complete block and optional queue,
+    /// even if another object shares them. Computing the extent needs no grant.
+    pub fn bytes<E>(shape: Buffer, waiter_capacity: Option<usize>) -> Result<usize, Fault<E>> {
+        if !shape.is_shared() {
+            return Err(Fault::InvalidState);
+        }
+        match Self::checked_extent(shape, waiter_capacity) {
+            Some(bytes) => Ok(bytes),
+            None => Err(Fault::Overflow),
+        }
     }
 
     pub fn byte_length(&self) -> usize {
@@ -52,6 +84,20 @@ impl<'a> SharedMemory<'a> {
 
     pub const fn max_byte_length(&self) -> usize {
         self.initial.max_byte_length()
+    }
+
+    const fn word_count(shape: Buffer) -> usize {
+        shape.max_byte_length().div_ceil(8)
+    }
+
+    // Keep intermediate size checks independent of the host error payload.
+    fn checked_extent(shape: Buffer, waiter_capacity: Option<usize>) -> Option<usize> {
+        let words = Self::word_count(shape).checked_mul(size_of::<AtomicU64>())?;
+        let block = size_of::<Self>().checked_add(words)?;
+        match waiter_capacity {
+            Some(capacity) => block.checked_add(WaitQueue::bytes(capacity)?),
+            None => Some(block),
+        }
     }
 }
 
@@ -91,9 +137,10 @@ impl Grant {
         {
             return Err(BindError::Incompatible);
         }
-        let bytes = size_of_val(memory.words)
-            .checked_add(size_of_val(memory))
-            .ok_or(Fault::Overflow)?;
+        let bytes = match SharedMemory::bytes::<Infallible>(shape, memory.waiter_capacity()) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(BindError::Fault(error.widen())),
+        };
         let grant = Self {
             key,
             identity: ptr::from_ref(memory).addr(),
@@ -127,6 +174,18 @@ pub struct Block<'h>(&'h SharedMemory<'h>);
 impl<'h> Block<'h> {
     pub const fn memory(self) -> &'h SharedMemory<'h> {
         self.0
+    }
+
+    pub fn waitable<E>(self, range: Range<usize>) -> Result<Place<'h>, Fault<E>> {
+        if range.end > self.0.byte_length() {
+            return Err(Fault::InvalidState);
+        }
+        self.0
+            .waiters
+            .as_ref()
+            .ok_or(Fault::MissingCapability(Capability::AtomicWait))?
+            .at(range)
+            .ok_or(Fault::InvalidState)
     }
 
     pub fn same(self, other: Self) -> bool {
@@ -263,6 +322,7 @@ pub enum Resized {
 pub enum SharedError {
     InvalidLength,
     Capacity,
+    IdentityExhausted,
 }
 
 impl fmt::Display for SharedError {
@@ -270,6 +330,7 @@ impl fmt::Display for SharedError {
         f.write_str(match self {
             Self::InvalidLength => "invalid shared memory length",
             Self::Capacity => "incorrect shared memory capacity",
+            Self::IdentityExhausted => "shared block identities exhausted",
         })
     }
 }

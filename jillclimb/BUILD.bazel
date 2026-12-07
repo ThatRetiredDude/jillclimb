@@ -26,6 +26,7 @@ interpreter_library(
         "//jillclimb/runtime/module_graph",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/shared_wait",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/suspension",
         "//jillclimb/runtime/value",
