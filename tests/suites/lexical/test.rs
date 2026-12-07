@@ -1687,3 +1687,159 @@ fn lexical_accessors_keep_the_original_receiver() {
     );
     assert_eq!(b.delete(name), Ok(true));
 }
+
+/// Exhaustion must leave lexical variables and global properties untouched.
+/// Measure each operation, then exercise every budget from empty to just enough.
+#[test]
+fn publication_obeys_every_remaining_fuel_boundary() {
+    use jillclimb_bytecode::{Declaration as D, Target};
+    use jillclimb_lexical::Candidate;
+    use jillclimb_policy::{Limit, Resource};
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum Change {
+        Declarations,
+        Property,
+        DeletedLocal,
+    }
+    let root = EnvironmentId::GLOBAL;
+    let code = prologue(Goal::Script, &[(b'x', D::Let), (b'f', D::GlobalFunction)]);
+    let attempt = |limits: &Policy, change: Change, exhausted: bool| {
+        let (mut heap, mut env, mut budget) = global_with(limits);
+        let x = heap.intern_str(&READY, &mut budget, "x").unwrap();
+        let f = heap.intern_str(&READY, &mut budget, "f").unwrap();
+        let object = heap.intrinsic(Intrinsic::Global).unwrap();
+        let function = PropertyKey::String(f);
+        let original = Descriptor::data(Value::Boolean(false));
+        assert!(
+            heap.define(&READY, &mut budget, object, function, original.into())
+                .unwrap()
+        );
+        run(env.reserve(&READY, &mut budget, 3)).unwrap();
+        let child = env.nest_checked(&READY, &mut budget, root).unwrap();
+        let mut decl = env.declarations(child).unwrap();
+        decl.create(
+            &READY,
+            &mut budget,
+            x,
+            BindingKind::EvalVar,
+            Some(Value::Null),
+        )
+        .unwrap()
+        .unwrap();
+        decl.commit(&READY, &mut budget).unwrap();
+        let mut b = Bindings {
+            host: &READY,
+            budget: &mut budget,
+            heap: &mut heap,
+            env: &mut env,
+            scope: child,
+        };
+        let Candidate::Done(local) = b.resolve_from(child, x).unwrap() else {
+            panic!()
+        };
+        assert_eq!(local.target(), Some(child));
+        assert_eq!(b.delete_resolved(local), Ok(true));
+        let Candidate::Done(missing) = b.resolve_from(child, x).unwrap() else {
+            panic!()
+        };
+        assert_eq!(missing.target(), None);
+
+        let slots = b.heap.slot_count().unwrap();
+        let bytes = b.budget.used(Resource::MemoryBytes);
+        let start = b.budget.used(Resource::Fuel);
+        let value = Value::Number(2.0);
+        let result = match change {
+            Change::Declarations => {
+                b.scope = root;
+                run(b.instantiate(&code, Target(0))).map(|end| assert_eq!(end, Ok(Target(2))))
+            }
+            Change::DeletedLocal | Change::Property => {
+                let target = if change == Change::Property {
+                    missing
+                } else {
+                    local
+                };
+                run(b.put_resolved(target, value, false))
+                    .map(|v| assert_eq!(v, Access::Value(value)))
+            }
+        };
+        let end = b.budget.used(Resource::Fuel);
+        if exhausted {
+            assert_eq!(
+                result,
+                Err(Fault::Exhausted(Resource::Fuel)),
+                "{change:?} {:?}",
+                limits.limit(Resource::Fuel)
+            );
+            assert_eq!(b.budget.check(b.host), result);
+            assert_eq!(b.heap.slot_count(), Ok(slots));
+        } else {
+            assert_eq!(result, Ok(()));
+        }
+        assert_eq!(b.budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(b.budget.used(Resource::HostOperations), 0);
+
+        // Use a separate, bounded meter only to inspect storage.
+        // Never replace or resume the original meter after exhaustion.
+        let mut audit = Budget::new(&Policy::default());
+        let declared = !exhausted && change == Change::Declarations;
+        let lexical = b.env.own(b.host, &mut audit, root, x).unwrap();
+        assert_eq!(lexical.is_some(), declared);
+        if let Some(id) = lexical {
+            assert_eq!(b.env.get(id), Ok(None));
+        }
+        let item = b
+            .heap
+            .own(b.host, &mut audit, object, function)
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.configurable, !declared);
+        assert!(item.enumerable);
+        let expected = if declared {
+            Value::Undefined
+        } else {
+            Value::Boolean(false)
+        };
+        assert!(matches!(item.kind, Kind::Data { value, writable: true } if value == expected));
+
+        let local = b.env.own(b.host, &mut audit, child, x).unwrap();
+        assert_eq!(
+            local.is_some(),
+            !exhausted && change == Change::DeletedLocal
+        );
+        if let Some(id) = local {
+            assert_eq!(b.env.get(id), Ok(Some(value)));
+            assert_eq!(b.env.binding_kind(id), Ok(BindingKind::EvalVar));
+        }
+        let property = b
+            .heap
+            .own(b.host, &mut audit, object, PropertyKey::String(x))
+            .unwrap();
+        assert_eq!(property.is_some(), !exhausted && change == Change::Property);
+        if let Some(p) = property {
+            assert!(p.configurable && p.enumerable);
+            assert!(
+                matches!(p.kind, Kind::Data { value: written, writable: true } if written == value)
+            );
+        }
+        (start, end)
+    };
+
+    for preset in [Policy::default(), Policy::permissive()] {
+        for change in [Change::Declarations, Change::Property, Change::DeletedLocal] {
+            let (start, end) = attempt(&preset, change, false);
+            assert!(end > start);
+            for limit in start..=end {
+                let mut limits = preset.clone();
+                limits.set(Resource::Fuel, Limit::Finite(limit));
+                let (spent, final_spent) = attempt(&limits, change, limit < end);
+                assert_eq!(spent, start);
+                assert!((spent..=limit).contains(&final_spent));
+                if limit == end {
+                    assert_eq!(final_spent, end);
+                }
+            }
+        }
+    }
+}
