@@ -8,6 +8,9 @@ use core::num::NonZeroU16;
 
 use jillclimb_snapshot_layout::LayoutError;
 
+// 0a8b205d9cce09ba1e4f197c7465f4b83d730692 on the Integrated history.
+const FIRST_MODULE_WRITER: u16 = 1605;
+
 /// Identifies the layout of every section, including changes made within a
 /// single realm version. A known origin does not imply every record migrates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +49,7 @@ impl SnapshotOrigin {
             (SnapshotAnchor::Realms, 1391..=1465)
             | (SnapshotAnchor::Threaded, 1326..=1377)
             | (SnapshotAnchor::Integrated, 1418..=1463) => SnapshotVersion::V12,
+            (SnapshotAnchor::Integrated, FIRST_MODULE_WRITER) => SnapshotVersion::V13,
             _ => return Err(MigrationError::UnknownWriter),
         };
         Ok(Self {
@@ -127,6 +131,19 @@ impl SnapshotRevision {
     pub const fn version(self) -> SnapshotVersion {
         self.version
     }
+
+    /// Identify the exact first writer of retained module jobs. Each
+    /// section must still decide whether its records can be migrated.
+    pub const fn is_module_history(self) -> bool {
+        matches!(
+            (self.anchor, self.version, self.ordinal.get()),
+            (
+                SnapshotAnchor::Integrated,
+                SnapshotVersion::V13,
+                FIRST_MODULE_WRITER
+            )
+        )
+    }
 }
 
 /// Each anchor ends one first-parent history after c6f0a69. Shared prefixes
@@ -141,7 +158,8 @@ pub enum SnapshotAnchor {
     Threaded,
     /// 609d80e910302d82d7c5e97ed00380bc870d59f1
     Stack,
-    /// Primary first-parent history through ef0f5bf2c9493a24518ba9c78a27fab34089ca6e.
+    /// Primary first-parent history through 0a8b205d9cce09ba1e4f197c7465f4b83d730692.
+    /// The earlier interval ends at ef0f5bf2c9493a24518ba9c78a27fab34089ca6e.
     /// Its prefix through 3ab8de89077e8d790056a0341a5f25b18ae000f1 ends at ordinal 1429.
     Integrated,
 }

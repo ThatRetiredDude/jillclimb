@@ -245,6 +245,7 @@ fn bounded_writer_domains() {
                 (SnapshotAnchor::Realms, 1391..=1465)
                 | (SnapshotAnchor::Threaded, 1326..=1377)
                 | (SnapshotAnchor::Integrated, 1418..=1463) => SnapshotVersion::V12,
+                (SnapshotAnchor::Integrated, 1605) => SnapshotVersion::V13,
                 _ => {
                     assert_eq!(origin, Err(SnapshotMigrationError::UnknownWriter));
                     continue;
@@ -255,6 +256,10 @@ fn bounded_writer_domains() {
             assert_eq!(revision.anchor(), anchor);
             assert_eq!(revision.ordinal(), ordinal);
             assert_eq!(revision.version(), version);
+            assert_eq!(
+                revision.is_module_history(),
+                anchor == SnapshotAnchor::Integrated && ordinal == 1605
+            );
             assert_eq!(origin.check_header(version.number()), Ok(()));
             for policy in [Policy::default(), Policy::permissive()] {
                 assert!(matches!(
@@ -287,6 +292,62 @@ fn relocated_writers_have_distinct_identities() {
                     expected: SnapshotVersion::V12
                 })
             );
+        }
+    }
+}
+
+/// A matching header and empty stores still require historical authorization.
+/// Only the current checkpoint may reopen its own empty image.
+#[test]
+fn first_module_writer_requires_section_approval() {
+    for writer in 250..=1325 {
+        let origin = SnapshotOrigin::historical(writer).unwrap();
+        assert!(!origin.key().unwrap().is_module_history());
+    }
+    let first = SnapshotOrigin::at(SnapshotAnchor::Integrated, 1605).unwrap();
+    assert_ne!(first, SnapshotOrigin::CURRENT);
+    for wrong in [0, 12, 14, u32::MAX] {
+        assert_eq!(
+            first.check_header(wrong),
+            Err(SnapshotMigrationError::HeaderMismatch {
+                expected: SnapshotVersion::V13
+            })
+        );
+    }
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut output = Output::new(encoding);
+            let current = Realm::new(&Local, &policy).snapshot(&mut output).unwrap();
+            assert!(current.origin().key().is_none());
+            assert_eq!(output.input().read().unwrap(), Some(Atom::U32(13)));
+            assert!(matches!(
+                Checkpoint::from_historical_parts(
+                    &Local,
+                    current.budget(),
+                    current.bytes(),
+                    first,
+                    WriterLayout::empty()
+                ),
+                Err(SnapshotError::Migration(
+                    SnapshotMigrationError::Incompatible {
+                        section: SnapshotSection::Realm,
+                        from: SnapshotVersion::V13
+                    }
+                ))
+            ));
+            let restored = run(std::pin::pin!(Realm::restore(
+                &Local,
+                &policy,
+                &current,
+                &mut output.input()
+            )))
+            .unwrap();
+            let mut next = Output::new(encoding);
+            assert_eq!(
+                restored.snapshot(&mut next).unwrap().origin(),
+                current.origin()
+            );
+            assert_eq!(next.bytes(), output.bytes());
         }
     }
 }
