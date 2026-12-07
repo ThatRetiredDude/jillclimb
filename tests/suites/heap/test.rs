@@ -480,6 +480,80 @@ fn proxy_revocation() {
     }
 }
 
+/// Live revocation requires two adjacent objects with matching roles and
+/// links. A failed check must leave both slots and unrelated proxies intact.
+#[test]
+fn revocation_checks_both_slots() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 5, 0)).unwrap();
+
+        // An adjacent index can name a slot that does not contain an object.
+        let symbol = heap.create_symbol(&host, &mut budget, None).unwrap();
+        let wrong = ObjectKind::ProxyRevoker(Some(ObjectId::new(symbol.index())));
+        let target = heap.create_object(&host, &mut budget, wrong, None).unwrap();
+        assert_eq!(
+            heap.revoke_proxy(&host, &mut budget, target),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(heap.kind(target).unwrap(), wrong);
+        assert_eq!(heap.symbol(symbol).unwrap(), None);
+
+        heap.set_kind(target, ObjectKind::Ordinary).unwrap();
+        let kind = ProxyKind::Object;
+        let active = ObjectKind::Proxy {
+            kind,
+            slots: Some(ProxySlots {
+                target,
+                handler: target,
+            }),
+        };
+        let revoked = ObjectKind::Proxy { kind, slots: None };
+        let other = heap
+            .create_object(&host, &mut budget, active, None)
+            .unwrap();
+        let proxy = heap
+            .create_object(&host, &mut budget, active, None)
+            .unwrap();
+        let linked = ObjectKind::ProxyRevoker(Some(proxy));
+        let revoker = heap
+            .create_object(&host, &mut budget, linked, None)
+            .unwrap();
+        for (first, second) in [
+            (active, ObjectKind::Ordinary),
+            (active, ObjectKind::ProxyRevoker(Some(other))),
+            (ObjectKind::Ordinary, linked),
+            (revoked, linked),
+        ] {
+            heap.set_kind(proxy, first).unwrap();
+            heap.set_kind(revoker, second).unwrap();
+            assert_eq!(
+                heap.revoke_proxy(&host, &mut budget, revoker),
+                Err(Fault::InvalidState)
+            );
+            assert_eq!(heap.kind(proxy).unwrap(), first);
+            assert_eq!(heap.kind(revoker).unwrap(), second);
+            assert_eq!(heap.kind(other).unwrap(), active);
+        }
+
+        heap.set_kind(proxy, active).unwrap();
+        heap.set_kind(revoker, linked).unwrap();
+        host.short_read.store(1, Relaxed);
+        assert_eq!(
+            heap.revoke_proxy(&host, &mut budget, revoker),
+            Err(Fault::Capacity)
+        );
+        assert_eq!(heap.kind(proxy).unwrap(), active);
+        assert_eq!(heap.kind(revoker).unwrap(), linked);
+        heap.revoke_proxy(&host, &mut budget, revoker).unwrap();
+        assert_eq!(heap.kind(proxy).unwrap(), revoked);
+        assert_eq!(heap.kind(revoker).unwrap(), ObjectKind::ProxyRevoker(None));
+        assert_eq!(heap.kind(other).unwrap(), active);
+    }
+}
+
 /// Proxy validation requires an external verifier. A cleared pair still
 /// requires both adjacent records, even when its two-way link is gone.
 #[test]
