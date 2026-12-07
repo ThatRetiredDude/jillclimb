@@ -1,0 +1,21 @@
+diff --git a/jillclimb/vm_step/lib.rs b/jillclimb/vm_step/lib.rs
+index 3ae1d3abffd600770397fb68cb111ba05c7dbf5d..8a2a863ea8b3cd87cc75a31d4124d82ed45f7e3d 100644
+--- a/jillclimb/vm_step/lib.rs
++++ b/jillclimb/vm_step/lib.rs
+@@ -102,3 +102,7 @@ impl<'a> Action<'a> {
+             }
+-            Instruction::RegExp {dst,pattern,flags} => Self::Heap(HeapAction::Literal(dst,Literal::RegExp(pattern,flags))),
++            Instruction::RegExp {
++                dst,
++                pattern,
++                flags,
++            } => Self::Heap(HeapAction::Literal(dst, Literal::RegExp(pattern, flags))),
+             Instruction::Template { dst, .. } => {
+@@ -506,3 +510,6 @@ impl Literal {
+             Self::RegExp(pattern, flags) => {
+-                let id = pin!(regexp_literal::create(host, budget, heap, program, pattern, flags)).await?;
++                let id = pin!(regexp_literal::create(
++                    host, budget, heap, program, pattern, flags
++                ))
++                .await?;
+                 Ok(Value::Object(id))
