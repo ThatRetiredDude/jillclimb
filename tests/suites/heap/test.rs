@@ -687,6 +687,47 @@ fn restored_links_and_growth() {
     }
 }
 
+/// Spare slots and UTF-16 units share one saved charge. Reject an
+/// oversized sum before either host request, even if each part fits.
+#[test]
+fn restore_checks_both_capacities() {
+    let host = Provider::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 2, size_of::<HeapSlot>())).unwrap();
+        let name = heap.intern(&host, &mut budget, &[0xd801, 0]).unwrap();
+        let (mut packet, checkpoint) = Packet::capture(&host, &budget, &heap);
+        drop(heap);
+        *host.slots.lock().unwrap() = Request::Refuse;
+        for index in [1, 2] {
+            let mut forged = packet.clone();
+            let Atom::U32(size) = &mut forged.0[index] else {
+                panic!("missing capacity");
+            };
+            *size += 1;
+            let (mut input, mut live) =
+                Decoder::new(&host, &mut forged, &checkpoint, &policy, 1).unwrap();
+            assert_eq!(
+                finish(Heap::read_snapshot(&host, &mut live, &mut input)).err(),
+                Some(SnapshotError::Record(SnapshotRecordError::Usage(
+                    Resource::MemoryBytes
+                )))
+            );
+            assert_eq!(live.used(Resource::MemoryBytes), 0);
+        }
+        *host.slots.lock().unwrap() = Request::Ready;
+        let (mut input, mut live) =
+            Decoder::new(&host, &mut packet, &checkpoint, &policy, 1).unwrap();
+        let restored = finish(Heap::read_snapshot(&host, &mut live, &mut input)).unwrap();
+        input.reconcile(&live).unwrap();
+        input.finish().unwrap();
+        assert_eq!(restored.string(name).unwrap(), [0xd801, 0]);
+        drop(restored);
+        assert_eq!(host.live.load(Relaxed), 0);
+    }
+}
+
 fn check_image(records: &[Record], units: &[u16], valid: bool) {
     let host = Provider::default();
     let policy = Policy::permissive();

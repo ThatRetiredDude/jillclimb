@@ -3063,22 +3063,12 @@ impl<H: HeapHost> Heap<H> {
     where
         R: Reader,
     {
-        let slots = offset(input.u32()?)?;
-        let units = offset(input.u32()?)?;
-        let slot_count = offset(input.u32()?)?;
-        let unit_count = offset(input.u32()?)?;
-        if slots > offset(jillclimb_string_unit::BASE)? || slot_count > slots || unit_count > units
-        {
-            return Err(SnapshotError::Invalid);
-        }
-        let minimum = unit_count
-            .checked_mul(2)
-            .and_then(|n| n.checked_add(slot_count))
-            .ok_or(SnapshotError::Invalid)?;
-        input.require_remaining(minimum)?;
-        let bytes = byte_size(slots, units)?;
-        input.require_memory(budget, bytes)?;
-        budget.growth::<u8, _>(0, bytes, usize::MAX)?;
+        let HeapHeader {
+            slots,
+            units,
+            slot_count,
+            unit_count,
+        } = HeapHeader::read(budget, input)?;
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
         let mut heap = Self::new();
         if slots != 0 {
@@ -3090,14 +3080,7 @@ impl<H: HeapHost> Heap<H> {
             let buffer =
                 pin!(memory.extend_storage(host, units, || host.string_units(units))).await?;
             heap.units = Storage::accepted(buffer, units);
-            for unit in heap
-                .units
-                .write()?
-                .get_mut(..unit_count)
-                .ok_or(Fault::Capacity)?
-            {
-                *unit = input.u16()?;
-            }
+            heap.read_units(input, unit_count)?;
         }
         if let Err(error) = heap.read_slots(
             host,
@@ -3118,6 +3101,25 @@ impl<H: HeapHost> Heap<H> {
         memory.check(host)?;
         memory.keep();
         Ok(heap)
+    }
+
+    fn read_units<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        count: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let units = self
+            .units
+            .write()?
+            .get_mut(..count)
+            .ok_or(Fault::Capacity)?;
+        for unit in units {
+            *unit = input.u16()?;
+        }
+        Ok(())
     }
 
     fn read_slots<R>(
@@ -6273,6 +6275,50 @@ impl Name<'_> {
             };
             id = parent;
         }
+    }
+}
+
+/// Checked snapshot capacities and live prefixes. Each acquired host view
+/// must still match its capacity throughout decoding.
+struct HeapHeader {
+    slots: usize,
+    units: usize,
+    slot_count: usize,
+    unit_count: usize,
+}
+
+impl HeapHeader {
+    fn read<H, R>(
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let mut counts = [0; 4];
+        for count in &mut counts {
+            *count = offset(input.u32()?)?;
+        }
+        let [slots, units, slot_count, unit_count] = counts;
+        if slots > offset(jillclimb_string_unit::BASE)? || slot_count > slots || unit_count > units
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        let minimum = unit_count
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(slot_count))
+            .ok_or(SnapshotError::Invalid)?;
+        input.require_remaining(minimum)?;
+        let bytes = byte_size(slots, units)?;
+        input.require_memory(budget, bytes)?;
+        budget.growth::<u8, _>(0, bytes, usize::MAX)?;
+        Ok(Self {
+            slots,
+            units,
+            slot_count,
+            unit_count,
+        })
     }
 }
 
