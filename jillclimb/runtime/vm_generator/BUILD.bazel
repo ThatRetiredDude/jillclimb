@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/runtime/functions",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
         "//jillclimb/runtime/suspension",

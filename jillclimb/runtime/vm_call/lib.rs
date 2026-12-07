@@ -286,8 +286,64 @@ pub enum Input {
 
 pub enum Generator {
     Park,
-    Resume(GeneratorMethod, Invocation, Value),
+    Resume(Invocation, Resumption),
     Finish(Result<Value, Value>),
+}
+
+/// The methods that send a value into a generator. Constructors use
+/// dynamic dispatch and never receive a resumption.
+enum Resumer {
+    Next,
+    Return,
+    Throw,
+}
+
+impl Resumer {
+    const fn builtin(builtin: Builtin) -> Option<Self> {
+        if let Builtin::Generator(method) = builtin {
+            match method {
+                GeneratorMethod::Next => Some(Self::Next),
+                GeneratorMethod::Return => Some(Self::Return),
+                GeneratorMethod::Throw => Some(Self::Throw),
+                GeneratorMethod::Constructor => None,
+            }
+        } else if let Builtin::AsyncFunction(method) = builtin {
+            match method {
+                AsyncFunctionMethod::Next => Some(Self::Next),
+                AsyncFunctionMethod::Return => Some(Self::Return),
+                AsyncFunctionMethod::Throw => Some(Self::Throw),
+                AsyncFunctionMethod::Constructor | AsyncFunctionMethod::GeneratorConstructor => {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    }
+
+    fn call<H>(
+        self,
+        stack: &mut Stack<'_, H, Activation>,
+        target: Invocation,
+        asynchronous: bool,
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: FrameHost<Activation>,
+    {
+        let view = stack.top()?;
+        let sent = view.arguments.first().copied().unwrap_or(Value::Undefined);
+        let request = match self {
+            Self::Next => Resumption::Next(sent),
+            Self::Return => Resumption::Return(sent),
+            Self::Throw => Resumption::Throw(sent),
+        };
+        if asynchronous {
+            // Keep the native frame to deliver the request's promise.
+            return Ok(Flow::Async(Async::Generator(Pull::Call(request))));
+        }
+        stack.pop()?;
+        Ok(Flow::Generator(Generator::Resume(target, request)))
+    }
 }
 
 pub enum Async {
@@ -1058,32 +1114,10 @@ where
         {
             return pin!(self.work(stack, Work::Begin(method), false)).await;
         }
-        if let ObjectKind::Builtin(Builtin::Generator(method)) = kind
-            && method != GeneratorMethod::Constructor
+        if let ObjectKind::Builtin(builtin) = kind
+            && let Some(method) = Resumer::builtin(builtin)
         {
-            let view = stack.top()?;
-            let sent = view.arguments.first().copied().unwrap_or(Value::Undefined);
-            stack.pop()?;
-            return Ok(Flow::Generator(Generator::Resume(method, target, sent)));
-        }
-        if let ObjectKind::Builtin(Builtin::AsyncFunction(method)) = kind {
-            let sent = stack
-                .top()?
-                .arguments
-                .first()
-                .copied()
-                .unwrap_or(Value::Undefined);
-            let completion = match method {
-                AsyncFunctionMethod::Next => Some(Resumption::Next(sent)),
-                AsyncFunctionMethod::Throw => Some(Resumption::Throw(sent)),
-                AsyncFunctionMethod::Return => Some(Resumption::Return(sent)),
-                AsyncFunctionMethod::Constructor | AsyncFunctionMethod::GeneratorConstructor => {
-                    None
-                }
-            };
-            if let Some(request) = completion {
-                return Ok(Flow::Async(Async::Generator(Pull::Call(request))));
-            }
+            return method.call(stack, target, matches!(builtin, Builtin::AsyncFunction(_)));
         }
         if let ObjectKind::Await { .. } = kind {
             return Self::resume_await(stack, target.callee);

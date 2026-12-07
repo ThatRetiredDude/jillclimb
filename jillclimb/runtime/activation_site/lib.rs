@@ -48,22 +48,34 @@ impl Site {
         }
     }
 
-    pub const fn sync_state(self) -> Option<GeneratorState> {
-        match self {
-            Self::Start {
-                asynchronous: false,
-            } => Some(GeneratorState::SuspendedStart),
-            Self::Yield {
-                asynchronous: false,
-                ..
-            } => Some(GeneratorState::SuspendedYield),
-            Self::Start { asynchronous: true }
-            | Self::Yield {
-                asynchronous: true, ..
-            }
-            | Self::Await { .. } => None,
+    /// Resolve a synchronous continuation only at the instruction matching
+    /// the owner's suspended state. Restore and live resumption use this rule.
+    pub const fn sync_resume(self, state: GeneratorState) -> Option<SyncResume> {
+        match (self, state) {
+            (
+                Self::Start {
+                    asynchronous: false,
+                },
+                GeneratorState::SuspendedStart,
+            ) => Some(SyncResume::Start),
+            (
+                Self::Yield {
+                    asynchronous: false,
+                    dst,
+                    returned,
+                    ..
+                },
+                GeneratorState::SuspendedYield,
+            ) => Some(SyncResume::Yield { dst, returned }),
+            _ => None,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SyncResume {
+    Start,
+    Yield { dst: Register, returned: Target },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

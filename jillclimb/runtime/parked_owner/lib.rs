@@ -165,7 +165,7 @@ impl Role {
             return Err(Fault::InvalidState);
         }
         if let ObjectKind::Generator(state) = kind
-            && here.sync_state() == Some(state)
+            && here.sync_resume(state).is_some()
         {
             return Ok(Self::Generator);
         }

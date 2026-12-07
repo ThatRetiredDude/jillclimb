@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_activation_site::{Site, YieldSource, site};
+use jillclimb_activation_site::{Site, SyncResume, YieldSource, site};
 use jillclimb_bytecode::{FunctionId, Instruction, Target};
 use jillclimb_cursor::Cursor;
-use jillclimb_heap::{Heap, ObjectKind};
+use jillclimb_heap::{GeneratorState, Heap, ObjectKind};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{CompileOptions, compile};
 use jillclimb_policy::{Budget, Fault, Policy};
@@ -70,7 +70,25 @@ fn retained_sites() {
             }
             let kind = seen.unwrap();
             observed[category(kind)] = true;
-            assert_eq!(kind.sync_state().is_none(), info.kind.is_async());
+            let start = kind.sync_resume(GeneratorState::SuspendedStart);
+            let yielded = kind.sync_resume(GeneratorState::SuspendedYield);
+            assert_eq!(kind.sync_resume(GeneratorState::Executing), None);
+            assert_eq!(kind.sync_resume(GeneratorState::Completed), None);
+            if info.kind.is_async() {
+                assert_eq!((start, yielded), (None, None));
+            } else {
+                match code.instruction(cursor.pc).unwrap() {
+                    Instruction::GeneratorStart => {
+                        assert_eq!((start, yielded), (Some(SyncResume::Start), None));
+                    }
+                    Instruction::Yield { dst, returned, .. }
+                    | Instruction::YieldResult { dst, returned, .. } => {
+                        assert_eq!(start, None);
+                        assert_eq!(yielded, Some(SyncResume::Yield { dst, returned }));
+                    }
+                    _ => panic!("unexpected synchronous site"),
+                }
+            }
             for invalid in [
                 Cursor {
                     callee: None,

@@ -3,13 +3,14 @@
 
 use core::pin::pin;
 
-use jillclimb_activation_site::{Site, YieldSource, site};
+use jillclimb_activation_site::{Site, SyncResume, YieldSource, site};
 use jillclimb_call::ErrorKind;
 use jillclimb_cursor::Cursor;
 use jillclimb_frames::Stack;
 use jillclimb_functions::Invocation;
 use jillclimb_heap::{AsyncGenerator, GeneratorState, Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::{GeneratorMethod, Intrinsic};
+use jillclimb_intrinsic::Intrinsic;
+use jillclimb_jobs::Resumption;
 use jillclimb_policy::Fault;
 use jillclimb_programs::{ProgramHost, Programs};
 use jillclimb_suspension::{SuspensionHost, Suspensions};
@@ -41,9 +42,7 @@ where
     ) -> Result<Flow, Fault<H::Error>> {
         match action {
             Generator::Park => pin!(self.park(stack)).await,
-            Generator::Resume(method, target, sent) => {
-                pin!(self.resume(stack, method, target, sent)).await
-            }
+            Generator::Resume(target, request) => pin!(self.resume(stack, target, request)).await,
             Generator::Finish(completion) => {
                 let Activation::Guest(cursor) = stack.pop()? else {
                     return Err(Fault::InvalidState);
@@ -188,9 +187,8 @@ where
     async fn resume(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        method: GeneratorMethod,
         target: Invocation,
-        sent: Value,
+        request: Resumption,
     ) -> Result<Flow, Fault<H::Error>> {
         let Value::Object(owner) = target.receiver else {
             return Ok(Flow::Error(ErrorKind::Type));
@@ -201,7 +199,7 @@ where
         if target.new_target.is_some() || state == GeneratorState::Executing {
             return Ok(Flow::Error(ErrorKind::Type));
         }
-        if state == GeneratorState::SuspendedStart && method != GeneratorMethod::Next {
+        if state == GeneratorState::SuspendedStart && !matches!(request, Resumption::Next(_)) {
             self.heap
                 .transition(self.host, stack.budget(), owner, |budget| {
                     self.suspensions.discard(self.host, budget, owner)?;
@@ -210,11 +208,10 @@ where
             state = GeneratorState::Completed;
         }
         if state == GeneratorState::Completed {
-            let value = match method {
-                GeneratorMethod::Next => Value::Undefined,
-                GeneratorMethod::Return => sent,
-                GeneratorMethod::Throw => return Ok(Flow::Complete(None, Err(sent))),
-                GeneratorMethod::Constructor => return Err(Fault::InvalidState),
+            let value = match request {
+                Resumption::Next(_) => Value::Undefined,
+                Resumption::Return(value) => value,
+                Resumption::Throw(reason) => return Ok(Flow::Complete(None, Err(reason))),
             };
             let result = pin!(jillclimb_iterator_result::result(
                 self.host,
@@ -237,31 +234,27 @@ where
         {
             return Err(Fault::InvalidState);
         }
-        let instruction = site(self.heap, self.programs, *cursor, view.registers.len())?;
-        if instruction.sync_state() != Some(state) {
-            return Err(Fault::InvalidState);
-        }
+        let here = site(self.heap, self.programs, *cursor, view.registers.len())?;
+        let continuation = here.sync_resume(state).ok_or(Fault::InvalidState)?;
         cursor.destination = target.destination;
         cursor.resumer = Some(self.heap.realm());
         self.heap.transition(self.host, view.budget, owner, |_| {
             Ok(ObjectKind::Generator(GeneratorState::Executing))
         })?;
-        match instruction {
-            Site::Start { .. } => {
-                cursor.advance()?;
-            }
-            Site::Yield { dst, returned, .. } => {
-                if method == GeneratorMethod::Throw {
-                    return Ok(Flow::Complete(None, Err(sent)));
-                }
+        match continuation {
+            SyncResume::Start => cursor.advance()?,
+            SyncResume::Yield { dst, returned } => {
+                let sent = match request {
+                    Resumption::Next(value) | Resumption::Return(value) => value,
+                    Resumption::Throw(reason) => return Ok(Flow::Complete(None, Err(reason))),
+                };
                 write(view.registers, dst, sent)?;
-                if method == GeneratorMethod::Return {
+                if matches!(request, Resumption::Return(_)) {
                     cursor.pc = returned;
                 } else {
                     cursor.advance()?;
                 }
             }
-            Site::Await { .. } => return Err(Fault::InvalidState),
         }
         Ok(Flow::Run)
     }
