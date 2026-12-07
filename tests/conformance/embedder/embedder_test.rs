@@ -1371,3 +1371,37 @@ fn fixtures_decline_suspended_agents() {
     assert_eq!(output.stdout, expected.as_bytes());
     assert!(output.stderr.is_empty());
 }
+
+/// A missing broadcast surfaces at join. Report the actual parent outcome
+/// while refusing credit, without exposing the thrown message or a stale grant.
+#[test]
+fn join_failure_retains_parent_completion() {
+    let mut bytes = Vec::new();
+    for end in ["", "throw new RangeError('private detail');"] {
+        let source = format!(
+            "$262.agent.start('$262.agent.receiveBroadcast(() => $262.agent.leaving())'); {end}"
+        );
+        bytes.extend(frame(
+            "script",
+            &[
+                &source,
+                "root.js",
+                "default",
+                "harness/atomicsHelper.js",
+                "",
+            ],
+        ));
+    }
+    bytes.extend(frame(
+        "script",
+        &["throw new TypeError();", "root.js", "default"],
+    ));
+    let output = send(&bytes);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"failure\nfailure\nthrow TypeError\n");
+    assert_eq!(
+        output.stderr,
+        b"request 1: agent never received broadcast after ok\n\
+          request 2: agent never received broadcast after throw RangeError\n"
+    );
+}

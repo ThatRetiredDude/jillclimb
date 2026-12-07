@@ -75,7 +75,7 @@ enum Reply {
     HarnessError,
     Unsupported,
     Terminal(Fault<TryReserveError>),
-    Agent(AgentError),
+    Agent(AgentError, Option<Completion>),
     NoCompletion,
     PendingModule,
     Withheld(Completion, PostError),
@@ -151,8 +151,9 @@ impl fmt::Display for Reply {
                 ))
                 | AgentError::Fault(Fault::Unsupported | Fault::MissingCapability(_))
                 | AgentError::InvalidSource,
+                _,
             ) => f.write_str("unsupported"),
-            Self::Agent(_)
+            Self::Agent(_, _)
             | Self::Terminal(_)
             | Self::NoCompletion
             | Self::PendingModule
@@ -376,7 +377,13 @@ fn run_cases(mut ordinal: u64, stride: u64) -> io::Result<()> {
         }
         match &reply {
             Reply::Terminal(error) => diagnostic(ordinal, error)?,
-            Reply::Agent(error) => diagnostic(ordinal, error)?,
+            Reply::Agent(error, None) => diagnostic(ordinal, error)?,
+            Reply::Agent(error, Some(completion)) => {
+                diagnostic(
+                    ordinal,
+                    format_args!("{error} after {}", completion.reply()),
+                )?;
+            }
             Reply::NoCompletion => diagnostic(ordinal, "missing async completion")?,
             Reply::PendingModule => diagnostic(ordinal, "missing module completion")?,
             Reply::Withheld(completion, post) => {
@@ -508,22 +515,25 @@ fn test262<'a, 'b, 'src>(
         modules,
         files,
     };
+    let mut parent = None;
     if let Some(grant) = grant {
         return match with_agents(
             policy,
             grant,
             std::time::Duration::from_secs(12),
-            |services, realm, global| evaluate(services, realm, global, policy, helpers, case),
+            |services, realm, global| {
+                evaluate(services, realm, global, policy, helpers, case, &mut parent)
+            },
         ) {
             Ok(reply) => reply,
-            Err(error) => Ok(Reply::Agent(error)),
+            Err(error) => Ok(Reply::Agent(error, parent)),
         };
     }
     let global = match run(services.install(realm)) {
         Ok(global) => global,
         Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
     };
-    evaluate(services, realm, global, policy, helpers, case)
+    evaluate(services, realm, global, policy, helpers, case, &mut parent)
 }
 
 fn evaluate<'a, 'b>(
@@ -533,6 +543,7 @@ fn evaluate<'a, 'b>(
     policy: &Policy,
     helpers: &mut Helpers,
     case: Prepared<'_>,
+    parent: &mut Option<Completion>,
 ) -> io::Result<Reply> {
     let Prepared {
         subject,
@@ -605,6 +616,11 @@ fn evaluate<'a, 'b>(
             Err(reply) => return Ok(reply),
         },
     };
+    // A worker fault can interrupt the drain or arrive during join.
+    // Remember only the phase and error class of an observed result.
+    if let Observation::Immediate(completion) = observation {
+        *parent = Some(completion);
+    }
     // A synchronous throw must not mask a queued, denied module request.
     let drained = match &mut requests {
         Some(modules) => modules.drain(),
