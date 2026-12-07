@@ -267,7 +267,9 @@ impl Reference {
         }?;
         let key = PropertyKey::String(name);
         let decision = pin!(self.prepare(host, budget, &mut batch, key)).await?;
-        budget.check(host)?;
+        if let Err(stop) = budget.poll(host) {
+            return Err(stop.fault());
+        }
         let step = match decision {
             Decision::Step(step) => step,
             Decision::Publish(step) => {
@@ -282,7 +284,9 @@ impl Reference {
                 // A configurable property already has a published, interned
                 // key. Release the scratch name before changing that property.
                 let own = batch.own(host, budget, object, key)?;
-                budget.check(host)?;
+                if let Err(stop) = budget.poll(host) {
+                    return Err(stop.fault());
+                }
                 let deleted = match own {
                     None => true,
                     Some(desc) if desc.configurable => {
@@ -327,12 +331,9 @@ impl Reference {
             let mut batch = heap.batch();
             let id = to_object_in(host, budget, &mut batch, self.receiver)?
                 .ok_or(Fault::InvalidState)?;
-            let deleted = batch.delete(host, budget, id, key)?;
-            return Ok(Decision::Step(assigned(
-                deleted,
-                Value::Boolean(deleted),
-                strict,
-            )));
+            return batch
+                .delete(host, budget, id, key)
+                .map(|deleted| Decision::Step(assigned(deleted, Value::Boolean(deleted), strict)));
         }
         if let Action::Define(value) = self.action {
             let Value::Object(id) = self.receiver else {

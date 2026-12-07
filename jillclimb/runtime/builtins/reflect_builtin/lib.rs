@@ -106,7 +106,9 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
-    budget.check(host)?;
+    if let Err(stop) = budget.poll(host) {
+        return Err(stop.fault());
+    }
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
@@ -137,21 +139,23 @@ where
         }
         ReflectMethod::GetPrototypeOf => {
             let ObjectKind::Proxy { slots, .. } = kind else {
-                let value = heap.prototype(target)?.map_or(Value::Null, Value::Object);
-                return Ok(Complete(Return(value)));
+                return heap
+                    .prototype(target)
+                    .map(|id| Complete(Return(id.map_or(Value::Null, Value::Object))));
             };
             Operation::Intercept(slots, Request::GetPrototypeOf)
         }
         ReflectMethod::IsExtensible => {
             let ObjectKind::Proxy { slots, .. } = kind else {
-                return Ok(Complete(Return(Value::Boolean(heap.extensible(target)?))));
+                return heap.extensible(target).map(boolean);
             };
             Operation::Intercept(slots, Request::IsExtensible)
         }
         ReflectMethod::PreventExtensions => {
             let ObjectKind::Proxy { slots, .. } = kind else {
-                heap.prevent_extensions(host, budget, target)?;
-                return Ok(Complete(Return(Value::Boolean(true))));
+                return heap
+                    .prevent_extensions(host, budget, target)
+                    .map(|()| boolean(true));
             };
             Operation::Intercept(slots, Request::PreventExtensions)
         }
@@ -164,8 +168,9 @@ where
                 return Ok(TYPE_ERROR);
             };
             let ObjectKind::Proxy { slots, .. } = kind else {
-                let success = heap.set_prototype(host, budget, target, prototype)?;
-                return Ok(Complete(Return(Value::Boolean(success))));
+                return heap
+                    .set_prototype(host, budget, target, prototype)
+                    .map(boolean);
             };
             Operation::Intercept(slots, Request::SetPrototypeOf(prototype))
         }
@@ -174,18 +179,19 @@ where
                 let Some(slots) = slots else {
                     return Ok(TYPE_ERROR);
                 };
-                let step = pin!(jillclimb_proxy_keys::begin(host, budget, heap, slots)).await?;
-                return Ok(step.map_resume(|next| Resume(Phase::Keys(next))));
+                return pin!(jillclimb_proxy_keys::begin(host, budget, heap, slots))
+                    .await
+                    .map(|step| step.map_resume(|next| Resume(Phase::Keys(next))));
             }
-            let result = pin!(own_properties(
+            return pin!(own_properties(
                 host,
                 budget,
                 heap,
                 Value::Object(target),
                 Properties::AllKeys,
             ))
-            .await?;
-            return Ok(Complete(result));
+            .await
+            .map(Complete);
         }
         ReflectMethod::Has => Operation::Key(Property::Chain(Chain::Has)),
         ReflectMethod::DeleteProperty => Operation::Key(Property::Own(Own::Delete)),
@@ -256,24 +262,24 @@ async fn advance<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+        return Err(stop.fault());
+    }
     let value = match result {
         Ok(value) => value,
         Err(value) => return Ok(Complete(Throw(value))),
     };
     match resume.0 {
         Phase::Keys(_) => Err(Fault::InvalidState),
-        Phase::Proxy(next) => {
-            let step = pin!(jillclimb_proxy_method::resume(
-                host,
-                budget,
-                heap,
-                next,
-                Ok(value)
-            ))
-            .await?;
-            Ok(step.map_resume(|next| Resume(Phase::Proxy(next))))
-        }
+        Phase::Proxy(next) => pin!(jillclimb_proxy_method::resume(
+            host,
+            budget,
+            heap,
+            next,
+            Ok(value)
+        ))
+        .await
+        .map(|step| step.map_resume(|next| Resume(Phase::Proxy(next)))),
         Phase::Describe(next) => {
             let step = pin!(jillclimb_proxy_descriptor::resume(
                 host,
@@ -286,7 +292,7 @@ where
             Ok(step.map_resume(|next| Resume(Phase::Describe(next))))
         }
         Phase::Apply | Phase::Return => Ok(Complete(Return(value))),
-        Phase::Setter => Ok(Complete(Return(Value::Boolean(true)))),
+        Phase::Setter => Ok(boolean(true)),
         Phase::Key {
             target,
             property,
@@ -384,33 +390,33 @@ where
             if own.is_some_and(|d| d.configurable) {
                 return Err(Fault::InvalidState);
             }
-            return Ok(Complete(Return(Value::Boolean(own.is_none()))));
+            return Ok(boolean(own.is_none()));
         }
         let Some(desc) = own else {
             return Ok(Complete(Return(Value::Undefined)));
         };
-        let descriptor = pin!(jillclimb_descriptor_value::publish(
+        return pin!(jillclimb_descriptor_value::publish(
             host,
             budget,
             heap,
             desc.into(),
             jillclimb_descriptor_value::Exposure::Guest
         ))
-        .await?;
-        return Ok(Complete(Return(Value::Object(descriptor))));
+        .await
+        .map(|id| Complete(Return(Value::Object(id))));
     }
     let key = pin!(name.retain(host, budget, heap)).await?;
+    let kind = heap.kind(target)?;
     match query {
         Own::Delete => {
-            if let ObjectKind::Proxy { slots, .. } = heap.kind(target)? {
+            if let ObjectKind::Proxy { slots, .. } = kind {
                 return pin!(intercept(host, budget, heap, slots, Request::Delete(key))).await;
             }
-            let success = heap.delete(host, budget, target, key)?;
-            Ok(Complete(Return(Value::Boolean(success))))
+            heap.delete(host, budget, target, key).map(boolean)
         }
         Own::Describe => {
-            if let ObjectKind::Proxy { slots, .. } = heap.kind(target)? {
-                let step = pin!(jillclimb_proxy_descriptor::begin(
+            if let ObjectKind::Proxy { slots, .. } = kind {
+                return pin!(jillclimb_proxy_descriptor::begin(
                     host,
                     budget,
                     heap,
@@ -418,14 +424,14 @@ where
                     key,
                     jillclimb_proxy_descriptor::Action::Get
                 ))
-                .await?;
-                return Ok(step.map_resume(|next| Resume(Phase::Describe(next))));
+                .await
+                .map(|step| step.map_resume(|next| Resume(Phase::Describe(next))));
             }
-            let result = pin!(jillclimb_descriptor_value::get_own(
+            pin!(jillclimb_descriptor_value::get_own(
                 host, budget, heap, target, key
             ))
-            .await?;
-            Ok(Complete(result))
+            .await
+            .map(Complete)
         }
     }
 }
@@ -468,7 +474,7 @@ where
         // A namespace rejects every [[Set]], including an absent inherited
         // key. [[HasProperty]] does not read an uninitialized export.
         Selection::Namespace(_) if matches!(chain, Chain::Set { .. }) => {
-            return Ok(Complete(Return(Value::Boolean(false))));
+            return Ok(boolean(false));
         }
         Selection::Namespace(PropertyRead::Uninitialized) => {
             return Ok(Complete(if matches!(chain, Chain::Has) {
@@ -502,7 +508,7 @@ where
         }
     };
     match chain {
-        Chain::Has => Ok(Complete(Return(Value::Boolean(own.is_some())))),
+        Chain::Has => Ok(boolean(own.is_some())),
         Chain::Get(receiver) => {
             let get = own.map_or(Get::Value(Value::Undefined), Get::from_descriptor);
             Ok(get.step(receiver, &Resume(Phase::Return)))
@@ -517,11 +523,11 @@ where
                         resume: Resume(Phase::Setter),
                     }
                 } else {
-                    Complete(Return(Value::Boolean(false)))
+                    boolean(false)
                 });
             }
             let Value::Object(object) = receiver else {
-                return Ok(Complete(Return(Value::Boolean(false))));
+                return Ok(boolean(false));
             };
             pin!(assign(host, budget, heap, object, name, value)).await
         }
@@ -557,7 +563,7 @@ where
                 Descriptor::data(value).into(),
             ))
             .await?;
-            return Ok(Complete(Return(Value::Boolean(success))));
+            return Ok(boolean(success));
         }
     };
     let set = jillclimb_access::prepare_descriptor(
@@ -570,7 +576,7 @@ where
         Value::Object(object),
     )?;
     let Set::Define { descriptor, .. } = set else {
-        return Ok(Complete(Return(Value::Boolean(false))));
+        return Ok(boolean(false));
     };
     let step = pin!(jillclimb_property_definition::partial(
         host, budget, heap, object, key, descriptor
@@ -612,4 +618,8 @@ where
         args: Source::ArrayLike(list),
         resume: Resume(Phase::Return),
     })
+}
+
+const fn boolean(value: bool) -> CallStep<Resume> {
+    Complete(Return(Value::Boolean(value)))
 }

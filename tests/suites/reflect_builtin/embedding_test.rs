@@ -53,6 +53,24 @@ fn property_effects() {
             "let o={}; !Reflect.setPrototypeOf(o, o) && Reflect.getPrototypeOf(o) === Object.prototype",
             "let o={ x: 9 }; Reflect.deleteProperty(o, 'x') && !Reflect.has(o, 'x')",
             "Reflect.getOwnPropertyDescriptor([9], '0').value === 9",
+            // String indices resist deletion. Both Reflect operations
+            // must recheck revocation after converting the property key.
+            "let text = new String('a'), trace = '';
+             function remove(s) { 'use strict'; return delete s[0n] }
+             try { remove('a') } catch (e) { if (e instanceof TypeError) trace += 'd' }
+             for (const op of [Reflect.deleteProperty, Reflect.getOwnPropertyDescriptor]) {
+                 const p = Proxy.revocable(text, {});
+                 const key = { [Symbol.toPrimitive](hint) {
+                     if (hint !== 'string') throw 1;
+                     trace += 'k';
+                     p.revoke();
+                     return 892774;
+                 } };
+                 try { op(p.proxy, key) } catch (e) { if (e instanceof TypeError) trace += 'r' }
+             }
+             trace === 'dkrkr' && !Reflect.deleteProperty(text, 0n) &&
+                 Reflect.getOwnPropertyDescriptor(text, 0n).value === 'a' &&
+                 delete ('a')[9007199254740993n]",
             "let id=9007199254740993n; let o={};
              BigInt.prototype.toString=function(){throw 7};
              let k={toString(){return id}};
