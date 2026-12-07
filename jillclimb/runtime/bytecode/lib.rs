@@ -9,7 +9,7 @@ use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_image_snapshot::{Claim, Framing, Header};
-use jillclimb_patches::{PendingWrites, Site};
+use jillclimb_patches::{PendingWrites, RecordWrites, Site};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_records::Encoding;
 use jillclimb_sections::Image;
@@ -548,18 +548,6 @@ impl<H: CodeHost> Builder<H> {
         self.write_unit(unit).map_err(Fault::widen)
     }
 
-    fn write_unit(&mut self, unit: u16) -> Result<(), Fault<Infallible>> {
-        let range = self.image.text(Text {
-            start: self.units,
-            len: 1,
-        });
-        let out = self.slot(range.ok_or(Fault::Bytecode(BytecodeError::Layout))?)?;
-        *out.first_chunk_mut()
-            .ok_or(Fault::Bytecode(BytecodeError::Layout))? = unit.to_le_bytes();
-        self.units = self.units.checked_add(1).ok_or(Fault::Overflow)?;
-        Ok(())
-    }
-
     /// Emit a magnitude directly into its planned reservation. Initialize the
     /// whole span so padding exported in the pool never exposes stale bytes.
     pub fn limbs(
@@ -569,6 +557,16 @@ impl<H: CodeHost> Builder<H> {
         capacity: u32,
         write: impl FnOnce(&mut [u8], &mut Budget) -> Result<usize, Fault<H::Error>>,
     ) -> Result<Limbs, Fault<H::Error>> {
+        self.write_limbs(host, budget, capacity, write)
+    }
+
+    /// The accounting and initialization steps cannot return a host error.
+    fn limb_storage(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        capacity: u32,
+    ) -> Result<(u32, &mut [u8]), Fault<Infallible>> {
         let start = self.units;
         let units = capacity.checked_mul(2).ok_or(Fault::Overflow)?;
         let end = start.checked_add(units).ok_or(Fault::Overflow)?;
@@ -576,53 +574,31 @@ impl<H: CodeHost> Builder<H> {
             .image
             .text(Text { start, len: units })
             .ok_or(Fault::Bytecode(BytecodeError::Layout))?;
-        budget.charge(
-            host,
-            Resource::CompileWork,
-            usize::try_from(capacity).map_err(|_| Fault::Overflow)?,
-        )?;
-        let bytes = match self.slot(slot) {
-            Ok(bytes) => bytes,
-            Err(error) => return Err(error.widen()),
-        };
+        budget
+            .spend(
+                host,
+                Resource::CompileWork,
+                usize::try_from(capacity).map_err(|_| Fault::Overflow)?,
+            )
+            .map_err(Stop::fault)?;
+        let bytes = self.slot(slot)?;
         for chunk in bytes.chunks_mut(1024) {
-            budget.check(host)?;
+            budget.poll(host).map_err(Stop::fault)?;
             chunk.fill(0);
         }
-        let len = u32::try_from(write(bytes, budget)?).map_err(|_| Fault::Overflow)?;
-        budget.check(host)?;
-        if len > capacity {
-            return Err(Fault::Bytecode(BytecodeError::Constant));
-        }
-        self.units = end;
-        Ok(Limbs { start, len })
+        Ok((end, bytes))
     }
 
     pub fn constant(&mut self, value: Constant) -> Result<ConstantId, Fault<H::Error>> {
-        let id = ConstantId(self.constants);
-        self.constants = match self.store(self.image.constant(id), id.0, value) {
-            Ok(next) => next,
-            Err(error) => return Err(error.widen()),
-        };
-        Ok(id)
+        self.write_constant(value).map_err(Fault::widen)
     }
 
     pub fn module_entry(&mut self, value: ModuleEntry) -> Result<ModuleEntryId, Fault<H::Error>> {
-        let id = ModuleEntryId(self.module_entries);
-        self.module_entries = match self.store(self.image.module_entry(id), id.0, value) {
-            Ok(next) => next,
-            Err(error) => return Err(error.widen()),
-        };
-        Ok(id)
+        self.write_module_entry(value).map_err(Fault::widen)
     }
 
     pub fn function(&mut self, value: Function) -> Result<FunctionId, Fault<H::Error>> {
-        let id = FunctionId(self.functions);
-        self.functions = match self.store(self.image.function(id), id.0, value) {
-            Ok(next) => next,
-            Err(error) => return Err(error.widen()),
-        };
-        Ok(id)
+        self.write_function(value).map_err(Fault::widen)
     }
 
     pub const fn current(&self) -> Target {
@@ -631,12 +607,6 @@ impl<H: CodeHost> Builder<H> {
 
     pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::Error>> {
         self.write_instruction(instruction).map_err(Fault::widen)
-    }
-
-    fn write_instruction(&mut self, instruction: Instruction) -> Result<Target, Fault<Infallible>> {
-        let target = self.current();
-        self.instructions = self.store(self.image.instruction(target), target.0, instruction)?;
-        Ok(target)
     }
 
     /// Open an exclusive, synchronous scope for forward instructions.
@@ -719,6 +689,74 @@ impl<H: CodeHost> Builder<H> {
             options: self.options,
             highest_handler_end,
         })
+    }
+}
+
+impl<H: CodeHost> RecordWrites for Builder<H> {
+    type Host = H;
+
+    fn write_unit(&mut self, unit: u16) -> Result<(), Fault<Infallible>> {
+        let range = self.image.text(Text {
+            start: self.units,
+            len: 1,
+        });
+        let out = self.slot(range.ok_or(Fault::Bytecode(BytecodeError::Layout))?)?;
+        *out.first_chunk_mut()
+            .ok_or(Fault::Bytecode(BytecodeError::Layout))? = unit.to_le_bytes();
+        self.units = self.units.checked_add(1).ok_or(Fault::Overflow)?;
+        Ok(())
+    }
+
+    fn write_limbs<E>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        capacity: u32,
+        write: impl FnOnce(&mut [u8], &mut Budget) -> Result<usize, Fault<E>>,
+    ) -> Result<Limbs, Fault<E>> {
+        let start = self.units;
+        let (end, bytes) = match self.limb_storage(host, budget, capacity) {
+            Ok(storage) => storage,
+            Err(error) => return Err(error.widen()),
+        };
+        let Ok(len) = u32::try_from(write(bytes, budget)?) else {
+            return Err(Fault::Overflow);
+        };
+        if let Err(stop) = budget.poll(host) {
+            return Err(stop.fault());
+        }
+        if len > capacity {
+            return Err(Fault::Bytecode(BytecodeError::Constant));
+        }
+        self.units = end;
+        Ok(Limbs { start, len })
+    }
+
+    fn write_constant(&mut self, value: Constant) -> Result<ConstantId, Fault<Infallible>> {
+        let id = ConstantId(self.constants);
+        self.constants = self.store(self.image.constant(id), id.0, value)?;
+        Ok(id)
+    }
+
+    fn write_module_entry(
+        &mut self,
+        value: ModuleEntry,
+    ) -> Result<ModuleEntryId, Fault<Infallible>> {
+        let id = ModuleEntryId(self.module_entries);
+        self.module_entries = self.store(self.image.module_entry(id), id.0, value)?;
+        Ok(id)
+    }
+
+    fn write_function(&mut self, value: Function) -> Result<FunctionId, Fault<Infallible>> {
+        let id = FunctionId(self.functions);
+        self.functions = self.store(self.image.function(id), id.0, value)?;
+        Ok(id)
+    }
+
+    fn write_instruction(&mut self, instruction: Instruction) -> Result<Target, Fault<Infallible>> {
+        let target = self.current();
+        self.instructions = self.store(self.image.instruction(target), target.0, instruction)?;
+        Ok(target)
     }
 }
 

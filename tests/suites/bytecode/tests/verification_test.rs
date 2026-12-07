@@ -1157,3 +1157,114 @@ fn changed_image_extent() {
         }
     }
 }
+
+/// A failed limb callback must keep its original cause and leave the cursor
+/// unchanged. Retrying scrubs partial output, including the next chunk.
+#[test]
+fn limb_callback_failure_and_retry() {
+    const CAPACITY: u32 = 257;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        {
+            let (mut code, mut memory) = ready(Builder::with_text(
+                &host,
+                &mut budget,
+                "4294967303n",
+                CompileOptions::default(),
+                layout(1, 1, 2),
+                1 + 2 * CAPACITY,
+            ))
+            .unwrap();
+            code.unit(0xd800).unwrap();
+            let refusal = code
+                .limbs(&host, &mut memory, CAPACITY, |bytes, _| {
+                    bytes.fill(0xab);
+                    Err(Fault::Host(io::ErrorKind::PermissionDenied.into()))
+                })
+                .unwrap_err();
+            assert!(matches!(refusal, Fault::Host(_)));
+            let cause = refusal
+                .source()
+                .unwrap()
+                .downcast_ref::<io::Error>()
+                .unwrap();
+            assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
+
+            let too_long = code.limbs(&host, &mut memory, CAPACITY, |bytes, _| {
+                assert!(bytes.iter().all(|&byte| byte == 0));
+                bytes.fill(0xff);
+                Ok(bytes.len() / 4 + 1)
+            });
+            assert!(matches!(
+                too_long,
+                Err(Fault::Bytecode(BytecodeError::Constant))
+            ));
+
+            let limbs = code
+                .limbs(&host, &mut memory, CAPACITY, |bytes, _| {
+                    bytes[..8].copy_from_slice(&0x1_0000_0007_u64.to_le_bytes());
+                    Ok(2)
+                })
+                .unwrap();
+            assert_eq!(limbs.start, 1);
+            assert_eq!(
+                memory.used(Resource::CompileWork),
+                3 * usize::try_from(CAPACITY).unwrap()
+            );
+            let constant = code.constant(Constant::BigInt(limbs)).unwrap();
+            code.emit(Instruction::LoadConstant {
+                dst: Register(0),
+                constant,
+            })
+            .unwrap();
+            code.emit(RETURN).unwrap();
+            let program = ready(code.finish(&host, &mut memory)).unwrap();
+            assert!(program.limbs(limbs).unwrap().eq([7, 1]));
+            let mut pool = program
+                .text(Text {
+                    start: 0,
+                    len: 1 + 2 * CAPACITY,
+                })
+                .unwrap();
+            assert_eq!(pool.next(), Some(0xd800));
+            assert!(pool.skip(4).all(|unit| unit == 0));
+        }
+        host.assert_released(&budget);
+    }
+}
+
+/// Cancellation at the last limb write wins over a representable excess
+/// length and stays terminal even after the host clears its signal.
+#[test]
+fn cancellation_before_limb_commit() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        {
+            let (mut code, mut memory) = ready(Builder::with_text(
+                &host,
+                &mut budget,
+                "",
+                CompileOptions::default(),
+                TINY,
+                2,
+            ))
+            .unwrap();
+            code.emit(RETURN).unwrap();
+            let result = code.limbs(&host, &mut memory, 1, |bytes, _| {
+                bytes.fill(0xff);
+                host.cancelled.store(true, Relaxed);
+                Ok(2)
+            });
+            assert!(matches!(result, Err(Fault::Cancelled)));
+            host.cancelled.store(false, Relaxed);
+            assert!(matches!(
+                ready(code.finish(&host, &mut memory)),
+                Err(Fault::Cancelled)
+            ));
+        }
+        assert_eq!(budget.used(Resource::CompileWork), 1);
+        host.assert_released(&budget);
+    }
+}

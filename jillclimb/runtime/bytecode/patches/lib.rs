@@ -1,9 +1,36 @@
-//! Pending instructions for the bytecode writer and synchronous lowering pass.
+//! Checked writes shared by the bytecode builder and synchronous lowering passes.
 #![no_std]
 
+use core::convert::Infallible;
 use core::num::NonZeroU32;
 
-use jillclimb_records::{Condition, Instruction, Register, Target};
+use jillclimb_policy::{Budget, Fault};
+use jillclimb_records::{
+    Condition, Constant, ConstantId, Function, FunctionId, Instruction, Limbs, ModuleEntry,
+    ModuleEntryId, Register, Target,
+};
+
+/// Writing a record into reserved storage can reject the current view or
+/// encoding. Only a caller-supplied limb writer can return a host error.
+pub trait RecordWrites {
+    type Host;
+
+    fn write_unit(&mut self, unit: u16) -> Result<(), Fault<Infallible>>;
+    fn write_limbs<E>(
+        &mut self,
+        host: &Self::Host,
+        budget: &mut Budget,
+        capacity: u32,
+        write: impl FnOnce(&mut [u8], &mut Budget) -> Result<usize, Fault<E>>,
+    ) -> Result<Limbs, Fault<E>>;
+    fn write_constant(&mut self, value: Constant) -> Result<ConstantId, Fault<Infallible>>;
+    fn write_module_entry(
+        &mut self,
+        value: ModuleEntry,
+    ) -> Result<ModuleEntryId, Fault<Infallible>>;
+    fn write_function(&mut self, value: Function) -> Result<FunctionId, Fault<Infallible>>;
+    fn write_instruction(&mut self, instruction: Instruction) -> Result<Target, Fault<Infallible>>;
+}
 
 /// Internal to the compiler. Its private scratch frames carry sites within
 /// one synchronous pass. Public patches are scoped to the issuing writer.

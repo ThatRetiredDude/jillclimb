@@ -7,5 +7,8 @@ interpreter_library(
         "//jillclimb/compiler/lower_core:__pkg__",
         "//jillclimb/runtime/bytecode:__pkg__",
     ],
-    deps = ["//jillclimb/runtime/bytecode/records"],
+    deps = [
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/policy",
+    ],
 )
