@@ -2,9 +2,12 @@
 //! getter, next method and callback on the metered guest frame stack.
 #![no_std]
 
+use core::pin::pin;
+
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::IteratorMethod;
+use jillclimb_iterator_argument::{Callback, Role};
 use jillclimb_iterator_record::{Progress, Record};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -217,10 +220,10 @@ where
 
 /// Validate the callback or skip count before reading next. A failed
 /// argument check closes even an iterator whose next is missing.
-pub fn begin<H>(
+pub async fn begin<H>(
     host: &H,
     budget: &mut Budget,
-    heap: &Heap<H>,
+    heap: &mut Heap<H>,
     method: IteratorMethod,
     call: Call<'_>,
 ) -> Result<Step, Fault<H::Error>>
@@ -231,30 +234,41 @@ where
     let Value::Object(iterator) = call.receiver else {
         return Ok(Step::Complete(TYPE_ERROR));
     };
-    let mut cx = Context { host, budget, heap };
     let op = if method == IteratorMethod::Includes {
-        match Operation::includes(call) {
-            Ok(op) => op,
-            Err(error) => return cx.close(iterator, BuiltinStep::Error(error)),
-        }
-    } else if let Value::Object(callback) = call.arg(0)
-        && heap.kind(callback)?.is_callable()
-    {
-        if method == IteratorMethod::Every {
-            Operation::Every(callback)
-        } else if method == IteratorMethod::Some {
-            Operation::Some(callback)
-        } else if method == IteratorMethod::Find {
-            Operation::Find(callback)
+        Operation::includes(call).map_err(BuiltinStep::Error)
+    } else {
+        let role = if matches!(
+            method,
+            IteratorMethod::Every | IteratorMethod::Some | IteratorMethod::Find
+        ) {
+            Role::Predicate
         } else if method == IteratorMethod::ForEach {
-            Operation::ForEach(callback)
+            Role::Procedure
         } else if method == IteratorMethod::Reduce {
-            Operation::Reduce(callback, call.args.get(1).copied())
+            Role::Reducer
         } else {
             return Err(Fault::InvalidState);
+        };
+        let argument = pin!(role.read(host, budget, heap, call.arg(0))).await?;
+        match argument {
+            Callback::Rejected(error) => Err(BuiltinStep::Throw(Value::Object(error))),
+            Callback::Callable(callback) => Ok(if method == IteratorMethod::Every {
+                Operation::Every(callback)
+            } else if method == IteratorMethod::Some {
+                Operation::Some(callback)
+            } else if method == IteratorMethod::Find {
+                Operation::Find(callback)
+            } else if method == IteratorMethod::ForEach {
+                Operation::ForEach(callback)
+            } else {
+                Operation::Reduce(callback, call.args.get(1).copied())
+            }),
         }
-    } else {
-        return cx.close(iterator, TYPE_ERROR);
+    };
+    let mut cx = Context { host, budget, heap };
+    let op = match op {
+        Ok(op) => op,
+        Err(error) => return cx.close(iterator, error),
     };
     let first = Record::direct(host, cx.budget, heap, iterator)?;
     cx.opened(op, first)

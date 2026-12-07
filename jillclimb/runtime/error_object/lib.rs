@@ -31,7 +31,15 @@ impl Details {
     where
         H: HeapHost,
     {
-        pin!(self.publish(host, budget, heap, prototype, message, None)).await
+        pin!(self.publish(
+            host,
+            budget,
+            heap,
+            prototype,
+            message.map(Message::Guest),
+            None
+        ))
+        .await
     }
 
     async fn publish<H>(
@@ -40,7 +48,7 @@ impl Details {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         prototype: ObjectId,
-        message: Option<Value>,
+        message: Option<Message<Value>>,
         errors: Option<&[Value]>,
     ) -> Result<ObjectId, Fault<H::Error>>
     where
@@ -51,18 +59,27 @@ impl Details {
         let mut slots = 1usize;
         let mut units = 0usize;
         let mut text = None;
-        if let Some(value) = message {
-            heap.check_value(value)?;
-            let spelling = Text::new(value)?.ok_or(Fault::InvalidState)?;
+        if let Some(message) = message {
+            let (prepared, length) = match message {
+                Message::Guest(value) => {
+                    heap.check_value(value)?;
+                    let spelling = Text::new(value)?.ok_or(Fault::InvalidState)?;
+                    let length = if matches!(value, Value::String(_)) {
+                        None
+                    } else {
+                        Some(spelling.units(heap.strings()?)?.len())
+                    };
+                    (Message::Guest(spelling), length)
+                }
+                Message::Diagnostic(detail) => (Message::Diagnostic(detail), Some(detail.len())),
+            };
             slots = 3;
             units = "message".len();
-            if !matches!(value, Value::String(_)) {
+            if let Some(length) = length {
                 slots = 4;
-                units = units
-                    .checked_add(spelling.units(heap.strings()?)?.len())
-                    .ok_or(Fault::Overflow)?;
+                units = units.checked_add(length).ok_or(Fault::Overflow)?;
             }
-            text = Some(spelling);
+            text = Some(prepared);
         }
         let fields = match self {
             Self::Cause(cause) => [cause.map(|value| ("cause", value)), None],
@@ -95,7 +112,10 @@ impl Details {
         let mut batch = heap.batch();
         let object = batch.create_object(host, budget, ObjectKind::Error, Some(prototype))?;
         if let Some(text) = text {
-            let message = text.intern(host, budget, &mut batch)?;
+            let message = match text {
+                Message::Guest(text) => text.intern(host, budget, &mut batch)?,
+                Message::Diagnostic(detail) => batch.intern_str(host, budget, detail)?,
+            };
             define(
                 host,
                 budget,
@@ -159,11 +179,40 @@ impl Aggregate {
             budget,
             heap,
             self.prototype,
-            self.message,
+            self.message.map(Message::Guest),
             Some(errors)
         ))
         .await
     }
+}
+
+enum Message<T> {
+    Guest(T),
+    Diagnostic(&'static str),
+}
+
+/// Create a fresh intrinsic `TypeError` without coercing rejected guest values.
+/// Its fixed diagnostic and own property are committed with the error object.
+pub async fn type_error<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    detail: &'static str,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.check(host)?;
+    let prototype = heap.intrinsic(Intrinsic::TypeErrorPrototype)?;
+    pin!(Details::Cause(None).publish(
+        host,
+        budget,
+        heap,
+        prototype,
+        Some(Message::Diagnostic(detail)),
+        None
+    ))
+    .await
 }
 
 /// Disposal may combine two throws even if guest code replaced the

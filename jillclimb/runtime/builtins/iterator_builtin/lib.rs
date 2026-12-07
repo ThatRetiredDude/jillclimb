@@ -68,8 +68,16 @@ where
             | IteratorMethod::Reduce
             | IteratorMethod::Includes
     ) {
-        let step = jillclimb_iterator_visit::begin(host, budget, heap, method, call)?;
-        return Ok(step.map_resume(|r| Resume(Next::Visit(r))));
+        let mut step = Err(Fault::InvalidState);
+        pin!(jillclimb_call::wrap(
+            pin!(jillclimb_iterator_visit::begin(
+                host, budget, heap, method, call
+            )),
+            |r| Resume(Next::Visit(r)),
+            &mut step
+        ))
+        .await;
+        return step;
     }
     if matches!(
         method,

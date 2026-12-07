@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_bootstrap::initialize;
-use jillclimb_error_object::{Aggregate, Details, suppressed};
+use jillclimb_error_object::{Aggregate, Details, suppressed, type_error};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
@@ -123,7 +123,7 @@ fn invalid_cause() {
     assert_eq!(heap.slot_count().unwrap(), before);
 }
 
-fn aggregate_setup(policy: &Policy) -> (Heap<Local>, Budget, ObjectId) {
+fn with_root(policy: &Policy, root: Intrinsic) -> (Heap<Local>, Budget, ObjectId) {
     let mut budget = Budget::new(policy);
     let mut heap = Heap::new();
     let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 20;
@@ -132,8 +132,7 @@ fn aggregate_setup(policy: &Policy) -> (Heap<Local>, Budget, ObjectId) {
     let proto = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
         .unwrap();
-    heap.install_intrinsic(Intrinsic::ArrayPrototype, proto)
-        .unwrap();
+    heap.install_intrinsic(root, proto).unwrap();
     (heap, budget, proto)
 }
 
@@ -142,7 +141,7 @@ fn aggregate_setup(policy: &Policy) -> (Heap<Local>, Budget, ObjectId) {
 #[test]
 fn aggregate_boundaries() {
     let mut policy = Policy::permissive();
-    let (mut heap, mut budget, proto) = aggregate_setup(&policy);
+    let (mut heap, mut budget, proto) = with_root(&policy, Intrinsic::ArrayPrototype);
     let value = Value::Object(proto);
     let fields = Aggregate::new(proto, Some(Value::Number(5.0)), Some(value));
     let items = [value, value, Value::Undefined];
@@ -184,13 +183,48 @@ fn aggregate_boundaries() {
     assert_eq!(heap.slot_count().unwrap(), next);
     for fuel in start..=end {
         policy.set(Resource::Fuel, Limit::Finite(fuel));
-        let (mut heap, mut budget, _) = aggregate_setup(&policy);
+        let (mut heap, mut budget, _) = with_root(&policy, Intrinsic::ArrayPrototype);
         let result = ready(fields.create(&Local, &mut budget, &mut heap, &items));
         if fuel == end {
             assert!(result.is_ok());
         } else {
             assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
             assert_eq!(heap.slot_count().unwrap(), before);
+        }
+    }
+}
+
+/// A diagnostic and its descriptor are published with the original intrinsic
+/// error. Fuel exhaustion at any earlier step leaves no new handle or text.
+#[test]
+fn diagnostic_boundaries() {
+    let detail = "invalid mapper";
+    let mut policy = Policy::permissive();
+    let root = Intrinsic::TypeErrorPrototype;
+    let (mut heap, mut budget, proto) = with_root(&policy, root);
+    let before = heap.slot_count().unwrap();
+    let start = budget.used(Resource::Fuel);
+    let id = ready(type_error(&Local, &mut budget, &mut heap, detail)).unwrap();
+    let end = budget.used(Resource::Fuel);
+    assert!(end > start);
+    assert_eq!(heap.kind(id).unwrap(), ObjectKind::Error);
+    assert_eq!(heap.prototype(id).unwrap(), Some(proto));
+    let Some(Value::String(text)) = field(&heap, &mut budget, id, "message") else {
+        panic!("missing diagnostic");
+    };
+    let units: Vec<_> = detail.encode_utf16().collect();
+    assert_eq!(heap.string(text).unwrap(), units);
+    for fuel in start..=end {
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let (mut heap, mut budget, _) = with_root(&policy, root);
+        let result = ready(type_error(&Local, &mut budget, &mut heap, detail));
+        if fuel == end {
+            assert_eq!(result.unwrap(), id);
+        } else {
+            assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+            assert_eq!(heap.slot_count().unwrap(), before);
+            let mut inspect = Budget::new(&Policy::permissive());
+            assert!(heap.find(&Local, &mut inspect, &units).unwrap().is_none());
         }
     }
 }

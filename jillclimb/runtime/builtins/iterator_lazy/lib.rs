@@ -7,6 +7,7 @@ use core::pin::pin;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, IteratorMethod};
+use jillclimb_iterator_argument::{Callback, Role};
 use jillclimb_iterator_record::{Progress, Protocol, Record};
 use jillclimb_iterator_result::Resumption;
 use jillclimb_iterator_state::{Cursor, Operation, State};
@@ -463,21 +464,30 @@ where
         ))
         .await?;
         cx.limit(iterator, op, step)?
-    } else if let Value::Object(callback) = call.arg(0)
-        && cx.heap.kind(callback)?.is_callable()
-    {
-        let op = if method == IteratorMethod::Map {
-            Operation::Map(callback)
-        } else if method == IteratorMethod::Filter {
-            Operation::Filter(callback)
-        } else if method == IteratorMethod::FlatMap {
-            Operation::FlatMap(callback)
+    } else {
+        let role = if method == IteratorMethod::Filter {
+            Role::Predicate
+        } else if matches!(method, IteratorMethod::Map | IteratorMethod::FlatMap) {
+            Role::Mapper
         } else {
             return Err(Fault::InvalidState);
         };
-        cx.open(iterator, op, 0.0)?
-    } else {
-        cx.invalid(iterator, TYPE_ERROR)?
+        let argument = pin!(role.read(host, cx.budget, cx.heap, call.arg(0))).await?;
+        match argument {
+            Callback::Rejected(error) => {
+                cx.invalid(iterator, BuiltinStep::Throw(Value::Object(error)))?
+            }
+            Callback::Callable(callback) => {
+                let op = if method == IteratorMethod::Map {
+                    Operation::Map(callback)
+                } else if method == IteratorMethod::Filter {
+                    Operation::Filter(callback)
+                } else {
+                    Operation::FlatMap(callback)
+                };
+                cx.open(iterator, op, 0.0)?
+            }
+        }
     };
     pin!(cx.finish(work)).await
 }
