@@ -295,135 +295,177 @@ impl Record {
         H: Host,
         R: Reader,
     {
-        match input.u8()? {
-            12 => Ok(Self::ClassField(ClassField {
-                class: ObjectId::new(input.u32()?),
-                key: read_key(input)?,
-                initializer: ObjectId::new(input.u32()?),
-            })),
-            13 => {
-                let item = if input.flag()? {
-                    Some((input.u32()?, input.value()?))
-                } else {
-                    None
-                };
-                Ok(Self::Argument(item))
-            }
-            10 => Ok(Self::ForIn(read_index(input)?.map(ObjectId::new))),
-            9 => Ok(Self::ForInKey {
-                owner: input.u32()?,
-                name: StringId::new(input.u32()?),
-                role: match input.u8()? {
-                    0 => KeyRole::Consumed,
-                    1 => KeyRole::Pending,
-                    2 => KeyRole::Visited,
-                    _ => return Err(SnapshotError::Invalid),
-                },
-            }),
-            90 => Ok(Self::Realm(
-                NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
-            )),
-            16 => {
-                input
-                    .origin()
-                    .require_since(Section::Heap, SnapshotVersion::V13)?;
-                let owner = input.u32()?;
-                let value = if input.flag()? {
-                    Some(input.value()?)
-                } else {
-                    None
-                };
-                Ok(Self::Export { owner, value })
-            }
-            17 => {
-                input
-                    .origin()
-                    .require_since(Section::Heap, SnapshotVersion::V13)?;
-                let owner = ObjectId::new(input.u32()?);
-                let name = StringId::new(input.u32()?);
-                let target = if input.flag()? {
-                    jillclimb_namespace::Target::Namespace(ObjectId::new(input.u32()?))
-                } else {
-                    jillclimb_namespace::Target::Cell(
-                        ExportId::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
-                    )
-                };
-                Ok(Self::Namespace {
-                    owner,
-                    name,
-                    target,
-                })
-            }
-            0 => Ok(Self::Root(read_index(input)?)),
-            tag @ (6 | 11) => Ok(Self::Parameter {
-                cell: Parameter::read(input)?,
+        let tag = input.u8()?;
+        match tag {
+            12 => read_as(input, ClassField::read, Self::ClassField),
+            13 => Self::read_argument(input),
+            10 => read_as(input, read_index, |id| Self::ForIn(id.map(ObjectId::new))),
+            9 => Self::read_for_in_key(input),
+            90 => read_as(input, read_scope, Self::Realm),
+            16 => Self::read_export(input),
+            17 => Self::read_namespace(input),
+            0 => read_as(input, read_index, Self::Root),
+            6 | 11 => read_as(input, Parameter::read, |cell| Self::Parameter {
+                cell,
                 attached: tag == 11,
             }),
-            7 => Ok(Self::BoundArgument(input.value()?)),
-            104 => Ok(Self::RegExpHead(jillclimb_regexp_record::Head::read(
-                input,
-            )?)),
-            105 => Ok(Self::RegExpTail(jillclimb_regexp_record::Tail::read(
-                input,
-            )?)),
-            20 => Ok(Self::DurationTail(duration_fields(input)?)),
-            25 => Ok(Self::FinalizationCell(
-                ObjectId::new(input.u32()?),
-                jillclimb_weak_cell::Cell::read(input)?,
-            )),
-            28 => Ok(Self::JointItem(JointItem {
-                object: ObjectId::new(input.u32()?),
-                method: read_index(input)?.map(ObjectId::new),
-                done: input.flag()?,
-                key: if input.flag()? {
-                    Some(read_key(input)?)
-                } else {
-                    None
-                },
-                padding: input.value()?,
-            })),
-            tag @ (STRING | STRING_APPEND) => {
-                let end = input.u32()?;
-                if tag == STRING_APPEND {
-                    Ok(Self::StringAppend { end })
-                } else {
-                    Ok(Self::String { end })
-                }
-            }
-            2 => Ok(Self::Symbol(read_index(input)?.map(StringId::new))),
-            3 => Ok(Self::RegisteredSymbol(StringId::new(input.u32()?))),
-            18 => Ok(Self::Resource {
-                root: ObjectId::new(input.u32()?),
-                action: Action::read(input)?,
+            7 => read_as(input, Decoder::value, Self::BoundArgument),
+            104 => read_as(input, jillclimb_regexp_record::Head::read, Self::RegExpHead),
+            105 => read_as(input, jillclimb_regexp_record::Tail::read, Self::RegExpTail),
+            20 => read_as(input, duration_fields, Self::DurationTail),
+            25 => read_pair(input, jillclimb_weak_cell::Cell::read, |owner, cell| {
+                Self::FinalizationCell(ObjectId::new(owner), cell)
             }),
-            15 => Ok(Self::Private {
-                owner: ObjectId::new(input.u32()?),
-                name: PrivateId::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
-                member: jillclimb_heap_fields::read_member(input)?,
+            28 => read_as(input, JointItem::read, Self::JointItem),
+            STRING => read_as(input, Decoder::u32, |end| Self::String { end }),
+            STRING_APPEND => read_as(input, Decoder::u32, |end| Self::StringAppend { end }),
+            2 => read_as(input, read_index, |name| {
+                Self::Symbol(name.map(StringId::new))
             }),
+            3 => read_as(input, Decoder::u32, |name| {
+                Self::RegisteredSymbol(StringId::new(name))
+            }),
+            18 => read_pair(input, Action::read, |root, action| Self::Resource {
+                root: ObjectId::new(root),
+                action,
+            }),
+            15 => Self::read_private(input),
             8 => Ok(Self::Template {
                 program: input.u32()?,
                 target: input.u32()?,
                 cooked: ObjectId::new(input.u32()?),
             }),
-            tag @ (4 | 91) => Ok(Self::Object {
-                realm: if tag == 4 {
-                    RealmId::PRIMARY
-                } else {
-                    let index = NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
-                    RealmId::new(index.get())
-                },
-                extensible: input.flag()?,
-                prototype: read_index(input)?.map(ObjectId::new),
-                kind: read_kind(input)?,
-            }),
-            5 => Ok(Self::Property {
-                owner: ObjectId::new(input.u32()?),
-                key: read_key(input)?,
-                descriptor: jillclimb_heap_fields::read_descriptor(input)?,
-            }),
+            4 => Self::read_object(input, RealmId::PRIMARY),
+            91 => {
+                let realm = RealmId::new(read_scope(input)?.get());
+                Self::read_object(input, realm)
+            }
+            5 => Self::read_property(input),
             _ => Err(SnapshotError::Invalid),
         }
+    }
+
+    fn read_export<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        input
+            .origin()
+            .require_since(Section::Heap, SnapshotVersion::V13)?;
+        let owner = input.u32()?;
+        let value = if input.flag()? {
+            Some(input.value()?)
+        } else {
+            None
+        };
+        Ok(Self::Export { owner, value })
+    }
+
+    fn read_namespace<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        input
+            .origin()
+            .require_since(Section::Heap, SnapshotVersion::V13)?;
+        let owner = ObjectId::new(input.u32()?);
+        let name = StringId::new(input.u32()?);
+        let target = if input.flag()? {
+            jillclimb_namespace::Target::Namespace(ObjectId::new(input.u32()?))
+        } else {
+            jillclimb_namespace::Target::Cell(
+                ExportId::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
+            )
+        };
+        Ok(Self::Namespace {
+            owner,
+            name,
+            target,
+        })
+    }
+
+    fn read_object<H, R>(
+        input: &mut Decoder<'_, H, R>,
+        realm: RealmId,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        Ok(Self::Object {
+            realm,
+            extensible: input.flag()?,
+            prototype: read_index(input)?.map(ObjectId::new),
+            kind: read_kind(input)?,
+        })
+    }
+
+    fn read_property<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        Ok(Self::Property {
+            owner: ObjectId::new(input.u32()?),
+            key: read_key(input)?,
+            descriptor: jillclimb_heap_fields::read_descriptor(input)?,
+        })
+    }
+
+    fn read_private<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        Ok(Self::Private {
+            owner: ObjectId::new(input.u32()?),
+            name: PrivateId::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
+            member: jillclimb_heap_fields::read_member(input)?,
+        })
+    }
+
+    fn read_for_in_key<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        Ok(Self::ForInKey {
+            owner: input.u32()?,
+            name: StringId::new(input.u32()?),
+            role: match input.u8()? {
+                0 => KeyRole::Consumed,
+                1 => KeyRole::Pending,
+                2 => KeyRole::Visited,
+                _ => return Err(SnapshotError::Invalid),
+            },
+        })
+    }
+
+    fn read_argument<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let item = if input.flag()? {
+            Some((input.u32()?, input.value()?))
+        } else {
+            None
+        };
+        Ok(Self::Argument(item))
     }
 }
 
@@ -436,6 +478,20 @@ pub struct ClassField {
     pub initializer: ObjectId,
 }
 
+impl ClassField {
+    fn read<H, R>(input: &mut Decoder<'_, H, R>) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        Ok(Self {
+            class: ObjectId::new(input.u32()?),
+            key: read_key(input)?,
+            initializer: ObjectId::new(input.u32()?),
+        })
+    }
+}
+
 /// An iterable and its opening method for concat, or an opened
 /// iterator and its captured next method for zip.
 #[derive(Clone, Copy, Debug)]
@@ -445,6 +501,26 @@ pub struct JointItem {
     pub key: Option<PropertyKey>,
     pub padding: Value,
     pub done: bool,
+}
+
+impl JointItem {
+    fn read<H, R>(input: &mut Decoder<'_, H, R>) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        Ok(Self {
+            object: ObjectId::new(input.u32()?),
+            method: read_index(input)?.map(ObjectId::new),
+            done: input.flag()?,
+            key: if input.flag()? {
+                Some(read_key(input)?)
+            } else {
+                None
+            },
+            padding: input.value()?,
+        })
+    }
 }
 
 /// The original scope and index survive detachment and deletion.
@@ -473,6 +549,16 @@ impl Parameter {
 enum Formatter {
     Date,
     Number,
+}
+
+fn read_scope<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<NonZeroU32, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)
 }
 
 // Sharing the tagged word prefix avoids accumulating fallible write
@@ -964,6 +1050,40 @@ where
         _ => return Err(SnapshotError::Invalid),
     };
     Ok(kind)
+}
+
+// Apply the constructor inside a single fallible decode. A separate
+// Result in each match arm reserves dozens of inline error slots.
+fn read_as<'a, H, R, T, U, D, F>(
+    input: &mut Decoder<'a, H, R>,
+    decode: D,
+    make: F,
+) -> Result<U, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+    D: FnOnce(&mut Decoder<'a, H, R>) -> Result<T, SnapshotError<H::Error, R::Error>>,
+    F: FnOnce(T) -> U,
+{
+    let value = decode(input)?;
+    Ok(make(value))
+}
+
+// An identifier or length followed by a typed field or nested record.
+fn read_pair<'a, H, R, T, U, D, F>(
+    input: &mut Decoder<'a, H, R>,
+    decode: D,
+    make: F,
+) -> Result<U, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+    D: FnOnce(&mut Decoder<'a, H, R>) -> Result<T, SnapshotError<H::Error, R::Error>>,
+    F: FnOnce(u32, T) -> U,
+{
+    let first = input.u32()?;
+    let second = decode(input)?;
+    Ok(make(first, second))
 }
 
 fn read_proxy<H, R>(
