@@ -143,7 +143,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         let payload = buffer.as_mut();
         header.read_payload(host, &mut memory, decoder, payload)?;
         let claim = header.claim();
-        let writer = decoder.origin().writer();
+        let epoch = header.epoch();
         let extra = match claim {
             Claim::Current => None,
             Claim::Records(_) | Claim::Scopes(_) => Some(decoder.defer_work()?),
@@ -163,7 +163,7 @@ impl<B: AsRef<[u8]>> Program<B> {
             options,
             payload,
             header.upgrade,
-            writer,
+            epoch,
         ) {
             Err(SnapshotError::Fault(Fault::Exhausted(Resource::VerifyWork))) => {
                 return Err(bound.exhausted().into());

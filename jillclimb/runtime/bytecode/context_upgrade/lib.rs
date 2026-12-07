@@ -4,7 +4,7 @@
 
 use core::ops::Range;
 
-use jillclimb_code_history::{CodeMigrationError, CodeRecord, Step, Upgrade};
+use jillclimb_code_history::{CodeMigrationError, CodeRecord, ImageEpoch, Step, Upgrade};
 use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
 use jillclimb_records::{
     Constant, ConstantId, Declaration, Encoding, Function, FunctionId, FunctionKind,
@@ -384,8 +384,8 @@ const fn declaration_kind(kind: FunctionKind) -> bool {
 }
 
 /// Apply the contextual steps in the admitted path to one unpublished view.
-/// A writer ID must come from the trusted checkpoint. The import pays for
-/// these scans separately from the reusable program's verification cost.
+/// The header selects an epoch only from the trusted checkpoint. The import
+/// pays for these scans separately from the program's verification cost.
 pub fn migrate<H, E>(
     host: &H,
     budget: &mut Budget,
@@ -393,7 +393,7 @@ pub fn migrate<H, E>(
     options: CompileOptions,
     bytes: &mut [u8],
     path: Upgrade,
-    writer: Option<u16>,
+    epoch: Option<ImageEpoch>,
 ) -> Result<(), E>
 where
     H: Host,
@@ -401,7 +401,7 @@ where
 {
     // Keep both the host and codec errors out of intermediate results.
     for (edge, required) in [
-        (Edge::EarlyScript, path.uncertain_declarations(writer)),
+        (Edge::EarlyScript, path.uncertain_declarations(epoch)),
         (
             Edge::StrictParameters,
             image.sections.functions != 0 && path.steps().contains(&Step::StrictAssignments),

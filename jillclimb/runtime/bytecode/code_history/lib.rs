@@ -5,6 +5,8 @@
 use core::error::Error;
 use core::fmt;
 
+use jillclimb_snapshot_schema::{SnapshotAnchor, SnapshotRevision};
+
 // Only edges between actual writers. Keep identities and instruction sites
 // stable across these upgrades. Never infer an edge across a missing version.
 macro_rules! edges {
@@ -108,8 +110,17 @@ impl Upgrade {
     /// Until writer 362, a v2 root function and a var initialized
     /// with a function could have identical records. Standalone v2
     /// carries no provenance that can disambiguate those roles.
-    pub const fn uncertain_declarations(self, writer: Option<u16>) -> bool {
-        matches!(self.steps.first(), Some(Step::References)) && !matches!(writer, Some(362..=455))
+    pub const fn uncertain_declarations(self, epoch: Option<ImageEpoch>) -> bool {
+        matches!(self.steps.first(), Some(Step::References))
+            && !matches!(
+                epoch,
+                Some(ImageEpoch(
+                    Additions::Declarations
+                        | Additions::AsyncIteration
+                        | Additions::Fields
+                        | Additions::Eval
+                ))
+            )
     }
 
     /// Apply a record type's local, fallible rule once for every prepaid
@@ -126,56 +137,74 @@ impl Upgrade {
     }
 }
 
-/// Additive changes within packed v2. A standalone image has a version
-/// but no realm writer. Its tags are unambiguous across these additions.
+/// The additions in a retained image. Only a writer paired with the
+/// correct code version can establish which declarations were preserved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ImageEpoch {
-    Original,
-    AsyncIteration,
-    Fields,
-    Complete,
-}
+pub struct ImageEpoch(Additions);
 
 impl ImageEpoch {
-    /// First-parent writer ordinals after c6f0a69 through 1dd79579.
-    /// The enclosing authenticated checkpoint supplies the writer.
+    /// The enclosing authenticated checkpoint identifies the history.
+    /// Ordinals on divergent histories can name different writers.
     /// Writer 313 exported standalone images only.
-    pub const fn retained(version: u32, writer: Option<u16>) -> Result<Self, CodeMigrationError> {
+    pub const fn retained(
+        version: u32,
+        writer: Option<SnapshotRevision>,
+    ) -> Result<Self, CodeMigrationError> {
+        let writer = match writer {
+            None => None,
+            Some(key) => match key.anchor() {
+                SnapshotAnchor::Original => Some(key.ordinal()),
+                // TODO(anp) Admit other histories with their paired schema evidence.
+                SnapshotAnchor::Realms
+                | SnapshotAnchor::Threaded
+                | SnapshotAnchor::Stack
+                | SnapshotAnchor::Integrated => {
+                    return Err(CodeMigrationError::UnsupportedHistory(key.anchor()));
+                }
+            },
+        };
         let (expected, epoch) = match writer {
-            None => (BYTECODE_VERSION, Self::Complete),
-            Some(314..=365) => (2, Self::Original),
-            Some(366) => (2, Self::AsyncIteration),
-            Some(367..=369) => (2, Self::Fields),
-            Some(370..=455) => (2, Self::Complete),
-            Some(456) => (3, Self::Complete),
-            Some(457..=619) => (4, Self::Complete),
-            Some(620) => (5, Self::Complete),
-            Some(621..=686) => (6, Self::Complete),
-            Some(687..=879) => (7, Self::Complete),
-            Some(880..=982) => (8, Self::Complete),
-            Some(983..=1124) => (9, Self::Complete),
-            Some(1125..=1141) => (10, Self::Complete),
-            Some(1142..=1203) => (11, Self::Complete),
-            Some(1204) => (12, Self::Complete),
-            Some(1205..=1325) => (13, Self::Complete),
+            None => (BYTECODE_VERSION, Additions::Later),
+            Some(314..=361) => (2, Additions::Original),
+            Some(362..=365) => (2, Additions::Declarations),
+            Some(366) => (2, Additions::AsyncIteration),
+            Some(367..=369) => (2, Additions::Fields),
+            Some(370..=455) => (2, Additions::Eval),
+            Some(456) => (3, Additions::Later),
+            Some(457..=619) => (4, Additions::Later),
+            Some(620) => (5, Additions::Later),
+            Some(621..=686) => (6, Additions::Later),
+            Some(687..=879) => (7, Additions::Later),
+            Some(880..=982) => (8, Additions::Later),
+            Some(983..=1124) => (9, Additions::Later),
+            Some(1125..=1141) => (10, Additions::Later),
+            Some(1142..=1203) => (11, Additions::Later),
+            Some(1204) => (12, Additions::Later),
+            Some(1205..=1325) => (13, Additions::Later),
             Some(_) => return Err(CodeMigrationError::UnknownWriter),
         };
         if version != expected {
             return Err(CodeMigrationError::WriterMismatch);
         }
-        Ok(epoch)
+        Ok(Self(epoch))
     }
 
     /// Check only the additions within v2. Each record's upgrade still
     /// checks the original version and its entire selector domain.
     pub const fn admit(self, kind: CodeRecord, tag: u8) -> Result<(), CodeMigrationError> {
         let present = match kind {
-            CodeRecord::Goal => tag != 2 || matches!(self, Self::Complete),
-            CodeRecord::Function => tag != 11 || matches!(self, Self::Fields | Self::Complete),
-            CodeRecord::Instruction => match self {
-                Self::Original => tag <= 49,
-                Self::AsyncIteration => tag <= 55,
-                Self::Fields | Self::Complete => true,
+            CodeRecord::Goal => tag != 2 || matches!(self.0, Additions::Eval | Additions::Later),
+            CodeRecord::Function => {
+                tag != 11
+                    || matches!(
+                        self.0,
+                        Additions::Fields | Additions::Eval | Additions::Later
+                    )
+            }
+            CodeRecord::Instruction => match self.0 {
+                Additions::Original | Additions::Declarations => tag <= 49,
+                Additions::AsyncIteration => tag <= 55,
+                Additions::Fields | Additions::Eval | Additions::Later => true,
             },
             CodeRecord::Constant | CodeRecord::ModuleEntry => true,
         };
@@ -185,6 +214,16 @@ impl ImageEpoch {
             Err(Step::References.incompatible(kind))
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Additions {
+    Original,
+    Declarations,
+    AsyncIteration,
+    Fields,
+    Eval,
+    Later,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -202,6 +241,7 @@ pub enum CodeMigrationError {
     FutureVersion,
     MissingStep,
     UnknownWriter,
+    UnsupportedHistory(SnapshotAnchor),
     WriterMismatch,
     Malformed { step: Step, record: CodeRecord },
     Incompatible { step: Step, record: CodeRecord },
@@ -214,6 +254,9 @@ impl fmt::Display for CodeMigrationError {
             Self::FutureVersion => f.write_str("future bytecode version"),
             Self::MissingStep => f.write_str("missing bytecode upgrade step"),
             Self::UnknownWriter => f.write_str("unknown retained bytecode writer"),
+            Self::UnsupportedHistory(anchor) => {
+                write!(f, "unsupported retained bytecode history {anchor:?}")
+            }
             Self::WriterMismatch => f.write_str("bytecode version disagrees with realm writer"),
             Self::Malformed { step, record } => write!(
                 f,

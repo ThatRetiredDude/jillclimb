@@ -21,7 +21,7 @@ pub struct Header {
     pub options: CompileOptions,
     pub work: usize,
     pub upgrade: Upgrade,
-    epoch: ImageEpoch,
+    epoch: Option<ImageEpoch>,
     migration: usize,
 }
 
@@ -36,15 +36,17 @@ impl Header {
     {
         let version = decoder.u32()?;
         let upgrade = Upgrade::image(version)?;
-        let writer = decoder.origin().writer();
+        let writer = decoder.origin().key();
         let epoch = match (framing, writer) {
-            (Framing::Standalone, None) => ImageEpoch::Complete,
+            (Framing::Standalone, None) => None,
             (Framing::Standalone, Some(_)) | (Framing::Retained, _) => {
-                ImageEpoch::retained(version, writer)?
+                Some(ImageEpoch::retained(version, writer)?)
             }
         };
         let goal = decoder.u8()?;
-        epoch.admit(CodeRecord::Goal, goal)?;
+        if let Some(epoch) = epoch {
+            epoch.admit(CodeRecord::Goal, goal)?;
+        }
         let options = CompileOptions {
             goal: match goal {
                 0 => Goal::Script,
@@ -86,6 +88,11 @@ impl Header {
             epoch,
             migration,
         })
+    }
+
+    /// A standalone image without a trusted writer has no declaration evidence.
+    pub const fn epoch(&self) -> Option<ImageEpoch> {
+        self.epoch
     }
 
     /// Minimum charge before allocating any storage or processing records.
@@ -260,7 +267,7 @@ impl Bound {
 struct Packed<'a> {
     bytes: &'a mut [u8],
     path: Upgrade,
-    epoch: ImageEpoch,
+    epoch: Option<ImageEpoch>,
     first: Step,
 }
 
@@ -277,7 +284,10 @@ impl Packed<'_> {
         let invalid = self.first.malformed(kind);
         let slot = self.bytes.get_mut(range.ok_or(invalid)?).ok_or(invalid)?;
         let before = T::decode(slot).ok_or(invalid)?;
-        self.epoch.admit(kind, *slot.first().ok_or(invalid)?)?;
+        let tag = *slot.first().ok_or(invalid)?;
+        if let Some(epoch) = self.epoch {
+            epoch.admit(kind, tag)?;
+        }
         self.path.apply(before, next)?.encode(slot).ok_or(invalid)
     }
 }

@@ -3,5 +3,8 @@ load("//build/compile_fail:test.bzl", "compile_fail_test")
 compile_fail_test(
     name = "clients_test",
     src = "clients_test.rs",
-    deps = ["//jillclimb/runtime/bytecode"],
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/bytecode/code_history",
+    ],
 )

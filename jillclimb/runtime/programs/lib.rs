@@ -10,8 +10,8 @@ use jillclimb_bytecode::{CodeHost, Function, FunctionId, Goal, Program};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
 use jillclimb_snapshot::{
-    Decoder, Encoder, MigrationError, MigrationIssue, Reader, Section, SnapshotError,
-    SnapshotOrigin, SnapshotRecordError, SnapshotVersion, Store, Writer,
+    Decoder, Encoder, MigrationError, MigrationIssue, Reader, Section, SnapshotAnchor,
+    SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotVersion, Store, Writer,
 };
 use jillclimb_value::ObjectId;
 
@@ -437,13 +437,22 @@ impl SlotSchema {
                 section: Section::Programs,
                 from: V1,
             }),
-            V2 if matches!(origin.writer(), Some(314..=431)) => {
-                if modules != 0 {
-                    return Err(Self::UNCOUNTED);
+            V2 => {
+                let Some(writer) = origin.key() else {
+                    return Err(MigrationError::UnknownWriter);
+                };
+                match (writer.anchor(), writer.ordinal()) {
+                    (SnapshotAnchor::Original, 314..=431) => {
+                        if modules != 0 {
+                            return Err(Self::UNCOUNTED);
+                        }
+                        Ok(Self::Scripts)
+                    }
+                    (SnapshotAnchor::Original, 432..=450) => Ok(Self::Modules),
+                    _ => Err(MigrationError::UnknownWriter),
                 }
-                Ok(Self::Scripts)
             }
-            V2 | V3 | V4 | V5 => Ok(Self::Modules),
+            V3 | V4 | V5 => Ok(Self::Modules),
             V8 | V9 | V11 | V12 => Ok(Self::ImportMeta),
         }
     }

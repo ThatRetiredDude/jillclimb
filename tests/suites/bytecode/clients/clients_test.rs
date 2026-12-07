@@ -185,3 +185,27 @@ fn builder_cannot_patch_raw_address() {
         "E0599",
     );
 }
+
+/// A local ordinal cannot authorize an epoch, and clients cannot copy
+/// declaration evidence into another epoch through its private field.
+#[test]
+fn retained_epoch_requires_a_qualified_writer() {
+    check(
+        "use jillclimb_code_history::{BYTECODE_VERSION, ImageEpoch};
+        pub fn read() {
+            let _ = ImageEpoch::retained(BYTECODE_VERSION, None);
+        }",
+        "None",
+        "Some(362_u16)",
+        "E0308",
+    );
+    check(
+        "use jillclimb_code_history::{CodeRecord, ImageEpoch};
+        pub fn inspect(epoch: ImageEpoch) {
+            let _ = epoch.admit(CodeRecord::Goal, 2);
+        }",
+        "epoch.admit(CodeRecord::Goal, 2)",
+        "epoch.0",
+        "E0616",
+    );
+}

@@ -6,6 +6,7 @@ use std::error::Error;
 use jillclimb_code_history::{
     BYTECODE_VERSION, CodeMigrationError, CodeRecord, ImageEpoch, Step, Upgrade,
 };
+use jillclimb_snapshot::{MigrationError, SnapshotAnchor, SnapshotOrigin};
 
 /// Every actual writer has exactly one forward path ending at the
 /// current version. Cache writers appeared after packed retained code.
@@ -63,13 +64,15 @@ fn causes_identify_the_step() {
 /// earliest standalone writer could not retain code in a realm.
 #[test]
 fn paired_versions() {
+    assert_eq!(size_of::<Option<ImageEpoch>>(), 1);
     let first = [
         314, 456, 457, 620, 621, 687, 880, 983, 1125, 1142, 1204, 1205,
     ];
     for writer in 314..=1325 {
+        let origin = SnapshotOrigin::historical(writer).unwrap();
         let issued = u32::try_from(first.partition_point(|&index| index <= writer)).unwrap() + 1;
         for version in 2..=BYTECODE_VERSION {
-            let result = ImageEpoch::retained(version, Some(writer));
+            let result = ImageEpoch::retained(version, origin.key());
             if version == issued {
                 result.unwrap();
             } else {
@@ -77,15 +80,23 @@ fn paired_versions() {
             }
         }
     }
-    for writer in [0, 250, 313, 1326, u16::MAX] {
+    for writer in [0, 249, 1326, u16::MAX] {
         assert_eq!(
-            ImageEpoch::retained(2, Some(writer)),
+            SnapshotOrigin::historical(writer),
+            Err(MigrationError::UnknownWriter)
+        );
+    }
+    for writer in 250..=313 {
+        assert_eq!(
+            ImageEpoch::retained(2, SnapshotOrigin::historical(writer).unwrap().key()),
             Err(CodeMigrationError::UnknownWriter)
         );
     }
-    assert_eq!(
-        ImageEpoch::retained(BYTECODE_VERSION, None),
-        Ok(ImageEpoch::Complete)
+    let current = ImageEpoch::retained(BYTECODE_VERSION, SnapshotOrigin::CURRENT.key()).unwrap();
+    assert!(
+        Upgrade::image(2)
+            .unwrap()
+            .uncertain_declarations(Some(current))
     );
     assert_eq!(
         ImageEpoch::retained(2, None),
@@ -101,8 +112,9 @@ fn early_images() {
     assert!(path.uncertain_declarations(None));
     assert!(!Upgrade::image(3).unwrap().uncertain_declarations(None));
     for writer in 314..=455 {
-        let epoch = ImageEpoch::retained(2, Some(writer)).unwrap();
-        assert_eq!(path.uncertain_declarations(Some(writer)), writer < 362);
+        let origin = SnapshotOrigin::historical(writer).unwrap();
+        let epoch = ImageEpoch::retained(2, origin.key()).unwrap();
+        assert_eq!(path.uncertain_declarations(Some(epoch)), writer < 362);
         for (kind, tag, first) in [
             (CodeRecord::Instruction, 49, 314),
             (CodeRecord::Instruction, 50, 366),
@@ -122,4 +134,44 @@ fn early_images() {
             assert_eq!(epoch.admit(kind, tag), expected);
         }
     }
+}
+
+/// A local ordinal and realm version can agree on two histories. The
+/// retained code reader must require its own evidence for each writer.
+#[test]
+fn retained_code_keeps_the_history_anchor() {
+    let mut collisions = 0;
+    for (anchor, first, last) in [
+        (SnapshotAnchor::Stack, 743, 746),
+        (SnapshotAnchor::Realms, 1316, 1465),
+        (SnapshotAnchor::Threaded, 1326, 1377),
+        (SnapshotAnchor::Integrated, 1326, 1429),
+    ] {
+        let unsupported = CodeMigrationError::UnsupportedHistory(anchor);
+        assert!(unsupported.source().is_none());
+        assert_eq!(
+            unsupported.to_string(),
+            format!("unsupported retained bytecode history {anchor:?}")
+        );
+        for writer in first..=last {
+            let origin = SnapshotOrigin::at(anchor, writer).unwrap();
+            if writer <= 1325 {
+                let original = SnapshotOrigin::historical(writer).unwrap();
+                assert_eq!(original.writer(), origin.writer());
+                assert_eq!(original.version(), origin.version());
+                assert_ne!(original.key(), origin.key());
+                let issued = if writer < 880 { 7 } else { 13 };
+                ImageEpoch::retained(issued, original.key()).unwrap();
+                collisions += 1;
+            }
+            for version in 2..=BYTECODE_VERSION {
+                assert_eq!(
+                    ImageEpoch::retained(version, origin.key()),
+                    Err(unsupported),
+                    "{anchor:?} writer {writer} with bytecode {version}"
+                );
+            }
+        }
+    }
+    assert_eq!(collisions, 14);
 }
