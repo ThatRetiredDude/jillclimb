@@ -117,27 +117,19 @@ impl Record {
         W: Writer,
     {
         match *self {
-            Self::ClassField(field) => {
-                out.u8(12)?;
-                out.u32(field.class.index())?;
-                out.value(field.key.value())?;
-                out.u32(field.initializer.index())
-            }
-            Self::Argument(item) => {
-                out.u8(13)?;
+            Self::ClassField(field) => field.write(out),
+            Self::Argument(item) => write_tagged(out, 13, |out| {
                 out.flag(item.is_some())?;
                 if let Some((previous, value)) = item {
                     out.u32(previous)?;
                     out.value(value)?;
                 }
                 Ok(())
-            }
+            }),
             Self::ForIn(object) => {
-                out.u8(10)?;
-                write_index(out, object.map(ObjectId::index))
+                write_tagged(out, 10, |out| write_index(out, object.map(ObjectId::index)))
             }
-            Self::ForInKey { owner, name, role } => {
-                out.u8(9)?;
+            Self::ForInKey { owner, name, role } => write_tagged(out, 9, |out| {
                 out.u32(owner)?;
                 out.u32(name.index())?;
                 out.u8(match role {
@@ -145,23 +137,21 @@ impl Record {
                     KeyRole::Pending => 1,
                     KeyRole::Visited => 2,
                 })
-            }
+            }),
             Self::Realm(scope) => write_words(out, 90, [scope.get()]),
-            Self::Export { owner, value } => {
-                out.u8(16)?;
+            Self::Export { owner, value } => write_tagged(out, 16, |out| {
                 out.u32(owner)?;
                 out.flag(value.is_some())?;
                 if let Some(value) = value {
                     out.value(value)?;
                 }
                 Ok(())
-            }
+            }),
             Self::Namespace {
                 owner,
                 name,
                 target,
-            } => {
-                out.u8(17)?;
+            } => write_tagged(out, 17, |out| {
                 out.u32(owner.index())?;
                 out.u32(name.index())?;
                 match target {
@@ -174,16 +164,12 @@ impl Record {
                         out.u32(id.index())
                     }
                 }
-            }
-            Self::Root(id) => {
-                out.u8(0)?;
-                write_index(out, id)
-            }
-            Self::FinalizationCell(owner, cell) => {
-                out.u8(25)?;
+            }),
+            Self::Root(id) => write_tagged(out, 0, |out| write_index(out, id)),
+            Self::FinalizationCell(owner, cell) => write_tagged(out, 25, |out| {
                 out.u32(owner.index())?;
                 cell.write(out)
-            }
+            }),
             Self::Parameter { cell, attached } => {
                 write_words(
                     out,
@@ -192,99 +178,58 @@ impl Record {
                 )?;
                 out.value(cell.value)
             }
-            Self::BoundArgument(value) => {
-                out.u8(7)?;
-                out.value(value)
-            }
-            Self::RegExpHead(head) => {
-                out.u8(104)?;
-                head.write(out)
-            }
-            Self::RegExpTail(tail) => {
-                out.u8(105)?;
-                tail.write(out)
-            }
-            Self::DurationTail(fields) => {
-                out.u8(20)?;
+            Self::BoundArgument(value) => write_tagged(out, 7, |out| out.value(value)),
+            Self::RegExpHead(head) => write_tagged(out, 104, |out| head.write(out)),
+            Self::RegExpTail(tail) => write_tagged(out, 105, |out| tail.write(out)),
+            Self::DurationTail(fields) => write_tagged(out, 20, |out| {
                 for n in fields {
                     out.u64(n.to_bits())?;
                 }
                 Ok(())
-            }
-            Self::JointItem(item) => {
-                out.u8(28)?;
-                out.u32(item.object.index())?;
-                write_index(out, item.method.map(ObjectId::index))?;
-                out.flag(item.done)?;
-                out.flag(item.key.is_some())?;
-                if let Some(key) = item.key {
-                    out.value(key.value())?;
-                }
-                out.value(item.padding)
-            }
-            Self::String { end } | Self::StringAppend { end } => {
-                let append = matches!(self, Self::StringAppend { .. });
-                out.u8(if append { STRING_APPEND } else { STRING })?;
-                out.u32(end)
-            }
-            Self::Symbol(description) => {
-                out.u8(2)?;
+            }),
+            Self::JointItem(item) => item.write(out),
+            Self::String { end } => write_words(out, STRING, [end]),
+            Self::StringAppend { end } => write_words(out, STRING_APPEND, [end]),
+            Self::Symbol(description) => write_tagged(out, 2, |out| {
                 write_index(out, description.map(StringId::index))
-            }
-            Self::RegisteredSymbol(name) => {
-                out.u8(3)?;
-                out.u32(name.index())
-            }
-            Self::Resource { root, action } => {
-                out.u8(18)?;
+            }),
+            Self::RegisteredSymbol(name) => write_words(out, 3, [name.index()]),
+            Self::Resource { root, action } => write_tagged(out, 18, |out| {
                 out.u32(root.index())?;
                 action.write(out)
-            }
+            }),
             Self::Private {
                 owner,
                 name,
                 member,
-            } => {
-                out.u8(15)?;
+            } => write_tagged(out, 15, |out| {
                 out.u32(owner.index())?;
                 out.u32(name.index())?;
                 jillclimb_heap_fields::write_member(out, member)
-            }
+            }),
             Self::Template {
                 program,
                 target,
                 cooked,
-            } => {
-                out.u8(8)?;
-                out.u32(program)?;
-                out.u32(target)?;
-                out.u32(cooked.index())
-            }
+            } => write_words(out, 8, [program, target, cooked.index()]),
             Self::Object {
                 realm,
                 kind,
                 prototype,
                 extensible,
             } => {
-                if realm == RealmId::PRIMARY {
-                    out.u8(4)?;
-                } else {
-                    write_words(out, 91, [realm.index()])?;
-                }
-                out.flag(extensible)?;
-                write_index(out, prototype.map(ObjectId::index))?;
+                write_object_header(out, realm, extensible, prototype)?;
                 write_kind(out, kind)
             }
             Self::Property {
                 owner,
                 key,
                 descriptor,
-            } => {
-                out.u8(5)?;
+            } => write_tagged(out, 5, |out| {
                 out.u32(owner.index())?;
                 out.value(key.value())?;
                 jillclimb_heap_fields::write_descriptor(out, descriptor)
-            }
+            }),
         }
     }
 
@@ -490,6 +435,19 @@ impl ClassField {
             initializer: ObjectId::new(input.u32()?),
         })
     }
+
+    fn write<H, W>(
+        self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        write_words(out, 12, [self.class.index()])?;
+        out.value(self.key.value())?;
+        out.u32(self.initializer.index())
+    }
 }
 
 /// An iterable and its opening method for concat, or an opened
@@ -520,6 +478,24 @@ impl JointItem {
             },
             padding: input.value()?,
         })
+    }
+
+    fn write<H, W>(
+        self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        write_words(out, 28, [self.object.index()])?;
+        write_index(out, self.method.map(ObjectId::index))?;
+        out.flag(self.done)?;
+        out.flag(self.key.is_some())?;
+        if let Some(key) = self.key {
+            out.value(key.value())?;
+        }
+        out.value(self.padding)
     }
 }
 
@@ -559,6 +535,25 @@ where
     R: Reader,
 {
     NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)
+}
+
+fn write_object_header<H, W>(
+    out: &mut Encoder<'_, H, W>,
+    realm: RealmId,
+    extensible: bool,
+    prototype: Option<ObjectId>,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+{
+    if realm == RealmId::PRIMARY {
+        out.u8(4)?;
+    } else {
+        write_words(out, 91, [realm.index()])?;
+    }
+    out.flag(extensible)?;
+    write_index(out, prototype.map(ObjectId::index))
 }
 
 // Sharing the tagged word prefix avoids accumulating fallible write
@@ -661,6 +656,22 @@ where
     Ok(ObjectKind::Collator { options, bound })
 }
 
+// Keep the fallible prefix and payload out of the dispatch frame.
+// Each temporary can carry an inline host or codec error.
+fn write_tagged<H, W, F>(
+    out: &mut Encoder<'_, H, W>,
+    tag: u8,
+    body: F,
+) -> Result<(), SnapshotError<H::Error, W::Error>>
+where
+    H: Host,
+    W: Writer,
+    F: FnOnce(&mut Encoder<'_, H, W>) -> Result<(), SnapshotError<H::Error, W::Error>>,
+{
+    out.u8(tag)?;
+    body(out)
+}
+
 fn write_kind<H, W>(
     out: &mut Encoder<'_, H, W>,
     kind: ObjectKind,
@@ -676,74 +687,52 @@ where
         ObjectKind::HostFunction(_) => out.u8(11),
         ObjectKind::HtmlDda(_) => out.u8(48),
         ObjectKind::Builtin(builtin) => write_words(out, 2, [builtin.id()]),
-        ObjectKind::Array { length, writable } => {
-            write_words(out, 3, [length])?;
+        ObjectKind::Array { length, writable } => write_tagged(out, 3, |out| {
+            out.u32(length)?;
             out.flag(writable)
-        }
+        }),
         ObjectKind::BoundFunction { target, count } => {
             write_words(out, 13, [target.index(), count])
         }
         ObjectKind::Proxy { kind, slots } => {
-            out.u8(82)?;
-            write_proxy(out, kind, slots)
+            write_tagged(out, 82, |out| write_proxy(out, kind, slots))
         }
         ObjectKind::ProxyRevoker(proxy) => {
-            out.u8(83)?;
-            write_index(out, proxy.map(ObjectId::index))
+            write_tagged(out, 83, |out| write_index(out, proxy.map(ObjectId::index)))
         }
-        ObjectKind::Boolean(b) => {
-            out.u8(4)?;
-            out.flag(b)
-        }
-        ObjectKind::Number(n) => {
-            out.u8(5)?;
-            out.u64(n.to_bits())
-        }
+        ObjectKind::Boolean(b) => write_tagged(out, 4, |out| out.flag(b)),
+        ObjectKind::Number(n) => write_tagged(out, 5, |out| out.u64(n.to_bits())),
         ObjectKind::Temporal(value) => {
-            out.u8(80)?;
-            jillclimb_temporal_record::write(out, value)
+            write_tagged(out, 80, |out| jillclimb_temporal_record::write(out, value))
         }
-        ObjectKind::DurationFormat(options) => {
-            out.u8(77)?;
+        ObjectKind::DurationFormat(options) => write_tagged(out, 77, |out| {
             jillclimb_duration_record::write(out, options)
-        }
-        ObjectKind::Duration(head) => {
-            out.u8(81)?;
+        }),
+        ObjectKind::Duration(head) => write_tagged(out, 81, |out| {
             for n in head {
                 out.u64(n.to_bits())?;
             }
             Ok(())
-        }
-        ObjectKind::Date(n) => {
-            out.u8(6)?;
-            out.u64(n.to_bits())
-        }
-        ObjectKind::DisposableStack(stack) => {
-            out.u8(46)?;
-            stack.write(out)
-        }
+        }),
+        ObjectKind::Date(n) => write_tagged(out, 6, |out| out.u64(n.to_bits())),
+        ObjectKind::DisposableStack(stack) => write_tagged(out, 46, |out| stack.write(out)),
         ObjectKind::String(id) => write_words(out, 7, [id.index()]),
         ObjectKind::Intl { fallback } => write_words(out, 84, [fallback.index()]),
         ObjectKind::Locale(id) => write_words(out, 23, [id.index()]),
-        ObjectKind::DisplayNames(settings) => {
-            out.u8(73)?;
-            out.u8(settings.token())
-        }
+        ObjectKind::DisplayNames(settings) => write_tagged(out, 73, |out| out.u8(settings.token())),
         ObjectKind::DateTimeFormat {
             locale,
             options,
             bound,
-        } => {
-            write_words(out, 24, [locale.index()])?;
+        } => write_tagged(out, 24, |out| {
+            out.u32(locale.index())?;
             write_index(out, bound.map(ObjectId::index))?;
             jillclimb_date_record::write(out, options)
-        }
+        }),
         ObjectKind::Collator { options, bound } => {
-            out.u8(52)?;
-            write_collator(out, options, bound)
+            write_tagged(out, 52, |out| write_collator(out, options, bound))
         }
-        ObjectKind::ListFormat(format) => {
-            out.u8(78)?;
+        ObjectKind::ListFormat(format) => write_tagged(out, 78, |out| {
             if format.locale() == jillclimb_list_style::Locale::English {
                 out.u8(format.kind().tag())?;
             } else {
@@ -751,30 +740,28 @@ where
                 jillclimb_number_record::write_number_locale(out, format.locale())?;
             }
             out.u8(format.style().tag())
-        }
-        ObjectKind::RelativeTimeFormat(options) => {
-            out.u8(79)?;
+        }),
+        ObjectKind::RelativeTimeFormat(options) => write_tagged(out, 79, |out| {
             jillclimb_relative_record::write(out, options)
-        }
+        }),
         ObjectKind::FormatFunction(formatter) => write_words(out, 25, [formatter.index()]),
         ObjectKind::NumberFormat {
             locale,
             options,
             bound,
-        } => {
-            write_words(out, 26, [locale.index()])?;
+        } => write_tagged(out, 26, |out| {
+            out.u32(locale.index())?;
             write_index(out, bound.map(ObjectId::index))?;
             jillclimb_number_record::write(out, options)
-        }
-        ObjectKind::PluralRules(options) => {
-            out.u8(74)?;
+        }),
+        ObjectKind::PluralRules(options) => write_tagged(out, 74, |out| {
             jillclimb_number_record::write_plural(out, options)
-        }
+        }),
         ObjectKind::Symbol(id) => write_words(out, 8, [id.index()]),
-        ObjectKind::StringIterator { string, index } => {
-            write_words(out, 9, [string.index()])?;
+        ObjectKind::StringIterator { string, index } => write_tagged(out, 9, |out| {
+            out.u32(string.index())?;
             out.size(index)
-        }
+        }),
         ObjectKind::AsyncFromSync { iterator, next }
         | ObjectKind::WrappedIterator { iterator, next } => {
             let tag = if matches!(kind, ObjectKind::AsyncFromSync { .. }) {
@@ -782,24 +769,16 @@ where
             } else {
                 70
             };
-            write_words(out, tag, [iterator.index()])?;
-            write_index(out, next.map(ObjectId::index))
+            write_tagged(out, tag, |out| {
+                out.u32(iterator.index())?;
+                write_index(out, next.map(ObjectId::index))
+            })
         }
-        ObjectKind::IteratorHelper(state) => {
-            out.u8(71)?;
-            state.write(out)
-        }
-        ObjectKind::IteratorUnwrap(done) => {
-            out.u8(62)?;
-            out.flag(done)
-        }
+        ObjectKind::IteratorHelper(state) => write_tagged(out, 71, |out| state.write(out)),
+        ObjectKind::IteratorUnwrap(done) => write_tagged(out, 62, |out| out.flag(done)),
         ObjectKind::IteratorReject(iterator) => write_words(out, 63, [iterator.index()]),
-        ObjectKind::JointIterator(joint) => {
-            out.u8(72)?;
-            write_joint(out, joint)
-        }
-        ObjectKind::ArrayIterator { array, index, kind } => {
-            out.u8(10)?;
+        ObjectKind::JointIterator(joint) => write_tagged(out, 72, |out| write_joint(out, joint)),
+        ObjectKind::ArrayIterator { array, index, kind } => write_tagged(out, 10, |out| {
             write_index(out, array.map(ObjectId::index))?;
             out.size(index)?;
             out.u8(match kind {
@@ -807,7 +786,7 @@ where
                 ArrayIteration::Value => 1,
                 ArrayIteration::Entry => 2,
             })
-        }
+        }),
         ObjectKind::Function {
             program,
             function,
@@ -820,13 +799,9 @@ where
                 write_words(out, 12, [program, function, environment])
             }
         }
-        ObjectKind::Promise(promise) => {
-            out.u8(14)?;
-            promise.write_snapshot(out)
-        }
+        ObjectKind::Promise(promise) => write_tagged(out, 14, |out| promise.write_snapshot(out)),
         ObjectKind::PromiseFunction(function) => {
-            out.u8(15)?;
-            function.write_snapshot(out)
+            write_tagged(out, 15, |out| function.write_snapshot(out))
         }
         ObjectKind::BigInt(id) => write_words(out, 16, [id.index()]),
         ObjectKind::RegExp {
@@ -843,12 +818,13 @@ where
             global,
             unicode,
             done,
-        } => {
-            write_words(out, 35, [regexp.index(), input.index()])?;
+        } => write_tagged(out, 35, |out| {
+            out.u32(regexp.index())?;
+            out.u32(input.index())?;
             out.flag(global)?;
             out.flag(unicode)?;
             out.flag(done)
-        }
+        }),
         ObjectKind::Segmenter {
             granularity,
             locale,
@@ -856,42 +832,31 @@ where
         ObjectKind::Segments { segmenter, input } => {
             write_words(out, 19, [segmenter.index(), input.index()])
         }
-        ObjectKind::SegmentIterator { segments, index } => {
-            write_words(out, 20, [segments.index()])?;
+        ObjectKind::SegmentIterator { segments, index } => write_tagged(out, 20, |out| {
+            out.u32(segments.index())?;
             out.size(index)
-        }
+        }),
         ObjectKind::RawJson => out.u8(21),
-        ObjectKind::Arguments { mapped } => {
-            out.u8(22)?;
-            out.flag(mapped)
-        }
+        ObjectKind::Arguments { mapped } => write_tagged(out, 22, |out| out.flag(mapped)),
         ObjectKind::ModuleNamespace { program, .. } => write_words(out, 55, [program]),
         ObjectKind::ArrayBuffer(id) => write_words(out, 31, [id.index()]),
-        ObjectKind::TypedArray { buffer, view } => {
-            write_words(out, 32, [buffer.index()])?;
+        ObjectKind::TypedArray { buffer, view } => write_tagged(out, 32, |out| {
+            out.u32(buffer.index())?;
             view.write_snapshot(out)
-        }
-        ObjectKind::DataView { buffer, view } => {
-            write_words(out, 33, [buffer.index()])?;
+        }),
+        ObjectKind::DataView { buffer, view } => write_tagged(out, 33, |out| {
+            out.u32(buffer.index())?;
             view.write_snapshot(out)
-        }
-        ObjectKind::WeakRef(target) => {
-            out.u8(53)?;
-            out.value(target.value())
-        }
+        }),
+        ObjectKind::WeakRef(target) => write_tagged(out, 53, |out| out.value(target.value())),
         ObjectKind::FinalizationRegistry { cleanup, .. } => write_words(out, 54, [cleanup.index()]),
-        ObjectKind::Collection(id) => {
-            out.u8(36)?;
-            id.write_snapshot(out)
-        }
+        ObjectKind::Collection(id) => write_tagged(out, 36, |out| id.write_snapshot(out)),
         ObjectKind::CollectionIterator(cursor) => {
-            out.u8(37)?;
-            cursor.write_snapshot(out)
+            write_tagged(out, 37, |out| cursor.write_snapshot(out))
         }
         ObjectKind::Generator(state) => {
             let tag = generator_tag(state).ok_or(Fault::InvalidState)?;
-            out.u8(40)?;
-            out.u8(tag)
+            write_tagged(out, 40, |out| out.u8(tag))
         }
         ObjectKind::AsyncGenerator(_) | ObjectKind::Await { .. } => {
             jillclimb_async_record::write(out, kind)
