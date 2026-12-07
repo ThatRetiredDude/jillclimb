@@ -234,3 +234,49 @@ fn pending_cleanup() {
         }
     }
 }
+
+/// Cleanup captures the first thenable settlement. A later resolve and throw
+/// cannot erase its rejection or the earlier synchronous exception.
+#[test]
+fn thenable_after_throw() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(
+            eval(
+                &realm,
+                r#"
+            let trace = "", error;
+            const s = new AsyncDisposableStack(), a = {}, b = {};
+            s.adopt(a, v => ({ get then() {
+                trace += "g";
+                return function (resolve, reject) {
+                    trace += "h";
+                    reject(v);
+                    resolve(0);
+                    throw 1;
+                };
+            } }));
+            s.defer(() => { trace += "d"; throw b; });
+            s.disposeAsync().catch(e => { trace += "e"; error = e; });
+            s.disposeAsync().then(() => { trace += "r"; });
+            s.disposed && trace === "dg"
+        "#
+            ),
+            Value::Boolean(true)
+        );
+        for _ in 0..4 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(
+            eval(
+                &realm,
+                r#"
+            trace === "dghre" && error instanceof SuppressedError &&
+            error.error === a && error.suppressed === b
+        "#
+            ),
+            Value::Boolean(true)
+        );
+    }
+}
