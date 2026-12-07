@@ -7,7 +7,7 @@ use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{BigIntMethod, Builtin, Intrinsic, StringMethod, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::Descriptor;
-use jillclimb_value::{BigIntId, PropertyKey, Value};
+use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 
 struct Realm {
     budget: Budget,
@@ -25,6 +25,18 @@ impl Realm {
     fn string(&mut self, text: &[u16]) -> Value {
         ready(self.heap.reserve(&Local, &mut self.budget, 1, text.len())).unwrap();
         Value::String(self.heap.intern(&Local, &mut self.budget, text).unwrap())
+    }
+
+    fn callback(&mut self, method: StringMethod) -> ObjectId {
+        ready(self.heap.reserve(&Local, &mut self.budget, 1, 0)).unwrap();
+        self.heap
+            .create_object(
+                &Local,
+                &mut self.budget,
+                ObjectKind::Builtin(Builtin::String(method)),
+                None,
+            )
+            .unwrap()
     }
 
     fn call(&mut self, method: StringMethod, receiver: Value, args: &[Value]) -> BuiltinStep {
@@ -126,6 +138,59 @@ fn coercion() {
     assert_eq!(String::from_utf16(r.text(result)).unwrap(), "undefined");
 }
 
+/// Primitive dispatch rejects Symbols and defers both object hooks and
+/// matched callbacks. A missing match returns the original string.
+#[test]
+fn immediate_dispatch() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::new(&policy);
+        let input = r.string(&[0xdc00]);
+        let other = r.string(&[0xd800]);
+        let callable = Value::Object(r.callback(StringMethod::Constructor));
+        ready(r.heap.reserve(&Local, &mut r.budget, 1, 0)).unwrap();
+        let symbol = Value::Symbol(r.heap.create_symbol(&Local, &mut r.budget, None).unwrap());
+        let slots = r.heap.slot_count().unwrap();
+        let memory = r.budget.used(Resource::MemoryBytes);
+        let mut dispatch = |method, receiver, needle| {
+            ready(jillclimb_string_replace::call(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                method,
+                Call {
+                    receiver,
+                    args: &[needle, callable],
+                    new_target: None,
+                },
+            ))
+        };
+        assert!(matches!(
+            dispatch(StringMethod::Match, input, input),
+            Err(Fault::InvalidState)
+        ));
+        for method in [StringMethod::Replace, StringMethod::ReplaceAll] {
+            for (receiver, needle) in [(symbol, input), (input, symbol)] {
+                assert_eq!(
+                    dispatch(method, receiver, needle).unwrap(),
+                    BuiltinStep::Error(ErrorKind::Type)
+                );
+            }
+            for needle in [callable, input] {
+                assert!(matches!(
+                    dispatch(method, input, needle),
+                    Err(Fault::Unsupported)
+                ));
+            }
+            assert_eq!(
+                dispatch(method, input, other).unwrap(),
+                BuiltinStep::Return(input)
+            );
+        }
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+        assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
+    }
+}
+
 /// Fuel and memory limits are terminal even during output construction.
 #[test]
 fn resource_bounds() {
@@ -175,17 +240,8 @@ fn empty_search_callbacks() {
     let subject = r.string(&[0xd800, 0xdc00]);
     let needle = r.string(&[]);
     let literal = r.string(&[36, 38]);
-    ready(r.heap.reserve(&Local, &mut r.budget, 1, 0)).unwrap();
     let method = StringMethod::ReplaceAll;
-    let callback = r
-        .heap
-        .create_object(
-            &Local,
-            &mut r.budget,
-            ObjectKind::Builtin(Builtin::String(method)),
-            None,
-        )
-        .unwrap();
+    let callback = r.callback(method);
     let args = [needle, Value::Object(callback)];
     let call = Call {
         receiver: subject,
@@ -366,7 +422,7 @@ fn returned_object() {
 }
 
 /// A later throw cannot leave a partially composed string behind.
-/// Undersized register windows fail before the first replacer call.
+/// Malformed prepare replies fail before the first replacer call.
 #[test]
 fn late_throw() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -374,16 +430,7 @@ fn late_throw() {
         let method = StringMethod::ReplaceAll;
         let receiver = r.string(&b"abb".map(u16::from));
         let needle = r.string(&[98]);
-        ready(r.heap.reserve(&Local, &mut r.budget, 1, 0)).unwrap();
-        let callee = r
-            .heap
-            .create_object(
-                &Local,
-                &mut r.budget,
-                ObjectKind::Builtin(Builtin::String(method)),
-                None,
-            )
-            .unwrap();
+        let callee = r.callback(method);
         let args = [needle, Value::Object(callee)];
         let call = Call {
             receiver,
@@ -401,18 +448,34 @@ fn late_throw() {
         .unwrap() else {
             panic!()
         };
+        let mut scratch = [Value::Undefined; 3];
+        for len in [0, 1, 3] {
+            assert!(matches!(
+                ready(jillclimb_string_replace::resume(
+                    &Local,
+                    &mut r.budget,
+                    &mut r.heap,
+                    call,
+                    &mut scratch[..len],
+                    resume,
+                    Ok(Value::Undefined)
+                )),
+                Err(Fault::Capacity)
+            ));
+        }
         assert!(matches!(
             ready(jillclimb_string_replace::resume(
                 &Local,
                 &mut r.budget,
                 &mut r.heap,
                 call,
-                &mut [Value::Undefined],
+                &mut scratch[..2],
                 resume,
-                Ok(Value::Undefined)
+                Ok(Value::Null),
             )),
-            Err(Fault::Capacity)
+            Err(Fault::InvalidState)
         ));
+        assert_eq!(scratch, [Value::Undefined; 3]);
         let mut registers = [Value::Undefined; 2];
         let mut step = ready(jillclimb_string_replace::resume(
             &Local,
@@ -450,6 +513,99 @@ fn late_throw() {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+/// Every fuel cutoff during search, callback resumption and output composition
+/// leaves the subject intact. Only a complete result can publish a new slot.
+#[test]
+fn callback_fuel_boundaries() {
+    let method = StringMethod::ReplaceAll;
+    let units = [0x78, 0xdc00, 0xd800, 0xdc00];
+    let prepare = |policy: &Policy| {
+        let mut r = Realm::new(policy);
+        let subject = r.string(&units);
+        let needle = r.string(&[0xdc00]);
+        let literal = r.string(&[36, 38]);
+        let callback = r.callback(method);
+        // Keep output admission independent of storage growth.
+        ready(r.heap.reserve(&Local, &mut r.budget, 1, 5)).unwrap();
+        (r, subject, needle, literal, callback)
+    };
+    let run = |r: &mut Realm, subject, needle, literal, callback| {
+        let call = Call {
+            receiver: subject,
+            args: &[needle, Value::Object(callback)],
+            new_target: None,
+        };
+        let step = ready(jillclimb_string_replace::begin(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            method,
+            call,
+        ))?;
+        let WorkStep::Prepare { slots: 2, resume } = step else {
+            panic!("{step:?}")
+        };
+        let mut registers = [Value::Undefined; 2];
+        let mut advance = |pending, value| {
+            ready(jillclimb_string_replace::resume(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                call,
+                &mut registers,
+                pending,
+                Ok(value),
+            ))
+        };
+        let mut step = advance(resume, Value::Undefined)?;
+        for (index, value) in [(1.0, literal), (3.0, Value::Number(-0.0))] {
+            let WorkStep::Run(CallStep::Call {
+                callee,
+                receiver,
+                args,
+                resume,
+            }) = step
+            else {
+                panic!("{step:?}")
+            };
+            assert_eq!(callee, callback);
+            assert_eq!(receiver, Value::Undefined);
+            assert_eq!(args.as_ref(), [needle, Value::Number(index), subject]);
+            step = advance(resume, value)?;
+        }
+        let WorkStep::Run(CallStep::Complete(result)) = step else {
+            panic!("{step:?}")
+        };
+        Ok::<_, Fault<std::collections::TryReserveError>>(result)
+    };
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let (mut full, subject, needle, literal, callback) = prepare(&policy);
+        let start = full.budget.used(Resource::Fuel);
+        let result = run(&mut full, subject, needle, literal, callback).unwrap();
+        let end = full.budget.used(Resource::Fuel);
+        let expected = [0x78, 36, 38, 0xd800, 48];
+        assert!(end > start);
+        assert_eq!(full.text(result), expected);
+        for limit in start..=end {
+            policy.set(Resource::Fuel, Limit::Finite(limit));
+            let (mut r, subject, needle, literal, callback) = prepare(&policy);
+            let slots = r.heap.slot_count().unwrap();
+            let memory = r.budget.used(Resource::MemoryBytes);
+            let result = run(&mut r, subject, needle, literal, callback);
+            if limit < end {
+                assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+                assert_eq!(r.heap.slot_count().unwrap(), slots);
+            } else {
+                assert_eq!(r.text(result.unwrap()), expected);
+                assert_eq!(r.heap.slot_count().unwrap(), slots + 1);
+            }
+            assert_eq!(r.text(BuiltinStep::Return(subject)), units);
+            assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(r.budget.used(Resource::HostOperations), 0);
+        }
     }
 }
 
