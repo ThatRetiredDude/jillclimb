@@ -23,6 +23,30 @@ fn property_effects() {
         };
         for source in [
             "Reflect.get({get x(){return this.y}}, 'x', { y: 42 }) === 42",
+            // A direct read passes the primitive. Array access exposes one
+            // wrapper to both getters. A nested Reflect read can override it.
+            "let box, trace = '', sentinel = {}, caught;
+             Object.defineProperties(Number.prototype, {
+                 length: { get() {
+                     if (arguments.length || this.valueOf() !== 7) throw 1;
+                     box = this;
+                     trace += 'L';
+                     return 1;
+                 } },
+                 0: { get() {
+                     'use strict';
+                     if (arguments.length) throw 2;
+                     if (this === 7) { trace += 'p'; return 42 }
+                     if (this === undefined) { trace += 'u'; throw sentinel }
+                     if (this !== box) throw 3;
+                     trace += 'b';
+                     return Reflect.get(Number.prototype, 0, 7);
+                 } }
+             });
+             let direct = (7)[0], boxed = Array.prototype.at.call(7, 0);
+             try { Reflect.get(Number.prototype, 0, undefined) } catch (e) { caught = e }
+             direct === 42 && boxed === 42 && typeof box === 'object' &&
+                 caught === sentinel && trace === 'pLbpu'",
             "let r={}; Reflect.set({set x(v){this.y=v}}, 'x', 13, r) && r.y===13",
             "let a=[9]; let s=Symbol(); a[s]=2; let k=Reflect.ownKeys(a); k[0]==='0' && k[1]==='length' && k[2]===s",
             "let o={}; Reflect.preventExtensions(o) && !Reflect.set(o, 'x', 1)",

@@ -505,15 +505,7 @@ where
         Chain::Has => Ok(Complete(Return(Value::Boolean(own.is_some())))),
         Chain::Get(receiver) => {
             let get = own.map_or(Get::Value(Value::Undefined), Get::from_descriptor);
-            Ok(match get {
-                Get::Value(value) => Complete(Return(value)),
-                Get::Getter(callee) => CallStep::Call {
-                    callee,
-                    receiver,
-                    args: Arguments::None,
-                    resume: Resume(Phase::Return),
-                },
-            })
+            Ok(get.step(receiver, &Resume(Phase::Return)))
         }
         Chain::Set { value, receiver } => {
             if let Some(set) = Set::inherited(own) {

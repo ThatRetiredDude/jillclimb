@@ -4,7 +4,7 @@
 use core::pin::pin;
 
 use jillclimb_access::{Get, Selection};
-use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, PropertyRead};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
@@ -61,15 +61,7 @@ impl Receiver {
                 return pin!(self.intercepted(host, budget, heap, owner, name)).await;
             }
         };
-        Ok(match get {
-            Get::Value(value) => CallStep::Complete(BuiltinStep::Return(value)),
-            Get::Getter(callee) => CallStep::Call {
-                callee,
-                receiver: self.0,
-                args: Arguments::None,
-                resume: (),
-            },
-        })
+        Ok(get.step(self.0, &()))
     }
 
     /// Test presence without invoking a getter. An inherited Has trap

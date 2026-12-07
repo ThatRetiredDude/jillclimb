@@ -4,6 +4,7 @@
 
 use core::pin::pin;
 
+use jillclimb_call::{Arguments, BuiltinStep, CallStep};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Descriptor, Kind, Partial};
@@ -26,6 +27,23 @@ impl Get {
             Kind::Accessor {
                 get: Some(getter), ..
             } => Self::Getter(getter),
+        }
+    }
+
+    /// Pass the original receiver and no arguments to an inherited or
+    /// own getter. A data property completes without a guest call.
+    pub const fn step<R>(self, receiver: Value, resume: &R) -> CallStep<R>
+    where
+        R: Copy,
+    {
+        match self {
+            Self::Value(value) => CallStep::Complete(BuiltinStep::Return(value)),
+            Self::Getter(callee) => CallStep::Call {
+                callee,
+                receiver,
+                args: Arguments::None,
+                resume: *resume,
+            },
         }
     }
 }

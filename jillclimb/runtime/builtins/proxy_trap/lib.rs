@@ -48,15 +48,7 @@ impl Read {
                 return Self::Indexed(Operation::Get(owner, receiver), index);
             }
         };
-        Self::Ordinary(match get {
-            Get::Value(value) => CallStep::Complete(BuiltinStep::Return(value)),
-            Get::Getter(callee) => CallStep::Call {
-                callee,
-                receiver,
-                args: Arguments::None,
-                resume: (),
-            },
-        })
+        Self::Ordinary(get.step(receiver, &()))
     }
 
     const fn presence(selection: Selection) -> Self {

@@ -144,7 +144,7 @@ impl Reference {
             pin!(self.spelling(host, budget, heap, text)).await?
         };
         match lookup {
-            Lookup::Read(get) => Ok(getter(self.receiver, get)),
+            Lookup::Read(get) => Ok(get.step(self.receiver, &Resume(Phase::Getter))),
             Lookup::Indexed(owner, index) => self.indexed(heap, owner, index),
             Lookup::Error(error) => Ok(CallStep::Complete(BuiltinStep::Error(error))),
             Lookup::Existing(key) => {
@@ -403,7 +403,9 @@ impl Reference {
         let (Action::Set { value, strict } | Action::SetFrom { value, strict, .. }) = self.action
         else {
             let got = own.map_or(Get::Value(Value::Undefined), Get::from_descriptor);
-            return Ok(Decision::Step(getter(self.receiver, got)));
+            return Ok(Decision::Step(
+                got.step(self.receiver, &Resume(Phase::Getter)),
+            ));
         };
         if let Action::SetFrom { base, .. } = self.action
             && let Value::Object(id) = self.receiver
@@ -610,18 +612,6 @@ where
         Phase::Key(..) => return Err(Fault::InvalidState),
     };
     Ok(CallStep::Complete(BuiltinStep::Return(value)))
-}
-
-const fn getter(receiver: Value, result: Get) -> CallStep<Resume> {
-    match result {
-        Get::Value(value) => CallStep::Complete(BuiltinStep::Return(value)),
-        Get::Getter(callee) => CallStep::Call {
-            callee,
-            receiver,
-            args: Arguments::None,
-            resume: Resume(Phase::Getter),
-        },
-    }
 }
 
 const fn setter(callee: ObjectId, receiver: Value, value: Value) -> CallStep<Resume> {
