@@ -175,3 +175,88 @@ fn symbol_operations() {
         );
     }
 }
+
+/// A leaf operation can reject mixed arithmetic without an integer store.
+/// `BigInt` arithmetic and numeric comparisons require the resumable driver.
+#[test]
+fn bigint_dispatch() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        let big = Value::BigInt(BigIntId::new(0));
+        let num = Value::Number(1.0);
+        let mut apply = |op| ready(unary(&Local, &mut budget, &mut heap, op, big));
+        assert_eq!(apply(UnaryOp::ToNumeric).unwrap(), BuiltinStep::Return(big));
+        assert_eq!(
+            apply(UnaryOp::Plus).unwrap(),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert!(matches!(apply(UnaryOp::Minus), Err(Fault::Unsupported)));
+
+        let mut apply = |op, a, b| ready(binary(&Local, &mut budget, &mut heap, op, a, b));
+        for (a, b) in [(big, num), (num, big)] {
+            assert_eq!(
+                apply(BinaryOp::Multiply, a, b).unwrap(),
+                BuiltinStep::Error(ErrorKind::Type)
+            );
+            assert_eq!(
+                apply(BinaryOp::StrictEqual, a, b).unwrap(),
+                BuiltinStep::Return(Value::Boolean(false))
+            );
+            for op in [BinaryOp::Equal, BinaryOp::Less] {
+                assert!(matches!(apply(op, a, b), Err(Fault::Unsupported)));
+            }
+        }
+        assert!(matches!(
+            apply(BinaryOp::Multiply, big, big),
+            Err(Fault::Unsupported)
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Only the `[[IsHTMLDDA]]` brand changes loose nullish equality, even when unbound.
+/// Operators that may need guest hooks cannot take this direct path.
+#[test]
+fn object_dispatch() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        ready(heap.reserve(&Local, &mut budget, 2, 0)).unwrap();
+        for (kind, equal) in [
+            (ObjectKind::Ordinary, false),
+            (ObjectKind::HtmlDda(None), true),
+        ] {
+            let object =
+                Value::Object(heap.create_object(&Local, &mut budget, kind, None).unwrap());
+            let bytes = budget.used(Resource::MemoryBytes);
+            let mut apply = |op, a, b| ready(binary(&Local, &mut budget, &mut heap, op, a, b));
+            for nullish in [Value::Null, Value::Undefined] {
+                for (a, b) in [(object, nullish), (nullish, object)] {
+                    for (op, expected) in [
+                        (BinaryOp::Equal, equal),
+                        (BinaryOp::NotEqual, !equal),
+                        (BinaryOp::StrictEqual, false),
+                    ] {
+                        assert_eq!(
+                            apply(op, a, b).unwrap(),
+                            BuiltinStep::Return(Value::Boolean(expected))
+                        );
+                    }
+                }
+            }
+            for op in [
+                BinaryOp::In,
+                BinaryOp::InstanceOf,
+                BinaryOp::Equal,
+                BinaryOp::Add,
+            ] {
+                assert!(matches!(
+                    apply(op, Value::Number(1.0), object),
+                    Err(Fault::Unsupported)
+                ));
+            }
+            assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        }
+    }
+}
