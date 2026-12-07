@@ -719,17 +719,23 @@ impl<H: CodeHost> RecordWrites for Builder<H> {
             Ok(storage) => storage,
             Err(error) => return Err(error.widen()),
         };
-        let Ok(len) = u32::try_from(write(bytes, budget)?) else {
-            return Err(Fault::Overflow);
-        };
-        if let Err(stop) = budget.poll(host) {
-            return Err(stop.fault());
+        // Return the callback's fault directly to avoid another wide temporary.
+        match write(bytes, budget) {
+            Err(error) => Err(error),
+            Ok(count) => {
+                let Ok(len) = u32::try_from(count) else {
+                    return Err(Fault::Overflow);
+                };
+                if let Err(stop) = budget.poll(host) {
+                    return Err(stop.fault());
+                }
+                if len > capacity {
+                    return Err(Fault::Bytecode(BytecodeError::Constant));
+                }
+                self.units = end;
+                Ok(Limbs { start, len })
+            }
         }
-        if len > capacity {
-            return Err(Fault::Bytecode(BytecodeError::Constant));
-        }
-        self.units = end;
-        Ok(Limbs { start, len })
     }
 
     fn write_constant(&mut self, value: Constant) -> Result<ConstantId, Fault<Infallible>> {

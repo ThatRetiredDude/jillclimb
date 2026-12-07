@@ -1191,6 +1191,13 @@ fn limb_callback_failure_and_retry() {
                 .unwrap();
             assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
 
+            let overflow = code.limbs(&host, &mut memory, CAPACITY, |bytes, _| {
+                assert!(bytes.iter().all(|&byte| byte == 0));
+                bytes.fill(0x80);
+                Ok(usize::MAX)
+            });
+            assert!(matches!(overflow, Err(Fault::Overflow)));
+
             let too_long = code.limbs(&host, &mut memory, CAPACITY, |bytes, _| {
                 assert!(bytes.iter().all(|&byte| byte == 0));
                 bytes.fill(0xff);
@@ -1210,7 +1217,7 @@ fn limb_callback_failure_and_retry() {
             assert_eq!(limbs.start, 1);
             assert_eq!(
                 memory.used(Resource::CompileWork),
-                3 * usize::try_from(CAPACITY).unwrap()
+                4 * usize::try_from(CAPACITY).unwrap()
             );
             let constant = code.constant(Constant::BigInt(limbs)).unwrap();
             code.emit(Instruction::LoadConstant {
