@@ -5,7 +5,7 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::{Builtin, ErrorMethod};
+use jillclimb_intrinsic::ErrorMethod;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::Value;
 
@@ -47,7 +47,7 @@ where
         host,
         budget,
         heap,
-        Builtin::Error(method),
+        jillclimb_prototype_setter::Setter::ErrorStack,
         call
     ))
     .await

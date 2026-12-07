@@ -7,7 +7,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_constructor_prototype::Step as Prototype;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_intrinsic::{Builtin, Intrinsic, IteratorMethod};
+use jillclimb_intrinsic::{Intrinsic, IteratorMethod};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
 
@@ -92,16 +92,9 @@ where
         .await?;
         return Ok(step.map_resume(|r| Resume(Next::Lazy(r))));
     }
-    if matches!(
-        method,
-        IteratorMethod::SetConstructor | IteratorMethod::SetToStringTag
-    ) {
+    if let Some(setter) = jillclimb_prototype_setter::Setter::iterator(method) {
         let step = pin!(jillclimb_prototype_setter::begin(
-            host,
-            budget,
-            heap,
-            Builtin::Iterator(method),
-            call
+            host, budget, heap, setter, call
         ))
         .await?;
         return Ok(step.map_resume(|r| Resume(Next::Write(r))));
