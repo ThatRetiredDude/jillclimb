@@ -482,6 +482,87 @@ fn race_closes_only_on_a_consumer_error() {
     assert!(!run(realm.run_next_job()).unwrap());
 }
 
+/// Failure to invoke a thenable closes the iterator. A close failure
+/// preserves the original reason, but a throwing reject escapes the call.
+#[test]
+fn combinator_close_and_reject_precedence() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        (() => {
+            const original = {}, closeError = {}, rejectError = {};
+            const throwing = {get then() { throw original; }};
+            let checked = 0;
+            for (const combine of [Promise.all, Promise.allSettled, Promise.any, Promise.race]) {
+                for (const input of [null, {then: 0}, throwing]) {
+                    let trace = "", reason;
+                    function C(executor) {
+                        executor(() => { trace += "fulfilled"; }, error => {
+                            trace += "reject";
+                            reason = error;
+                            throw rejectError;
+                        });
+                    }
+                    C.resolve = element => element;
+                    const source = {
+                        [Symbol.iterator]() { return this; },
+                        next() {
+                            if (trace) return {done: true};
+                            trace += "next ";
+                            return {value: input};
+                        },
+                        get return() {
+                            trace += "close ";
+                            throw closeError;
+                        }
+                    };
+                    try { combine.call(C, source); return false; }
+                    catch (e) { if (e !== rejectError) return false; }
+                    if (trace !== "next close reject") return false;
+                    if (input === throwing ? reason !== original : !(reason instanceof TypeError))
+                        return false;
+                    checked++;
+                }
+            }
+            return checked === 12;
+        })()
+        "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// Revocation by the capability constructor makes the next resolve
+/// lookup fail before touching the iterable. No work may escape as a job.
+#[test]
+fn revoked_combinator_rejects_before_open() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let result = eval(
+        &realm,
+        r#"
+        (() => {
+            const promise = {};
+            let trace = "";
+            const source = {get [Symbol.iterator]() { trace += "iterator "; }};
+            const ctor = Proxy.revocable(function(executor) {
+                trace += "construct ";
+                executor(() => { trace += "resolve "; }, error => {
+                    trace += error instanceof TypeError ? "reject" : "wrong";
+                });
+                ctor.revoke();
+                return promise;
+            }, {});
+            ctor.proxy.resolve = value => value;
+            return Promise.all.call(ctor.proxy, source) === promise &&
+                trace === "construct reject";
+        })()
+        "#,
+    );
+    assert_eq!(result, Value::Boolean(true));
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
 /// Ordered combinators preserve the input order and object identities,
 /// even when the second deferred input settles first.
 #[test]
