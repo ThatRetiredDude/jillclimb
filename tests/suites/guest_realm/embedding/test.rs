@@ -857,3 +857,64 @@ fn atomic_wait_reaction_realms() {
         assert!(!run(realm.run_next_job()).unwrap());
     }
 }
+
+/// A borrowed disposeAsync creates its own realm's intrinsic Promise and
+/// suppresses in its own realm after a guest callback and an await.
+#[test]
+fn async_stack_realm() {
+    let host = Services::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = host.start(&policy);
+        check(
+            &realm,
+            r"
+            const other = create(), stack = new AsyncDisposableStack();
+            const method = other.AsyncDisposableStack.prototype.disposeAsync;
+            let caught, wrong, receiver;
+            const x = {[Symbol.asyncDispose]() {receiver = this; throw 7;}};
+            stack.use(x);
+            stack.defer(() => other.Promise.reject(3));
+            const result = method.call(stack);
+            result.catch(e => {caught = e;});
+            method.call(new DisposableStack()).catch(e => {wrong = e;});
+            stack.disposed && result instanceof other.Promise && !(result instanceof Promise) &&
+                receiver === undefined && caught === undefined && wrong === undefined
+        ",
+        );
+        for _ in 0..3 {
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        check(
+            &realm,
+            r"
+            receiver === x && wrong instanceof other.TypeError &&
+                caught instanceof other.SuppressedError && caught.error === 7 &&
+                caught.suppressed === 3
+        ",
+        );
+    }
+}
+
+/// The old resource record lacks the registering realm of a sync wrapper.
+/// Decline that ambiguous operation before invoking a borrowed fallback.
+#[test]
+fn ambiguous_disposal_realm() {
+    let host = Services::default();
+    let code = program(
+        r"
+        const other = create(), stack = new AsyncDisposableStack();
+        other.AsyncDisposableStack.prototype.use.call(stack, {
+            [Symbol.dispose]() { throw 1; }
+        });
+        try { stack.disposeAsync(); } catch (e) { throw 2; }
+        ",
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = host.start(&policy);
+        assert!(matches!(
+            run(realm.execute(&code)),
+            Err(ExecutionError::Fault(Fault::Unsupported))
+        ));
+    }
+}

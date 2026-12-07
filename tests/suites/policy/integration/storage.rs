@@ -980,3 +980,54 @@ fn finite_wait_storage() {
         );
     }
 }
+
+/// Guest handlers cannot hide failures while disposing, parking, resuming
+/// or suppressing an earlier error. Failed reservations remain retryable.
+#[test]
+fn async_disposal_storage() {
+    let source = "
+        let s = new AsyncDisposableStack(), done;
+        s.defer(() => { throw 1n; });
+        s.adopt(3, v => { done = new ArrayBuffer(v); });
+        s.use({[Symbol.dispose]() { throw 2n; }});
+        s.use(null);
+        s.defer(() => { throw 3n; });
+        try {
+            s.move().disposeAsync('arg').catch(e => {
+                done = e.error === 1n && e.suppressed.error === 2n &&
+                    e.suppressed.suppressed === 3n && done.byteLength === 3
+            });
+        } catch (e) { done = false }";
+    for (preset, policy) in presets() {
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        let check = run(compile(&Local, "done", CompileOptions::default(), &policy)).unwrap();
+        let owner = Probe::default();
+        let template = run(Pristine::new(&owner, &policy)).unwrap();
+        let run_jobs = async |realm: &Realm<'_, Probe>| {
+            for _ in 0..3 {
+                assert!(pin!(realm.run_next_job()).await?);
+            }
+            assert!(!pin!(realm.run_next_job()).await?);
+            pin!(realm.execute(&check)).await
+        };
+        let purposes = &["job_buffer", "suspensions", "buffer_bytes", "bigint_buffer"];
+        exercise(preset, "dispose", purposes, |host| {
+            let realm = Realm::from_template(host, &policy, &template);
+            let future = async {
+                pin!(realm.execute(&code)).await?;
+                pin!(run_jobs(&realm)).await
+            };
+            let busy = || {
+                assert!(matches!(
+                    run(realm.run_next_job()),
+                    Err(ExecutionError::Busy)
+                ));
+            };
+            host.drive(future, busy).map(|r| match r {
+                Ok(Value::Boolean(true)) => Ok(()),
+                Err(ExecutionError::Fault(error)) => Err(error),
+                other => panic!("{other:?}"),
+            })
+        });
+    }
+}
