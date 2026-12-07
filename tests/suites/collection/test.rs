@@ -4,6 +4,7 @@
 
 use std::future::pending;
 use std::io;
+use std::ops::Range;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -62,11 +63,11 @@ struct Controls {
     cancel_write: AtomicBool,
     cancel_drop: AtomicBool,
     cancelled: AtomicBool,
-    read_len: Mutex<Option<usize>>,
-    write_len: Mutex<Option<usize>>,
+    read: Mutex<Option<Range<usize>>>,
+    write: Mutex<Option<Range<usize>>>,
 }
 
-/// Retain one hidden slot and vary view lengths only after the host's
+/// Retain one hidden slot and vary view bounds only after the host's
 /// initial read and write have passed admission.
 struct Buffer {
     state: Arc<Controls>,
@@ -74,13 +75,20 @@ struct Buffer {
     admitted: bool,
 }
 
+impl Buffer {
+    fn view(&self, control: &Mutex<Option<Range<usize>>>) -> Range<usize> {
+        if self.admitted
+            && let Some(range) = control.lock().unwrap().clone()
+        {
+            return range;
+        }
+        0..self.slots.len() - 1
+    }
+}
+
 impl AsRef<[CollectionSlot]> for Buffer {
     fn as_ref(&self) -> &[CollectionSlot] {
-        let mut len = self.slots.len() - 1;
-        if self.admitted {
-            len = self.state.read_len.lock().unwrap().unwrap_or(len);
-        }
-        &self.slots[..len]
+        &self.slots[self.view(&self.state.read)]
     }
 }
 
@@ -89,12 +97,9 @@ impl AsMut<[CollectionSlot]> for Buffer {
         if self.state.cancel_write.swap(false, Relaxed) {
             self.state.cancelled.store(true, Relaxed);
         }
-        let mut len = self.slots.len() - 1;
-        if self.admitted {
-            len = self.state.write_len.lock().unwrap().unwrap_or(len);
-        }
+        let view = self.view(&self.state.write);
         self.admitted = true;
-        &mut self.slots[..len]
+        &mut self.slots[view]
     }
 }
 
@@ -144,11 +149,33 @@ impl CollectionHost for TestHost {
 struct Fields {
     atoms: Vec<Atom>,
     position: usize,
+    refuse: Option<usize>,
+}
+
+impl Fields {
+    fn encode<H>(
+        &mut self,
+        host: &H,
+        budget: &Budget,
+        tables: &Collections<H>,
+        cursor: CollectionIterator,
+    ) -> Result<Checkpoint, SnapshotError<H::Error, io::Error>>
+    where
+        H: CollectionHost,
+    {
+        let mut out = Encoder::new(host, self, budget, 1)?;
+        tables.write_snapshot(&mut out)?;
+        cursor.write_snapshot(&mut out)?;
+        out.finish()
+    }
 }
 
 impl Writer for Fields {
     type Error = io::Error;
     fn write(&mut self, atom: Atom) -> io::Result<()> {
+        if self.refuse == Some(self.atoms.len()) {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
         self.atoms.push(atom);
         Ok(())
     }
@@ -173,10 +200,8 @@ where
     H: CollectionHost<Error = io::Error>,
 {
     let mut fields = Fields::default();
-    let mut out = Encoder::new(host, &mut fields, budget, 1).unwrap();
-    tables.write_snapshot(&mut out).unwrap();
-    cursor.write_snapshot(&mut out).unwrap();
-    (out.finish().unwrap(), fields)
+    let checkpoint = fields.encode(host, budget, tables, cursor).unwrap();
+    (checkpoint, fields)
 }
 
 fn ready<T>(future: impl Future<Output = T>) -> T {
@@ -186,13 +211,16 @@ fn ready<T>(future: impl Future<Output = T>) -> T {
     value
 }
 
-fn create(
-    tables: &mut Collections<Store>,
-    host: &Store,
+fn create<H>(
+    tables: &mut Collections<H>,
+    host: &H,
     budget: &mut Budget,
     kind: Kind,
     index: u32,
-) -> CollectionId {
+) -> CollectionId
+where
+    H: CollectionHost<Error = io::Error>,
+{
     ready(tables.reserve(host, budget, 1)).unwrap();
     let mut id = None;
     tables
@@ -507,13 +535,89 @@ fn resume_snapshot() {
     }
 }
 
+/// Refusing any atom leaves the live tables usable. Re-export preserves
+/// their shared owner IDs and the exhausted Map cursor.
+#[test]
+fn refused_export_preserves_links() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut tables = Collections::new();
+        let map = create(&mut tables, &host, &mut budget, Kind::Map, 0);
+        let set = create(&mut tables, &host, &mut budget, Kind::Set, 1);
+        let weak = create(&mut tables, &host, &mut budget, Kind::WeakMap, 2);
+        let owners = [
+            (ObjectId::new(0), map),
+            (ObjectId::new(1), set),
+            (ObjectId::new(2), weak),
+        ];
+        let [m, s, w] = owners.map(|(o, _)| Value::Object(o));
+        let links = [(map, s, w), (set, w, w), (weak, m, s)];
+        for (id, key, value) in links {
+            ready(tables.set(&host, &mut budget, id, key, value)).unwrap();
+        }
+        let mut cursor = CollectionIterator::new(map, Mode::Keys);
+        assert_eq!(
+            tables.next(&host, &mut budget, &mut cursor).unwrap(),
+            Some((s, w))
+        );
+        assert_eq!(tables.next(&host, &mut budget, &mut cursor).unwrap(), None);
+        let (_, original) = save(&host, &budget, &tables, cursor);
+        for offset in 0..original.atoms.len() {
+            let mut partial = Fields {
+                refuse: Some(offset),
+                ..Fields::default()
+            };
+            let result = partial.encode(&host, &budget, &tables, cursor);
+            assert!(
+                matches!(result, Err(SnapshotError::Codec(e)) if e.kind() == io::ErrorKind::WriteZero)
+            );
+            assert_eq!(partial.atoms, original.atoms[..offset]);
+        }
+        let (checkpoint, mut fields) = save(&host, &budget, &tables, cursor);
+        assert_eq!(fields.atoms, original.atoms);
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
+        let mut copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        let mut done = CollectionIterator::read_snapshot(&mut input).unwrap();
+        copy.validate(
+            &mut input,
+            |o, id| Ok(owners.contains(&(o, id))),
+            |v| Ok([m, s, w].contains(&v)),
+            |_| Ok(false),
+        )
+        .unwrap();
+        for (owner, id) in owners {
+            assert_eq!(copy.snapshot_owner::<io::Error>(id).unwrap(), owner);
+        }
+        assert_eq!(
+            copy.snapshot_iterator_owner::<io::Error>(done).unwrap(),
+            ObjectId::new(0)
+        );
+        input.finish().unwrap();
+        for (id, key, value) in links {
+            assert_eq!(copy.get(&host, &mut resumed, id, key).unwrap(), Some(value));
+        }
+        ready(copy.set(&host, &mut resumed, map, m, s)).unwrap();
+        assert_eq!(copy.get(&host, &mut resumed, map, m).unwrap(), Some(s));
+        assert_eq!((done.collection(), done.mode()), (map, Mode::Keys));
+        assert_eq!(copy.next(&host, &mut resumed, &mut done).unwrap(), None);
+        assert_eq!(done, cursor);
+    }
+}
+
 /// Reject excessive capacity, duplicate keys, invalid owners and references,
 /// and a cursor belonging to a different table, even with quotas disabled.
 #[test]
 fn reject_malformed_snapshots() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        reject_records(&policy);
+    }
+}
+
+fn reject_records(policy: &Policy) {
     let host = Store::default();
-    let policy = Policy::permissive();
-    let mut budget = Budget::new(&policy);
+    let mut budget = Budget::new(policy);
     let mut tables = Collections::new();
     let id = create(&mut tables, &host, &mut budget, Kind::Map, 0);
     for key in [Value::Null, Value::Undefined] {
@@ -531,50 +635,83 @@ fn reject_malformed_snapshots() {
     let mut iter = CollectionIterator::new(id, Mode::Values);
     tables.next(&host, &mut budget, &mut iter).unwrap();
     let (checkpoint, original) = save(&host, &budget, &tables, iter);
-    for (offset, bad) in [
-        (2, Atom::U64(1_000_000)),
-        (6, Atom::U32(5)),
-        (12, Atom::U8(1)),
-        (19, Atom::U8(5)),
+    // The Map's two items precede the WeakSet and its one item.
+    // A cleared position cannot follow a live one or belong to a weak table.
+    for (offset, bad, record) in [
+        (1, Atom::U64(100), None),
+        (2, Atom::U64(1 << 32), None),
+        (
+            2,
+            Atom::U64(1_000_000),
+            Some(SnapshotRecordError::Usage(Resource::MemoryBytes)),
+        ),
+        (3, Atom::U8(6), None),
+        (6, Atom::U32(5), Some(SnapshotRecordError::Reference)),
+        (10, Atom::U8(4), None),
+        (11, Atom::U32(1), Some(SnapshotRecordError::Reference)),
+        (12, Atom::U8(1), None),
+        (17, Atom::U8(4), None),
+        (19, Atom::U8(5), None),
     ] {
         let mut fields = original.clone();
         fields.atoms[offset] = bad;
         let (mut input, mut resumed) =
-            Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
+            Decoder::new(&host, &mut fields, &checkpoint, policy, 1).unwrap();
         let error = ready(Collections::read_snapshot(&host, &mut resumed, &mut input))
             .err()
             .unwrap();
-        if offset == 2 {
-            assert!(matches!(
-                error,
-                SnapshotError::Record(SnapshotRecordError::Usage(Resource::MemoryBytes))
-            ));
-        } else if offset == 6 {
-            assert!(matches!(
-                error,
-                SnapshotError::Record(SnapshotRecordError::Reference)
-            ));
-        } else {
-            assert!(
+        match record {
+            Some(expected) => assert!(
+                matches!(error, SnapshotError::Record(e) if e == expected),
+                "field {offset} got {error:?}"
+            ),
+            None => assert!(
                 matches!(error, SnapshotError::Invalid),
                 "field {offset} got {error:?}"
-            );
+            ),
         }
         assert_eq!(resumed.used(Resource::MemoryBytes), 0);
         assert_eq!(resumed.used(Resource::HostOperations), 0);
     }
-    let mut fields = original;
-    *fields.atoms.last_mut().unwrap() = Atom::U32(4);
-    let (mut input, mut resumed) =
-        Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
-    let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
-    let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
-    for bad in [cursor, CollectionIterator::new(other, Mode::Values)] {
+    let start = original.atoms.len() - 4;
+    for (offset, bad) in [(1, Atom::U8(3)), (2, Atom::U8(3)), (3, Atom::U32(0))] {
+        let mut fields = original.clone();
+        fields.atoms[start + offset] = bad;
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut fields, &checkpoint, policy, 1).unwrap();
+        let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
         assert!(matches!(
-            copy.snapshot_iterator_owner::<io::Error>(bad),
+            CollectionIterator::read_snapshot(&mut input),
+            Err(SnapshotError::Invalid)
+        ));
+        assert_eq!(
+            copy.snapshot_iterator_owner::<io::Error>(iter).unwrap(),
+            ObjectId::new(0)
+        );
+    }
+    // Both the header and the live item of another table are invalid positions.
+    for slot in [3, 4] {
+        let mut fields = original.clone();
+        *fields.atoms.last_mut().unwrap() = Atom::U32(slot);
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut fields, &checkpoint, policy, 1).unwrap();
+        let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
+        assert!(matches!(
+            copy.snapshot_iterator_owner::<io::Error>(cursor),
             Err(SnapshotError::Invalid)
         ));
     }
+    let mut fields = original;
+    let (mut input, mut resumed) =
+        Decoder::new(&host, &mut fields, &checkpoint, policy, 1).unwrap();
+    let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
+    assert_eq!(cursor, iter);
+    assert!(matches!(
+        copy.snapshot_iterator_owner::<io::Error>(CollectionIterator::new(other, Mode::Values)),
+        Err(SnapshotError::Invalid)
+    ));
     // Every heap callback can fail independently. A retry against intact
     // backing storage must still see the original links.
     for fail in 0..3 {
@@ -793,7 +930,7 @@ fn admitted_extent() {
         let (mut tables, id) = host.map(&mut budget, 3);
         let key = Value::Null;
         for len in [2, 4] {
-            *host.0.read_len.lock().unwrap() = Some(len);
+            *host.0.read.lock().unwrap() = Some(0..len);
             assert!(matches!(tables.size(id), Err(Fault::Capacity)));
             let mut fields = Fields::default();
             let mut out = Encoder::new(&host, &mut fields, &budget, 1).unwrap();
@@ -805,13 +942,13 @@ fn admitted_extent() {
                 ready(tables.reserve(&host, &mut budget, 3)),
                 Err(Fault::Capacity)
             ));
-            *host.0.read_len.lock().unwrap() = None;
-            *host.0.write_len.lock().unwrap() = Some(len);
+            *host.0.read.lock().unwrap() = None;
+            *host.0.write.lock().unwrap() = Some(0..len);
             assert!(matches!(
                 tables.set_reserved(&host, &mut budget, id, key, Value::Undefined),
                 Err(Fault::Capacity)
             ));
-            *host.0.write_len.lock().unwrap() = None;
+            *host.0.write.lock().unwrap() = None;
             assert_eq!(tables.get(&host, &mut budget, id, key).unwrap(), Some(key));
             assert_eq!(
                 budget.used(Resource::MemoryBytes),
@@ -820,12 +957,12 @@ fn admitted_extent() {
             assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         for len in [5, 7] {
-            *host.0.write_len.lock().unwrap() = Some(len);
+            *host.0.write.lock().unwrap() = Some(0..len);
             assert!(matches!(
                 ready(tables.reserve(&host, &mut budget, 3)),
                 Err(Fault::Capacity)
             ));
-            *host.0.write_len.lock().unwrap() = None;
+            *host.0.write.lock().unwrap() = None;
             assert_eq!(tables.size(id).unwrap(), 1);
             assert_eq!(
                 budget.used(Resource::MemoryBytes),
@@ -839,6 +976,116 @@ fn admitted_extent() {
             budget.used(Resource::MemoryBytes),
             6 * size_of::<CollectionSlot>()
         );
+    }
+}
+
+/// Even when an invalid host returns the right length, a different slot
+/// kind or item owner must stop deletion and leave the live cursor intact.
+#[test]
+fn shifted_links() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut tables = Collections::new();
+        ready(tables.reserve(&host, &mut budget, 6)).unwrap();
+        let a = create(&mut tables, &host, &mut budget, Kind::Map, 0);
+        let b = create(&mut tables, &host, &mut budget, Kind::Map, 1);
+        let first = Value::Null;
+        let last = Value::Undefined;
+        // The two headers precede four entries in A, B, B, A order.
+        let entries = [(a, first), (b, first), (b, last), (a, last)];
+        for (table, key) in entries {
+            tables
+                .set_reserved(&host, &mut budget, table, key, Value::Boolean(table == a))
+                .unwrap();
+        }
+        let mut cursor = CollectionIterator::new(a, Mode::Entries);
+        for key in [first, last] {
+            assert_eq!(
+                tables.next(&host, &mut budget, &mut cursor).unwrap(),
+                Some((key, Value::Boolean(true)))
+            );
+        }
+        let prior = cursor;
+        let (_, saved) = save(&host, &budget, &tables, cursor);
+        let memory = budget.used(Resource::MemoryBytes);
+
+        *host.0.read.lock().unwrap() = Some(1..7);
+        for table in [a, b] {
+            assert!(matches!(
+                tables.get(&host, &mut budget, table, first),
+                Err(Fault::InvalidState)
+            ));
+        }
+        assert!(matches!(
+            tables.next(&host, &mut budget, &mut cursor),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(cursor, prior);
+        *host.0.read.lock().unwrap() = None;
+        *host.0.write.lock().unwrap() = Some(1..7);
+        for (id, key) in entries {
+            assert!(matches!(
+                tables.delete(&host, &mut budget, id, key),
+                Err(Fault::InvalidState)
+            ));
+        }
+        *host.0.write.lock().unwrap() = None;
+        assert_eq!(save(&host, &budget, &tables, cursor).1.atoms, saved.atoms);
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert_eq!(tables.next(&host, &mut budget, &mut cursor).unwrap(), None);
+        for (id, key) in entries {
+            assert_eq!(
+                tables.get(&host, &mut budget, id, key).unwrap(),
+                Some(Value::Boolean(id == a))
+            );
+            assert!(tables.delete(&host, &mut budget, id, key).unwrap());
+            assert!(!tables.delete(&host, &mut budget, id, key).unwrap());
+        }
+        assert_eq!(tables.size(a).unwrap(), 0);
+        assert_eq!(tables.size(b).unwrap(), 0);
+    }
+}
+
+/// If an admitted view loses the only header after decoding, neither
+/// validation nor re-export may treat the exposed empty slot as a table.
+#[test]
+fn shifted_snapshot_header() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut tables = Collections::new();
+        let id = create(&mut tables, &host, &mut budget, Kind::Set, 5);
+        let (checkpoint, mut fields) = save(
+            &host,
+            &budget,
+            &tables,
+            CollectionIterator::new(id, Mode::Values),
+        );
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
+        let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
+        let owner = |o, t| Ok(o == ObjectId::new(5) && t == id);
+        *host.0.read.lock().unwrap() = Some(1..2);
+        assert!(matches!(
+            copy.validate(&mut input, owner, |_| Ok(false), |_| Ok(false)),
+            Err(SnapshotError::Invalid)
+        ));
+        assert!(matches!(
+            Fields::default().encode(&host, &resumed, &copy, cursor),
+            Err(SnapshotError::Invalid)
+        ));
+        *host.0.read.lock().unwrap() = None;
+        copy.validate(&mut input, owner, |_| Ok(false), |_| Ok(false))
+            .unwrap();
+        input.finish().unwrap();
+        assert_eq!(
+            copy.snapshot_iterator_owner::<io::Error>(cursor).unwrap(),
+            ObjectId::new(5)
+        );
+        assert_eq!(save(&host, &resumed, &copy, cursor).1.atoms, fields.atoms);
     }
 }
 
@@ -856,9 +1103,9 @@ fn restore_extent() {
             &tables,
             CollectionIterator::new(id, Mode::Values),
         );
-        for view in [&host.0.read_len, &host.0.write_len] {
+        for view in [&host.0.read, &host.0.write] {
             for len in [2, 4] {
-                *view.lock().unwrap() = Some(len);
+                *view.lock().unwrap() = Some(0..len);
                 let mut source = fields.clone();
                 let (mut input, mut resumed) =
                     Decoder::new(&host, &mut source, &checkpoint, &policy, 1).unwrap();
