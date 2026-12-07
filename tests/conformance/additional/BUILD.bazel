@@ -18,6 +18,7 @@ _PROFILES = [
     "ryu",
     "fast_float",
     "testfloat",
+    "cldr",
     "icu4x",
     "formatjs",
     "instant_addition",
