@@ -233,6 +233,18 @@ fn comparison_withholds_detached_rejections() {
     assert_eq!(Outcome::from(thrown.result.unwrap_err()), denied);
 }
 
+/// An equal value at the end of a script cannot earn credit while
+/// runnable callbacks could change the outcome.
+#[test]
+fn queued_callback_withholds_a_match() {
+    let subject = Subject::new().unwrap();
+    let result = subject.script("Promise.resolve().then(() => {throw 1;}); 42;");
+    assert_eq!(
+        Outcome::compare(result, &Observed::Number(42.0)),
+        Outcome::Ambiguous("ReadyJob".into())
+    );
+}
+
 /// Impossible `BigInt` widths exercise a representation bound. It cannot
 /// match a guest error. Invalid state, capacity and cancellation stay fatal.
 #[test]

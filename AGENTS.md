@@ -428,7 +428,8 @@
   controls for missing operations, skipped assertions and wrong errors.
   Treat upstream shell directives and tool sources as inert data.
 - Schedule jobs explicitly in each supplemental adapter. At the end of
-  `Subject::run`, check for unhandled rejections with the remaining fuel.
+  `Subject::run`, check for unhandled rejections and unexecuted ready jobs
+  with the remaining fuel. Neither observation advances the schedule.
   Forward the module's rejection unchanged to identify the evaluation
   promise that supplied a reported exception. Only `Run::result` may
   earn credit. Keep `Run::withheld()` and the transcript for audit.

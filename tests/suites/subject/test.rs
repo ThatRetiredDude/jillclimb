@@ -541,6 +541,78 @@ fn job_uses_current_eval_grant() {
     }
 }
 
+/// A queued callback never runs implicitly to complete a success or throw.
+/// Draining explicitly must reveal the callback's effects and rejection.
+#[test]
+fn queued_assertion_cannot_hide_behind_a_completion() {
+    let subject = Subject::new().unwrap();
+    let grants = Grants {
+        print: true,
+        ..Grants::default()
+    };
+    for fail in [false, true] {
+        let completion = if fail { "throw -0;" } else { "-0;" };
+        let script =
+            format!("print(1); Promise.resolve().then(() => {{print(2); throw 3;}}); {completion}");
+        for drain in [false, true] {
+            let run = subject.run(grants, |s| {
+                let result = s.script(&script);
+                if drain {
+                    s.jobs()?;
+                }
+                result
+            });
+            if drain {
+                assert!(
+                    matches!(run.result, Err(Error::UnhandledRejection)),
+                    "{run:?}"
+                );
+                assert!(run.output.iter().copied().eq("1\n2\n".encode_utf16()));
+            } else {
+                assert!(matches!(run.result, Err(Error::ReadyJob)), "{run:?}");
+                assert!(run.output.iter().copied().eq("1\n".encode_utf16()));
+            }
+            let raw = match run.withheld().unwrap() {
+                Ok(Observed::Number(raw)) if !fail => raw,
+                Err(Error::Throw(None, Observed::Number(raw))) if fail => raw,
+                other => panic!("lost script completion {other:?}"),
+            };
+            assert_eq!(raw.to_bits(), (-0.0_f64).to_bits());
+        }
+    }
+}
+
+/// Work queued after inspecting a module rejection still vetoes that
+/// exact exception. Dormant reactions alone do not make the queue ready.
+#[test]
+fn an_exempt_root_does_not_exempt_runnable_jobs() {
+    let subject = Subject::new().unwrap();
+    for ready in [false, true] {
+        let run = subject.run(Grants::default(), |s| {
+            let root = s.module("await 0; throw 7", &[]);
+            assert!(matches!(root, Err(Error::ModuleRejection(_))));
+            let p = if ready {
+                "Promise.resolve()"
+            } else {
+                "new Promise(() => {})"
+            };
+            s.script(&format!("{p}.then(() => 0)"))?;
+            root
+        });
+        let original = if ready {
+            assert!(matches!(run.result, Err(Error::ReadyJob)), "{run:?}");
+            run.withheld().unwrap()
+        } else {
+            assert!(run.withheld().is_none());
+            &run.result
+        };
+        assert!(matches!(
+            original,
+            Err(Error::Throw(None, Observed::Number(7.0)))
+        ));
+    }
+}
+
 /// Branded throws can be inspected by a guest function without replaying
 /// their effects. No handle remains callable or passable in a new realm.
 #[test]

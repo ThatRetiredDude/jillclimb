@@ -99,8 +99,8 @@ impl Subject {
     }
 
     /// Execute one case or bounded sequence. At the final checkpoint, check
-    /// native Promise rejections using the realm's remaining fuel. The check
-    /// does not run jobs. Preserve the transcript even after an abort.
+    /// native Promise rejections and runnable jobs using the remaining fuel.
+    /// Neither check runs jobs. Preserve the transcript even after an abort.
     pub fn run<T>(
         &self,
         grants: Grants,
@@ -120,7 +120,7 @@ impl Subject {
         } else {
             action(&session)
         };
-        let checked = session.check_rejections(result.as_ref().err());
+        let checked = session.check_completion(result.as_ref().err());
         let mut result = if let Err(Error::ModuleRejection(root)) = result {
             Err(Error::Throw(root.kind, root.value))
         } else {
@@ -279,7 +279,7 @@ impl Session<'_> {
 
     // Only a rejection that supplied the reported exception can be exempt.
     // Comparing reasons would allow a second Promise to reject unnoticed.
-    fn check_rejections(&self, error: Option<&Error>) -> Result<(), Error> {
+    fn check_completion(&self, error: Option<&Error>) -> Result<(), Error> {
         let detached = match error {
             Some(Error::ModuleRejection(root)) => {
                 let promise = self.local(&root.promise)?;
@@ -297,6 +297,7 @@ impl Session<'_> {
             Some(
                 Error::PendingModule
                 | Error::UnhandledRejection
+                | Error::ReadyJob
                 | Error::Unsupported
                 | Error::Denied(_)
                 | Error::Quota(_)
@@ -309,6 +310,10 @@ impl Session<'_> {
         };
         if detached {
             return Err(Error::UnhandledRejection);
+        }
+        // A callback that has yet to run can still fail an assertion.
+        if self.realm.has_ready_job().map_err(inspect_error)? {
+            return Err(Error::ReadyJob);
         }
         Ok(())
     }
@@ -440,6 +445,7 @@ pub enum Error {
     PendingModule,
     ModuleRejection(ModuleRejection),
     UnhandledRejection,
+    ReadyJob,
     Throw(Option<ErrorKind>, Observed),
     Unsupported,
     Denied(Capability),
@@ -487,6 +493,7 @@ impl fmt::Display for Error {
             Self::PendingModule => f.write_str("missing module completion"),
             Self::ModuleRejection(_) => f.write_str("rejected module evaluation"),
             Self::UnhandledRejection => f.write_str("unhandled promise rejection"),
+            Self::ReadyJob => f.write_str("unexecuted ready job"),
             Self::Throw(Some(kind), _) => write!(f, "throw {kind}"),
             Self::Throw(None, _) => f.write_str("unbranded guest throw"),
             Self::Unsupported => f.write_str("unsupported operation"),
