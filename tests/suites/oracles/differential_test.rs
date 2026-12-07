@@ -1049,6 +1049,52 @@ fn seeded_json_jobs() {
     check_restores(seed, &sources, 2, "json-jobs.tsv");
 }
 
+/// String iterator aliases must share a cursor even across a snapshot. Resuming
+/// a job must not repeat receiver conversion or split a valid surrogate pair.
+#[test]
+fn seeded_string_iterator_restores() {
+    let seed = seed();
+    let mut seq = Sequence(seed);
+    let mut sources = Vec::new();
+    for park in 0..=5 {
+        let low = 0xdc00 + seq.draw() % 1024;
+        let high = 0xd800 + seq.draw() % 1024;
+        let source = format!(
+            "const make = String.prototype[Symbol.iterator]; \
+             const receiver = {{ [Symbol.toPrimitive](hint) {{ \
+               probe(hint === 'string' && this === receiver); \
+               return '\\u{low:04x}\\u{high:04x}\\u{low:04x}\\u{high:04x}Z'; \
+             }} }}; \
+             const first = make.call(receiver), second = first; \
+             function step(it) {{ const r = it.next(); probe(r.value); probe(r.done); }} \
+             for (let i = 0; i < {park}; ++i) step(first); \
+             Promise.resolve().then(() => {{ \
+               receiver[Symbol.toPrimitive] = () => probe(7, true); \
+               for (const arg of [null, undefined]) {{ \
+                 try {{ make.call(arg); probe(false); }} catch (e) {{ probe(e instanceof TypeError); }} \
+               }} \
+               step(second); \
+             }}).then(() => {{ \
+               try {{ make.call(receiver); probe(false); }} catch (e) {{ probe(e === 7); }} \
+               for (let i = {park} + 1; i < 6; ++i) step(first); \
+               probe(first === second); \
+             }}); probe('park')"
+        );
+        let trace = observe(&source, false, true);
+        // Twelve iterator fields, two receiver conversions, two type checks,
+        // the thrown value, the park point and identity after the last job.
+        assert_eq!(
+            trace.matches("call:").count(),
+            19,
+            "{seed} {source} {trace}"
+        );
+        assert!(trace.ends_with(" call:true"), "{seed} {source} {trace}");
+        sources.push(source);
+    }
+    check_suspensions(seed, &sources, "string_iterators.tsv");
+    check_restores(seed, &sources, 1, "string_iterator_restores.tsv");
+}
+
 /// A parked for-in must retain visited and pending keys. Resume after
 /// writes through a prototype alias, including early return and throw.
 #[test]
