@@ -1,0 +1,13 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_double_conversion",
+    files = {
+        "LICENSE": "4af93c12062c58058378de2397dc1c92bbff9ddfb1d583a01c84127557ce97ca",
+        "test/cctest/gay-fixed.cc": "91844fee493ab175eafefaee377bce822d3c0c078364f40988ef72f4231752cb",
+        "test/cctest/gay-precision.cc": "3db681fe4a8456078ff5b5181e05386fbf26089323dc0ef249616f2311a10be7",
+        "test/cctest/gay-shortest.cc": "0e6777926eceb0221d6985bfd7405b99bf2423be2b248093f22fc25eecaaae59",
+    },
+    project = "google/double-conversion",
+    revision = "98be868ad0adfe5ce33f0893e5e6437a45556490",
+)

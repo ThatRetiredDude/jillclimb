@@ -6,6 +6,7 @@ _PROFILES = [
     "mjsunit",
     "chakra",
     "boa",
+    "double_conversion",
 ]
 
 test_suite(

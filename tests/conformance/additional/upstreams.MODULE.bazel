@@ -2,3 +2,4 @@
 include("//tests/conformance/additional/mjsunit:pins.MODULE.bazel")
 include("//tests/conformance/additional/chakra:pins.MODULE.bazel")
 include("//tests/conformance/additional/boa:pins.MODULE.bazel")
+include("//tests/conformance/additional/double_conversion:pins.MODULE.bazel")
