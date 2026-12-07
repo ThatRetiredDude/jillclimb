@@ -145,6 +145,39 @@ impl CollectionHost for TestHost {
     }
 }
 
+#[derive(Default)]
+struct PausedStore<const N: usize> {
+    pause: AtomicBool,
+    refuse: AtomicBool,
+    cancelled: AtomicBool,
+}
+
+impl<const N: usize> Host for PausedStore<N> {
+    type Error = std::sync::mpsc::SendError<[u8; N]>;
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+}
+
+impl<const N: usize> CollectionHost for PausedStore<N> {
+    type CollectionBuffer = Vec<CollectionSlot>;
+
+    async fn collection_buffer(&self, n: usize) -> Result<Self::CollectionBuffer, Self::Error> {
+        std::future::poll_fn(|cx| {
+            if self.pause.swap(false, Relaxed) {
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else if self.refuse.swap(false, Relaxed) {
+                Poll::Ready(Err(std::sync::mpsc::SendError([7; N])))
+            } else {
+                Poll::Ready(Ok(vec![CollectionSlot::default(); n]))
+            }
+        })
+        .await
+    }
+}
+
 #[derive(Clone, Default)]
 struct Fields {
     atoms: Vec<Atom>,
@@ -1239,4 +1272,102 @@ fn weak_tables_reject_strong_operations() {
             assert_eq!(budget.used(Resource::HostOperations), 0);
         }
     }
+}
+
+/// A deleted root can be reinserted after a dropped or refused growth.
+/// Live and restored cursors must visit the inherited subtree before the new tail.
+#[test]
+fn suspended_reinsertion_with_inline_host_errors() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            for policy in [Policy::default(), Policy::permissive()] {
+                reinsert::<8>(&policy);
+                reinsert::<24>(&policy);
+                reinsert::<64>(&policy);
+                reinsert::<128>(&policy);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn reinsert<const N: usize>(policy: &Policy) {
+    let host = PausedStore::<N>::default();
+    let mut budget = Budget::new(policy);
+    let mut tables = Collections::new();
+    let (a, b) = (Value::Null, Value::Undefined);
+    ready(tables.reserve(&host, &mut budget, 3)).unwrap();
+    let id = tables
+        .map_entry(&host, &mut budget, a, a, |_, _| Ok(ObjectId::new(0)))
+        .unwrap();
+    tables.set_reserved(&host, &mut budget, id, b, a).unwrap();
+    let mut cursor = CollectionIterator::new(id, Mode::Entries);
+    assert_eq!(
+        tables.next(&host, &mut budget, &mut cursor).unwrap(),
+        Some((a, a))
+    );
+    assert!(tables.delete(&host, &mut budget, id, a).unwrap());
+    let before = budget.used(Resource::MemoryBytes);
+    let mut cx = Context::from_waker(Waker::noop());
+    for refuse in [false, true] {
+        host.pause.store(true, Relaxed);
+        host.refuse.store(refuse, Relaxed);
+        {
+            let mut f = pin!(tables.set(&host, &mut budget, id, a, b));
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+            if refuse {
+                assert!(
+                    matches!(f.poll(&mut cx), Poll::Ready(Err(Fault::Host(e))) if e.0 == [7; N])
+                );
+            }
+        }
+        assert_eq!(tables.size(id).unwrap(), 1);
+        assert_eq!(tables.get(&host, &mut budget, id, a).unwrap(), None);
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+    host.pause.store(true, Relaxed);
+    {
+        let mut f = pin!(tables.set(&host, &mut budget, id, a, b));
+        assert!(f.as_mut().poll(&mut cx).is_pending());
+        assert!(matches!(f.poll(&mut cx), Poll::Ready(Ok(()))));
+    }
+    let mut fields = Fields::default();
+    let saved = fields.encode(&host, &budget, &tables, cursor).unwrap();
+    let (mut input, mut resumed) = Decoder::new(&host, &mut fields, &saved, policy, 1).unwrap();
+    let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    let position = CollectionIterator::read_snapshot(&mut input).unwrap();
+    input.reconcile(&resumed).unwrap();
+    input.finish().unwrap();
+    for (tables, budget, mut cursor) in [
+        (&tables, &mut budget, cursor),
+        (&copy, &mut resumed, position),
+    ] {
+        assert_eq!(tables.size(id).unwrap(), 2);
+        for (k, v) in [(b, a), (a, b)] {
+            assert_eq!(tables.get(&host, budget, id, k).unwrap(), Some(v));
+            assert_eq!(
+                tables.next(&host, budget, &mut cursor).unwrap(),
+                Some((k, v))
+            );
+        }
+        assert_eq!(tables.next(&host, budget, &mut cursor).unwrap(), None);
+    }
+    assert_eq!(resumed.used(Resource::Fuel), budget.used(Resource::Fuel));
+    fields.position = 0;
+    let (mut input, mut resumed) = Decoder::new(&host, &mut fields, &saved, policy, 1).unwrap();
+    host.pause.store(true, Relaxed);
+    {
+        let mut f = pin!(Collections::read_snapshot(&host, &mut resumed, &mut input));
+        assert!(f.as_mut().poll(&mut cx).is_pending());
+        host.cancelled.store(true, Relaxed);
+        assert!(matches!(
+            f.poll(&mut cx),
+            Poll::Ready(Err(SnapshotError::Fault(Fault::Cancelled)))
+        ));
+    }
+    assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+    assert_eq!(resumed.used(Resource::HostOperations), 0);
 }
