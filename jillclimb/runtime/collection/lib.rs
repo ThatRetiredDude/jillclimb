@@ -2,6 +2,7 @@
 //! keys. A separate forward list preserves insertion order for live cursors.
 #![no_std]
 
+use core::convert::Infallible;
 use core::num::NonZeroU32;
 use core::pin::pin;
 
@@ -455,7 +456,8 @@ impl<H: CollectionHost> Collections<H> {
                     if found.value().is_some() {
                         return Err(SnapshotError::Invalid);
                     }
-                    self.append(host, budget, id, &found, key, value)?;
+                    self.append(host, budget, id, &found, key, value)
+                        .map_err(Fault::widen)?;
                     return Ok(());
                 }
             }
@@ -535,7 +537,7 @@ impl<H: CollectionHost> Collections<H> {
         Ok(table.owner)
     }
 
-    fn slot(&self, index: u32) -> Result<Slot, Fault<H::Error>> {
+    fn slot<E>(&self, index: u32) -> Result<Slot, Fault<E>> {
         let index = offset(index)?;
         if index >= self.used {
             return Err(Fault::InvalidState);
@@ -551,7 +553,7 @@ impl<H: CollectionHost> Collections<H> {
             .ok_or(Fault::Capacity)
     }
 
-    fn table(&self, id: CollectionId) -> Result<Table, Fault<H::Error>> {
+    fn table<E>(&self, id: CollectionId) -> Result<Table, Fault<E>> {
         let Slot::Table(table) = self.slot(id.0)? else {
             return Err(Fault::InvalidState);
         };
@@ -635,6 +637,7 @@ impl<H: CollectionHost> Collections<H> {
             return Ok(());
         }
         self.append(host, budget, id, found, key, Some(value))
+            .map_err(Fault::widen)
     }
 
     /// Replacing a deleted key moves it to the end of the list while
@@ -647,7 +650,7 @@ impl<H: CollectionHost> Collections<H> {
         found: &Search,
         key: Value,
         value: Option<Value>,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<Infallible>> {
         let index = NonZeroU32::try_from(u32::try_from(self.used).map_err(|_| Fault::Overflow)?)
             .map_err(|_| Fault::InvalidState)?;
         let next = self.used.checked_add(1).ok_or(Fault::Overflow)?;
@@ -695,7 +698,7 @@ impl<H: CollectionHost> Collections<H> {
                 .item
                 .map_or_else(Branches::default, |(_, item)| item.branches),
         };
-        budget.check(host)?;
+        budget.poll(host).map_err(jillclimb_policy::Stop::fault)?;
         slot.0 = Slot::Item(item);
         *tail.unwrap_or(&mut table.first) = Some(index);
         *parent.unwrap_or(&mut table.root) = Some(index);
