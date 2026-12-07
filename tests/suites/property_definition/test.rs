@@ -442,7 +442,8 @@ fn exotic_receiver() {
 }
 
 /// An array's non-configurable length cannot be reported as read-only
-/// unless the trap changed the underlying property.
+/// unless the trap changed the underlying property. Each false claim
+/// produces a fresh intrinsic error without naming the property.
 #[test]
 fn irreversible_change() {
     let mut r = Realm::new();
@@ -484,7 +485,28 @@ fn irreversible_change() {
         },
         ..Partial::default()
     };
-    for changed in [false, true] {
+    let own_data = |r: &mut Realm, object, key: &[u16], enumerable| {
+        let property = r
+            .heap
+            .own_units(&Local, &mut r.budget, object, key)
+            .unwrap()
+            .unwrap();
+        assert!(property.configurable);
+        assert_eq!(property.enumerable, enumerable);
+        let Kind::Data {
+            value,
+            writable: true,
+        } = property.kind
+        else {
+            panic!("expected writable own data property")
+        };
+        value
+    };
+    let prototype = r.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap();
+    let mut previous = None;
+    // The first throw interns the text. Each throw adds an object and its
+    // own message property. A real restriction needs no diagnostic.
+    for (changed, added) in [(false, 3), (false, 2), (true, 0)] {
         let step = ready(jillclimb_property_definition::partial(
             &Local,
             &mut r.budget,
@@ -494,10 +516,32 @@ fn irreversible_change() {
             update,
         ))
         .unwrap();
-        let CallStep::Call { callee, resume, .. } = step else {
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
             panic!("missing trap")
         };
         assert_eq!(callee, r.function);
+        assert_eq!(receiver, Value::Object(r.argument));
+        let [target, key, Value::Object(attrs)] = args.as_ref() else {
+            panic!("missing trap arguments")
+        };
+        assert_eq!(*target, Value::Object(r.array));
+        assert_eq!(*key, r.length.value());
+        assert_eq!(
+            own_data(&mut r, *attrs, &b"writable".map(u16::from), true),
+            Value::Boolean(false)
+        );
+        assert!(
+            r.heap
+                .own_units(&Local, &mut r.budget, *attrs, &b"value".map(u16::from))
+                .unwrap()
+                .is_none()
+        );
         if changed {
             assert!(
                 r.heap
@@ -505,11 +549,43 @@ fn irreversible_change() {
                     .unwrap()
             );
         }
-        let expected = if changed {
-            TRUE
+        let slots = r.heap.slot_count().unwrap();
+        let result = finish(r.resume(resume, Ok(Value::Boolean(true))));
+        assert_eq!(
+            r.heap.kind(r.array).unwrap(),
+            ObjectKind::Array {
+                length: 7,
+                writable: !changed
+            }
+        );
+        if changed {
+            assert_eq!(result, TRUE);
         } else {
-            Error(ErrorKind::Type)
-        };
-        assert_eq!(finish(r.resume(resume, Ok(Value::Boolean(true)))), expected);
+            let Throw(Value::Object(error)) = result else {
+                panic!("expected a guest TypeError, got {result:?}")
+            };
+            assert_eq!(r.heap.kind(error).unwrap(), ObjectKind::Error);
+            assert_eq!(r.heap.prototype(error).unwrap(), Some(prototype));
+            assert_eq!(
+                r.heap.realm_of(error).unwrap(),
+                r.heap.realm_of(prototype).unwrap()
+            );
+            let Value::String(message) = own_data(&mut r, error, &b"message".map(u16::from), false)
+            else {
+                panic!("expected a string message")
+            };
+            assert_eq!(
+                r.heap.string(message).unwrap(),
+                b"Proxy handler's defineProperty trap violates invariant: \
+                  cannot report a non-configurable writable data property as non-writable"
+                    .map(u16::from)
+            );
+            if let Some((first, text)) = previous {
+                assert_ne!(error, first);
+                assert_eq!(message, text);
+            }
+            previous = Some((error, message));
+        }
+        assert_eq!(r.heap.slot_count().unwrap(), slots + added);
     }
 }
