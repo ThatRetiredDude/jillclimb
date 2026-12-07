@@ -175,6 +175,12 @@ fn immediate(
     run(pin!(realm.execute(program)))
 }
 
+/// Reuse one frame for each ready job. Pinning at every call site reserves
+/// a separate future for each step in these multi-job tests.
+fn next_job(realm: &Realm<'_, Services<'_>>) -> Result<bool, ExecutionError<TryReserveError>> {
+    run(pin!(realm.run_next_job()))
+}
+
 fn check(realm: &Realm<'_, Services<'_>>, source: &str) {
     assert_eq!(
         immediate(realm, &script(source)).unwrap(),
@@ -523,7 +529,7 @@ fn resumed_module_checks_shared_grant() {
             check(&sender, &format!("{LOCAL} {EXPORTED}"));
             let receiver = host.realm(policy);
             check(&receiver, &format!("{LOCAL} joinBlock(null,block)===block"));
-            let Value::Object(promise) = run(pin!(receiver.execute(&code))).unwrap() else {
+            let Value::Object(promise) = immediate(&receiver, &code).unwrap() else {
                 panic!("expected a module evaluation promise")
             };
             assert_eq!(receiver.promise_result(promise).unwrap(), None);
@@ -531,7 +537,7 @@ fn resumed_module_checks_shared_grant() {
                 scope.spawn(|| check(&sender, "bytes[1]=255; bytes[1]===255"));
             });
             host.revoked.store(revoke, SeqCst);
-            let resumed = run(pin!(receiver.run_next_job()));
+            let resumed = next_job(&receiver);
             if revoke {
                 assert!(matches!(
                     resumed,
@@ -545,12 +551,12 @@ fn resumed_module_checks_shared_grant() {
                 assert!(resumed.unwrap());
                 check(&sender, "bytes.toHex()==='100130405060708090'");
                 assert_eq!(receiver.promise_result(promise).unwrap(), None);
-                assert!(run(pin!(receiver.run_next_job())).unwrap());
+                assert!(next_job(&receiver).unwrap());
                 assert_eq!(
                     receiver.promise_result(promise).unwrap(),
                     Some(Value::Undefined)
                 );
-                assert!(!run(pin!(receiver.run_next_job())).unwrap());
+                assert!(!next_job(&receiver).unwrap());
                 check(&sender, "bytes.toHex()==='100130405060708090'");
             }
         });
@@ -573,21 +579,21 @@ fn cancel_between_module_jobs() {
             check(&peer, &format!("{LOCAL} {EXPORTED}"));
             let worker = host.realm(policy);
             check(&worker, &format!("{LOCAL} joinBlock(null,block)===block"));
-            let Value::Object(root) = run(pin!(worker.execute(&code))).unwrap() else {
+            let Value::Object(root) = immediate(&worker, &code).unwrap() else {
                 panic!("expected a module evaluation promise");
             };
             if commit {
-                assert!(run(pin!(worker.run_next_job())).unwrap());
+                assert!(next_job(&worker).unwrap());
             }
             assert_eq!(worker.promise_result(root).unwrap(), None);
             host.cancelled.store(true, SeqCst);
             assert!(matches!(
-                run(pin!(worker.run_next_job())),
+                next_job(&worker),
                 Err(ExecutionError::Fault(Fault::Cancelled))
             ));
             host.cancelled.store(false, SeqCst);
             assert!(matches!(
-                run(pin!(worker.run_next_job())),
+                next_job(&worker),
                 Err(ExecutionError::Fault(Fault::Cancelled))
             ));
             let expected = if commit {
@@ -627,7 +633,7 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
             else {
                 panic!("expected the installed callback")
             };
-            let Value::Object(root) = run(pin!(original.execute(&code))).unwrap() else {
+            let Value::Object(root) = immediate(&original, &code).unwrap() else {
                 panic!("expected a pending module")
             };
             let mut image = Output::new(encoding);
@@ -643,7 +649,7 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
             };
             let denied = restore(policy);
             assert!(matches!(
-                run(pin!(denied.run_next_job())),
+                next_job(&denied),
                 Err(ExecutionError::Fault(Fault::MissingCapability(
                     Capability::Extension
                 )))
@@ -658,7 +664,7 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
             limited.bind_function(callback, Some(JOIN)).unwrap();
             assert!(limited.has_ready_job().unwrap());
             assert!(matches!(
-                run(pin!(limited.run_next_job())),
+                next_job(&limited),
                 Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
             ));
             check(&peer, UNCHANGED);
@@ -671,9 +677,9 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
                 thread::scope(|s| {
                     s.spawn(|| check(&peer, "bytes[8]=255; bytes[8]===255"));
                 });
-                assert!(run(pin!(worker.run_next_job())).unwrap());
+                assert!(next_job(worker).unwrap());
                 check(&peer, "bytes.toHex()==='102030405060708000'");
-                assert!(run(pin!(worker.run_next_job())).unwrap());
+                assert!(next_job(worker).unwrap());
                 assert!(!worker.has_ready_job().unwrap());
                 assert_eq!(worker.promise_result(root).unwrap(), Some(Value::Undefined));
                 assert!(matches!(
