@@ -583,14 +583,18 @@ fn proxy_snapshot_links() {
             .unwrap();
         let revoked = ObjectKind::Proxy { kind, slots: None };
         let cleared = ObjectKind::ProxyRevoker(None);
-        for (first, second, validate) in [
-            (active, linked, false),
-            (revoked, cleared, false),
-            (active, cleared, true),
-            (revoked, linked, true),
-            (revoked, ObjectKind::Ordinary, true),
-            (ObjectKind::Ordinary, cleared, true),
+        let ordinary = ObjectKind::Ordinary;
+        for (before, first, second, validate) in [
+            (ordinary, active, linked, false),
+            (ordinary, revoked, cleared, false),
+            (ordinary, active, cleared, true),
+            (ordinary, revoked, linked, true),
+            (ordinary, revoked, ordinary, true),
+            (ordinary, ordinary, cleared, true),
+            (ordinary, ordinary, revoked, true),
+            (cleared, ordinary, ordinary, true),
         ] {
+            heap.set_kind(target, before).unwrap();
             heap.set_kind(proxy, first).unwrap();
             heap.set_kind(revoker, second).unwrap();
             let (mut records, checkpoint) = Packet::capture(&host, &budget, &heap);
@@ -606,8 +610,48 @@ fn proxy_snapshot_links() {
             } else {
                 finish(Heap::read_snapshot(&host, &mut resumed, &mut input))
             };
-            assert!(matches!(result, Err(SnapshotError::Invalid)));
+            let expected = if validate {
+                SnapshotError::Record(SnapshotRecordError::Reference)
+            } else {
+                SnapshotError::Invalid
+            };
+            assert_eq!(result.err(), Some(expected));
             assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+        }
+
+        // Shorten the target and handler views or the cleared revoker view,
+        // then the preceding proxy view. Retry the original image last.
+        heap.set_kind(target, ordinary).unwrap();
+        for (first, second, reads) in [(active, linked, 3), (revoked, cleared, 2)] {
+            heap.set_kind(proxy, first).unwrap();
+            heap.set_kind(revoker, second).unwrap();
+            let (records, checkpoint) = Packet::capture(&host, &budget, &heap);
+            for short in (0..=reads).rev() {
+                let mut data = records.clone();
+                let (mut input, mut resumed) =
+                    Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+                let result = finish(Heap::stage_snapshot(
+                    &host,
+                    &mut resumed,
+                    &mut input,
+                    |kind| {
+                        assert_eq!(kind, first);
+                        host.short_read.store(short, Relaxed);
+                        Ok(true)
+                    },
+                ));
+                assert_eq!(host.short_read.load(Relaxed), 0);
+                if short == 0 {
+                    let restored = result.unwrap();
+                    input.finish().unwrap();
+                    assert_eq!(restored.kind(proxy).unwrap(), first);
+                    assert_eq!(restored.kind(revoker).unwrap(), second);
+                } else {
+                    assert_eq!(result.err(), Some(SnapshotError::Fault(Fault::Capacity)));
+                    assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+                }
+                assert_eq!(host.live.load(Relaxed), 1);
+            }
         }
     }
 }

@@ -1336,20 +1336,21 @@ fn await_handlers_are_private_and_paired() {
             reject(&[(second + 3, peer)]);
             reject(&[(second + 1, owner), (second + 3, peer)]);
             reject(&[(first + 1, function), (first + 3, function)]);
-            let guest_handler = stream.unique(&[U8(1), function, U8(0), U8(1)]) + 1;
-            for target in [
-                stream.unique(&[U8(13), function, U32(0)]) + 1,
-                stream.unique(&[U8(82), U8(1), U8(1), function]) + 3,
-                stream.unique(&[U8(53), U8(6), function]) + 2,
-                stream.unique(&[U8(54), function]) + 1,
-                guest_handler,
+            let invalid = SnapshotError::Invalid;
+            for (target, expected) in [
+                (stream.unique(&[U8(13), function, U32(0)]) + 1, &invalid),
+                (
+                    stream.unique(&[U8(82), U8(1), U8(1), function]) + 3,
+                    &reference,
+                ),
+                (stream.unique(&[U8(53), U8(6), function]) + 2, &invalid),
+                (stream.unique(&[U8(54), function]) + 1, &invalid),
+                (
+                    stream.unique(&[U8(1), function, U8(0), U8(1)]) + 1,
+                    &reference,
+                ),
             ] {
                 for hidden in [owner, peer] {
-                    let expected = if target == guest_handler {
-                        &reference
-                    } else {
-                        &SnapshotError::Invalid
-                    };
                     stream.reject(&policy, &checkpoint, &[(target, hidden)], expected);
                 }
             }

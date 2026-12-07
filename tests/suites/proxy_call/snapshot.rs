@@ -233,18 +233,19 @@ fn malformed_links() {
             .windows(2)
             .position(|row| row == [Atom::U8(5), Atom::U32(proxy.index() + 1)])
             .unwrap();
-        for (index, replacement) in [
-            (at + 1, Atom::U8(0)),
-            (at + 4, Atom::U8(0)),
-            (at + 4, Atom::U8(1)),
-            (at + 4, Atom::U8(3)),
-            (at + 5, Atom::U8(2)),
-            (at + 6, Atom::U32(proxy.index())),
-            (at + 6, atoms[at + 7]),
-            (at + 7, Atom::U32(u32::MAX)),
-            (at + 7, Atom::U32(0)),
-            (revoke + 2, Atom::U32(proxy.index() - 1)),
-            (prop + 1, Atom::U32(proxy.index())),
+        let reference = Some(SnapshotRecordError::Reference);
+        for (index, replacement, cause) in [
+            (at + 1, Atom::U8(0), None),
+            (at + 4, Atom::U8(0), reference),
+            (at + 4, Atom::U8(1), None),
+            (at + 4, Atom::U8(3), None),
+            (at + 5, Atom::U8(2), Some(SnapshotRecordError::Flag)),
+            (at + 6, Atom::U32(proxy.index()), reference),
+            (at + 6, atoms[at + 7], None),
+            (at + 7, Atom::U32(u32::MAX), reference),
+            (at + 7, Atom::U32(0), reference),
+            (revoke + 2, Atom::U32(proxy.index() - 1), reference),
+            (prop + 1, Atom::U32(proxy.index()), None),
         ] {
             let mut corrupt = Output::new(encoding);
             for (i, atom) in atoms.iter().copied().enumerate() {
@@ -252,23 +253,29 @@ fn malformed_links() {
                     .write(if i == index { replacement } else { atom })
                     .unwrap();
             }
-            let error = run(Realm::restore(
-                &Local,
-                &policy,
-                &checkpoint,
-                &mut corrupt.input(),
-            ))
-            .err()
-            .unwrap();
-            if index == at + 5 {
-                assert!(matches!(
-                    error,
-                    SnapshotError::Record(SnapshotRecordError::Flag)
-                ));
-            } else {
+            for ceiling in [Policy::default(), Policy::permissive()] {
+                let error = run(Realm::restore(
+                    &Local,
+                    &ceiling,
+                    &checkpoint,
+                    &mut corrupt.input(),
+                ))
+                .err()
+                .unwrap();
+                if let Some(expected) = cause {
+                    let source = std::error::Error::source(&error).unwrap();
+                    assert_eq!(
+                        source.downcast_ref::<SnapshotRecordError>(),
+                        Some(&expected)
+                    );
+                }
+                let correct = match cause {
+                    Some(expected) => matches!(error, SnapshotError::Record(e) if e == expected),
+                    None => matches!(error, SnapshotError::Invalid),
+                };
                 assert!(
-                    matches!(error, SnapshotError::Invalid),
-                    "atom {index} replaced with {replacement:?}"
+                    correct,
+                    "atom {index} replaced with {replacement:?} gave {error:?}"
                 );
             }
         }

@@ -4204,31 +4204,15 @@ impl<H: HeapHost> Heap<H> {
                 if object.prototype.is_some() || object.last.is_some() || !object.extensible {
                     return Err(SnapshotError::Invalid);
                 }
-                if let Some(slots) = slots {
-                    // The VM checks constructor eligibility against verified
-                    // function metadata, including indirect bound targets.
-                    if slots.target.index() >= index
-                        || slots.handler.index() >= index
-                        || self.kind(slots.target)?.is_callable() != object.kind.is_callable()
-                    {
-                        return Err(SnapshotError::Invalid);
-                    }
-                    self.object(slots.handler)?;
-                } else {
-                    let next = index.checked_add(1).ok_or(SnapshotError::Invalid)?;
-                    if self.kind(ObjectId::new(next))? != ObjectKind::ProxyRevoker(None) {
-                        return Err(SnapshotError::Invalid);
-                    }
-                }
+                return SnapshotError::require_link(
+                    self.proxy_links(index, slots, object.kind.is_callable())
+                        .map_err(Fault::widen),
+                );
             }
             ObjectKind::ProxyRevoker(link) => {
-                let proxy = ObjectId::new(index.checked_sub(1).ok_or(SnapshotError::Invalid)?);
-                let ObjectKind::Proxy { slots, .. } = self.kind(proxy)? else {
-                    return Err(SnapshotError::Invalid);
-                };
-                if link != slots.map(|_| proxy) {
-                    return Err(SnapshotError::Invalid);
-                }
+                return SnapshotError::require_link(
+                    self.revoker_link(index, link).map_err(Fault::widen),
+                );
             }
             ObjectKind::String(id) => {
                 self.string(id)?;
@@ -4347,6 +4331,37 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         Ok(())
+    }
+
+    /// The VM separately checks constructor eligibility, including indirect
+    /// bound targets. A revoked proxy still needs its adjacent cleared revoker.
+    fn proxy_links(
+        &self,
+        index: u32,
+        slots: Option<ProxySlots>,
+        callable: bool,
+    ) -> Result<bool, Fault<Infallible>> {
+        let Some(slots) = slots else {
+            let next = index.checked_add(1).ok_or(Fault::InvalidState)?;
+            return Ok(self.kind_compact(ObjectId::new(next))? == ObjectKind::ProxyRevoker(None));
+        };
+        if slots.target.index() >= index
+            || slots.handler.index() >= index
+            || self.kind_compact(slots.target)?.is_callable() != callable
+        {
+            return Ok(false);
+        }
+        self.object(slots.handler)?;
+        Ok(true)
+    }
+
+    /// Revocation clears the link and both proxy slots together.
+    fn revoker_link(&self, index: u32, link: Option<ObjectId>) -> Result<bool, Fault<Infallible>> {
+        let proxy = ObjectId::new(index.checked_sub(1).ok_or(Fault::InvalidState)?);
+        let ObjectKind::Proxy { slots, .. } = self.kind_compact(proxy)? else {
+            return Ok(false);
+        };
+        Ok(link == slots.map(|_| proxy))
     }
 
     /// Both captured handles must name earlier objects. A non-callable
