@@ -110,14 +110,4 @@ iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::a generator that throws 
 iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::stepping a generator that is executing throws
 iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::a yield* result with a throwing getter marks the iteration as done
 iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::%GeneratorPrototype%.next rejects iterator helpers
-iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::return added to %ArrayIteratorPrototype%
-iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::return added to %IteratorPrototype%
-iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::return added to Object.prototype
-iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::return added to a prototype with a dictionary shape
-iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::a getter for return runs on every close
-iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::an own return method
-iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::generators run their finally blocks
-iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::proxies see every lookup of return
-iterators/iterator-close-return-lookup.js::yield* looks up return and throw every time::return added to the prototype of the inner iterator
-iterators/iterator-close-return-lookup.js::yield* looks up return and throw every time::throw added to the prototype of the inner iterator
 iterators/string-iterator.js::__$$TOP_LEVEL$$__::casts |this| to string

@@ -9,6 +9,9 @@ use std::path::Path;
 use observations::{Outcome, Result};
 use subject::{Code, CompileOptions, Grants, Observed, Subject};
 
+// Original scripts repeat thousands of iterator checks in a single realm.
+// Give every script, control and probe the same finite budget with no retries.
+const FUEL: usize = 20_000_000;
 const INVENTORY: &str = include_str!("assertions.tsv");
 const RECORDER: &str = include_str!("recorder.js");
 // The 16 original matchers used by the profile, with their four helpers.
@@ -324,7 +327,7 @@ fn libjs() -> Result<()> {
             cases.push((id, (script, index)));
         }
     }
-    let subject = Subject::new().map_err(|e| format!("{e:?}"))?;
+    let subject = Subject::with_fuel(FUEL).map_err(|e| format!("{e:?}"))?;
     let setup = setup(&subject, &root)?;
     let mut current = None;
     let mut results = Vec::new();
@@ -341,7 +344,7 @@ fn libjs() -> Result<()> {
 /// never satisfy a test. `LibJS` diagnostics require both class and substring.
 #[test]
 fn matcher_controls() -> Result<()> {
-    let subject = Subject::new().map_err(|e| format!("{e:?}"))?;
+    let subject = Subject::with_fuel(FUEL).map_err(|e| format!("{e:?}"))?;
     let root = observations::upstream()?.join("Tests/LibJS/Runtime");
     let setup = setup(&subject, &root)?;
     let mut script = Script {
@@ -412,7 +415,7 @@ fn matcher_controls() -> Result<()> {
 /// status values invalidate a whole file, even when some callbacks passed.
 #[test]
 fn registration_controls() -> Result<()> {
-    let subject = Subject::new().map_err(|e| format!("{e:?}"))?;
+    let subject = Subject::with_fuel(FUEL).map_err(|e| format!("{e:?}"))?;
     let script = Script {
         path: "controls",
         source: String::new(),
