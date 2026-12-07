@@ -233,6 +233,86 @@ fn generic_receiver() {
     ));
 }
 
+/// Rejected receivers and symbol conversions preserve a prior match.
+/// Sending exec to the symbol dispatcher is a separate internal error.
+#[test]
+fn rejected_calls_keep_history() {
+    let mut f = Fixture::new();
+    let id = f.pattern("(a)", "g");
+    let input = Value::String(f.string("ba"));
+    let symbol = Value::Symbol(f.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    let initial = f.heap.regexp_history().unwrap();
+    f.last(id, Value::Number(4.0), true);
+    assert_eq!(
+        f.call(id, RegExpMethod::Search, input).unwrap(),
+        BuiltinStep::Return(Value::Number(1.0))
+    );
+    let history = f.heap.regexp_history().unwrap();
+    assert_ne!(history, initial);
+    let error = BuiltinStep::Error(ErrorKind::Type);
+    // A flags object would require guest coercion. Converting the subject first
+    // must still reject a symbol without asking the VM to resume the call.
+    f.property(id, "flags", Descriptor::data(Value::Object(id)));
+    let slots = f.heap.slot_count().unwrap();
+    for method in [RegExpMethod::Search, RegExpMethod::Match] {
+        let call = Call {
+            receiver: Value::Null,
+            args: &[Value::Object(id)],
+            new_target: None,
+        };
+        assert_eq!(
+            ready(jillclimb_regexp_symbols::call(
+                &Local,
+                &mut f.budget,
+                &mut f.heap,
+                method,
+                call
+            ))
+            .unwrap(),
+            error
+        );
+        assert_eq!(f.call(id, method, symbol).unwrap(), error);
+    }
+    assert!(matches!(
+        f.call(id, RegExpMethod::Match, input),
+        Err(Fault::Unsupported)
+    ));
+    f.property(id, "flags", Descriptor::data(symbol));
+    assert_eq!(f.call(id, RegExpMethod::Match, input).unwrap(), error);
+    assert!(matches!(
+        f.call(id, RegExpMethod::Exec, input),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(f.get(id, "lastIndex"), Value::Number(4.0));
+    assert_eq!(f.heap.regexp_history().unwrap(), history);
+    assert_eq!(f.heap.slot_count().unwrap(), slots);
+}
+
+/// A generic receiver with a frozen index must reject the required reset
+/// before resolving its custom exec. Search distinguishes -0 from +0.
+#[test]
+fn generic_reset_precedes_exec() {
+    let mut f = Fixture::new();
+    let flags = Value::String(f.string("g"));
+    let callable = Value::Object(f.heap.intrinsic(Intrinsic::RegExp).unwrap());
+    ready(f.heap.reserve(&Local, &mut f.budget, 1, 0)).unwrap();
+    let id = f
+        .heap
+        .create_object(&Local, &mut f.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    f.property(id, "flags", Descriptor::data(flags));
+    f.property(id, "exec", Descriptor::data(callable));
+    f.last(id, Value::Number(-0.0), false);
+    for method in [RegExpMethod::Search, RegExpMethod::Match] {
+        assert_eq!(
+            f.call(id, method, Value::Undefined).unwrap(),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert!(f.get(id, "lastIndex").same_value(Value::Number(-0.0)));
+        assert_eq!(f.get(id, "exec"), callable);
+    }
+}
+
 /// A guest can request repeated matches without advancing native exec.
 /// Fuel exhaustion stays terminal and the original index survives.
 #[test]

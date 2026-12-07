@@ -123,6 +123,36 @@ fn invalid_cause() {
     assert_eq!(heap.slot_count().unwrap(), before);
 }
 
+/// An existing UTF-16 message needs no second string reservation. Both
+/// properties keep the same string even at the exact heap memory limit.
+#[test]
+fn shared_message_at_capacity() {
+    let (_, budget, _) = setup(&Policy::default());
+    let memory = budget.used(Resource::MemoryBytes);
+    let mut units = [0x61; 36];
+    units[0] = 0xd800;
+    units[1] = 0;
+    units[35] = 0xdc00;
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::MemoryBytes, Limit::Finite(memory));
+        let (mut heap, mut budget, proto) = setup(&policy);
+        let text = heap.intern(&Local, &mut budget, &units).unwrap();
+        let message = Some(Value::String(text));
+        let id =
+            ready(Details::Cause(message).create(&Local, &mut budget, &mut heap, proto, message))
+                .unwrap();
+        assert_eq!(heap.prototype(id).unwrap(), Some(proto));
+        assert_eq!(field(&heap, &mut budget, id, "message"), message);
+        assert_eq!(field(&heap, &mut budget, id, "cause"), message);
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+        assert!(matches!(
+            ready(heap.reserve(&Local, &mut budget, 0, 1)),
+            Err(Fault::Exhausted(Resource::MemoryBytes))
+        ));
+        assert_eq!(heap.string(text).unwrap(), units);
+    }
+}
+
 fn with_root(policy: &Policy, root: Intrinsic) -> (Heap<Local>, Budget, ObjectId) {
     let mut budget = Budget::new(policy);
     let mut heap = Heap::new();
