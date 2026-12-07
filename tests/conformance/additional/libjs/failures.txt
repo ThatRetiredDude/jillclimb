@@ -8,13 +8,8 @@ builtins/Iterator/Iterator.js::errors::called without new
 builtins/Iterator/Iterator.js::errors::cannot be directly constructed
 builtins/Iterator/Iterator.prototype.@@toStringTag.js::errors::setter called on non-object
 builtins/Iterator/Iterator.prototype.@@toStringTag.js::errors::cannot set the built-in Iterator's toStringTag
-builtins/Iterator/Iterator.prototype.chunks.js::errors::size must be an integral number without coercion
-builtins/Iterator/Iterator.prototype.chunks.js::errors::size must be in the array length range
 builtins/Iterator/Iterator.prototype.constructor.js::errors::setter called on non-object
 builtins/Iterator/Iterator.prototype.constructor.js::errors::cannot set the built-in Iterator's constructor
-builtins/Iterator/Iterator.prototype.drop.js::errors::called with non-numeric object
-builtins/Iterator/Iterator.prototype.drop.js::errors::argument validation closes underlying iterator
-builtins/Iterator/Iterator.prototype.drop.js::errors::called with invalid numbers
 builtins/Iterator/Iterator.prototype.flatMap.js::errors::called with non-callable object
 builtins/Iterator/Iterator.prototype.flatMap.js::errors::argument validation closes underlying iterator
 builtins/Iterator/Iterator.prototype.flatMap.js::errors::iterator's next method throws
@@ -32,11 +27,6 @@ builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::return is forw
 builtins/Iterator/Iterator.prototype.join.js::errors::called with non-stringable object
 builtins/Iterator/Iterator.prototype.join.js::errors::argument validation closes underlying iterator
 builtins/Iterator/Iterator.prototype.reduce.js::errors::no available initial value
-builtins/Iterator/Iterator.prototype.take.js::errors::called with non-numeric object
-builtins/Iterator/Iterator.prototype.take.js::errors::argument validation closes underlying iterator
-builtins/Iterator/Iterator.prototype.take.js::errors::called with invalid numbers
-builtins/Iterator/Iterator.prototype.windows.js::errors::size must be an integral number without coercion
-builtins/Iterator/Iterator.prototype.windows.js::errors::size must be in the array length range
 builtins/Iterator/Iterator.zip.js::errors::called with non-Object
 builtins/Iterator/Iterator.zip.js::errors::mode is not valid
 builtins/Iterator/Iterator.zip.js::errors::padding is not valid
