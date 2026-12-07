@@ -2,6 +2,8 @@
 //! separate Script evaluations in a fresh context, as in `core/engine/src/lib.rs`.
 //! The pinned Rust files are input data only. Discard no JavaScript assertions.
 //! Native diagnostic text is Boa-specific and is still required for credit.
+//! For early errors, render identified public compiler diagnostics in Boa's
+//! spelling. For runtime exceptions, read the original guest error's message.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -9,7 +11,10 @@ use std::fmt::Write;
 use std::fs;
 
 use jillclimb_observations::{Outcome, Result, Sha256};
-use jillclimb_subject::{Error, ErrorKind, Grants, Observed, Session, Subject};
+use jillclimb_subject::{
+    CompileError, CompileOptions, Error, ErrorKind, Grants, Observed, RegExpSyntax, Session,
+    Subject,
+};
 
 // Independently expanded language actions, in upstream order.
 const ACTION_DIGEST: &str = "2f6f3fabbc3182fa6e409b4d726d6091fc67ad68fbf0b9a5c599284bffe532a5";
@@ -40,21 +45,31 @@ impl Action {
 
     fn evaluate(
         &self,
+        subject: &Subject,
         session: &Session<'_>,
         trace: &mut String,
     ) -> std::result::Result<Step, Error> {
-        let observed = session.script(&self.source);
+        let observed = match subject.compile_detailed(&self.source, CompileOptions::default()) {
+            Ok(code) => session.execute(&code),
+            Err(error @ CompileError::Syntax { offset, cause }) => {
+                write!(trace, " #{}=Err({error:?})", self.ordinal).unwrap();
+                let Expected::Native(ErrorKind::Syntax, text) = &self.expected else {
+                    return Err(error.into());
+                };
+                let Some(message) = literal_message(&self.source, offset, cause)? else {
+                    return Ok(Step::Diagnostic(Outcome::Unsupported(format!(
+                        "no diagnostic for {:?}",
+                        self.expected
+                    ))));
+                };
+                write!(trace, " rendered={message:?}").unwrap();
+                return Ok(self.diagnostic(message == *text));
+            }
+            Err(error @ CompileError::Fault(_)) => Err(error.into()),
+        };
         write!(trace, " #{}={observed:?}", self.ordinal).unwrap();
         let matched = match (&self.expected, observed) {
             (_, Ok(value)) => self.expected.matches(&value),
-            (Expected::Native(ErrorKind::Syntax, _), Err(Error::Syntax(_))) => {
-                // The public compile error carries an offset but no native
-                // diagnostic. A phase/kind match cannot satisfy this action.
-                return Ok(Step::Diagnostic(Outcome::Unsupported(format!(
-                    "no diagnostic for {:?}",
-                    self.expected
-                ))));
-            }
             (
                 Expected::Native(ErrorKind::Type, text),
                 Err(Error::Throw(Some(ErrorKind::Type), Observed::Object(error))),
@@ -84,14 +99,8 @@ impl Action {
                 };
                 let diagnostic = session.call_object(&getter, &error)?;
                 write!(trace, " message={diagnostic:?}").unwrap();
-                if !matches!(diagnostic, Observed::String(units) if units.iter().copied().eq(text.encode_utf16()))
-                {
-                    return Ok(Step::Diagnostic(Outcome::Mismatch(format!(
-                        "expected {:?}",
-                        self.expected
-                    ))));
-                }
-                true
+                let equal = matches!(diagnostic, Observed::String(units) if units.iter().copied().eq(text.encode_utf16()));
+                return Ok(self.diagnostic(equal));
             }
             (_, Err(error)) => return Err(error),
         };
@@ -102,6 +111,14 @@ impl Action {
                 "expected {:?}",
                 self.expected
             ))))
+        }
+    }
+
+    fn diagnostic(&self, equal: bool) -> Step {
+        if equal {
+            Step::Matched
+        } else {
+            Step::Diagnostic(Outcome::Mismatch(format!("expected {:?}", self.expected)))
         }
     }
 }
@@ -355,6 +372,44 @@ impl<'a> Reader<'a> {
     }
 }
 
+// Boa's lexer/regex.rs wraps a regress error at the literal start.
+// Its UTF-8 cursor counts code points from one and consumes CRLF together.
+// Render only identified causes. Never infer a reason from the pattern.
+fn literal_message(
+    source: &str,
+    offset: usize,
+    cause: Option<RegExpSyntax>,
+) -> std::result::Result<Option<String>, Error> {
+    let reason = match cause {
+        Some(RegExpSyntax::AtomCharacter) => "Invalid atom character",
+        Some(RegExpSyntax::Quantifier) => "Invalid quantifier",
+        None | Some(RegExpSyntax::Pattern | RegExpSyntax::Backreference) => return Ok(None),
+    };
+    let Some((prefix, rest)) = source.split_at_checked(offset) else {
+        return Err(Error::Setup("invalid syntax offset".into()));
+    };
+    if !rest.starts_with('/') {
+        return Err(Error::Setup("expected literal at syntax offset".into()));
+    }
+    let mut line = 1_usize;
+    let mut column = 1_usize;
+    let mut chars = prefix.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            chars.next_if_eq(&'\n');
+        }
+        if matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}') {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    Ok(Some(format!(
+        "Invalid regular expression literal: {reason} at line {line}, col {column}"
+    )))
+}
+
 fn sequence(subject: &Subject, actions: &[Action]) -> Outcome {
     let mut trace = String::new();
     let run = subject.run(Grants::default(), |session| {
@@ -366,7 +421,7 @@ fn sequence(subject: &Subject, actions: &[Action]) -> Outcome {
             if diagnostic.is_some() {
                 trace.push_str(" post-failure");
             }
-            match action.evaluate(session, &mut trace)? {
+            match action.evaluate(subject, session, &mut trace)? {
                 Step::Matched => {}
                 Step::Diagnostic(failure) => {
                     write!(trace, " diagnostic={failure:?}").unwrap();
@@ -377,6 +432,9 @@ fn sequence(subject: &Subject, actions: &[Action]) -> Outcome {
         }
         Ok(diagnostic.unwrap_or_else(|| Outcome::Pass("complete".into())))
     });
+    if let Some(prior) = run.withheld() {
+        write!(trace, " withheld={prior:?}").unwrap();
+    }
     run.result.unwrap_or_else(Outcome::from).with_detail(&trace)
 }
 
@@ -519,6 +577,150 @@ fn native_error_controls() -> Result<()> {
                     | (Outcome::Unsupported(_), "unsupported")
             ),
             "{body}: {actual:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Compare the exact cause, phase and code-point position. A guest throw
+/// with the expected text or an unrelated early error cannot supply proof.
+#[test]
+fn literal_error_controls() -> Result<()> {
+    const ATOM: &str =
+        "Invalid regular expression literal: Invalid atom character at line 1, col 1";
+    const QUANT: &str = "Invalid regular expression literal: Invalid quantifier at line 1, col 1";
+    let subject = Subject::new()?;
+    let valid = subject.script(r"/\]/u.test(']') && /c\{/u.test('c{')")?;
+    assert!(matches!(valid, Observed::Boolean(true)));
+    let thrown = format!("throw new SyntaxError('{ATOM}');");
+    for (source, expected, result) in [
+        ("/]/u", ATOM, "pass"),
+        ("/b{/u", QUANT, "pass"),
+        ("/=x{/u", QUANT, "pass"),
+        ("/b{7,3}/", QUANT, "pass"),
+        ("/b{/u", ATOM, "mismatch"),
+        ("/]/u", QUANT, "mismatch"),
+        (" /]/u", ATOM, "mismatch"),
+        ("\r\n/]/u", ATOM, "mismatch"),
+        ("/]/", ATOM, "mismatch"),
+        ("/b{/", QUANT, "mismatch"),
+        ("/x/ww", ATOM, "unsupported"),
+        (r"/\1/u", QUANT, "unsupported"),
+        ("/^+/u", QUANT, "unsupported"),
+        ("/{3}/", ATOM, "unsupported"),
+        ("let a; let a;", ATOM, "unsupported"),
+        ("new RegExp(']', 'u')", ATOM, "mismatch"),
+        (thrown.as_str(), ATOM, "mismatch"),
+        (
+            "// /\r\n/*a\u{2028}b\u{2029}c\rd\ne */\t/*🧪é*/ /]/u",
+            "Invalid regular expression literal: Invalid atom character at line 6, col 13",
+            "pass",
+        ),
+    ] {
+        let outcome = sequence(
+            &subject,
+            &[Action {
+                ordinal: 1,
+                source: source.into(),
+                expected: Expected::Native(ErrorKind::Syntax, expected.into()),
+            }],
+        );
+        assert!(
+            matches!(
+                (&outcome, result),
+                (Outcome::Pass(_), "pass")
+                    | (Outcome::Mismatch(_), "mismatch")
+                    | (Outcome::Unsupported(_), "unsupported")
+            ),
+            "{source:?}: {outcome:?}"
+        );
+    }
+    for offset in [0, 1, 3, usize::MAX] {
+        let error = literal_message("é/", offset, Some(RegExpSyntax::AtomCharacter)).unwrap_err();
+        assert!(matches!(error, Error::Setup(_)));
+    }
+    let oversized = Action {
+        ordinal: 1,
+        source: format!("/]/u;{}", " ".repeat(1 << 20)),
+        expected: Expected::Native(ErrorKind::Syntax, ATOM.into()),
+    };
+    assert!(matches!(
+        sequence(&subject, &[oversized]),
+        Outcome::Quota(_)
+    ));
+    Ok(())
+}
+
+/// A rejected script has no effects. Keep running later actions in the
+/// original realm after a wrong message, without restoring credit.
+#[test]
+fn literal_failure_keeps_the_sequence() -> Result<()> {
+    let subject = Subject::new()?;
+    let actions = [
+        Action {
+            ordinal: 1,
+            source: "var n = 7;".into(),
+            expected: Expected::Run,
+        },
+        Action {
+            ordinal: 2,
+            source: "n++; /q{/u".into(),
+            expected: Expected::Native(ErrorKind::Syntax, "wrong".into()),
+        },
+        Action {
+            ordinal: 3,
+            source: "n".into(),
+            expected: Expected::Number(7),
+        },
+    ];
+    let outcome = sequence(&subject, &actions);
+    assert!(
+        matches!(outcome, Outcome::Mismatch(trace) if trace.contains("post-failure #3=Ok(Number(7.0))"))
+    );
+    Ok(())
+}
+
+/// A genuine later syntax diagnostic cannot make an earlier rejection
+/// or queued assertion disappear at the common host's completion check.
+#[test]
+fn earlier_promise_failure_withholds_diagnostic_credit() -> Result<()> {
+    let subject = Subject::new()?;
+    for (script, terminal) in [
+        ("Promise.reject(1)", "UnhandledRejection"),
+        ("Promise.resolve().then(() => { throw 2; })", "ReadyJob"),
+    ] {
+        let actions = [
+            Action {
+                ordinal: 1,
+                source: script.into(),
+                expected: Expected::Run,
+            },
+            Action {
+                ordinal: 2,
+                source: "/]/u".into(),
+                expected: Expected::Native(
+                    ErrorKind::Syntax,
+                    "Invalid regular expression literal: Invalid atom character at line 1, col 1"
+                        .into(),
+                ),
+            },
+            Action {
+                ordinal: 3,
+                source: "/m{/u".into(),
+                expected: Expected::Native(
+                    ErrorKind::Syntax,
+                    "Invalid regular expression literal: Invalid quantifier at line 1, col 1"
+                        .into(),
+                ),
+            },
+        ];
+        let result = sequence(&subject, &actions);
+        assert!(
+            matches!(&result, Outcome::Ambiguous(trace)
+                if trace.contains(terminal)
+                    && trace.matches("rendered=").count() == 2
+                    && trace.contains(r#"withheld=Ok(Pass("complete"))"#)),
+            "{result:?}"
         );
     }
     Ok(())

@@ -9,13 +9,13 @@ use std::sync::{Arc, Mutex};
 use jillclimb_fixtures::Fixtures;
 use jillclimb_host::run;
 use jillclimb_interpreter::{
-    CompileError, ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostCall,
-    HostResult, Limit, ModuleError, Policy, Pristine, Program, Realm, UnhandledRejections, Value,
-    compile, parse,
+    ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostCall, HostResult, Limit,
+    ModuleError, Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile, parse,
 };
 
 pub use jillclimb_interpreter::{
-    Capability, CompileOptions, ErrorKind, Fault, Goal, Kind, Node, Resource, Tree,
+    Capability, CompileError, CompileOptions, ErrorKind, Fault, Goal, Kind, Node, RegExpSyntax,
+    Resource, Tree,
 };
 
 const WRITE: ExtensionId = ExtensionId::new(0);
@@ -85,12 +85,16 @@ impl Subject {
     }
 
     pub fn compile(&self, source: &str, options: CompileOptions) -> Result<Code, Error> {
-        Ok(run(compile(
-            &Services::default(),
-            source,
-            options,
-            &self.policy,
-        ))?)
+        Ok(self.compile_detailed(source, options)?)
+    }
+
+    /// Retain the public compiler's original error for native diagnostic assertions.
+    pub fn compile_detailed(
+        &self,
+        source: &str,
+        options: CompileOptions,
+    ) -> Result<Code, CompileError<TryReserveError>> {
+        run(compile(&Services::default(), source, options, &self.policy))
     }
 
     pub fn script(&self, source: &str) -> Result<Observed, Error> {
