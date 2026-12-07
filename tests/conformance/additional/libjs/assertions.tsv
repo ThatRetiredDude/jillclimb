@@ -1,0 +1,362 @@
+builtins/Iterator/Iterator.concat.js::errors::called with non-Object	2	-
+builtins/Iterator/Iterator.concat.js::errors::iterator method throws an exception	1	-
+builtins/Iterator/Iterator.concat.js::errors::iterator method returns a non-function	1	-
+builtins/Iterator/Iterator.concat.js::errors::next method throws an exception	1	-
+builtins/Iterator/Iterator.concat.js::errors::next method returns a non-Object	1	-
+builtins/Iterator/Iterator.concat.js::errors::iterator completes when the underlying return method throws	4	-
+builtins/Iterator/Iterator.concat.js::normal behavior::length is 0	1	-
+builtins/Iterator/Iterator.concat.js::normal behavior::called with zero arguments	2	-
+builtins/Iterator/Iterator.concat.js::normal behavior::called with one argument	8	-
+builtins/Iterator/Iterator.concat.js::normal behavior::called with several arguments	22	-
+builtins/Iterator/Iterator.from.js::errors::called with non-Object	1	-
+builtins/Iterator/Iterator.from.js::errors::wrapper methods called on other iterators	8	Iterator.from wrapper
+builtins/Iterator/Iterator.from.js::errors::@@iterator is not callable	1	-
+builtins/Iterator/Iterator.from.js::errors::@@iterator throws an exception	1	-
+builtins/Iterator/Iterator.from.js::errors::@@iterator return a non-Object	1	-
+builtins/Iterator/Iterator.from.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.from.js::normal behavior::create Iterator from a string	6	-
+builtins/Iterator/Iterator.from.js::normal behavior::does not coerce strings to objects	1	-
+builtins/Iterator/Iterator.from.js::normal behavior::create Iterator from generator	6	-
+builtins/Iterator/Iterator.from.js::normal behavior::create Iterator from iterator-like object	4	-
+builtins/Iterator/Iterator.js::errors::called without new	1	-
+builtins/Iterator/Iterator.js::errors::cannot be directly constructed	1	-
+builtins/Iterator/Iterator.js::normal behavior::length is 0	1	-
+builtins/Iterator/Iterator.js::normal behavior::can be constructed from with subclass	2	-
+builtins/Iterator/Iterator.prototype.@@toStringTag.js::errors::setter called on non-object	1	iterator tag setter
+builtins/Iterator/Iterator.prototype.@@toStringTag.js::errors::cannot set the built-in Iterator's toStringTag	1	-
+builtins/Iterator/Iterator.prototype.@@toStringTag.js::correct behavior::basic functionality	1	-
+builtins/Iterator/Iterator.prototype.@@toStringTag.js::correct behavior::toStringTag setter	1	-
+builtins/Iterator/Iterator.prototype.chunks.js::normal behavior::function properties	3	-
+builtins/Iterator/Iterator.prototype.chunks.js::normal behavior::chunks of different sizes	7	-
+builtins/Iterator/Iterator.prototype.chunks.js::normal behavior::iteration is lazy and reads next only once	14	-
+builtins/Iterator/Iterator.prototype.chunks.js::normal behavior::yielded arrays are independent	3	-
+builtins/Iterator/Iterator.prototype.chunks.js::normal behavior::return closes the underlying iterator before and after starting	10	-
+builtins/Iterator/Iterator.prototype.chunks.js::normal behavior::the final partial chunk does not advance or close an exhausted iterator	8	-
+builtins/Iterator/Iterator.prototype.chunks.js::errors::receiver must be an object	7	chunks
+builtins/Iterator/Iterator.prototype.chunks.js::errors::size must be an integral number without coercion	12	-
+builtins/Iterator/Iterator.prototype.chunks.js::errors::size must be in the array length range	5	-
+builtins/Iterator/Iterator.prototype.chunks.js::errors::validation closes the iterator before reading next and preserves the original error	4	chunks
+builtins/Iterator/Iterator.prototype.chunks.js::errors::iterator protocol failures do not close the source	8	chunks
+builtins/Iterator/Iterator.prototype.chunks.js::errors::return propagates errors from the source	6	-
+builtins/Iterator/Iterator.prototype.chunks.js::errors::helpers cannot be resumed while executing	3	chunks
+builtins/Iterator/Iterator.prototype.constructor.js::errors::setter called on non-object	1	iterator constructor setter
+builtins/Iterator/Iterator.prototype.constructor.js::errors::cannot set the built-in Iterator's constructor	1	-
+builtins/Iterator/Iterator.prototype.constructor.js::correct behavior::basic functionality	1	-
+builtins/Iterator/Iterator.prototype.constructor.js::correct behavior::constructor setter	1	-
+builtins/Iterator/Iterator.prototype.drop.js::errors::called with non-numeric object	1	-
+builtins/Iterator/Iterator.prototype.drop.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.drop.js::errors::called with invalid numbers	3	-
+builtins/Iterator/Iterator.prototype.drop.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.drop.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.drop.js::errors::iterator's return method throws	6	-
+builtins/Iterator/Iterator.prototype.drop.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.drop.js::normal behavior::valid limits do not throw	5	-
+builtins/Iterator/Iterator.prototype.drop.js::normal behavior::drop zero values	6	-
+builtins/Iterator/Iterator.prototype.drop.js::normal behavior::drop fewer than the number of values	6	-
+builtins/Iterator/Iterator.prototype.drop.js::normal behavior::drop more than the number of values	4	-
+builtins/Iterator/Iterator.prototype.drop.js::normal behavior::return is forwarded to the underlying iterator's return method	3	-
+builtins/Iterator/Iterator.prototype.every.js::errors::called with non-callable object	1	-
+builtins/Iterator/Iterator.prototype.every.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.every.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.every.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.every.js::errors::predicate function throws	1	-
+builtins/Iterator/Iterator.prototype.every.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.every.js::normal behavior::predicate function can see every value	4	-
+builtins/Iterator/Iterator.prototype.every.js::normal behavior::iteration stops when predicate returns false	2	-
+builtins/Iterator/Iterator.prototype.filter.js::errors::called with non-callable object	1	-
+builtins/Iterator/Iterator.prototype.filter.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.filter.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.filter.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.filter.js::errors::iterator's return method throws	6	-
+builtins/Iterator/Iterator.prototype.filter.js::errors::predicate function throws	1	-
+builtins/Iterator/Iterator.prototype.filter.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.filter.js::normal behavior::predicate function sees every value	3	-
+builtins/Iterator/Iterator.prototype.filter.js::normal behavior::predicate function can select values	6	-
+builtins/Iterator/Iterator.prototype.filter.js::normal behavior::predicates can be chained	6	-
+builtins/Iterator/Iterator.prototype.filter.js::normal behavior::return is forwarded to the underlying iterator's return method	3	-
+builtins/Iterator/Iterator.prototype.find.js::errors::called with non-callable object	1	-
+builtins/Iterator/Iterator.prototype.find.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.find.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.find.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.find.js::errors::predicate function throws	1	-
+builtins/Iterator/Iterator.prototype.find.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.find.js::normal behavior::predicate function can see every value	4	-
+builtins/Iterator/Iterator.prototype.find.js::normal behavior::iteration stops when predicate returns true	2	-
+builtins/Iterator/Iterator.prototype.flatMap.js::errors::called with non-callable object	1	-
+builtins/Iterator/Iterator.prototype.flatMap.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.flatMap.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.flatMap.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.flatMap.js::errors::iterator's return method throws	6	-
+builtins/Iterator/Iterator.prototype.flatMap.js::errors::mapper function throws	1	-
+builtins/Iterator/Iterator.prototype.flatMap.js::errors::inner mapper value is not an object	1	-
+builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::many empty inner iterators are exhausted without overflowing the stack	4	-
+builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::many empty inner iterators can precede the first value	3	-
+builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::many empty inner iterators can separate and follow yielded values	8	-
+builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::mapper function sees every value	3	-
+builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::inner values are yielded one at a time	10	-
+builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::return is forwarded to the underlying iterator's return method	3	-
+builtins/Iterator/Iterator.prototype.forEach.js::errors::called with non-callable object	1	-
+builtins/Iterator/Iterator.prototype.forEach.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.forEach.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.forEach.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.forEach.js::errors::for-each function throws	1	-
+builtins/Iterator/Iterator.prototype.forEach.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.forEach.js::normal behavior::for-each function sees every value	3	-
+builtins/Iterator/Iterator.prototype.join.js::errors::called with non-stringable object	1	-
+builtins/Iterator/Iterator.prototype.join.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.join.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.join.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.join.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.join.js::normal behavior::join with iterator	4	-
+builtins/Iterator/Iterator.prototype.join.js::normal behavior::join with generator	4	-
+builtins/Iterator/Iterator.prototype.join.js::normal behavior::nullish values	2	-
+builtins/Iterator/Iterator.prototype.join.js::normal behavior::separator coerced to string	1	-
+builtins/Iterator/Iterator.prototype.join.js::normal behavior::values coerced to string	2	-
+builtins/Iterator/Iterator.prototype.map.js::errors::called with non-callable object	1	-
+builtins/Iterator/Iterator.prototype.map.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.map.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.map.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.map.js::errors::iterator's return method throws	6	-
+builtins/Iterator/Iterator.prototype.map.js::errors::mapper function throws	1	-
+builtins/Iterator/Iterator.prototype.map.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.map.js::normal behavior::mapper function sees every value	3	-
+builtins/Iterator/Iterator.prototype.map.js::normal behavior::mapper function can modify values	6	-
+builtins/Iterator/Iterator.prototype.map.js::normal behavior::mappers can be chained	6	-
+builtins/Iterator/Iterator.prototype.map.js::normal behavior::return is forwarded to the underlying iterator's return method	3	-
+builtins/Iterator/Iterator.prototype.reduce.js::errors::called with non-callable object	1	-
+builtins/Iterator/Iterator.prototype.reduce.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.reduce.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.reduce.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.reduce.js::errors::reducer function throws	1	-
+builtins/Iterator/Iterator.prototype.reduce.js::errors::no available initial value	1	-
+builtins/Iterator/Iterator.prototype.reduce.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.reduce.js::normal behavior::reducer function sees every value	3	-
+builtins/Iterator/Iterator.prototype.reduce.js::normal behavior::reducer uses first value as initial value	1	-
+builtins/Iterator/Iterator.prototype.reduce.js::normal behavior::reducer uses provided value as initial value	1	-
+builtins/Iterator/Iterator.prototype.some.js::errors::called with non-callable object	1	-
+builtins/Iterator/Iterator.prototype.some.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.some.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.some.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.some.js::errors::predicate function throws	1	-
+builtins/Iterator/Iterator.prototype.some.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.some.js::normal behavior::predicate function can see every value	4	-
+builtins/Iterator/Iterator.prototype.some.js::normal behavior::iteration stops when predicate returns true	2	-
+builtins/Iterator/Iterator.prototype.take.js::errors::called with non-numeric object	1	-
+builtins/Iterator/Iterator.prototype.take.js::errors::argument validation closes underlying iterator	2	-
+builtins/Iterator/Iterator.prototype.take.js::errors::called with invalid numbers	3	-
+builtins/Iterator/Iterator.prototype.take.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.take.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.take.js::errors::iterator's return method throws	6	-
+builtins/Iterator/Iterator.prototype.take.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.prototype.take.js::normal behavior::valid limits do not throw	5	-
+builtins/Iterator/Iterator.prototype.take.js::normal behavior::limited to zero	4	-
+builtins/Iterator/Iterator.prototype.take.js::normal behavior::lower limit than the number of values	6	-
+builtins/Iterator/Iterator.prototype.take.js::normal behavior::higher limit than the number of values	8	-
+builtins/Iterator/Iterator.prototype.take.js::normal behavior::return is forwarded to the underlying iterator's return method	3	-
+builtins/Iterator/Iterator.prototype.toArray.js::errors::iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.toArray.js::errors::value returned by iterator's next method throws	1	-
+builtins/Iterator/Iterator.prototype.toArray.js::normal behavior::length is 0	1	-
+builtins/Iterator/Iterator.prototype.toArray.js::normal behavior::empty list	1	-
+builtins/Iterator/Iterator.prototype.toArray.js::normal behavior::non-empty list	1	-
+builtins/Iterator/Iterator.prototype.windows.js::normal behavior::function properties	3	-
+builtins/Iterator/Iterator.prototype.windows.js::normal behavior::full windows of different sizes	14	-
+builtins/Iterator/Iterator.prototype.windows.js::normal behavior::allow-partial yields a partial window only when no full window can be formed	6	-
+builtins/Iterator/Iterator.prototype.windows.js::normal behavior::iteration is lazy and reads next only once	15	-
+builtins/Iterator/Iterator.prototype.windows.js::normal behavior::yielded arrays are independent of the retained window	4	-
+builtins/Iterator/Iterator.prototype.windows.js::normal behavior::return closes the underlying iterator before and after starting	10	-
+builtins/Iterator/Iterator.prototype.windows.js::normal behavior::the final partial window does not advance or close an exhausted iterator	8	-
+builtins/Iterator/Iterator.prototype.windows.js::errors::receiver must be an object	7	windows
+builtins/Iterator/Iterator.prototype.windows.js::errors::size must be an integral number without coercion	12	-
+builtins/Iterator/Iterator.prototype.windows.js::errors::size must be in the array length range	5	-
+builtins/Iterator/Iterator.prototype.windows.js::errors::undersized must be a supported string without coercion	9	windows
+builtins/Iterator/Iterator.prototype.windows.js::errors::validation closes the iterator before reading next and preserves the original error	6	windows
+builtins/Iterator/Iterator.prototype.windows.js::errors::iterator protocol failures do not close the source	8	windows
+builtins/Iterator/Iterator.prototype.windows.js::errors::return propagates errors from the source	6	-
+builtins/Iterator/Iterator.prototype.windows.js::errors::helpers cannot be resumed while executing	3	windows
+builtins/Iterator/Iterator.zip.js::errors::called with non-Object	2	-
+builtins/Iterator/Iterator.zip.js::errors::mode is not valid	2	-
+builtins/Iterator/Iterator.zip.js::errors::padding is not valid	1	-
+builtins/Iterator/Iterator.zip.js::errors::@@iterator is not callable	1	-
+builtins/Iterator/Iterator.zip.js::errors::@@iterator throws an exception	1	-
+builtins/Iterator/Iterator.zip.js::errors::@@iterator returns a non-Object	1	-
+builtins/Iterator/Iterator.zip.js::errors::strict mode with unbalanced iterator values	4	-
+builtins/Iterator/Iterator.zip.js::errors::iterator completes when the underlying return method throws	4	-
+builtins/Iterator/Iterator.zip.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.zip.js::normal behavior::mode=shortest	8	-
+builtins/Iterator/Iterator.zip.js::normal behavior::mode=longest	11	-
+builtins/Iterator/Iterator.zip.js::normal behavior::mode=strict	5	-
+builtins/Iterator/Iterator.zip.js::normal behavior::value is not accessed when iterator is immediately done	1	-
+builtins/Iterator/Iterator.zipKeyed.js::errors::called with non-Object	2	-
+builtins/Iterator/Iterator.zipKeyed.js::errors::mode is not valid	2	-
+builtins/Iterator/Iterator.zipKeyed.js::errors::padding is not valid	1	-
+builtins/Iterator/Iterator.zipKeyed.js::errors::@@iterator is not callable	1	-
+builtins/Iterator/Iterator.zipKeyed.js::errors::@@iterator throws an exception	1	-
+builtins/Iterator/Iterator.zipKeyed.js::errors::@@iterator returns a non-Object	1	-
+builtins/Iterator/Iterator.zipKeyed.js::errors::strict mode with unbalanced iterator values	4	-
+builtins/Iterator/Iterator.zipKeyed.js::errors::iterator completes when the underlying return method throws	4	-
+builtins/Iterator/Iterator.zipKeyed.js::normal behavior::length is 1	1	-
+builtins/Iterator/Iterator.zipKeyed.js::normal behavior::mode=shortest	8	-
+builtins/Iterator/Iterator.zipKeyed.js::normal behavior::mode=longest	11	-
+builtins/Iterator/Iterator.zipKeyed.js::normal behavior::mode=strict	5	-
+builtins/Iterator/Iterator.zipKeyed.js::normal behavior::value is not accessed when iterator is immediately done	1	-
+builtins/Proxy/Proxy.handler-apply.js::[[Call]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-apply.js::[[Call]] trap normal behavior::correct arguments supplied to trap	6	-
+builtins/Proxy/Proxy.handler-apply.js::[[Call]] trap normal behavior::only the passed arguments are supplied to the trap	8	-
+builtins/Proxy/Proxy.handler-apply.js::[[Call]] trap normal behavior::only the passed arguments are forwarded to the target	11	-
+builtins/Proxy/Proxy.handler-apply.js::[[Call]] trap normal behavior::rest parameters of the target only receive the passed arguments	5	-
+builtins/Proxy/Proxy.handler-apply.js::[[Call]] invariants::target must have a [[Call]] slot	3	-
+builtins/Proxy/Proxy.handler-construct.js::[[Construct]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-construct.js::[[Construct]] trap normal behavior::trapping 'new'	6	-
+builtins/Proxy/Proxy.handler-construct.js::[[Construct]] trap normal behavior::trapping Reflect.construct	2	-
+builtins/Proxy/Proxy.handler-construct.js::[[Construct]] trap normal behavior::only the passed arguments are supplied to the trap	7	-
+builtins/Proxy/Proxy.handler-construct.js::[[Construct]] trap normal behavior::only the passed arguments are forwarded to the target	7	-
+builtins/Proxy/Proxy.handler-construct.js::[[Construct]] trap normal behavior::rest parameters of the target only receive the passed arguments	5	-
+builtins/Proxy/Proxy.handler-construct.js::[[Construct]] invariants::target must have a [[Construct]] slot	3	-
+builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] trap normal behavior::correct arguments passed to trap	8	-
+builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] trap normal behavior::correct arguments passed to trap even for number	8	-
+builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] trap normal behavior::optionally ignoring the define call	12	-
+builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap can't return false	1	-
+builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap cannot return true for a non-extensible target if the property does not exist	1	-
+builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap cannot return true for a non-configurable property if it doesn't already exist on the target	1	-
+builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap cannot return true for a non-configurable property if it already exists as a configurable property	1	-
+builtins/Proxy/Proxy.handler-deleteProperty.js::[[Delete]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-deleteProperty.js::[[Delete]] trap normal behavior::correct arguments supplied to trap	2	-
+builtins/Proxy/Proxy.handler-deleteProperty.js::[[Delete]] trap normal behavior::correct arguments passed to trap even for number	2	-
+builtins/Proxy/Proxy.handler-deleteProperty.js::[[Delete]] trap normal behavior::conditional deletion	4	-
+builtins/Proxy/Proxy.handler-deleteProperty.js::[[Delete]] invariants::cannot report a non-configurable own property as deleted	1	-
+builtins/Proxy/Proxy.handler-get.js::[[Get]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-get.js::[[Get]] trap normal behavior::correct arguments supplied to trap	3	-
+builtins/Proxy/Proxy.handler-get.js::[[Get]] trap normal behavior::correct arguments passed to trap even for number	3	-
+builtins/Proxy/Proxy.handler-get.js::[[Get]] trap normal behavior::conditional return	6	-
+builtins/Proxy/Proxy.handler-get.js::[[Get]] trap normal behavior::custom receiver value	1	-
+builtins/Proxy/Proxy.handler-get.js::[[Get]] invariants::returned value must match the target property value if the property is non-configurable and non-writable	2	-
+builtins/Proxy/Proxy.handler-get.js::[[Get]] invariants::returned value must be undefined if the property is a non-configurable accessor with no getter	1	-
+builtins/Proxy/Proxy.handler-get.js::__$$TOP_LEVEL$$__::Proxy handler that has the Proxy itself as its prototype	1	InternalError
+builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[Call][GetOwnProperty]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[Call][GetOwnProperty]] trap normal behavior::correct arguments supplied to trap	2	-
+builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[Call][GetOwnProperty]] trap normal behavior::correct arguments passed to trap even for number	2	-
+builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[Call][GetOwnProperty]] trap normal behavior::conditional returned descriptor	12	-
+builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[[GetOwnProperty]] invariants::must return an object or undefined	1	-
+builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[[GetOwnProperty]] invariants::cannot return undefined for a non-configurable property	2	-
+builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[[GetOwnProperty]] invariants::cannot return undefined for an existing property if the target is non-extensible	1	-
+builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[[GetOwnProperty]] invariants::invalid property descriptors	4	-
+builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[[GetOwnProperty]] invariants::cannot report a property as non-configurable if it does not exist or is non-configurable	1	-
+builtins/Proxy/Proxy.handler-getPrototypeOf.js::[[GetPrototypeOf]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-getPrototypeOf.js::[[GetPrototypeOf]] trap normal behavior::correct arguments supplied to trap	1	-
+builtins/Proxy/Proxy.handler-getPrototypeOf.js::[[GetPrototypeOf]] trap normal behavior::conditional return	2	-
+builtins/Proxy/Proxy.handler-getPrototypeOf.js::[[GetPrototypeOf]] trap normal behavior::non-extensible target	1	-
+builtins/Proxy/Proxy.handler-getPrototypeOf.js::[[GetPrototypeOf]] invariants::must return an object or null	1	-
+builtins/Proxy/Proxy.handler-getPrototypeOf.js::[[GetPrototypeOf]] invariants::different return object for non-extensible target	1	-
+builtins/Proxy/Proxy.handler-has.js::[[Has]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-has.js::[[Has]] trap normal behavior::correct arguments supplied to trap	2	-
+builtins/Proxy/Proxy.handler-has.js::[[Has]] trap normal behavior::correct arguments passed to trap even for number	2	-
+builtins/Proxy/Proxy.handler-has.js::[[Has]] trap normal behavior::conditional return	2	-
+builtins/Proxy/Proxy.handler-has.js::[[Has]] invariants::cannot return false if the property exists and is non-configurable	1	-
+builtins/Proxy/Proxy.handler-has.js::[[Has]] invariants::cannot return false if the property exists and the target is non-extensible	1	-
+builtins/Proxy/Proxy.handler-has.js::__$$TOP_LEVEL$$__::Proxy handler that has the Proxy itself as its prototype	1	InternalError
+builtins/Proxy/Proxy.handler-has.js::__$$TOP_LEVEL$$__::Proxy that has the Proxy itself as its prototype	1	InternalError
+builtins/Proxy/Proxy.handler-isExtensible.js::[[IsExtensible]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-isExtensible.js::[[IsExtensible]] trap normal behavior::correct arguments supplied to trap	2	-
+builtins/Proxy/Proxy.handler-isExtensible.js::[[Call]] invariants::return value must match the target's extensibility	1	-
+builtins/Proxy/Proxy.handler-ownKeys.js::[[OwnPropertyKeys]] invariants::result list of a huge length fails on its first element	1	-
+builtins/Proxy/Proxy.handler-ownKeys.js::[[OwnPropertyKeys]] invariants::cannot report new property of non-extensible object	1	-
+builtins/Proxy/Proxy.handler-ownKeys.js::[[OwnPropertyKeys]] invariants::cannot skip property of non-extensible object	1	-
+builtins/Proxy/Proxy.handler-ownKeys.js::[[OwnPropertyKeys]] invariants::cannot skip non-configurable property	1	-
+builtins/Proxy/Proxy.handler-preventExtensions.js::[[PreventExtension]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-preventExtensions.js::[[PreventExtension]] trap normal behavior::correct arguments supplied to trap	1	-
+builtins/Proxy/Proxy.handler-preventExtensions.js::[[PreventExtensions]] invariants::cannot return false	1	-
+builtins/Proxy/Proxy.handler-preventExtensions.js::[[PreventExtensions]] invariants::cannot return true if the target is extensible	2	-
+builtins/Proxy/Proxy.handler-set.js::[[Set]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-set.js::[[Set]] trap normal behavior::correct arguments supplied to trap	4	-
+builtins/Proxy/Proxy.handler-set.js::[[Set]] trap normal behavior::correct arguments passed to trap even for number	4	-
+builtins/Proxy/Proxy.handler-set.js::[[Set]] trap normal behavior::conditional return value	4	-
+builtins/Proxy/Proxy.handler-set.js::[[Set]] trap normal behavior::custom receiver value	3	-
+builtins/Proxy/Proxy.handler-set.js::[[Set]] invariants::cannot return true for a non-configurable, non-writable property	1	-
+builtins/Proxy/Proxy.handler-set.js::[[Set]] invariants::cannot return true for a non-configurable accessor property with no setter	1	-
+builtins/Proxy/Proxy.handler-set.js::__$$TOP_LEVEL$$__::Proxy handler that has the Proxy itself as its prototype	1	InternalError
+builtins/Proxy/Proxy.handler-set.js::__$$TOP_LEVEL$$__::Proxy that has the Proxy itself as its prototype	1	InternalError
+builtins/Proxy/Proxy.handler-setPrototypeOf.js::[[SetPrototypeOf]] trap normal behavior::forwarding when not defined in handler	3	-
+builtins/Proxy/Proxy.handler-setPrototypeOf.js::[[SetPrototypeOf]] trap normal behavior::correct arguments supplied to trap	2	-
+builtins/Proxy/Proxy.handler-setPrototypeOf.js::[[SetPrototypeOf]] trap normal behavior::conditional setting	3	-
+builtins/Proxy/Proxy.handler-setPrototypeOf.js::[[SetPrototypeOf]] trap normal behavior::non-extensible targets	2	-
+builtins/Proxy/Proxy.handler-setPrototypeOf.js::[[SetPrototypeOf]] invariants::cannot return false	1	-
+builtins/Proxy/Proxy.handler-setPrototypeOf.js::[[SetPrototypeOf]] invariants::the argument must match the target's prototype if the target is non-extensible	1	-
+builtins/Proxy/Proxy.js::__$$TOP_LEVEL$$__::constructs properly	1	-
+builtins/Proxy/Proxy.js::__$$TOP_LEVEL$$__::constructor argument count	2	-
+builtins/Proxy/Proxy.js::__$$TOP_LEVEL$$__::constructor requires objects	2	-
+builtins/Proxy/Proxy.js::__$$TOP_LEVEL$$__::constructor must be invoked with 'new'	1	-
+builtins/Proxy/Proxy.revocable.js::__$$TOP_LEVEL$$__::length is 2	1	-
+builtins/Proxy/Proxy.revocable.js::errors::constructor argument count	2	-
+builtins/Proxy/Proxy.revocable.js::errors::constructor requires objects	2	-
+builtins/Proxy/Proxy.revocable.js::normal behavior::returns object with 'proxy' and 'revoke' properties	6	-
+builtins/Proxy/Proxy.revocable.js::normal behavior::'revoke' function revokes Proxy	3	-
+builtins/Proxy/Proxy.revocable.js::normal behavior::'revoke' called multiple times is a noop	2	-
+builtins/Proxy/iterate-over-proxy.js::__$$TOP_LEVEL$$__::iterate over bogus proxy	1	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::ToPropertyKey of computed key runs before value expression (Symbol.toPrimitive)	2	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::ToPropertyKey of computed key runs before value expression (toString)	2	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::ToPropertyKey of computed key runs before value expression (valueOf with null toString)	2	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::multiple computed keys: each key converts before its own value	3	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::mixed string-literal and computed keys maintain correct order	4	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::computed key throwing prevents value expression from evaluating	2	computed definition
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::Symbol.toPrimitive returning symbol works as computed key	2	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::computed key with number result	2	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::ToPrimitive is called exactly once per computed key	2	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::computed getter key evaluates before subsequent properties	3	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::computed setter key evaluates before subsequent properties	2	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::primitive computed keys are not double-converted	6	-
+computed-property-key-evaluation-order.js::__$$TOP_LEVEL$$__::computed key with toString returning toString-getter accessor	2	-
+computed-property-sideeffects.js::__$$TOP_LEVEL$$__::Exceptions thrown by computed properties are caught	16	computed definition
+computed-property-sideeffects.js::__$$TOP_LEVEL$$__::Test toString and valueOf are only called once	18	-
+computed-property-throws.js::__$$TOP_LEVEL$$__::Issue #3459, exception in computed property expression	2	-
+computed-property-throws.js::__$$TOP_LEVEL$$__::Issue #3941, exception in computed property's toString()	1	computed access
+iterators/%IteratorPrototype%.js::__$$TOP_LEVEL$$__::prototype of %IteratorPrototype% is %ObjectPrototype%	1	-
+iterators/%IteratorPrototype%.js::__$$TOP_LEVEL$$__::@@iterator of %IteratorPrototype% is itself	1	-
+iterators/array-iterator.js::__$$TOP_LEVEL$$__::length	1	-
+iterators/array-iterator.js::__$$TOP_LEVEL$$__::@@toStringTag	2	-
+iterators/array-iterator.js::__$$TOP_LEVEL$$__::same function as Array.prototype.values	1	-
+iterators/array-iterator.js::__$$TOP_LEVEL$$__::basic functionality	6	-
+iterators/array-iterator.js::__$$TOP_LEVEL$$__::works when applied to non-object	15	-
+iterators/array-iterator.js::__$$TOP_LEVEL$$__::item added to array before exhaustion is accessible	5	-
+iterators/array-iterator.js::__$$TOP_LEVEL$$__::item added to array after exhaustion is inaccessible	4	-
+iterators/builtin-step-throw-marks-done.js::__$$TOP_LEVEL$$__::a builtin step that throws marks the iterator record as done	8	jobs+detach
+iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::an own next method of a generator is used	2	-
+iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::iterating a generator	7	-
+iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::array destructuring closes a generator it does not exhaust	2	-
+iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::the return value of a generator is not iterated	3	-
+iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::a generator that throws is not closed	3	jobs
+iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::stepping a generator that is executing throws	2	-
+iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::yield* results are read as before	6	-
+iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::yield* results skipped by IteratorStep do not have their value read	2	-
+iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::a yield* result with a throwing getter marks the iteration as done	6	jobs
+iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::%GeneratorPrototype%.next rejects iterator helpers	3	-
+iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::return added to %ArrayIteratorPrototype%	406	-
+iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::return added to %IteratorPrototype%	406	-
+iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::return added to Object.prototype	406	-
+iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::return added to a prototype with a dictionary shape	406	-
+iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::a getter for return runs on every close	201	-
+iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::an own return method	1	-
+iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::generators run their finally blocks	201	-
+iterators/iterator-close-return-lookup.js::closing an iterator looks up return every time::proxies see every lookup of return	1	-
+iterators/iterator-close-return-lookup.js::yield* looks up return and throw every time::return added to the prototype of the inner iterator	102	-
+iterators/iterator-close-return-lookup.js::yield* looks up return and throw every time::throw added to the prototype of the inner iterator	102	generator.throw
+iterators/string-iterator.js::__$$TOP_LEVEL$$__::length	1	-
+iterators/string-iterator.js::__$$TOP_LEVEL$$__::basic functionality	7	-
+iterators/string-iterator.js::__$$TOP_LEVEL$$__::casts |this| to string	11	-
+iterators/string-iterator.js::__$$TOP_LEVEL$$__::utf8 compatible	7	-
+iterators/watchpoints/builtins-iterating-arrays.js::__$$TOP_LEVEL$$__::builtins iterate arrays like their iterators do	6	-
+iterators/watchpoints/builtins-iterating-arrays.js::__$$TOP_LEVEL$$__::a replaced @@iterator of Array.prototype is used	2	-
+iterators/watchpoints/builtins-iterating-arrays.js::__$$TOP_LEVEL$$__::an own @@iterator of an array is used	2	-
+iterators/watchpoints/builtins-iterating-arrays.js::__$$TOP_LEVEL$$__::a replaced next of array iterators is called	3	-
+iterators/watchpoints/builtins-iterating-arrays.js::__$$TOP_LEVEL$$__::holes read the prototype chain	2	-
+iterators/watchpoints/builtins-iterating-arrays.js::__$$TOP_LEVEL$$__::adders see the array grow while it is iterated	1	-
+iterators/watchpoints/builtins-iterating-arrays.js::__$$TOP_LEVEL$$__::an iterator return method added while iterating is called on an abrupt completion	3	-
+iterators/watchpoints/builtins-iterating-arrays.js::__$$TOP_LEVEL$$__::an entry that is not an object throws	1	Map
+redefine-next-in-builtin-iterators.js::redefine next() in built in iterators::redefine next() in ArrayIteratorPrototype	1	-
+redefine-next-in-builtin-iterators.js::redefine next() in built in iterators::redefine next() in MapIteratorPrototype	1	-
+redefine-next-in-builtin-iterators.js::redefine next() in built in iterators::redefine next() in SetIteratorPrototype	1	-
+redefine-next-in-builtin-iterators.js::redefine next() in built in iterators::redefine next() in %GeneratorPrototype%	1	-
+redefine-prototype-of-builtin-iterators.js::redefine next() in built in iterators::override next() on individual Array iterator via setPrototypeOf	1	-
+redefine-prototype-of-builtin-iterators.js::redefine next() in built in iterators::override next() on individual Map iterator via setPrototypeOf	1	-
+redefine-prototype-of-builtin-iterators.js::redefine next() in built in iterators::override next() on individual Set iterator via setPrototypeOf	1	-
