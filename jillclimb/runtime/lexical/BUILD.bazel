@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

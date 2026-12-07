@@ -6,13 +6,10 @@ additional_suite(
     count = 54,
     digest = "6b00946ead3d1ff93492a8b10dcaed6ebdf5706f5af3d98caffb663c7af1ad79",
     known_failures = [
-        "JSTests/stress/destructuring-array-class-static.js",
         "JSTests/stress/destructuring-assignment-accepts-iterables.js",
         "JSTests/stress/destructuring-assignment-require-object-coercible-params.js",
         "JSTests/stress/destructuring-assignment-syntax.js",
-        "JSTests/stress/destructuring-for-in-of.js",
         "JSTests/stress/destructuring-iterator-close-not-called-if-iterator-step-throws.js",
-        "JSTests/stress/destructuring-object-class-static.js",
         "JSTests/stress/destructuring-pattern-deep-recursion.js",
         "JSTests/stress/regexp-noncapturing-group-backreference-count.js",
     ],

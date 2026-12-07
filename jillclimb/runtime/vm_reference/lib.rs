@@ -190,6 +190,7 @@ impl Completion {
         };
         Ok(match access {
             Access::Error(kind) => Step::Error(kind),
+            Access::Throw(error) => Step::Throw(error),
             Access::Call { function, receiver } => {
                 let args = match self {
                     Self::Read(_) | Self::Typeof(_) => Arguments::None,

@@ -202,15 +202,32 @@ fn callee(heap: &mut Heap<Local>, budget: &mut Budget) -> jillclimb_value::Objec
 
 fn global() -> (Heap<Local>, Environments<Local>, Budget) {
     let mut budget = Budget::new(&Policy::default());
+    (rooted_heap(&mut budget), Environments::new(), budget)
+}
+
+fn rooted_heap(budget: &mut Budget) -> Heap<Local> {
     let mut heap = Heap::new();
     let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
-    run(heap.reserve(&READY, &mut budget, roots + 8, 12)).unwrap();
-    heap.initialize_roots(&READY, &mut budget).unwrap();
-    let global = heap
-        .create_object(&READY, &mut budget, ObjectKind::Ordinary, None)
-        .unwrap();
-    heap.install_intrinsic(Intrinsic::Global, global).unwrap();
-    (heap, Environments::new(), budget)
+    run(heap.reserve(&READY, budget, roots + 9, 12)).unwrap();
+    heap.initialize_roots(&READY, budget).unwrap();
+    for name in [Intrinsic::Global, Intrinsic::TypeErrorPrototype] {
+        let root = heap
+            .create_object(&READY, budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(name, root).unwrap();
+    }
+    heap
+}
+
+fn assert_type_error(heap: &Heap<Local>, access: Access) {
+    let Access::Throw(Value::Object(id)) = access else {
+        panic!("expected intrinsic error, got {access:?}");
+    };
+    assert_eq!(heap.kind(id).unwrap(), ObjectKind::Error);
+    assert_eq!(
+        heap.prototype(id).unwrap(),
+        Some(heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+    );
 }
 
 /// Each global declaration prologue publishes into its own lexical and
@@ -309,10 +326,8 @@ fn local_and_global() {
     );
     assert!(!b.delete(name).unwrap());
     b.initialize(name, Value::Undefined).unwrap();
-    assert_eq!(
-        run(b.store(name, Value::Null, false)).unwrap(),
-        Access::Error(ErrorKind::Type)
-    );
+    let write = run(b.store(name, Value::Null, false)).unwrap();
+    assert_type_error(b.heap, write);
     assert_eq!(
         b.load(name, false).unwrap(),
         Access::Value(Value::Undefined)
@@ -374,8 +389,7 @@ fn live_module_bindings() {
             run(env.reserve(&READY, &mut budget, 6)).unwrap();
             let module = env.nest_module(&READY, &mut budget).unwrap();
             let caller = env.nest_module(&READY, &mut budget).unwrap();
-            let mut heap = Heap::new();
-            run(heap.reserve(&READY, &mut budget, 4, 12)).unwrap();
+            let mut heap = rooted_heap(&mut budget);
             let name = heap.intern_str(&READY, &mut budget, "cell").unwrap();
             let target = env.create(&READY, &mut budget, module, name, kind).unwrap();
             let alias = env
@@ -411,10 +425,10 @@ fn live_module_bindings() {
                 env: &mut env,
                 scope: caller,
             };
-            let immutable = Access::Error(ErrorKind::Type);
             let uninitialized = Access::Error(ErrorKind::Reference);
             assert_eq!(b.load(name, true).unwrap(), uninitialized);
-            assert_eq!(run(b.store(name, Value::Null, true)).unwrap(), immutable);
+            let write = run(b.store(name, Value::Null, true)).unwrap();
+            assert_type_error(b.heap, write);
             assert_eq!(b.initialize(name, Value::Null), Err(Fault::InvalidState));
             b.scope = module;
             assert_eq!(
@@ -428,13 +442,14 @@ fn live_module_bindings() {
                 assert_eq!(write, Access::Value(Value::Number(9.0)));
                 Value::Number(9.0)
             } else {
-                assert_eq!(write, immutable);
+                assert_type_error(b.heap, write);
                 Value::Undefined
             };
             b.scope = caller;
             assert_eq!(b.load(name, false).unwrap(), Access::Value(current));
             assert_eq!(b.heap.export(cell).unwrap(), Some(current));
-            assert_eq!(run(b.store(name, Value::Null, false)).unwrap(), immutable);
+            let write = run(b.store(name, Value::Null, false)).unwrap();
+            assert_type_error(b.heap, write);
         }
     }
 }

@@ -145,3 +145,55 @@ fn suspended_reference_is_realm_local() {
         }
     }
 }
+
+/// Immutable writes report a fresh intrinsic `TypeError` without revealing
+/// names or values, invoking guest code, or undoing right-hand effects.
+#[test]
+fn immutable_write_diagnostic() {
+    let code = program(
+        "const privateName = 'private value';
+         const original = TypeError;
+         let calls = 0;
+         TypeError = () => { ++calls; };
+         Object.defineProperty(original.prototype, 'message', {set(x) { ++calls; }});
+         let first, second, effects = 0;
+         try { privateName = ++effects; } catch (e) { first = e; }
+         try { [privateName] = [++effects]; } catch (e) { second = e; }
+         const attr = Object.getOwnPropertyDescriptor(first, 'message');
+         first instanceof original && second instanceof original && first !== second &&
+             calls === 0 && effects === 2 && privateName === 'private value' &&
+             attr.value === 'Attempted to assign to readonly property.' &&
+             attr.value === second.message && attr.writable && attr.configurable && !attr.enumerable",
+    );
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            for policy in [Policy::default(), Policy::permissive()] {
+                let realm = Realm::new(&Local, &policy);
+                assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// An uninitialized binding takes precedence. Only strict writes to a
+/// function expression's own name reject the assignment.
+#[test]
+fn immutable_write_precedence() {
+    let code = program(
+        "let tdz;
+         try { notYet = 2; const notYet = 1; } catch (e) { tdz = e; }
+         const sloppy = function name() { name = 1; return name; };
+         const strict = function name() { 'use strict'; name = 1; };
+         let error;
+         try { strict(); } catch (e) { error = e; }
+         tdz instanceof ReferenceError && sloppy() === sloppy &&
+             error instanceof TypeError && error.message === 'Attempted to assign to readonly property.'",
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}

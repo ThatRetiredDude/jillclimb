@@ -11,6 +11,7 @@ use jillclimb_call::ErrorKind;
 use jillclimb_environment::{
     Assignment, BindingId, BindingKind, EnvironmentHost, EnvironmentId, Environments,
 };
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -528,7 +529,11 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                 return Ok(match self.write_binding(binding, value, strict)? {
                     Assignment::Done => Access::Value(value),
                     Assignment::Uninitialized => Access::Error(ErrorKind::Reference),
-                    Assignment::Immutable => Access::Error(ErrorKind::Type),
+                    Assignment::Immutable => {
+                        let issue = Diagnostic::Type("Attempted to assign to readonly property.");
+                        let id = pin!(issue.create(self.host, self.budget, self.heap)).await?;
+                        Access::Throw(Value::Object(id))
+                    }
                 });
             }
             Location::Object(receiver) => receiver,
@@ -665,6 +670,7 @@ enum Location {
 pub enum Access {
     Value(Value),
     Error(ErrorKind),
+    Throw(Value),
     Call {
         function: ObjectId,
         receiver: ObjectId,
