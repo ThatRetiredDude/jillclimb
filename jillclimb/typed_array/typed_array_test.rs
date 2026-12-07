@@ -176,3 +176,60 @@ fn arithmetic_limits() -> Result<(), Error> {
     );
     Ok(())
 }
+
+/// Each invalid witness or index has a distinct, operand-free diagnostic.
+/// A shared fixed buffer and a private resizable one reject growth differently.
+#[test]
+fn witness_diagnostics() -> Result<(), Error> {
+    let buffer = Buffer::new(8, Some(16))?;
+    let fixed = Buffer::shared(8, None)?;
+    let view = DataView::new(buffer, 1, Some(7))?;
+    for (observed, expected, message) in [
+        (
+            fixed.grown(8).unwrap_err(),
+            Error::FixedLength,
+            "buffer has a fixed length",
+        ),
+        (
+            buffer.grown(8).unwrap_err(),
+            Error::WrongKind,
+            "incompatible buffer kind",
+        ),
+        (
+            buffer.resized(17).unwrap_err(),
+            Error::InvalidLength,
+            "invalid buffer or view length",
+        ),
+        (
+            view.bounds(buffer.detached()?).unwrap_err(),
+            Error::Detached,
+            "detached ArrayBuffer",
+        ),
+        (
+            view.bounds(buffer.resized(7)?).unwrap_err(),
+            Error::ViewOutOfBounds,
+            "view exceeds the current buffer",
+        ),
+        (
+            view.access(buffer, usize::MAX, ElementType::Uint8)
+                .unwrap_err(),
+            Error::InvalidIndex,
+            "index exceeds the view",
+        ),
+        (
+            DataView::new(buffer, 9, None).unwrap_err(),
+            Error::InvalidOffset,
+            "invalid view offset",
+        ),
+        (
+            TypedArray::new(ElementType::Uint16, buffer, 1, None).unwrap_err(),
+            Error::Misaligned,
+            "misaligned typed array",
+        ),
+    ] {
+        assert_eq!(observed, expected);
+        assert_eq!(observed.to_string(), message);
+        assert!(std::error::Error::source(&observed).is_none());
+    }
+    Ok(())
+}

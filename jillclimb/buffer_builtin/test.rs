@@ -362,3 +362,62 @@ fn transactional_copy() {
         }
     }
 }
+
+/// `ToIndex` reports a guest `RangeError` for a negative string. The same
+/// operand with depleted fuel preserves a terminal typed fault, and neither
+/// diagnostic reveals the operand. Inert property reads must decline getters.
+#[test]
+fn conversion_failure_sources() {
+    use std::error::Error;
+    type LocalFault = Fault<<Local as policy::Host>::Error>;
+
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let limit = 10_000_000;
+        policy.set(Resource::Fuel, Limit::Finite(limit));
+        let mut realm = Realm::with_policy(&policy);
+        let buffer = object(realm.construct(false, &[Value::Number(2.0)]));
+        assert_eq!(
+            realm
+                .state()
+                .inputs()
+                .property(buffer, &b"byteLength".map(u16::from)),
+            Err(Fault::Unsupported)
+        );
+        assert_eq!(
+            realm.apply(ArrayBufferMethod::ByteLength, buffer, &[]),
+            BuiltinStep::Return(Value::Number(2.0))
+        );
+        let secret = "-734091";
+        ready(
+            realm
+                .heap
+                .reserve(&Local, &mut realm.budget, 1, secret.len()),
+        )
+        .unwrap();
+        let index = Value::String(
+            realm
+                .heap
+                .intern_str(&Local, &mut realm.budget, secret)
+                .unwrap(),
+        );
+        let before = realm.budget.used(Resource::MemoryBytes);
+        let error = realm.state().inputs().index(index).unwrap_err();
+        assert_eq!(error.to_string(), "RangeError");
+        assert_eq!(
+            error.source().unwrap().downcast_ref::<ErrorKind>(),
+            Some(&ErrorKind::Range)
+        );
+        assert_eq!(error.completion(), Ok(BuiltinStep::Error(ErrorKind::Range)));
+
+        let left = limit - realm.budget.used(Resource::Fuel);
+        realm.budget.charge(&Local, Resource::Fuel, left).unwrap();
+        let error = realm.state().inputs().index(index).unwrap_err();
+        assert_eq!(error.to_string(), "resource exhausted: Fuel");
+        assert_eq!(
+            error.source().unwrap().downcast_ref::<LocalFault>(),
+            Some(&Fault::Exhausted(Resource::Fuel))
+        );
+        assert_eq!(error.completion(), Err(Fault::Exhausted(Resource::Fuel)));
+        assert_eq!(realm.budget.used(Resource::MemoryBytes), before);
+    }
+}
