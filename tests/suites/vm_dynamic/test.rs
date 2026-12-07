@@ -91,6 +91,84 @@ fn eval_spread() {
     );
 }
 
+/// A paused call retains its eval identity, arguments and lexical strictness.
+/// Restoring those operands cannot grant compilation or replenish parse work.
+#[test]
+fn parked_eval_arguments() {
+    let resume = code("let end = it.next(); end.done && end.value");
+    for (directive, callee, expected) in [
+        ("", "eval", 42.0),
+        ("'use strict';", "(eval)", 142.0),
+        ("", "(0, eval)", 7.0),
+    ] {
+        let setup = code(&format!(
+            r"
+            globalThis.x = 6;
+            let args = ['var v = 1; x + v'];
+            function* f() {{
+                {directive}
+                let x = 41;
+                try {{
+                    const n = {callee}(...args, yield 9);
+                    return typeof v === 'undefined' ? n + 100 : n;
+                }} catch (e) {{ return -1; }}
+            }}
+            let it = f(), start = it.next();
+            globalThis.eval = () => -2;
+            args[0] = '-3';
+            !start.done && start.value === 9
+            "
+        ));
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            for mut policy in [Policy::default(), Policy::permissive()] {
+                let live = Realm::new(&Local, &policy);
+                assert_eq!(run(live.execute(&setup)).unwrap(), Value::Boolean(true));
+                let mut out = Output::new(encoding);
+                let checkpoint = live.snapshot(&mut out).unwrap();
+                let restored = run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut out.input(),
+                ))
+                .unwrap();
+                for realm in [&live, &restored] {
+                    assert_eq!(
+                        run(realm.execute(&resume)).unwrap(),
+                        Value::Number(expected)
+                    );
+                }
+                let denied = run(Realm::restore(
+                    &Denied,
+                    &policy,
+                    &checkpoint,
+                    &mut out.input(),
+                ))
+                .unwrap();
+                assert!(matches!(
+                    run(denied.execute(&resume)),
+                    Err(ExecutionError::Fault(Fault::MissingCapability(
+                        Capability::StringCompilation
+                    )))
+                ));
+                let used = checkpoint.budget().used(Resource::ParseWork);
+                policy.set(Resource::ParseWork, Limit::Finite(used));
+                let restricted = run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut out.input(),
+                ))
+                .unwrap();
+                assert!(matches!(
+                    run(restricted.execute(&resume)),
+                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::ParseWork)))
+                ));
+            }
+        }
+    }
+}
+
 /// Sloppy eval may create deletable caller variables. Strict eval and all
 /// lexical declarations stay local. A closure can retain the resulting scope.
 #[test]

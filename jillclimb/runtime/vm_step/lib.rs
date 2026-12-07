@@ -8,8 +8,8 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_builtin::BuiltinHost;
 use jillclimb_bytecode::{
-    BinaryOp, Condition, Constant, ConstantId, FunctionId, ImportPhase, Instruction, Limbs,
-    MethodKind, Program, Register, Text, UnaryOp,
+    BinaryOp, BytecodeError, CallKind, Condition, Constant, ConstantId, FunctionId, ImportPhase,
+    Instruction, Limbs, MethodKind, Program, Register, Target, Text, UnaryOp,
 };
 use jillclimb_call::ErrorKind;
 use jillclimb_cursor::{Block, Cursor};
@@ -51,6 +51,42 @@ impl<'a> Action<'a> {
     ) -> Result<Self, Fault<H::Error>>
     where
         H: HeapHost,
+        B: AsRef<[u8]>,
+    {
+        if let Instruction::AppendList { list, value } = instruction {
+            return Self::list(slots, heap, list, ListUse::Append(value));
+        }
+        if let Instruction::CallList {
+            dst,
+            callee,
+            list,
+            kind,
+        } = instruction
+        {
+            return Self::list(slots, heap, list, ListUse::Call { dst, callee, kind });
+        }
+        if let Instruction::Branch { test, when, target } = instruction {
+            return Self::branch(slots, heap, test, when, target);
+        }
+        if let Instruction::RequireObject { src } | Instruction::RequireCallable { src } =
+            instruction
+        {
+            let callable = matches!(instruction, Instruction::RequireCallable { .. });
+            return Self::require(slots, heap, src, callable);
+        }
+        Self::immediate(instruction, slots, args, program, heap.is_some()).map_err(Fault::widen)
+    }
+
+    /// Register and program checks carry no host error payload.
+    /// Keep this dispatch frame independent of that payload's size.
+    fn immediate<B>(
+        instruction: Instruction,
+        slots: &'a [Value],
+        args: &[Value],
+        program: &Program<B>,
+        has_heap: bool,
+    ) -> Result<Self, Fault<Infallible>>
+    where
         B: AsRef<[u8]>,
     {
         let action = match instruction {
@@ -228,10 +264,9 @@ impl<'a> Action<'a> {
                 Resolved::Store(value, strict),
                 slots,
             )),
-            Instruction::StartList { list }
-            | Instruction::AppendList { list, .. }
-            | Instruction::CallList { list, .. } => {
-                return Self::list(instruction, slots, heap, list);
+            Instruction::StartList { list } => {
+                let slot = private_cursor(slots, list)?;
+                Self::Heap(HeapAction::List(slot, None))
             }
             Instruction::ForInStart {
                 dst: cursor,
@@ -246,13 +281,33 @@ impl<'a> Action<'a> {
             }
             Instruction::CloneScope => Self::Enter(Scope::Iteration),
             Instruction::ImportMeta { dst } => Self::ImportMeta(dst),
-            Instruction::SuperConstructor { .. }
-            | Instruction::ConstructSuper { .. }
-            | Instruction::ForwardSuper { .. }
-            | Instruction::BindThis { .. }
-            | Instruction::SuperBase { .. }
-            | Instruction::GetSuper { .. }
-            | Instruction::SetSuper { .. } => return Self::super_step(instruction, slots),
+            Instruction::SuperConstructor { dst } => Self::SuperCall(SuperCall::Constructor(dst)),
+            Instruction::ConstructSuper { dst, callee, count } => {
+                return invoke(slots, dst, callee, Operands::Window(CallKind::Super, count));
+            }
+            Instruction::ForwardSuper { dst, callee } => {
+                return invoke(slots, dst, callee, Operands::ForwardSuper);
+            }
+            Instruction::BindThis { src } => {
+                let Value::Object(receiver) = read(slots, src)? else {
+                    return Err(Fault::InvalidState);
+                };
+                Self::SuperCall(SuperCall::Bind(receiver))
+            }
+            Instruction::SuperBase { dst } => {
+                Self::Heap(HeapAction::Super(Super::Base(dst), slots))
+            }
+            Instruction::GetSuper { dst, reference } => {
+                Self::Heap(HeapAction::Super(Super::Read(reference, dst), slots))
+            }
+            Instruction::SetSuper {
+                reference,
+                value,
+                strict,
+            } => Self::Heap(HeapAction::Super(
+                Super::Store(reference, value, strict),
+                slots,
+            )),
             Instruction::DeleteSuper | Instruction::InvalidAssignmentTarget => {
                 Self::Direct(Step::Error(ErrorKind::Reference))
             }
@@ -263,38 +318,28 @@ impl<'a> Action<'a> {
             | Instruction::AsyncFromSync { .. }
             | Instruction::DisposeKey { .. }
             | Instruction::DisposeResult { .. }
-            | Instruction::RequireCallable { .. }
-            | Instruction::RequireObject { .. }
-            | Instruction::SuppressedError { .. } => {
-                return Self::protocol(instruction, slots, heap);
-            }
+            | Instruction::SuppressedError { .. } => return Self::protocol(instruction, slots),
             Instruction::SetPrototype { object, value } => Self::Heap(HeapAction::SetPrototype(
                 read(slots, object)?,
                 read(slots, value)?,
             )),
+            // Flow::call checks the original instruction and intrinsic for direct eval.
             Instruction::Call { dst, callee, count }
             | Instruction::CallEval {
                 dst, callee, count, ..
+            } => {
+                return invoke(slots, dst, callee, Operands::Window(CallKind::Call, count));
             }
-            | Instruction::Construct { dst, callee, count } => {
-                let construct = matches!(instruction, Instruction::Construct { .. });
-                Self::Direct(invoke(
+            Instruction::Construct { dst, callee, count } => {
+                return invoke(
                     slots,
                     dst,
                     callee,
-                    Operands::Window(count),
-                    construct,
-                )?)
+                    Operands::Window(CallKind::Construct, count),
+                );
             }
             Instruction::Move { dst, src } => Self::Direct(Step::Write(dst, read(slots, src)?)),
             Instruction::Jump { target } => Self::Direct(Step::Jump(target)),
-            Instruction::Branch { test, when, target } => {
-                if taken(slots, test, when, heap)? {
-                    Self::Direct(Step::Jump(target))
-                } else {
-                    Self::Direct(Step::Next)
-                }
-            }
             Instruction::Throw { src } => Self::Direct(Step::Throw(read(slots, src)?)),
             Instruction::LoadConstant { dst, constant } => {
                 let value = program.constant(constant).ok_or(Fault::InvalidState)?;
@@ -304,10 +349,16 @@ impl<'a> Action<'a> {
             | Instruction::Binary { .. }
             | Instruction::ImportCall { .. }
             | Instruction::ToString { .. } => {
-                return Self::expression(instruction, slots, heap.is_some());
+                return Self::expression(instruction, slots, has_heap);
             }
             Instruction::Return { src } => Self::Direct(Step::Return(read(slots, src)?)),
-            _ => return Err(Fault::InvalidState),
+            // select handles these instructions before calling immediate.
+            Instruction::AppendList { .. }
+            | Instruction::CallList { .. }
+            | Instruction::Branch { .. }
+            | Instruction::RequireObject { .. }
+            | Instruction::RequireCallable { .. } => return Err(Fault::InvalidState),
+            _ => return Err(Fault::Unsupported),
         };
         Ok(action)
     }
@@ -361,25 +412,25 @@ impl<'a> Action<'a> {
         Ok(Self::Heap(HeapAction::Expression(dst, expression)))
     }
 
-    fn protocol<H>(
-        instruction: Instruction,
+    fn require<H>(
         slots: &[Value],
         heap: Option<&Heap<H>>,
+        src: Register,
+        callable: bool,
     ) -> Result<Self, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        if let Instruction::RequireObject { src } | Instruction::RequireCallable { src } =
-            instruction
-        {
-            if let Value::Object(id) = read(slots, src)? {
-                let kind = heap.ok_or(Fault::InvalidState)?.kind(id)?;
-                if matches!(instruction, Instruction::RequireObject { .. }) || kind.is_callable() {
-                    return Ok(Self::Direct(Step::Next));
-                }
+        if let Value::Object(id) = read(slots, src)? {
+            let kind = heap.ok_or(Fault::InvalidState)?.kind(id)?;
+            if !callable || kind.is_callable() {
+                return Ok(Self::Direct(Step::Next));
             }
-            return Ok(Self::Direct(Step::Error(ErrorKind::Type)));
         }
+        Ok(Self::Direct(Step::Error(ErrorKind::Type)))
+    }
+
+    fn protocol(instruction: Instruction, slots: &[Value]) -> Result<Self, Fault<Infallible>> {
         let action = if let Instruction::AsyncFromSync {
             dst,
             iterator,
@@ -425,83 +476,57 @@ impl<'a> Action<'a> {
     }
 
     fn list<H>(
-        instruction: Instruction,
-        slots: &[Value],
+        slots: &'a [Value],
         heap: Option<&Heap<H>>,
         cursor: jillclimb_bytecode::Cursor,
+        usage: ListUse,
     ) -> Result<Self, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let slot = private_cursor(slots, cursor)?;
-        if let Instruction::StartList { .. } = instruction {
-            return Ok(Self::Heap(HeapAction::List(slot, None)));
+        let heap = heap.ok_or(Fault::InvalidState)?;
+        let list = heap.argument_list(read(slots, slot)?)?;
+        match usage {
+            ListUse::Append(value) => {
+                let item = read(slots, value)?;
+                Ok(Self::Heap(HeapAction::List(slot, Some((list, item)))))
+            }
+            ListUse::Call { dst, callee, kind } => {
+                invoke(slots, dst, callee, Operands::List(kind, list)).map_err(Fault::widen)
+            }
         }
-        let list = heap
-            .ok_or(Fault::InvalidState)?
-            .argument_list(read(slots, slot)?)?;
-        if let Instruction::AppendList { value, .. } = instruction {
-            let item = Some((list, read(slots, value)?));
-            return Ok(Self::Heap(HeapAction::List(slot, item)));
-        }
-        let Instruction::CallList {
-            dst, callee, kind, ..
-        } = instruction
-        else {
-            return Err(Fault::InvalidState);
-        };
-        if kind == jillclimb_bytecode::CallKind::Super {
-            return Self::super_call(slots, dst, callee, Operands::List(list));
-        }
-        let construct = kind == jillclimb_bytecode::CallKind::Construct;
-        let step = invoke(slots, dst, callee, Operands::List(list), construct)?;
-        Ok(Self::Direct(step))
     }
 
-    fn super_step<E>(instruction: Instruction, slots: &'a [Value]) -> Result<Self, Fault<E>> {
-        if let Instruction::SuperConstructor { dst } = instruction {
-            return Ok(Self::SuperCall(SuperCall::Constructor(dst)));
-        }
-        if let Instruction::ConstructSuper { dst, callee, count } = instruction {
-            return Self::super_call(slots, dst, callee, Operands::Window(count));
-        }
-        if let Instruction::ForwardSuper { dst, callee } = instruction {
-            return Self::super_call(slots, dst, callee, Operands::Forward);
-        }
-        if let Instruction::BindThis { src } = instruction {
-            let Value::Object(receiver) = read(slots, src)? else {
-                return Err(Fault::InvalidState);
-            };
-            return Ok(Self::SuperCall(SuperCall::Bind(receiver)));
-        }
-        let op = if let Instruction::SuperBase { dst } = instruction {
-            Super::Base(dst)
-        } else if let Instruction::GetSuper { dst, reference } = instruction {
-            Super::Read(reference, dst)
-        } else if let Instruction::SetSuper {
-            reference,
-            value,
-            strict,
-        } = instruction
-        {
-            Super::Store(reference, value, strict)
-        } else {
-            return Err(Fault::InvalidState);
-        };
-        Ok(Self::Heap(HeapAction::Super(op, slots)))
-    }
-
-    fn super_call<E>(
+    fn branch<H>(
         slots: &[Value],
-        dst: Register,
-        callee: Register,
-        args: Operands,
-    ) -> Result<Self, Fault<E>> {
-        let step = invoke(slots, dst, callee, args, true)?;
-        if let Step::Call(target, input) = step {
-            Ok(Self::SuperCall(SuperCall::Invoke(target, input)))
+        heap: Option<&Heap<H>>,
+        test: Register,
+        when: Condition,
+        target: Target,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let value = read(slots, test)?;
+        let nullish = matches!(value, Value::Undefined | Value::Null);
+        let taken = match when {
+            Condition::Truthy | Condition::Falsy => {
+                let truthy = if let Some(heap) = heap {
+                    jillclimb_coerce::to_boolean(heap, value)?
+                } else {
+                    to_boolean(value)?
+                };
+                truthy == (when == Condition::Truthy)
+            }
+            Condition::Nullish => nullish,
+            Condition::NotNullish => !nullish,
+            _ => return Err(Fault::Unsupported),
+        };
+        if taken {
+            Ok(Self::Direct(Step::Jump(target)))
         } else {
-            Ok(Self::Direct(step))
+            Ok(Self::Direct(Step::Next))
         }
     }
 
@@ -976,35 +1001,19 @@ impl Expression {
 
 #[derive(Clone, Copy)]
 enum Operands {
-    Window(u32),
-    List(ArgumentList),
-    Forward,
+    Window(CallKind, u32),
+    List(CallKind, ArgumentList),
+    ForwardSuper,
 }
 
-fn taken<H>(
-    slots: &[Value],
-    test: Register,
-    when: Condition,
-    heap: Option<&Heap<H>>,
-) -> Result<bool, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let value = read(slots, test)?;
-    let nullish = matches!(value, Value::Undefined | Value::Null);
-    match when {
-        Condition::Truthy | Condition::Falsy => {
-            let truthy = if let Some(heap) = heap {
-                jillclimb_coerce::to_boolean(heap, value)?
-            } else {
-                to_boolean(value)?
-            };
-            Ok(truthy == (when == Condition::Truthy))
-        }
-        Condition::Nullish => Ok(nullish),
-        Condition::NotNullish => Ok(!nullish),
-        _ => Err(Fault::Unsupported),
-    }
+#[derive(Clone, Copy)]
+enum ListUse {
+    Append(Register),
+    Call {
+        dst: Register,
+        callee: Register,
+        kind: CallKind,
+    },
 }
 
 fn property_key<E>(value: Value) -> Result<PropertyKey, Fault<E>> {
@@ -1071,15 +1080,23 @@ where
     Ok(Step::operation(None, step.map_resume(Resume::Copy)))
 }
 
-fn invoke<E>(
+fn invoke(
     slots: &[Value],
     dst: Register,
     callee: Register,
     args: Operands,
-    construct: bool,
-) -> Result<Step<Infallible>, Fault<E>> {
+) -> Result<Action<'_>, Fault<Infallible>> {
     let Value::Object(id) = read(slots, callee)? else {
-        return Ok(Step::Error(ErrorKind::Type));
+        return Ok(Action::Direct(Step::Error(ErrorKind::Type)));
+    };
+    let kind = match args {
+        Operands::Window(kind, _) | Operands::List(kind, _) => kind,
+        Operands::ForwardSuper => CallKind::Super,
+    };
+    let construct = match kind {
+        CallKind::Call | CallKind::Eval | CallKind::StrictEval => false,
+        CallKind::Construct | CallKind::Super => true,
+        _ => return Err(Fault::Bytecode(BytecodeError::Operand)),
     };
     let mut first = usize::try_from(callee.0)
         .map_err(|_| Fault::Overflow)?
@@ -1093,12 +1110,12 @@ fn invoke<E>(
         receiver
     };
     let input = match args {
-        Operands::Window(count) => Input::Registers {
+        Operands::Window(_, count) => Input::Registers {
             first,
             count: usize::try_from(count).map_err(|_| Fault::Overflow)?,
         },
-        Operands::List(list) => Input::List(list),
-        Operands::Forward => Input::Native(jillclimb_call::Source::Skip(0)),
+        Operands::List(_, list) => Input::List(list),
+        Operands::ForwardSuper => Input::Native(jillclimb_call::Source::Skip(0)),
     };
     let target = Invocation {
         callee: id,
@@ -1106,7 +1123,11 @@ fn invoke<E>(
         new_target: construct.then_some(id),
         destination: Some(dst),
     };
-    Ok(Step::Call(target, input))
+    if kind == CallKind::Super {
+        Ok(Action::SuperCall(SuperCall::Invoke(target, input)))
+    } else {
+        Ok(Action::Direct(Step::Call(target, input)))
+    }
 }
 
 /// Map the import continuation in its own polling frame.
