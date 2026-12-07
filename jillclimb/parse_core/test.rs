@@ -1,9 +1,13 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use lexer::Goal;
-use parse_core::{Context, Cursor, Error, Reader, span};
-use syntax::{Id, Kind};
+use std::convert::Infallible;
+use std::error::Error as _;
+
+use lexer::{Goal, Lexer};
+use parse_core::{Context, Cursor, Error, ParseError, Reader, span};
+use policy::Fault;
+use syntax::{Id, Kind, Node};
 
 /// Lookahead does not commit text or discard line terminators used for ASI.
 #[test]
@@ -20,6 +24,54 @@ fn lookahead() -> Result<(), Error> {
     reader.expect("three")?;
     reader.semicolon()?;
     reader.semicolon()?;
+    Ok(())
+}
+
+/// Cached division tokens cannot survive rescanning a slash as a regexp.
+/// The next grammar step must see the actual end of the literal.
+#[test]
+fn change_of_lexical_goal() -> Result<(), Error> {
+    let mut cursor = Cursor::new("x + /y/u;", false);
+    let mut reader = Reader::new(Context::default(), &mut cursor, &mut []);
+    let slash = reader.lookahead2()?;
+    assert_eq!(slash.raw, "/");
+    assert_eq!(reader.lookahead2()?, slash);
+    reader.expect("x")?;
+    assert_eq!(reader.lookahead2()?.raw, "y");
+    reader.expect("+")?;
+    assert_eq!(reader.lookahead2()?.raw, "/");
+    assert_eq!(reader.scan(Goal::RegExp)?.raw, "/y/u");
+    reader.expect(";")?;
+    assert_eq!(reader.peek()?.kind, lexer::Kind::Eof);
+    Ok(())
+}
+
+/// Speculative lexical failures preserve byte offsets after multibyte text.
+/// Retrying does not consume either cached token or expose the source in diagnostics.
+#[test]
+fn failed_lookahead_preserves_cursor_and_syntax_cause() -> Result<(), Error> {
+    let source = "λ + #";
+    let mut lexer = Lexer::new(source, false);
+    lexer.scan(Goal::Div)?;
+    lexer.scan(Goal::Div)?;
+    let invalid = lexer.scan(Goal::Div).unwrap_err();
+    assert_eq!(invalid, lexer::Error::Syntax(5));
+    assert_eq!(invalid.to_string(), "invalid token at byte 5");
+    let mut cursor = Cursor::new(source, false);
+    let mut reader = Reader::new(Context::default(), &mut cursor, &mut []);
+    for _ in 0..2 {
+        let error = reader.lookahead2().unwrap_err();
+        assert_eq!(reader.position(), 0);
+        assert_eq!(error, Error::from(invalid));
+        let parsed = ParseError::<Infallible>::from(error);
+        assert_eq!(parsed, ParseError::Syntax(5));
+        assert_eq!(parsed.to_string(), "syntax error at byte 5");
+        assert!(parsed.source().is_none());
+    }
+    reader.expect("λ")?;
+    reader.expect("+")?;
+    assert_eq!(reader.bump().unwrap_err(), Error::Syntax(5));
+    assert!(reader.finish().is_none());
     Ok(())
 }
 
@@ -55,6 +107,66 @@ fn links() -> Result<(), Error> {
         reader.node(Id::new(3).ok_or(Error::Overflow)?),
         Err(Error::InvalidState)
     );
+    Ok(())
+}
+
+/// A step publishes at most one pending root. Invalid extents and a
+/// child whose subtree extends past itself cannot publish a replacement.
+#[test]
+fn failed_steps_preserve_the_pending_root() -> Result<(), Error> {
+    let mut cursor = Cursor::new("7", false);
+    let mut reader = Reader::new(Context::default(), &mut cursor, &mut []);
+    let start = reader.mark()?;
+    let token = reader.bump()?;
+    let mut too_wide = token;
+    too_wide.end = usize::MAX;
+    let overflow = reader.leaf(Kind::Number, too_wide).unwrap_err();
+    assert_eq!(overflow, Error::Overflow);
+    let id = reader.leaf(Kind::Number, token)?;
+    let original = reader.node(id)?;
+    let duplicate = reader.leaf(Kind::String, token).unwrap_err();
+    assert_eq!(duplicate, Error::InvalidState);
+    assert_eq!(
+        reader.emit(Kind::ExpressionStatement, start, original.token),
+        Err(Error::InvalidState)
+    );
+    assert_eq!(reader.finish(), Some(original));
+
+    let invalid = Node {
+        subtree_start: 1,
+        ..original
+    };
+    let mut nodes = [invalid];
+    let mut reader = Reader::new(Context::default(), &mut cursor, &mut nodes);
+    assert_eq!(
+        reader.emit(Kind::ExpressionStatement, start, original.token),
+        Err(Error::InvalidState)
+    );
+    assert!(reader.finish().is_none());
+    assert_eq!(nodes, [invalid]);
+    nodes[0] = original;
+    let mut reader = Reader::new(Context::default(), &mut cursor, &mut nodes);
+    let parent = reader.emit(Kind::ExpressionStatement, start, original.token)?;
+    assert_eq!(reader.node(parent)?.first_child, Some(id));
+    assert_eq!(reader.node(id)?.parent, Some(parent));
+
+    let unsupported = lexer::Error::Unsupported(5);
+    assert_eq!(unsupported.to_string(), "unsupported token at byte 5");
+    for (error, message, cause) in [
+        (
+            Error::from(unsupported),
+            "unsupported syntax",
+            Fault::<Infallible>::Unsupported,
+        ),
+        (overflow, "syntax representation overflow", Fault::Overflow),
+        (duplicate, "invalid parser state", Fault::InvalidState),
+    ] {
+        assert_eq!(error.to_string(), message);
+        let parsed = ParseError::from(error);
+        assert_eq!(parsed.to_string(), cause.to_string());
+        assert_eq!(parsed.source().unwrap().downcast_ref(), Some(&cause));
+        assert_eq!(parsed, ParseError::Fault(cause));
+    }
     Ok(())
 }
 
