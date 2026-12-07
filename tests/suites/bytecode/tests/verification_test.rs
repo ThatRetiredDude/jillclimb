@@ -120,7 +120,7 @@ enum Mode {
     Offset,
     Refuse,
     Suspend,
-    Flip(usize),
+    FlipBit(usize),
 }
 
 struct Buffer {
@@ -147,8 +147,8 @@ impl AsRef<[u8]> for Buffer {
 impl AsMut<[u8]> for Buffer {
     fn as_mut(&mut self) -> &mut [u8] {
         let len = self.end() - self.write_trim;
-        if let Mode::Flip(index) = self.mode {
-            self.bytes[index] ^= 1;
+        if let Mode::FlipBit(bit) = self.mode {
+            self.bytes[bit / 8] ^= 1 << (bit % 8);
         }
         &mut self.bytes[..len]
     }
@@ -288,24 +288,42 @@ fn jump_bounds() {
     }
 }
 
-/// Any change to a reserved instruction, including padding, invalidates the
-/// patch. Neither policy can publish the partly written image.
+/// Changing any bit of a pending opcode, operand or padding invalidates
+/// the handle and must prevent publication under either preset.
 #[test]
 fn changed_pending_instruction() {
+    let r = Register(0);
+    for edge in [
+        Forward::Jump,
+        Forward::Branch {
+            test: r,
+            when: Condition::Falsy,
+        },
+        Forward::Handler { dst: r, scopes: 0 },
+        Forward::Yield { dst: r, src: r },
+        Forward::YieldResult { dst: r, src: r },
+    ] {
+        check_pending_bits(edge);
+    }
+}
+
+fn check_pending_bits(edge: Forward) {
     let width = TINY.byte_len(0, Sections::default()).unwrap();
     for policy in [Policy::default(), Policy::permissive()] {
-        for index in 0..width {
+        for bit in 0..width * 8 {
             let host = Storage {
-                mode: Mode::Flip(index),
+                mode: Mode::FlipBit(bit),
                 ..Storage::default()
             };
             let mut budget = Budget::new(&policy);
             let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
-            let error = code.writer(|mut writer| {
-                let patch = writer.forward(Forward::Jump).unwrap();
-                writer.patch(patch, Target(0)).unwrap_err()
+            let result = code.writer(|mut writer| {
+                let patch = writer.forward(edge).unwrap();
+                writer.patch(patch, Target(0))
             });
-            assert!(matches!(error, Fault::Bytecode(BytecodeError::StalePatch)));
+            let Err(error @ Fault::Bytecode(BytecodeError::StalePatch)) = result else {
+                panic!("{edge:?} bit {bit} returned {result:?}");
+            };
             assert_eq!(
                 error.source().unwrap().downcast_ref::<BytecodeError>(),
                 Some(&BytecodeError::StalePatch)
