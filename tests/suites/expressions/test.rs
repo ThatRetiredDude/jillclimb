@@ -180,7 +180,7 @@ fn symbol_operations() {
 /// `BigInt` arithmetic and numeric comparisons require the resumable driver.
 #[test]
 fn bigint_dispatch() {
-    for policy in [Policy::default(), Policy::permissive()] {
+    for mut policy in [Policy::default(), Policy::permissive()] {
         let mut heap = Heap::new();
         let mut budget = Budget::new(&policy);
         let big = Value::BigInt(BigIntId::new(0));
@@ -212,6 +212,22 @@ fn bigint_dispatch() {
             Err(Fault::Unsupported)
         ));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
+
+        let digits = string(&mut heap, &mut budget, &[49, 50, 51]);
+        policy.set(Resource::Fuel, Limit::Finite(1));
+        for (a, b) in [(big, digits), (digits, big)] {
+            assert!(matches!(
+                ready(binary(
+                    &Local,
+                    &mut Budget::new(&policy),
+                    &mut heap,
+                    BinaryOp::Multiply,
+                    a,
+                    b
+                )),
+                Err(Fault::Exhausted(Resource::Fuel))
+            ));
+        }
     }
 }
 

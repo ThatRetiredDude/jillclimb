@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/expressions",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/instanceof",

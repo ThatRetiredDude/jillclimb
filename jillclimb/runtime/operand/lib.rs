@@ -10,6 +10,7 @@ use jillclimb_bigint_ops::Operand;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bytecode::{BinaryOp, UnaryOp};
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_primitive::Hint;
@@ -340,7 +341,21 @@ where
         )));
     }
     let Value::BigInt(rhs) = other else {
-        return Ok(TYPE_ERROR);
+        // Both ToNumeric operations precede the type check. A string on
+        // the right still needs a metered scan. A Symbol fails conversion
+        // before either numeric type can be compared.
+        let Some(number) = jillclimb_coerce::to_number(host, budget, heap, other)? else {
+            return Ok(TYPE_ERROR);
+        };
+        let reason = if number.is_nan() {
+            "Cannot convert NaN to BigInt"
+        } else if number.is_infinite() {
+            "Cannot convert infinity to BigInt"
+        } else {
+            "Cannot mix BigInt and Number"
+        };
+        let error = pin!(Diagnostic::Type(reason).create(host, budget, heap)).await?;
+        return Ok(BuiltinStep::Throw(Value::Object(error)));
     };
     pin!(jillclimb_bigint_ops::binary(
         host, budget, integers, op, id, rhs

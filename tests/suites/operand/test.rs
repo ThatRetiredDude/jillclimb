@@ -209,6 +209,13 @@ fn conversion_order() {
 #[test]
 fn mixed_integers() {
     let mut r = Realm::new();
+    let prototype = r
+        .heap
+        .create_object(&Local, &mut r.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    r.heap
+        .install_intrinsic(Intrinsic::TypeErrorPrototype, prototype)
+        .unwrap();
     let big = r.integer("9007199254740993");
     let near = Value::Number(9_007_199_254_740_992.0);
     let exact = r.text("9007199254740993");
@@ -226,15 +233,44 @@ fn mixed_integers() {
     ] {
         assert_eq!(done(r.binary(op, left, right)), boolean(expected));
     }
-    assert_eq!(
-        done(r.binary(BinaryOp::Add, big, near)),
-        BuiltinStep::Error(ErrorKind::Type)
-    );
+    let BuiltinStep::Throw(Value::Object(error)) = done(r.binary(BinaryOp::Add, big, near)) else {
+        panic!("expected an intrinsic error");
+    };
+    assert_eq!(r.heap.kind(error).unwrap(), ObjectKind::Error);
+    assert_eq!(r.heap.prototype(error).unwrap(), Some(prototype));
     let one = r.integer("1");
     assert_eq!(
         done(r.binary(BinaryOp::Subtract, big, one)),
         BuiltinStep::Return(r.integer("9007199254740992"))
     );
+}
+
+/// Both orders must finish the metered numeric string scan before producing
+/// a mixed arithmetic error. Exhaustion cannot publish a guest exception.
+#[test]
+fn mixed_arithmetic_meters_either_string_operand() {
+    let mut r = Realm::new();
+    let integer = r.integer("-3");
+    let text = r.text(&format!("{}4", " ".repeat(2048)));
+    let slots = r.heap.slot_count().unwrap();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Fuel, Limit::Finite(1024));
+        for (left, right) in [(integer, text), (text, integer)] {
+            assert!(matches!(
+                ready(begin_binary(
+                    &Local,
+                    &mut Budget::new(&policy),
+                    &mut r.heap,
+                    &mut r.integers,
+                    BinaryOp::Subtract,
+                    left,
+                    right
+                )),
+                Err(Fault::Exhausted(Resource::Fuel))
+            ));
+            assert_eq!(r.heap.slot_count().unwrap(), slots);
+        }
+    }
 }
 
 /// `IsLessThan` applies `StringToBigInt` to the returned primitive. A

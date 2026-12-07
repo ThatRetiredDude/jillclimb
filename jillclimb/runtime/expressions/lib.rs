@@ -118,6 +118,9 @@ where
     let right_big = matches!(right, Value::BigInt(_));
     if left_big || right_big {
         if !relational && !loose && left_big != right_big {
+            // Even an allocation-free rejection must complete ToNumeric.
+            let other = if left_big { right } else { left };
+            to_number(host, budget, heap, other)?.ok_or(Fault::InvalidState)?;
             return Ok(TYPE_ERROR);
         }
         // The operand driver owns access to the integer store.

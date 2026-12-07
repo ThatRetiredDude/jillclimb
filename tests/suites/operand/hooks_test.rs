@@ -70,6 +70,40 @@ fn conversion_throw_order() {
     assert_eq!(eval(&realm, source), Value::Boolean(true));
 }
 
+/// Mixed arithmetic rejects the converted number without inspecting the
+/// original objects again or consulting a replacement error constructor.
+#[test]
+fn mixed_arithmetic_after_conversion() {
+    check_modes(
+        "
+        let order = '';
+        const original = TypeError, marker = {};
+        TypeError = function() { throw marker; };
+        const a = { [Symbol.toPrimitive](hint) { order += 'a' + hint; return 6n; } };
+        const b = { [Symbol.toPrimitive](hint) { order += 'b' + hint; return 'private'; } };
+        const bad = { [Symbol.toPrimitive]() { throw marker; } };
+        function rejects(run, text) {
+            try { run(); return false; } catch (e) {
+                const desc = Object.getOwnPropertyDescriptor(e, 'message');
+                return e instanceof original && desc !== undefined && desc.value === text &&
+                    !desc.enumerable && desc.writable && desc.configurable;
+            }
+        }
+        let same = false;
+        try { a / bad; } catch (e) { same = e === marker; }
+        const nan = 'Cannot convert NaN to BigInt';
+        same && a + b === '6private' &&
+            rejects(() => a - b, nan) && rejects(() => b - a, nan) &&
+            order === 'anumberadefaultbdefaultanumberbnumberbnumberanumber' &&
+            rejects(() => 4n + undefined, nan) &&
+            rejects(() => -Infinity * 1n, 'Cannot convert infinity to BigInt') &&
+            rejects(() => 3n << '42', 'Cannot mix BigInt and Number') &&
+            rejects(() => 0.5 ** 1n, 'Cannot mix BigInt and Number') &&
+            6n == '6' && 6n < 7 && 2n + 3n === 5n
+    ",
+    );
+}
+
 /// Operators observe exact hints and keep separate destinations even
 /// when a custom instance check itself performs an observable conversion.
 #[test]
