@@ -156,6 +156,69 @@ fn guarded_assertions() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Earlier success does not establish that additional assertions ran.
+/// Either missing global vetoes the match in both script modes.
+#[test]
+fn partially_guarded_assertions() -> Result<(), Box<dyn Error>> {
+    let policy = Policy::default();
+    for condition in ["this.absent && this.Array", "this.Array && this.absent"] {
+        let source = format!(
+            "var seen = 0;
+             function assert(value) {{ seen++; if (!value) throw 1; }}
+             assert(true);
+             if ({condition}) {{ for (var item of [0]) {{ assert(item); }} }}"
+        );
+        for strict in [false, true] {
+            let options = CompileOptions {
+                strict,
+                ..CompileOptions::default()
+            };
+            let realm = Realm::new(&Local, &policy);
+            let code = run(compile(&Local, &source, options, &policy))?;
+            run(realm.execute(&code))?;
+            let read = run(compile(&Local, "seen", options, &policy))?;
+            assert_eq!(run(realm.execute(&read))?, Value::Number(1.0));
+        }
+        assert_eq!(
+            skipped_checks(&source, &[])?,
+            Some(format!("guard[{condition}]"))
+        );
+    }
+    // The separate probe executes neither the setup nor the guarded block.
+    let source = "setup(); if (this.absent /* note */ && this.Array) { assert.sameValue(1, 2); }";
+    assert_eq!(
+        skipped_checks(source, &[])?,
+        Some("guard[this.absent && this.Array]".into())
+    );
+    assert_eq!(skipped_checks(source, &["module"])?, None);
+    Ok(())
+}
+
+/// Local receivers, mutations, alternatives and uncalled assertions
+/// cannot establish a skipped global prerequisite.
+#[test]
+fn unrelated_member_checks() -> Result<(), Box<dyn Error>> {
+    for source in [
+        "if (this.Object && this.Array) { assert(true); }",
+        "if (this.absent && this.Array) { /* assert(false) */ }",
+        "if (this.absent && this.Array) { use(assert); }",
+        "if (this.absent && this.Array) { () => assert(false); }",
+        "if (this.absent && this.Array) { if (false) assert(false); }",
+        "if (this.absent && this.Array) { assert(false); } else { assert(true); }",
+        "if (this.absent && this.Array) { assert(false); } assert(true);",
+        "if (!this.absent && this.Array) { assert(true); }",
+        "if (this.absent || this.Array) { assert(true); }",
+        "if (this[choose()] && this.Array) { assert(true); }",
+        "(function () { if (this.absent && this.Array) { assert(true); } })();",
+        "var absent = true; if (this.absent && this.Array) { assert(true); }",
+        "this.absent = true; if (this.absent && this.Array) { assert(true); }",
+        "globalThis['absent'] = true; if (this.absent && this.Array) { assert(true); }",
+    ] {
+        assert_eq!(skipped_checks(source, &[])?, None, "{source}");
+    }
+    Ok(())
+}
+
 /// A skipped optional check may follow inert setup. Honor locale
 /// resolution and stop probing an absent global before any suffix.
 #[test]

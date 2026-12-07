@@ -327,6 +327,10 @@ pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<
     let global = (start.starts_with("if")
         || (start.starts_with("function") && body.contains("&&")))
         && body.contains("typeof");
+    let members = !flags.contains(&"module")
+        && body.contains("&&")
+        && body.contains("if")
+        && body.matches("this").nth(1).is_some();
     let locale =
         body.contains("resolvedOptions") && body.contains("indexOf") && body.contains("Intl.");
     let end = body.trim_end();
@@ -339,7 +343,7 @@ pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<
         && body.contains("TypeError")
         && (body.contains("null") || body.contains("undefined"))
         && (body.contains("].call(") || body.contains("].apply("));
-    if !(global || locale || dormant || methods) || !body.contains("assert") {
+    if !(global || members || locale || dormant || methods) || !body.contains("assert") {
         return Ok(None);
     }
     let policy = Policy::default();
@@ -361,10 +365,16 @@ pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<
     if dormant && let Some(reason) = unobserved_assertions(body, nodes) {
         return Ok(Some(reason.to_owned()));
     }
-    if !(global || locale) {
-        return Ok(None);
-    }
-    let Some((prefix, condition)) = guarded_condition(body, nodes) else {
+    let member_guard;
+    let (prefix, condition) = if members && let Some((left, right)) = terminal_members(body, nodes)
+    {
+        member_guard = format!("this.{left} && this.{right}");
+        ("", member_guard.as_str())
+    } else if (global || locale)
+        && let Some(guard) = guarded_condition(body, nodes)
+    {
+        guard
+    } else {
         return Ok(None);
     };
     let probe = format!("{prefix}\nif ({condition}) true; else false;");
@@ -460,6 +470,87 @@ fn simple_name(token: &str) -> Option<&str> {
     Some(name)
 }
 
+// Identify a call of assert or a method on assert. A mere reference
+// to the identifier, even as an argument of another call, is insufficient.
+fn assertion_call<'a>(body: &str, nodes: &'a [Node], node: &Node) -> Option<&'a Node> {
+    if node.kind != Kind::Identifier || node.token.text(body)? != "assert" {
+        return None;
+    }
+    let mut owner = nodes.get(node.parent?.index())?;
+    if owner.kind == Kind::Member {
+        owner = nodes.get(owner.parent?.index())?;
+    }
+    (owner.kind == Kind::Call && owner.span.start == node.span.start).then_some(owner)
+}
+
+// In the pinned scripts a final global feature check can guard additional
+// assertions even after other assertions ran. Never replay the setup or
+// probe a callback's receiver. Accept only two simple property reads.
+fn terminal_members<'a>(body: &'a str, nodes: &[Node]) -> Option<(&'a str, &'a str)> {
+    let mut branch = nodes.get(nodes.last()?.first_child?.index())?;
+    while let Some(next) = branch.next {
+        branch = nodes.get(next.index())?;
+    }
+    if branch.kind != Kind::If {
+        return None;
+    }
+    let condition = nodes.get(branch.first_child?.index())?;
+    let block_id = condition.next?;
+    let block = nodes.get(block_id.index())?;
+    if condition.kind != Kind::Binary
+        || condition.token.text(body)? != "&&"
+        || block.kind != Kind::Block
+        || block.next.is_some()
+    {
+        return None;
+    }
+    let property = |member: &Node| {
+        let base = nodes.get(member.first_child?.index())?;
+        let key = nodes.get(base.next?.index())?;
+        if member.kind != Kind::Member || base.kind != Kind::This || key.kind != Kind::PropertyName
+        {
+            return None;
+        }
+        simple_name(key.token.text(body)?)
+    };
+    let lhs = nodes.get(condition.first_child?.index())?;
+    let left = property(lhs)?;
+    let right = property(nodes.get(lhs.next?.index())?)?;
+    // Decline when earlier code mentions either name or could directly
+    // install a global. The selected pin's prelude installs neither member.
+    for node in nodes.get(..branch.subtree_start as usize)? {
+        let token = node.token.text(body)?;
+        if node.kind == Kind::This
+            || token == left
+            || token == right
+            || matches!(token, "globalThis" | "eval" | "Function")
+            || token.contains('\\')
+        {
+            return None;
+        }
+    }
+    for node in nodes.get(block.subtree_start as usize..block_id.index())? {
+        let Some(call) = assertion_call(body, nodes, node) else {
+            continue;
+        };
+        let mut ancestor = call.parent?;
+        while ancestor != block_id {
+            let parent = nodes.get(ancestor.index())?;
+            if !matches!(
+                parent.kind,
+                Kind::ExpressionStatement | Kind::Block | Kind::ForOf
+            ) {
+                break;
+            }
+            ancestor = parent.parent?;
+        }
+        if ancestor == block_id {
+            return Some((left, right));
+        }
+    }
+    None
+}
+
 // No ordinary calls or observable completion handlers. In synchronous
 // scripts an assertion thrown within an ignored async invocation only
 // rejects its promise. A declaration alone never runs its function body.
@@ -511,15 +602,7 @@ fn unobserved_assertions(body: &str, nodes: &[Node]) -> Option<&'static str> {
             _ => return None,
         }
         for node in subtree {
-            if node.kind == Kind::Identifier && node.token.text(body)? == "assert" {
-                let mut owner = nodes.get(node.parent?.index())?;
-                if owner.kind == Kind::Member {
-                    owner = nodes.get(owner.parent?.index())?;
-                }
-                if owner.kind == Kind::Call && owner.span.start == node.span.start {
-                    asserted = true;
-                }
-            }
+            asserted |= assertion_call(body, nodes, node).is_some();
         }
     }
     if !asserted {
