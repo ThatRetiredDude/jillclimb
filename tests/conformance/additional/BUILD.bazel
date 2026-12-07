@@ -6,6 +6,7 @@ _PROFILES = [
     "jerry",
     "mjsunit",
     "non262",
+    "jsc",
     "libjs",
     "quickjs_ng",
     "chakra",
