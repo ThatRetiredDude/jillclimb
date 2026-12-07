@@ -4,10 +4,6 @@ builtins/Iterator/Iterator.concat.js::errors::next method returns a non-Object
 builtins/Iterator/Iterator.from.js::errors::called with non-Object
 builtins/Iterator/Iterator.from.js::errors::@@iterator is not callable
 builtins/Iterator/Iterator.from.js::errors::@@iterator return a non-Object
-builtins/Iterator/Iterator.prototype.@@toStringTag.js::errors::setter called on non-object
-builtins/Iterator/Iterator.prototype.@@toStringTag.js::errors::cannot set the built-in Iterator's toStringTag
-builtins/Iterator/Iterator.prototype.constructor.js::errors::setter called on non-object
-builtins/Iterator/Iterator.prototype.constructor.js::errors::cannot set the built-in Iterator's constructor
 builtins/Iterator/Iterator.prototype.flatMap.js::errors::called with non-callable object
 builtins/Iterator/Iterator.prototype.flatMap.js::errors::argument validation closes underlying iterator
 builtins/Iterator/Iterator.prototype.flatMap.js::errors::iterator's next method throws
