@@ -34,8 +34,8 @@ impl SnapshotReader for Stream {
     }
 }
 
-/// Fixed and variable-width streams retain aliases, weak keys, cleared
-/// cursor positions and queued callbacks without changing fuel or memory.
+/// Both encodings preserve aliases, weak keys, live and exhausted cursors,
+/// previously returned pairs and queued callbacks with the same charges.
 #[test]
 fn resume_collections() {
     let policy = Policy::default();
@@ -44,9 +44,10 @@ fn resume_collections() {
         "
         let k={}, m=new Map(), alias=m;
         m.set(k,1); m.set(8,2); let it=m.keys(); it.next();
+        let entries=m.entries(), first=entries.next().value;
         m.delete(8); m.set(9,3);
         let s=new Set([k]), cursor=s.values(); cursor.next();
-        s.clear(); s.add(5);
+        s.clear(); let ended=s.entries(); ended.next(); s.add(5);
         let w=new WeakMap(), weak=new WeakSet(), sym=Symbol('key');
         w.set(k,m); weak.add(sym);
         Promise.resolve(123n).then(v=>{alias.set(k,v); alias.set(8,v);});
@@ -54,7 +55,10 @@ fn resume_collections() {
     );
     let check = script(
         "
+        let second=entries.next().value, third=entries.next().value;
         m===alias && m.get(k)===123n && w.get(k)===m && weak.has(sym) &&
+        first[0]===k && first[1]===1 && second[0]===9 && second[1]===3 &&
+        third[0]===8 && third[1]===123n && entries.next().done && ended.next().done &&
         it.next().value===9 && it.next().value===8 && it.next().done &&
         cursor.next().value===5 && cursor.next().done
     ",

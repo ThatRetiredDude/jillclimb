@@ -240,6 +240,7 @@ fn weak_identities_and_invalid_arguments() {
             && invalid(()=>FinalizationRegistry(()=>{}))
             && invalid(()=>new FinalizationRegistry(o))
             && invalid(()=>r.register.call(w,o)) && invalid(()=>r.unregister.call(w,s))
+            && invalid(()=>r.register.call(null,o)) && invalid(()=>r.unregister.call(s,s))
             && invalid(()=>r.register(o,o)) && invalid(()=>r.register(s,s))
             && invalid(()=>r.register(registered,5)) && invalid(()=>r.register(o,5,null))
             && invalid(()=>r.register(o,5,registered)) && invalid(()=>r.unregister(registered))
@@ -418,6 +419,117 @@ fn typed_entries() {
         m.has(5) && m.get(5)===undefined && m.get(400)===500
             && m.get(9)===65535 && Object.is(m.get(NaN),-0)
             && m.get(1n)===-2n && o[1]===-2n && Object.hasOwn(o,5)
+    ",
+    );
+}
+
+/// On an empty iterator, `Map.groupBy` creates an intrinsic map without
+/// reading the receiver, the finished value or the iterator's return method.
+#[test]
+fn empty_group_ignores_species() {
+    check_intercepted(
+        "
+        let calls=0;
+        function unexpected(){throw 'unexpected'}
+        let receiver=new Proxy(function(){}, {get:unexpected, construct:unexpected});
+        let empty={
+            [Symbol.iterator](){return this},
+            next(){calls++; return {done:true, get value(){unexpected()}}},
+            get return(){unexpected()}
+        };
+        let map=Map.groupBy.call(receiver,empty,unexpected);
+        calls===1 && Object.getPrototypeOf(map)===Map.prototype && map.size===0
+            && Object.getOwnPropertyDescriptor(Map,Symbol.species).get.call(receiver)===receiver
+            && Object.getOwnPropertyDescriptor(Set,Symbol.species).get.call(receiver)===receiver
+    ",
+    );
+}
+
+/// A stored undefined value is a hit but still requires a callable callback.
+/// An insertion during a miss is overwritten at the same canonical key.
+#[test]
+fn computed_insertion_rechecks_key() {
+    check_intercepted(
+        "
+        function check(map,key,expected) {
+            map.set(key,undefined);
+            let calls=0, rejected=false;
+            function compute(k) {
+                'use strict';
+                if(this!==undefined || !Object.is(k,expected)) throw 'arguments';
+                calls++; map.set(k,1); return 2;
+            }
+            try {map.getOrInsertComputed(key,{})} catch(e) {rejected=e instanceof TypeError}
+            return rejected && map.getOrInsertComputed(key,compute)===undefined && calls===0
+                && map.delete(key) && map.getOrInsertComputed(key,compute)===2
+                && calls===1 && map.get(expected)===2;
+        }
+        let map=new Map(), symbol=Symbol();
+        check(map,-0,0) && map.size===1 && check(new WeakMap(),symbol,symbol)
+    ",
+    );
+}
+
+/// Constructors propagate the original prototype lookup error. Collection
+/// constructors also reject failed or non-callable adders before iteration.
+#[test]
+fn abrupt_constructor_lookup() {
+    check_intercepted(
+        "
+        let marker={}, opened=0;
+        let items={get [Symbol.iterator](){opened++; throw 'iterator'}};
+        let target=new Proxy(function(){}, {get(t,k){
+            if(k!=='prototype') throw k;
+            throw marker;
+        }});
+        function prototypeThrows(C,arg) {
+            try {Reflect.construct(C,[arg],target)} catch(e) {return e===marker}
+            return false;
+        }
+        function check(C,name) {
+            function Derived(){}
+            let reads=0;
+            Object.defineProperty(Derived.prototype,name,{get(){
+                reads++;
+                if(reads===1) throw marker;
+                return reads===2 ? 0 : {};
+            }});
+            Reflect.construct(C,[null],Derived);
+            for(let i=1;i<=3;i++) {
+                try {Reflect.construct(C,[items],Derived); return false}
+                catch(e) {
+                    if(reads!==i || (i===1 ? e!==marker : !(e instanceof TypeError))) return false;
+                }
+            }
+            return prototypeThrows(C,items);
+        }
+        check(Map,'set') && check(WeakMap,'set') && check(Set,'add') && check(WeakSet,'add')
+            && prototypeThrows(WeakRef,{}) && prototypeThrows(FinalizationRegistry,()=>{})
+            && opened===0
+    ",
+    );
+}
+
+/// Size coercion must complete before either method is obtained, even
+/// for an empty receiver whose subset predicate needs no membership calls.
+#[test]
+fn abrupt_set_size() {
+    check_intercepted(
+        "
+        let set=new Set(), reads='', size;
+        let other={
+            size:{valueOf(){reads+='s'; return size}},
+            get has(){reads+='h'; return ()=>{throw 'has'}},
+            get keys(){reads+='k'; return ()=>{throw 'keys'}}
+        };
+        function rejected(value) {
+            size=value;
+            try {set.isSubsetOf(other)} catch(e) {return e instanceof TypeError}
+            return false;
+        }
+        let invalid=rejected(0n) && rejected(Symbol());
+        size=0;
+        invalid && set.isSubsetOf(other) && reads==='ssshk'
     ",
     );
 }
