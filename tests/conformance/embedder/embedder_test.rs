@@ -557,6 +557,37 @@ fn prelude_fixture_grant() {
     }
 }
 
+/// All clock reads within one request share a deterministic timeline.
+/// Success and inverted checks must replay in separate fresh requests.
+#[test]
+fn request_clock() {
+    let probe = "const start = Date.now();
+        const next = new Date().getTime();
+        const child = $262.createRealm().evalScript('Date.now()');
+        import('./clock.js').then(m => {
+            const end = Date.now();
+            if (start === 0 && next === 1 && child === 2 && m.time === 3 && end === 4)
+                print('Test262:AsyncTestComplete');
+            else print('Test262:AsyncTestFailure:unexpected time');
+        });";
+    let mut frames = Vec::new();
+    for mode in ["async-module", "async-script"] {
+        for fixture in [
+            "export const time = Date.now()",
+            "export const time = -Date.now()",
+        ] {
+            frames.extend(frame(
+                mode,
+                &[probe, "m.js", "default", "./clock.js", fixture],
+            ));
+        }
+    }
+    let output = send(&frames);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"ok\nfailure\nok\nfailure\n");
+    assert!(output.stderr.is_empty());
+}
+
 /// Reused helper code must execute in each fresh global environment.
 /// A changed script under the same filename must never use the old code.
 #[test]

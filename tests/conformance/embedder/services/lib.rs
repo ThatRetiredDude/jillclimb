@@ -3,7 +3,7 @@
 
 use std::collections::TryReserveError;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use jillclimb_interpreter::{
     ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall,
@@ -46,6 +46,7 @@ const CHILD: RealmSetup = RealmSetup::new(Some("$262"), GROUP)
 pub struct Services {
     signal: Mutex<Signal>,
     fault: Mutex<Option<Fault<TryReserveError>>>,
+    clock: AtomicI64,
     random: AtomicU64,
     secondary_realms: AtomicBool,
     module_requests: AtomicBool,
@@ -146,8 +147,15 @@ impl Host for Services {
         self.module_requests.load(Ordering::Acquire)
     }
 
+    /// Start each request at the Unix epoch. Advancing one millisecond
+    /// per read lets elapsed-time loops progress without a system clock.
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        Ok(Some(0))
+        Ok(self
+            .clock
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |millis| {
+                millis.checked_add(1)
+            })
+            .ok())
     }
 
     /// `SplitMix64` with the same initial seed in each request.
