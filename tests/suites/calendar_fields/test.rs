@@ -106,6 +106,12 @@ fn range_endpoints() {
         Ok(date(275_760, 9, 1))
     );
     for &cal in Calendar::ALL {
+        for year in [i32::MIN, i32::MAX] {
+            assert_eq!(
+                fields(year, 1, 1).resolve(cal, Kind::Date, Overflow::Constrain, None),
+                Err(Error::Range)
+            );
+        }
         if cal == Calendar::Iso {
             continue;
         }
@@ -209,5 +215,34 @@ fn merge() {
             Some(date(2020, 1, 1))
         ),
         Err(Error::Type)
+    );
+}
+
+/// A missing month is reported before an invalid era without echoing it.
+/// ISO ignores era fields and can merge the receiver's year and month.
+#[test]
+fn era_errors_and_inherited_fields() {
+    let era = b"private".map(u16::from);
+    let fields = CalendarFields {
+        era: Some(&era),
+        era_year: Some(1),
+        day: Some(29),
+        ..CalendarFields::default()
+    };
+    let base = date(2024, 2, 1);
+    for (receiver, kind, message) in [
+        (None, Error::Type, "incomplete calendar fields"),
+        (Some(base), Error::Range, "invalid calendar fields"),
+    ] {
+        let error = fields
+            .resolve(Calendar::Gregory, Kind::Date, Overflow::Reject, receiver)
+            .unwrap_err();
+        assert_eq!(error, kind);
+        assert_eq!(error.to_string(), message);
+        assert!(std::error::Error::source(&error).is_none());
+    }
+    assert_eq!(
+        fields.resolve(Calendar::Iso, Kind::Date, Overflow::Reject, Some(base)),
+        Ok(date(2024, 2, 29))
     );
 }

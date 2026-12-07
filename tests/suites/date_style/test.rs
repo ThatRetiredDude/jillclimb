@@ -2,8 +2,8 @@
 #![cfg(test)]
 
 use jillclimb_date_style::{
-    Calendar, Digits, Fields, Fraction, HourCycle, Mode, Month, Name, Options, Plain, Settings,
-    Style, StyleConflict, TimeZone, ZoneName,
+    Calendar, Digits, Fields, Fraction, HourCycle, Language, Mode, Month, Name, Options, Plain,
+    Settings, Style, StyleConflict, TimeZone, ZoneName,
 };
 
 fn units(text: &str) -> Vec<u16> {
@@ -66,7 +66,15 @@ fn styles() {
     assert_eq!(options.fields().weekday, Some(Name::Long));
     assert_eq!(options.fields().zone_name, Some(ZoneName::Short));
     settings.fields.era = Some(Name::Narrow);
-    assert_eq!(Options::resolve(settings, Mode::Both), Err(StyleConflict));
+    let error = Options::resolve(settings, Mode::Both).unwrap_err();
+    assert_eq!(error, StyleConflict);
+    assert_eq!(
+        error.to_string(),
+        "date and time styles conflict with requested components"
+    );
+    assert!(std::error::Error::source(&error).is_none());
+    settings.fields.era = None;
+    assert_eq!(Options::resolve(settings, Mode::Constructor), Ok(options));
 }
 
 /// Offset identifiers reject sub-minute precision and canonicalize sign,
@@ -85,6 +93,9 @@ fn offsets() {
         assert_eq!(TimeZone::from_minutes(minutes), Some(zone));
         assert_eq!(zone.to_string(), canonical);
         assert_ne!(zone, TimeZone::UTC);
+        for millis in [i64::MIN, i64::MAX] {
+            assert_eq!(zone.offset_seconds(millis), Some(i32::from(minutes) * 60));
+        }
     }
     for invalid in [
         "+24",
@@ -99,6 +110,9 @@ fn offsets() {
     ] {
         assert!(TimeZone::parse_offset(&units(invalid)).is_none());
     }
+    for out_of_range in [i16::MIN, -1440, 1440, i16::MAX] {
+        assert_eq!(TimeZone::from_minutes(out_of_range), None);
+    }
     assert_eq!(TimeZone::UTC.to_string(), "UTC");
 }
 
@@ -111,11 +125,24 @@ fn option_values() {
     assert_eq!(Name::parse(&units("numeric")), None);
     assert_eq!(Digits::parse(&units("2-digit")), Some(Digits::Two));
     assert_eq!(HourCycle::parse(&units("h24")), Some(HourCycle::H24));
+    assert_eq!(Style::parse(&units("short")), Some(Style::Short));
+    assert_eq!(Style::parse(&units("Short")), None);
+    assert_eq!(
+        ZoneName::parse(&units("longOffset")),
+        Some(ZoneName::LongOffset)
+    );
+    assert_eq!(ZoneName::parse(&units("longoffset")), None);
     for n in [0.99, 3.1, f64::NAN, f64::INFINITY] {
         assert_eq!(Fraction::from_number(n), None);
     }
-    assert_eq!(Fraction::from_number(1.8), Some(Fraction::One));
-    assert_eq!(Fraction::from_number(3.0), Some(Fraction::Three));
+    for (n, fraction, digits) in [
+        (1.8, Fraction::One, 1),
+        (3.0_f64.next_down(), Fraction::Two, 2),
+        (3.0, Fraction::Three, 3),
+    ] {
+        assert_eq!(Fraction::from_number(n), Some(fraction));
+        assert_eq!(fraction.digits(), digits);
+    }
 }
 
 /// Available identifiers round-trip through case correction and the versioned
@@ -201,5 +228,133 @@ fn temporal_components() {
             assert_eq!(fields.era.is_some(), era);
             assert!(fields.zone_name.is_none());
         }
+    }
+}
+
+/// Date styles retain their locale widths when used for a plain date.
+/// Incompatible plain operands are rejected and a plain time drops the zone.
+#[test]
+fn plain_style_selection() {
+    for (language, style, year) in [
+        (Language::German, Style::Short, Digits::Two),
+        (Language::French, Style::Short, Digits::Numeric),
+        (Language::Arabic, Style::Medium, Digits::Numeric),
+    ] {
+        let request = Settings {
+            language,
+            date_style: Some(style),
+            ..Settings::default()
+        };
+        let options = Options::resolve(request, Mode::Constructor).unwrap();
+        assert_eq!(options.plain(Plain::Time), None);
+        let date = options.plain(Plain::Date).unwrap();
+        assert_eq!(date.settings(), request);
+        let fields = date.fields();
+        assert_eq!(fields.day, Some(Digits::Two));
+        assert_eq!(fields.month, Some(Month::Two));
+        assert_eq!(fields.year, Some(year));
+    }
+    for (style, zone, second) in [
+        (Style::Full, Some(ZoneName::Long), Some(Digits::Two)),
+        (Style::Short, None, None),
+    ] {
+        let request = Settings {
+            time_style: Some(style),
+            ..Settings::default()
+        };
+        let options = Options::resolve(request, Mode::Constructor).unwrap();
+        assert_eq!(options.fields().zone_name, zone);
+        assert_eq!(options.plain(Plain::Date), None);
+        let time = options.plain(Plain::Time).unwrap();
+        assert_eq!(time.fields().zone_name, None);
+        assert_eq!(time.fields().second, second);
+        assert_eq!(options.constructor_request(), Some(request));
+    }
+}
+
+/// Projecting an instant into a supplied numeric zone cannot change the
+/// constructor request or leak a default zone label into plain values.
+#[test]
+fn zoned_defaults_are_local() {
+    let options = Options::resolve(Settings::default(), Mode::Constructor).unwrap();
+    let offset = TimeZone::from_minutes(345).unwrap();
+    let zoned = options.instant(Some(offset));
+    assert_eq!(zoned.constructor_request(), None);
+    assert_eq!(zoned.settings().time_zone, offset);
+    assert_eq!(zoned.fields().zone_name, Some(ZoneName::Short));
+    assert_eq!(
+        zoned.plain(Plain::DateTime).unwrap().fields().zone_name,
+        None
+    );
+    assert_eq!(options.instant(None).fields().zone_name, None);
+    assert_eq!(options.settings().time_zone, TimeZone::UTC);
+}
+
+/// Calendar-specific eras, related years and leap-month names are resolved
+/// without overwriting the request that will be retained by a formatter.
+#[test]
+fn calendar_widths_preserve_requested_fields() {
+    for (calendar, year, month, era) in [
+        (
+            Calendar::Japanese,
+            Digits::Two,
+            Month::Numeric,
+            Some(Name::Narrow),
+        ),
+        (
+            Calendar::Buddhist,
+            Digits::Two,
+            Month::Numeric,
+            Some(Name::Short),
+        ),
+        (Calendar::Hebrew, Digits::Two, Month::Short, None),
+        (Calendar::Chinese, Digits::Numeric, Month::Numeric, None),
+    ] {
+        let fields = Fields {
+            year: Some(Digits::Two),
+            month: Some(Month::Numeric),
+            era: (calendar == Calendar::Chinese).then_some(Name::Long),
+            ..Fields::default()
+        };
+        let settings = Settings {
+            fields,
+            calendar,
+            ..Settings::default()
+        };
+        let options = Options::resolve(settings, Mode::Constructor).unwrap();
+        let actual = options.settings().fields;
+        assert_eq!(actual.year, Some(year));
+        assert_eq!(actual.month, Some(month));
+        assert_eq!(actual.era, era);
+        assert_eq!(options.constructor_request(), Some(settings));
+    }
+}
+
+/// The Chinese locale can render a combined Gregorian year/month numerically.
+/// A standalone month keeps its requested width and does not add an era.
+#[test]
+fn east_asian_month_width() {
+    for (calendar, year, width) in [
+        (Calendar::Gregory, Some(Digits::Numeric), Month::Numeric),
+        (Calendar::Gregory, None, Month::Long),
+        (Calendar::Japanese, None, Month::Long),
+        (Calendar::Iso, None, Month::Long),
+    ] {
+        let settings = Settings {
+            language: Language::Chinese,
+            calendar,
+            fields: Fields {
+                year,
+                month: Some(Month::Long),
+                ..Fields::default()
+            },
+            ..Settings::default()
+        };
+        let options = Options::resolve(settings, Mode::Constructor).unwrap();
+        let resolved = options.settings().fields;
+        assert_eq!(resolved.month, Some(width));
+        assert_eq!(resolved.year, year);
+        assert_eq!(resolved.era, None);
+        assert_eq!(options.fields().month, Some(Month::Long));
     }
 }

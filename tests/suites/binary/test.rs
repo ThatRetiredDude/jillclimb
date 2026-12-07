@@ -162,12 +162,15 @@ fn signed_views_and_endianness() {
     );
 }
 
-/// Wrong element lengths and Number/BigInt mismatches leave all bytes intact.
+/// A malformed view takes precedence over a type mismatch. Failed writes
+/// leave the bytes intact and expose only the cause. An exact retry succeeds.
 #[test]
 fn failures_are_atomic() {
     for element in ELEMENTS {
-        let (valid, invalid) = if element.is_bigint() {
-            (Numeric::BigInt64(1), Numeric::Number(1.0))
+        let (valid, invalid) = if element == ElementType::BigUint64 {
+            (Numeric::BigUint64(u64::MAX), Numeric::Number(1.0))
+        } else if element.is_bigint() {
+            (Numeric::BigInt64(-1), Numeric::Number(1.0))
         } else {
             (Numeric::Number(1.0), Numeric::BigInt64(1))
         };
@@ -183,10 +186,50 @@ fn failures_are_atomic() {
                 Err(Error::InvalidSize)
             );
         }
-        assert_eq!(
-            element.set(&mut bytes[..size], ByteOrder::Big, invalid),
-            Err(Error::TypeMismatch)
-        );
+        let error = element
+            .set(&mut bytes, ByteOrder::Big, invalid)
+            .unwrap_err();
+        assert_eq!(error, Error::InvalidSize);
+        assert_eq!(error.to_string(), "invalid ArrayBuffer element size");
+        assert!(std::error::Error::source(&error).is_none());
+        let error = element
+            .set(&mut bytes[..size], ByteOrder::Big, invalid)
+            .unwrap_err();
+        assert_eq!(error, Error::TypeMismatch);
+        assert_eq!(error.to_string(), "cannot mix Number and BigInt elements");
+        assert!(std::error::Error::source(&error).is_none());
         assert_eq!(bytes, [0xa5; 9]);
+
+        element
+            .set(&mut bytes[..size], ByteOrder::Big, valid)
+            .unwrap();
+        assert_eq!(element.get(&bytes[..size], ByteOrder::Big), Ok(valid));
+        assert!(bytes[size..].iter().all(|&byte| byte == 0xa5));
+    }
+}
+
+/// A floating-point view must hide NaN payloads in either direction while
+/// preserving the sign bit of negative zero.
+#[test]
+fn float64_payloads() {
+    for (raw, expected) in [
+        (0xfff0_0000_0000_0001_u64, 0x7ff8_0000_0000_0000_u64),
+        (0x7ff8_1234_5678_9abc, 0x7ff8_0000_0000_0000),
+        (1 << 63, 1 << 63),
+    ] {
+        let mut bytes = raw.to_le_bytes();
+        let Numeric::Number(value) = ElementType::Float64.get(&bytes, ByteOrder::Little).unwrap()
+        else {
+            panic!("expected Number");
+        };
+        assert_eq!(value.to_bits(), expected);
+        ElementType::Float64
+            .set(
+                &mut bytes,
+                ByteOrder::Big,
+                Numeric::Number(f64::from_bits(raw)),
+            )
+            .unwrap();
+        assert_eq!(bytes, expected.to_be_bytes());
     }
 }
