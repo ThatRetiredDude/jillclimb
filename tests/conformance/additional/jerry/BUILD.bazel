@@ -1,0 +1,11 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "jerry",
+    src = "test.rs",
+    count = 20,
+    digest = "3180c7b037ce6f4e37c119e427a02a079b228191d712b499118caa167fccf5f3",
+    # ECMA-262 22.2.6.8 steps 4-5. The final receiver has no flags
+    # property, so match returns its exec result with no length and a numeric 0th element.
+    known_failures = ["tests/jerry/regexp-prototype-match.js"],
+)

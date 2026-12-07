@@ -3,6 +3,7 @@ load("//build:upstream_files.bzl", "upstream_files_test")
 upstream_files_test(name = "upstream_files_test")
 
 _PROFILES = [
+    "jerry",
     "mjsunit",
     "chakra",
     "boa",
