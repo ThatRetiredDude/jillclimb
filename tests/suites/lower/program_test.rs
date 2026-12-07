@@ -722,12 +722,14 @@ fn private_references() {
 /// Retrying the original tree produces the same cache as fresh compilation.
 #[test]
 fn mismatched_syntax_roles() {
+    use std::pin::pin;
+
     use Goal::{Module, Script};
-    use jillclimb_interpreter::{Budget, CacheReader, Kind, Resource, export_cache, parse};
+    use jillclimb_interpreter::{Budget, CacheReader, Kind, Node, Resource, export_cache, parse};
     use jillclimb_lower::lower;
 
-    for policy in [Policy::default(), Policy::permissive()] {
-        for (goal, source, original, changed) in [
+    for policy in &[Policy::default(), Policy::permissive()] {
+        for &(goal, source, original, changed) in &[
             (Script, "-x", Kind::Unary, Kind::PrefixUpdate),
             (Script, "a.b ||= x", Kind::Member, Kind::Call),
             (Script, "new f()", Kind::Identifier, Kind::Super),
@@ -774,23 +776,26 @@ fn mismatched_syntax_roles() {
                 goal,
                 ..CompileOptions::default()
             };
-            let tree = run(parse(&Local, source, options, &policy)).unwrap();
+            let tree = run(pin!(parse(&Local, source, options, policy))).unwrap();
             let nodes = tree.nodes().unwrap();
             let mut altered = nodes.to_vec();
             let Some(node) = altered.iter_mut().find(|node| node.kind == original) else {
                 panic!("missing {original:?} in {source}")
             };
             node.kind = changed;
-            let mut budget = Budget::new(&policy);
-            let error = run(lower(&Local, &mut budget, source, options, &altered)).err();
+            let mut budget = Budget::new(policy);
+            let lower_nodes = |budget: &mut Budget, nodes: &[Node]| {
+                run(pin!(lower(&Local, budget, source, options, nodes)))
+            };
+            let error = lower_nodes(&mut budget, &altered).err();
             assert_eq!(error, Some(Fault::InvalidState), "{changed:?} in {source}");
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
             assert_eq!(budget.used(Resource::HostOperations), 0);
             let spent = budget.used(Resource::CompileWork);
             assert!(spent > 0);
 
-            let retry = run(lower(&Local, &mut budget, source, options, nodes)).unwrap();
-            let fresh = run(compile(&Local, source, options, &policy)).unwrap();
+            let retry = lower_nodes(&mut budget, nodes).unwrap();
+            let fresh = run(pin!(compile(&Local, source, options, policy))).unwrap();
             assert_eq!(budget.used(Resource::MemoryBytes), retry.byte_len());
             assert!(budget.used(Resource::CompileWork) > spent);
             let mut actual = export_cache(&retry);
