@@ -3,12 +3,35 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::collections::TryReserveError;
+use std::pin::pin;
+
 use jillclimb_bytecode::{CallKind, Constant, ConstantId, Cursor, Instruction, Register, Target};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Budget, CompileOptions, Fault, Kind, Limit, Policy, Realm, Resource, Value, compile, parse,
+    Budget, CompileOptions, ExecutionError, Fault, Kind, Limit, Node, Policy, Program, Realm,
+    Resource, Value, compile, parse,
 };
 use jillclimb_lower::lower;
+
+/// Keep the execution future out of the caller's frame when a test needs
+/// separate realms or compiles and lowers more than one program.
+fn execute(
+    realm: &Realm<'_, Local>,
+    program: &Program<Vec<u8>>,
+) -> Result<Value, ExecutionError<TryReserveError>> {
+    run(pin!(realm.execute(program)))
+}
+
+/// Reuse the polling frame for every attempted lowering and its retry.
+fn lower_nodes(
+    budget: &mut Budget,
+    source: &str,
+    options: CompileOptions,
+    nodes: &[Node],
+) -> Result<Program<Vec<u8>>, Fault<TryReserveError>> {
+    run(pin!(lower(&Local, budget, source, options, nodes)))
+}
 
 /// Parentheses preserve a method reference. Calling the computed key
 /// must leave both the base and the saved receiver intact.
@@ -86,7 +109,7 @@ fn optional_short_circuits() {
         "null?.method?.(missing()).tail",
     ] {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-        let result = run(Realm::new(&Local, &policy).execute(&code)).unwrap();
+        let result = execute(&Realm::new(&Local, &policy), &code).unwrap();
         assert_eq!(result, Value::Undefined);
     }
 }
@@ -144,7 +167,7 @@ fn ordinary_identifier_base() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     for policy in [policy, Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
-        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        assert_eq!(execute(&realm, &program).unwrap(), Value::Boolean(true));
     }
 }
 
@@ -234,7 +257,7 @@ fn spread_eval_and_optional() {
     ))
     .unwrap();
     assert_eq!(
-        run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
+        execute(&Realm::new(&Local, &policy), &code).unwrap(),
         Value::Undefined
     );
 }
@@ -247,7 +270,7 @@ fn deep_chain() {
     let code = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
     assert_eq!(code.layout().registers, 2);
     assert_eq!(
-        run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
+        execute(&Realm::new(&Local, &policy), &code).unwrap(),
         Value::Undefined
     );
 }
@@ -264,7 +287,7 @@ fn delete_references() {
     ] {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         assert_eq!(
-            run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
+            execute(&Realm::new(&Local, &policy), &code).unwrap(),
             Value::Boolean(true)
         );
     }
@@ -424,7 +447,7 @@ fn member_execution() {
     ] {
         let code = run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
         for _ in 0..2 {
-            let got = run(Realm::new(&Local, &policy).execute(&code));
+            let got = execute(&Realm::new(&Local, &policy), &code);
             assert!(matches!(got, Ok(Value::Boolean(true))), "{src}: {got:?}");
         }
     }
@@ -469,7 +492,7 @@ fn malformed_member_operands() {
             let live = tree.storage_bytes();
             budget.charge(&Local, Resource::MemoryBytes, live).unwrap();
             assert_eq!(
-                run(lower(&Local, &mut budget, source, options, &changed)).err(),
+                lower_nodes(&mut budget, source, options, &changed).err(),
                 Some(Fault::InvalidState),
                 "{source}: {kind:?}"
             );
@@ -477,11 +500,11 @@ fn malformed_member_operands() {
             assert_eq!(budget.used(Resource::HostOperations), 0);
             let spent = budget.used(Resource::CompileWork);
             assert!(spent > 0);
-            let code = run(lower(&Local, &mut budget, source, options, nodes)).unwrap();
+            let code = lower_nodes(&mut budget, source, options, nodes).unwrap();
             assert!(budget.used(Resource::CompileWork) > spent);
             assert_eq!(budget.used(Resource::MemoryBytes), live + code.byte_len());
             assert_eq!(
-                run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
+                execute(&Realm::new(&Local, &policy), &code).unwrap(),
                 Value::Boolean(true),
                 "{source}"
             );
@@ -499,11 +522,11 @@ fn interrupted_call_lowering() {
     let tree = run(parse(&Local, source, options, &policy)).unwrap();
     let nodes = tree.nodes().unwrap();
     let mut budget = Budget::new(&policy);
-    let code = run(lower(&Local, &mut budget, source, options, nodes)).unwrap();
+    let code = lower_nodes(&mut budget, source, options, nodes).unwrap();
     let work = budget.used(Resource::CompileWork);
     assert!(work > 0);
     assert_eq!(
-        run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
+        execute(&Realm::new(&Local, &policy), &code).unwrap(),
         Value::Boolean(true)
     );
 
@@ -511,7 +534,7 @@ fn interrupted_call_lowering() {
         policy.set(Resource::CompileWork, Limit::Finite(limit));
         let mut budget = Budget::new(&policy);
         assert_eq!(
-            run(lower(&Local, &mut budget, source, options, nodes)).err(),
+            lower_nodes(&mut budget, source, options, nodes).err(),
             Some(Fault::Exhausted(Resource::CompileWork)),
             "limit {limit}"
         );
@@ -527,7 +550,7 @@ fn interrupted_call_lowering() {
     let exact = run(compile(&Local, source, options, &policy)).unwrap();
     assert_eq!(code.layout(), exact.layout());
     assert_eq!(
-        run(Realm::new(&Local, &policy).execute(&exact)).unwrap(),
+        execute(&Realm::new(&Local, &policy), &exact).unwrap(),
         Value::Boolean(true)
     );
 }
