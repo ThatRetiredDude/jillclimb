@@ -174,6 +174,47 @@ fn array_like_jobs() {
     assert!(!run(realm.run_next_job()).unwrap());
 }
 
+/// A custom constructor can return the input itself. Restoring after
+/// the mapper changes length must preserve the recorded length and cycle.
+#[test]
+fn indexed_source_as_destination() {
+    check_parked(
+        3,
+        "var ok=false, trace='', s={0:7,length:1};
+         function C(n){if(n!==1)throw 1; trace+='C'; return s}
+         Array.fromAsync.call(C,s,(v,k)=>{
+             if(v!==7||k!==0)throw 2;
+             trace+='M'; s.length=0; return s
+         }).then(v=>{ok=v===s&&s[0]===s&&s.length===1&&trace==='CM'});
+         !ok && trace==='C'",
+    );
+}
+
+/// The iterator is also the destination. Refusing a write closes it
+/// once and a rejected return preserves the original `TypeError`.
+#[test]
+fn frozen_iterator_as_destination() {
+    check_parked(
+        4,
+        "var ok=false, trace='', token={};
+         var s={
+             [Symbol.asyncIterator](){trace+='A'; return this},
+             next(){if(trace!=='AC')throw token; trace+='N'; return {value:this}},
+             return(){trace+='R'; return Promise.reject(token)}
+         };
+         Object.defineProperty(s,'0',{value:-0});
+         function C(){trace+='C'; return s}
+         Array.fromAsync.call(C,s,(v,k)=>{
+             if(v!==s||k!==0)throw token;
+             trace+='M'; return s
+         }).then(null,e=>{
+             ok=e instanceof TypeError&&e!==token&&trace==='ACNMR'&&
+                Object.is(s[0],-0)&&!Object.hasOwn(s,'length')
+         });
+         !ok && trace==='ACN'",
+    );
+}
+
 /// An invalid mapper rejects before method lookup. Invalid async
 /// methods reject without consulting the synchronous protocol.
 #[test]
