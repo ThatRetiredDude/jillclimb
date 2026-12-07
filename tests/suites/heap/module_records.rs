@@ -1,4 +1,4 @@
-//! Hand-authored module records exercise the snapshot reader before heap linking.
+//! Hand-authored module records exercise the snapshot codec before heap linking.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -11,7 +11,7 @@ use jillclimb_host::Local;
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_snapshot::{
     Atom, Checkpoint, Decoder, Encoder, MigrationError, MigrationIssue, Reader, Section,
-    SnapshotError, SnapshotOrigin, SnapshotRecordError, WriterLayout,
+    SnapshotError, SnapshotOrigin, SnapshotRecordError, Writer, WriterLayout,
 };
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
 use jillclimb_value::Value;
@@ -168,6 +168,76 @@ fn old_heap_rejects_module_tags_before_payload() {
                     })) if at == writer
                 ));
                 assert_eq!(source.read().unwrap(), Some(Atom::U32(389)));
+            }
+        }
+    }
+}
+
+fn reexport(
+    record: &Record,
+    output: &mut Output,
+    budget: &Budget,
+) -> Result<Checkpoint, SnapshotError<TryReserveError, TryReserveError>> {
+    let version = SnapshotOrigin::CURRENT.version().number();
+    let mut out = Encoder::new(&Local, output, budget, version)?;
+    record.write(&mut out)?;
+    out.finish()
+}
+
+/// Stop before writing the first field that exceeds either quota. Retrying a
+/// namespace alias, export cell or namespace object preserves its wire identity.
+#[test]
+fn module_record_export_limits_preserve_the_exact_prefix() {
+    use Atom::{U8, U32};
+    let version = U32(SnapshotOrigin::CURRENT.version().number());
+    for fields in [
+        [version, U8(17), U32(261), U32(517), U8(0), U32(913)],
+        [version, U8(17), U32(261), U32(517), U8(1), U32(913)],
+        [version, U8(4), U8(0), U8(0), U8(55), U32(913)],
+    ] {
+        for encoding in MODES {
+            for policy in [Policy::default(), Policy::permissive()] {
+                let mut source = Output::new(encoding);
+                let mut bytes = 0;
+                let mut boundaries = Vec::new();
+                for field in fields {
+                    boundaries.push((source.bytes().len(), bytes));
+                    source.write(field).unwrap();
+                    bytes += match field {
+                        U8(_) => 1,
+                        Atom::U16(_) => 2,
+                        U32(_) => 4,
+                        Atom::U64(_) => 8,
+                    };
+                }
+                let mut exact = policy.clone();
+                exact.set(Resource::SnapshotBytes, Limit::Finite(bytes));
+                exact.set(Resource::SnapshotWork, Limit::Finite(fields.len()));
+                let mut live = Budget::new(&exact);
+                live.charge(&Local, Resource::Fuel, 9).unwrap();
+                let saved = Checkpoint::from_trusted_parts(&Local, &live, bytes).unwrap();
+                let record = decode(source.input(), &saved, &policy).unwrap();
+                for (work, &(encoded, logical)) in boundaries.iter().enumerate() {
+                    for (limit, amount) in [
+                        (Resource::SnapshotWork, work),
+                        (Resource::SnapshotBytes, logical),
+                    ] {
+                        let mut restricted = policy.clone();
+                        restricted.set(limit, Limit::Finite(amount));
+                        let mut output = Output::new(encoding);
+                        let budget = Budget::new(&restricted);
+                        assert!(matches!(
+                            reexport(&record, &mut output, &budget),
+                            Err(SnapshotError::Fault(Fault::Exhausted(resource))) if resource == limit
+                        ));
+                        assert_eq!(output.bytes(), &source.bytes()[..encoded]);
+                    }
+                }
+                let mut output = Output::new(encoding);
+                let checkpoint = reexport(&record, &mut output, &live).unwrap();
+                assert_eq!(checkpoint.bytes(), bytes);
+                assert_eq!(checkpoint.budget().used(Resource::Fuel), 9);
+                assert_eq!(output.bytes(), source.bytes());
             }
         }
     }
