@@ -233,8 +233,8 @@ fn generic_receiver() {
     ));
 }
 
-/// Rejected receivers and symbol conversions preserve a prior match.
-/// Sending exec to the symbol dispatcher is a separate internal error.
+/// A null search receiver produces fresh `TypeError` objects with a shared message.
+/// Other rejections publish no slots, and all preserve the prior match.
 #[test]
 fn rejected_calls_keep_history() {
     let mut f = Fixture::new();
@@ -253,25 +253,68 @@ fn rejected_calls_keep_history() {
     // A flags object would require guest coercion. Converting the subject first
     // must still reject a symbol without asking the VM to resume the call.
     f.property(id, "flags", Descriptor::data(Value::Object(id)));
-    let slots = f.heap.slot_count().unwrap();
-    for method in [RegExpMethod::Search, RegExpMethod::Match] {
+    let reject_null = |f: &mut Fixture, method| {
         let call = Call {
             receiver: Value::Null,
             args: &[Value::Object(id)],
             new_target: None,
         };
-        assert_eq!(
-            ready(jillclimb_regexp_symbols::call(
-                &Local,
-                &mut f.budget,
-                &mut f.heap,
-                method,
-                call
-            ))
-            .unwrap(),
-            error
-        );
+        ready(jillclimb_regexp_symbols::call(
+            &Local,
+            &mut f.budget,
+            &mut f.heap,
+            method,
+            call,
+        ))
+        .unwrap()
+    };
+    let key: Vec<_> = "message".encode_utf16().collect();
+    let text: Vec<_> = "RegExp.prototype[Symbol.search] method called on incompatible value"
+        .encode_utf16()
+        .collect();
+    let prototype = f.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap();
+    let mut first = None;
+    let mut slots = f.heap.slot_count().unwrap();
+    // Each throw adds the error object and its own property. Only the
+    // first throw also needs a slot for the interned message.
+    for added in [3, 2] {
+        let result = reject_null(&mut f, RegExpMethod::Search);
+        let BuiltinStep::Throw(Value::Object(thrown)) = result else {
+            panic!("expected a guest error object, got {result:?}");
+        };
+        slots += added;
+        assert_eq!(f.heap.slot_count().unwrap(), slots);
+        assert_eq!(f.heap.kind(thrown).unwrap(), ObjectKind::Error);
+        assert_eq!(f.heap.prototype(thrown).unwrap(), Some(prototype));
+        let descriptor = f
+            .heap
+            .own_units(&Local, &mut f.budget, thrown, &key)
+            .unwrap()
+            .unwrap();
+        assert!(descriptor.configurable);
+        assert!(!descriptor.enumerable);
+        let Kind::Data {
+            value: Value::String(message),
+            writable: true,
+        } = descriptor.kind
+        else {
+            panic!("unexpected own message descriptor {descriptor:?}");
+        };
+        assert_eq!(f.heap.string(message).unwrap(), text);
+        if let Some((previous, shared)) = first {
+            assert_ne!(thrown, previous);
+            assert_eq!(message, shared);
+        } else {
+            first = Some((thrown, message));
+        }
+        assert_eq!(f.get(id, "lastIndex"), Value::Number(4.0));
+        assert_eq!(f.heap.regexp_history().unwrap(), history);
+    }
+    assert_eq!(reject_null(&mut f, RegExpMethod::Match), error);
+    assert_eq!(f.heap.slot_count().unwrap(), slots);
+    for method in [RegExpMethod::Search, RegExpMethod::Match] {
         assert_eq!(f.call(id, method, symbol).unwrap(), error);
+        assert_eq!(f.heap.slot_count().unwrap(), slots);
     }
     assert!(matches!(
         f.call(id, RegExpMethod::Match, input),
