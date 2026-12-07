@@ -195,6 +195,44 @@ fn primitive_comparisons() {
     }
 }
 
+/// An unresolved module cannot match expected normal completion.
+#[test]
+fn pending_module() {
+    let subject = Subject::new().unwrap();
+    let pending = subject.run(jillclimb_subject::Grants::default(), |s| {
+        s.module("await new Promise(() => {});", &[])
+    });
+    assert_eq!(
+        Outcome::compare(pending.result, &Observed::Undefined),
+        Outcome::Ambiguous("PendingModule".into())
+    );
+}
+
+/// A correct comparison must still fail after an unhandled rejection.
+/// Preserve the raw typed result without exposing the detached reason.
+#[test]
+fn comparison_withholds_detached_rejections() {
+    let subject = Subject::new().unwrap();
+    let normal = subject.run(jillclimb_subject::Grants::default(), |s| {
+        s.script("Promise.reject('private'); 42;")
+    });
+    assert!(matches!(
+        normal.withheld(),
+        Some(Ok(Observed::Number(42.0)))
+    ));
+    let denied = Outcome::Ambiguous("UnhandledRejection".into());
+    assert_eq!(
+        Outcome::compare(normal.result, &Observed::Number(42.0)),
+        denied
+    );
+    let thrown = subject.run(jillclimb_subject::Grants::default(), |s| {
+        s.module("await 0; Promise.reject('private'); throw -0;", &[])
+    });
+    assert!(matches!(thrown.withheld(),
+        Some(Err(Error::Throw(None, Observed::Number(n)))) if n.to_bits()==(-0.0_f64).to_bits()));
+    assert_eq!(Outcome::from(thrown.result.unwrap_err()), denied);
+}
+
 /// Impossible `BigInt` widths exercise a representation bound. It cannot
 /// match a guest error. Invalid state, capacity and cancellation stay fatal.
 #[test]

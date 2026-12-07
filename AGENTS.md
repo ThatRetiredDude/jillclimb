@@ -413,6 +413,11 @@
   original assertions and require evidence they ran. Exercise negative
   controls for missing operations, skipped assertions and wrong errors.
   Treat upstream shell directives and tool sources as inert data.
+- Schedule jobs explicitly in each supplemental adapter. At the end of
+  `Subject::run`, check for unhandled rejections with the remaining fuel.
+  Forward the module's rejection unchanged to identify the evaluation
+  promise that supplied a reported exception. Only `Run::result` may
+  earn credit. Keep `Run::withheld()` and the transcript for audit.
 - Start new profiles with all failures expected. Update each baseline from
   reviewed observations and reject stale, missing or duplicate IDs. Compare
   the complete normal and strict reports at the same revision. Keep raw

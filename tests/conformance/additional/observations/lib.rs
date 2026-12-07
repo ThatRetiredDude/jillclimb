@@ -89,6 +89,9 @@ impl From<Error> for Outcome {
                 Self::Mismatch(detail)
             }
             Error::Unsupported | Error::Denied(_) => Self::Unsupported(detail),
+            Error::PendingModule | Error::ModuleRejection(_) | Error::UnhandledRejection => {
+                Self::Ambiguous(detail)
+            }
             Error::Fault(Fault::Overflow) => {
                 Self::Unsupported(format!("{detail}: representation bound exceeded"))
             }

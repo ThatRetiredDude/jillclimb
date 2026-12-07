@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use jillclimb_subject::{
-    Capability, CompileOptions, Error, ErrorKind, Grants, Observed, Resource, Subject,
+    Capability, CompileOptions, Error, ErrorKind, Fault, Grants, Observed, Resource, Subject,
 };
 
 /// Compilation alone never invokes code. A single session shares declarations,
@@ -179,6 +179,271 @@ fn modules() {
             result.unwrap();
         }
     }
+}
+
+/// Only successful settlement of the module's own evaluation can
+/// produce normal completion. A rejection preserves the thrown value.
+#[test]
+fn module_settlement() {
+    let engine = Subject::new().unwrap();
+    let module = |source: &str| {
+        engine
+            .run(Grants::default(), |s| s.module(source, &[]))
+            .result
+    };
+    let pending = module("await new Promise(() => {});");
+    assert!(matches!(pending, Err(Error::PendingModule)), "{pending:?}");
+    assert!(matches!(
+        module("await 0; throw -0;"),
+        Err(Error::Throw(None, Observed::Number(n))) if n.to_bits() == (-0.0_f64).to_bits()
+    ));
+    assert!(matches!(
+        module("await Promise.reject(new RangeError());"),
+        Err(Error::Throw(Some(ErrorKind::Range), Observed::Object(_)))
+    ));
+    assert!(matches!(module("await 42;"), Ok(Observed::Undefined)));
+}
+
+/// Static fixture cycles share live bindings. Neither an explicit
+/// fixture nor the string-compilation grant allows dynamic loading.
+#[test]
+fn static_grant() {
+    let engine = Subject::new().unwrap();
+    let root = "import {read} from './child';
+        export let n = 0;
+        Promise.resolve().then(() => n++);
+        await 0;
+        if (read() !== 1) throw n;";
+    let child = "import {n} from './root.mjs'; export const read = () => n;";
+    let run = engine.run(Grants::default(), |s| s.module(root, &[("./child", child)]));
+    assert!(matches!(run.result, Ok(Observed::Undefined)), "{run:?}");
+    for eval in [false, true] {
+        let run = engine.run(Grants { eval, print: false }, |s| {
+            s.module(
+                "await 1; try { await import('./dep.js'); } catch (e) {}",
+                &[("./dep.js", "1;")],
+            )
+        });
+        assert!(
+            matches!(run.result, Err(Error::Denied(Capability::ModuleLoader))),
+            "{run:?}"
+        );
+    }
+}
+
+/// Exhaustion during a resumed evaluation remains a typed, uncatchable
+/// quota failure. Preserve effects up to that point and allow a fresh case.
+#[test]
+fn resumed_module_quota() {
+    let engine = Subject::with_fuel(200_000).unwrap();
+    let run = engine.run(
+        Grants {
+            eval: false,
+            print: true,
+        },
+        |s| {
+            let source =
+                "await 1; print('ready'); try { while (true) {} } catch (e) { print('caught'); }";
+            s.module(source, &[])
+        },
+    );
+    assert!(
+        matches!(run.result, Err(Error::Quota(Resource::Fuel))),
+        "{run:?}"
+    );
+    assert_eq!(run.output, b"ready\n".map(u16::from));
+    assert!(matches!(engine.script("42"), Ok(Observed::Number(42.0))));
+}
+
+/// An unrelated pending Promise is never mistaken for a module
+/// evaluation. Synchronous modules leave jobs for the caller.
+#[test]
+fn synchronous_module_jobs() {
+    let engine = Subject::new().unwrap();
+    engine
+        .run(Grants::default(), |s| {
+            let sync =
+                "globalThis.n = 0; Promise.resolve().then(() => n++); new Promise(() => {});";
+            assert!(matches!(s.module(sync, &[])?, Observed::Undefined));
+            assert!(matches!(s.script("n")?, Observed::Number(0.0)));
+            s.jobs()?;
+            assert!(matches!(s.script("n")?, Observed::Number(1.0)));
+            assert!(matches!(
+                s.script("new Promise(() => {})")?,
+                Observed::Object(_)
+            ));
+            Ok(())
+        })
+        .result
+        .unwrap();
+}
+
+/// A detached rejection vetoes synchronous and asynchronous root throws.
+/// Sharing the exact same reason never exempts the other Promise.
+#[test]
+fn only_the_reported_module_rejection_is_exempt() {
+    let subject = Subject::new().unwrap();
+    let grants = Grants {
+        print: true,
+        ..Grants::default()
+    };
+    for prefix in ["", "await 0;"] {
+        for (extra, detached) in [
+            ("", false),
+            ("Promise.reject(reason).catch(() => {});", false),
+            ("Promise.reject(reason);", true),
+            ("Promise.resolve().then(() => {throw reason;});", true),
+        ] {
+            let source = format!(
+                "{prefix} const reason = new TypeError(); {extra} print('before'); throw reason;"
+            );
+            let run = subject.run(grants, |s| {
+                let completion = s.module(&source, &[]);
+                if prefix.is_empty() {
+                    s.jobs()?;
+                }
+                completion
+            });
+            assert!(run.output.iter().copied().eq("before\n".encode_utf16()));
+            let original = if detached {
+                assert!(
+                    matches!(run.result, Err(Error::UnhandledRejection)),
+                    "{run:?}"
+                );
+                run.withheld().unwrap()
+            } else {
+                assert!(run.withheld().is_none());
+                &run.result
+            };
+            assert!(matches!(
+                original,
+                Err(Error::Throw(Some(ErrorKind::Type), Observed::Object(_)))
+            ));
+        }
+    }
+}
+
+/// An ignored root cannot authorize a normal result. Its token cannot
+/// authorize another realm, even when it has the same script and reason.
+#[test]
+fn rejected_module_token_is_session_local() {
+    let subject = Subject::new().unwrap();
+    let mut token = None;
+    let source = "await 0; throw 7;";
+    let first = subject.run(Grants::default(), |s| {
+        token = s.module(source, &[]).err();
+        Ok(Observed::Number(42.0))
+    });
+    assert!(matches!(&token, Some(Error::ModuleRejection(_))));
+    assert!(matches!(first.result, Err(Error::UnhandledRejection)));
+    assert!(matches!(first.withheld(), Some(Ok(Observed::Number(42.0)))));
+    let second = subject.run(Grants::default(), |s| {
+        assert!(matches!(
+            s.module(source, &[]),
+            Err(Error::ModuleRejection(_))
+        ));
+        Err::<(), _>(token.unwrap())
+    });
+    assert!(matches!(second.result, Err(Error::Setup(_))), "{second:?}");
+}
+
+/// A live observer can check the identity and kind of a module's exception.
+/// Substituting even the same throw loses the proof of its origin.
+#[test]
+fn inspect_a_module_rejection_without_replacing_it() {
+    let subject = Subject::new().unwrap();
+    for forward in [true, false] {
+        let run = subject.run(Grants::default(), |s| {
+            let Observed::Object(equal) =
+                s.script("var reason = new TypeError(); x => x === reason")?
+            else {
+                panic!("missing comparison function")
+            };
+            let error = s.module("await 0; throw reason;", &[]).unwrap_err();
+            let Error::ModuleRejection(root) = &error else {
+                panic!("missing module rejection {error:?}")
+            };
+            assert_eq!(root.kind(), Some(ErrorKind::Type));
+            let Observed::Object(value) = root.value() else {
+                panic!("missing thrown object")
+            };
+            assert!(matches!(
+                s.call_object(&equal, value)?,
+                Observed::Boolean(true)
+            ));
+            if forward {
+                Err::<(), _>(error)
+            } else {
+                Err(Error::Throw(root.kind(), root.value().clone()))
+            }
+        });
+        if forward {
+            assert!(matches!(
+                run.result,
+                Err(Error::Throw(Some(ErrorKind::Type), Observed::Object(_)))
+            ));
+            assert!(run.withheld().is_none());
+        } else {
+            assert!(matches!(run.result, Err(Error::UnhandledRejection)));
+        }
+    }
+}
+
+/// Handlers added after an explicit checkpoint can clear a rejection.
+/// An uncatchable assertion failure retains precedence and earlier effects.
+#[test]
+fn final_rejection_state_and_terminal_faults() {
+    let subject = Subject::new().unwrap();
+    let late = subject.run(Grants::default(), |s| {
+        s.script("let p = Promise.reject(0);")?;
+        s.jobs()?;
+        s.script("p.catch(() => 0);")?;
+        s.jobs()
+    });
+    late.result.unwrap();
+    let run = subject.run(Grants::default(), |s| {
+        s.install_assert()?;
+        s.script("assert(true); Promise.reject(0); try {assert(false)} catch (_) {}")
+    });
+    assert!(matches!(run.result, Err(Error::Assertion)));
+    assert!(run.withheld().is_none());
+    assert_eq!(run.assertions, 1);
+    let cancelled = subject.run(Grants::default(), |s| {
+        s.script("Promise.reject(0)")?;
+        Err::<(), _>(Error::Fault(Fault::Cancelled))
+    });
+    assert!(matches!(
+        cancelled.result,
+        Err(Error::Fault(Fault::Cancelled))
+    ));
+    assert!(cancelled.withheld().is_none());
+}
+
+/// Charge the final observation to the original finite budget. One unit
+/// short, the returned value remains available for audit without credit.
+#[test]
+fn terminal_scan_budget() {
+    let script = "let i = 0; while (i < 256) i++; i;";
+    let mut low = 0;
+    let mut high = 1_000_000;
+    while high - low > 1 {
+        let fuel = low + (high - low) / 2;
+        match Subject::with_fuel(fuel).and_then(|subject| subject.script(script)) {
+            Err(Error::Quota(Resource::Fuel)) => low = fuel,
+            Ok(Observed::Number(256.0)) => high = fuel,
+            other => panic!("unexpected fuel probe {other:?}"),
+        }
+    }
+    let short = Subject::with_fuel(low)
+        .unwrap()
+        .run(Grants::default(), |s| s.script(script));
+    assert!(matches!(short.result, Err(Error::Quota(Resource::Fuel))));
+    assert!(matches!(
+        short.withheld(),
+        Some(Ok(Observed::Number(256.0)))
+    ));
+    let exact = Subject::with_fuel(high).unwrap().script(script).unwrap();
+    assert!(matches!(exact, Observed::Number(256.0)));
 }
 
 /// Promise callbacks run only at explicit checkpoints on this realm.

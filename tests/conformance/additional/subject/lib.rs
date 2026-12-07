@@ -10,7 +10,8 @@ use jillclimb_fixtures::Fixtures;
 use jillclimb_host::run;
 use jillclimb_interpreter::{
     CompileError, ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostCall,
-    HostResult, Limit, ModuleError, Policy, Pristine, Program, Realm, Value, compile, parse,
+    HostResult, Limit, ModuleError, Policy, Pristine, Program, Realm, UnhandledRejections, Value,
+    compile, parse,
 };
 
 pub use jillclimb_interpreter::{
@@ -97,8 +98,9 @@ impl Subject {
             .result
     }
 
-    /// Execute one case or bounded sequence. No jobs run implicitly between
-    /// actions. A fresh transcript survives even failed or aborted execution.
+    /// Execute one case or bounded sequence. At the final checkpoint, check
+    /// native Promise rejections using the realm's remaining fuel. The check
+    /// does not run jobs. Preserve the transcript even after an abort.
     pub fn run<T>(
         &self,
         grants: Grants,
@@ -118,6 +120,12 @@ impl Subject {
         } else {
             action(&session)
         };
+        let checked = session.check_rejections(result.as_ref().err());
+        let mut result = if let Err(Error::ModuleRejection(root)) = result {
+            Err(Error::Throw(root.kind, root.value))
+        } else {
+            result
+        };
         drop(session);
         let capture = match services.capture.into_inner() {
             Ok(capture) => capture,
@@ -126,11 +134,16 @@ impl Subject {
                 ..poisoned.into_inner()
             },
         };
+        let mut withheld = None;
+        if let Some(error) = capture.fault {
+            result = Err(error);
+        } else if let Err(error) = checked {
+            withheld = Some(result);
+            result = Err(error);
+        }
         Run {
-            result: match capture.fault {
-                Some(error) => Err(error),
-                None => result,
-            },
+            result,
+            withheld,
             output: capture.units,
             assertions: capture.assertions,
         }
@@ -164,7 +177,10 @@ impl Session<'_> {
 
     /// A closed module graph. Fixture names must equal literal import
     /// specifiers of the form `./basename`. Root is `./root.mjs`.
-    /// No filesystem access, path normalization or import attributes.
+    /// No filesystem access, path normalization, attributes or dynamic loading.
+    /// Async graphs drain ready jobs and must settle. Propagate
+    /// [`Error::ModuleRejection`] through the action so [`Subject::run`]
+    /// can check its identity and return the original guest exception.
     pub fn module(&self, source: &str, fixtures: &[(&str, &str)]) -> Result<Observed, Error> {
         let options = CompileOptions {
             goal: Goal::Module,
@@ -180,11 +196,26 @@ impl Session<'_> {
                 .map_err(|e| Error::Setup(e.to_string()))?;
         }
         let root = self.subject.compile(source, options)?;
-        let result = loader.execute(&self.realm, root, &self.subject.policy);
-        match result {
-            Ok(value) => self.observe(value),
-            Err(ModuleError::Link(kind)) => Err(Error::Link(kind)),
-            Err(ModuleError::Execution(error)) => Err(self.error(error)),
+        let value = match loader.execute(&self.realm, root, &self.subject.policy) {
+            Ok(Value::Object(promise)) => {
+                self.jobs()?;
+                let settlement = self.outcome(self.realm.promise_result(promise));
+                if let Err(Error::Throw(kind, value)) = settlement {
+                    return Err(Error::ModuleRejection(ModuleRejection {
+                        promise: self.object(promise),
+                        kind,
+                        value,
+                    }));
+                }
+                settlement?.ok_or(Error::PendingModule)?
+            }
+            Ok(value) => value,
+            Err(ModuleError::Link(kind)) => return Err(Error::Link(kind)),
+            Err(ModuleError::Execution(error)) => return Err(self.error(error)),
+        };
+        match value {
+            Value::Undefined => Ok(Observed::Undefined),
+            _ => Err(Error::Fault(Fault::InvalidState)),
         }
     }
 
@@ -246,6 +277,42 @@ impl Session<'_> {
         }
     }
 
+    // Only a rejection that supplied the reported exception can be exempt.
+    // Comparing reasons would allow a second Promise to reject unnoticed.
+    fn check_rejections(&self, error: Option<&Error>) -> Result<(), Error> {
+        let detached = match error {
+            Some(Error::ModuleRejection(root)) => {
+                let promise = self.local(&root.promise)?;
+                match self.realm.unhandled_rejections().map_err(inspect_error)? {
+                    UnhandledRejections::None => false,
+                    UnhandledRejections::One(id) => id != promise,
+                    UnhandledRejections::Multiple => true,
+                }
+            }
+            None | Some(Error::Throw(..) | Error::Syntax(_) | Error::Link(_)) => self
+                .realm
+                .has_unhandled_rejection()
+                .map_err(inspect_error)?,
+            // Aborted realms can no longer answer. Keep the original cause.
+            Some(
+                Error::PendingModule
+                | Error::UnhandledRejection
+                | Error::Unsupported
+                | Error::Denied(_)
+                | Error::Quota(_)
+                | Error::OutputLimit
+                | Error::Assertion
+                | Error::Timeout
+                | Error::Fault(_)
+                | Error::Setup(_),
+            ) => return Ok(()),
+        };
+        if detached {
+            return Err(Error::UnhandledRejection);
+        }
+        Ok(())
+    }
+
     fn observe(&self, value: Value) -> Result<Observed, Error> {
         Ok(match value {
             Value::Undefined => Observed::Undefined,
@@ -264,12 +331,16 @@ impl Session<'_> {
                     words: words.to_vec(),
                 })
                 .map_err(inspect_error)?,
-            Value::Object(id) => Observed::Object(ObjectId {
-                id,
-                scope: Arc::clone(&self.scope),
-            }),
+            Value::Object(id) => Observed::Object(self.object(id)),
             Value::Symbol(_) => Observed::Symbol,
         })
+    }
+
+    fn object(&self, id: jillclimb_interpreter::ObjectId) -> ObjectId {
+        ObjectId {
+            id,
+            scope: Arc::clone(&self.scope),
+        }
     }
 
     fn local(&self, object: &ObjectId) -> Result<jillclimb_interpreter::ObjectId, Error> {
@@ -302,9 +373,18 @@ impl Session<'_> {
 #[derive(Debug)]
 pub struct Run<T> {
     pub result: Result<T, Error>,
+    withheld: Option<Result<T, Error>>,
     /// Exact UTF-16 code units with a newline after each completed print.
     pub output: Vec<u16>,
     pub assertions: usize,
+}
+
+impl<T> Run<T> {
+    /// Original action result for audit when the final check denied credit.
+    /// Only [`Run::result`] may be used to evaluate an expectation.
+    pub fn withheld(&self) -> Option<&Result<T, Error>> {
+        self.withheld.as_ref()
+    }
 }
 
 /// An object is a session-local handle and a symbol conveys only its type.
@@ -328,10 +408,38 @@ pub struct ObjectId {
     scope: Arc<()>,
 }
 
+/// The exact evaluation Promise whose settled rejection supplied a throw.
+/// The session alone can issue this proof. Propagation consumes it.
+pub struct ModuleRejection {
+    promise: ObjectId,
+    kind: Option<ErrorKind>,
+    value: Observed,
+}
+
+impl ModuleRejection {
+    pub fn kind(&self) -> Option<ErrorKind> {
+        self.kind
+    }
+
+    /// Inspect the reason while still able to forward the original proof.
+    pub fn value(&self) -> &Observed {
+        &self.value
+    }
+}
+
+impl fmt::Debug for ModuleRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModuleRejection").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub enum Error {
     Syntax(usize),
     Link(ErrorKind),
+    PendingModule,
+    ModuleRejection(ModuleRejection),
+    UnhandledRejection,
     Throw(Option<ErrorKind>, Observed),
     Unsupported,
     Denied(Capability),
@@ -376,6 +484,9 @@ impl fmt::Display for Error {
         match self {
             Self::Syntax(offset) => write!(f, "syntax error at byte {offset}"),
             Self::Link(kind) => write!(f, "link {kind}"),
+            Self::PendingModule => f.write_str("missing module completion"),
+            Self::ModuleRejection(_) => f.write_str("rejected module evaluation"),
+            Self::UnhandledRejection => f.write_str("unhandled promise rejection"),
             Self::Throw(Some(kind), _) => write!(f, "throw {kind}"),
             Self::Throw(None, _) => f.write_str("unbranded guest throw"),
             Self::Unsupported => f.write_str("unsupported operation"),
