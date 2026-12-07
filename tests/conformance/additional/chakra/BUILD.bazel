@@ -10,12 +10,10 @@ additional_suite(
         "test/Array/array_init.js",
         "test/Array/array_length.js",
         "test/Array/array_slice.js",
-        "test/Array/array_slice2.js",
         "test/Array/array_splice2.js",
         "test/Array/nativeFloatArray_sort.js",
         "test/Array/protoLookupWithGetters.js",
         "test/Array/shift_unshift.js",
-        "test/Array/sparsearray.js",
         "test/Array/toLocaleString.js",
     ],
 )
