@@ -167,6 +167,48 @@ impl SnapshotVersion {
     }
 }
 
+/// First writer of a section's local representation. This metadata
+/// cannot authorize a writer or establish the validity of any fields.
+#[derive(Clone, Copy)]
+pub struct RecordStep {
+    section: Section,
+    first: u16,
+}
+
+impl RecordStep {
+    pub const fn new(section: Section, first: u16) -> Self {
+        Self { section, first }
+    }
+
+    pub const fn first(self) -> u16 {
+        self.first
+    }
+
+    /// A historical writer must already have supported this section.
+    /// Return its ordinal for local selection of the applicable layout.
+    pub const fn admit(self, origin: SnapshotOrigin) -> Result<Option<u16>, MigrationError> {
+        let writer = origin.writer();
+        if let Some(at) = writer
+            && at < self.first
+        {
+            return Err(MigrationError::Record {
+                section: self.section,
+                at,
+                issue: MigrationIssue::WriterMismatch,
+            });
+        }
+        Ok(writer)
+    }
+
+    pub const fn error(self, issue: MigrationIssue) -> MigrationError {
+        MigrationError::Record {
+            section: self.section,
+            at: self.first,
+            issue,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Realm,

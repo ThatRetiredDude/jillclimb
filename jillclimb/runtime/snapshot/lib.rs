@@ -12,8 +12,8 @@ use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 pub use jillclimb_snapshot_layout::{LayoutError, Store, WriterLayout};
 pub use jillclimb_snapshot_schema::{
-    MigrationError, MigrationIssue, Section, SnapshotAnchor, SnapshotOrigin, SnapshotRevision,
-    SnapshotVersion,
+    MigrationError, MigrationIssue, RecordStep, Section, SnapshotAnchor, SnapshotOrigin,
+    SnapshotRevision, SnapshotVersion,
 };
 
 /// A codec must bound its own encoded size and work. Discard partial output
@@ -558,6 +558,15 @@ pub enum SnapshotError<E, C> {
 }
 
 impl<E, C> SnapshotError<E, C> {
+    /// Report the failed historical step without exposing guest data.
+    /// Current records keep their ordinary invalid-input verdict.
+    pub fn malformed(step: Option<RecordStep>) -> Self {
+        match step {
+            Some(step) => step.error(MigrationIssue::Malformed).into(),
+            None => Self::Invalid,
+        }
+    }
+
     /// Require a reference to have the expected role in a provisional store.
     /// Keep a refusal or shortened storage view distinct from an invalid link.
     pub fn require_link(valid: Result<bool, Fault<E>>) -> Result<(), Self> {
