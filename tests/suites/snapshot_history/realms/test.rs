@@ -8,11 +8,11 @@ use std::path::Path;
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotMigrationError, SnapshotOrigin, SnapshotReader, SnapshotVersion, SnapshotWriter, Value,
-    compile,
+    SnapshotMigrationError, SnapshotOrigin, SnapshotReader, SnapshotRecordError, SnapshotVersion,
+    SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::Output;
-use jillclimb_snapshot_history::{Encoding, Fixture};
+use jillclimb_snapshot_history::{Encoding, Fixture, alternate};
 
 const DIRECTORY: &str = "tests/suites/snapshot_history/realms";
 
@@ -105,53 +105,10 @@ impl<'a> Scenario<'a> {
             // identities and retained functions can be upgraded.
             if self.stem == "spent" {
                 self.check_spent_limits(&history, codec);
-                self.upgrade(&history, codec);
+                history.upgrade(codec, |realm| self.finish(realm)).unwrap();
             }
         }
         self.finish(&fresh);
-    }
-
-    fn upgrade(&self, history: &Fixture<'_>, codec: Encoding) {
-        let policy = Policy::permissive();
-        let upgraded = run(Realm::restore(
-            &Local,
-            &policy,
-            &history.checkpoint(),
-            &mut history.input(codec),
-        ))
-        .unwrap();
-        let mut current = Output::new(codec);
-        let saved = upgraded.snapshot(&mut current).unwrap();
-        assert_eq!(saved.origin(), SnapshotOrigin::CURRENT);
-        assert_eq!(saved.budget().policy(), history.budget().policy());
-        for &resource in Resource::ALL {
-            if resource != Resource::MemoryBytes || history.budget().used(resource) == 0 {
-                assert_eq!(
-                    saved.budget().used(resource),
-                    history.budget().used(resource)
-                );
-            }
-        }
-        let resumed = run(Realm::restore(
-            &Local,
-            &policy,
-            &saved,
-            &mut current.input(),
-        ))
-        .unwrap();
-        self.finish(&upgraded);
-        self.finish(&resumed);
-        let mut first = Output::new(codec);
-        let before = upgraded.snapshot(&mut first).unwrap();
-        let mut second = Output::new(codec);
-        let after = resumed.snapshot(&mut second).unwrap();
-        assert_eq!(first.bytes(), second.bytes());
-        for &resource in Resource::ALL {
-            assert_eq!(
-                before.budget().used(resource),
-                after.budget().used(resource)
-            );
-        }
     }
 
     fn check_admission(history: &Fixture<'_>, codec: Encoding) {
@@ -214,10 +171,7 @@ impl<'a> Scenario<'a> {
         .unwrap();
         // The new checkpoint must carry the *stricter* ceiling even when
         // the next host changes codec and asks for unlimited execution.
-        let other = match codec {
-            Encoding::Fixed => Encoding::Varint,
-            Encoding::Varint => Encoding::Fixed,
-        };
+        let other = alternate(codec);
         let mut out = Output::new(other);
         let restricted = exhausted.snapshot(&mut out).unwrap();
         assert_eq!(restricted.budget().used(Resource::Fuel), spent);
@@ -326,5 +280,26 @@ fn historical_scenarios() {
         for writer in case.writers.split(',') {
             case.replay(writer.parse().unwrap());
         }
+    }
+}
+
+/// Both codecs can agree on a malformed V1 heap-presence flag.
+/// Preserve the precise restore error and never invoke the continuation.
+#[test]
+fn an_invalid_historical_flag_cannot_publish_a_realm() {
+    let metadata = fs::read_to_string(Path::new(DIRECTORY).join("266/spent.checkpoint")).unwrap();
+    let mut fixed = Output::new(Encoding::Fixed);
+    let mut varint = Output::new(Encoding::Varint);
+    for field in [Atom::U32(1), Atom::U8(2), Atom::U32(0), Atom::U32(0)] {
+        fixed.write(field).unwrap();
+        varint.write(field).unwrap();
+    }
+    let forged = Fixture::new(266, &metadata, fixed.bytes(), varint.bytes());
+    for codec in [Encoding::Fixed, Encoding::Varint] {
+        let result = forged.upgrade(codec, |_| panic!("invalid image reached continuation"));
+        assert!(matches!(
+            result,
+            Err(SnapshotError::Record(SnapshotRecordError::Flag))
+        ));
     }
 }

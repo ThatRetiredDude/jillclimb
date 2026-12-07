@@ -2,12 +2,15 @@
 //! identity and policy separately from the two untrusted snapshot streams.
 #![forbid(unsafe_code)]
 
-use jillclimb_host::Local;
+use std::collections::TryReserveError;
+use std::io;
+
+use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, Budget, Checkpoint, Limit, Policy, Resource, SnapshotOrigin, SnapshotReader, Store,
-    WriterLayout,
+    Atom, Budget, Checkpoint, Limit, Policy, Realm, Resource, SnapshotError, SnapshotOrigin,
+    SnapshotReader, Store, WriterLayout,
 };
-use jillclimb_snapshot_examples::Input;
+use jillclimb_snapshot_examples::{Input, Output};
 
 pub use jillclimb_snapshot_examples::Encoding;
 
@@ -85,6 +88,60 @@ impl<'a> Fixture<'a> {
         .unwrap()
     }
 
+    /// Upgrade an authentic image and reopen it using the other codec.
+    /// Run the same continuation on each realm and compare their final states.
+    ///
+    /// # Errors
+    /// Returns the historical restore error before running either continuation.
+    ///
+    /// # Panics
+    /// After a successful restore, fails the test on any unsuccessful step
+    /// or change in accounting apart from a nonempty heap's live storage size.
+    pub fn upgrade(
+        &self,
+        encoding: Encoding,
+        follow: impl Fn(&Realm<'_, Local>),
+    ) -> Result<(), SnapshotError<TryReserveError, io::Error>> {
+        let upgraded = restore(&self.checkpoint(), self.input(encoding))?;
+        self.check_round_trip(&upgraded, encoding, follow);
+        Ok(())
+    }
+
+    fn check_round_trip(
+        &self,
+        upgraded: &Realm<'_, Local>,
+        encoding: Encoding,
+        follow: impl Fn(&Realm<'_, Local>),
+    ) {
+        let mut current = Output::new(alternate(encoding));
+        let saved = upgraded.snapshot(&mut current).unwrap();
+        assert_eq!(saved.origin(), SnapshotOrigin::CURRENT);
+        assert_eq!(saved.budget().policy(), self.budget.policy());
+        for &resource in Resource::ALL {
+            let original = self.budget.used(resource);
+            if resource != Resource::MemoryBytes || original == 0 {
+                assert_eq!(saved.budget().used(resource), original, "{resource:?}");
+            }
+        }
+        let resumed = restore(&saved, current.input()).unwrap();
+        follow(upgraded);
+        follow(&resumed);
+        let mut first = Output::new(encoding);
+        let before = upgraded.snapshot(&mut first).unwrap();
+        let mut second = Output::new(encoding);
+        let after = resumed.snapshot(&mut second).unwrap();
+        assert_eq!(first.bytes(), second.bytes());
+        assert_eq!(before.bytes(), after.bytes());
+        assert_eq!(before.budget().policy(), after.budget().policy());
+        for &resource in Resource::ALL {
+            assert_eq!(
+                before.budget().used(resource),
+                after.budget().used(resource),
+                "{resource:?}"
+            );
+        }
+    }
+
     fn compare(&self) {
         let mut fixed = self.input(Encoding::Fixed);
         let mut varint = self.input(Encoding::Varint);
@@ -104,6 +161,28 @@ impl<'a> Fixture<'a> {
         assert!(varint.read().unwrap().is_none());
         assert_eq!(bytes, self.bytes);
     }
+}
+
+/// Use the other example codec without changing the schema or authority.
+pub const fn alternate(encoding: Encoding) -> Encoding {
+    match encoding {
+        Encoding::Fixed => Encoding::Varint,
+        Encoding::Varint => Encoding::Fixed,
+    }
+}
+
+// Poll one restore at a time. Even an unlimited request must retain the
+// authenticated writer's policy.
+fn restore(
+    saved: &Checkpoint,
+    mut input: Input<'_>,
+) -> Result<Realm<'static, Local>, SnapshotError<TryReserveError, io::Error>> {
+    run(Realm::restore(
+        &Local,
+        &Policy::permissive(),
+        saved,
+        &mut input,
+    ))
 }
 
 fn budget(lines: &mut std::str::Lines<'_>) -> Budget {
