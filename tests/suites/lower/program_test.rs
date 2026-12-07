@@ -717,3 +717,88 @@ fn private_references() {
         ]
     );
 }
+
+/// Wrong node kinds in a copied syntax tree fail before code publication.
+/// Retrying the original tree produces the same cache as fresh compilation.
+#[test]
+fn mismatched_syntax_roles() {
+    use Goal::{Module, Script};
+    use jillclimb_interpreter::{Budget, CacheReader, Kind, Resource, export_cache, parse};
+    use jillclimb_lower::lower;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (goal, source, original, changed) in [
+            (Script, "-x", Kind::Unary, Kind::PrefixUpdate),
+            (Script, "a.b ||= x", Kind::Member, Kind::Call),
+            (Script, "new f()", Kind::Identifier, Kind::Super),
+            (
+                Script,
+                "delete a.b",
+                Kind::PropertyName,
+                Kind::PrivateIdentifier,
+            ),
+            (Script, "null", Kind::Null, Kind::Boolean),
+            (Script, "({ x: 1 })", Kind::Property, Kind::Hole),
+            (Script, "tag`a`", Kind::Template, Kind::String),
+            (Script, "tag`a`", Kind::TemplatePart, Kind::String),
+            (Script, "class C {}", Kind::ClassBody, Kind::Block),
+            (Script, "class C {x(){}}", Kind::Method, Kind::Property),
+            (
+                Script,
+                "function f() {}",
+                Kind::BindingIdentifier,
+                Kind::Identifier,
+            ),
+            (Script, "switch(x){case 1:;}", Kind::Case, Kind::Block),
+            (
+                Script,
+                "switch(x){case 1: const q = x;}",
+                Kind::Const,
+                Kind::Using,
+            ),
+            (Script, "for (let x of a);", Kind::Binding, Kind::Property),
+            (Script, "for (let [x] of a);", Kind::Let, Kind::Using),
+            (Script, "for (var k=0 in a);", Kind::ForIn, Kind::ForOf),
+            (Script, "({a,b} = o)", Kind::Shorthand, Kind::Rest),
+            (Script, "({a,b} = o)", Kind::Shorthand, Kind::Hole),
+            (Module, "delete a.b", Kind::Member, Kind::Identifier),
+            (Module, "import 'm'", Kind::String, Kind::PropertyName),
+            (
+                Module,
+                "import {f} from 'm'",
+                Kind::NamedImport,
+                Kind::Property,
+            ),
+        ] {
+            let options = CompileOptions {
+                goal,
+                ..CompileOptions::default()
+            };
+            let tree = run(parse(&Local, source, options, &policy)).unwrap();
+            let nodes = tree.nodes().unwrap();
+            let mut altered = nodes.to_vec();
+            let Some(node) = altered.iter_mut().find(|node| node.kind == original) else {
+                panic!("missing {original:?} in {source}")
+            };
+            node.kind = changed;
+            let mut budget = Budget::new(&policy);
+            let error = run(lower(&Local, &mut budget, source, options, &altered)).err();
+            assert_eq!(error, Some(Fault::InvalidState), "{changed:?} in {source}");
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            let spent = budget.used(Resource::CompileWork);
+            assert!(spent > 0);
+
+            let retry = run(lower(&Local, &mut budget, source, options, nodes)).unwrap();
+            let fresh = run(compile(&Local, source, options, &policy)).unwrap();
+            assert_eq!(budget.used(Resource::MemoryBytes), retry.byte_len());
+            assert!(budget.used(Resource::CompileWork) > spent);
+            let mut actual = export_cache(&retry);
+            let mut expected = export_cache(&fresh);
+            while let Some(record) = expected.next_record().unwrap() {
+                assert_eq!(actual.next_record().unwrap(), Some(record));
+            }
+            assert_eq!(actual.next_record().unwrap(), None);
+        }
+    }
+}
