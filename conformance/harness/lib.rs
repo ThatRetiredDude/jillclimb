@@ -8,7 +8,8 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::time::SystemTime;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 const WORKERS: usize = 4;
 
@@ -388,10 +389,21 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        // Also reap idle or blocked siblings on transport/setup failure.
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        // A transport failure can abandon siblings waiting for input. Send
+        // EOF without flushing a partial frame or blocking on a full pipe.
+        if let Some(input) = self.input.take() {
+            drop(input.into_parts());
+        }
+        // Allow cooperative children to finish writing their diagnostics.
+        // Still kill and reap a child that ignores EOF or is blocked on output.
+        let start = Instant::now();
+        while let Ok(None) = self.child.try_wait() {
+            if start.elapsed() >= Duration::from_millis(250) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
         }
     }
 }

@@ -48,6 +48,11 @@ fn main() -> Result<(), Box<dyn Error>> {
             b"silent" => return Ok(()),
             b"malformed" => {
                 writeln!(output, "invalid")?;
+                output.flush()?;
+                if !input.fill_buf()?.is_empty() {
+                    return Err("unexpected request after malformed reply".into());
+                }
+                fs::write(marker.with_file_name("malformed-eof"), [])?;
                 return Ok(());
             }
             _ => {}

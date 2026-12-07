@@ -12,8 +12,8 @@ use harness::{Ordered, Result, Suite};
 const SMALL: (usize, usize, &str) = (4, 33, "564f36ba39a54150");
 const LARGE: (usize, usize, &str) = (16, 129, "fc314ba62e714f24");
 
-/// Force the second reply to arrive first and reuse every worker. A
-/// transport failure must still reject the run and preserve its ordered prefix.
+/// Force the second reply to arrive first and reuse every worker. A transport
+/// failure must reject the run, preserve its prefix and close the request stream.
 #[test]
 fn report_order_and_incomplete_runs() -> Result<()> {
     let report = Path::new(&env::var("TEST_UNDECLARED_OUTPUTS_DIR")?).join("results.tsv");
@@ -45,6 +45,13 @@ fn report_order_and_incomplete_runs() -> Result<()> {
         suite.submit(mode, parts, "2".to_owned(), "ok 2")?;
         let message = suite.finish().unwrap_err().to_string();
         assert!(message.contains(error), "{mode}: {message}");
+        if mode == "malformed" {
+            assert!(
+                Path::new(&env::var("TEST_TMPDIR")?)
+                    .join("malformed-eof")
+                    .is_file()
+            );
+        }
         let prefix = fs::read_to_string(&report)?;
         assert_eq!(prefix.lines().count(), count + 1);
         assert!(reference.starts_with(prefix.as_bytes()));
