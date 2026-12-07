@@ -186,26 +186,9 @@ impl State {
             3 => return Buffered::read(input, schema).map(Self::Buffered),
             _ => return Err(SnapshotError::malformed(schema)),
         };
-        let iterator = ObjectId::new(input.u32()?);
-        let next = if input.flag()? {
-            Some(ObjectId::new(input.u32()?))
-        } else {
-            None
-        };
+        let Captured { iterator, next } = Captured::read(input)?;
         let count = f64::from_bits(input.u64()?);
-        let operation = match input.u8()? {
-            0 => Operation::Take,
-            1 => Operation::Drop,
-            2 => Operation::Map(ObjectId::new(input.u32()?)),
-            3 => Operation::Filter(ObjectId::new(input.u32()?)),
-            4 => Operation::FlatMap(ObjectId::new(input.u32()?)),
-            5 => Operation::Inner {
-                mapper: ObjectId::new(input.u32()?),
-                iterator: ObjectId::new(input.u32()?),
-                next: ObjectId::new(input.u32()?),
-            },
-            _ => return Err(SnapshotError::malformed(schema)),
-        };
+        let operation = Operation::read(input, schema)?;
         let cursor = Cursor {
             iterator,
             next,
@@ -277,6 +260,33 @@ pub enum Operation {
         iterator: ObjectId,
         next: ObjectId,
     },
+}
+
+impl Operation {
+    // Keep per-field error temporaries out of State::read when hosts
+    // or codecs use large inline errors.
+    fn read<H, R>(
+        input: &mut Decoder<'_, H, R>,
+        schema: Option<RecordStep>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        Ok(match input.u8()? {
+            0 => Self::Take,
+            1 => Self::Drop,
+            2 => Self::Map(ObjectId::new(input.u32()?)),
+            3 => Self::Filter(ObjectId::new(input.u32()?)),
+            4 => Self::FlatMap(ObjectId::new(input.u32()?)),
+            5 => Self::Inner {
+                mapper: ObjectId::new(input.u32()?),
+                iterator: ObjectId::new(input.u32()?),
+                next: ObjectId::new(input.u32()?),
+            },
+            _ => return Err(SnapshotError::malformed(schema)),
+        })
+    }
 }
 
 /// The first window accumulates in frame registers. Only completed
@@ -362,12 +372,7 @@ impl Buffered {
         H: Host,
         R: Reader,
     {
-        let iterator = ObjectId::new(input.u32()?);
-        let next = if input.flag()? {
-            Some(ObjectId::new(input.u32()?))
-        } else {
-            None
-        };
+        let Captured { iterator, next } = Captured::read(input)?;
         let width =
             NonZeroU32::new(input.u32()?).ok_or_else(|| SnapshotError::malformed(schema))?;
         let kind = match input.u8()? {
@@ -411,4 +416,26 @@ pub enum BufferKind {
         full: u32,
         tail: Option<u32>,
     },
+}
+
+/// Both live helper layouts capture these two untrusted references.
+struct Captured {
+    iterator: ObjectId,
+    next: Option<ObjectId>,
+}
+
+impl Captured {
+    fn read<H, R>(input: &mut Decoder<'_, H, R>) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let iterator = ObjectId::new(input.u32()?);
+        let next = if input.flag()? {
+            Some(ObjectId::new(input.u32()?))
+        } else {
+            None
+        };
+        Ok(Self { iterator, next })
+    }
 }

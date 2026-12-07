@@ -38,12 +38,12 @@ enum Kind {
     Helper,
 }
 
-struct Control {
+struct Control<const N: usize> {
     calls: AtomicUsize,
     cancel: usize,
 }
 
-impl Control {
+impl<const N: usize> Control<N> {
     fn at(cancel: usize) -> Self {
         Self {
             calls: AtomicUsize::new(0),
@@ -52,8 +52,8 @@ impl Control {
     }
 }
 
-impl Host for Control {
-    type Error = Diagnostic;
+impl<const N: usize> Host for Control<N> {
+    type Error = Diagnostic<N>;
 
     fn cancelled(&self) -> bool {
         self.calls.fetch_add(1, Ordering::Relaxed) >= self.cancel
@@ -62,17 +62,17 @@ impl Host for Control {
 
 // Exercise the actual monomorphized reader with an inline host error.
 #[derive(Debug)]
-struct Diagnostic {
-    _detail: [u8; 96],
+struct Diagnostic<const N: usize> {
+    _detail: [u8; N],
 }
 
-impl fmt::Display for Diagnostic {
+impl<const N: usize> fmt::Display for Diagnostic<N> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("host error")
     }
 }
 
-impl std::error::Error for Diagnostic {}
+impl<const N: usize> std::error::Error for Diagnostic<N> {}
 
 struct Image<'a> {
     kind: Kind,
@@ -326,6 +326,43 @@ fn iterator_domains() {
     }
 }
 
+/// Large inline host errors must preserve the distinction between missing
+/// and mistyped operands at every field of both historical helper layouts.
+#[test]
+fn iterator_fields_with_wide_errors() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let host = Control::<128>::at(usize::MAX);
+            for &(writer, _, fixtures) in ITERATOR {
+                for fields in fixtures.lines().map(record_fields) {
+                    for encoding in ENCODINGS {
+                        for policy in [Policy::default(), Policy::permissive()] {
+                            let check = |prefix: &[Atom]| {
+                                Image::new(Kind::Helper, writer, prefix, encoding)
+                                    .check(&host, &policy)
+                            };
+                            let mut prefix = Vec::new();
+                            for &field in &fields {
+                                assert!(matches!(check(&prefix), Err(SnapshotError::Incomplete)));
+                                prefix.push(U16(0));
+                                assert!(matches!(
+                                    check(&prefix),
+                                    Err(SnapshotError::Record(SnapshotRecordError::FieldType))
+                                ));
+                                *prefix.last_mut().unwrap() = field;
+                            }
+                            check(&prefix).unwrap();
+                        }
+                    }
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 /// Each adjacent upgrade costs one unit in addition to the header and
 /// fields. Every interruption, including the final poll, permits a retry.
 #[test]
@@ -368,11 +405,11 @@ fn check_metering() {
                     ));
                 }
                 policy.set(Resource::SnapshotWork, Limit::Finite(cost));
-                let probe = Control::at(usize::MAX);
+                let probe = Control::<96>::at(usize::MAX);
                 image.check(&probe, &policy).unwrap();
                 for at in 0..probe.calls.load(Ordering::Relaxed) {
                     assert!(matches!(
-                        image.check(&Control::at(at), &policy),
+                        image.check(&Control::<96>::at(at), &policy),
                         Err(SnapshotError::Fault(Fault::Cancelled))
                     ));
                     image.check(&Local, &policy).unwrap();
