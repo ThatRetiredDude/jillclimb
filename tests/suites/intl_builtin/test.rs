@@ -159,6 +159,10 @@ impl Fixture {
     }
 
     fn construct(&mut self, args: &[Value]) -> BuiltinStep {
+        self.try_construct(args).unwrap()
+    }
+
+    fn try_construct(&mut self, args: &[Value]) -> Result<BuiltinStep, Fault<io::Error>> {
         let target = self.heap.intrinsic(Intrinsic::Segmenter).unwrap();
         let call = Call {
             receiver: Value::Undefined,
@@ -172,7 +176,6 @@ impl Fixture {
             IntlMethod::Segmenter,
             call,
         ))
-        .unwrap()
     }
 
     fn method(
@@ -479,6 +482,80 @@ fn construction() {
         IntlMethod::Next,
     ] {
         assert_eq!(js.method(method, Value::Null, &[bad]).unwrap(), TYPE_ERROR);
+    }
+}
+
+/// Locale, granularity and the instance publish together. Cancellation or
+/// insufficient fuel at any stage leaves the reserved heap unchanged.
+#[test]
+fn limited_segmenter() {
+    for explicit in [false, true] {
+        let prepare = |policy: &Policy| {
+            let mut js = Fixture::new(policy);
+            let mut options = Value::Undefined;
+            if explicit {
+                let word = js.text("word");
+                options = js.object(&[("granularity", word)]);
+            }
+            ready(js.heap.reserve(&js.host, &mut js.budget, 3, 10)).unwrap();
+            (js, [Value::Undefined, options])
+        };
+        for mut policy in [Policy::default(), Policy::permissive()] {
+            let (mut js, args) = prepare(&policy);
+            let slots = js.heap.slot_count().unwrap();
+            let memory = js.budget.used(Resource::MemoryBytes);
+            let start = js.budget.used(Resource::Fuel);
+            js.host.cancel_after.store(usize::MAX, Relaxed);
+            let instance = result(js.construct(&args));
+            let polls = usize::MAX - js.host.cancel_after.swap(0, Relaxed);
+            let end = js.budget.used(Resource::Fuel);
+            let published = |js: &Fixture, value: Value| {
+                let ObjectKind::Segmenter {
+                    locale,
+                    granularity,
+                } = js.heap.kind(id(value)).unwrap()
+                else {
+                    panic!("expected a Segmenter")
+                };
+                let name = if explicit { "word" } else { "grapheme" };
+                assert_eq!(js.heap.string(locale).unwrap(), b"en".map(u16::from));
+                assert_eq!(
+                    js.heap.string(granularity).unwrap(),
+                    name.encode_utf16().collect::<Vec<_>>()
+                );
+                assert_eq!(js.budget.used(Resource::Fuel), end);
+            };
+            published(&js, instance);
+            assert!(end > start && polls > 0);
+            let unchanged = |js: &Fixture| {
+                assert_eq!(js.heap.slot_count().unwrap(), slots);
+                assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
+                assert_eq!(js.budget.used(Resource::HostOperations), 0);
+                assert!((start..=end).contains(&js.budget.used(Resource::Fuel)));
+            };
+            for poll in 1..=polls {
+                let (mut js, args) = prepare(&policy);
+                js.host.cancel_after.store(poll, Relaxed);
+                assert!(matches!(js.try_construct(&args), Err(Fault::Cancelled)));
+                assert!(matches!(js.budget.check(&js.host), Err(Fault::Cancelled)));
+                unchanged(&js);
+            }
+            for limit in start..=end {
+                policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(limit));
+                let (mut js, args) = prepare(&policy);
+                let step = js.try_construct(&args);
+                if limit == end {
+                    published(&js, result(step.unwrap()));
+                } else {
+                    assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                    assert!(matches!(
+                        js.budget.check(&js.host),
+                        Err(Fault::Exhausted(Resource::Fuel))
+                    ));
+                    unchanged(&js);
+                }
+            }
+        }
     }
 }
 
