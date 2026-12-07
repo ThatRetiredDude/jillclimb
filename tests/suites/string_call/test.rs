@@ -228,6 +228,61 @@ fn ordered_endpoints() {
     );
 }
 
+/// After coercing an object receiver, even nullish results are spellings.
+/// Concat retains every operand and never publishes an intermediate prefix.
+#[test]
+fn resumed_concat() {
+    let mut realm = Realm::new();
+    let subject = realm.object();
+    let mark = Value::String(
+        realm
+            .heap
+            .intern(&Local, &mut realm.budget, &[0xd800])
+            .unwrap(),
+    );
+    let args = [Value::Boolean(true), Value::Number(-0.), mark];
+    let call = invoke(subject, &args);
+    let method = StringMethod::Concat;
+    let invalid = Call {
+        new_target: Some(realm.convert),
+        ..call
+    };
+    assert_eq!(done(realm.begin(method, invalid)), TYPE);
+    for (value, prefix) in [
+        (Value::Null, "nulltrue0"),
+        (Value::Undefined, "undefinedtrue0"),
+    ] {
+        let step = realm.begin(method, call);
+        let next = realm.pending(step, subject, "string");
+        let BuiltinStep::Return(Value::String(id)) = done(realm.resume(next, call, Ok(value)))
+        else {
+            panic!()
+        };
+        assert!(
+            realm
+                .heap
+                .string(id)
+                .unwrap()
+                .iter()
+                .copied()
+                .eq(prefix.encode_utf16().chain([0xd800]))
+        );
+    }
+    let symbol = Value::Symbol(realm.heap.well_known(WellKnownSymbol::ToPrimitive).unwrap());
+    let args = [args[0], args[1], mark, symbol];
+    let call = invoke(subject, &args);
+    for (value, expected) in [
+        (Err(subject), BuiltinStep::Throw(subject)),
+        (Ok(mark), TYPE),
+    ] {
+        let step = realm.begin(method, call);
+        let next = realm.pending(step, subject, "string");
+        let slots = realm.heap.slot_count().unwrap();
+        assert_eq!(done(realm.resume(next, call, value)), expected);
+        assert_eq!(realm.heap.slot_count().unwrap(), slots);
+    }
+}
+
 /// A padder only converts a filler if padding is needed. An object
 /// yielding undefined contributes the spelling "undefined".
 #[test]

@@ -1009,6 +1009,95 @@ fn nested_iteration() {
     assert_eq!(state.heap.string(id).unwrap(), pair);
 }
 
+/// The native iterator rejects an offset in the middle of a surrogate
+/// pair or past the end without modifying the cursor or allocating a result.
+#[test]
+fn invalid_iterator_offsets() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut state = State::new(&policy);
+        state.install(&[Intrinsic::ObjectPrototype]);
+        let Value::String(string) = state.input(&[0xd800, 0xdc00]) else {
+            panic!()
+        };
+        for index in [1, usize::MAX] {
+            let kind = ObjectKind::StringIterator { string, index };
+            ready(state.heap.reserve(&state.host, &mut state.budget, 1, 0)).unwrap();
+            let id = state
+                .heap
+                .create_object(&state.host, &mut state.budget, kind, None)
+                .unwrap();
+            let slots = state.heap.slot_count().unwrap();
+            let memory = state.budget.used(Resource::MemoryBytes);
+            assert!(matches!(
+                ready(state.start(StringMethod::Next, Value::Object(id), &[])),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(state.heap.kind(id).unwrap(), kind);
+            assert_eq!(state.heap.slot_count().unwrap(), slots);
+            assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+        }
+    }
+}
+
+/// Each fuel cutoff during the nested creation of value, result and
+/// properties rolls back publication. The exact limit advances one pair.
+#[test]
+fn iterator_fuel_cutoffs() {
+    let prepare = |policy: &Policy| {
+        let mut state = State::new(policy);
+        state.install(&[
+            Intrinsic::ObjectPrototype,
+            Intrinsic::StringIteratorPrototype,
+        ]);
+        let source = state.input(&[0xd800, 0xdc00, 33]);
+        let BuiltinStep::Return(Value::Object(cursor)) =
+            state.call(StringMethod::Iterator, source, &[])
+        else {
+            panic!()
+        };
+        // Isolate result publication from storage growth.
+        ready(state.heap.reserve(&state.host, &mut state.budget, 6, 11)).unwrap();
+        (state, cursor)
+    };
+    let method = StringMethod::Next;
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let (mut full, cursor) = prepare(&policy);
+        let start = full.budget.used(Resource::Fuel);
+        let BuiltinStep::Return(Value::Object(result)) =
+            full.call(method, Value::Object(cursor), &[])
+        else {
+            panic!()
+        };
+        let end = full.budget.used(Resource::Fuel);
+        assert!(end > start);
+        assert_eq!(full.property(result, "done"), Value::Boolean(false));
+        let Value::String(part) = full.property(result, "value") else {
+            panic!()
+        };
+        assert_eq!(full.heap.string(part).unwrap(), [0xd800, 0xdc00]);
+        for limit in start..=end {
+            policy.set(Resource::Fuel, Limit::Finite(limit));
+            let (mut state, cursor) = prepare(&policy);
+            let kind = state.heap.kind(cursor).unwrap();
+            let slots = state.heap.slot_count().unwrap();
+            let memory = state.budget.used(Resource::MemoryBytes);
+            let step = ready(state.start(method, Value::Object(cursor), &[]));
+            if limit == end {
+                assert!(matches!(step, Ok(BuiltinStep::Return(Value::Object(_)))));
+                assert!(matches!(
+                    state.heap.kind(cursor).unwrap(),
+                    ObjectKind::StringIterator { index: 2, .. }
+                ));
+            } else {
+                assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                assert_eq!(state.heap.kind(cursor).unwrap(), kind);
+                assert_eq!(state.heap.slot_count().unwrap(), slots);
+            }
+            assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+        }
+    }
+}
+
 /// Legacy HTML methods leave the text untouched and only escape double
 /// quotes in the attribute. Methods without an attribute ignore arguments.
 #[test]
