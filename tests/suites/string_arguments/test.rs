@@ -21,8 +21,12 @@ struct Realm {
 
 impl Realm {
     fn new() -> Self {
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
         let mut heap = Heap::new();
-        let mut budget = Budget::new(&Policy::default());
+        let mut budget = Budget::new(policy);
         let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
         ready(heap.reserve(&Local, &mut budget, roots + 64, 256)).unwrap();
         heap.initialize_roots(&Local, &mut budget).unwrap();
@@ -505,6 +509,190 @@ fn prepared_registers() {
         )),
         Err(Fault::Exhausted(Resource::Fuel))
     ));
+}
+
+/// String argument work rejects construction and invalid prepare replies.
+/// A truncated argument view must fail before any register write or callback.
+#[test]
+fn invalid_dispatch_and_replies() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::with_policy(&policy);
+        let arg = r.object();
+        let call = Call {
+            receiver: Value::Number(1.0),
+            new_target: None,
+            args: &[arg],
+        };
+        let target = r.convert;
+        let slots = r.heap.slot_count().unwrap();
+        let bytes = r.budget.used(Resource::MemoryBytes);
+        let mut begin = |method, call| {
+            ready(jillclimb_string_arguments::begin(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                method,
+                call,
+            ))
+        };
+        for method in [
+            StringMethod::Raw,
+            StringMethod::Concat,
+            StringMethod::FromCharCode,
+            StringMethod::FromCodePoint,
+        ] {
+            let step = begin(
+                method,
+                Call {
+                    new_target: Some(target),
+                    ..call
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                step,
+                WorkStep::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
+            ));
+        }
+        assert!(matches!(
+            begin(StringMethod::Slice, call),
+            Err(Fault::InvalidState)
+        ));
+        let method = StringMethod::FromCodePoint;
+        let WorkStep::Prepare { slots: 1, resume } = begin(method, call).unwrap() else {
+            panic!()
+        };
+        let mut window = [Value::Boolean(false)];
+        for (view, reply) in [
+            (call, Ok(Value::Null)),
+            (call, Err(arg)),
+            (Call { args: &[], ..call }, Ok(Value::Undefined)),
+        ] {
+            assert!(matches!(
+                ready(jillclimb_string_arguments::resume(
+                    &Local,
+                    &mut r.budget,
+                    &mut r.heap,
+                    view,
+                    &mut window,
+                    resume,
+                    reply,
+                )),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(window, [Value::Boolean(false)]);
+        }
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+        assert_eq!(r.budget.used(Resource::MemoryBytes), bytes);
+        let expected = r.text(&[0xdbff, 0xdfff]);
+        assert_eq!(
+            r.drive(
+                method,
+                call.receiver,
+                call.args,
+                &[Effect(arg, "number", Ok(Value::Number(1_114_111.0)))]
+            ),
+            BuiltinStep::Return(expected)
+        );
+    }
+}
+
+/// Nullish raw templates and invalid receiver conversions stop before
+/// later operands. An exotic conversion returning an object is abrupt.
+#[test]
+fn invalid_conversions() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::with_policy(&policy);
+        let arg = r.object();
+        let later = r.object();
+        r.property(arg, "raw", None);
+        let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::Match).unwrap());
+        for value in [Value::Null, Value::Undefined] {
+            assert_eq!(
+                r.drive(StringMethod::Raw, Value::Null, &[value, later], &[]),
+                TYPE
+            );
+            assert_eq!(
+                r.drive(
+                    StringMethod::Raw,
+                    Value::Null,
+                    &[arg, later],
+                    &[Effect(arg, "", Ok(value))]
+                ),
+                TYPE
+            );
+            assert_eq!(r.drive(StringMethod::Concat, value, &[later], &[]), TYPE);
+        }
+        assert_eq!(
+            r.drive(
+                StringMethod::Concat,
+                arg,
+                &[later],
+                &[Effect(arg, "string", Ok(symbol))]
+            ),
+            TYPE
+        );
+        for (method, hint) in [
+            (StringMethod::Concat, "string"),
+            (StringMethod::FromCodePoint, "number"),
+        ] {
+            assert_eq!(
+                r.drive(
+                    method,
+                    Value::Boolean(true),
+                    &[arg, later],
+                    &[Effect(arg, hint, Ok(later))]
+                ),
+                TYPE
+            );
+        }
+    }
+}
+
+/// Zero `BigInt` spells "0" in concatenation and raw interpolation without
+/// a formatter call. It still fails numeric conversion before the next operand.
+#[test]
+fn zero_integer_conversion() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::with_policy(&policy);
+        let zero = Value::BigInt(BigIntId::new(0));
+        let arg = r.object();
+        let expected = BuiltinStep::Return(r.text(&[48, 48, 48]));
+        assert_eq!(
+            r.drive(
+                StringMethod::Concat,
+                zero,
+                &[arg, zero],
+                &[Effect(arg, "string", Ok(zero))]
+            ),
+            expected
+        );
+        let raw = r.object();
+        r.property(arg, "raw", Some(raw));
+        r.property(raw, "length", Some(Value::Number(2.0)));
+        r.property(raw, "0", None);
+        r.property(raw, "1", Some(zero));
+        assert_eq!(
+            r.drive(
+                StringMethod::Raw,
+                Value::Null,
+                &[arg, zero],
+                &[Effect(raw, "", Ok(zero))]
+            ),
+            expected
+        );
+        for method in [StringMethod::FromCharCode, StringMethod::FromCodePoint] {
+            assert_eq!(
+                r.drive(
+                    method,
+                    Value::Null,
+                    &[arg, raw],
+                    &[Effect(arg, "number", Ok(zero))]
+                ),
+                TYPE
+            );
+        }
+    }
 }
 
 /// Concat and raw use the saved `BigInt` formatter on direct operands and
