@@ -11,6 +11,7 @@ _PROFILES = [
     "chakra",
     "duktape",
     "boa",
+    "acorn",
     "double_conversion",
     "ryu",
     "fast_float",

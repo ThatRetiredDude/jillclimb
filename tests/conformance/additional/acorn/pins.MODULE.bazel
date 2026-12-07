@@ -1,0 +1,15 @@
+# MIT. The driver and mode selector document the options, and are never run.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_acorn",
+    files = {
+        "acorn/LICENSE": "76a876cf886ff9be2a8b5e2e86514fed06223c8c9f0c1e9ee9606e93841e00b7",
+        "package.json": "d75e6317ecf9016fc932754db06fd0c3c01982f06981da86df010274ad7fd66a",
+        "test/driver.js": "8caaae13325ecd097e1765e89d4c5148ba3c137ded32decb1ed0b40c0037cf0b",
+        "test/run.js": "ab01bcd905e3b2e4b0a8f74629e18838fabf1bdfdc882a4064e89fd2a5bfc421",
+        "test/tests-class-features-2022.js": "4875e9b4e661450b205df77eae35e5484a44d7b1e82cb26edb21334ae4da5c03",
+    },
+    project = "acornjs/acorn",
+    revision = "c41c3f5a32d474455330d801ff4e1e091f92dd1f",
+)
