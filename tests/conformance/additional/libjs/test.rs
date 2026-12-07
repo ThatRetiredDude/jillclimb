@@ -80,8 +80,20 @@ impl Script {
             ..Grants::default()
         };
         let run = subject.run(grants, |session| {
-            session.execute(setup)?;
-            session.script(&self.source)
+            let Observed::Object(close) = session.execute(setup)? else {
+                return Err(jillclimb_subject::Error::Setup(
+                    "missing LibJS recorder".into(),
+                ));
+            };
+            session.script(&self.source)?;
+            if !matches!(session.call(&close, &[])?, Observed::Boolean(true)) {
+                return Err(jillclimb_subject::Error::Setup(
+                    "open LibJS recorder".into(),
+                ));
+            }
+            // Observe all work from the completed script. This cannot
+            // supply a shell checkpoint required inside a test body.
+            session.jobs()
         });
         let error = match run.result {
             Err(error) => Outcome::from(error),
@@ -440,5 +452,71 @@ fn registration_controls() -> Result<()> {
     ] {
         assert!(script.results(&subject, &malformed).is_none());
     }
+    Ok(())
+}
+
+/// Execute work after all synchronous registrations. Only a clean
+/// transcript and settled jobs without detached errors can earn credit.
+#[test]
+fn terminal_jobs() -> Result<()> {
+    let subject = Subject::with_fuel(FUEL).map_err(|e| format!("{e:?}"))?;
+    let root = jillclimb_observations::upstream()?.join("Tests/LibJS/Runtime");
+    let setup = setup(&subject, &root)?;
+    let mut script = Script {
+        path: "controls",
+        source: String::new(),
+        tests: vec![Test {
+            suite: "__$$TOP_LEVEL$$__",
+            name: "one",
+            matches: 1,
+            extra: None,
+        }],
+    };
+    let prefix = "test('one', () => { let saved = expect(1); saved.toBe(1); ";
+    for late in [
+        "throw 1;",
+        "print('extra');",
+        "test('late', () => expect(0).toBe(0));",
+        "try { expect(1).toBe(2); } catch {}",
+        "try { saved.toBe(2); } catch {}",
+        "print = () => {}; try { saved.toHaveGetterProperty('x'); } catch {}",
+        "expect(1);",
+    ] {
+        script.source = format!("{prefix}Promise.resolve().then(() => {{ {late} }}); }});");
+        let outcomes = script.evaluate(&subject, &setup);
+        assert!(
+            matches!(outcomes.as_slice(), [Outcome::Ambiguous(_)]),
+            "{late} yielded {outcomes:?}"
+        );
+    }
+    script.source =
+        "Promise.resolve().then(() => test('one', () => { expect(1).toBe(1); }));".into();
+    assert!(matches!(
+        script.evaluate(&subject, &setup).as_slice(),
+        [Outcome::Ambiguous(_)]
+    ));
+    for unobserved in [
+        "new Promise(() => {})",
+        "({ get then() { throw 1; } })",
+        "() => 42",
+    ] {
+        script.source = format!("{prefix}return {unobserved}; }});");
+        let outcomes = script.evaluate(&subject, &setup);
+        assert!(
+            matches!(outcomes.as_slice(), [Outcome::Ambiguous(detail)]
+                if detail.contains("unverified callback return")),
+            "unexpected callback completion {outcomes:?}"
+        );
+    }
+    script.source = format!("{prefix}Promise.resolve().then(() => 1); return null; }});");
+    assert!(matches!(
+        script.evaluate(&subject, &setup).as_slice(),
+        [Outcome::Pass(_)]
+    ));
+    script.tests[0].extra = extra_probe("jobs")?;
+    assert!(matches!(
+        script.evaluate(&subject, &setup).as_slice(),
+        [Outcome::Unsupported(_)]
+    ));
     Ok(())
 }
