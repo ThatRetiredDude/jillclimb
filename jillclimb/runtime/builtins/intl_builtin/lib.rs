@@ -2,6 +2,7 @@
 
 #![no_std]
 
+use core::convert::Infallible;
 use core::pin::pin;
 
 use jillclimb_calendar::Calendar;
@@ -13,7 +14,7 @@ use jillclimb_intrinsic::{IntlMethod, Intrinsic};
 use jillclimb_length::Length;
 use jillclimb_locale_list::Locales;
 use jillclimb_normalize::{Error, Form};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Resource, Stop};
 use jillclimb_segment::{Locale, Segment, Segments};
 use jillclimb_value::{ObjectId, StringId, Value};
 
@@ -177,9 +178,14 @@ where
         let mut cursor =
             Segments::from_slots(self.heap.string(locale)?, self.heap.string(granularity)?)
                 .ok_or(Fault::InvalidState)?;
-        while let Some(segment) =
-            cursor.next_segment(text, || self.budget.charge(self.host, Resource::Fuel, 1))?
-        {
+        loop {
+            let segment = match cursor
+                .next_segment(text, || self.budget.spend(self.host, Resource::Fuel, 1))
+            {
+                Ok(Some(segment)) => segment,
+                Ok(None) => return Err(Fault::InvalidState),
+                Err(stop) => return Err(stop.fault()),
+            };
             if index < segment.end() {
                 let start = Length::new(segment.start()).ok_or(Fault::Overflow)?;
                 return Ok(Data {
@@ -189,7 +195,6 @@ where
                 });
             }
         }
-        Err(Fault::InvalidState)
     }
 }
 
@@ -227,7 +232,7 @@ enum ResultObject {
 }
 
 impl ResultObject {
-    fn size<E>(&self) -> Result<Size, Fault<E>> {
+    fn size(&self) -> Result<Size, Fault<Infallible>> {
         let mut size = Size::default();
         match self {
             Self::Values { size, .. } => return Ok(*size),
@@ -486,15 +491,17 @@ where
     } else {
         Form::Nfc
     };
-    let length = form
-        .length(source, || budget.charge(host, Resource::Fuel, 1))
-        .map_err(normalization_fault)?;
+    let length = match form.length(source, || budget.spend(host, Resource::Fuel, 1)) {
+        Ok(length) => length,
+        Err(error) => return Err(normalization_fault(&error)),
+    };
     heap.reserve(host, budget, 1, length).await?;
     let result = heap.create_string(host, budget, length, |strings, output, budget| {
         let source = input.units(strings)?;
-        let used = form
-            .write(source, output, || budget.charge(host, Resource::Fuel, 1))
-            .map_err(normalization_fault)?;
+        let used = match form.write(source, output, || budget.spend(host, Resource::Fuel, 1)) {
+            Ok(used) => used,
+            Err(error) => return Err(normalization_fault(&error)),
+        };
         if used != length {
             return Err(Fault::InvalidState);
         }
@@ -503,11 +510,11 @@ where
     Ok(BuiltinStep::Return(Value::String(result)))
 }
 
-fn normalization_fault<E>(error: Error<Fault<E>>) -> Fault<E> {
+const fn normalization_fault<E>(error: &Error<Stop>) -> Fault<E> {
     match error {
         Error::Overflow => Fault::Overflow,
         Error::Capacity => Fault::Capacity,
-        Error::Step(error) => error,
+        Error::Step(stop) => stop.fault(),
     }
 }
 
@@ -607,7 +614,10 @@ where
         Action::Complete(step) => return Ok(CallStep::Complete(step)),
         Action::Allocate(result) => result,
     };
-    let size = result.size()?;
+    let size = match result.size() {
+        Ok(size) => size,
+        Err(error) => return Err(error.widen()),
+    };
     pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
     Ok(CallStep::Complete(result.build(host, budget, heap)?))
 }

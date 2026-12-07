@@ -269,6 +269,54 @@ fn refused_normalization() {
     }
 }
 
+/// Every fuel limit that interrupts decomposition, reordering or publication
+/// leaves the input intact and prevents a partial string from becoming visible.
+#[test]
+fn metered_normalization() {
+    let source = [0xd800, 0xc5, 0x327, 0xac01, 0xdc00];
+    let expected = [0xd800, 0x41, 0x327, 0x30a, 0x1100, 0x1161, 0x11a8, 0xdc00];
+    let prepare = |policy: &Policy| {
+        let mut js = Fixture::new(policy);
+        let Value::String(input) = js.units(&source) else {
+            panic!("string receiver")
+        };
+        let form = js.text("NFD");
+        (js, input, form)
+    };
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let (mut js, input, form) = prepare(&policy);
+        let start = js.budget.used(Resource::Fuel);
+        let Value::String(output) = result(js.normalize(Value::String(input), form).unwrap())
+        else {
+            panic!("normalized string")
+        };
+        assert_eq!(js.heap.string(output).unwrap(), expected);
+        let end = js.budget.used(Resource::Fuel);
+        assert!(end > start);
+        for limit in start..=end {
+            policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(limit));
+            let (mut js, input, form) = prepare(&policy);
+            let slots = js.heap.slot_count().unwrap();
+            let step = js.normalize(Value::String(input), form);
+            if limit == end {
+                let Value::String(output) = result(step.unwrap()) else {
+                    panic!("normalized string at the exact limit")
+                };
+                assert_eq!(js.heap.string(output).unwrap(), expected);
+                assert_eq!(js.budget.used(Resource::Fuel), limit);
+            } else {
+                assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                assert_eq!(js.heap.slot_count().unwrap(), slots);
+                assert!(matches!(
+                    js.budget.check(&js.host),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                ));
+            }
+            assert_eq!(js.heap.string(input).unwrap(), source);
+        }
+    }
+}
+
 /// Validate the entire locale list, including inherited values. The matcher
 /// is read before granularity, and neither option accepts aliases.
 #[test]
@@ -377,39 +425,49 @@ fn refused_next() {
     }
 }
 
-/// Late fuel exhaustion during record construction is terminal. It cannot
-/// advance the iterator or publish a partly populated result.
+/// Fuel exhaustion in lookahead or record construction must not advance
+/// the iterator or publish a partly populated result.
 #[test]
 fn limited_result() {
-    let mut policy = Policy::permissive();
-    let mut boundary = None;
-    for shortfall in [None, Some(0), Some(1)] {
-        if let Some(delta) = shortfall {
-            policy.set(
-                Resource::Fuel,
-                jillclimb_policy::Limit::Finite(boundary.unwrap() - delta),
-            );
-        }
-        let mut js = Fixture::new(&policy);
+    let prepare = |policy: &Policy| {
+        let mut js = Fixture::new(policy);
         let s = result(js.construct(&[]));
         let text = js.text("ab");
         let segments = js.invoke(IntlMethod::Segment, s, &[text]);
         let it = js.invoke(IntlMethod::Iterator, segments, &[]);
-        let step = js.method(IntlMethod::Next, it, &[]);
-        match shortfall {
-            Some(1) => {
+        (js, it)
+    };
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let (mut js, it) = prepare(&policy);
+        let start = js.budget.used(Resource::Fuel);
+        assert!(matches!(
+            js.invoke(IntlMethod::Next, it, &[]),
+            Value::Object(_)
+        ));
+        let end = js.budget.used(Resource::Fuel);
+        assert!(end > start);
+        assert!(matches!(
+            js.heap.kind(id(it)).unwrap(),
+            ObjectKind::SegmentIterator { index: 1, .. }
+        ));
+        for limit in start..=end {
+            policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(limit));
+            let (mut js, it) = prepare(&policy);
+            let slots = js.heap.slot_count().unwrap();
+            let step = js.method(IntlMethod::Next, it, &[]);
+            if limit < end {
                 assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                assert_eq!(js.heap.slot_count().unwrap(), slots);
                 assert!(matches!(
                     js.heap.kind(id(it)).unwrap(),
                     ObjectKind::SegmentIterator { index: 0, .. }
                 ));
-            }
-            _ => {
+            } else {
                 assert!(matches!(
                     step.unwrap(),
                     BuiltinStep::Return(Value::Object(_))
                 ));
-                boundary = Some(js.budget.used(Resource::Fuel));
+                assert_eq!(js.budget.used(Resource::Fuel), limit);
                 assert!(matches!(
                     js.heap.kind(id(it)).unwrap(),
                     ObjectKind::SegmentIterator { index: 1, .. }
