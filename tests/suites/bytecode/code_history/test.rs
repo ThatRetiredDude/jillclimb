@@ -145,8 +145,16 @@ fn retained_code_keeps_the_history_anchor() {
         (SnapshotAnchor::Stack, 743, 746),
         (SnapshotAnchor::Realms, 1316, 1465),
         (SnapshotAnchor::Threaded, 1326, 1377),
-        (SnapshotAnchor::Integrated, 1326, 1429),
+        (SnapshotAnchor::Integrated, 1326, 1463),
     ] {
+        // A schema range extension must also extend the code admission tests.
+        for writer in [first - 1, last + 1] {
+            assert_eq!(
+                SnapshotOrigin::at(anchor, writer),
+                Err(MigrationError::UnknownWriter),
+                "{anchor:?} writer {writer}"
+            );
+        }
         let unsupported = CodeMigrationError::UnsupportedHistory(anchor);
         assert!(unsupported.source().is_none());
         assert_eq!(
