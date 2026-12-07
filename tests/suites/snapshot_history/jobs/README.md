@@ -24,8 +24,10 @@ bazel test --nocache_test_results //tests/suites/snapshot_history/jobs:all
 (cd tests/suites/snapshot_history/jobs && sha256sum -c SHA256SUMS)
 ```
 
-The current tests check trusted metadata, reject unbound historical streams
-and interrupt new evaluations between jobs. These checks alone do not
+The current tests reject unbound historical streams and interrupt new
+evaluations between jobs. For each bound image they count codec reads while
+tightening the spent fuel, logical image size and work limits. One work unit
+per upgrade is required before the first section. These checks alone do not
 establish forward migration. The cases contain Promise reactions with
 ordinary guest callbacks. They do not cover suspended async frames.
 

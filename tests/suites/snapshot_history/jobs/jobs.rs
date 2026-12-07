@@ -7,8 +7,8 @@ use std::pin::pin;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Budget, Checkpoint, CompileOptions, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    Value, compile,
+    Atom, Budget, Checkpoint, CompileOptions, Fault, Limit, Policy, Realm, Resource, SnapshotError,
+    SnapshotOrigin, SnapshotReader, Value, compile,
 };
 use jillclimb_snapshot_examples::Output;
 use jillclimb_snapshot_history::{Encoding, Fixture};
@@ -67,6 +67,20 @@ impl Case {
     }
 }
 
+struct Counted<R> {
+    input: R,
+    reads: usize,
+}
+
+impl<R: SnapshotReader> SnapshotReader for Counted<R> {
+    type Error = R::Error;
+
+    fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
+        self.reads += 1;
+        self.input.read()
+    }
+}
+
 fn fields<const N: usize>(line: &'static str) -> [&'static str; N] {
     let mut parts = line.split('\t');
     let row = std::array::from_fn(|_| parts.next().unwrap());
@@ -90,6 +104,44 @@ fn check_usage(left: &Budget, right: &Budget) {
     for &resource in Resource::ALL {
         assert_eq!(left.used(resource), right.used(resource), "{resource:?}");
     }
+}
+
+/// Each real upgrade must fit within the work budget before the decoder
+/// touches the first section. Spent fuel and image size bind even earlier.
+fn check_admission(fixture: &Fixture<'_>, trusted: &Checkpoint, encoding: Encoding) {
+    let fuel = fixture.budget().used(Resource::Fuel);
+    let mut ceiling = Policy::permissive();
+    ceiling.set(Resource::Fuel, Limit::Finite(fuel));
+    ceiling.set(Resource::SnapshotBytes, Limit::Finite(fixture.bytes()));
+    let expect = |resource, limit, reads| {
+        let mut policy = ceiling.clone();
+        policy.set(resource, Limit::Finite(limit));
+        let mut reader = Counted {
+            input: fixture.input(encoding),
+            reads: 0,
+        };
+        assert!(matches!(
+            run(pin!(Realm::restore(&Local, &policy, trusted, &mut reader))),
+            Err(SnapshotError::Fault(Fault::Exhausted(actual))) if actual == resource
+        ));
+        assert_eq!(reader.reads, reads);
+    };
+    expect(Resource::Fuel, fuel - 1, 0);
+    expect(Resource::SnapshotBytes, fixture.bytes() - 1, 0);
+    expect(Resource::SnapshotWork, 0, 0);
+
+    let mut from = fixture.origin().version();
+    let mut work = 1;
+    while let Some(next) = from.next() {
+        assert!(from < next);
+        expect(Resource::SnapshotWork, work, 1);
+        from = next;
+        work += 1;
+    }
+    assert_eq!(from, SnapshotOrigin::CURRENT.version());
+    expect(Resource::SnapshotWork, work, 1);
+    expect(Resource::SnapshotWork, work + 1, 2);
+    check_usage(fixture.budget(), trusted.budget());
 }
 
 fn restart(realm: &Realm<'_, Local>, policy: &Policy, encoding: Encoding) -> Realm<'static, Local> {
@@ -171,6 +223,7 @@ fn jobs_require_historical_provenance() {
                     Checkpoint::from_trusted_parts(&Local, fixture.budget(), fixture.bytes())
                         .unwrap();
                 for encoding in [Encoding::Fixed, Encoding::Varint] {
+                    check_admission(&fixture, &trusted, encoding);
                     assert!(matches!(
                         run(pin!(Realm::restore(
                             &Local,
