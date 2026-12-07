@@ -917,11 +917,19 @@ fn broken_snapshots() {
             "field {index}"
         );
     }
-    for end in 0..atoms.len() {
-        assert!(
-            restore(&host, &atoms[..end], &saved, &policy).is_err(),
-            "prefix {end}"
-        );
+    drop(programs);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for end in 0..atoms.len() {
+            let error = restore(&host, &atoms[..end], &saved, &policy).err();
+            assert!(
+                matches!(error, Some(SnapshotError::Incomplete)),
+                "prefix {end}: {error:?}"
+            );
+            assert_eq!(Arc::strong_count(&host.short_code), 1);
+            assert_eq!(Arc::strong_count(&host.short_slots), 1);
+        }
+        let (restored, balance) = restore(&host, &atoms, &saved, &policy).unwrap();
+        assert_eq!(save(&restored, &balance).0, atoms);
     }
 }
 

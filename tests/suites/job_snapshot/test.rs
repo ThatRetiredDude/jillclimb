@@ -462,9 +462,15 @@ fn malformed_snapshots() {
         for end in 0..tape.0.len() {
             let mut prefix = tape.clone();
             prefix.0.truncate(end);
-            assert!(Instance::restore(&host, prefix, &checkpoint, &policy).is_err());
+            let error = Instance::restore(&host, prefix, &checkpoint, &policy).err();
+            assert!(
+                matches!(error, Some(SnapshotError::Incomplete)),
+                "prefix {end}: {error:?}"
+            );
+            assert_eq!(Arc::strong_count(&host.mode), 1);
         }
-        Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
+        let restored = Instance::restore(&host, tape.clone(), &checkpoint, &policy).unwrap();
+        assert_eq!(restored.write(&host).1, tape);
     }
 }
 
