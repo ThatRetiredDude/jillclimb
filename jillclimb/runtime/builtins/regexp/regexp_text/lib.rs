@@ -202,7 +202,7 @@ impl<'a> Cursor<'a> {
             let ch = self.ascii();
             self.advance();
             if literal && matches!(unit, 10 | 13 | 0x2028 | 0x2029) {
-                return Err(Error::Syntax);
+                return Err(Error::Syntax(Syntax::Pattern));
             }
             if escaped {
                 escaped = false;
@@ -214,7 +214,9 @@ impl<'a> Cursor<'a> {
                     class_depth = class_depth.checked_add(1).ok_or(Error::Overflow)?;
                 }
                 Some(b']') => class_depth = class_depth.saturating_sub(1),
-                Some(b'/') if literal && class_depth == 0 => return Err(Error::Syntax),
+                Some(b'/') if literal && class_depth == 0 => {
+                    return Err(Error::Syntax(Syntax::Pattern));
+                }
                 Some(b'(') if class_depth == 0 => {
                     let mut after = self.clone();
                     if after.eat(b'?') {
@@ -225,7 +227,7 @@ impl<'a> Cursor<'a> {
                     }
                     captures.count = captures.count.checked_add(1).ok_or(Error::Overflow)?;
                     if captures.count == u32::MAX {
-                        return Err(Error::Syntax);
+                        return Err(Error::Syntax(Syntax::Pattern));
                     }
                 }
                 _ => {}
@@ -279,7 +281,7 @@ impl<'a> Cursor<'a> {
                 }
                 if let Some(end) = end {
                     if min.exceeds(&end, step)? {
-                        return Err(Error::Syntax);
+                        return Err(Error::Syntax(Syntax::Quantifier));
                     }
                     Some(end.value)
                 } else {
@@ -335,23 +337,26 @@ impl<'a> Cursor<'a> {
         let unicode = flags.full_unicode();
         let Some(ch) = self.ascii() else {
             if unicode {
-                return Err(Error::Syntax);
+                return Err(Error::Syntax(Syntax::Pattern));
             }
-            return self.point(false).map(Escape::Point).ok_or(Error::Syntax);
+            return self
+                .point(false)
+                .map(Escape::Point)
+                .ok_or(Error::Syntax(Syntax::Pattern));
         };
         if context == Context::Atom && (b'1'..=b'9').contains(&ch) {
             if let Some(n) = self.decimal_reference(captures.count) {
                 return Ok(Escape::Backref(n));
             }
             if unicode {
-                return Err(Error::InvalidBackreference);
+                return Err(Error::Syntax(Syntax::Backreference));
             }
         }
         if ch == b'c' {
             return self
                 .control(context, unicode)
                 .map(Escape::Point)
-                .ok_or(Error::Syntax);
+                .ok_or(Error::Syntax(Syntax::Pattern));
         }
         self.advance();
         let cp = match ch {
@@ -368,7 +373,7 @@ impl<'a> Cursor<'a> {
             }
             b'k' if unicode || captures.named => {
                 if context != Context::Atom || !self.eat(b'<') {
-                    return Err(Error::Syntax);
+                    return Err(Error::Syntax(Syntax::Pattern));
                 }
                 return Ok(Escape::NamedBackref);
             }
@@ -382,7 +387,7 @@ impl<'a> Cursor<'a> {
             b'x' => match self.hex(2) {
                 Some(value) => u32::from(value),
                 None if !unicode => u32::from(ch),
-                None => return Err(Error::Syntax),
+                None => return Err(Error::Syntax(Syntax::Pattern)),
             },
             b'u' => self.unicode_escape(unicode, step)?,
             _ if !unicode
@@ -393,7 +398,7 @@ impl<'a> Cursor<'a> {
             {
                 u32::from(ch)
             }
-            _ => return Err(Error::Syntax),
+            _ => return Err(Error::Syntax(Syntax::Pattern)),
         };
         Ok(Escape::Point(cp))
     }
@@ -418,13 +423,13 @@ impl<'a> Cursor<'a> {
     ) -> Result<char, Error<E>> {
         let cp = if self.eat(b'\\') {
             if !self.eat(b'u') {
-                return Err(Error::Syntax);
+                return Err(Error::Syntax(Syntax::Pattern));
             }
             self.unicode_escape(true, step)?
         } else {
-            self.point(true).ok_or(Error::Syntax)?
+            self.point(true).ok_or(Error::Syntax(Syntax::Pattern))?
         };
-        char::from_u32(cp).ok_or(Error::Syntax)
+        char::from_u32(cp).ok_or(Error::Syntax(Syntax::Pattern))
     }
 
     // Called on a non-zero digit. Either consume the complete reference or
@@ -491,11 +496,13 @@ impl<'a> Cursor<'a> {
             let mut value = 0u32;
             loop {
                 step().map_err(Error::Work)?;
-                let ch = self.ascii().ok_or(Error::Syntax)?;
-                let digit = char::from(ch).to_digit(16).ok_or(Error::Syntax)?;
+                let ch = self.ascii().ok_or(Error::Syntax(Syntax::Pattern))?;
+                let digit = char::from(ch)
+                    .to_digit(16)
+                    .ok_or(Error::Syntax(Syntax::Pattern))?;
                 value = (value << 4) | digit;
                 if value > 0x10_ffff {
-                    return Err(Error::Syntax);
+                    return Err(Error::Syntax(Syntax::Pattern));
                 }
                 self.advance();
                 if self.eat(b'}') {
@@ -505,7 +512,7 @@ impl<'a> Cursor<'a> {
         }
         let Some(first) = self.hex(4) else {
             if unicode {
-                return Err(Error::Syntax);
+                return Err(Error::Syntax(Syntax::Pattern));
             }
             return Ok(u32::from(b'u'));
         };
@@ -602,9 +609,7 @@ impl Digits<'_> {
 /// Only Syntax is a guest `SyntaxError`. All other errors are terminal faults.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error<E> {
-    Syntax,
-    /// A reference has no corresponding capture in the complete pattern.
-    InvalidBackreference,
+    Syntax(Syntax),
     Capacity,
     Overflow,
     Work(E),
@@ -615,8 +620,7 @@ pub enum Error<E> {
 impl<E> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax => f.write_str("invalid regular expression"),
-            Self::InvalidBackreference => f.write_str("invalid backreference"),
+            Self::Syntax(cause) => cause.fmt(f),
             Self::Capacity => f.write_str("insufficient regular expression storage"),
             Self::Overflow => f.write_str("regular expression representation overflow"),
             Self::Work(_) => f.write_str("regular expression processing interrupted"),
@@ -630,15 +634,44 @@ impl<E: error::Error + 'static> error::Error for Error<E> {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
         match self {
             Self::Work(error) => Some(error),
-            Self::Syntax
-            | Self::InvalidBackreference
-            | Self::Capacity
-            | Self::Overflow
-            | Self::Unsupported
-            | Self::InvalidState => None,
+            Self::Syntax(cause) => Some(cause),
+            Self::Capacity | Self::Overflow | Self::Unsupported | Self::InvalidState => None,
         }
     }
 }
+
+/// The first syntax failure detected while checking a complete pattern.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Syntax {
+    /// A syntax character appeared where the grammar required an atom.
+    AtomCharacter,
+    /// Reversed bounds, or a malformed braced suffix in Unicode mode.
+    Quantifier,
+    /// A reference has no corresponding capture in the complete pattern.
+    Backreference,
+    /// Another pattern or flag constraint failed.
+    Pattern,
+}
+
+impl Syntax {
+    /// A static diagnostic that contains no guest text.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::AtomCharacter => "invalid atom character",
+            Self::Quantifier => "invalid quantifier",
+            Self::Backreference => "invalid backreference",
+            Self::Pattern => "invalid regular expression",
+        }
+    }
+}
+
+impl fmt::Display for Syntax {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl error::Error for Syntax {}
 
 fn surrogate_pair(first: u16, last: u16) -> Option<u32> {
     if !(0xd800..=0xdbff).contains(&first) || !(0xdc00..=0xdfff).contains(&last) {

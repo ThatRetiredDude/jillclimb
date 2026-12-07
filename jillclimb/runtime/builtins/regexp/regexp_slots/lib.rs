@@ -11,7 +11,7 @@ use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_property::{Descriptor, Kind};
-use jillclimb_regexp::{Error, Flags, Pattern};
+use jillclimb_regexp::{Error, Flags, Pattern, Syntax};
 use jillclimb_regexp_host::{PatternExtent, PatternHost, PatternSlot};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -106,17 +106,10 @@ impl<'a> PatternSource<'a> {
             budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
         }) {
             Ok(pattern) => Ok(Ok(pattern)),
-            Err(Error::Syntax) => Ok(Err(Syntax::Pattern)),
-            Err(Error::InvalidBackreference) => Ok(Err(Syntax::Backreference)),
+            Err(Error::Syntax(cause)) => Ok(Err(cause)),
             Err(error) => Err(fault(error).widen()),
         }
     }
-}
-
-/// Only guest syntax failures may become a catchable exception.
-enum Syntax {
-    Pattern,
-    Backreference,
 }
 
 /// A non-configurable, non-enumerable own data property. Its value may
@@ -232,9 +225,11 @@ impl Target {
         // Releasing the host's scratch storage can make cancellation visible.
         budget.check(host)?;
         match syntax {
-            Some(Syntax::Pattern) => return Ok(SYNTAX_ERROR),
+            Some(Syntax::Pattern | Syntax::AtomCharacter | Syntax::Quantifier) => {
+                return Ok(SYNTAX_ERROR);
+            }
             Some(Syntax::Backreference) => {
-                let issue = Diagnostic::Syntax("invalid backreference");
+                let issue = Diagnostic::Syntax(Syntax::Backreference.message());
                 let id = pin!(issue.create(host, budget, heap)).await?;
                 return Ok(BuiltinStep::Throw(Value::Object(id)));
             }
@@ -412,7 +407,7 @@ where
 pub fn fault<E>(error: Error<Fault<E>>) -> Fault<E> {
     match error {
         Error::Work(fault) => fault,
-        Error::Syntax | Error::InvalidBackreference | Error::InvalidState => Fault::InvalidState,
+        Error::Syntax(_) | Error::InvalidState => Fault::InvalidState,
         Error::Capacity => Fault::Capacity,
         Error::Overflow => Fault::Overflow,
         Error::Unsupported => Fault::Unsupported,

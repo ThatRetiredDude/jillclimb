@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::error;
 use std::io;
 
-use jillclimb_regexp_text::{Captures, Context, Cursor, Error, Escape, Flags, Quantifier};
+use jillclimb_regexp_text::{Captures, Context, Cursor, Error, Escape, Flags, Quantifier, Syntax};
 
 /// Flags have exact ASCII spelling, no duplicates and mutually exclusive Unicode modes.
 #[test]
@@ -110,7 +110,7 @@ fn quantifiers() {
     let (mut q, _) = Cursor::literal("/{18446744073709551617,0018446744073709551616}/").unwrap();
     assert_eq!(
         q.quantifier(&mut || Ok::<_, Infallible>(())),
-        Err(Error::Syntax)
+        Err(Error::Syntax(Syntax::Quantifier))
     );
     let (mut q, _) = Cursor::literal("/{18,17x}/").unwrap();
     assert_eq!(q.quantifier(&mut || Ok::<_, Infallible>(())), Ok(None));
@@ -150,7 +150,7 @@ fn saturated_bounds_preserve_order_and_work_errors() {
             );
             assert!(cursor.done());
         } else {
-            assert_eq!(result, Err(Error::Syntax));
+            assert_eq!(result, Err(Error::Syntax(Syntax::Quantifier)));
         }
     }
     let literal = format!("/{{{lower},{lower}}}?/");
@@ -193,10 +193,23 @@ fn saturated_bounds_preserve_order_and_work_errors() {
 /// or attributing a host cause to a guest syntax error.
 #[test]
 fn local_errors_have_no_host_cause() {
+    for (cause, message) in [
+        (Syntax::Pattern, "invalid regular expression"),
+        (Syntax::AtomCharacter, "invalid atom character"),
+        (Syntax::Quantifier, "invalid quantifier"),
+        (Syntax::Backreference, "invalid backreference"),
+    ] {
+        let issue = Error::<Infallible>::Syntax(cause);
+        assert_eq!(issue.to_string(), message);
+        let source = error::Error::source(&issue).unwrap();
+        assert_eq!(source.downcast_ref::<Syntax>(), Some(&cause));
+        assert!(source.source().is_none());
+    }
     for (fault, message) in [
-        (Error::<Infallible>::Syntax, "invalid regular expression"),
-        (Error::InvalidBackreference, "invalid backreference"),
-        (Error::Capacity, "insufficient regular expression storage"),
+        (
+            Error::<Infallible>::Capacity,
+            "insufficient regular expression storage",
+        ),
         (
             Error::Overflow,
             "regular expression representation overflow",
@@ -231,7 +244,7 @@ fn incomplete_escapes_and_delimiters() {
                 assert_eq!(result, Ok(Escape::Point(u32::from(ch))));
                 assert!(cursor.eat(b'0') && cursor.done());
             } else {
-                assert_eq!(result, Err(Error::Syntax));
+                assert_eq!(result, Err(Error::Syntax(Syntax::Pattern)));
             }
         }
     }

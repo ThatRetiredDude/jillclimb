@@ -4,6 +4,7 @@ interpreter_library(
     name = "regexp_text",
     src = "lib.rs",
     visibility = [
+        "//jillclimb/compiler/parse_core:__pkg__",
         "//jillclimb/runtime/builtins/regexp:__subpackages__",
         "//tests/suites/regexp/regexp_text:__pkg__",
     ],

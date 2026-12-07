@@ -101,9 +101,7 @@ where
         });
         if let Err(error) = result {
             return Err(match error {
-                Error::Syntax | Error::InvalidBackreference => {
-                    Fault::Bytecode(BytecodeError::Pattern)
-                }
+                Error::Syntax(_) => Fault::Bytecode(BytecodeError::Pattern),
                 Error::InvalidState => Fault::InvalidState,
                 Error::Work(stop) => stop.fault(),
                 Error::Capacity => Fault::Capacity,

@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed}
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_parser::{
-    EvalScope, Kind, Node, ParseError, ParseFrame, ParseHost, PatternHost, PatternSlot, parse,
-    parse_eval,
+    EvalScope, Kind, Node, ParseError, ParseFrame, ParseHost, PatternHost, PatternSlot,
+    RegExpSyntax, parse, parse_eval,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
@@ -1840,15 +1840,16 @@ fn strictness() {
 #[test]
 fn regexp_early_errors() {
     let host = Storage::default();
-    for source in [
-        "if (false) /(/;",
-        "function unused(){ /a/gg; }",
-        "0 && /?/;",
+    for (source, expected) in [
+        ("if (false) /(/;", RegExpSyntax::Pattern),
+        ("function unused(){ /a/gg; }", RegExpSyntax::Pattern),
+        ("0 && /?/;", RegExpSyntax::AtomCharacter),
     ] {
         let mut budget = Budget::new(&Policy::default());
         let result = run(parse(&host, &mut budget, source, false, false));
         assert!(
-            matches!(result,Err(ParseError::Syntax(offset)) if Some(offset)==source.find('/')),
+            matches!(result, Err(ParseError::RegExp { offset, cause })
+                if Some(offset) == source.find('/') && cause == expected),
             "{source}"
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);

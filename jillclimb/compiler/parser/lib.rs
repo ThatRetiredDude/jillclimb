@@ -10,7 +10,7 @@ use jillclimb_parse_core::{Action, Context, Cursor, Error, Reader, Rule};
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
 
 pub use jillclimb_parse_context::EvalScope;
-pub use jillclimb_parse_core::ParseError;
+pub use jillclimb_parse_core::{ParseError, RegExpSyntax};
 pub use jillclimb_parse_regexp::{PatternHost, PatternSlot};
 pub use jillclimb_syntax::{Id, Kind, Legacy, Node, Span};
 

@@ -2,10 +2,83 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::error::Error as _;
+
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileError, CompileOptions, Policy, Realm, Value, compile, export_cache, import_cache,
+    CompileError, CompileOptions, Goal, Policy, Realm, RegExpSyntax, Value, compile, export_cache,
+    import_cache, parse,
 };
+
+/// Parsing and compilation preserve the first rejected literal's byte
+/// offset and grammar cause without retaining or displaying guest text.
+#[test]
+fn literal_syntax_causes() {
+    let prefix = "/*🔒*/ /ok/; if (false) ";
+    for policy in [Policy::default(), Policy::permissive()] {
+        for goal in [Goal::Script, Goal::Module] {
+            let options = CompileOptions {
+                goal,
+                strict: false,
+            };
+            for (literal, expected) in [
+                (r"/]secret/u", RegExpSyntax::AtomCharacter),
+                (r"/a|{1}/v", RegExpSyntax::AtomCharacter),
+                (r"/x+{/u", RegExpSyntax::AtomCharacter),
+                (r"/a{7,3}/", RegExpSyntax::Quantifier),
+                (r"/(xy){1,/v", RegExpSyntax::Quantifier),
+                (r"/^{/u", RegExpSyntax::Quantifier),
+                (r"/\2(.)/u", RegExpSyntax::Backreference),
+                (r"/\k<secret>(?<other>x)/", RegExpSyntax::Backreference),
+                (r"/{7,3}/", RegExpSyntax::Pattern),
+                (r"/^{7,3}/u", RegExpSyntax::Pattern),
+                (r"/(?<=a)+/u", RegExpSyntax::Pattern),
+                (r"/x/uv", RegExpSyntax::Pattern),
+            ] {
+                let source = format!("{prefix}{literal}; /(/;");
+                let parsed = run(parse(&Local, &source, options, &policy)).err().unwrap();
+                let compiled = run(compile(&Local, &source, options, &policy))
+                    .err()
+                    .unwrap();
+                for error in [parsed, compiled] {
+                    assert!(
+                        matches!(error, CompileError::Syntax { offset, cause: Some(cause) }
+                            if offset == prefix.len() && cause == expected),
+                        "{source}: {error:?}"
+                    );
+                    let cause = error.source().unwrap();
+                    assert_eq!(cause.downcast_ref::<RegExpSyntax>(), Some(&expected));
+                    assert!(!cause.to_string().contains("secret"));
+                    assert_eq!(
+                        error.to_string(),
+                        format!("JavaScript syntax error at byte {}", prefix.len())
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Lexical failures have no pattern cause. Legacy and escaped Unicode
+/// braces still denote characters when their grammar permits it.
+#[test]
+fn outside_pattern_errors() {
+    let policy = Policy::default();
+    let options = CompileOptions::default();
+    for source in ["let x; let x;", "/[", "/missing"] {
+        let issue = run(compile(&Local, source, options, &policy))
+            .err()
+            .unwrap();
+        assert!(matches!(issue, CompileError::Syntax { cause: None, .. }));
+        assert!(issue.source().is_none());
+    }
+    let source = r"/a{/.test('a{') && /\]/v.test(']') && /x\{/u.test('x{')";
+    let program = run(compile(&Local, source, options, &policy)).unwrap();
+    assert_eq!(
+        run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
+        Value::Boolean(true)
+    );
+}
 
 /// Both compiled and cached literals create fresh intrinsic matchers even
 /// if the guest shadows the constructor. Indices count UTF-16 code units.

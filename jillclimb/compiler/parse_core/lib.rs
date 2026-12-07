@@ -8,6 +8,8 @@ use jillclimb_lexer::{Goal, Lexer, Token};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Legacy, Node, Span};
 
+pub use jillclimb_regexp_text::Syntax as RegExpSyntax;
+
 /// One grammar step sees the existing forest and may append one root. The
 /// driver reserves space after the step, with no borrow of either host buffer.
 pub struct Reader<'s, 'n> {
@@ -391,6 +393,7 @@ impl core::error::Error for Error {}
 #[derive(Debug, Eq, PartialEq)]
 pub enum ParseError<E> {
     Syntax(usize),
+    RegExp { offset: usize, cause: RegExpSyntax },
     Fault(Fault<E>),
 }
 
@@ -414,7 +417,7 @@ impl<E> From<Fault<E>> for ParseError<E> {
 impl<E: fmt::Display> fmt::Display for ParseError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax(offset) => Error::Syntax(*offset).fmt(f),
+            Self::Syntax(offset) | Self::RegExp { offset, .. } => Error::Syntax(*offset).fmt(f),
             Self::Fault(fault) => fault.fmt(f),
         }
     }
@@ -424,6 +427,7 @@ impl<E: core::error::Error + 'static> core::error::Error for ParseError<E> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Syntax(_) => None,
+            Self::RegExp { cause, .. } => Some(cause),
             Self::Fault(fault) => Some(fault),
         }
     }

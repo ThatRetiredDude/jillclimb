@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_parse_core::ParseError;
+use jillclimb_parse_core::{ParseError, RegExpSyntax};
 use jillclimb_parse_regexp::{PatternHost, PatternSlot, check};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_syntax::{Kind, Node, Span};
@@ -131,7 +131,10 @@ fn check_all_literals() {
     let nodes = [literal(0, 4), literal(17, 34)];
     assert_eq!(
         finish(check(&host, &mut budget, source, &nodes)),
-        Err(ParseError::Syntax(17))
+        Err(ParseError::RegExp {
+            offset: 17,
+            cause: RegExpSyntax::Pattern
+        })
     );
     assert_eq!(host.requests.load(Relaxed), 1);
     released(&budget);
@@ -229,12 +232,13 @@ fn suspended_request() {
 #[test]
 fn cancelled_on_release() {
     for policy in [Policy::default(), Policy::permissive()] {
-        for source in ["/./", "/(/"] {
+        for source in ["/./", "/(/", "/]/u", "/x{/v", r"/\1/u"] {
             let host = Storage::default();
             *host.mode.lock().unwrap() = Mode::CancelOnDrop;
             let mut budget = Budget::new(&policy);
+            let token = literal(0, u32::try_from(source.len()).unwrap());
             assert_eq!(
-                finish(check(&host, &mut budget, source, &[literal(0, 3)])),
+                finish(check(&host, &mut budget, source, &[token])),
                 Err(ParseError::Fault(Fault::Cancelled))
             );
             released(&budget);
@@ -247,7 +251,13 @@ fn cancelled_on_release() {
 /// cancellation. At the exact work bound cancellation beats the syntax error.
 #[test]
 fn late_error_keeps_first_stop() {
-    for source in ["/a/; /(?=b)b/u; /(/", r"/a/; /(?=b)b/u; /(?<x>.)\k<y>/u"] {
+    for (source, cause) in [
+        ("/a/; /(?=b)b/u; /(/", RegExpSyntax::Pattern),
+        (
+            r"/a/; /(?=b)b/u; /(?<x>.)\k<y>/u",
+            RegExpSyntax::Backreference,
+        ),
+    ] {
         let end = u32::try_from(source.len()).unwrap();
         let nodes = [literal(0, 3), literal(5, 14), literal(16, end)];
         for mut policy in [Policy::default(), Policy::permissive()] {
@@ -255,7 +265,7 @@ fn late_error_keeps_first_stop() {
             let mut budget = Budget::new(&policy);
             assert_eq!(
                 finish(check(&host, &mut budget, source, &nodes)),
-                Err(ParseError::Syntax(16))
+                Err(ParseError::RegExp { offset: 16, cause })
             );
             released(&budget);
             let total = budget.used(Resource::ParseWork);
@@ -276,5 +286,47 @@ fn late_error_keeps_first_stop() {
                 released(&budget);
             }
         }
+    }
+}
+
+/// A malformed braced suffix still pays for its final grammar step.
+/// Only an adequately funded check can publish the typed syntax cause.
+#[test]
+fn quantifier_error_requires_full_work() {
+    let host = Storage::default();
+    let source = "/bc{2,/u";
+    let tokens = [literal(0, u32::try_from(source.len()).unwrap())];
+    let mut budget = Budget::new(&Policy::permissive());
+    let error = finish(check(&host, &mut budget, source, &tokens)).unwrap_err();
+    released(&budget);
+    assert_eq!(
+        error,
+        ParseError::RegExp {
+            offset: 0,
+            cause: RegExpSyntax::Quantifier
+        }
+    );
+    assert_eq!(error.to_string(), "syntax error at byte 0");
+    let cause = std::error::Error::source(&error).unwrap();
+    assert_eq!(
+        cause.downcast_ref::<RegExpSyntax>(),
+        Some(&RegExpSyntax::Quantifier)
+    );
+    let work = budget.used(Resource::ParseWork);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::ParseWork, Limit::Finite(work - 1));
+        let mut budget = Budget::new(&policy);
+        assert_eq!(
+            finish(check(&host, &mut budget, source, &tokens)),
+            Err(ParseError::Fault(Fault::Exhausted(Resource::ParseWork)))
+        );
+        released(&budget);
+        policy.set(Resource::ParseWork, Limit::Finite(work));
+        let mut budget = Budget::new(&policy);
+        assert_eq!(
+            finish(check(&host, &mut budget, source, &tokens)).unwrap_err(),
+            error
+        );
+        released(&budget);
     }
 }

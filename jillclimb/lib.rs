@@ -36,7 +36,9 @@ pub use jillclimb_module_graph::{
     DynamicRequest, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot,
     ReferrerId, module_specifier,
 };
-pub use jillclimb_parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Tree};
+pub use jillclimb_parser::{
+    Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, RegExpSyntax, Tree,
+};
 pub use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
 pub use jillclimb_programs::{ProgramHost, ProgramSlot};
 pub use jillclimb_shared_wait::{WaitQueue, WaitSignal, WaitSlot};
@@ -55,9 +57,12 @@ pub use jillclimb_vm_call::Activation;
 
 #[derive(Debug)]
 pub enum CompileError<E> {
-    /// UTF-8 byte offset of a syntax or early error.
+    /// UTF-8 byte offset of a syntax or early error. For a rejected
+    /// regular expression token, this identifies its opening slash.
     Syntax {
         offset: usize,
+        /// Present only if the pattern grammar checked and rejected a token.
+        cause: Option<RegExpSyntax>,
     },
     Fault(Fault<E>),
 }
@@ -71,7 +76,14 @@ impl<E> From<Fault<E>> for CompileError<E> {
 impl<E> From<ParseError<E>> for CompileError<E> {
     fn from(error: ParseError<E>) -> Self {
         match error {
-            ParseError::Syntax(offset) => Self::Syntax { offset },
+            ParseError::Syntax(offset) => Self::Syntax {
+                offset,
+                cause: None,
+            },
+            ParseError::RegExp { offset, cause } => Self::Syntax {
+                offset,
+                cause: Some(cause),
+            },
             ParseError::Fault(error) => Self::Fault(error),
         }
     }
@@ -80,7 +92,7 @@ impl<E> From<ParseError<E>> for CompileError<E> {
 impl<E: fmt::Display> fmt::Display for CompileError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax { offset } => write!(f, "JavaScript syntax error at byte {offset}"),
+            Self::Syntax { offset, .. } => write!(f, "JavaScript syntax error at byte {offset}"),
             Self::Fault(error) => error.fmt(f),
         }
     }
@@ -90,7 +102,10 @@ impl<E: Error + 'static> Error for CompileError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Fault(error) => Some(error),
-            Self::Syntax { .. } => None,
+            Self::Syntax { cause: None, .. } => None,
+            Self::Syntax {
+                cause: Some(cause), ..
+            } => Some(cause),
         }
     }
 }

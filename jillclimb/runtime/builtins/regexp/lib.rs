@@ -6,9 +6,9 @@ use core::num::NonZeroUsize;
 
 use jillclimb_character::{is_identifier_part, is_identifier_start};
 use jillclimb_regexp_properties::{MAX_EXPRESSION_LEN, MAX_SEQUENCE_UNITS, Property};
-use jillclimb_regexp_text::{Captures, Context, Cursor, Escape};
+use jillclimb_regexp_text::{Captures, Context, Cursor, Escape, Quantifier};
 
-pub use jillclimb_regexp_text::{Error, Flags};
+pub use jillclimb_regexp_text::{Error, Flags, Syntax};
 
 /// Child references point into the same arena. The parser always emits
 /// children before parents and never retains a reference to the source.
@@ -313,7 +313,11 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
     }
 
     fn pop(&mut self) -> Result<Entry, Error<E>> {
-        let entry = self.slots.get(self.stack).ok_or(Error::Syntax)?.0;
+        let entry = self
+            .slots
+            .get(self.stack)
+            .ok_or(Error::Syntax(Syntax::Pattern))?
+            .0;
         self.stack = self.stack.checked_add(1).ok_or(Error::Overflow)?;
         Ok(entry)
     }
@@ -328,7 +332,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
             self.tick()?;
             if self.cursor.done() {
                 if self.stack != self.slots.len() {
-                    return Err(Error::Syntax);
+                    return Err(Error::Syntax(Syntax::Pattern));
                 }
                 let root = self.finish_branch(branch)?;
                 self.check_references()?;
@@ -375,6 +379,16 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
         }
     }
 
+    // A complete quantifier requires a repeatable term, even if its
+    // bounds are reversed. Keep the work needed to read both bounds.
+    fn quantifier(&mut self, can_repeat: bool) -> Result<Option<Quantifier>, Error<E>> {
+        let parsed = self.cursor.quantifier(&mut self.step);
+        if !can_repeat && matches!(parsed, Ok(Some(_)) | Err(Error::Syntax(Syntax::Quantifier))) {
+            return Err(Error::Syntax(Syntax::Pattern));
+        }
+        parsed
+    }
+
     fn append(
         &mut self,
         branch: &mut Branch,
@@ -382,10 +396,8 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
         first: u32,
         can_repeat: bool,
     ) -> Result<(), Error<E>> {
-        if let Some(q) = self.cursor.quantifier(&mut self.step)? {
-            if !can_repeat {
-                return Err(Error::Syntax);
-            }
+        let quantifier = self.quantifier(can_repeat)?;
+        if let Some(q) = quantifier {
             id = self.node(Node::Repeat {
                 body: id,
                 min: q.min,
@@ -399,6 +411,14 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
             id = self.node(Node::Sequence(left, id))?;
         }
         branch.sequence = Some(id);
+        // An unconsumed brace after a term is a malformed suffix in Unicode
+        // mode. After a complete quantifier it starts a new term instead.
+        if quantifier.is_none() && branch.flags.full_unicode() && self.cursor.ascii() == Some(b'{')
+        {
+            // Charge the term at the brace before reporting the failure.
+            self.tick()?;
+            return Err(Error::Syntax(Syntax::Quantifier));
+        }
         Ok(())
     }
 
@@ -420,7 +440,10 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
                 self.define(name)?;
                 Group::Capture(self.next)
             } else {
-                flags = self.cursor.modifiers(flags).ok_or(Error::Syntax)?;
+                flags = self
+                    .cursor
+                    .modifiers(flags)
+                    .ok_or(Error::Syntax(Syntax::Pattern))?;
                 Group::Plain
             }
         } else {
@@ -457,14 +480,14 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
         let start = self.used;
         let first = self.cursor.name_character(&mut self.step)?;
         if !is_identifier_start(first) {
-            return Err(Error::Syntax);
+            return Err(Error::Syntax(Syntax::Pattern));
         }
         self.emit(Entry::Letter(u32::from(first)))?;
         while !self.cursor.eat(b'>') {
             self.tick()?;
             let ch = self.cursor.name_character(&mut self.step)?;
             if !is_identifier_part(ch) {
-                return Err(Error::Syntax);
+                return Err(Error::Syntax(Syntax::Pattern));
             }
             self.emit(Entry::Letter(u32::from(ch)))?;
         }
@@ -519,7 +542,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
         while previous != 0 {
             self.tick()?;
             if !self.disjoint(previous)? {
-                return Err(Error::Syntax);
+                return Err(Error::Syntax(Syntax::Pattern));
             }
             let index = capture_index(previous).ok_or(Error::InvalidState)?;
             let Some(Slot(Entry::Named { previous: next, .. })) = self.slots.get(index) else {
@@ -561,7 +584,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
             self.tick()?;
             let name = self.read_name(id)?;
             if name.last_capture == 0 {
-                return Err(Error::InvalidBackreference);
+                return Err(Error::Syntax(Syntax::Backreference));
             }
             names = name.previous;
         }
@@ -570,10 +593,14 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
 
     fn atom(&mut self, flags: Flags) -> Result<Node, Error<E>> {
         match self.cursor.ascii() {
-            Some(b'*' | b'+' | b'?') => return Err(Error::Syntax),
-            Some(b']' | b'}' | b'{') if flags.full_unicode() => return Err(Error::Syntax),
-            Some(b'{') if self.cursor.quantifier(&mut self.step)?.is_some() => {
-                return Err(Error::Syntax);
+            Some(b'*' | b'+' | b'?') => return Err(Error::Syntax(Syntax::AtomCharacter)),
+            Some(b']' | b'}' | b'{') if flags.full_unicode() => {
+                return Err(Error::Syntax(Syntax::AtomCharacter));
+            }
+            // Annex B permits a literal brace, but forbids a complete
+            // braced quantifier in term position.
+            Some(b'{') => {
+                self.quantifier(false)?;
             }
             _ => {}
         }
@@ -607,7 +634,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
         let cp = self
             .cursor
             .point(flags.full_unicode())
-            .ok_or(Error::Syntax)?;
+            .ok_or(Error::Syntax(Syntax::Pattern))?;
         Ok(Node::Literal(cp, flags))
     }
 
@@ -658,7 +685,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
             }
             Set::Not(id) => {
                 if self.set_info(id)?.strings {
-                    return Err(Error::Syntax);
+                    return Err(Error::Syntax(Syntax::Pattern));
                 }
                 (false, 2)
             }
@@ -676,9 +703,9 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
             Escape::Space(invert) => (Set::Space, invert),
             Escape::Word(invert) => (Set::Word, invert),
             Escape::Property(invert) => {
-                let property = self.property().ok_or(Error::Syntax)?;
+                let property = self.property().ok_or(Error::Syntax(Syntax::Pattern))?;
                 if property.may_contain_strings() && (invert || !flags.unicode_sets()) {
-                    return Err(Error::Syntax);
+                    return Err(Error::Syntax(Syntax::Pattern));
                 }
                 (Set::Property(property, invert), false)
             }
@@ -736,7 +763,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
                 // A v-mode range is a ClassUnion only, never an operand
                 // of an intersection or subtraction without nesting.
                 if matches!(class.operator, Some(Join::Difference | Join::Intersection)) {
-                    return Err(Error::Syntax);
+                    return Err(Error::Syntax(Syntax::Pattern));
                 }
                 class.operator = Some(Join::Union);
                 self.cursor.advance();
@@ -783,7 +810,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
         } else {
             self.cursor.point(flags.unicode())
         };
-        Ok(Operand::Point(cp.ok_or(Error::Syntax)?))
+        Ok(Operand::Point(cp.ok_or(Error::Syntax(Syntax::Pattern))?))
     }
 
     fn operand_set(&mut self, operand: Operand) -> Result<Id, Error<E>> {
@@ -808,12 +835,12 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
     fn range(&mut self, left: Operand, right: Operand, flags: Flags) -> Result<Id, Error<E>> {
         if let (Operand::Point(a), Operand::Point(b)) = (left, right) {
             if a > b {
-                return Err(Error::Syntax);
+                return Err(Error::Syntax(Syntax::Pattern));
             }
             return self.set(Set::Range(a, b));
         }
         if flags.full_unicode() {
-            return Err(Error::Syntax);
+            return Err(Error::Syntax(Syntax::Pattern));
         }
         // Annex B CharacterRangeOrUnion, e.g. [\d-a].
         let left = self.operand_set(left)?;
@@ -840,20 +867,20 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
         let mut trial = self.cursor.clone();
         let op = if flags.unicode_sets() && trial.eat(b'&') && trial.eat(b'&') {
             if trial.ascii() == Some(b'&') {
-                return Err(Error::Syntax);
+                return Err(Error::Syntax(Syntax::Pattern));
             }
             self.cursor = trial;
             Join::Intersection
         } else if flags.unicode_sets() && self.cursor.eat(b'-') {
             if !self.cursor.eat(b'-') {
-                return Err(Error::Syntax);
+                return Err(Error::Syntax(Syntax::Pattern));
             }
             Join::Difference
         } else {
             Join::Union
         };
         if self.cursor.ascii() == Some(b']') || class.operator.is_some_and(|prior| prior != op) {
-            return Err(Error::Syntax);
+            return Err(Error::Syntax(Syntax::Pattern));
         }
         class.operator = Some(op);
         Ok(())
@@ -863,7 +890,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
     /// A one-code-point member has ordinary single-character semantics.
     fn strings(&mut self, flags: Flags) -> Result<Id, Error<E>> {
         if !self.cursor.eat(b'{') {
-            return Err(Error::Syntax);
+            return Err(Error::Syntax(Syntax::Pattern));
         }
         let mut result = None;
         loop {
@@ -879,11 +906,13 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
                         &mut self.step,
                     )?
                     else {
-                        return Err(Error::Syntax);
+                        return Err(Error::Syntax(Syntax::Pattern));
                     };
                     cp
                 } else {
-                    self.cursor.set_character().ok_or(Error::Syntax)?
+                    self.cursor
+                        .set_character()
+                        .ok_or(Error::Syntax(Syntax::Pattern))?
                 };
                 self.emit(Entry::Letter(point))?;
             }
@@ -938,7 +967,7 @@ pub fn parse_encoded<'n, E>(
     slots: &'n mut [Slot],
     step: impl FnMut() -> Result<(), E>,
 ) -> Result<Pattern<'n>, Error<E>> {
-    let (cursor, flags) = Cursor::encoded(pattern, flags).ok_or(Error::Syntax)?;
+    let (cursor, flags) = Cursor::encoded(pattern, flags).ok_or(Error::Syntax(Syntax::Pattern))?;
     Parser::new(cursor, flags, slots, step)?.parse(flags)
 }
 
@@ -948,7 +977,7 @@ pub fn parse_literal<'n, E>(
     slots: &'n mut [Slot],
     step: impl FnMut() -> Result<(), E>,
 ) -> Result<Pattern<'n>, Error<E>> {
-    let (cursor, flags) = Cursor::literal(literal).ok_or(Error::Syntax)?;
+    let (cursor, flags) = Cursor::literal(literal).ok_or(Error::Syntax(Syntax::Pattern))?;
     Parser::new(cursor, flags, slots, step)?.parse(flags)
 }
 

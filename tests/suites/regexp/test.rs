@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 
-use jillclimb_regexp::{Error, Flags, Node, Set, Slot, capacity, parse, parse_literal};
+use jillclimb_regexp::{Error, Flags, Node, Set, Slot, Syntax, capacity, parse, parse_literal};
 
 const STEP: fn() -> Result<(), Infallible> = || Ok(());
 
@@ -69,7 +69,11 @@ fn names_and_disjunctions() {
         "/(?<1st>)/",
         "/(?<１２３>)/",
     ] {
-        assert_eq!(syntax(invalid), Err(Error::Syntax), "{invalid}");
+        assert_eq!(
+            syntax(invalid),
+            Err(Error::Syntax(Syntax::Pattern)),
+            "{invalid}"
+        );
     }
 }
 
@@ -114,7 +118,11 @@ fn string_classes() {
         r"/\p{sc=Lu}/u",
         r"/\p{L=/u",
     ] {
-        assert_eq!(syntax(invalid), Err(Error::Syntax), "{invalid}");
+        assert_eq!(
+            syntax(invalid),
+            Err(Error::Syntax(Syntax::Pattern)),
+            "{invalid}"
+        );
     }
 }
 
@@ -122,29 +130,25 @@ fn string_classes() {
 /// and assertions cannot be quantified except for legacy lookaheads.
 #[test]
 fn grammar_modes() {
-    for pattern in [
-        r"[\d-a]",
-        r"\u{110000}",
-        r"\c1",
-        r"\a",
-        r"(?=a)?",
-        "a{",
-        "}",
-    ] {
+    for pattern in [r"[\d-a]", r"\u{110000}", r"\c1", r"\a", r"(?=a)?"] {
         assert_eq!(syntax(&format!("/{pattern}/")), Ok(()), "{pattern}");
         assert_eq!(
             syntax(&format!("/{pattern}/u")),
-            Err(Error::Syntax),
+            Err(Error::Syntax(Syntax::Pattern)),
             "{pattern}"
         );
     }
+    for (pattern, cause) in [("a{", Syntax::Quantifier), ("}", Syntax::AtomCharacter)] {
+        assert_eq!(syntax(&format!("/{pattern}/")), Ok(()), "{pattern}");
+        assert_eq!(syntax(&format!("/{pattern}/u")), Err(Error::Syntax(cause)));
+    }
+    assert_eq!(syntax("/a{5,1}/"), Err(Error::Syntax(Syntax::Quantifier)));
+    assert_eq!(syntax("/x**/"), Err(Error::Syntax(Syntax::AtomCharacter)));
     for bad in [
         "/(/",
         "/)/",
         "/[/",
         "/[z-a]/",
-        "/a{5,1}/",
-        "/x**/",
         "/{3}/",
         "/^+/",
         "/(?<=a)?/",
@@ -153,7 +157,7 @@ fn grammar_modes() {
         "/a/guv",
         "/a/gg",
     ] {
-        assert_eq!(syntax(bad), Err(Error::Syntax), "{bad}");
+        assert_eq!(syntax(bad), Err(Error::Syntax(Syntax::Pattern)), "{bad}");
     }
     let mut slots = [Slot::default(); 10];
     let p = parse_literal("/(?s-i:.)a/i", &mut slots, STEP).unwrap();
@@ -177,7 +181,7 @@ fn unknown_captures() {
         for flag in ['u', 'v'] {
             assert_eq!(
                 syntax(&format!("/{body}/{flag}")),
-                Err(Error::InvalidBackreference),
+                Err(Error::Syntax(Syntax::Backreference)),
                 "{body}"
             );
         }
@@ -186,11 +190,11 @@ fn unknown_captures() {
         assert_eq!(syntax(&format!(r"/\1\k<x>(?<x>a)/{flag}")), Ok(()));
         assert_eq!(
             syntax(&format!(r"/\k<missing>(?<other>)/{flag}")),
-            Err(Error::InvalidBackreference)
+            Err(Error::Syntax(Syntax::Backreference))
         );
     }
     for bad in [r"/[\1]/u", r"/[\8]/v", r"/\k<1bad>/u", r"/\01/u"] {
-        assert_eq!(syntax(bad), Err(Error::Syntax), "{bad}");
+        assert_eq!(syntax(bad), Err(Error::Syntax(Syntax::Pattern)), "{bad}");
     }
 }
 
@@ -279,7 +283,11 @@ fn context_sensitive_punctuation() {
         r"/[\q{\D}]/v",
         r"/[;\b&&$]/v",
     ] {
-        assert_eq!(syntax(invalid), Err(Error::Syntax), "{invalid}");
+        assert_eq!(
+            syntax(invalid),
+            Err(Error::Syntax(Syntax::Pattern)),
+            "{invalid}"
+        );
     }
 }
 
@@ -290,7 +298,7 @@ fn bytecode_operands() {
     let mut slots = [Slot::default(); 12];
     assert!(matches!(
         jillclimb_regexp::parse_encoded(&[b'\\', 0, b'1', 0], &[b'u', 0], &mut slots, STEP),
-        Err(Error::InvalidBackreference)
+        Err(Error::Syntax(Syntax::Backreference))
     ));
     let bytes = [0, 0, 216, 0, 220];
     let p = jillclimb_regexp::parse_encoded(&bytes[1..], &[b'u', 0], &mut slots, STEP).unwrap();
@@ -307,7 +315,7 @@ fn bytecode_operands() {
     ] {
         assert!(matches!(
             jillclimb_regexp::parse_encoded(source, flags, &mut slots, STEP),
-            Err(Error::Syntax)
+            Err(Error::Syntax(Syntax::Pattern))
         ));
     }
     assert!(matches!(
@@ -339,7 +347,7 @@ fn packed_literal_delimiters() {
             .collect::<Vec<_>>();
         assert!(matches!(
             jillclimb_regexp::parse_encoded(&bytes, &[], &mut slots, STEP),
-            Err(Error::Syntax)
+            Err(Error::Syntax(Syntax::Pattern))
         ));
         parse(&units, Flags::default(), &mut slots, STEP).unwrap();
     }

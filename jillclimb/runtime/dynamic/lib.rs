@@ -100,7 +100,7 @@ impl Source<'_> {
         .await;
         let tree = match parsed {
             Ok(tree) => tree,
-            Err(ParseError::Syntax(_)) => {
+            Err(ParseError::Syntax(_) | ParseError::RegExp { .. }) => {
                 drop(buffer);
                 check(host, &mut memory)?;
                 return Ok(Err(ErrorKind::Syntax));

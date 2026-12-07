@@ -7,7 +7,7 @@ use core::pin::pin;
 
 use jillclimb_parse_core::ParseError;
 use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
-use jillclimb_regexp::{Error, parse_literal};
+use jillclimb_regexp::{Error, Syntax, parse_literal};
 use jillclimb_regexp_host::PatternExtent;
 use jillclimb_syntax::{Kind, Node};
 
@@ -54,13 +54,13 @@ impl<'a> Patterns<'a> {
         }))
     }
 
-    /// Return the first syntax error offset separately from terminal faults.
+    /// Return the first syntax error separately from terminal faults.
     fn check<H>(
         &self,
         host: &H,
         budget: &mut Budget,
         slots: &mut [PatternSlot],
-    ) -> Result<Option<usize>, Fault<Infallible>>
+    ) -> Result<Option<(usize, Syntax)>, Fault<Infallible>>
     where
         H: Host,
     {
@@ -79,7 +79,7 @@ impl<'a> Patterns<'a> {
                 parse_literal(text, slots, || budget.spend(host, Resource::ParseWork, 1))
             {
                 let fault = match error {
-                    Error::Syntax | Error::InvalidBackreference => return Ok(Some(offset)),
+                    Error::Syntax(cause) => return Ok(Some((offset, cause))),
                     Error::Work(stop) => stop.fault(),
                     Error::Capacity => Fault::Capacity,
                     Error::Overflow => Fault::Overflow,
@@ -115,10 +115,10 @@ where
     // Releasing host storage can signal cancellation, even after a syntax error.
     drop(storage);
     drop(reservation);
-    let offset = result.map_err(Fault::widen)?;
+    let syntax = result.map_err(Fault::widen)?;
     budget.check(host)?;
-    match offset {
-        Some(offset) => Err(ParseError::Syntax(offset)),
+    match syntax {
+        Some((offset, cause)) => Err(ParseError::RegExp { offset, cause }),
         None => Ok(()),
     }
 }
