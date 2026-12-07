@@ -1,5 +1,10 @@
 load("//build:rust.bzl", "host_test")
 
+exports_files(
+    ["parameters/cases.tsv"],
+    visibility = ["//tests/suites/bytecode/cache_history:__pkg__"],
+)
+
 host_test(
     name = "image_history_test",
     src = "test.rs",

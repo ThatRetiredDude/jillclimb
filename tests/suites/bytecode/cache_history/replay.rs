@@ -12,7 +12,8 @@ use std::slice::Iter;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::bytecode::{
-    BYTECODE_VERSION, CodeRecord, CodeStep, CodeUpgrade, Layout, Sections,
+    BYTECODE_VERSION, BytecodeError, CodeRecord, CodeStep, CodeUpgrade, Instruction, Layout,
+    Sections,
 };
 use jillclimb_interpreter::{
     CacheError, CacheHeader, CacheReader, CacheRecord, Capability, CompileOptions, ExecutionError,
@@ -22,11 +23,33 @@ use jillclimb_interpreter::{
 use jillclimb_records::{
     CONSTANT_BYTES, Encoding, FUNCTION_BYTES, INSTRUCTION_BYTES, MODULE_ENTRY_BYTES,
 };
+use jillclimb_sha256::Sha256;
 
-const HEADERS: &str = include_str!("headers.tsv");
-const BODIES: &str = include_str!("bodies.tsv");
-const DIGESTS: &str = include_str!("SHA256SUMS");
-const CASES: &str = include_str!("cases.tsv");
+const PROGRAMS: Corpus = Corpus {
+    directory: "",
+    cases: include_str!("cases.tsv"),
+    headers: include_str!("headers.tsv"),
+    bodies: include_str!("bodies.tsv"),
+    digests: include_str!("SHA256SUMS"),
+    count: 380,
+};
+const PARAMETERS: Corpus = Corpus {
+    directory: "parameters",
+    cases: include_str!("parameters/cases.tsv"),
+    headers: include_str!("parameters/headers.tsv"),
+    bodies: include_str!("parameters/bodies.tsv"),
+    digests: include_str!("parameters/SHA256SUMS"),
+    count: 395,
+};
+
+struct Corpus {
+    directory: &'static str,
+    cases: &'static str,
+    headers: &'static str,
+    bodies: &'static str,
+    digests: &'static str,
+    count: usize,
+}
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -37,8 +60,8 @@ struct Case {
 }
 
 impl Case {
-    fn find(name: &str) -> Self {
-        for line in CASES.lines() {
+    fn find(corpus: &Corpus, name: &str) -> Self {
+        for line in corpus.cases.lines() {
             let mut f = line.split('\t');
             let key = f.next().unwrap();
             if key == name {
@@ -107,10 +130,10 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn decode(prefix: &str, suffix: &'static str) -> Self {
+    fn decode(corpus: &Corpus, prefix: &str, suffix: &'static str) -> Self {
         let mut f = prefix.split('\t');
         assert_eq!(f.next(), Some("JC1"));
-        let case = Case::find(f.next().unwrap());
+        let case = Case::find(corpus, f.next().unwrap());
         let work = f.next().unwrap().parse().unwrap();
         let bytes = f.next().unwrap().parse().unwrap();
         let version = f.next().unwrap().parse().unwrap();
@@ -180,32 +203,73 @@ impl Fixture {
         .unwrap_or_else(|error| panic!("v{} {}: {error:?}", self.header.version, self.case.name))
     }
 
-    fn replay(&self, controls: &BTreeMap<u32, Vec<CacheRecord<'static>>>) {
+    /// Identify the changed records from the actual writers bracketing v7.
+    fn parameter_edits(&self, next: &Self) -> Vec<usize> {
+        assert_eq!(self.header.version, 6);
+        assert_eq!(
+            next.header,
+            CacheHeader {
+                version: 7,
+                ..self.header
+            }
+        );
+        assert_eq!(self.records.len(), next.records.len());
+        let mut edits = Vec::new();
+        for (index, row) in self.records.iter().enumerate().skip(1) {
+            let after = next.records[index];
+            if *row == after {
+                continue;
+            }
+            let CacheRecord::Instruction(Instruction::StoreName {
+                name,
+                src,
+                strict: false,
+            }) = *row
+            else {
+                panic!("unexpected change in {}", self.case.name);
+            };
+            assert_eq!(
+                after,
+                CacheRecord::Instruction(Instruction::StoreName {
+                    name,
+                    src,
+                    strict: true
+                })
+            );
+            assert!(matches!(self.records[index - 1], CacheRecord::Instruction(
+                Instruction::Argument { dst, .. }
+            ) if dst == src));
+            edits.push(index);
+        }
+        edits
+    }
+
+    fn replay(
+        &self,
+        policy: &Policy,
+        mut check_step: impl FnMut(CodeStep, &mut [CacheRecord<'static>]),
+    ) {
         let plan = CodeUpgrade::cache(self.header.version).unwrap();
         let case = self.case;
-        let policy = Policy::default();
-        let mut import = policy.clone();
-        import.set(Resource::ParseWork, Limit::Finite(0));
-        import.set(Resource::CompileWork, Limit::Finite(0));
+        let import = import_policy(policy);
         let code = self.load(&self.records, &import);
         assert_eq!(code.byte_len(), self.bytes);
-        case.execute(&code, &policy);
+        case.execute(&code, policy);
         let trusted = Policy::permissive();
         let reused = run(import_cache(
             &Local,
             case.source,
             case.options,
-            &trusted,
+            &import_policy(&trusted),
             &mut export_cache(&code),
         ))
         .unwrap();
+        assert_eq!(code.verify_work(), reused.verify_work());
         case.execute(&reused, &trusted);
         let mut staged = self.records.clone();
         for &step in plan.steps() {
             advance(&mut staged, step);
-            if case.name == "control" && step.to() <= 13 {
-                assert_eq!(&staged, &controls[&step.to()]);
-            }
+            check_step(step, &mut staged);
             let next = self.load(&staged, &import);
             let mut expected = export_cache(&code);
             let mut actual = export_cache(&next);
@@ -213,7 +277,7 @@ impl Fixture {
                 assert_eq!(Some(row), actual.next_record().unwrap());
             }
             assert_eq!(actual.next_record().unwrap(), None);
-            case.execute(&next, &policy);
+            case.execute(&next, policy);
         }
         let mut exported = export_cache(&reused);
         for row in &staged {
@@ -232,6 +296,13 @@ impl CacheReader for Tape<'_> {
     fn next_record(&mut self) -> Result<Option<CacheRecord<'_>>, Infallible> {
         Ok(self.0.next().copied())
     }
+}
+
+fn import_policy(policy: &Policy) -> Policy {
+    let mut load = policy.clone();
+    load.set(Resource::ParseWork, Limit::Finite(0));
+    load.set(Resource::CompileWork, Limit::Finite(0));
+    load
 }
 
 fn options(mode: &str) -> CompileOptions {
@@ -265,17 +336,21 @@ where
     record
 }
 
-fn fixtures(mut visit: impl FnMut(Fixture)) {
-    let out = PathBuf::from(std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());
-    let bodies: Vec<_> = BODIES.lines().collect();
-    let mut digests = DIGESTS.lines().filter(|row| !row.starts_with('#'));
-    std::fs::write(out.join("SHA256SUMS"), DIGESTS).unwrap();
+fn fixtures(corpus: &Corpus, mut visit: impl FnMut(&'static str, Fixture)) {
+    let out = PathBuf::from(std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap())
+        .join(corpus.directory);
+    std::fs::create_dir_all(&out).unwrap();
+    let bodies: Vec<_> = corpus.bodies.lines().collect();
+    let mut digests = corpus.digests.lines().filter(|row| !row.starts_with('#'));
+    std::fs::write(out.join("SHA256SUMS"), corpus.digests).unwrap();
     let mut count = 0;
     let mut seen = vec![false; bodies.len()];
-    let mut lines = HEADERS.lines();
+    let mut lines = corpus.headers.lines();
+    let mut writers = BTreeSet::new();
     while let Some(writer) = lines.next() {
         let mut fields = writer.strip_prefix('#').unwrap().split('\t');
         let sha = fields.next().unwrap();
+        assert!(writers.insert(sha));
         let (digest, filename) = digests.next().unwrap().split_once("  ").unwrap();
         assert_eq!(filename.strip_suffix(".tsv"), Some(sha));
         assert_eq!(digest.len(), 64);
@@ -285,6 +360,8 @@ fn fixtures(mut visit: impl FnMut(Fixture)) {
         let label = fields.next().unwrap();
         let version: u32 = label.trim_end_matches('L').parse().unwrap();
         let n: usize = fields.next().unwrap().parse().unwrap();
+        assert_eq!(fields.next(), None);
+        let mut names = BTreeSet::new();
         let mut rows = String::new();
         let mut trace = String::new();
         for _ in 0..n {
@@ -293,28 +370,35 @@ fn fixtures(mut visit: impl FnMut(Fixture)) {
             let body = bodies[index];
             seen[index] = true;
             writeln!(rows, "{prefix}\t{body}").unwrap();
-            let fixture = Fixture::decode(prefix, body);
+            let fixture = Fixture::decode(corpus, prefix, body);
             assert_eq!(version, fixture.header.version);
             let name = fixture.case.name;
+            assert!(names.insert(name));
             writeln!(trace, "{name}\t{:?}", fixture.header).unwrap();
             for record in &fixture.records[2..] {
                 writeln!(trace, "{name}\t{record:?}").unwrap();
             }
-            visit(fixture);
+            visit(label, fixture);
             count += 1;
         }
+        let mut hash = Sha256::new();
+        hash.update(rows.as_bytes());
+        assert_eq!(hash.finish(), digest, "writer {sha}");
         std::fs::write(out.join(format!("{sha}.tsv")), rows).unwrap();
         std::fs::write(out.join(format!("{sha}.trace")), trace).unwrap();
     }
     assert!(digests.next().is_none());
     assert!(seen.into_iter().all(|v| v));
-    assert_eq!(count, 380);
+    assert_eq!(writers.len(), 18);
+    assert_eq!(count, corpus.count);
 }
-fn first(name: &str) -> Fixture {
-    for line in HEADERS.lines() {
+
+fn first(corpus: &Corpus, name: &str) -> Fixture {
+    for line in corpus.headers.lines() {
         if !line.starts_with('#') && line.split('\t').nth(1) == Some(name) {
             let (prefix, index) = line.rsplit_once('\t').unwrap();
-            return Fixture::decode(prefix, BODIES.lines().nth(index.parse().unwrap()).unwrap());
+            let body = corpus.bodies.lines().nth(index.parse().unwrap()).unwrap();
+            return Fixture::decode(corpus, prefix, body);
         }
     }
     panic!("missing fixture {name}")
@@ -347,7 +431,7 @@ fn all_origins_and_edges() {
     let mut samples = Vec::new();
     let mut controls = BTreeMap::new();
     let mut names = BTreeSet::new();
-    fixtures(|fixture| {
+    fixtures(&PROGRAMS, |_, fixture| {
         let case = fixture.case;
         if names.insert(case.name) {
             let policy = Policy::default();
@@ -364,20 +448,24 @@ fn all_origins_and_edges() {
         }
         samples.push(fixture);
     });
-    assert_eq!(names.len(), CASES.lines().count());
+    assert_eq!(names.len(), PROGRAMS.cases.lines().count());
     assert_eq!(
         controls.keys().copied().collect::<Vec<_>>(),
         (4..=13).collect::<Vec<_>>()
     );
     for fixture in &samples {
-        fixture.replay(&controls);
+        fixture.replay(&Policy::default(), |step, staged| {
+            if fixture.case.name == "control" && step.to() <= 13 {
+                assert_eq!(staged, controls[&step.to()].as_slice());
+            }
+        });
     }
 }
 /// `RegExp` literals from before v11 must pay for validation that their
 /// original verifier omitted, on top of every migration step.
 #[test]
 fn old_cost_cannot_grant_extra_work() {
-    let f = first("regexp");
+    let f = first(&PROGRAMS, "regexp");
     let h = f.header;
     assert_eq!(h.version, 4);
     let steps = CodeUpgrade::cache(h.version).unwrap().steps().len();
@@ -415,7 +503,7 @@ fn old_cost_cannot_grant_extra_work() {
 /// fail at the first incompatible instruction, before the VM can run.
 #[test]
 fn forged_origin_is_rejected() {
-    let f = first("import");
+    let f = first(&PROGRAMS, "import");
     assert_eq!(f.header.version, 12);
     for policy in [Policy::default(), Policy::permissive()] {
         let mut forged = f.records.clone();
@@ -434,5 +522,110 @@ fn forged_origin_is_rejected() {
         let expected = step.incompatible(CodeRecord::Instruction);
         assert!(matches!(result, Err(CacheError::Migration(error)) if error == expected));
         f.case.execute(&f.load(&f.records, &policy), &policy);
+    }
+}
+
+/// Compare direct migration to every adjacent intermediate. At v7 only
+/// the selector edits witnessed by the adjacent writers can differ.
+#[test]
+fn formal_parameters_across_all_writers() {
+    let mut programs = BTreeMap::new();
+    fixtures(&PARAMETERS, |label, fixture| {
+        let writers = programs
+            .entry(fixture.case.name)
+            .or_insert_with(BTreeMap::new);
+        assert!(writers.insert(label, fixture).is_none());
+    });
+    assert_eq!(programs.len(), PARAMETERS.cases.lines().count());
+    let mut changed_cases = 0;
+    let mut changed_selectors = 0;
+    let mut changed_caches = 0;
+    for (name, writers) in programs {
+        assert_eq!(writers.contains_key("4"), name != "fields");
+        assert_eq!(writers.len(), if name == "fields" { 17 } else { 18 });
+        let old = &writers["6L"];
+        let next = &writers["7"];
+        let edits = old.parameter_edits(next);
+        if !edits.is_empty() {
+            changed_cases += 1;
+            changed_selectors += edits.len();
+        }
+        let case = old.case;
+        let fresh = run(compile(
+            &Local,
+            case.source,
+            case.options,
+            &Policy::default(),
+        ))
+        .unwrap();
+        case.execute(&fresh, &Policy::default());
+        for fixture in writers.values() {
+            if fixture.header.version <= 6 && !edits.is_empty() {
+                changed_caches += 1;
+            }
+            for policy in [Policy::default(), Policy::permissive()] {
+                fixture.replay(&policy, |step, staged| {
+                    if step == CodeStep::StrictAssignments {
+                        for &i in &edits {
+                            assert_eq!(staged[i - 1..=i], old.records[i - 1..=i]);
+                            staged[i] = next.records[i];
+                        }
+                        if fixture.header.version == 6 {
+                            assert_eq!(staged, next.records.as_slice());
+                        }
+                    }
+                });
+            }
+        }
+    }
+    assert_eq!(
+        (changed_cases, changed_selectors, changed_caches),
+        (16, 26, 79)
+    );
+}
+
+/// An obsolete strict binding cannot claim to be current. A broken
+/// argument pair must fail at the historical step, before publication.
+#[test]
+fn incompatible_formals() {
+    let f = first(&PARAMETERS, "arrow");
+    assert_eq!(f.header.version, 4);
+    let mut broken = f.records.clone();
+    let record = broken
+        .iter_mut()
+        .find(|record| {
+            matches!(
+                record,
+                CacheRecord::Instruction(Instruction::Argument { index: 0, .. })
+            )
+        })
+        .unwrap();
+    let CacheRecord::Instruction(Instruction::Argument { index, .. }) = record else {
+        panic!("missing argument");
+    };
+    *index = 1;
+    let mut forged = f.records.clone();
+    forged[0] = CacheRecord::Header(CacheHeader {
+        version: 7,
+        ..f.header
+    });
+    let error = CodeStep::StrictAssignments.incompatible(CodeRecord::Instruction);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let load = import_policy(&policy);
+        let try_load = |records: &[CacheRecord<'static>]| {
+            run(import_cache(
+                &Local,
+                f.case.source,
+                f.case.options,
+                &load,
+                &mut Tape(records.iter()),
+            ))
+        };
+        assert!(matches!(try_load(&broken), Err(CacheError::Migration(e)) if e == error));
+        assert!(matches!(
+            try_load(&forged),
+            Err(CacheError::Fault(Fault::Bytecode(BytecodeError::Operand)))
+        ));
+        f.case.execute(&f.load(&f.records, &load), &policy);
     }
 }
