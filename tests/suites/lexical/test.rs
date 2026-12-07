@@ -1251,6 +1251,152 @@ fn block_function_arguments_in_separate_body() {
     assert_eq!(b.load(name, false).unwrap(), Access::Value(Value::Null));
 }
 
+fn named_body(copy: bool) -> Program<Vec<u8>> {
+    use jillclimb_bytecode::{Declaration as D, Function, FunctionKind, Sections, Target};
+
+    let name = ConstantId(0);
+    let ret = Instruction::Return { src: Register(0) };
+    let kind = if copy { D::BodyVarCopy } else { D::Var };
+    let instructions = [
+        Instruction::EnterScope,
+        Instruction::Declare {
+            name,
+            kind: D::FunctionName,
+        },
+        Instruction::LeaveScope,
+        ret,
+        Instruction::EnterBody {
+            parameter_expressions: copy,
+        },
+        Instruction::Declare {
+            name: ConstantId(1),
+            kind,
+        },
+        Instruction::Declare { name, kind },
+        ret,
+    ];
+    let mut memory = Budget::new(&Policy::default());
+    let (mut code, mut guard) = run(Builder::with_sections(
+        &READY,
+        &mut memory,
+        "",
+        CompileOptions::default(),
+        Layout {
+            registers: 1,
+            constants: 2,
+            instructions: 8,
+        },
+        Sections {
+            functions: 1,
+            text_units: 2,
+            ..Sections::default()
+        },
+    ))
+    .unwrap();
+    for (start, unit) in [(0, b'x'), (1, b'y')] {
+        code.unit(u16::from(unit)).unwrap();
+        code.constant(Constant::String(Text { start, len: 1 }))
+            .unwrap();
+    }
+    code.function(Function {
+        kind: FunctionKind::Normal,
+        strict: true,
+        entry: Target(4),
+        registers: 1,
+        length: u32::from(!copy),
+        name: Some(name),
+        source_start: 0,
+        source_end: 0,
+    })
+    .unwrap();
+    for op in instructions {
+        code.emit(op).unwrap();
+    }
+
+    run(code.finish(&READY, &mut guard)).unwrap()
+}
+
+/// A body with parameter expressions copies an overlapping parameter.
+/// A failed copy cannot publish earlier variables or change the function's name.
+#[test]
+fn body_variables_preserve_their_parameter_and_name_scopes() {
+    use jillclimb_bytecode::Target;
+
+    for copy in [false, true] {
+        let program = named_body(copy);
+        let (mut heap, mut env, mut budget) = global();
+        let x = heap.intern_str(&READY, &mut budget, "x").unwrap();
+        let y = heap.intern_str(&READY, &mut budget, "y").unwrap();
+        run(env.reserve(&READY, &mut budget, 7)).unwrap();
+        let named = env
+            .nest_checked(&READY, &mut budget, EnvironmentId::GLOBAL)
+            .unwrap();
+        let function = callee(&mut heap, &mut budget);
+        let mut b = Bindings {
+            host: &READY,
+            budget: &mut budget,
+            heap: &mut heap,
+            env: &mut env,
+            scope: EnvironmentId::GLOBAL,
+        };
+        if copy {
+            assert_eq!(
+                run(b.instantiate(&program, Target(5))),
+                Err(Fault::InvalidState)
+            );
+            assert_eq!(b.load(y, false), Ok(Access::Error(ErrorKind::Reference)));
+        }
+        b.scope = named;
+        assert_eq!(run(b.instantiate(&program, Target(1))), Ok(Ok(Target(2))));
+        b.initialize(x, Value::Object(function)).unwrap();
+        assert_eq!(
+            run(b.instantiate(&program, Target(1))),
+            Ok(Err(ErrorKind::Syntax))
+        );
+        assert_eq!(
+            run(b.store(x, Value::Null, false)),
+            Ok(Access::Value(Value::Null))
+        );
+        let write = run(b.store(x, Value::Null, true)).unwrap();
+        assert_type_error(b.heap, write);
+
+        let params = b
+            .env
+            .nest_callee(b.host, b.budget, named, function, Value::Undefined, None)
+            .unwrap();
+        let param = b
+            .env
+            .create(b.host, b.budget, params, x, BindingKind::Mutable)
+            .unwrap();
+        b.scope = params;
+        if copy {
+            b.scope = b.env.nest_checked(b.host, b.budget, params).unwrap();
+            assert_eq!(
+                run(b.instantiate(&program, Target(5))),
+                Err(Fault::InvalidState)
+            );
+            assert_eq!(b.env.own(b.host, b.budget, b.scope, y), Ok(None));
+            assert_eq!(b.env.own(b.host, b.budget, b.scope, x), Ok(None));
+        }
+        let original = Value::Boolean(true);
+        b.env.initialize(b.host, b.budget, param, original).unwrap();
+        assert_eq!(run(b.instantiate(&program, Target(5))), Ok(Ok(Target(7))));
+        assert_eq!(b.load(y, false), Ok(Access::Value(Value::Undefined)));
+        assert_eq!(b.load(x, false), Ok(Access::Value(original)));
+        assert_eq!(
+            run(b.store(x, Value::Null, true)),
+            Ok(Access::Value(Value::Null))
+        );
+        assert_eq!(b.load(x, false), Ok(Access::Value(Value::Null)));
+        assert_eq!(
+            b.env.get(param),
+            Ok(Some(if copy { original } else { Value::Null }))
+        );
+        b.scope = named;
+        assert_eq!(b.load(x, false), Ok(Access::Value(Value::Object(function))));
+    }
+}
+
 /// An initially missing strict reference remains an error after a
 /// right-hand side creates the name. A sloppy assignment sets the object.
 #[test]
