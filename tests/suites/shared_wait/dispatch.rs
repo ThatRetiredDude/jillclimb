@@ -495,6 +495,100 @@ fn cancellation_before_guest_mutation_retires_registrations() {
     }
 }
 
+/// A parked module and its second import survive restore. The same grant
+/// ID can name a different store in each host. Wakes stay on that store.
+#[test]
+fn restored_import_waits_on_its_own_grant() {
+    let prepare = script(
+        "var view = new Int32Array(new SharedArrayBuffer(8)), trace = '';
+         var first, second, release;
+         import('dep').then(m => { first = m; trace += '1'; });
+         import('dep').then(m => { second = m; trace += '2'; });
+         view.buffer",
+    );
+    let modules = [run(pin!(compile(
+        &Local,
+        "trace += 'P'; await new Promise(resolve => { release = resolve; });
+         trace += 'W'; export const reply = await Atomics.waitAsync(view,1,0).value;
+         export const digit = Atomics.load(view,1); trace += 'R';",
+        CompileOptions {
+            goal: Goal::Module,
+            strict: false
+        },
+        &Policy::default(),
+    )))
+    .unwrap()];
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut slots = [WaitSlot::default(), WaitSlot::default()];
+            let queue = WaitQueue::new(&mut slots);
+            let mut a = [AtomicU64::new(0)];
+            let mut c = [AtomicU64::new(0)];
+            let left = SharedMemory::new(&mut a, 8, None)
+                .unwrap()
+                .with_waiters(&queue)
+                .unwrap();
+            let right = SharedMemory::new(&mut c, 8, None)
+                .unwrap()
+                .with_waiters(&queue)
+                .unwrap();
+            let original = Probe::new(&left, &right).with_imports();
+            let fresh = Probe::new(&right, &left).with_imports();
+            let loader = Loader::default();
+            let mut live = Realm::new(&original, &policy);
+            let Value::Object(buffer) = try_eval(&live, &prepare).unwrap() else {
+                panic!("expected the buffer from the trusted script");
+            };
+            assert!(run(pin!(live.run_next_module_job(&modules, &loader))).unwrap());
+            let mut output = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut output).unwrap();
+            let mut restored = run(pin!(Realm::restore(
+                &fresh,
+                &policy,
+                &checkpoint,
+                &mut output.input()
+            )))
+            .unwrap();
+            for realm in [&mut live, &mut restored] {
+                assert_eq!(eval(realm, "trace === 'P'"), Value::Boolean(true));
+                realm.bind_shared(buffer, SharedId::new(0)).unwrap();
+                realm.join_wait_queue(&queue).unwrap();
+                assert!(run(pin!(realm.run_next_module_job(&modules, &loader))).unwrap());
+                assert_eq!(eval(realm, "release()"), Value::Undefined);
+                jobs(realm, 1);
+                assert_eq!(eval(realm, "trace === 'PW'"), Value::Boolean(true));
+                assert!(matches!(
+                    realm.snapshot(&mut Output::new(encoding)),
+                    Err(SnapshotError::Busy)
+                ));
+            }
+            assert_eq!(loader.requests.load(Ordering::Relaxed), 3);
+            let mut peer = Realm::new(&original, &policy);
+            peer.join_wait_queue(&queue).unwrap();
+            setup(&peer);
+            for (realm, other, name, digit) in
+                [(&live, &restored, "a", 7), (&restored, &live, "c", 41)]
+            {
+                let source = format!("Atomics.store({name},1,{digit}); Atomics.notify({name},1)");
+                let selected = thread::scope(|s| s.spawn(|| eval(&peer, &source)).join().unwrap());
+                assert_eq!(selected, Value::Number(1.0));
+                assert!(!next_job(other));
+                // Remote delivery precedes the six module and reaction turns.
+                jobs(realm, 7);
+                assert_eq!(
+                    eval(
+                        realm,
+                        "trace === 'PWR12' && first === second && first.reply === 'ok'"
+                    ),
+                    Value::Boolean(true)
+                );
+                assert_eq!(eval(realm, "first.digit"), Value::Number(f64::from(digit)));
+                assert!(!realm.has_unhandled_rejection().unwrap());
+            }
+        }
+    }
+}
+
 /// A remote wake cannot bypass a queued import or its loader. Cancellation
 /// at any module entry releases the selected ticket without dispatching it.
 #[test]
