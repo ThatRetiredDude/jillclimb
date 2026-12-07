@@ -315,6 +315,9 @@
 - Authorize historical restore explicitly. Authenticate the writer revision,
   its storage element widths, the original checkpoint and the entire payload
   together. A writer ordinal is meaningful only within its recorded ancestry.
+  Assign divergent first-parent histories distinct immutable anchors.
+  Check the full writer identity even when header versions and ordinals agree.
+  Admit new histories only after checking every applicable section layout.
   Never let a stream choose which historical interpretation to authorize.
   Check old references within their original domains before adding addressable
   slots. Reconcile original memory charges and receiving capacities separately.

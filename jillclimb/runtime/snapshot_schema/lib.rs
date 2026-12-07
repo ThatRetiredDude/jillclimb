@@ -34,7 +34,9 @@ impl SnapshotOrigin {
             (SnapshotAnchor::Original, 250..=313) => SnapshotVersion::V1,
             (SnapshotAnchor::Original, 314..=450) => SnapshotVersion::V2,
             (SnapshotAnchor::Original, 451..=542) => SnapshotVersion::V3,
-            (SnapshotAnchor::Original, 543..=795) => SnapshotVersion::V4,
+            (SnapshotAnchor::Original, 543..=795) | (SnapshotAnchor::Stack, 743..=746) => {
+                SnapshotVersion::V4
+            }
             (SnapshotAnchor::Original, 796..=799) => SnapshotVersion::V5,
             (SnapshotAnchor::Original, 800..=1100) => SnapshotVersion::V8,
             (SnapshotAnchor::Original, 1101..=1305) => SnapshotVersion::V9,
@@ -118,6 +120,8 @@ pub enum SnapshotAnchor {
     Realms,
     /// e8e644d9b655f8aa59b5a245945e549ac9613c69
     Threaded,
+    /// 609d80e910302d82d7c5e97ed00380bc870d59f1
+    Stack,
 }
 
 /// Ordered by the first realm writer. A section may impose additional

@@ -183,6 +183,19 @@ fn cancel_then_upgrade() {
 /// version also agrees. Unqualified ordinals stay on the original history.
 #[test]
 fn writer_collisions() {
+    for ordinal in 743..=746 {
+        let prior = SnapshotOrigin::historical(ordinal).unwrap();
+        let fork = SnapshotOrigin::at(SnapshotAnchor::Stack, ordinal).unwrap();
+        assert_eq!(prior.version(), fork.version());
+        assert_eq!(prior.writer(), fork.writer());
+        assert_ne!(prior.key(), fork.key());
+        assert_eq!(
+            fork.check_header(7),
+            Err(SnapshotMigrationError::HeaderMismatch {
+                expected: SnapshotVersion::V4
+            })
+        );
+    }
     let prior = SnapshotOrigin::historical(1325).unwrap();
     let fork = SnapshotOrigin::at(SnapshotAnchor::Realms, 1325).unwrap();
     assert_eq!(prior.version(), fork.version());
@@ -213,22 +226,25 @@ fn writer_collisions() {
 /// must not publish a restore checkpoint under either resource preset.
 #[test]
 fn bounded_writer_domains() {
-    for (anchor, start, first_v12, end) in [
-        (SnapshotAnchor::Realms, 1316, 1391, 1465),
-        (SnapshotAnchor::Threaded, 1326, 1326, 1377),
+    for anchor in [
+        SnapshotAnchor::Stack,
+        SnapshotAnchor::Realms,
+        SnapshotAnchor::Threaded,
     ] {
         for ordinal in 0..=u16::MAX {
             let origin = SnapshotOrigin::at(anchor, ordinal);
-            if !(start..=end).contains(&ordinal) {
-                assert_eq!(origin, Err(SnapshotMigrationError::UnknownWriter));
-                continue;
-            }
-            let origin = origin.unwrap();
-            let version = if ordinal < first_v12 {
-                SnapshotVersion::V11
-            } else {
-                SnapshotVersion::V12
+            let version = match (anchor, ordinal) {
+                (SnapshotAnchor::Stack, 743..=746) => SnapshotVersion::V4,
+                (SnapshotAnchor::Realms, 1316..=1390) => SnapshotVersion::V11,
+                (SnapshotAnchor::Realms, 1391..=1465) | (SnapshotAnchor::Threaded, 1326..=1377) => {
+                    SnapshotVersion::V12
+                }
+                _ => {
+                    assert_eq!(origin, Err(SnapshotMigrationError::UnknownWriter));
+                    continue;
+                }
             };
+            let origin = origin.unwrap();
             let revision = origin.key().unwrap();
             assert_eq!(revision.anchor(), anchor);
             assert_eq!(revision.ordinal(), ordinal);

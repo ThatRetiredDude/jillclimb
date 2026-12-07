@@ -87,9 +87,9 @@ impl Checkpoint {
         let key = origin.key().ok_or(MigrationError::UnknownWriter)?;
         match key.anchor() {
             SnapshotAnchor::Original => {}
-            // TODO(anp) Admit each later writer only once all section readers
+            // TODO(anp) Admit additional writers only once all section readers
             // use its qualified history and check the corresponding layouts.
-            SnapshotAnchor::Realms | SnapshotAnchor::Threaded => {
+            SnapshotAnchor::Realms | SnapshotAnchor::Threaded | SnapshotAnchor::Stack => {
                 return Err(MigrationError::Incompatible {
                     section: Section::Realm,
                     from: key.version(),
