@@ -532,8 +532,29 @@ impl<H: EnvironmentHost> Environments<H> {
         if !matches!(scope.kind, ScopeKind::Lexical) {
             return Err(Fault::InvalidState);
         }
-        let mut count = 1usize;
         let mut next = scope.head;
+        let count = self.iteration_size(host, budget, next)?;
+        pin!(self.reserve(host, budget, count)).await?;
+        let saved = self.len;
+        let sibling = self.nest_checked(host, budget, outer)?;
+        let mut batch = self.declarations_since(sibling, saved)?;
+        while let Some(id) = next {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let b = *batch.env.binding(id)?;
+            batch.append(b.name, b.kind, b.value)?;
+            next = b.previous;
+        }
+        batch.commit(host, budget)?;
+        Ok(sibling)
+    }
+
+    fn iteration_size(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        mut next: Option<BindingId>,
+    ) -> Result<usize, Fault<H::Error>> {
+        let mut count = 1usize;
         while let Some(id) = next {
             budget.charge(host, Resource::Fuel, 1)?;
             let b = self.binding(id)?;
@@ -543,20 +564,7 @@ impl<H: EnvironmentHost> Environments<H> {
             next = b.previous;
             count = count.checked_add(1).ok_or(Fault::Overflow)?;
         }
-        pin!(self.reserve(host, budget, count)).await?;
-        let saved = self.len;
-        let sibling = self.nest_checked(host, budget, outer)?;
-        let mut batch = self.declarations(sibling)?;
-        batch.saved = saved;
-        next = scope.head;
-        while let Some(id) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let b = *batch.env.binding(id)?;
-            batch.append(b.name, b.kind, b.value)?;
-            next = b.previous;
-        }
-        batch.commit(host, budget)?;
-        Ok(sibling)
+        Ok(count)
     }
 
     pub fn outer(&self, id: EnvironmentId) -> Result<Option<EnvironmentId>, Fault<H::Error>> {
@@ -727,8 +735,28 @@ impl<H: EnvironmentHost> Environments<H> {
         &mut self,
         id: EnvironmentId,
     ) -> Result<Declarations<'_, H>, Fault<H::Error>> {
-        let scope = self.scope(id)?;
-        let private = match scope.kind {
+        self.declarations_since(id, self.len)
+    }
+
+    fn declarations_since(
+        &mut self,
+        id: EnvironmentId,
+        saved: usize,
+    ) -> Result<Declarations<'_, H>, Fault<H::Error>> {
+        // A staged scope belongs to this batch even if its first read fails.
+        let mut batch = Declarations {
+            lexical: Chain {
+                scope: id,
+                head: None,
+            },
+            private: None,
+            variables: None,
+            saved,
+            env: self,
+        };
+        let scope = batch.env.scope(id)?;
+        batch.lexical.head = scope.head;
+        batch.private = match scope.kind {
             ScopeKind::Class(id) => Some(id),
             ScopeKind::With(_) => return Err(Fault::InvalidState),
             ScopeKind::Lexical
@@ -736,16 +764,7 @@ impl<H: EnvironmentHost> Environments<H> {
             | ScopeKind::Function(_)
             | ScopeKind::Module(_) => None,
         };
-        Ok(Declarations {
-            lexical: Chain {
-                scope: id,
-                head: scope.head,
-            },
-            private,
-            variables: None,
-            saved: self.len,
-            env: self,
-        })
+        Ok(batch)
     }
 
     /// Eval always has a fresh lexical scope. Its variables can also

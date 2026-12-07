@@ -83,8 +83,15 @@ struct Buffer {
 
 impl Buffer {
     fn range(&self, write: bool) -> Range<usize> {
-        let shift = match *self.exposed.lock().unwrap() {
+        let mut view = self.exposed.lock().unwrap();
+        let shift = match *view {
             View::Length(len) => return 0..len,
+            View::ResizeAfterWrite(len) => {
+                if write {
+                    *view = View::Length(len);
+                }
+                false
+            }
             View::Original => false,
             View::ShiftRead => !write,
             View::ShiftWrite => write,
@@ -120,6 +127,7 @@ enum View {
     #[default]
     Original,
     Length(usize),
+    ResizeAfterWrite(usize),
     ShiftRead,
     ShiftWrite,
 }
@@ -1297,6 +1305,42 @@ fn loop_scope() {
     assert_eq!(env.get(old), Ok(Some(Value::Null)));
     assert_eq!(env.environment(old.index()), Err(Fault::InvalidState));
     assert_eq!(env.environment(next.index()), Ok(next));
+}
+
+/// Reject a changed view between staging a loop scope and copying its
+/// bindings. A retry reuses the same index and leaves the original cell live.
+#[test]
+fn clone_rolls_back_scope_on_changed_view() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for wrong in [3, 5] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, 4)).unwrap();
+            let first = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+            let old = env
+                .create(&host, &mut budget, first, X, BindingKind::Mutable)
+                .unwrap();
+            env.initialize(&host, &mut budget, old, Value::Null)
+                .unwrap();
+            let index = env.next_index().unwrap();
+            let live = budget.used(Resource::MemoryBytes);
+            *host.exposed.lock().unwrap() = View::ResizeAfterWrite(wrong);
+            assert_eq!(
+                done(env.clone_scope(&host, &mut budget, first)),
+                Err(Fault::Capacity)
+            );
+            *host.exposed.lock().unwrap() = View::Original;
+            assert_eq!(env.environment(index.get()), Err(Fault::InvalidState));
+            assert_eq!(budget.used(Resource::MemoryBytes), live);
+            let sibling = done(env.clone_scope(&host, &mut budget, first)).unwrap();
+            assert_eq!(sibling.index(), index.get());
+            let new = env.own(&host, &mut budget, sibling, X).unwrap().unwrap();
+            assert_ne!(old, new);
+            assert_eq!(env.get(old), Ok(Some(Value::Null)));
+            assert_eq!(env.get(new), Ok(Some(Value::Null)));
+        }
+    }
 }
 
 /// Arrows inherit both this and new.target from the nearest function,
