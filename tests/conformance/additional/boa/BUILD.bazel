@@ -6,9 +6,5 @@ additional_suite(
     src = "test.rs",
     count = 39,
     digest = "fb6b95645f90ef8a84d8fc6adf3c66c1a603fce57f5f884e51d5c8d6a1f1b940",
-    known_failures = [
-        "boa/regexp/escape",
-        "boa/regexp/no_panic_on_parse_fail",
-        "boa/regexp/search",
-    ],
+    known_failures = ["boa/regexp/no_panic_on_parse_fail"],
 )
