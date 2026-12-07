@@ -1,13 +1,14 @@
 //! Realm-independent ECMAScript bytecode and its structural verifier.
 #![no_std]
 
+use core::convert::Infallible;
 use core::future::Future;
 use core::num::NonZeroU32;
 use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_patches::{PendingWrites, Site};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_records::Encoding;
 use jillclimb_sections::Image;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError};
@@ -371,21 +372,19 @@ impl<H: CodeHost> Builder<H> {
         layout: Layout,
         sections: Sections,
     ) -> Result<(Self, Reservation<'a>), Fault<H::Error>> {
-        budget.check(host)?;
-        let image = Image::new(source.len(), layout, sections).ok_or(Fault::Overflow)?;
-        if !image.valid_for(options.goal) {
-            return Err(Fault::Bytecode(BytecodeError::Layout));
-        }
-        budget.charge(host, Resource::BytecodeBytes, image.bytes)?;
-        budget.charge(host, Resource::VerifyWork, image.work)?;
+        let image = match Self::plan(host, budget, source.len(), options.goal, layout, sections) {
+            Ok(image) => image,
+            Err(error) => return Err(error.widen()),
+        };
         let (mut buffer, mut budget) = budget
             .storage(host, image.bytes, || host.bytecode_buffer(image.bytes))
             .await?;
-        let dest = image
-            .view_mut(buffer.as_mut())
-            .ok_or(Fault::Capacity)?
-            .get_mut(..image.source)
-            .ok_or(Fault::Bytecode(BytecodeError::Layout))?;
+        let Some(bytes) = image.view_mut(buffer.as_mut()) else {
+            return Err(Fault::Capacity);
+        };
+        let Some(dest) = bytes.get_mut(..image.source) else {
+            return Err(Fault::Bytecode(BytecodeError::Layout));
+        };
         copy_bytes(host, &mut budget, dest, source.as_bytes())?;
         let builder = Self {
             image,
@@ -401,7 +400,31 @@ impl<H: CodeHost> Builder<H> {
         Ok((builder, budget))
     }
 
-    fn slot(&mut self, range: Range<usize>) -> Result<&mut [u8], Fault<H::Error>> {
+    /// Charge the complete image before requesting storage. These synchronous
+    /// checks cannot return a host payload.
+    fn plan(
+        host: &H,
+        budget: &mut Budget,
+        source: usize,
+        goal: Goal,
+        layout: Layout,
+        sections: Sections,
+    ) -> Result<Image, Fault<Infallible>> {
+        budget.poll(host).map_err(Stop::fault)?;
+        let image = Image::new(source, layout, sections).ok_or(Fault::Overflow)?;
+        if !image.valid_for(goal) {
+            return Err(Fault::Bytecode(BytecodeError::Layout));
+        }
+        budget
+            .spend(host, Resource::BytecodeBytes, image.bytes)
+            .map_err(Stop::fault)?;
+        budget
+            .spend(host, Resource::VerifyWork, image.work)
+            .map_err(Stop::fault)?;
+        Ok(image)
+    }
+
+    fn slot(&mut self, range: Range<usize>) -> Result<&mut [u8], Fault<Infallible>> {
         self.image
             .view_mut(self.buffer.as_mut())
             .ok_or(Fault::Capacity)?
@@ -412,15 +435,21 @@ impl<H: CodeHost> Builder<H> {
     fn store(
         &mut self,
         range: Option<Range<usize>>,
+        index: u32,
         record: impl Encoding,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<u32, Fault<Infallible>> {
         let bytes = self.slot(range.ok_or(Fault::Bytecode(BytecodeError::Layout))?)?;
         record
             .encode(bytes)
-            .ok_or(Fault::Bytecode(BytecodeError::Encoding))
+            .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
+        index.checked_add(1).ok_or(Fault::Overflow)
     }
 
     pub fn unit(&mut self, unit: u16) -> Result<(), Fault<H::Error>> {
+        self.write_unit(unit).map_err(Fault::widen)
+    }
+
+    fn write_unit(&mut self, unit: u16) -> Result<(), Fault<Infallible>> {
         let range = self.image.text(Text {
             start: self.units,
             len: 1,
@@ -453,7 +482,10 @@ impl<H: CodeHost> Builder<H> {
             Resource::CompileWork,
             usize::try_from(capacity).map_err(|_| Fault::Overflow)?,
         )?;
-        let bytes = self.slot(slot)?;
+        let bytes = match self.slot(slot) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(error.widen()),
+        };
         for chunk in bytes.chunks_mut(1024) {
             budget.check(host)?;
             chunk.fill(0);
@@ -469,22 +501,28 @@ impl<H: CodeHost> Builder<H> {
 
     pub fn constant(&mut self, value: Constant) -> Result<ConstantId, Fault<H::Error>> {
         let id = ConstantId(self.constants);
-        self.store(self.image.constant(id), value)?;
-        self.constants = self.constants.checked_add(1).ok_or(Fault::Overflow)?;
+        self.constants = match self.store(self.image.constant(id), id.0, value) {
+            Ok(next) => next,
+            Err(error) => return Err(error.widen()),
+        };
         Ok(id)
     }
 
     pub fn module_entry(&mut self, value: ModuleEntry) -> Result<ModuleEntryId, Fault<H::Error>> {
         let id = ModuleEntryId(self.module_entries);
-        self.store(self.image.module_entry(id), value)?;
-        self.module_entries = self.module_entries.checked_add(1).ok_or(Fault::Overflow)?;
+        self.module_entries = match self.store(self.image.module_entry(id), id.0, value) {
+            Ok(next) => next,
+            Err(error) => return Err(error.widen()),
+        };
         Ok(id)
     }
 
     pub fn function(&mut self, value: Function) -> Result<FunctionId, Fault<H::Error>> {
         let id = FunctionId(self.functions);
-        self.store(self.image.function(id), value)?;
-        self.functions = self.functions.checked_add(1).ok_or(Fault::Overflow)?;
+        self.functions = match self.store(self.image.function(id), id.0, value) {
+            Ok(next) => next,
+            Err(error) => return Err(error.widen()),
+        };
         Ok(id)
     }
 
@@ -494,8 +532,11 @@ impl<H: CodeHost> Builder<H> {
 
     pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::Error>> {
         let target = self.current();
-        self.store(self.image.instruction(target), instruction)?;
-        self.instructions = self.instructions.checked_add(1).ok_or(Fault::Overflow)?;
+        self.instructions = match self.store(self.image.instruction(target), target.0, instruction)
+        {
+            Ok(next) => next,
+            Err(error) => return Err(error.widen()),
+        };
         Ok(target)
     }
 
@@ -557,7 +598,10 @@ impl<H: CodeHost> PendingWrites for Builder<H> {
             return Err(stale());
         }
         let range = self.image.instruction(site.target()).ok_or_else(stale)?;
-        let bytes = self.slot(range)?;
+        let bytes = match self.slot(range) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(error.widen()),
+        };
         // Compare and overwrite within one checked mutable view. This also
         // detects changed opcodes, operands and padding without decoding.
         let mut expected = [0; jillclimb_records::INSTRUCTION_BYTES];
