@@ -1246,20 +1246,17 @@ fn migrated_declarations_use_the_receiving_global() {
                 (&property, property_error),
             ] {
                 let realm = Realm::new(&Local, &policy);
-                run(realm.execute(setup)).unwrap();
-                let result = run(realm.execute(program));
+                execute(&realm, setup).unwrap();
+                let result = execute(&realm, program);
                 if let Some(kind) = expected {
                     let Err(ExecutionError::Exception(value)) = result else {
                         panic!("expected global declaration rejection");
                     };
                     assert_eq!(realm.error_kind(value).unwrap(), Some(kind));
-                    assert_eq!(
-                        run(realm.execute(&unchanged)).unwrap(),
-                        Value::Boolean(true)
-                    );
+                    assert_eq!(execute(&realm, &unchanged).unwrap(), Value::Boolean(true));
                 } else {
                     assert_eq!(result.unwrap(), Value::Boolean(true));
-                    assert_eq!(run(realm.execute(&assigned)).unwrap(), Value::Boolean(true));
+                    assert_eq!(execute(&realm, &assigned).unwrap(), Value::Boolean(true));
                 }
             }
         }
