@@ -504,6 +504,7 @@ fn selected_wait_preserves_the_import_fifo() {
         Load,
         Result,
         Rejections,
+        Ready,
     }
     let modules = [run(pin!(compile(
         &Local,
@@ -540,6 +541,7 @@ fn selected_wait_preserves_the_import_fifo() {
             Some(Cancel::Load),
             Some(Cancel::Result),
             Some(Cancel::Rejections),
+            Some(Cancel::Ready),
         ] {
             let host = Probe::new(&block, &block).with_imports();
             let mut owner = Realm::new(&host, &policy);
@@ -550,9 +552,11 @@ fn selected_wait_preserves_the_import_fifo() {
                 panic!("expected a pending wait");
             };
             assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
+            assert!(owner.has_ready_job().unwrap());
             assert!(owner.pending_module(|_| ()).unwrap().is_none());
             assert!(next_job(&owner));
             assert_eq!(eval(&owner, "trace"), Value::Number(1.0));
+            assert!(owner.has_ready_job().unwrap());
             assert_eq!(owner.pending_module(|_| ()).unwrap(), Some(()));
             assert!(matches!(
                 run(pin!(owner.run_next_job())),
@@ -572,6 +576,7 @@ fn selected_wait_preserves_the_import_fifo() {
                     }
                     Cancel::Result => owner.promise_result(wait).unwrap_err(),
                     Cancel::Rejections => owner.unhandled_rejections().unwrap_err(),
+                    Cancel::Ready => owner.has_ready_job().unwrap_err(),
                 };
                 assert!(matches!(error, ExecutionError::Fault(Fault::Cancelled)));
                 assert_eq!(loader.requests.load(Ordering::Relaxed), 0);
@@ -591,8 +596,12 @@ fn selected_wait_preserves_the_import_fifo() {
             assert!(run(pin!(owner.run_next_module_job(&modules, &loader))).unwrap());
             assert_eq!(loader.requests.load(Ordering::Relaxed), 1);
             for _ in 0..16 {
+                // Only an empty FIFO permits delivery of the selected wake.
+                let queued = owner.has_ready_job().unwrap();
                 assert!(next_job(&owner));
-                if owner.promise_result(wait).unwrap().is_some() {
+                let woke = owner.promise_result(wait).unwrap().is_some();
+                assert_eq!(woke, !queued);
+                if woke {
                     break;
                 }
             }
@@ -601,7 +610,9 @@ fn selected_wait_preserves_the_import_fifo() {
                 Some(Value::String(_))
             ));
             assert_eq!(eval(&owner, "trace"), Value::Number(12.0));
+            assert!(owner.has_ready_job().unwrap());
             jobs(&owner, 1);
+            assert!(!owner.has_ready_job().unwrap());
             assert_eq!(eval(&owner, "trace"), Value::Number(123.0));
             assert!(!owner.has_unhandled_rejection().unwrap());
         }
