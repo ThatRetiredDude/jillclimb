@@ -778,3 +778,120 @@ fn partial_guest_writes() {
         assert_eq!(v.buffers.get(backing).unwrap().1[..4], [3, 7, 4, 4]);
     });
 }
+
+/// Inert iteration uses the element values, including when changing
+/// width. An empty iterator has no content to convert.
+#[test]
+fn typed_factory_values() {
+    use TypedArrayMethod as T;
+    realm(|mut v, _| {
+        let to = Value::Object(v.heap.intrinsic(Intrinsic::Uint8Array).unwrap());
+        let values = array(&mut v, &[Value::Number(-1.0), Value::Number(257.0)]);
+        let source = returned(concrete(&mut v, T::Int16Array, &[values]));
+        let dest = returned(typed(&mut v, T::From, to, &[source]));
+        for (k, expected) in [(0.0, 255.0), (1.0, 1.0)] {
+            assert_eq!(
+                returned(typed(&mut v, T::At, dest, &[Value::Number(k)])),
+                Value::Number(expected)
+            );
+        }
+        let empty = returned(concrete(&mut v, T::BigInt64Array, &[]));
+        let dest = returned(typed(&mut v, T::From, to, &[empty]));
+        assert_eq!(
+            returned(typed(&mut v, T::Length, dest, &[])),
+            Value::Number(0.0)
+        );
+        let big = returned(concrete(&mut v, T::BigInt64Array, &[Value::Number(1.0)]));
+        let before = v.budget.used(Resource::MemoryBytes);
+        assert_eq!(
+            typed(&mut v, T::From, to, &[big]),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert_eq!(v.budget.used(Resource::MemoryBytes), before);
+    });
+}
+
+/// A direct caller has no guest stack. Distinguish definite type
+/// errors from requests that need a mapper, constructor or iterator
+/// callback, without reserving a destination in either case.
+#[test]
+fn inert_factory_refusals() {
+    use intrinsic::WellKnownSymbol;
+    use policy::Fault;
+    use property::Change;
+
+    realm(|mut v, _| {
+        let to = Value::Object(v.heap.intrinsic(Intrinsic::Uint8Array).unwrap());
+        let other = v.heap.intrinsic(Intrinsic::Array).unwrap();
+        let source = array(&mut v, &[Value::Number(1.0)]);
+        let from = |v: &mut Views<'_, Local>, receiver, args: &[Value]| {
+            let before = v.budget.used(Resource::MemoryBytes);
+            let result = ready(call(
+                v.host,
+                v.budget,
+                v.heap,
+                v.buffers,
+                v.integers,
+                Builtin::TypedArray(TypedArrayMethod::From),
+                Call {
+                    receiver,
+                    args,
+                    new_target: None,
+                },
+            ));
+            assert_eq!(v.budget.used(Resource::MemoryBytes), before);
+            result
+        };
+        let type_error = Ok(BuiltinStep::Error(ErrorKind::Type));
+        let unsupported = Err(Fault::Unsupported);
+        for receiver in [Value::Null, source] {
+            assert_eq!(from(&mut v, receiver, &[source]), type_error);
+        }
+        assert_eq!(from(&mut v, to, &[Value::Undefined]), type_error);
+        assert_eq!(from(&mut v, to, &[Value::Number(5.0)]), unsupported);
+        assert_eq!(from(&mut v, Value::Object(other), &[source]), unsupported);
+        assert_eq!(
+            from(&mut v, to, &[source, Value::Object(other)]),
+            unsupported
+        );
+
+        let define = |v: &mut Views<'_, Local>, owner, key, desc| {
+            assert!(v.heap.define(&Local, v.budget, owner, key, desc).unwrap());
+        };
+        let iter = v.heap.intrinsic(Intrinsic::ArrayIteratorPrototype).unwrap();
+        let name = b"next".map(u16::from);
+        let next = PropertyKey::String(v.heap.find(&Local, v.budget, &name).unwrap().unwrap());
+        let saved = v.inputs().property(iter, &name).unwrap();
+        for (method, expected) in [(source, &type_error), (Value::Object(other), &unsupported)] {
+            define(&mut v, iter, next, Partial::value(method));
+            assert_eq!(&from(&mut v, to, &[source]), expected);
+        }
+        define(&mut v, iter, next, Partial::value(saved));
+
+        let array = v.heap.intrinsic(Intrinsic::ArrayPrototype).unwrap();
+        let typed = v.heap.intrinsic(Intrinsic::TypedArrayPrototype).unwrap();
+        let key = PropertyKey::Symbol(v.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+        let typed_values = v
+            .inputs()
+            .property(typed, &b"values".map(u16::from))
+            .unwrap();
+        // The typed values method is callable but requires a branded view.
+        for method in [Value::Number(1.0), source, typed_values] {
+            define(&mut v, array, key, Partial::value(method));
+            assert_eq!(from(&mut v, to, &[source]), type_error);
+        }
+        for descriptor in [
+            Partial::value(Value::Object(other)),
+            Partial {
+                change: Change::Accessor {
+                    get: Some(Some(other)),
+                    set: None,
+                },
+                ..Partial::default()
+            },
+        ] {
+            define(&mut v, array, key, descriptor);
+            assert_eq!(from(&mut v, to, &[source]), unsupported);
+        }
+    });
+}

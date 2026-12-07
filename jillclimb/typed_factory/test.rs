@@ -78,6 +78,89 @@ fn typed_source_slots() {
     );
 }
 
+/// Typed construction checks the content types even at length zero.
+/// Static from converts each value after mapping, so empty and mapped
+/// sources may cross the Number/BigInt boundary.
+#[test]
+fn content_type_at_conversion() {
+    check(
+        "function typeError(f) {
+            try { f(); return false } catch (e) { return e instanceof TypeError }
+        }
+        let empty = new BigInt64Array(0), source = BigInt64Array.of(-2n);
+        typeError(() => new Uint8Array(empty)) &&
+        Uint8Array.from(empty).length === 0 &&
+        BigInt64Array.from(new Uint8Array(0)).length === 0 &&
+        typeError(() => Uint8Array.from(source)) &&
+        Uint8Array.from(source, Number)[0] === 254 &&
+        BigInt64Array.from(Uint8Array.of(254), BigInt)[0] === 254n",
+    );
+}
+
+/// Static from captures the iterator's next method once and reads live
+/// elements. Typed construction bypasses that method and clones first.
+#[test]
+fn replaced_iterator_next() {
+    check(
+        "let a = Uint8Array.of(3, 5), p = Object.getPrototypeOf(a.values());
+        let next = p.next, count = 0;
+        p.next = function() {
+            if (++count === 1) {
+                p.next = null;
+                a[1] = 9;
+            }
+            return next.call(this);
+        };
+        let copy = new Int16Array(a), collected = Int16Array.from(a);
+        p.next = next;
+        count === 3 && copy[0] === 3 && copy[1] === 5 &&
+        collected.length === 2 && collected[0] === 3 && collected[1] === 9",
+    );
+}
+
+/// The factory allocates after the length getter and before the first
+/// indexed getter. Only the getter's throw can reach the guest catch.
+#[test]
+fn factory_limit_precedes_indexed_read() {
+    let source = "(size => {
+        let input = {get length() { return size }, get 0() { throw input }};
+        try { Uint8Array.from(input); return false }
+        catch (e) { return e === input }
+    })";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    let bytes = 2_u32 * 1024 * 1024;
+    let probe = |policy: &Policy| {
+        let realm = Realm::new(&Local, policy);
+        let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            run(realm.call(f, Value::Undefined, &[Value::Number(1.0)])).unwrap(),
+            Value::Boolean(true)
+        );
+        run(realm.call(f, Value::Undefined, &[Value::Number(f64::from(bytes))]))
+    };
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        assert_eq!(probe(&policy).unwrap(), Value::Boolean(true));
+        policy.set(
+            Resource::MemoryBytes,
+            Limit::Finite(usize::try_from(bytes).unwrap()),
+        );
+        assert!(matches!(
+            probe(&policy),
+            Err(ExecutionError::Fault(Fault::Exhausted(
+                Resource::MemoryBytes
+            )))
+        ));
+    }
+}
+
 /// All iterator steps finish before conversion starts. A value coercion
 /// must not close an already exhausted iterator.
 #[test]
