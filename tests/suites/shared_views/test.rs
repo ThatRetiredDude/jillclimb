@@ -452,6 +452,22 @@ fn growing_during_reservation() {
             "var r=dst.setFromHex('11223344556677'); r.read===8 && r.written===4",
             "11223344",
         ),
+        // Both sorts collect values before the comparator pauses. The
+        // nested reverse sees the peer's write. Sorting in place must
+        // preserve the new suffix beyond the original length.
+        (
+            "var reverse, copy;
+             var same = src.sort((x, y) => {
+                 if (!copy) copy = src.toSorted((i, j) => {
+                     if (!reverse) reverse = src.toReversed();
+                     return i - j;
+                 });
+                 return y - x;
+             });
+             reverse.toHex() === '040327' && copy.toHex() === '020304'
+                 && same === src && same.toHex() === '0403022a2b000000'",
+            "01040302",
+        ),
     ] {
         let transfer = script(operation);
         blocks(|first, second, policy| {
