@@ -46,8 +46,8 @@ impl Resume {
                 let (JointKind::Zip(mode) | JointKind::Keyed(mode)) = joint.kind else {
                     return Err(Fault::InvalidState);
                 };
-                if registers.len() != size(joint.count)? || !matches!(result, Ok(Value::Undefined))
-                {
+                Row::check_window(joint.count, registers)?;
+                if !matches!(result, Ok(Value::Undefined)) {
                     return Err(Fault::InvalidState);
                 }
                 helper.enter(host, budget, heap, false)?;
@@ -166,6 +166,11 @@ impl Helper {
         if joint.state != GeneratorState::Executing {
             return Err(Fault::InvalidState);
         }
+        // A guest call ends the borrow of the prepared row. Check the
+        // entire new window before writing a value or closing any input.
+        if matches!(phase, Phase::Zip(_)) {
+            Row::check_window(joint.count, registers)?;
+        }
         loop {
             budget.charge(host, Resource::Fuel, 1)?;
             let progress = if let Some(progress) = pending.take() {
@@ -184,10 +189,10 @@ impl Helper {
                             heap,
                             Value::Object(item.object),
                             Value::Object(method),
-                        )?
+                        )
                     }
                     Phase::Concat(active) => {
-                        Record::captured(active.iterator, active.next).step(host, budget, heap)?
+                        Record::captured(active.iterator, active.next).step(host, budget, heap)
                     }
                     Phase::Zip(row) => {
                         if row.index == joint.count {
@@ -203,12 +208,12 @@ impl Helper {
                         }
                         let record = Record::captured(item.object, item.method);
                         if matches!(row.mode, RowMode::StrictEnd) {
-                            record.step_result(host, budget, heap)?
+                            record.step_result(host, budget, heap)
                         } else {
-                            record.step(host, budget, heap)?
+                            record.step(host, budget, heap)
                         }
                     }
-                }
+                }?
             };
             match progress {
                 Progress::Step(CallStep::Complete(error)) => {
@@ -317,9 +322,7 @@ impl Helper {
             }
             Flow::Row => {
                 joint.state = GeneratorState::SuspendedYield;
-                if registers.len() != size(joint.count)? {
-                    return Err(Fault::InvalidState);
-                }
+                Row::check_window(joint.count, registers)?;
                 if matches!(joint.kind, JointKind::Keyed(_)) {
                     (registers.len().checked_add(1).ok_or(Fault::Overflow)?, 0)
                 } else {
@@ -385,6 +388,13 @@ impl Row {
                 ZipMode::Longest => RowMode::Longest { yielded: false },
             },
         }
+    }
+
+    fn check_window<E>(count: u32, registers: &[Value]) -> Result<(), Fault<E>> {
+        if registers.len() != size(count)? {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
     }
 
     const fn finish(self) -> Flow {

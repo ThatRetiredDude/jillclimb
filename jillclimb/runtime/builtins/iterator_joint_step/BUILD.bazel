@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "iterator_joint_step",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/iterator_joint:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/builtins/array_like",
         "//jillclimb/runtime/builtins/iterator_close",

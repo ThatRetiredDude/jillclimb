@@ -2,10 +2,14 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use jillclimb_call::{BuiltinStep, Call, CallStep, WorkStep};
+use jillclimb_heap::{GeneratorState, Heap, JointItem, JointKind, ObjectKind, ZipMode};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    Budget, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
 };
+use jillclimb_intrinsic::{Builtin, FunctionMethod, Intrinsic, IteratorMethod, WellKnownSymbol};
+use jillclimb_iterator_joint_step::Resume;
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 fn check(source: &str) {
@@ -696,6 +700,120 @@ fn nested_traps() {
         try {run(64)===70} catch(e){false}
     "#,
     );
+}
+
+/// Each resumed row needs the entire prepared register window. Invalid
+/// views must neither write a prefix nor request another guest call.
+#[test]
+fn changed_registers_do_not_consume_a_row() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 5;
+        run(heap.reserve(&Local, &mut budget, slots, 0)).unwrap();
+        heap.initialize_roots(&Local, &mut budget).unwrap();
+        let object = heap
+            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::IteratorHelperPrototype, object)
+            .unwrap();
+        let next = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call));
+        let method = heap.create_object(&Local, &mut budget, next, None).unwrap();
+        let item = JointItem {
+            object,
+            method: Some(method),
+            key: None,
+            padding: Value::Undefined,
+            done: false,
+        };
+        let id = heap
+            .create_joint_iterator(
+                &Local,
+                &mut budget,
+                JointKind::Zip(ZipMode::Shortest),
+                2,
+                |_| Ok(item),
+            )
+            .unwrap();
+        let call = Call {
+            receiver: Value::Object(id),
+            new_target: None,
+            args: &[],
+        };
+        let work = run(jillclimb_iterator_joint_step::begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            IteratorMethod::HelperNext,
+            call,
+        ))
+        .unwrap();
+        let WorkStep::Prepare {
+            slots: 2,
+            resume: prepare,
+        } = work
+        else {
+            panic!("{work:?}")
+        };
+        let mut respond =
+            |pending: Resume, heap: &mut Heap<Local>, window: &mut [Value], result| {
+                run(pending.resume(&Local, &mut budget, heap, window, result))
+            };
+        let mut registers = [Value::Null; 3];
+        for wrong in [Ok(Value::Null), Err(Value::Undefined)] {
+            let r = respond(prepare, &mut heap, &mut registers[..2], wrong);
+            assert!(matches!(r, Err(Fault::InvalidState)), "{r:?}");
+            assert_eq!(registers, [Value::Null; 3]);
+        }
+        let mut resume = prepare;
+        for (state, result) in [
+            (GeneratorState::SuspendedStart, Ok(Value::Undefined)),
+            (GeneratorState::Executing, Ok(Value::Object(object))),
+            (GeneratorState::Executing, Err(Value::Number(3.0))),
+        ] {
+            let saved = registers;
+            for len in [0, 1, 3] {
+                let r = respond(resume, &mut heap, &mut registers[..len], result);
+                assert!(matches!(r, Err(Fault::InvalidState)), "{r:?}");
+                assert_eq!(registers, saved);
+                assert!(
+                    matches!(heap.kind(id), Ok(ObjectKind::JointIterator(j)) if j.state == state)
+                );
+                assert!(!heap.joint_item(id, 1).unwrap().done);
+            }
+            let step = respond(resume, &mut heap, &mut registers[..2], result).unwrap();
+            if result.is_err() {
+                assert!(matches!(
+                    step,
+                    WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(Value::Number(3.0))))
+                ));
+            } else {
+                let WorkStep::Run(CallStep::Call {
+                    callee,
+                    receiver,
+                    resume: next,
+                    ..
+                }) = step
+                else {
+                    panic!("{step:?}")
+                };
+                assert_eq!(callee, method);
+                assert_eq!(receiver, Value::Object(object));
+                resume = next;
+            }
+        }
+        assert_eq!(registers, [Value::Undefined, Value::Null, Value::Null]);
+        assert!(heap.joint_item(id, 1).unwrap().done);
+        assert!(
+            matches!(heap.kind(id), Ok(ObjectKind::JointIterator(j)) if j.state == GeneratorState::Completed)
+        );
+        for stale in [prepare, resume] {
+            assert!(matches!(
+                respond(stale, &mut heap, &mut registers[..2], Ok(Value::Undefined)),
+                Err(Fault::InvalidState)
+            ));
+        }
+    }
 }
 
 fn exercise_frames(source: &'static str) {
