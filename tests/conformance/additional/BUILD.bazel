@@ -19,6 +19,7 @@ _PROFILES = [
     "fast_float",
     "testfloat",
     "cldr",
+    "icu4c",
     "icu4x",
     "formatjs",
     "instant_addition",
