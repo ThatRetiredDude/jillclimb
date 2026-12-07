@@ -178,7 +178,10 @@ fn busy(realm: &Realm<'_, Agent>, script: &Program<Vec<u8>>) {
 /// guest exceptions commit effects. Drop or cancellation retires dirty state.
 #[test]
 fn transfer_suspended_extension() {
-    let script = program(SCRIPT, Goal::Script);
+    check_transfer(&program(SCRIPT, Goal::Script));
+}
+
+fn check_transfer(script: &Program<Vec<u8>>) {
     let read = program("count", Goal::Script);
     let other = program("var count = 97; count", Goal::Script);
     for policy in [Policy::default(), Policy::permissive()] {
@@ -191,7 +194,7 @@ fn transfer_suspended_extension() {
             let sibling = Realm::new(&host, &policy);
             install(&realm);
             {
-                let mut execution = pin!(realm.execute(&script));
+                let mut execution = pin!(realm.execute(script));
                 start(execution.as_mut());
                 assert_eq!(host.started.load(SeqCst), 1);
                 assert_eq!(host.finished.load(SeqCst), 0);
@@ -324,12 +327,15 @@ fn transfer_during_iterator_close() {
 /// produces a fuel fault after the extension resumes in either preset.
 #[test]
 fn transfer_preserves_fuel() {
-    let script = program(SCRIPT, Goal::Script);
+    check_fuel(&program(SCRIPT, Goal::Script));
+}
+
+fn check_fuel(script: &Program<Vec<u8>>) {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Agent::default();
         let realm = Realm::new(&host, &policy);
         install(&realm);
-        let mut reference = pin!(realm.execute(&script));
+        let mut reference = pin!(realm.execute(script));
         start(reference.as_mut());
         assert_eq!(run(reference).unwrap(), Value::Number(42.0));
         let saved = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
@@ -340,9 +346,9 @@ fn transfer_preserves_fuel() {
             let host = Agent::default();
             let realm = Realm::new(&host, &limited);
             install(&realm);
-            let mut execution = pin!(realm.execute(&script));
+            let mut execution = pin!(realm.execute(script));
             start(execution.as_mut());
-            busy(&realm, &script);
+            busy(&realm, script);
             let result = run(execution);
             assert_eq!(host.finished.load(SeqCst), 1);
             if allowance == fuel {
@@ -354,6 +360,79 @@ fn transfer_preserves_fuel() {
                 ));
             }
         }
+    }
+}
+
+/// While an outer next getter is suspended, a nested consumer must retain
+/// its own receiver, cached next and close order across thread transfers.
+#[test]
+fn transfer_nested_iterator() {
+    let source = r"
+        var count = 19;
+        let log = '', stepped = false;
+        function mark(event) {
+            log += event;
+            if (event === 'PAUSE' && pause(23) !== 23) throw 1;
+        }
+        const inner = {
+            get [Symbol.iterator]() {
+                mark('i');
+                return function() { if (this !== inner) throw 2; mark('I'); return this };
+            },
+            get next() {
+                mark('n');
+                return function() {
+                    if (this !== inner || stepped) throw 3;
+                    stepped = true;
+                    mark('N');
+                    return { value: 23 };
+                };
+            },
+            get return() {
+                mark('r');
+                return function() { if (this !== inner) throw 4; mark('R'); return {} };
+            }
+        };
+        const outer = {
+            get next() {
+                mark('o');
+                const wrapped = Iterator.from(inner);
+                delete inner.next;
+                if (!wrapped.some(v => { mark('p'); return v === 23 })) throw 5;
+                return function() {
+                    if (this !== outer) throw 6;
+                    mark('O');
+                    return { done: true, get value() { throw 7 } };
+                };
+            },
+            get return() { log += 'unexpected'; throw 8 }
+        };
+        try {
+            if (Iterator.prototype.some.call(outer, () => true)) throw 9;
+            if (log !== 'oiInNprRO') throw 10;
+            count += 23;
+        } catch (error) {
+            count = log === 'THROWN' ? -11 : -12;
+            throw error;
+        }
+        count
+    ";
+    for (phase, thrown) in [
+        ("o", "o"),
+        ("i", "oi"),
+        ("I", "oiI"),
+        ("n", "oiIn"),
+        ("N", "oiInN"),
+        // A predicate throw still looks up and calls the inner return.
+        ("p", "oiInNprR"),
+        ("r", "oiInNpr"),
+        ("R", "oiInNprR"),
+        ("O", "oiInNprRO"),
+    ] {
+        let source = source.replace("PAUSE", phase).replace("THROWN", thrown);
+        let script = program(&source, Goal::Script);
+        check_transfer(&script);
+        check_fuel(&script);
     }
 }
 
