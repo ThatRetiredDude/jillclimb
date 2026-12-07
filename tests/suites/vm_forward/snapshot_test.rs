@@ -5,7 +5,7 @@
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotReader, SnapshotWriter, Value, compile,
+    SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -133,7 +133,7 @@ fn bound_integers() {
                     &checkpoint,
                     &mut bad.input()
                 )),
-                Err(SnapshotError::Invalid)
+                Err(SnapshotError::Record(SnapshotRecordError::Reference))
             ));
         }
     }

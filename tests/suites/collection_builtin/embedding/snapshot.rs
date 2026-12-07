@@ -7,7 +7,7 @@ use std::convert::Infallible;
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotReader, SnapshotWriter, Value, compile,
+    SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -140,10 +140,15 @@ fn reject_invalid_links() {
         assert!(matches!(original, U32(_)));
         stream.atoms[field] = U32(replacement);
         stream.cursor = 0;
-        assert!(matches!(
-            run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)),
-            Err(SnapshotError::Invalid)
-        ));
+        let result = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream));
+        if prefix[0] == U8(37) {
+            assert!(matches!(result, Err(SnapshotError::Invalid)));
+        } else {
+            assert!(matches!(
+                result,
+                Err(SnapshotError::Record(SnapshotRecordError::Reference))
+            ));
+        }
         stream.atoms[field] = original;
     };
     mutate(&[U8(36)], 1);
@@ -264,10 +269,16 @@ fn reject_corrupt_weak_captures() {
         assert!(matches!(saved, U32(_)));
         stream.atoms[index] = U32(value);
         stream.cursor = 0;
-        assert!(matches!(
-            run(Realm::restore(&Local, &policy, &cp, &mut stream)),
-            Err(SnapshotError::Invalid)
-        ));
+        let result = run(Realm::restore(&Local, &policy, &cp, &mut stream));
+        if value == u32::MAX {
+            // The held integer must still name a live magnitude.
+            assert!(matches!(
+                result,
+                Err(SnapshotError::Record(SnapshotRecordError::Reference))
+            ));
+        } else {
+            assert!(matches!(result, Err(SnapshotError::Invalid)));
+        }
         stream.atoms[index] = saved;
     };
     mutate(&[U8(53), U8(6), U32(object)], 2, wrapper);

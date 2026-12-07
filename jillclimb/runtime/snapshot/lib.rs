@@ -550,7 +550,7 @@ impl<E, C> SnapshotError<E, C> {
         if valid.map_err(Self::link)? {
             Ok(())
         } else {
-            Err(Self::Invalid)
+            Err(SnapshotRecordError::Reference.into())
         }
     }
 
@@ -558,7 +558,7 @@ impl<E, C> SnapshotError<E, C> {
     /// failures while checking those links retain their original types.
     pub fn link(fault: Fault<E>) -> Self {
         match fault {
-            Fault::InvalidState => Self::Invalid,
+            Fault::InvalidState => SnapshotRecordError::Reference.into(),
             Fault::Host(_)
             | Fault::Bytecode(_)
             | Fault::SharedBinding(_)
@@ -634,6 +634,7 @@ pub enum SnapshotRecordError {
     Size,
     Usage(Resource),
     RealmFlag,
+    Reference,
 }
 
 impl fmt::Display for SnapshotRecordError {
@@ -648,6 +649,7 @@ impl fmt::Display for SnapshotRecordError {
                 "snapshot usage disagrees with checkpoint for {resource:?}"
             ),
             Self::RealmFlag => f.write_str("snapshot realm flag disagrees with global tables"),
+            Self::Reference => f.write_str("invalid snapshot reference"),
         }
     }
 }

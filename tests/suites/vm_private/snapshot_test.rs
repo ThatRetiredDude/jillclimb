@@ -89,6 +89,11 @@ fn invalid_links() {
                 error,
                 SnapshotError::Record(SnapshotRecordError::FieldType)
             ));
+        } else if (index == field + 2 && replacement != Atom::U32(0)) || index == decl + 2 {
+            assert!(
+                matches!(error, SnapshotError::Record(SnapshotRecordError::Reference)),
+                "record atom {index} got {error:?}"
+            );
         } else {
             assert!(
                 matches!(error, SnapshotError::Invalid),
@@ -290,7 +295,7 @@ fn wrong_method_roles() {
                     &checkpoint,
                     &mut bad.input()
                 )),
-                Err(SnapshotError::Invalid)
+                Err(SnapshotError::Record(SnapshotRecordError::Reference))
             ));
         }
         let copy = run(Realm::restore(

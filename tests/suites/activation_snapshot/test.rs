@@ -2,12 +2,13 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::collections::TryReserveError;
 use std::convert::Infallible;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotReader, SnapshotWriter, Value, compile,
+    SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -36,16 +37,14 @@ impl Stream {
         policy: &Policy,
         checkpoint: &jillclimb_interpreter::Checkpoint,
         edits: &[(usize, Atom)],
+        expected: &SnapshotError<TryReserveError, Infallible>,
     ) {
         let mut bad = self.clone();
         for &(at, atom) in edits {
             bad.atoms[at] = atom;
         }
         let error = run(Realm::restore(&Local, policy, checkpoint, &mut bad)).err();
-        assert!(
-            matches!(error, Some(SnapshotError::Invalid)),
-            "{edits:?}: {error:?}"
-        );
+        assert_eq!(error.as_ref(), Some(expected), "{edits:?}");
     }
 
     fn frame(&self, value: Value) -> usize {
@@ -869,12 +868,6 @@ fn malformed_arguments() {
             panic!("expected two mappings")
         };
 
-        let reject = |mut bad: Stream| {
-            assert!(matches!(
-                run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
-                Err(SnapshotError::Invalid)
-            ))
-        };
         for (at, field) in [
             (deleted, Atom::U8(11)),            // absent descriptor
             (a + 1, stream.atoms[b + 1]),       // forward link
@@ -887,11 +880,26 @@ fn malformed_arguments() {
         ] {
             let mut bad = stream.clone();
             bad.atoms[at] = field;
-            reject(bad);
+            let result = run(Realm::restore(&Local, &policy, &checkpoint, &mut bad));
+            if at == y {
+                assert!(matches!(
+                    result,
+                    Err(SnapshotError::Record(SnapshotRecordError::Reference))
+                ));
+            } else {
+                assert!(
+                    matches!(result, Err(SnapshotError::Invalid)),
+                    "field {at} got {:?}",
+                    result.err()
+                );
+            }
         }
         let mut swapped = stream.clone();
         swapped.atoms.swap(x, y);
-        reject(swapped);
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &checkpoint, &mut swapped)),
+            Err(SnapshotError::Invalid)
+        ));
 
         let restored = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
         assert_eq!(
@@ -1087,20 +1095,28 @@ fn await_handlers_are_private_and_paired() {
             };
             let owner = stream.atoms[first + 1];
             let peer = stream.atoms[first + 3];
-            let reject = |edits: &[(usize, Atom)]| stream.reject(&policy, &checkpoint, edits);
+            let reference = SnapshotError::Record(SnapshotRecordError::Reference);
+            let reject =
+                |edits: &[(usize, Atom)]| stream.reject(&policy, &checkpoint, edits, &reference);
             reject(&[(first + 1, peer), (first + 3, owner)]);
             reject(&[(second + 3, peer)]);
             reject(&[(second + 1, owner), (second + 3, peer)]);
             reject(&[(first + 1, function), (first + 3, function)]);
+            let guest_handler = stream.unique(&[U8(1), function, U8(0), U8(1)]) + 1;
             for target in [
                 stream.unique(&[U8(13), function, U32(0)]) + 1,
                 stream.unique(&[U8(82), U8(1), U8(1), function]) + 3,
                 stream.unique(&[U8(53), U8(6), function]) + 2,
                 stream.unique(&[U8(54), function]) + 1,
-                stream.unique(&[U8(1), function, U8(0), U8(1)]) + 1,
+                guest_handler,
             ] {
                 for hidden in [owner, peer] {
-                    reject(&[(target, hidden)]);
+                    let expected = if target == guest_handler {
+                        &reference
+                    } else {
+                        &SnapshotError::Invalid
+                    };
+                    stream.reject(&policy, &checkpoint, &[(target, hidden)], expected);
                 }
             }
             let resumed = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
@@ -1157,7 +1173,9 @@ fn queued_results_have_one_owner() {
         let [a, c, b] = requests.as_slice() else {
             panic!("unexpected requests {requests:?}")
         };
-        let reject = |edits: &[(usize, Atom)]| stream.reject(&policy, &checkpoint, edits);
+        let reference = SnapshotError::Record(SnapshotRecordError::Reference);
+        let reject =
+            |edits: &[(usize, Atom)]| stream.reject(&policy, &checkpoint, edits, &reference);
         reject(&[(a + 2, results[0])]);
         reject(&[(a + 1, U8(8)), (a + 2, U32(u32::MAX))]);
         reject(&[(b + 3, stream.atoms[a + 3]), (b + 4, stream.atoms[a + 4])]);

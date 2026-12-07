@@ -400,6 +400,21 @@ fn restored_jobs_and_budgets_match_uninterrupted() {
     );
 }
 
+#[track_caller]
+fn assert_invalid<T>(result: Result<T, SnapshotError<io::Error, Infallible>>, reference: bool) {
+    let Err(error) = result else {
+        panic!("invalid job record accepted");
+    };
+    if reference {
+        assert!(
+            matches!(error, SnapshotError::Record(SnapshotRecordError::Reference)),
+            "{error:?}"
+        );
+    } else {
+        assert!(matches!(error, SnapshotError::Invalid), "{error:?}");
+    }
+}
+
 /// Corrupt owners, future or unissued callbacks, incompatible queue
 /// states, bad references and forged capacities fail in both presets.
 #[test]
@@ -432,19 +447,16 @@ fn malformed_snapshots() {
             let mut broken = tape.clone();
             assert_ne!(broken.0[slot], replacement);
             broken.0[slot] = replacement;
-            let error = Instance::restore(&host, broken, &checkpoint, &policy)
-                .err()
-                .unwrap();
+            let result = Instance::restore(&host, broken, &checkpoint, &policy);
             if (slot, replacement) == (17, Atom::U64(5)) {
                 assert!(matches!(
-                    error,
-                    SnapshotError::Record(SnapshotRecordError::Usage(Resource::MemoryBytes))
+                    result,
+                    Err(SnapshotError::Record(SnapshotRecordError::Usage(
+                        Resource::MemoryBytes
+                    )))
                 ));
             } else {
-                assert!(
-                    matches!(error, SnapshotError::Invalid),
-                    "field {slot} got {error:?}"
-                );
+                assert_invalid(result, matches!(slot, 9 | 10 | 22 | 30));
             }
         }
         for end in 0..tape.0.len() {
@@ -608,10 +620,7 @@ fn capability_executor_references() {
             } else {
                 Atom::U32(THENABLE.index())
             };
-            assert!(matches!(
-                Instance::restore(&host, bad, &checkpoint, &policy),
-                Err(SnapshotError::Invalid)
-            ));
+            assert_invalid(Instance::restore(&host, bad, &checkpoint, &policy), n >= 14);
         }
     }
 }
@@ -646,7 +655,7 @@ fn cleanup_captures() {
         bad.0[13] = Atom::U32(u32::MAX);
         assert!(matches!(
             Instance::restore(&host, bad, &checkpoint, &policy),
-            Err(SnapshotError::Invalid)
+            Err(SnapshotError::Record(SnapshotRecordError::Reference))
         ));
         if matches!(function, Function::Finally { .. }) {
             for n in [12, 13] {
@@ -654,7 +663,7 @@ fn cleanup_captures() {
                 bad.0[n] = Atom::U32(THENABLE.index());
                 assert!(matches!(
                     Instance::restore(&host, bad, &checkpoint, &policy),
-                    Err(SnapshotError::Invalid)
+                    Err(SnapshotError::Record(SnapshotRecordError::Reference))
                 ));
             }
         }
@@ -808,10 +817,14 @@ fn ordered_result_links() {
         ] {
             let mut bad = pair;
             bad[index] = item;
-            assert!(matches!(
-                check_elements(&policy, bad),
-                Err(SnapshotError::Invalid)
-            ));
+            let bad_value = matches!(
+                item,
+                Function::Element(Element {
+                    result: Some(Ok(Value::Object(_))),
+                    ..
+                })
+            );
+            assert_invalid(check_elements(&policy, bad), bad_value);
         }
         for kind in [Kind::All, Kind::Any] {
             let first = Function::Element(Element {
@@ -958,7 +971,7 @@ fn captured_reaction_realm() {
         ] {
             let mut broken = tape.clone();
             broken.0[index] = value;
-            assert!(matches!(restore(broken), Err(SnapshotError::Invalid)));
+            assert_invalid(restore(broken), index == 4 && value != Atom::U32(0));
         }
         let mut omitted = tape.clone();
         omitted.0.drain(3..=4);
@@ -1063,7 +1076,7 @@ fn request_reservations_and_fifo() {
         ] {
             let mut bad = tape.clone();
             bad.0[index] = atom;
-            assert!(matches!(restore(bad, &policy), Err(SnapshotError::Invalid)));
+            assert_invalid(restore(bad, &policy), index == 15);
         }
         let mut limits = policy;
         for cap in [0, 2] {

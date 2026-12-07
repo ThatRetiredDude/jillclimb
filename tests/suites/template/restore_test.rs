@@ -4,8 +4,8 @@
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, CompileOptions, Policy, Realm, Resource, SnapshotError, SnapshotReader, SnapshotWriter,
-    Value, compile,
+    Atom, CompileOptions, Policy, Realm, Resource, SnapshotError, SnapshotReader,
+    SnapshotRecordError, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -106,18 +106,23 @@ fn invalid_template_records() {
         for (i, &atom) in atoms.iter().enumerate() {
             changed.write(if i == at { forged } else { atom }).unwrap();
         }
-        assert!(
-            matches!(
-                run(Realm::restore(
-                    &Local,
-                    &policy,
-                    &checkpoint,
-                    &mut changed.input()
-                )),
-                Err(SnapshotError::Invalid)
-            ),
-            "changed atom {at}"
-        );
+        let result = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut changed.input(),
+        ));
+        if at == a + 1 {
+            assert!(matches!(
+                result,
+                Err(SnapshotError::Record(SnapshotRecordError::Reference))
+            ));
+        } else {
+            assert!(
+                matches!(result, Err(SnapshotError::Invalid)),
+                "changed atom {at}"
+            );
+        }
     }
     run(Realm::restore(
         &Local,

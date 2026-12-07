@@ -549,6 +549,11 @@ fn reject_malformed_snapshots() {
                 error,
                 SnapshotError::Record(SnapshotRecordError::Usage(Resource::MemoryBytes))
             ));
+        } else if offset == 6 {
+            assert!(matches!(
+                error,
+                SnapshotError::Record(SnapshotRecordError::Reference)
+            ));
         } else {
             assert!(
                 matches!(error, SnapshotError::Invalid),
@@ -589,15 +594,15 @@ fn reject_malformed_snapshots() {
         .unwrap();
     assert!(matches!(
         copy.validate(&mut input, |_, _| Ok(true), |_| Ok(true), |_| Ok(false)),
-        Err(SnapshotError::Invalid)
+        Err(SnapshotError::Record(SnapshotRecordError::Reference))
     ));
     assert!(matches!(
         copy.validate(&mut input, |_, _| Ok(true), |_| Ok(false), |_| Ok(true)),
-        Err(SnapshotError::Invalid)
+        Err(SnapshotError::Record(SnapshotRecordError::Reference))
     ));
     assert!(matches!(
         copy.validate(&mut input, |_, _| Ok(false), |_| Ok(true), |_| Ok(true)),
-        Err(SnapshotError::Invalid)
+        Err(SnapshotError::Record(SnapshotRecordError::Reference))
     ));
 }
 

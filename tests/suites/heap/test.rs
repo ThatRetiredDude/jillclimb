@@ -3184,22 +3184,32 @@ fn linked_integer_wrapper() {
         .create_object(&host, &mut budget, ObjectKind::BigInt(id), None)
         .unwrap();
     let (data, checkpoint) = Packet::capture(&host, &budget, &heap);
-    for accepted in [BigIntId::new(4), id] {
+    for accepted in [Some(BigIntId::new(4)), None, Some(id)] {
         let mut stream = data.clone();
         let (mut input, mut budget) =
             Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+        let checks = AtomicUsize::new(0);
         let result = finish(Heap::stage_snapshot(
             &host,
             &mut budget,
             &mut input,
-            |kind| Ok(matches!(kind, ObjectKind::BigInt(value) if value == accepted)),
+            |kind| {
+                checks.fetch_add(1, Relaxed);
+                assert_eq!(kind, ObjectKind::BigInt(id));
+                Ok(accepted.ok_or(Fault::Capacity)? == id)
+            },
         ));
-        if id == accepted {
+        assert_eq!(checks.load(Relaxed), 1);
+        if accepted == Some(id) {
             let heap = result.unwrap();
             input.finish().unwrap();
             assert!(matches!(heap.kind(object).unwrap(), ObjectKind::BigInt(value) if value == id));
         } else {
-            assert!(matches!(result, Err(SnapshotError::Invalid)));
+            let expected = match accepted {
+                Some(_) => SnapshotError::Record(SnapshotRecordError::Reference),
+                None => SnapshotError::Fault(Fault::Capacity),
+            };
+            assert_eq!(result.err(), Some(expected));
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
         }
     }
@@ -5680,8 +5690,13 @@ fn private_snapshot_links() {
                     ) || external == ObjectKind::BigInt(integer))
                 },
             ));
-            if mutation.is_some() {
-                assert!(matches!(staged, Err(SnapshotError::Invalid)));
+            if let Some((index, _)) = mutation {
+                let expected = if index == external + 5 {
+                    SnapshotError::Record(SnapshotRecordError::Reference)
+                } else {
+                    SnapshotError::Invalid
+                };
+                assert_eq!(staged.err(), Some(expected));
                 assert_eq!(restored.used(Resource::MemoryBytes), 0);
             } else {
                 let target = staged.unwrap();

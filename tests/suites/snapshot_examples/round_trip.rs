@@ -2,10 +2,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::error::Error;
+
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotReader, SnapshotWriter, Value, compile,
+    SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
 
@@ -440,15 +442,23 @@ fn invalid_closure_references() {
             })
             .unwrap();
         }
-        assert!(matches!(
-            run(Realm::restore(
-                &Local,
-                &policy,
-                &checkpoint,
-                &mut bad.input()
-            )),
-            Err(SnapshotError::Invalid)
-        ));
+        let Err(error) = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut bad.input(),
+        )) else {
+            panic!("invalid closure link published a realm");
+        };
+        assert!(
+            matches!(error, SnapshotError::Record(SnapshotRecordError::Reference)),
+            "link {offset} got {error:?}"
+        );
+        assert_eq!(
+            error.source().unwrap().downcast_ref(),
+            Some(&SnapshotRecordError::Reference)
+        );
+        assert_eq!(error.to_string(), "invalid snapshot reference");
     }
     let valid = run(Realm::restore(
         &Local,
@@ -639,7 +649,7 @@ fn invalid_bigint_references() {
                 &checkpoint,
                 &mut bad.input()
             )),
-            Err(SnapshotError::Invalid)
+            Err(SnapshotError::Record(SnapshotRecordError::Reference))
         ));
     }
     assert!(count >= 3);
@@ -714,7 +724,7 @@ fn restored_function_scope() {
                 &checkpoint,
                 &mut invalid.input()
             )),
-            Err(SnapshotError::Invalid)
+            Err(SnapshotError::Record(SnapshotRecordError::Reference))
         ));
     }
     let copy = run(Realm::restore(
@@ -826,7 +836,7 @@ fn constructor_scope_and_wrong_target() {
                     &checkpoint,
                     &mut data.input()
                 )),
-                Err(SnapshotError::Invalid)
+                Err(SnapshotError::Record(SnapshotRecordError::Reference))
             ));
         }
     }

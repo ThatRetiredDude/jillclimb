@@ -198,7 +198,10 @@ fn restore_capture_and_alias() {
             |_| false,
             |_, id, _| id == target,
         ));
-        assert!(matches!(result, Err(SnapshotError::Invalid)));
+        assert_eq!(
+            result.err(),
+            Some(SnapshotError::Record(SnapshotRecordError::Reference))
+        );
         assert_eq!(restored.used(Resource::MemoryBytes), 0);
     }
     let (mut input, mut restored) =
@@ -262,10 +265,10 @@ fn restore_rejects_malformed_and_releases_partial_storage() {
                 |_| true,
                 |_| false,
             ));
-            let expected = if pos == 1 {
-                SnapshotError::Record(SnapshotRecordError::Usage(Resource::MemoryBytes))
-            } else {
-                SnapshotError::Invalid
+            let expected = match pos {
+                1 => SnapshotError::Record(SnapshotRecordError::Usage(Resource::MemoryBytes)),
+                4 | 8 => SnapshotError::Record(SnapshotRecordError::Reference),
+                _ => SnapshotError::Invalid,
             };
             assert_eq!(result.err(), Some(expected), "field {pos}");
             assert_eq!(staged.used(Resource::MemoryBytes), 0);
@@ -522,8 +525,13 @@ fn secondary_scope_rechecks_restore_authority() {
                 },
                 |_, _, _| Ok(false),
             ));
-            if edit.is_some() {
-                assert!(matches!(result, Err(SnapshotError::Invalid)));
+            if let Some((position, atom)) = edit {
+                let expected = if (position, atom) == (4, Atom::U32(2)) {
+                    SnapshotError::Record(SnapshotRecordError::Reference)
+                } else {
+                    SnapshotError::Invalid
+                };
+                assert_eq!(result.err(), Some(expected), "field {position}");
             } else if revoke {
                 assert!(matches!(
                     result,
@@ -1137,7 +1145,10 @@ fn restore_unbound_receiver() {
                 },
             ));
             if bad.is_some() {
-                assert!(matches!(result, Err(SnapshotError::Invalid)));
+                assert_eq!(
+                    result.err(),
+                    Some(SnapshotError::Record(SnapshotRecordError::Reference))
+                );
                 assert_eq!(staged.used(Resource::MemoryBytes), 0);
                 continue;
             }
@@ -1937,11 +1948,14 @@ fn mapped_scope_snapshot() {
                 |id| [10, 20].contains(&id.index()),
                 |_, id, _| id == callee,
             ));
-            if mutation.is_some() {
-                assert!(
-                    matches!(result, Err(SnapshotError::Invalid)),
-                    "{mutation:?}"
-                );
+            if let Some((field, value)) = mutation {
+                let expected = match (field, value) {
+                    (5 | 8 | 19, _) | (12, 21) => {
+                        SnapshotError::Record(SnapshotRecordError::Reference)
+                    }
+                    _ => SnapshotError::Invalid,
+                };
+                assert_eq!(result.err(), Some(expected), "{mutation:?}");
                 assert_eq!(staged.used(Resource::MemoryBytes), 0);
                 continue;
             }
@@ -2371,11 +2385,12 @@ fn private_scope_restore() {
                 |link| Ok(valid(link)),
                 |outer, callee, _| Ok(callee == function && outer == inner),
             ));
-            if mutation.is_some() {
-                assert!(
-                    matches!(result, Err(SnapshotError::Invalid)),
-                    "{mutation:?}"
-                );
+            if let Some((field, value)) = mutation {
+                let expected = match (field, value) {
+                    (7, 2) | (8 | 19, _) => SnapshotError::Record(SnapshotRecordError::Reference),
+                    _ => SnapshotError::Invalid,
+                };
+                assert_eq!(result.err(), Some(expected), "{mutation:?}");
                 assert_eq!(staged.used(Resource::MemoryBytes), 0);
                 continue;
             }
@@ -2402,7 +2417,10 @@ fn private_scope_restore() {
             |_| true,
             |_, _, _| true,
         ));
-        assert!(matches!(rejected, Err(SnapshotError::Invalid)));
+        assert_eq!(
+            rejected.err(),
+            Some(SnapshotError::Record(SnapshotRecordError::Reference))
+        );
         assert_eq!(staged.used(Resource::MemoryBytes), 0);
     }
 }

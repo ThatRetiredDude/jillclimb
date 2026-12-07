@@ -8,7 +8,7 @@ use core::pin::pin;
 
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
 use jillclimb_value::{ExportId, ObjectId, ParameterId, PrivateId, RealmId, StringId, Value};
 
 /// Buffers must be exclusive and both views must expose the same storage.
@@ -1782,7 +1782,7 @@ impl ScopeKind {
             let target = ObjectId::new(input.u32()?);
             SnapshotError::require_link(valid_value(Value::Object(target)))?;
             if !is_constructor(input, target)? {
-                return Err(SnapshotError::Invalid);
+                return Err(SnapshotRecordError::Reference.into());
             }
             Some(target)
         } else {

@@ -3120,18 +3120,16 @@ impl<H: HeapHost> Heap<H> {
     {
         let linked = validate.is_some();
         let external = |kind| match validate {
-            Some(check) => check(kind).map_err(SnapshotError::link),
-            None => Ok(false),
+            Some(check) => SnapshotError::require_link(check(kind)),
+            None => Err(SnapshotError::Invalid),
         };
         let mut parameter_group = None;
         jillclimb_heap_sequence::read(input, slot_count, |input, record, slot, capture| {
             let entry = match record {
                 Record::Argument(item) => {
                     input.work(1)?;
-                    if let Some((_, Value::BigInt(id))) = item
-                        && !external(ObjectKind::BigInt(id))?
-                    {
-                        return Err(SnapshotError::Invalid);
+                    if let Some((_, value)) = item {
+                        check_bigint(value, &external)?;
                     }
                     // Both the predecessor and captured heap handles must
                     // predate this entry. Derive the count from that prefix.
@@ -3139,21 +3137,17 @@ impl<H: HeapHost> Heap<H> {
                 }
                 Record::FinalizationCell(owner, cell) => self.read_cell(owner, cell, &external)?,
                 Record::JointItem(item) => {
-                    if matches!(item.padding, Value::BigInt(id) if !external(ObjectKind::BigInt(id))?)
-                    {
-                        return Err(SnapshotError::Invalid);
-                    }
+                    check_bigint(item.padding, &external)?;
                     let owner = capture.ok_or(SnapshotError::Invalid)?;
                     self.check_joint_item(owner, item, || input.work(1))?;
                     Entry::JointItem(item)
                 }
                 Record::BoundArgument(value) => {
                     let owner = capture.ok_or(SnapshotError::Invalid)?;
-                    if matches!(value, Value::Object(id) if id.index() >= owner.index())
-                        || matches!(value, Value::BigInt(id) if !external(ObjectKind::BigInt(id))?)
-                    {
+                    if matches!(value, Value::Object(id) if id.index() >= owner.index()) {
                         return Err(SnapshotError::Invalid);
                     }
+                    check_bigint(value, &external)?;
                     // Captured handles are immutable and predate the binding.
                     self.check_value(value)?;
                     Entry::BoundArgument(value)
@@ -3237,13 +3231,8 @@ impl<H: HeapHost> Heap<H> {
                     Entry::RegisteredSymbol(id)
                 }
                 Record::Resource { root, action } => {
-                    if let Action::Adopt {
-                        value: Value::BigInt(id),
-                        ..
-                    } = action
-                        && !external(ObjectKind::BigInt(id))?
-                    {
-                        return Err(SnapshotError::Invalid);
+                    if let Action::Adopt { value, .. } = action {
+                        check_bigint(value, &external)?;
                     }
                     let (entry, list) = self.resource_entry(root, action)?;
                     self.set_kind(root, ObjectKind::DisposableStack(Stack::Original(list)))?;
@@ -3367,7 +3356,7 @@ impl<H: HeapHost> Heap<H> {
     fn check_slots<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
-        external: &impl Fn(ObjectKind) -> Result<bool, SnapshotError<H::Error, R::Error>>,
+        external: &impl Fn(ObjectKind) -> Result<(), SnapshotError<H::Error, R::Error>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -3409,13 +3398,8 @@ impl<H: HeapHost> Heap<H> {
                     descriptor: Some(d),
                     ..
                 }) => {
-                    if let Kind::Data {
-                        value: Value::BigInt(id),
-                        ..
-                    } = d.kind
-                        && !external(ObjectKind::BigInt(id))?
-                    {
-                        return Err(SnapshotError::Invalid);
+                    if let Kind::Data { value, .. } = d.kind {
+                        check_bigint(value, external)?;
                     }
                     self.check_descriptor(d)?;
                 }
@@ -3435,11 +3419,7 @@ impl<H: HeapHost> Heap<H> {
                 }
                 Entry::Private(link) => match link.member {
                     Member::Own(PrivateElement::Field(value)) => {
-                        if let Value::BigInt(id) = value
-                            && !external(ObjectKind::BigInt(id))?
-                        {
-                            return Err(SnapshotError::Invalid);
-                        }
+                        check_bigint(value, external)?;
                         self.check_value(value)?;
                     }
                     Member::Own(element) | Member::Definition(element) => {
@@ -3458,10 +3438,7 @@ impl<H: HeapHost> Heap<H> {
                     }
                 },
                 Entry::Parameter(cell) => {
-                    if matches!(cell.value, Value::BigInt(id) if !external(ObjectKind::BigInt(id))?)
-                    {
-                        return Err(SnapshotError::Invalid);
-                    }
+                    check_bigint(cell.value, external)?;
                     self.check_value(cell.value)?;
                 }
                 Entry::Empty | Entry::Pending(..) | Entry::Export { .. } | Entry::Namespace(_) => {
@@ -3551,7 +3528,7 @@ impl<H: HeapHost> Heap<H> {
         &mut self,
         owner: ObjectId,
         cell: Cell,
-        external: &impl Fn(ObjectKind) -> Result<bool, SnapshotError<H::Error, E>>,
+        external: &impl Fn(ObjectKind) -> Result<(), SnapshotError<H::Error, E>>,
     ) -> Result<Entry, SnapshotError<H::Error, E>> {
         if let Some(token) = cell.token()
             && self.weak_target(token.value())?.is_none()
@@ -3559,11 +3536,10 @@ impl<H: HeapHost> Heap<H> {
             return Err(SnapshotError::Invalid);
         }
         if let Cell::Registered { target, held, .. } = cell {
-            if self.weak_target(target.value())?.is_none()
-                || matches!(held, Value::BigInt(id) if !external(ObjectKind::BigInt(id))?)
-            {
+            if self.weak_target(target.value())?.is_none() {
                 return Err(SnapshotError::Invalid);
             }
+            check_bigint(held, external)?;
             self.check_value(held)?;
         }
         let index = encode(self.cursor.slots)?;
@@ -3992,7 +3968,7 @@ impl<H: HeapHost> Heap<H> {
         input: &mut Decoder<'_, H, R>,
         index: u32,
         object: Object,
-        external: &impl Fn(ObjectKind) -> Result<bool, SnapshotError<H::Error, R::Error>>,
+        external: &impl Fn(ObjectKind) -> Result<(), SnapshotError<H::Error, R::Error>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -4088,11 +4064,8 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::Proxy { slots, .. } => {
                 // Public properties and ordinary prototype state cannot
                 // belong to the proxy itself. Private elements can.
-                if !external(object.kind)?
-                    || object.prototype.is_some()
-                    || object.last.is_some()
-                    || !object.extensible
-                {
+                external(object.kind)?;
+                if object.prototype.is_some() || object.last.is_some() || !object.extensible {
                     return Err(SnapshotError::Invalid);
                 }
                 if let Some(slots) = slots {
@@ -4190,9 +4163,7 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::Function {
                 home: Some(home), ..
             } => {
-                if !external(object.kind)? {
-                    return Err(SnapshotError::Invalid);
-                }
+                external(object.kind)?;
                 return self.check_home(input, index, object, home);
             }
             ObjectKind::BigInt(_)
@@ -4207,14 +4178,10 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
             | ObjectKind::DataView { .. } => {
-                if !external(object.kind)? {
-                    return Err(SnapshotError::Invalid);
-                }
+                external(object.kind)?;
             }
             ObjectKind::RegExp { source, flags, .. } => {
-                if !external(object.kind)? {
-                    return Err(SnapshotError::Invalid);
-                }
+                external(object.kind)?;
                 self.string(source)?;
                 self.string(flags)?;
                 // The value and writability of lastIndex can both change.
@@ -6558,6 +6525,14 @@ where
     batch.commit();
     guard.keep();
     Ok(frame)
+}
+
+/// Integer handles in serialized values belong to the realm's separate store.
+fn check_bigint<E>(value: Value, external: &impl Fn(ObjectKind) -> Result<(), E>) -> Result<(), E> {
+    if let Value::BigInt(id) = value {
+        external(ObjectKind::BigInt(id))?;
+    }
+    Ok(())
 }
 
 fn byte_size<E>(slots: usize, units: usize) -> Result<usize, Fault<E>> {

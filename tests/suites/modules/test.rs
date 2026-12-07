@@ -5,7 +5,8 @@
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, Capability, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, Policy,
-    Program, Realm, Resource, SnapshotError, SnapshotReader, SnapshotWriter, Value, compile,
+    Program, Realm, Resource, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter,
+    Value, compile,
 };
 
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -225,15 +226,20 @@ fn invalid_metadata() {
                 broken.write(atom).unwrap();
             }
             assert!(replaced);
-            assert!(matches!(
-                run(Realm::restore(
-                    &Local,
-                    &policy,
-                    &checkpoint,
-                    &mut broken.input()
-                )),
-                Err(SnapshotError::Invalid)
+            let result = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut broken.input(),
             ));
+            if target == u32::MAX {
+                assert!(matches!(
+                    result,
+                    Err(SnapshotError::Record(SnapshotRecordError::Reference))
+                ));
+            } else {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+            }
         }
     }
 }

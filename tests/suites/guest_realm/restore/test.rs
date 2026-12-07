@@ -859,11 +859,22 @@ fn reciprocal_realm_links() {
             &checkpoint,
             &mut image.input(),
         ));
-        assert!(
-            matches!(result, Err(SnapshotError::Invalid)),
-            "field {at}, error {:?}",
-            result.err()
-        );
+        if at == scope + 1 || (at == f + 1 && replacement == U32(u32::MAX)) {
+            assert!(
+                matches!(
+                    result,
+                    Err(SnapshotError::Record(SnapshotRecordError::Reference))
+                ),
+                "field {at}, error {:?}",
+                result.err()
+            );
+        } else {
+            assert!(
+                matches!(result, Err(SnapshotError::Invalid)),
+                "field {at}, error {:?}",
+                result.err()
+            );
+        }
     }
     // A lexical child of the primary is valid in isolation, but cannot
     // stand in for a global already named by a secondary table.
