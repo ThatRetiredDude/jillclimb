@@ -7,7 +7,7 @@ use core::mem;
 
 use jillclimb_bigint::{BigInt, Error};
 use jillclimb_binary_round::Magnitude;
-use jillclimb_character::{is_line_terminator, is_white_space};
+use jillclimb_character::{LiteralRadix, is_line_terminator, is_white_space};
 
 const SIGN: u64 = 1 << 63;
 const HIDDEN_BIT: u64 = 1 << 52;
@@ -63,7 +63,7 @@ impl Integral {
 /// are permitted after a sign. Whitespace-only strings represent zero.
 struct StringDigits<'a> {
     negative: bool,
-    radix: u32,
+    radix: LiteralRadix,
     body: &'a [u16],
 }
 
@@ -92,7 +92,7 @@ impl<'a> StringDigits<'a> {
         };
         let negative = first == u16::from(b'-');
         let (radix, body) = if negative || first == u16::from(b'+') {
-            (10, rest)
+            (LiteralRadix::Decimal, rest)
         } else {
             unprefixed(input)
         };
@@ -257,7 +257,7 @@ pub fn parse_u64<E>(
         tick().map_err(Error::Interrupted)?;
         let next = digit(unit, radix).ok_or(Error::InvalidSyntax)?;
         result = result
-            .wrapping_mul(u64::from(radix))
+            .wrapping_mul(u64::from(radix.base()))
             .wrapping_add(u64::from(next));
     }
     Ok(if negative {
@@ -282,7 +282,7 @@ pub fn parse_i128<E>(
         let n = i128::from(digit(unit, digits.radix).ok_or(Error::InvalidSyntax)?);
         if let Some(previous) = result {
             // Accumulate signed prefixes so the minimum also fits.
-            let Some(prefix) = previous.checked_mul(i128::from(digits.radix)) else {
+            let Some(prefix) = previous.checked_mul(i128::from(digits.radix.base())) else {
                 result = None;
                 continue;
             };
@@ -340,7 +340,10 @@ where
         return Err(Error::InvalidSyntax);
     }
     let (radix, body) = unprefixed(input);
-    if radix == 10 && body.len() > 1 && body.first().is_some_and(|&c| c.into() == u16::from(b'0')) {
+    if radix == LiteralRadix::Decimal
+        && body.len() > 1
+        && body.first().is_some_and(|&c| c.into() == u16::from(b'0'))
+    {
         return Err(Error::InvalidSyntax);
     }
     digits(body, radix, true, output, tick)
@@ -350,31 +353,27 @@ fn space(unit: u16) -> bool {
     char::from_u32(u32::from(unit)).is_some_and(|c| is_white_space(c) || is_line_terminator(c))
 }
 
-fn unprefixed<T>(input: &[T]) -> (u32, &[T])
+fn unprefixed<T>(input: &[T]) -> (LiteralRadix, &[T])
 where
     T: Copy + Into<u16>,
 {
     if let [zero, prefix, rest @ ..] = input
         && (*zero).into() == u16::from(b'0')
+        && let Some(letter) = char::from_u32(u32::from((*prefix).into()))
+        && let Some(radix) = LiteralRadix::prefix(letter)
     {
-        match u8::try_from((*prefix).into()) {
-            Ok(b'b' | b'B') => return (2, rest),
-            Ok(b'o' | b'O') => return (8, rest),
-            Ok(b'x' | b'X') => return (16, rest),
-            _ => {}
-        }
+        return (radix, rest);
     }
-    (10, input)
+    (LiteralRadix::Decimal, input)
 }
 
-// Input radix comes only from the prefix or decimal production.
-fn digit(unit: u16, radix: u32) -> Option<u32> {
-    char::from_u32(u32::from(unit))?.to_digit(radix)
+fn digit(unit: u16, radix: LiteralRadix) -> Option<u32> {
+    radix.digit(char::from_u32(u32::from(unit))?)
 }
 
 fn digits<T, W, E>(
     input: &[T],
-    radix: u32,
+    radix: LiteralRadix,
     separators: bool,
     output: &mut [W],
     tick: &mut impl FnMut() -> Result<(), E>,
@@ -397,7 +396,7 @@ where
         let (words, spare) = output.split_at_mut_checked(len).ok_or(Error::Capacity)?;
         for word in words {
             tick().map_err(Error::Interrupted)?;
-            let (digit, next) = word.read().carrying_mul(radix, carry);
+            let (digit, next) = word.read().carrying_mul(u32::from(radix.base()), carry);
             *word = W::encode(digit);
             carry = next;
         }

@@ -302,6 +302,43 @@ fn string_grammar() {
     );
 }
 
+/// Every interior UTF-16 unit must be a digit in the specified base.
+/// Only source literals may also contain a separator between digits.
+#[test]
+fn interior_digits() {
+    for (prefix, alphabet) in [
+        ("0B", "01"),
+        ("0o", "01234567"),
+        ("", "0123456789"),
+        ("0X", "0123456789abcdef"),
+    ] {
+        let mut input = utf16(&format!("{prefix}1?0n"));
+        let suffix = input.len() - 1;
+        let base = i128::try_from(alphabet.len()).unwrap();
+        let mut words = [0];
+        for unit in 0..=u16::MAX {
+            input[prefix.len() + 1] = unit;
+            let digit = alphabet.bytes().position(|byte| {
+                unit == u16::from(byte) || unit == u16::from(byte.to_ascii_uppercase())
+            });
+            let expected = match digit {
+                Some(n) => Ok(base * (base + i128::try_from(n).unwrap())),
+                None => Err(Error::InvalidSyntax),
+            };
+            let string =
+                parse(&input[..suffix], &mut words, &mut unlimited()).map(|v| v.as_i128().unwrap());
+            assert_eq!(string, expected, "{prefix} U+{unit:04X}");
+            let token = literal(&input, &mut words, &mut unlimited()).map(|v| v.as_i128().unwrap());
+            let separated = unit == u16::from(b'_');
+            assert_eq!(
+                token,
+                if separated { Ok(base) } else { expected },
+                "{prefix} U+{unit:04X}"
+            );
+        }
+    }
+}
+
 /// A source lexeme permits interior separators and a mandatory suffix but
 /// excludes whitespace, signs, and decimal literals with leading zeros.
 #[test]

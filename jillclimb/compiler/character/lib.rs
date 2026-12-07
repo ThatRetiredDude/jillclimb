@@ -6,6 +6,41 @@
 static ID_START: &[u8] = include_bytes!("start.bin");
 static ID_CONTINUE: &[u8] = include_bytes!("continue.bin");
 
+/// Integer bases shared by numeric literals, `StringToNumber` and `StringToBigInt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiteralRadix {
+    Binary,
+    Octal,
+    Decimal,
+    Hexadecimal,
+}
+
+impl LiteralRadix {
+    /// Recognize the letter immediately following an unsigned leading zero.
+    pub const fn prefix(letter: char) -> Option<Self> {
+        match letter {
+            'b' | 'B' => Some(Self::Binary),
+            'o' | 'O' => Some(Self::Octal),
+            'x' | 'X' => Some(Self::Hexadecimal),
+            _ => None,
+        }
+    }
+
+    pub const fn base(self) -> u8 {
+        match self {
+            Self::Binary => 2,
+            Self::Octal => 8,
+            Self::Decimal => 10,
+            Self::Hexadecimal => 16,
+        }
+    }
+
+    pub fn digit(self, c: char) -> Option<u32> {
+        let digit = c.to_digit(16)?;
+        (digit < u32::from(self.base())).then_some(digit)
+    }
+}
+
 /// ECMA-262 §12.7 `IdentifierStartChar`, also required of an escaped start.
 pub fn is_identifier_start(c: char) -> bool {
     if c.is_ascii() {

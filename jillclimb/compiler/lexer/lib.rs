@@ -5,7 +5,7 @@ use core::fmt;
 use core::str::Chars;
 
 use jillclimb_character::{
-    is_identifier_part, is_identifier_start, is_line_terminator, is_white_space,
+    LiteralRadix, is_identifier_part, is_identifier_start, is_line_terminator, is_white_space,
 };
 
 /// Copying a lexer preserves its position for lookahead under a different lexical goal.
@@ -223,7 +223,7 @@ pub fn identifier_chars(raw: &str) -> impl Iterator<Item = char> + Clone {
 pub fn numeric_parts(raw: &str) -> (u8, &str) {
     let raw = raw.strip_suffix('n').unwrap_or(raw);
     let (radix, body) = radix_prefix(raw);
-    (legacy_radix(raw).unwrap_or(radix), body)
+    (legacy_radix(raw).unwrap_or(radix).base(), body)
 }
 
 fn identifier(input: &str) -> Option<(&str, bool)> {
@@ -283,7 +283,7 @@ fn numeric(input: &str) -> Option<(&str, Kind, bool)> {
     let legacy = legacy_radix(input);
     let mut integer = legacy.is_none();
     let mut rest;
-    if radix == 10 {
+    if radix == LiteralRadix::Decimal {
         // A leading zero disallows separators in the integer part. If the
         // whole integer is legacy octal it ends before a property-access dot.
         rest = if input.starts_with('0') {
@@ -291,20 +291,20 @@ fn numeric(input: &str) -> Option<(&str, Kind, bool)> {
         } else if input.starts_with('.') {
             input
         } else {
-            digits(input, 10)?
+            digits(input, radix)?
         };
-        if legacy != Some(8) {
+        if legacy != Some(LiteralRadix::Octal) {
             if let Some(fraction) = rest.strip_prefix('.') {
                 integer = false;
                 rest = if fraction.starts_with(|ch: char| ch.is_ascii_digit()) {
-                    digits(fraction, 10)?
+                    digits(fraction, radix)?
                 } else {
                     fraction
                 };
             }
             if let Some(exponent) = rest.strip_prefix(['e', 'E']) {
                 integer = false;
-                rest = digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent), 10)?;
+                rest = digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent), radix)?;
             }
         }
     } else {
@@ -323,36 +323,32 @@ fn numeric(input: &str) -> Option<(&str, Kind, bool)> {
     Some((rest, kind, legacy.is_some()))
 }
 
-fn radix_prefix(input: &str) -> (u8, &str) {
+fn radix_prefix(input: &str) -> (LiteralRadix, &str) {
     let mut chars = input.chars();
-    let radix = match (chars.next(), chars.next()) {
-        (Some('0'), Some('b' | 'B')) => 2,
-        (Some('0'), Some('o' | 'O')) => 8,
-        (Some('0'), Some('x' | 'X')) => 16,
-        _ => return (10, input),
-    };
-    (radix, chars.as_str())
+    if chars.next() == Some('0')
+        && let Some(radix) = chars.next().and_then(LiteralRadix::prefix)
+    {
+        return (radix, chars.as_str());
+    }
+    (LiteralRadix::Decimal, input)
 }
 
-fn legacy_radix(input: &str) -> Option<u8> {
+fn legacy_radix(input: &str) -> Option<LiteralRadix> {
     if !matches!(input.as_bytes(), [b'0', b'0'..=b'9', ..]) {
         return None;
     }
     let suffix = input.trim_start_matches(|ch| matches!(ch, '0'..='7'));
     if suffix.starts_with(['8', '9']) {
-        Some(10)
+        Some(LiteralRadix::Decimal)
     } else {
-        Some(8)
+        Some(LiteralRadix::Octal)
     }
 }
 
 // Each group between separators must contain at least one digit.
-fn digits(mut input: &str, radix: u8) -> Option<&str> {
+fn digits(mut input: &str, radix: LiteralRadix) -> Option<&str> {
     loop {
-        let rest = input.trim_start_matches(|ch: char| {
-            ch.to_digit(16)
-                .is_some_and(|digit| digit < u32::from(radix))
-        });
+        let rest = input.trim_start_matches(|ch| radix.digit(ch).is_some());
         if rest.len() == input.len() {
             return None;
         }

@@ -58,6 +58,10 @@ fn canonical_literals_drive_branches() {
     for source in [
         "0x10000000000000001n === 18446744073709551617n",
         "0b00n === 0o0n",
+        "0O1_7n === BigInt('0o17') && Number('0B11') === 0b1_1",
+        "0x10n === BigInt('0X10') && Number.isNaN(Number('0x1_0')) && parseInt('0x1_0') === 1",
+        "Number.isNaN(Number('-0x10')) && -0X10n === BigInt('-16') && parseInt('-0X10') === -16",
+        "BigInt('017') === 17n && Number('017') === 17 && parseInt('0b11') === 0",
         "0x00n ? false : true",
         "0x100000000n ? true : false",
         "typeof 0n === 'bigint'",

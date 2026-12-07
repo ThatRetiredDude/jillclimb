@@ -5,7 +5,7 @@
 #![no_std]
 
 use jillclimb_binary_round::Magnitude;
-use jillclimb_character::{is_line_terminator, is_white_space};
+use jillclimb_character::{LiteralRadix, is_line_terminator, is_white_space};
 
 // Every positive binary64 rounding boundary has the form m * 2^e with
 // m < 2^54 and e >= -1075. For negative e its terminating decimal has at
@@ -94,15 +94,12 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
         // Nondecimal prefixes are exclusively unsigned.
         let parsed = if self.byte() == Some(b'0') {
             self.advance()?;
-            let radix = match self.byte() {
-                Some(b'x' | b'X') => Some(16),
-                Some(b'o' | b'O') => Some(8),
-                Some(b'b' | b'B') => Some(2),
-                _ => None,
-            };
+            let radix = self
+                .byte()
+                .and_then(|byte| LiteralRadix::prefix(char::from(byte)));
             if let Some(radix) = radix {
                 self.advance()?;
-                self.integer(radix, words)?.map(Parsed::Integer)
+                self.integer(radix.base(), words)?.map(Parsed::Integer)
             } else {
                 self.decimal(DecimalMode::AfterZero, digits)?
                     .map(Parsed::Decimal)
