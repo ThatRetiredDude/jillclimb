@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, ExtensionHost, Fault, HeapSlot, Host, Limit, Policy, Program,
-    Realm, Resource, Runtime, Value, compile,
+    Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, HeapSlot, Host, Limit,
+    Policy, Program, Realm, Resource, Runtime, UnhandledRejections, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -150,6 +150,17 @@ fn identity_and_exclusion() {
         .unwrap();
     assert!(matches!(inner, Err(ExecutionError::Busy)));
     assert!(realm.has_unhandled_rejection().unwrap());
+    let inner = realm
+        .with_string(id, |_| realm.unhandled_rejections())
+        .unwrap();
+    assert!(matches!(inner, Err(ExecutionError::Busy)));
+    let Value::Object(promise) = execute(&realm, &program("p")).unwrap() else {
+        panic!("expected promise");
+    };
+    assert_eq!(
+        realm.unhandled_rejections().unwrap(),
+        UnhandledRejections::One(promise)
+    );
 }
 
 /// Restarting work does not refill execution fuel. Replaying at exactly
@@ -202,6 +213,7 @@ fn restored_and_uninterrupted_observations_match() {
         Promise.resolve().then(() => { p.catch(v => observed = v) });",
     );
     let read = program("observed");
+    let promise = program("p");
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let original = Realm::new(&Local, &policy);
         execute(&original, &code).unwrap();
@@ -215,9 +227,20 @@ fn restored_and_uninterrupted_observations_match() {
         )))
         .unwrap();
         for realm in [&original, &restored] {
+            let Value::Object(id) = execute(realm, &promise).unwrap() else {
+                panic!("expected promise");
+            };
             assert!(realm.has_unhandled_rejection().unwrap());
+            assert_eq!(
+                realm.unhandled_rejections().unwrap(),
+                UnhandledRejections::One(id)
+            );
             assert!(advance(realm).unwrap());
             assert!(!realm.has_unhandled_rejection().unwrap());
+            assert_eq!(
+                realm.unhandled_rejections().unwrap(),
+                UnhandledRejections::None
+            );
             assert!(advance(realm).unwrap());
             assert!(!advance(realm).unwrap());
             assert_eq!(execute(realm, &read).unwrap(), Value::Number(11.0));
@@ -257,5 +280,159 @@ fn final_heap_view_is_checked() {
             advance(&realm),
             Err(ExecutionError::Fault(Fault::Cancelled))
         ));
+    }
+}
+
+/// Aliases preserve promise identity. Forwarded or detached promises can
+/// have the same rejection reason while remaining independently observable.
+#[test]
+fn sole_rejection_uses_promise_identity() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let object = |source: &str| {
+        let Value::Object(id) = execute(&realm, &program(source)).unwrap() else {
+            panic!("expected promise");
+        };
+        id
+    };
+    let observe = || realm.unhandled_rejections().unwrap();
+    assert_eq!(observe(), UnhandledRejections::None);
+    let first =
+        object("let reason = new TypeError(), a = Promise.reject(reason), alias = a; alias");
+    assert_eq!(observe(), UnhandledRejections::One(first));
+    let second = object("let b = Promise.reject(reason); b");
+    assert_ne!(first, second);
+    assert_eq!(observe(), UnhandledRejections::Multiple);
+    let child = object("let child = alias.then(() => 0); child");
+    assert_eq!(observe(), UnhandledRejections::One(second));
+    assert!(advance(&realm).unwrap());
+    assert_eq!(observe(), UnhandledRejections::Multiple);
+    object("b.catch(() => {})");
+    assert_eq!(observe(), UnhandledRejections::One(child));
+    object("child.catch(() => {})");
+    assert_eq!(observe(), UnhandledRejections::None);
+}
+
+/// Stop on the second rejection, regardless of subsequent promises.
+/// Do not publish the first identity if the second view faults.
+#[test]
+fn second_rejection_requires_a_checked_view() {
+    let code = program("Promise.reject(1); Promise.reject(1)");
+    let third = program("Promise.reject(1)");
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Probe::default();
+        let realm = Realm::new(&host, &policy);
+        let controls = &host.controls;
+        execute(&realm, &code).unwrap();
+        controls.reads.store(0, Ordering::Relaxed);
+        assert!(realm.has_unhandled_rejection().unwrap());
+        let first = controls.reads.swap(0, Ordering::Relaxed);
+        assert_eq!(
+            realm.unhandled_rejections().unwrap(),
+            UnhandledRejections::Multiple
+        );
+        let second = controls.reads.swap(0, Ordering::Relaxed);
+        assert!(first < second);
+        execute(&realm, &third).unwrap();
+        controls.reads.store(0, Ordering::Relaxed);
+        assert_eq!(
+            realm.unhandled_rejections().unwrap(),
+            UnhandledRejections::Multiple
+        );
+        assert_eq!(controls.reads.swap(0, Ordering::Relaxed), second);
+        controls.short_at.store(second, Ordering::Relaxed);
+        assert!(matches!(
+            realm.unhandled_rejections(),
+            Err(ExecutionError::Fault(Fault::Capacity))
+        ));
+        controls.short_at.store(0, Ordering::Relaxed);
+        assert_eq!(
+            realm.unhandled_rejections().unwrap(),
+            UnhandledRejections::Multiple
+        );
+        controls.reads.store(0, Ordering::Relaxed);
+        controls.cancel_at.store(second, Ordering::Relaxed);
+        assert!(matches!(
+            realm.unhandled_rejections(),
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
+        controls.cancelled.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            realm.has_unhandled_rejection(),
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
+    }
+}
+
+/// Certifying a sole rejection costs fuel through the end of the heap.
+/// Stopping even one slot early cannot certify a partial count.
+#[test]
+fn sole_rejection_requires_a_complete_budget() {
+    let code = program("let p = Promise.reject(1); let trailing = {}; p");
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let Value::Object(id) = execute(&realm, &code).unwrap() else {
+            panic!("expected promise");
+        };
+        assert_eq!(
+            realm.unhandled_rejections().unwrap(),
+            UnhandledRejections::One(id)
+        );
+        let exact = realm
+            .snapshot(&mut Output::new(Encoding::Fixed))
+            .unwrap()
+            .budget()
+            .used(Resource::Fuel);
+        for allowance in [exact - 1, exact] {
+            let mut replay = policy.clone();
+            replay.set(Resource::Fuel, Limit::Finite(allowance));
+            let realm = Realm::new(&Local, &replay);
+            let Value::Object(id) = execute(&realm, &code).unwrap() else {
+                panic!("expected promise");
+            };
+            if allowance == exact {
+                assert_eq!(
+                    realm.unhandled_rejections().unwrap(),
+                    UnhandledRejections::One(id)
+                );
+            }
+            assert!(matches!(
+                realm.unhandled_rejections(),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+            assert!(matches!(
+                realm.has_unhandled_rejection(),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+        }
+    }
+}
+
+/// A stopped guest write cannot publish a partial promise or report a
+/// clean scan. A fresh realm on the same host is still usable.
+#[test]
+fn failed_write_has_no_observable_promise_state() {
+    let stop = program("Promise.reject(7); try { Math.random() } catch (e) { 1 }");
+    let fresh = program("Promise.resolve(8); 3 + 5");
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Probe::default();
+        let realm = Realm::new(&host, &policy);
+        assert!(matches!(
+            execute(&realm, &stop),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::Random
+            )))
+        ));
+        assert!(matches!(
+            realm.has_unhandled_rejection(),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        assert!(matches!(
+            realm.unhandled_rejections(),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        let other = Realm::new(&host, &policy);
+        assert_eq!(execute(&other, &fresh).unwrap(), Value::Number(8.0));
+        assert!(!other.has_unhandled_rejection().unwrap());
     }
 }

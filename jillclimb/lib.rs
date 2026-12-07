@@ -48,7 +48,9 @@ pub use jillclimb_snapshot::{
 };
 pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionHost};
 pub use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
-pub use jillclimb_vm::{ExecutionError, Lock, ModuleError, Realm, Runtime, Timeout};
+pub use jillclimb_vm::{
+    ExecutionError, Lock, ModuleError, Realm, Runtime, Timeout, UnhandledRejections,
+};
 pub use jillclimb_vm_call::Activation;
 
 #[derive(Debug)]

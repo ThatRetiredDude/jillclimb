@@ -4,6 +4,7 @@
 use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
+use core::ops::ControlFlow;
 use core::pin::pin;
 
 use jillclimb_atomics_wait::NextTimeout;
@@ -341,14 +342,44 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// inspected costs one unit of execution fuel. No promise is marked
     /// handled and no rejection reason escapes this observation.
     pub fn has_unhandled_rejection(&self) -> Result<bool, ExecutionError<H::Error>> {
+        let mut found = false;
+        self.visit_rejections(|_| {
+            found = true;
+            ControlFlow::Break(())
+        })?;
+        Ok(found)
+    }
+
+    /// Identify a sole unhandled promise in this realm. This observation
+    /// has the same effects and per-slot cost as `has_unhandled_rejection`,
+    /// but continues up to the second rejection or the end of the heap.
+    /// Distinct promises can reject with the same reason.
+    pub fn unhandled_rejections(&self) -> Result<UnhandledRejections, ExecutionError<H::Error>> {
+        let mut result = UnhandledRejections::None;
+        self.visit_rejections(|id| {
+            if result == UnhandledRejections::None {
+                result = UnhandledRejections::One(id);
+                ControlFlow::Continue(())
+            } else {
+                result = UnhandledRejections::Multiple;
+                ControlFlow::Break(())
+            }
+        })?;
+        Ok(result)
+    }
+
+    fn visit_rejections(
+        &self,
+        visit: impl FnMut(ObjectId) -> ControlFlow<()>,
+    ) -> Result<(), ExecutionError<H::Error>> {
         let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
         let Some((state, _)) = lease.edit() else {
             return Err(ExecutionError::Fault(Fault::InvalidState));
         };
-        match state.has_unhandled_rejection(self.host) {
-            Ok(value) => Ok(value),
+        match state.visit_rejections(self.host, visit) {
+            Ok(()) => Ok(()),
             Err(error) => Err(ExecutionError::Fault(error.widen())),
         }
     }
@@ -1172,6 +1203,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
     }
 }
 
+/// Current unhandled native promises. The identity is local to the
+/// observing realm and a later handler can change the result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnhandledRejections {
+    None,
+    One(ObjectId),
+    Multiple,
+}
+
 #[derive(Clone, Copy)]
 enum Entry<'a> {
     Script(&'a Program<&'a [u8]>),
@@ -1266,14 +1306,17 @@ impl<H: Runtime> State<H> {
         }
     }
 
-    fn has_unhandled_rejection(&mut self, host: &H) -> Result<bool, Fault<Infallible>> {
+    fn visit_rejections(
+        &mut self,
+        host: &H,
+        mut visit: impl FnMut(ObjectId) -> ControlFlow<()>,
+    ) -> Result<(), Fault<Infallible>> {
         self.budget
             .poll(host)
             .map_err(jillclimb_policy::Stop::fault)?;
         let Some(heap) = &self.heap else {
-            return Ok(false);
+            return Ok(());
         };
-        let mut rejected = false;
         for index in 0..heap.slot_count_compact()? {
             self.budget
                 .spend(host, Resource::Fuel, 1)
@@ -1281,15 +1324,14 @@ impl<H: Runtime> State<H> {
             if let Some(ObjectKind::Promise(promise)) = heap.object_at_compact(index)?
                 && !promise.handled()
                 && matches!(promise.result(), Some(Settlement::Rejected(_)))
+                && visit(ObjectId::new(index)).is_break()
             {
-                rejected = true;
                 break;
             }
         }
         self.budget
             .poll(host)
-            .map_err(jillclimb_policy::Stop::fault)?;
-        Ok(rejected)
+            .map_err(jillclimb_policy::Stop::fault)
     }
 
     async fn restore<R>(
