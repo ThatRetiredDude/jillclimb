@@ -242,3 +242,39 @@ fn cancelled_on_release() {
         }
     }
 }
+
+/// Work exhaustion in a later pattern stays terminal when release signals
+/// cancellation. At the exact work bound cancellation beats the syntax error.
+#[test]
+fn late_error_keeps_first_stop() {
+    for source in ["/a/; /(?=b)b/u; /(/", r"/a/; /(?=b)b/u; /(?<x>.)\k<y>/u"] {
+        let end = u32::try_from(source.len()).unwrap();
+        let nodes = [literal(0, 3), literal(5, 14), literal(16, end)];
+        for mut policy in [Policy::default(), Policy::permissive()] {
+            let host = Storage::default();
+            let mut budget = Budget::new(&policy);
+            assert_eq!(
+                finish(check(&host, &mut budget, source, &nodes)),
+                Err(ParseError::Syntax(16))
+            );
+            released(&budget);
+            let total = budget.used(Resource::ParseWork);
+            for (cap, expected) in [
+                (total - 1, Fault::Exhausted(Resource::ParseWork)),
+                (total, Fault::Cancelled),
+            ] {
+                let host = Storage::default();
+                *host.mode.lock().unwrap() = Mode::CancelOnDrop;
+                policy.set(Resource::ParseWork, Limit::Finite(cap));
+                let mut budget = Budget::new(&policy);
+                let result = finish(check(&host, &mut budget, source, &nodes));
+                assert!(host.cancelled());
+                assert_eq!(host.requests.load(Relaxed), 1);
+                assert_eq!(budget.used(Resource::ParseWork), cap);
+                assert_eq!(budget.check(&host).as_ref(), Err(&expected));
+                assert_eq!(result, Err(ParseError::Fault(expected)));
+                released(&budget);
+            }
+        }
+    }
+}
