@@ -21,6 +21,74 @@ fn check(source: &str) {
     }
 }
 
+/// A primitive can inherit the largest array-like length. Overflow must
+/// throw before reading the last item or writing the first extra one.
+#[test]
+fn primitive_insertion_at_length_bound() {
+    check(
+        r#"
+        const p = Number.prototype, n = 9007199254740991;
+        p.length = n;
+        Object.defineProperty(p, n - 1, {get() {throw 1}});
+        Object.defineProperty(p, n, {set(v) {throw 2}});
+        function rejected(f) {
+            try { f.call(7, 9); return false } catch (e) { return e instanceof TypeError }
+        }
+        rejected(Array.prototype.push) && rejected(Array.prototype.unshift) &&
+            Array.prototype.push.call(7) === n
+        "#,
+    );
+}
+
+/// A proxy in the prototype chain sees the same primitive box on read
+/// and write. An abrupt presence test preserves the preceding move.
+#[test]
+fn intercepted_primitive_move() {
+    check(
+        r#"
+        let box, log = "", caught = false;
+        const marker = {};
+        Number.prototype.length = 100;
+        Object.setPrototypeOf(Number.prototype, new Proxy({}, {
+            has(t, k) { log += "h" + k; if (k === "99") return true; throw marker },
+            get(t, k, r) { log += "g" + k; box = r; return r.valueOf() },
+            set(t, k, v, r) {
+                log += "s" + k;
+                if (r !== box) throw 1;
+                return Reflect.defineProperty(r, k, {value: v});
+            }
+        }));
+        try { Array.prototype.unshift.call(7, 9) } catch (e) { caught = e === marker }
+        caught && log === "h99g99s100h98" && box[100] === 7 &&
+            Object.hasOwn(box, 100) && !Object.hasOwn(box, 0) && box.length === 100
+        "#,
+    );
+}
+
+/// A proxy revoked during a read can block the next deletion directly
+/// or intercept the next assignment through the receiver's prototype.
+#[test]
+fn revoked_between_read_and_edit() {
+    check(
+        r#"
+        let reads = 0, rejected = 0;
+        const t = {length: 1, get 0() { ++reads; p.revoke(); return 8 }};
+        const p = Proxy.revocable(t, {});
+        try { Array.prototype.pop.call(p.proxy) } catch (e) {
+            if (e instanceof TypeError) ++rejected;
+        }
+        const parent = Proxy.revocable({}, {set() {throw 1}});
+        const x = {get length() { ++reads; parent.revoke(); return 1 }};
+        Object.setPrototypeOf(x, parent.proxy);
+        try { Array.prototype.push.call(x, 9) } catch (e) {
+            if (e instanceof TypeError) ++rejected;
+        }
+        rejected === 2 && reads === 2 && Object.hasOwn(t, 0) &&
+            t.length === 1 && !Object.hasOwn(x, 1)
+        "#,
+    );
+}
+
 /// Empty calls still set length. The removed element is read directly,
 /// then each moved element is checked for presence. Deletion precedes
 /// the final length update and rejection prevents subsequent operations.
