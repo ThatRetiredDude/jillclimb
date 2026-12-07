@@ -359,11 +359,8 @@ impl<H: BigIntHost> BigInts<H> {
     {
         for index in 1..=last {
             let id = BigIntId::new(index);
-            match self.get(id)?.compare(value, tick) {
-                Ok(Ordering::Equal) => return Ok(Some(id)),
-                Ok(Ordering::Less | Ordering::Greater) => {}
-                Err(Error::Interrupted(cause)) => return Err(cause),
-                Err(_) => return Err(Fault::InvalidState.into()),
+            if self.get(id)?.compare(value, tick)? == Ordering::Equal {
+                return Ok(Some(id));
             }
         }
         Ok(None)

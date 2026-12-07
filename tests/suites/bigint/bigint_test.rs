@@ -37,10 +37,37 @@ fn ordering() {
         Ok(Ordering::Less)
     );
     assert_eq!(smaller.compare(smaller, &mut tick), Ok(Ordering::Equal));
-    assert_eq!(
-        smaller.compare(larger, &mut || Err(17)),
-        Err(Error::Interrupted(17))
-    );
+    assert_eq!(smaller.compare(larger, &mut || Err(17)), Err(17));
+}
+
+/// Sign, size and the first differing limb determine the work charged.
+/// Refusal at any step returns the original borrowed error immediately.
+#[test]
+fn comparison_stops() {
+    let lhs = BigInt::new(true, &[1, 2, 3]).unwrap();
+    let refused = &io::Error::other("meter stopped");
+    for (rhs, steps, order) in [
+        (lhs.negated(), 1, Ordering::Less),
+        (BigInt::NEG_ONE, 1, Ordering::Less),
+        (BigInt::new(true, &[0, 0, 4]).unwrap(), 2, Ordering::Greater),
+        (BigInt::new(true, &[2, 2, 3]).unwrap(), 4, Ordering::Greater),
+        (lhs, 4, Ordering::Equal),
+    ] {
+        for limit in 0..=steps {
+            let mut calls = 0;
+            let result: Result<Ordering, &io::Error> = lhs.compare(rhs, &mut || {
+                calls += 1;
+                if calls > limit { Err(refused) } else { Ok(()) }
+            });
+            if limit == steps {
+                assert_eq!(result.unwrap(), order);
+                assert_eq!(calls, steps);
+            } else {
+                assert!(std::ptr::eq(result.unwrap_err(), refused));
+                assert_eq!(calls, limit + 1);
+            }
+        }
+    }
 }
 
 fn integer(value: i128, buffer: &mut [u32; 4]) -> BigInt<'_> {
@@ -202,8 +229,8 @@ fn interruption() {
 #[test]
 fn error_diagnostics() {
     let n = BigInt::new(false, &[3]).unwrap();
-    let error = n
-        .compare(n, &mut || Err(io::Error::other("private")))
+    let error = Arithmetic::Add
+        .apply(n, n, &mut [0; 2], &mut || Err(io::Error::other("private")))
         .unwrap_err();
     assert_eq!(error.to_string(), "BigInt operation interrupted");
     assert!(error.source().unwrap().is::<io::Error>());

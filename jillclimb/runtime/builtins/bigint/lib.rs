@@ -114,12 +114,13 @@ impl<'a> BigInt<'a> {
         }
     }
 
+    /// Compare borrowed canonical values. Only the caller's work meter can fail.
     pub fn compare<E>(
         self,
         other: Self,
         tick: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Ordering, Error<E>> {
-        tick().map_err(Error::Interrupted)?;
+    ) -> Result<Ordering, E> {
+        tick()?;
         if self.negative != other.negative {
             return Ok(other.negative.cmp(&self.negative));
         }
@@ -372,7 +373,9 @@ fn add<'a, 'b, E>(
     tick: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<BigInt<'a>, Error<E>> {
     let opposite = left.negative != right.negative;
-    if opposite && compare(left.limbs, right.limbs, tick)? == Ordering::Less {
+    if opposite
+        && compare(left.limbs, right.limbs, tick).map_err(Error::Interrupted)? == Ordering::Less
+    {
         core::mem::swap(&mut left, &mut right);
     }
     let mut carry = false;
@@ -451,7 +454,10 @@ fn divide<'a, E>(
                 (*digit, carry) = digit.carrying_add(*digit, carry);
             }
             result <<= 1;
-            if carry || compare(remainder, right.limbs, tick)? != Ordering::Less {
+            if carry
+                || compare(remainder, right.limbs, tick).map_err(Error::Interrupted)?
+                    != Ordering::Less
+            {
                 result |= 1;
                 let mut borrow = false;
                 for (digit, divisor) in remainder.iter_mut().zip(right.limbs) {
@@ -475,12 +481,12 @@ fn compare<E>(
     lhs: &[u32],
     rhs: &[u32],
     tick: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Ordering, Error<E>> {
+) -> Result<Ordering, E> {
     if lhs.len() != rhs.len() {
         return Ok(lhs.len().cmp(&rhs.len()));
     }
     for (left, right) in lhs.iter().zip(rhs).rev() {
-        tick().map_err(Error::Interrupted)?;
+        tick()?;
         if left != right {
             return Ok(left.cmp(right));
         }

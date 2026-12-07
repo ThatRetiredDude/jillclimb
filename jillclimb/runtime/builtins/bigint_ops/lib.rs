@@ -323,7 +323,7 @@ where
     let lhs = store.get(left)?;
     let mut tick = || budget.charge(host, Resource::Fuel, 1);
     match right {
-        Operand::BigInt(id) => Ok(Some(lhs.compare(store.get(id)?, &mut tick).map_err(fault)?)),
+        Operand::BigInt(id) => Ok(Some(lhs.compare(store.get(id)?, &mut tick)?)),
         Operand::Number(number) => {
             jillclimb_bigint_convert::compare_number(lhs, number, &mut tick).map_err(fault)
         }
@@ -336,7 +336,7 @@ where
                 return Ok(None);
             };
             let mut tick = || guard.charge(host, Resource::Fuel, 1);
-            Ok(Some(lhs.compare(rhs, &mut tick).map_err(fault)?))
+            Ok(Some(lhs.compare(rhs, &mut tick)?))
         }
     }
 }
