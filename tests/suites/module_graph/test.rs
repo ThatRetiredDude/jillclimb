@@ -967,6 +967,7 @@ fn static_resolver_does_not_authorize_import_calls() {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let request =
             jillclimb_interpreter::DynamicRequest::new(code.borrowed().unwrap(), &[0xd800]);
+        assert_eq!(request.referrer_id(), None);
         assert_eq!(request.referrer().source(), Some(source));
         assert_eq!(request.specifier(), &[0xd800]);
         assert!(matches!(

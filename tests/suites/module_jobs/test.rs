@@ -4,6 +4,7 @@
 
 use std::collections::TryReserveError;
 use std::pin::pin;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
@@ -11,8 +12,8 @@ use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, Capability, Checkpoint, CompileOptions, DynamicRequest, ErrorKind, ExecutionError,
     ExtensionHost, Fault, Goal, Host, Limit, ModuleKey, ModuleLoader, ModuleRequest,
-    ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource, SnapshotError, SnapshotReader,
-    SnapshotWriter, Value, compile, export_cache, import_cache,
+    ModuleResolution, ModuleSlot, Policy, Program, Realm, ReferrerId, Resource, SnapshotError,
+    SnapshotReader, SnapshotWriter, Value, compile, export_cache, import_cache,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -69,6 +70,7 @@ jillclimb_host::implement_storage!(Services => storage);
 #[derive(Default)]
 struct Loader {
     calls: AtomicUsize,
+    referrer: Mutex<Option<ReferrerId>>,
     links: AtomicUsize,
     suspend_link: AtomicBool,
     deny: AtomicBool,
@@ -106,6 +108,7 @@ impl ModuleLoader for Loader {
         request: DynamicRequest<'_>,
     ) -> Result<ModuleResolution, Self::Error> {
         self.calls.fetch_add(1, Relaxed);
+        *self.referrer.lock().unwrap() = request.referrer_id();
         pause(&self.suspend).await;
         if self.fail.load(Relaxed) {
             return Err(Vec::<u64>::new().try_reserve_exact(usize::MAX).unwrap_err());
@@ -213,6 +216,39 @@ fn pending_request_is_lazy_and_owned() {
             Some(())
         );
         assert_eq!(script(&realm, "seen"), Value::Number(111.0));
+    }
+}
+
+/// Identical module images have distinct referrers. Each repeated job
+/// presents the inspected identity again when asking for a fresh grant.
+#[test]
+fn referrer_identity() {
+    let imports = "import('dep'); import('dep')";
+    let registry = [
+        program(Goal::Module, "export const x = 1"),
+        program(Goal::Module, imports),
+        program(Goal::Module, imports),
+    ];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::new();
+        let realm = Realm::new(&host, &policy);
+        let loader = Loader::default();
+        let mut previous = None;
+        for key in [ModuleKey(1), ModuleKey(2)] {
+            run(pin!(realm.execute_module(key, &registry, &loader))).unwrap();
+            let id = realm
+                .pending_module(|request| request.referrer_id().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_ne!(Some(id), previous);
+            for _ in 0..2 {
+                assert!(run(pin!(realm.run_next_module_job(&registry, &loader))).unwrap());
+                assert_eq!(*loader.referrer.lock().unwrap(), Some(id));
+            }
+            drain(&realm, &registry, &loader);
+            previous = Some(id);
+        }
+        assert_eq!(loader.calls.load(Relaxed), 4);
     }
 }
 

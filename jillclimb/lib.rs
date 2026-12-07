@@ -34,7 +34,7 @@ pub use jillclimb_jobs::{JobHost, JobSlot};
 pub use jillclimb_lower::{LowerFrame, LowerHost};
 pub use jillclimb_module_graph::{
     DynamicRequest, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot,
-    module_specifier,
+    ReferrerId, module_specifier,
 };
 pub use jillclimb_parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Tree};
 pub use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};

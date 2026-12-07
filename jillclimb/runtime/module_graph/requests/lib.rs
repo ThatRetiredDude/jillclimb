@@ -81,6 +81,7 @@ impl Root {
 /// contain unpaired surrogates. The referrer grants no host capabilities.
 pub struct DynamicRequest<'a> {
     referrer: Program<&'a [u8]>,
+    referrer_id: Option<ReferrerId>,
     specifier: &'a [u16],
 }
 
@@ -88,6 +89,7 @@ impl<'a> DynamicRequest<'a> {
     pub const fn new(referrer: Program<&'a [u8]>, specifier: &'a [u16]) -> Self {
         Self {
             referrer,
+            referrer_id: None,
             specifier,
         }
     }
@@ -96,10 +98,22 @@ impl<'a> DynamicRequest<'a> {
         &self.referrer
     }
 
+    /// Identity of the retained source in this running instance.
+    /// Synthetic requests constructed with `new` have no identity.
+    pub const fn referrer_id(&self) -> Option<ReferrerId> {
+        self.referrer_id
+    }
+
     pub const fn specifier(&self) -> &[u16] {
         self.specifier
     }
 }
+
+/// Compare only during one registry's lifetime in the same running instance.
+/// This identifies guest data. It authenticates no source and grants no
+/// authority. Discard associations on restore or when changing registries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReferrerId(u32);
 
 /// Read-only decoded names. Attribute keys are sorted by UTF-16 code units.
 pub struct ModuleRequest<'a> {
@@ -134,6 +148,11 @@ impl ModuleRequest<'_> {
         };
         self.program.text(text)
     }
+}
+
+/// Attach the source index used by the instance's loaded-module table.
+pub const fn identify_referrer(request: &mut DynamicRequest<'_>, index: u32) {
+    request.referrer_id = Some(ReferrerId(index));
 }
 
 /// Inspect a static request when preparing a registry. Non-request rows

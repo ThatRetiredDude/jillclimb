@@ -186,6 +186,9 @@
   even after foreign callbacks, and reject foreign module owners on restore.
   `Realm::pending_module` exposes the oldest ready request while the realm is
   locked. Treat the retained referrer and exact UTF-16 specifier as guest data.
+  Compare `ReferrerId` only within the lifetime of a single registry and
+  running instance. Discard host associations on restore. Equal text can
+  belong to distinct referrers. Identity grants no authority or authenticity.
   `Realm::run_next_module_job` requires a fresh `ModuleLoader::resolve_dynamic`
   grant, including after restore and on repeated requests. Both grants default
   to denial. Recheck consent across loader suspensions and keep registry keys

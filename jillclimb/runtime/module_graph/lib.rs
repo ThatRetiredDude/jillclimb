@@ -15,7 +15,8 @@ use jillclimb_table::Table;
 use jillclimb_value::ObjectId;
 
 pub use jillclimb_requests::{
-    DynamicRequest, ModuleLoader, ModuleRequest, ModuleResolution, Root, module_specifier,
+    DynamicRequest, ModuleLoader, ModuleRequest, ModuleResolution, ReferrerId, Root,
+    identify_referrer, module_specifier,
 };
 pub use jillclimb_table::{LinkError, ModuleKey, ModuleSlot};
 

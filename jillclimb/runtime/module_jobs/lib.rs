@@ -66,10 +66,9 @@ where
     if heap.realm_of(import.promise)? != RealmId::PRIMARY || programs.source_of(id)? != Some(id) {
         return Err(Fault::InvalidState);
     }
-    Ok(DynamicRequest::new(
-        programs.borrowed(id)?,
-        heap.string(import.specifier)?,
-    ))
+    let mut request = DynamicRequest::new(programs.borrowed(id)?, heap.string(import.specifier)?);
+    jillclimb_module_graph::identify_referrer(&mut request, id.0);
+    Ok(request)
 }
 
 /// Each operation requires a fresh loader grant, including memoized
