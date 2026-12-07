@@ -15,6 +15,21 @@ use std::thread;
 /// or the diagnostic is missing, different or misplaced.
 #[track_caller]
 pub fn check(accepted: &str, from: &str, to: &str, code: &str) {
+    check_edit(accepted, from, to, code, 1);
+}
+
+/// Require two diagnostics of the same kind at distinct sites in a single
+/// edit. Mixing invariant lifetimes can fail in both directions.
+///
+/// # Panics
+/// Fails under the same conditions as [`check`], or if either site is missing.
+#[track_caller]
+pub fn check_pair(accepted: &str, from: &str, to: &str, code: &str) {
+    check_edit(accepted, from, to, code, 2);
+}
+
+#[track_caller]
+fn check_edit(accepted: &str, from: &str, to: &str, code: &str, count: usize) {
     let (prefix, suffix) = accepted.split_once(from).expect("missing edit");
     assert!(!from.is_empty() && accepted.rfind(from) == Some(prefix.len()));
     assert!(!from.contains('\n') && !to.contains('\n'));
@@ -47,21 +62,24 @@ pub fn check(accepted: &str, from: &str, to: &str, code: &str) {
     let diagnostics = String::from_utf8(invalid.stderr).unwrap();
     let location = format!("<anon>:{line}:");
     let expected = format!(": error[{code}]:");
-    let matched = diagnostics.lines().any(|msg| {
-        let Some(msg) = msg.strip_prefix(&location) else {
-            return false;
-        };
-        let Some((column, _)) = msg.split_once(&expected) else {
-            return false;
-        };
-        column.parse().is_ok_and(|value| span.contains(&value))
-    });
-    let single = diagnostics
-        .lines()
-        .any(|msg| msg.starts_with("error: aborting due to 1 previous error"));
+    let mut sites = Vec::new();
+    for msg in diagnostics.lines() {
+        if let Some(msg) = msg.strip_prefix(&location)
+            && let Some((column, _)) = msg.split_once(&expected)
+        {
+            let column = column.parse().unwrap();
+            assert!(
+                span.contains(&column) && !sites.contains(&column),
+                "{diagnostics}"
+            );
+            sites.push(column);
+        }
+    }
+    let summary = format!("error: aborting due to {count} previous error");
+    let exact = diagnostics.lines().any(|msg| msg.starts_with(&summary));
     assert!(
-        matched && single,
-        "expected {code} on line {line} in {span:?}\n{rejected}\n{diagnostics}"
+        sites.len() == count && exact,
+        "expected {count} {code} on line {line} in {span:?}\n{rejected}\n{diagnostics}"
     );
 }
 

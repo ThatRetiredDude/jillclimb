@@ -11,7 +11,7 @@ use jillclimb_bytecode::{
     Cursor, Declaration, Function, FunctionId, FunctionKind, Instruction, Layout, Limbs,
     MethodKind, Register, Sections, Target, Text, UnaryOp,
 };
-use jillclimb_bytecode::{Forward, Goal, ModuleEntry, ModuleEntryId, PatchOwner, Program};
+use jillclimb_bytecode::{Forward, Goal, ModuleEntry, ModuleEntryId, Program};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
 struct Storage;
@@ -420,12 +420,12 @@ fn branch_targets() {
             layout,
         ))
         .unwrap();
-        let mut owner = PatchOwner::default();
-        let mut writer = builder.writer(&mut owner);
-        let pending = writer.forward(Forward::Branch { test, when }).unwrap();
-        let from = pending.target();
-        let end = writer.emit(Instruction::Throw { src: test }).unwrap();
-        let result = writer.patch(pending, target);
+        let (from, end, result) = builder.writer(|mut writer| {
+            let pending = writer.forward(Forward::Branch { test, when }).unwrap();
+            let from = pending.target();
+            let end = writer.emit(Instruction::Throw { src: test }).unwrap();
+            (from, end, writer.patch(pending, target))
+        });
         if target == end {
             result.unwrap();
             let code = ready(builder.finish(&Storage, &mut memory)).unwrap();
@@ -446,10 +446,10 @@ fn branch_targets() {
     }
 }
 
-/// Equal layouts and identical pending instructions confer no cross-program
-/// write authority. Only the unchanged destination's own patch can resolve it.
+/// Only the completed writer can publish, even if a nested writer resolves
+/// an instruction identical to the abandoned one at the same address.
 #[test]
-fn foreign_patch() {
+fn abandoned_patch() {
     let layout = Layout {
         registers: 1,
         constants: 0,
@@ -463,18 +463,14 @@ fn foreign_patch() {
             ready(Builder::new(&Storage, &mut first, "", options, layout)).unwrap();
         let (mut b, mut right) =
             ready(Builder::new(&Storage, &mut second, "", options, layout)).unwrap();
-        let mut owner_a = PatchOwner::default();
-        let mut owner_b = PatchOwner::default();
-        let mut wa = a.writer(&mut owner_a);
-        let mut wb = b.writer(&mut owner_b);
-        let foreign = wa.forward(Forward::Jump).unwrap();
-        let own = wb.forward(Forward::Jump).unwrap();
-        assert_eq!(own.target(), foreign.target());
-        assert!(matches!(
-            wb.patch(foreign, Target(0)),
-            Err(Fault::Bytecode(BytecodeError::ForeignPatch))
-        ));
-        wb.patch(own, Target(0)).unwrap();
+        a.writer(|mut outer| {
+            let abandoned = outer.forward(Forward::Jump).unwrap();
+            b.writer(|mut inner| {
+                let own = inner.forward(Forward::Jump).unwrap();
+                assert_eq!(own.target(), abandoned.target());
+                inner.patch(own, Target(0)).unwrap();
+            });
+        });
         assert!(matches!(
             ready(a.finish(&Storage, &mut left)),
             Err(Fault::Bytecode(BytecodeError::Incomplete))
@@ -486,6 +482,64 @@ fn foreign_patch() {
         );
         drop(left);
         assert_eq!(first.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Live handles survive further emissions. Either resolution order preserves
+/// the two instructions and their distinct destinations.
+#[test]
+fn multiple_forward_patches() {
+    let layout = Layout {
+        registers: 1,
+        constants: 0,
+        instructions: 3,
+    };
+    let test = Register(0);
+    let when = Condition::NotNullish;
+    for policy in [Policy::default(), Policy::permissive()] {
+        for reverse in [false, true] {
+            let mut budget = Budget::new(&policy);
+            let (mut builder, mut guard) = ready(Builder::new(
+                &Storage,
+                &mut budget,
+                "",
+                CompileOptions::default(),
+                layout,
+            ))
+            .unwrap();
+            builder
+                .writer(|mut writer| {
+                    let first = writer.forward(Forward::Jump)?;
+                    let second = writer.forward(Forward::Branch { test, when })?;
+                    let next = second.target();
+                    let end = writer.emit(Instruction::Return { src: test })?;
+                    if reverse {
+                        writer.patch(second, end)?;
+                        writer.patch(first, next)
+                    } else {
+                        writer.patch(first, next)?;
+                        writer.patch(second, end)
+                    }
+                })
+                .unwrap();
+            let program = ready(builder.finish(&Storage, &mut guard)).unwrap();
+            assert_eq!(
+                program.instruction(Target(0)),
+                Some(Instruction::Jump { target: Target(1) })
+            );
+            assert_eq!(
+                program.instruction(Target(1)),
+                Some(Instruction::Branch {
+                    test,
+                    when,
+                    target: Target(2)
+                })
+            );
+            assert_eq!(
+                program.instruction(Target(2)),
+                Some(Instruction::Return { src: test })
+            );
+        }
     }
 }
 
@@ -1180,10 +1234,11 @@ fn generator_phases() {
         code.emit(ret).unwrap();
         for op in body {
             if let Instruction::YieldResult { dst, src, .. } = op {
-                let mut owner = PatchOwner::default();
-                let mut writer = code.writer(&mut owner);
-                let pending = writer.forward(Forward::YieldResult { dst, src }).unwrap();
-                writer.patch(pending, Target(4)).unwrap();
+                code.writer(|mut writer| {
+                    let pending = writer.forward(Forward::YieldResult { dst, src })?;
+                    writer.patch(pending, Target(4))
+                })
+                .unwrap();
             } else {
                 code.emit(op).unwrap();
             }

@@ -3,6 +3,7 @@
 
 use core::convert::Infallible;
 use core::future::Future;
+use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::ops::Range;
 use core::pin::pin;
@@ -540,13 +541,14 @@ impl<H: CodeHost> Builder<H> {
         Ok(target)
     }
 
-    /// Exclusively borrow both the builder and a distinct identity for this
-    /// session. A live patch prevents reusing its identity for another writer.
-    pub const fn writer<'a>(&'a mut self, owner: &'a mut PatchOwner) -> Writer<'a, H> {
-        Writer {
+    /// Open an exclusive, synchronous scope for forward instructions.
+    /// The callback can hold multiple patches and resolve them in any order.
+    /// Its result cannot contain this writer or any patch it issued.
+    pub fn writer<R>(&mut self, write: impl for<'id> FnOnce(Writer<'id, H>) -> R) -> R {
+        write(Writer {
             builder: self,
-            owner,
-        }
+            scope: PhantomData,
+        })
     }
 
     /// Verify the entire final image, including unreachable instructions.
@@ -618,19 +620,17 @@ impl<H: CodeHost> PendingWrites for Builder<H> {
     }
 }
 
-/// A session identity. The byte ensures distinct live owners have distinct
-/// addresses. Its address is never stored in program data.
-#[derive(Default)]
-pub struct PatchOwner {
-    _identity: u8,
+// Using 'id in both argument and return positions makes it invariant.
+// Neither a writer nor a patch can shorten its scope to match another one.
+type Scope<'id> = PhantomData<fn(&'id ()) -> &'id ()>;
+
+/// Exclusive access to instructions during one call to [`Builder::writer`].
+pub struct Writer<'id, H: CodeHost> {
+    builder: &'id mut Builder<H>,
+    scope: Scope<'id>,
 }
 
-pub struct Writer<'a, H: CodeHost> {
-    builder: &'a mut Builder<H>,
-    owner: &'a PatchOwner,
-}
-
-impl<'a, H: CodeHost> Writer<'a, H> {
+impl<'id, H: CodeHost> Writer<'id, H> {
     pub const fn current(&self) -> Target {
         self.builder.current()
     }
@@ -639,32 +639,30 @@ impl<'a, H: CodeHost> Writer<'a, H> {
         self.builder.emit(instruction)
     }
 
-    pub fn forward(&mut self, instruction: Forward) -> Result<Patch<'a>, Fault<H::Error>> {
+    pub fn forward(&mut self, instruction: Forward) -> Result<Patch<'id>, Fault<H::Error>> {
         let site = match Site::open(self.builder, instruction) {
             Ok(site) => site,
             Err(error) => return Err(error.widen()),
         };
         Ok(Patch {
-            owner: self.owner,
+            scope: self.scope,
             site,
             instruction,
         })
     }
 
-    /// A failed write leaves the instruction pending and prevents publication.
-    pub fn patch(&mut self, patch: Patch<'_>, to: Target) -> Result<(), Fault<H::Error>> {
-        let (site, edge) = match patch.take(self.owner) {
-            Ok(pair) => pair,
-            Err(error) => return Err(Fault::Bytecode(error)),
-        };
+    /// Recheck the reserved bytes in the view being written. A failed write
+    /// leaves the instruction pending and prevents publication.
+    pub fn patch(&mut self, patch: Patch<'id>, to: Target) -> Result<(), Fault<H::Error>> {
+        let (site, edge) = patch.into_parts();
         self.builder.resolve(site, edge, to).map_err(Fault::widen)
     }
 }
 
-/// Only a forward instruction issues a patch. Resolving one consumes it.
-#[must_use]
-pub struct Patch<'a> {
-    owner: &'a PatchOwner,
+/// Only the issuing writer can resolve this forward instruction.
+#[must_use = "unresolved patches prevent the builder from finishing"]
+pub struct Patch<'id> {
+    scope: Scope<'id>,
     site: Site,
     instruction: Forward,
 }
@@ -674,11 +672,8 @@ impl Patch<'_> {
         self.site.target()
     }
 
-    fn take(self, owner: &PatchOwner) -> Result<(Site, Forward), BytecodeError> {
-        if !core::ptr::eq(self.owner, owner) {
-            return Err(BytecodeError::ForeignPatch);
-        }
-        Ok((self.site, self.instruction))
+    const fn into_parts(self) -> (Site, Forward) {
+        (self.site, self.instruction)
     }
 }
 

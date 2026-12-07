@@ -76,6 +76,11 @@
   or lease to its owner and valid lifetime, or reject stale and foreign use
   before mutation. Recheck every changing host view. A typed handle grants
   no exemption from metering, verification, cancellation or authority checks.
+- Keep `Builder::writer` synchronous and exclusive. Give each invocation
+  a fresh invariant lifetime shared by its writer and move-only patches.
+  Allow multiple live patches. Keep the builder and raw write sites private
+  during the callback. Recheck the entire pending instruction in the mutable
+  view used to resolve it. An abandoned or failed patch must prevent publication.
 - Distinguish invalid patch sites, operands and control flow, incompatible
   images, malformed records, changing storage, refusal and exhausted limits.
   Test the precise error, cleanup and publication of state at public entry

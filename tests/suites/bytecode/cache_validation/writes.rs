@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use jillclimb_host::{Local, run, storage};
 use jillclimb_interpreter::bytecode::{
     Builder, BytecodeError, Constant, ConstantId, Forward, FunctionId, Instruction, Layout,
-    ModuleEntryId, PatchOwner, Register, Target, Text,
+    ModuleEntryId, Register, Target, Text,
 };
 use jillclimb_interpreter::{
     Budget, CacheReader, CodeHost, CompileOptions, Fault, Goal, Host, PatternHost, PatternSlot,
@@ -208,17 +208,17 @@ fn pending_writes_recheck_the_image() {
                 assert_eq!(writes, 1);
                 assert_eq!(memory.used(Resource::CompileWork), 6);
                 let constant = b.constant(Constant::BigInt(limbs)).unwrap();
-                let mut owner = PatchOwner::default();
-                let mut writer = b.writer(&mut owner);
-                let patch = host.retry(|| writer.forward(Forward::Jump));
-                assert_eq!(patch.target(), Target(0));
-                let reg = Register(0);
-                let entry = writer
-                    .emit(Instruction::LoadConstant { dst: reg, constant })
-                    .unwrap();
-                writer.emit(Instruction::Return { src: reg }).unwrap();
-                host.0.store(hidden, Relaxed);
-                let patched = writer.patch(patch, entry);
+                let (entry, patched) = b.writer(|mut writer| {
+                    let patch = host.retry(|| writer.forward(Forward::Jump));
+                    assert_eq!(patch.target(), Target(0));
+                    let reg = Register(0);
+                    let entry = writer
+                        .emit(Instruction::LoadConstant { dst: reg, constant })
+                        .unwrap();
+                    writer.emit(Instruction::Return { src: reg }).unwrap();
+                    host.0.store(hidden, Relaxed);
+                    (entry, writer.patch(patch, entry))
+                });
                 host.0.store(1, Relaxed);
                 let result = run(b.finish(&host, &mut memory));
                 if hidden == 1 {

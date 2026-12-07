@@ -6,7 +6,7 @@ use core::num::NonZeroU32;
 use jillclimb_records::{Condition, Instruction, Register, Target};
 
 /// Internal to the compiler. Its private scratch frames carry sites within
-/// one synchronous pass, while the public writer also borrows a session key.
+/// one synchronous pass. Public patches are scoped to the issuing writer.
 pub trait PendingWrites {
     type Error;
 

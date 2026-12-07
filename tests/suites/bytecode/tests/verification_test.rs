@@ -12,8 +12,8 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
     BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, ConstantId,
-    Cursor, Declaration, Forward, Function, FunctionKind, Instruction, Layout, PatchOwner, Program,
-    Register, Sections, Target, Text, UnaryOp,
+    Cursor, Declaration, Forward, Function, FunctionKind, Instruction, Layout, Program, Register,
+    Sections, Target, Text, UnaryOp,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Reservation, Resource};
 
@@ -301,10 +301,10 @@ fn changed_pending_instruction() {
             };
             let mut budget = Budget::new(&policy);
             let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
-            let mut owner = PatchOwner::default();
-            let mut writer = code.writer(&mut owner);
-            let patch = writer.forward(Forward::Jump).unwrap();
-            let error = writer.patch(patch, Target(0)).unwrap_err();
+            let error = code.writer(|mut writer| {
+                let patch = writer.forward(Forward::Jump).unwrap();
+                writer.patch(patch, Target(0)).unwrap_err()
+            });
             assert!(matches!(error, Fault::Bytecode(BytecodeError::StalePatch)));
             assert_eq!(
                 error.source().unwrap().downcast_ref::<BytecodeError>(),
@@ -331,19 +331,19 @@ fn changed_pending_extent() {
         for end in [size - 1, size + 1] {
             let mut budget = Budget::new(&policy);
             let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
-            let mut owner = PatchOwner::default();
-            let mut writer = code.writer(&mut owner);
-            *host.visible.lock().unwrap() = Some(end);
-            assert!(matches!(
-                writer.forward(Forward::Jump),
-                Err(Fault::Capacity)
-            ));
-            assert_eq!(writer.current(), Target(0));
-            *host.visible.lock().unwrap() = None;
-            let patch = writer.forward(Forward::Jump).unwrap();
-            let to = writer.emit(RETURN).unwrap();
-            *host.visible.lock().unwrap() = Some(end);
-            assert!(matches!(writer.patch(patch, to), Err(Fault::Capacity)));
+            code.writer(|mut writer| {
+                *host.visible.lock().unwrap() = Some(end);
+                assert!(matches!(
+                    writer.forward(Forward::Jump),
+                    Err(Fault::Capacity)
+                ));
+                assert_eq!(writer.current(), Target(0));
+                *host.visible.lock().unwrap() = None;
+                let patch = writer.forward(Forward::Jump).unwrap();
+                let to = writer.emit(RETURN).unwrap();
+                *host.visible.lock().unwrap() = Some(end);
+                assert!(matches!(writer.patch(patch, to), Err(Fault::Capacity)));
+            });
             *host.visible.lock().unwrap() = None;
             assert!(matches!(
                 ready(code.finish(&host, &mut guard)),
@@ -362,10 +362,10 @@ fn cancelled_after_patch() {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
         let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
-        let mut owner = PatchOwner::default();
-        let mut writer = code.writer(&mut owner);
-        let patch = writer.forward(Forward::Jump).unwrap();
-        writer.patch(patch, Target(0)).unwrap();
+        code.writer(|mut writer| {
+            let patch = writer.forward(Forward::Jump).unwrap();
+            writer.patch(patch, Target(0)).unwrap();
+        });
         host.cancelled.store(true, Relaxed);
         assert!(matches!(
             ready(code.finish(&host, &mut guard)),
