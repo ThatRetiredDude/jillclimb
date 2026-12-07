@@ -85,6 +85,23 @@ fn radix_rounding() {
     );
 }
 
+/// Source literals accept fewer radices than `parseInt` and require complete
+/// input even when the integer prefix is already too large for binary64.
+#[test]
+fn literal_and_integer_prefix_boundaries() {
+    let digits = [u16::from(b'1'); 2];
+    for (radix, expected) in [(0, 11.0), (3, 4.0), (36, 37.0)] {
+        assert_eq!(literal(&digits, radix, FREE), Ok(None));
+        assert_eq!(parse_int(&digits, i32::from(radix), FREE), Ok(expected));
+    }
+    let mut digits = vec![u16::from(b'1'); 1100];
+    assert_eq!(literal(&digits, 2, FREE), Ok(Some(f64::INFINITY)));
+    // This unpaired surrogate has an ASCII digit in its low byte.
+    digits.push(0xd831);
+    assert_eq!(literal(&digits, 2, FREE), Ok(None));
+    assert_eq!(parse_int(&digits, 2, FREE), Ok(f64::INFINITY));
+}
+
 /// Conversion propagates the original meter failure at every consumed unit,
 /// including ignored separators. Retrying starts from the original input.
 #[test]
@@ -213,6 +230,42 @@ fn string_metering() {
             assert_eq!(result, Err(limit), "{text}");
             assert_eq!(count, limit + 1);
         }
+    }
+}
+
+/// An incomplete Infinity token has no numeric prefix. Charge the first
+/// mismatch before rejecting it, without reading the suffix or writing digits.
+#[test]
+fn infinity_lookahead() {
+    fn meter(limit: usize) -> impl FnMut() -> Result<(), usize> {
+        let mut remaining = limit;
+        move || {
+            remaining = remaining.checked_sub(1).ok_or(limit)?;
+            Ok(())
+        }
+    }
+
+    let token: Vec<_> = "-Infinity".encode_utf16().collect();
+    for at in 1..=token.len() {
+        let mut input = token[..at].to_vec();
+        input.extend([0xd800, u16::from(b'0')]);
+        let mut output = [b'?'; 4];
+        assert_eq!(parse_float(&input, meter(at)), Err(at));
+        assert_eq!(string_to_number(&input, meter(at)), Err(at));
+        assert_eq!(intl(&input, &mut output, meter(at)).unwrap_err(), at);
+        assert_eq!(output, [b'?'; 4]);
+
+        let prefix = parse_float(&input, meter(at + 1)).unwrap();
+        if at == token.len() {
+            assert_eq!(prefix, f64::NEG_INFINITY);
+        } else {
+            assert!(prefix.is_nan());
+        }
+        assert!(string_to_number(&input, meter(at + 1)).unwrap().is_nan());
+        assert!(
+            matches!(intl(&input, &mut output, meter(at + 1)), Ok(Some(Intl::Special(n))) if n.is_nan())
+        );
+        assert_eq!(output, [b'?'; 4]);
     }
 }
 
