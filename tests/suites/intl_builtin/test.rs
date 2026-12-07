@@ -3,8 +3,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::collections::TryReserveError;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
@@ -274,6 +275,118 @@ fn refused_normalization() {
         assert_eq!(js.heap.string(out).unwrap().len(), 64 * 18);
         js.host.cancel.store(true, Relaxed);
         assert!(matches!(js.normalize(input, form), Err(Fault::Cancelled)));
+    }
+}
+
+/// An inconsistent writable view can either shorten or lengthen the measured
+/// normalization. Neither mismatch may publish output or refund spent fuel.
+#[test]
+fn changed_normalization_length() {
+    struct Changing<'a>(&'a AtomicU16);
+
+    impl Host for Changing<'_> {
+        type Error = TryReserveError;
+
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    impl<'a> HeapHost for Changing<'a> {
+        type HeapSlots = Vec<HeapSlot>;
+        type StringUnits = Units<'a>;
+
+        async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+            Local.heap_slots(count).await
+        }
+
+        async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
+            assert_eq!(count, 4);
+            Ok(Units {
+                replacement: self.0,
+                stable: [0; 4],
+                changed: [0; 4],
+            })
+        }
+    }
+
+    struct Units<'a> {
+        replacement: &'a AtomicU16,
+        stable: [u16; 4],
+        changed: [u16; 4],
+    }
+
+    impl AsRef<[u16]> for Units<'_> {
+        fn as_ref(&self) -> &[u16] {
+            &self.stable
+        }
+    }
+
+    impl AsMut<[u16]> for Units<'_> {
+        fn as_mut(&mut self) -> &mut [u16] {
+            let replacement = self.replacement.load(Relaxed);
+            if replacement == 0 {
+                return &mut self.stable;
+            }
+            self.changed = self.stable;
+            self.changed[1] = replacement;
+            &mut self.changed
+        }
+    }
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (original, changed) in [(0x41, 0x30a), (0x30a, 0x41)] {
+            let replacement = AtomicU16::new(0);
+            let host = Changing(&replacement);
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            ready(heap.reserve(&host, &mut budget, 2, 4)).unwrap();
+            let source = [0x41, original];
+            let input = heap.intern(&host, &mut budget, &source).unwrap();
+            let call = Call {
+                receiver: Value::String(input),
+                new_target: None,
+                args: &[],
+            };
+            let slots = heap.slot_count().unwrap();
+            let memory = budget.used(Resource::MemoryBytes);
+            let fuel = budget.used(Resource::Fuel);
+            replacement.store(changed, Relaxed);
+            let error = ready(jillclimb_intl_builtin::normalize(
+                &host,
+                &mut budget,
+                &mut heap,
+                call,
+            ))
+            .unwrap_err();
+            if changed == 0x30a {
+                assert!(matches!(error, Fault::InvalidState));
+            } else {
+                assert!(matches!(error, Fault::Capacity));
+            }
+            assert_eq!(heap.slot_count().unwrap(), slots);
+            assert_eq!(heap.string(input).unwrap(), source);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(budget.used(Resource::MemoryBytes), memory);
+            assert!(budget.used(Resource::Fuel) > fuel);
+
+            replacement.store(0, Relaxed);
+            let step = ready(jillclimb_intl_builtin::normalize(
+                &host,
+                &mut budget,
+                &mut heap,
+                call,
+            ))
+            .unwrap();
+            let Value::String(output) = result(step) else {
+                panic!("normalized retry")
+            };
+            if original == 0x30a {
+                assert_eq!(heap.string(output).unwrap(), [0xc5]);
+            } else {
+                assert_eq!(output, input);
+            }
+        }
     }
 }
 
