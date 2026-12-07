@@ -320,7 +320,8 @@ fn matching_and_timeouts() {
 }
 
 /// Drop, cancellation, lost grants and scheduler refusal stay outside
-/// guest handlers. Both the host subscription and shared slot are released.
+/// guest handlers. A selected waiter releases its slot on interruption.
+/// Dropping its realm after reuse must leave the new registration intact.
 #[test]
 fn interrupted_suspension() {
     let wait = script("try {Atomics.wait(a,0,0)} catch(e) {1}");
@@ -335,7 +336,14 @@ fn interrupted_suspension() {
             .unwrap();
         let observer = Scheduler::new(&memory);
         let peer = setup(&observer, &policy, &queue, true);
-        for abort in [Abort::Drop, Abort::Cancel, Abort::Revoke, Abort::Disable] {
+        for (abort, notified) in [
+            (Abort::Drop, false),
+            (Abort::Cancel, false),
+            (Abort::Revoke, false),
+            (Abort::Disable, false),
+            (Abort::Drop, true),
+            (Abort::Cancel, true),
+        ] {
             let host = Scheduler::new(&memory);
             let owner = setup(&host, &policy, &queue, true);
             {
@@ -343,6 +351,16 @@ fn interrupted_suspension() {
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(task.as_mut().poll(&mut cx).is_pending());
                 assert!(host.task.lock().unwrap().is_some());
+                if notified {
+                    assert_eq!(
+                        run(pin!(peer.execute(&notify))).unwrap(),
+                        Value::Number(1.0)
+                    );
+                    assert_eq!(
+                        run(pin!(peer.execute(&notify))).unwrap(),
+                        Value::Number(0.0)
+                    );
+                }
                 match abort {
                     Abort::Drop => {}
                     Abort::Cancel => {
@@ -380,6 +398,17 @@ fn interrupted_suspension() {
                 run(pin!(peer.execute(&notify))).unwrap(),
                 Value::Number(0.0)
             );
+            if notified {
+                assert_eq!(
+                    eval(&peer, "Atomics.waitAsync(b,0,0n).async"),
+                    Value::Boolean(true)
+                );
+                drop(owner);
+                assert_eq!(
+                    run(pin!(peer.execute(&notify))).unwrap(),
+                    Value::Number(1.0)
+                );
+            }
         }
         for mode in [Mode::Deny, Mode::Refuse] {
             let host = Scheduler::new(&memory);
