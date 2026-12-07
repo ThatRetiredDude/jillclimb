@@ -9,6 +9,7 @@ use jillclimb_constructor_prototype::Step as Prototype;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intl_option::{Kind, Options};
 use jillclimb_intrinsic::{IntlMethod, Intrinsic};
+use jillclimb_locale_list::{Available, Locales};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_segment::{Granularity, Locale};
 use jillclimb_value::{ObjectId, Value};
@@ -23,23 +24,19 @@ pub enum Step {
         prototype: ObjectId,
         granularity: Option<Text>,
     },
-    Method(IntlMethod, Value),
+    Locales(Locales),
+    Values(Value),
+    Method(Method),
     Invoke(CallStep<Resume>),
 }
 
-impl Step {
-    fn argument<E>(
-        method: IntlMethod,
-        step: jillclimb_intl_option::Step,
-    ) -> Result<Self, Fault<E>> {
-        match step {
-            jillclimb_intl_option::Step::Ready(Some(value)) => Ok(Self::Method(method, value)),
-            jillclimb_intl_option::Step::Ready(None) => Err(Fault::InvalidState),
-            jillclimb_intl_option::Step::Invoke(call) => Ok(Self::Invoke(
-                call.map_resume(|next| Resume(Phase::Argument(method, next))),
-            )),
-        }
-    }
+/// Receiver operations recheck the live brand after any guest coercion.
+pub enum Method {
+    Segment(Value),
+    Containing(Value),
+    ResolvedOptions,
+    Iterator,
+    Next,
 }
 
 /// Each suspended action retains the subsequent step in the native frame.
@@ -51,7 +48,38 @@ enum Phase {
     Prototype(ObjectId),
     Locales(ObjectId, jillclimb_locale_request::Resume),
     Option(Settings, jillclimb_intl_option::Resume),
-    Argument(IntlMethod, jillclimb_intl_option::Resume),
+    Argument(Argument, jillclimb_intl_option::Resume),
+}
+
+/// Only these three operations can suspend to convert an argument.
+#[derive(Clone, Copy, Debug)]
+enum Argument {
+    Segment,
+    Containing,
+    Values,
+}
+
+impl Argument {
+    const fn kind(self) -> Kind {
+        match self {
+            Self::Segment | Self::Values => Kind::String,
+            Self::Containing => Kind::Number,
+        }
+    }
+
+    fn accept<E>(self, step: jillclimb_intl_option::Step) -> Result<Step, Fault<E>> {
+        match step {
+            jillclimb_intl_option::Step::Ready(Some(value)) => Ok(match self {
+                Self::Segment => Step::Method(Method::Segment(value)),
+                Self::Containing => Step::Method(Method::Containing(value)),
+                Self::Values => Step::Values(value),
+            }),
+            jillclimb_intl_option::Step::Ready(None) => Err(Fault::InvalidState),
+            jillclimb_intl_option::Step::Invoke(call) => Ok(Step::Invoke(
+                call.map_resume(|next| Resume(Phase::Argument(self, next))),
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -103,9 +131,7 @@ impl Settings {
                 Field::Granularity => {
                     let mut granularity = None;
                     if let Some(value) = value {
-                        let Some(name) = Text::new(value)? else {
-                            return Ok(TYPE);
-                        };
+                        let name = Text::converted(value)?;
                         if Granularity::parse(name.units(heap.strings()?)?).is_none() {
                             return Ok(RANGE);
                         }
@@ -139,7 +165,7 @@ where
     H: HeapHost,
 {
     budget.check(host)?;
-    let kind = match method {
+    let ready = match method {
         IntlMethod::Segmenter => {
             let Some(target) = call.new_target else {
                 return Ok(TYPE);
@@ -155,35 +181,39 @@ where
                 )),
             };
         }
-        IntlMethod::Segment | IntlMethod::Containing => {
-            // RequireInternalSlot precedes every argument conversion.
-            let Value::Object(id) = call.receiver else {
-                return Ok(TYPE);
+        IntlMethod::Segment | IntlMethod::Containing | IntlMethod::SupportedValuesOf => {
+            let argument = if matches!(method, IntlMethod::SupportedValuesOf) {
+                Argument::Values
+            } else {
+                // RequireInternalSlot precedes every argument conversion.
+                let Value::Object(id) = call.receiver else {
+                    return Ok(TYPE);
+                };
+                match (method, heap.kind(id)?) {
+                    (IntlMethod::Segment, ObjectKind::Segmenter { .. }) => Argument::Segment,
+                    (IntlMethod::Containing, ObjectKind::Segments { .. }) => Argument::Containing,
+                    _ => return Ok(TYPE),
+                }
             };
-            match (method, heap.kind(id)?) {
-                (IntlMethod::Segment, ObjectKind::Segmenter { .. }) => Kind::String,
-                (IntlMethod::Containing, ObjectKind::Segments { .. }) => Kind::Number,
-                _ => return Ok(TYPE),
-            }
+            let step = pin!(jillclimb_intl_option::convert(
+                host,
+                budget,
+                heap,
+                call.arg(0),
+                argument.kind()
+            ))
+            .await?;
+            return argument.accept(step);
         }
-        IntlMethod::SupportedValuesOf => Kind::String,
-        IntlMethod::GetCanonicalLocales
-        | IntlMethod::SupportedLocalesOf
-        | IntlMethod::ResolvedOptions
-        | IntlMethod::Next
-        | IntlMethod::Iterator => {
-            return Ok(Step::Method(method, call.arg(0)));
+        IntlMethod::GetCanonicalLocales => Step::Locales(Locales::Canonical),
+        IntlMethod::SupportedLocalesOf => {
+            Step::Locales(Locales::Supported(Available::Segmenter, call.arg(1)))
         }
+        IntlMethod::ResolvedOptions => Step::Method(Method::ResolvedOptions),
+        IntlMethod::Next => Step::Method(Method::Next),
+        IntlMethod::Iterator => Step::Method(Method::Iterator),
     };
-    let step = pin!(jillclimb_intl_option::convert(
-        host,
-        budget,
-        heap,
-        call.arg(0),
-        kind
-    ))
-    .await?;
-    Step::argument(method, step)
+    Ok(ready)
 }
 
 pub async fn resume<H>(
@@ -237,7 +267,7 @@ where
             .await?;
             pin!(settings.next(host, budget, heap, Some(step))).await
         }
-        Phase::Argument(method, next) => {
+        Phase::Argument(argument, next) => {
             let step = pin!(jillclimb_intl_option::resume(
                 host,
                 budget,
@@ -246,7 +276,7 @@ where
                 Ok(value)
             ))
             .await?;
-            Step::argument(method, step)
+            argument.accept(step)
         }
     }
 }
@@ -268,7 +298,7 @@ where
         budget,
         heap,
         call.arg(0),
-        jillclimb_locale_request::Goal::Available(jillclimb_locale_list::Available::Segmenter)
+        jillclimb_locale_request::Goal::Available(Available::Segmenter)
     ))
     .await?;
     pin!(options(host, budget, heap, call, prototype, step)).await

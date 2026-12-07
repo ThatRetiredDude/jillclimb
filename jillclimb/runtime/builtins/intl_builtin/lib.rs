@@ -9,10 +9,10 @@ use jillclimb_calendar::Calendar;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text, to_number};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
+use jillclimb_inputs::{Method, Step};
 use jillclimb_intl_record::{Size, record};
 use jillclimb_intrinsic::{IntlMethod, Intrinsic};
 use jillclimb_length::Length;
-use jillclimb_locale_list::Locales;
 use jillclimb_normalize::{Error, Form};
 use jillclimb_policy::{Budget, Fault, Resource, Stop};
 use jillclimb_segment::{Locale, Segment, Segments};
@@ -37,21 +37,13 @@ impl<H> Context<'_, H>
 where
     H: HeapHost,
 {
-    fn prepare(
-        &mut self,
-        method: IntlMethod,
-        receiver: Value,
-        value: Value,
-    ) -> Result<Action, Fault<H::Error>> {
-        if method == IntlMethod::SupportedValuesOf {
-            return self.values(value);
-        }
+    fn prepare(&mut self, method: &Method, receiver: Value) -> Result<Action, Fault<H::Error>> {
         let Value::Object(id) = receiver else {
             return Ok(Action::Complete(TYPE_ERROR));
         };
         let kind = self.heap.kind(id)?;
-        let result = match method {
-            IntlMethod::ResolvedOptions => {
+        let result = match *method {
+            Method::ResolvedOptions => {
                 let ObjectKind::Segmenter {
                     locale,
                     granularity,
@@ -64,14 +56,12 @@ where
                     ("granularity", Value::String(granularity)),
                 ])
             }
-            IntlMethod::Segment => {
+            Method::Segment(value) => {
                 if !matches!(kind, ObjectKind::Segmenter { .. }) {
                     return Ok(Action::Complete(TYPE_ERROR));
                 }
                 self.budget.charge(self.host, Resource::Fuel, 1)?;
-                let Some(text) = Text::new(value)? else {
-                    return Ok(Action::Complete(TYPE_ERROR));
-                };
+                let text = Text::converted(value)?;
                 let units = text.units(self.heap.strings()?)?.len();
                 let additional = if matches!(value, Value::String(_)) {
                     None
@@ -84,13 +74,13 @@ where
                     additional,
                 }
             }
-            IntlMethod::Iterator => {
+            Method::Iterator => {
                 if !matches!(kind, ObjectKind::Segments { .. }) {
                     return Ok(Action::Complete(TYPE_ERROR));
                 }
                 ResultObject::Iterator(id)
             }
-            IntlMethod::Containing => {
+            Method::Containing(value) => {
                 let ObjectKind::Segments { segmenter, input } = kind else {
                     return Ok(Action::Complete(TYPE_ERROR));
                 };
@@ -103,7 +93,7 @@ where
                 };
                 ResultObject::Containing(self.find(segmenter, input, index.get())?)
             }
-            IntlMethod::Next => {
+            Method::Next => {
                 let ObjectKind::SegmentIterator { segments, index } = kind else {
                     return Ok(Action::Complete(TYPE_ERROR));
                 };
@@ -125,21 +115,13 @@ where
                 };
                 ResultObject::Iteration(advance)
             }
-            IntlMethod::Segmenter
-            | IntlMethod::SupportedLocalesOf
-            | IntlMethod::SupportedValuesOf
-            | IntlMethod::GetCanonicalLocales => {
-                return Err(Fault::InvalidState);
-            }
         };
         Ok(Action::Allocate(result))
     }
 
     fn values(&mut self, key: Value) -> Result<Action, Fault<H::Error>> {
         self.budget.charge(self.host, Resource::Fuel, 1)?;
-        let Some(text) = Text::new(key)? else {
-            return Ok(Action::Complete(TYPE_ERROR));
-        };
+        let text = Text::converted(key)?;
         let name = text.units(self.heap.strings()?)?;
         let values = if name == b"unit".map(u16::from) {
             Inventory::Unit
@@ -579,44 +561,38 @@ async fn finish<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     call: Call<'_>,
-    step: jillclimb_inputs::Step,
+    step: Step,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     budget.check(host)?;
     let action = match step {
-        jillclimb_inputs::Step::Invoke(call) => return Ok(call),
-        jillclimb_inputs::Step::Segmenter {
+        Step::Invoke(call) => return Ok(call),
+        Step::Segmenter {
             locale,
             prototype,
             granularity,
-        } => Action::Allocate(ResultObject::Segmenter {
+        } => Ok(Action::Allocate(ResultObject::Segmenter {
             locale,
             prototype,
             granularity,
-        }),
-        jillclimb_inputs::Step::Method(method, value) => {
-            if matches!(
-                method,
-                IntlMethod::SupportedLocalesOf | IntlMethod::GetCanonicalLocales
-            ) {
-                let kind = if method == IntlMethod::SupportedLocalesOf {
-                    Locales::Supported(jillclimb_locale_list::Available::Segmenter, call.arg(1))
-                } else {
-                    Locales::Canonical
-                };
-                let value = pin!(jillclimb_locale_list::array(
-                    host, budget, heap, value, kind
-                ))
-                .await?;
-                return Ok(CallStep::Complete(value));
-            }
-            let mut context = Context { host, budget, heap };
-            context.prepare(method, call.receiver, value)?
+        })),
+        Step::Locales(kind) => {
+            let value = pin!(jillclimb_locale_list::array(
+                host,
+                budget,
+                heap,
+                call.arg(0),
+                kind
+            ))
+            .await?;
+            return Ok(CallStep::Complete(value));
         }
+        Step::Values(key) => Context { host, budget, heap }.values(key),
+        Step::Method(method) => Context { host, budget, heap }.prepare(&method, call.receiver),
     };
-    let result = match action {
+    let result = match action? {
         Action::Complete(step) => return Ok(CallStep::Complete(step)),
         Action::Allocate(result) => result,
     };

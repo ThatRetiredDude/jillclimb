@@ -172,6 +172,24 @@ fn constructor_order() {
         ] {
             let next = pending(step, callee, receiver, args);
             let count = g.heap.slot_count().unwrap();
+            if receiver == target {
+                // The resumed prototype getter cannot grant a missing heap slot.
+                let missing = Value::Object(ObjectId::new(u32::MAX));
+                for reply in [Ok(missing), Err(missing)] {
+                    assert!(matches!(
+                        ready(resume(
+                            &Local,
+                            &mut g.budget,
+                            &mut g.heap,
+                            next,
+                            call,
+                            reply
+                        )),
+                        Err(Fault::InvalidState)
+                    ));
+                    assert_eq!(g.heap.slot_count().unwrap(), count);
+                }
+            }
             assert!(
                 matches!(g.resume(next,call,Err(Value::Object(list))),CallStep::Complete(BuiltinStep::Throw(Value::Object(id))) if id==list)
             );

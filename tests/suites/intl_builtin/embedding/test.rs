@@ -508,3 +508,65 @@ fn nested_segment_iteration() {
     ";
     check_segmentation(source);
 }
+
+/// Nested Intl calls keep their own coercion hint and destination.
+/// Iterator operations and `resolvedOptions` ignore extra arguments.
+#[test]
+fn nested_intl_arguments() {
+    let source = r"
+        const s = new Intl.Segmenter('en');
+        const ignored = { [Symbol.toPrimitive]() { throw 'unexpected conversion'; } };
+        let trace = '';
+        const arg = {
+            [Symbol.toPrimitive](hint) {
+                trace += hint;
+                return hint === 'string' ? 'calendar' : 2;
+            }
+        };
+        const parts = s.segment(arg);
+        const it = parts[Symbol.iterator](ignored);
+        const values = Intl.supportedValuesOf({
+            [Symbol.toPrimitive](hint) {
+                trace += hint;
+                const found = parts.containing(arg);
+                if (found.segment !== 'l' || found.index !== 2) throw 'wrong segment';
+                return found.input;
+            }
+        });
+        const first = it.next(ignored).value;
+        first.index === 0 && first.segment === 'c' &&
+            values.includes('gregory') && s.resolvedOptions(ignored).granularity === 'grapheme' &&
+            trace === 'stringstringnumber';
+    ";
+    check_segmentation(source);
+}
+
+/// Symbols returned by a coercion hook or supplied directly produce a
+/// catchable `TypeError`. A failed index conversion cannot advance an iterator.
+#[test]
+fn rejected_intl_arguments() {
+    let source = r"
+        const s = new Intl.Segmenter('en');
+        const parts = s.segment('ab');
+        const it = parts[Symbol.iterator]();
+        let hints = '';
+        const bad = { [Symbol.toPrimitive](hint) {
+            hints += hint;
+            return Symbol.iterator;
+        }};
+        function rejected(call, value) {
+            try { call(value); return false; }
+            catch (error) { return error instanceof TypeError; }
+        }
+        for (const value of [Symbol.iterator, bad]) {
+            if (!rejected(x => s.segment(x), value) ||
+                !rejected(x => parts.containing(x), value) ||
+                !rejected(x => Intl.supportedValuesOf(x), value) ||
+                !rejected(x => new Intl.Segmenter('en', {granularity: x}), value))
+                throw 'expected a TypeError';
+        }
+        hints === 'stringnumberstringstring' &&
+            rejected(x => parts.containing(x), 1n) && it.next().value.index === 0;
+    ";
+    check_segmentation(source);
+}
