@@ -183,13 +183,37 @@ fn number_interruption() {
             Error::Interrupted(47)
         );
         let value = from_number(f64::MAX, &mut storage, &mut unlimited()).unwrap();
+        assert_eq!(to_number(value, &mut stop_after(n)), Err(47));
+        assert_eq!(compare_number(value, 1.0, &mut stop_after(n)), Err(47));
+    }
+}
+
+/// Zero and magnitudes above the Number range take one work charge.
+/// An unordered comparison with NaN cannot hide a failed charge.
+#[test]
+fn immediate_rounding_is_metered() {
+    let huge = BigInt::new(false, &[1; 33]).unwrap();
+    for (integer, rounded, order) in [
+        (BigInt::ZERO, 0.0, Ordering::Equal),
+        (huge, f64::INFINITY, Ordering::Less),
+        (huge.negated(), f64::NEG_INFINITY, Ordering::Greater),
+    ] {
+        assert_eq!(to_number(integer, &mut stop_after(0)), Err(47));
         assert_eq!(
-            to_number(value, &mut stop_after(n)),
-            Err(Error::Interrupted(47))
+            compare_number(integer, f64::NAN, &mut stop_after(0)),
+            Err(47)
         );
         assert_eq!(
-            compare_number(value, 1.0, &mut stop_after(n)),
-            Err(Error::Interrupted(47))
+            to_number(integer, &mut stop_after(1)).unwrap().to_bits(),
+            rounded.to_bits()
+        );
+        assert_eq!(
+            compare_number(integer, rounded, &mut stop_after(1)),
+            Ok(Some(order))
+        );
+        assert_eq!(
+            compare_number(integer, f64::NAN, &mut stop_after(1)),
+            Ok(None)
         );
     }
 }

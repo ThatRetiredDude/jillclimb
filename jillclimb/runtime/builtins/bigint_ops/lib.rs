@@ -222,7 +222,6 @@ where
     jillclimb_bigint_convert::to_number(store.get(id)?, &mut || {
         budget.charge(host, Resource::Fuel, 1)
     })
-    .map_err(fault)
 }
 
 pub async fn truncate<'a, H>(
@@ -324,9 +323,7 @@ where
     let mut tick = || budget.charge(host, Resource::Fuel, 1);
     match right {
         Operand::BigInt(id) => Ok(Some(lhs.compare(store.get(id)?, &mut tick)?)),
-        Operand::Number(number) => {
-            jillclimb_bigint_convert::compare_number(lhs, number, &mut tick).map_err(fault)
-        }
+        Operand::Number(number) => jillclimb_bigint_convert::compare_number(lhs, number, &mut tick),
         Operand::String(units) => {
             let size = jillclimb_bigint_convert::parse_capacity(units.len());
             let (mut scratch, mut guard) = budget

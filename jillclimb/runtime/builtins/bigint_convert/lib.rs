@@ -162,10 +162,8 @@ pub fn from_number<'a, E>(
 }
 
 /// Explicit conversion by the Number function rounds once, ties to even.
-pub fn to_number<E>(
-    value: BigInt<'_>,
-    tick: &mut impl FnMut() -> Result<(), E>,
-) -> Result<f64, Error<E>> {
+/// Only the caller's work meter can fail.
+pub fn to_number<E>(value: BigInt<'_>, tick: &mut impl FnMut() -> Result<(), E>) -> Result<f64, E> {
     Ok(nearest(value, tick)?.0)
 }
 
@@ -176,7 +174,7 @@ pub fn compare_number<E>(
     value: BigInt<'_>,
     number: f64,
     tick: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Option<Ordering>, Error<E>> {
+) -> Result<Option<Ordering>, E> {
     let (rounded, exact_order) = nearest(value, tick)?;
     Ok(match rounded.partial_cmp(&number) {
         Some(Ordering::Equal) => Some(exact_order),
@@ -188,8 +186,8 @@ pub fn compare_number<E>(
 fn nearest<E>(
     value: BigInt<'_>,
     tick: &mut impl FnMut() -> Result<(), E>,
-) -> Result<(f64, Ordering), Error<E>> {
-    tick().map_err(Error::Interrupted)?;
+) -> Result<(f64, Ordering), E> {
+    tick()?;
     let limbs = value.limbs();
     if limbs.is_empty() {
         return Ok((0.0, Ordering::Equal));
@@ -203,7 +201,7 @@ fn nearest<E>(
     }
     let mut magnitude = Magnitude::default();
     for word in limbs.iter().rev() {
-        tick().map_err(Error::Interrupted)?;
+        tick()?;
         magnitude.push_limb(*word);
     }
     let (rounded, order) = magnitude.integer();
