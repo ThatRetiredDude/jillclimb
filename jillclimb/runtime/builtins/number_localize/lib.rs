@@ -122,8 +122,8 @@ impl<'a> Localized<'a> {
     }
 
     /// Collapse shared labels around two distinct, already rounded values.
-    /// Signs are part of the currency or percent pattern. Share that entire
-    /// pattern only when it agrees at both ends. Never elide a scale.
+    /// Keep accounting parentheses on individually scaled amounts.
+    /// A shared percent suffix need not share its endpoint signs.
     pub fn range_parts<E>(
         &self,
         end: &Self,
@@ -160,28 +160,42 @@ impl<'a> Localized<'a> {
         let left = self.affixes(table)?;
         if let Some(other) = end {
             let right = other.affixes(table)?;
-            let shared = left == right && left.shareable(table, self.options.system);
-            let start = if shared {
+            let scaled = self.has_compact_scale();
+            let sharing = left.sharing(
+                right,
+                self.options.system,
+                scaled || other.has_compact_scale(),
+            );
+            let start = if sharing == Sharing::Both {
                 Source::Shared
             } else {
                 Source::Start
             };
-            let finish = if shared { Source::Shared } else { Source::End };
             self.prefix(left, start, &mut visit)?;
             self.numeral(Source::Start, &mut visit)?;
-            if !shared {
+            if sharing == Sharing::Neither {
                 self.suffix(left, start, &mut visit)?;
             }
-            let separator = if self.has_compact_scale() || (!shared && left != Affixes::EMPTY) {
+            let separate = match sharing {
+                Sharing::Neither => left != Affixes::EMPTY,
+                Sharing::Suffix => right.sign != Mark::None,
+                Sharing::Both => false,
+            };
+            let separator = if scaled || separate {
                 table.spaced_range
             } else {
                 table.range
             };
             visit("literal", Part::Text(separator), Source::Shared)?;
-            if !shared {
-                other.prefix(right, finish, &mut visit)?;
+            if sharing != Sharing::Both {
+                other.prefix(right, Source::End, &mut visit)?;
             }
             other.numeral(Source::End, &mut visit)?;
+            let finish = if sharing == Sharing::Neither {
+                Source::End
+            } else {
+                Source::Shared
+            };
             other.suffix(right, finish, &mut visit)?;
         } else {
             if matches!(span, Span::Approximate) {
@@ -244,9 +258,9 @@ impl<'a> Localized<'a> {
 
     fn affixes<E>(&self, table: &'static Table) -> Result<Affixes<'_>, Fault<E>> {
         let mut pattern = self.currency_pattern(table);
-        if pattern.is_some() && self.has_compact_scale() {
-            // Compact currency uses plain placement and sign, but
-            // grouping still follows the original style.
+        if pattern.is_some_and(|p| !p.parentheses) && self.has_compact_scale() {
+            // A compact pattern can adjust regional placement. Preserve
+            // the enclosing accounting pattern selected by currencySign.
             pattern = Some(&table.standard);
         }
         let sign = if !self.show_sign() {
@@ -259,7 +273,11 @@ impl<'a> Localized<'a> {
             Mark::Minus
         };
         let symbol = match self.options.style {
-            Style::Percent => Symbol::Percent,
+            Style::Percent => Symbol::Percent(if self.options.system == System::Arab {
+                ""
+            } else {
+                table.percent_space
+            }),
             Style::Decimal
             | Style::Unit { .. }
             | Style::Currency {
@@ -330,11 +348,10 @@ impl<'a> Localized<'a> {
                 emit("literal", "\u{a0}")?;
                 emit("currency", text)?;
             }
-            Symbol::Percent => {
-                let table = Table::get(self.options.locale);
+            Symbol::Percent(space) => {
                 let system = self.options.system;
-                if system != System::Arab && !table.percent_space.is_empty() {
-                    emit("literal", table.percent_space)?;
+                if !space.is_empty() {
+                    emit("literal", space)?;
                 }
                 if matches!(system, System::Arab | System::Arabext) {
                     emit("percentSign", "٪")?;
@@ -608,8 +625,7 @@ enum Span<'v, 'a> {
     Range(&'v Localized<'a>),
 }
 
-/// Signs and currency or percent marks form one pattern. A bare sign
-/// always travels with its own value, including in a named unit range.
+/// A bare sign always travels with its own value in a named unit range.
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Affixes<'a> {
     sign: Mark,
@@ -622,19 +638,44 @@ impl Affixes<'_> {
         symbol: Symbol::None,
     };
 
-    fn shareable(self, table: &Table, system: System) -> bool {
+    fn sharing(self, other: Self, system: System, scaled: bool) -> Sharing {
+        // A suffix separated from the numeral also applies to mixed
+        // signs. Keep both minus signs to distinguish the two negatives
+        // from a range ending in a positive number.
+        if matches!(self.symbol, Symbol::Percent(space) if !space.is_empty())
+            && self.symbol == other.symbol
+            && (self.sign == Mark::Minus || other.sign == Mark::Minus)
+        {
+            return Sharing::Suffix;
+        }
+        // Enclose each scaled amount in its own accounting parentheses.
+        if self != other || (scaled && self.sign == Mark::Parentheses) {
+            return Sharing::Neither;
+        }
         // UTS #35 recommends repeating single-code-point symbols.
-        match self.symbol {
+        let shareable = match self.symbol {
             Symbol::None => false,
             Symbol::Suffix(_) => true, // Includes a separating space.
             Symbol::Prefix { text, spaced } => {
                 self.sign != Mark::None || spaced || text.chars().nth(1).is_some()
             }
-            Symbol::Percent => {
-                self.sign != Mark::None || system == System::Arab || !table.percent_space.is_empty()
+            Symbol::Percent(space) => {
+                self.sign != Mark::None || system == System::Arab || !space.is_empty()
             }
+        };
+        if shareable {
+            Sharing::Both
+        } else {
+            Sharing::Neither
         }
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Sharing {
+    Neither,
+    Suffix,
+    Both,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -650,7 +691,7 @@ enum Symbol<'a> {
     None,
     Prefix { text: &'a str, spaced: bool },
     Suffix(&'a str),
-    Percent,
+    Percent(&'static str),
 }
 
 #[derive(Clone, Copy)]

@@ -8,7 +8,7 @@ use core::fmt;
 
 use jillclimb_number_data::{Compact, Table};
 use jillclimb_number_style::{
-    CompactDisplay, CurrencyDisplay, Notation, Options, Precision, Range, Style, TrailingZero,
+    CompactDisplay, Notation, Options, Precision, Range, Style, TrailingZero,
 };
 use jillclimb_policy::Fault;
 
@@ -384,14 +384,12 @@ pub fn compact_label(options: Options, power: i32, exponent: i32) -> Option<&'st
     Table::get(options.locale).compact_label(power, magnitude, compact_width(options)?)
 }
 
-// CLDR currency symbols and codes use the short compact patterns.
+// GetNotationSubPattern selects the display width independently of style.
 fn compact_width(options: Options) -> Option<bool> {
     let Notation::Compact(display) = options.notation else {
         return None;
     };
-    let long = display == CompactDisplay::Long
-        && !matches!(options.style, Style::Currency { display, .. } if display != CurrencyDisplay::Name);
-    Some(long)
+    Some(display == CompactDisplay::Long)
 }
 
 fn exponent_for(options: Options, magnitude: i32) -> i32 {

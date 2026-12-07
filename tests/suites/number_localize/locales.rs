@@ -179,16 +179,21 @@ fn currency_and_percent() {
     o.notation = Notation::Compact(CompactDisplay::Long);
     assert_eq!(format(1e6, o), "1 Million US-Dollar");
     o.style = currency(CurrencyDisplay::Code);
+    // GetNotationSubPattern uses the requested width for codes too.
+    assert_eq!(format(1e6, o), "1 Million\u{a0}USD");
+    o.notation = Notation::Compact(CompactDisplay::Short);
     assert_eq!(format(1e6, o), "1\u{a0}Mio.\u{a0}USD");
     o.locale = Locale::English;
     o.style = currency(CurrencyDisplay::Symbol);
     assert_eq!(format(-100.0, o), "($100)");
-    assert_eq!(format(-1e6, o), "-$1M");
+    assert_eq!(format(-1e6, o), "($1M)");
     o.system = System::Arab;
     assert_eq!(format(-1e6, o), "\u{61c}-$١M");
     o.system = System::Latn;
     o.locale = Locale::IndianEnglish;
-    assert_eq!(format(-1e17, o), "-$100,000LCr");
+    assert_eq!(format(-1e17, o), "($100,000LCr)");
+    o.notation = Notation::Compact(CompactDisplay::Long);
+    assert_eq!(format(-1e17, o), "($100,000\u{202f}lakh\u{202f}crore)");
     o.locale = Locale::English;
     o.style = Style::Currency {
         code: Currency::parse(&b"XCG".map(u16::from)).unwrap(),

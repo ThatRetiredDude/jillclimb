@@ -676,6 +676,71 @@ fn currency_ranges() {
     );
 }
 
+/// Compact width and accounting signs compose independently. Each
+/// scaled endpoint keeps its own sign, scale and enclosing parentheses.
+#[test]
+fn scaled_currency_ranges() {
+    expect_true(
+        r"
+        const options = {style:'currency',currency:'USD',currencySign:'accounting',
+            notation:'compact',compactDisplay:'long'};
+        const usd = new Intl.NumberFormat('en', options);
+        const brackets = usd.formatRangeToParts(-3000n,-5000000)
+            .filter(p => p.value === '(' || p.value === ')');
+        options.signDisplay = 'never';
+        const unsigned = new Intl.NumberFormat('en', options);
+        options.currencyDisplay = 'code';
+        options.signDisplay = 'auto';
+        const code = new Intl.NumberFormat('de', options);
+        usd.format(-0) === '($0)' && usd.format('-12345') === '($12 thousand)' &&
+            usd.formatRange(-3000n,-5000000) === '($3 thousand) – ($5 million)' &&
+            brackets.map(p => p.source).join() === 'startRange,startRange,endRange,endRange' &&
+            unsigned.format(-3000) === '$3 thousand' && code.format(2000) === '2 Tausend\u00a0USD';
+        ",
+    );
+}
+
+/// Sharing a separated percent suffix never loses the sign of an endpoint.
+/// Equal rounded displays still return one approximation.
+#[test]
+fn signed_percent_ranges() {
+    expect_true(
+        r"
+        for (const notation of ['compact','standard']) {
+            const n = new Intl.NumberFormat('de', {style:'percent',notation});
+            const negative = n.formatRangeToParts(-0.09,-0.04);
+            const sources = type => negative.filter(p => p.type === type).map(p => p.source).join();
+            if (sources('minusSign') !== 'startRange,endRange' || sources('percentSign') !== 'shared' ||
+                negative.map(p => p.value).join('') !== '-9 – -4\u00a0%' ||
+                n.formatRange(-0.09,0.04) !== '-9–4\u00a0%' ||
+                n.formatRange(0.09,-0.04) !== '9 – -4\u00a0%' ||
+                n.formatRange(-0,0) === n.formatRange(0,-0) ||
+                n.formatRangeToParts(-0.09,-0.09)[0].type !== 'approximatelySign') throw 1;
+        }
+        true
+        ",
+    );
+}
+
+/// Scaling precedes rounding. A carry into a higher scale must resolve
+/// precision again without adding an unrequested fractional zero.
+#[test]
+fn percent_scale_carries() {
+    expect_true(
+        r"
+        const n = new Intl.NumberFormat('en',{notation:'compact',style:'percent'});
+        const fixed = new Intl.NumberFormat('en',{
+            notation:'compact',style:'percent',minimumFractionDigits:1,maximumFractionDigits:1
+        });
+        n.format('9.99499999999999999999999') === '999%' &&
+            n.format('9.99500000000000000000001') === n.format(10) &&
+            n.format(10) === '1K%' &&
+            n.format('-9999.9999999999999999999') === '-1M%' &&
+            fixed.format(10) === '1.0K%';
+        ",
+    );
+}
+
 /// Measurement names follow the locale's plural range rule. Compact
 /// scales stay with both endpoints so their magnitudes remain distinct.
 #[test]
