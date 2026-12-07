@@ -10,6 +10,7 @@ _PROFILES = [
     "quickjs_ng",
     "chakra",
     "duktape",
+    "hermes",
     "boa",
     "acorn",
     "double_conversion",
