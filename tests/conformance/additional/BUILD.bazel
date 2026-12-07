@@ -15,6 +15,7 @@ _PROFILES = [
     "double_conversion",
     "ryu",
     "fast_float",
+    "icu4x",
     "instant_addition",
 ]
 

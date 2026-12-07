@@ -1,0 +1,10 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "icu4x",
+    size = "small",
+    src = "test.rs",
+    count = 8,
+    digest = "7c951e6c4f90b2feaf4c9d3b9a2bb2c12774907a10e78791889c4a82a6ace40e",
+    known_failures = [],
+)
