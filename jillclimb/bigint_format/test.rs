@@ -25,6 +25,7 @@ enum Request {
     #[default]
     Ready,
     Short,
+    Resize(isize),
     Pending,
 }
 
@@ -38,7 +39,7 @@ impl Host for Provider {
 
 impl HeapHost for Provider {
     type HeapSlots = Vec<HeapSlot>;
-    type StringUnits = Vec<u16>;
+    type StringUnits = Units;
 
     async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
         Ok(vec![HeapSlot::default(); count])
@@ -48,11 +49,37 @@ impl HeapHost for Provider {
         if self.refuse {
             return Err(fmt::Error);
         }
-        match self.request {
-            Request::Ready => Ok(vec![0xffff; count]),
-            Request::Short => Ok(Vec::new()),
-            Request::Pending => pending().await,
-        }
+        let (len, next_len) = match self.request {
+            Request::Ready => (count, count),
+            Request::Short => (0, 0),
+            Request::Resize(delta) => (count, count.checked_add_signed(delta).unwrap()),
+            Request::Pending => return pending().await,
+        };
+        Ok(Units {
+            buffer: vec![0xffff; len.max(next_len)],
+            len,
+            next_len,
+        })
+    }
+}
+
+/// Admission sees matching read and write views. Subsequent views can change.
+struct Units {
+    buffer: Vec<u16>,
+    len: usize,
+    next_len: usize,
+}
+
+impl AsRef<[u16]> for Units {
+    fn as_ref(&self) -> &[u16] {
+        &self.buffer[..self.len]
+    }
+}
+
+impl AsMut<[u16]> for Units {
+    fn as_mut(&mut self) -> &mut [u16] {
+        let len = std::mem::replace(&mut self.len, self.next_len);
+        &mut self.buffer[..len]
     }
 }
 
@@ -230,18 +257,21 @@ fn transient_key() {
     }
 }
 
-/// Decimal text is temporary even while its reader runs. Refusal, a short
-/// buffer and dropping a pending request all permit a clean retry.
+/// Even when the digits fit, a changed extent must stop the reader.
+/// Each failed or dropped request releases the full temporary charge.
 #[test]
 fn borrowed_decimal() {
     let value = BigInt::new(true, &[0, 1]).unwrap();
-    let bytes = 2 * bigint_format::capacity::<fmt::Error>(value, 10).unwrap();
+    let digits = b"-4294967296".map(u16::from);
+    let size = bigint_format::capacity::<fmt::Error>(value, 10).unwrap();
+    assert!(size > digits.len());
+    let bytes = 2 * size;
     for mut policy in [Policy::default(), Policy::permissive()] {
         let mut host = Provider::default();
         let mut budget = Budget::new(&policy);
         let read = |meter: &mut Budget, units: &[u16]| {
             assert_eq!(meter.used(Resource::MemoryBytes), bytes);
-            assert_eq!(units, b"-4294967296".map(u16::from));
+            assert_eq!(units, digits);
             Ok(())
         };
         host.refuse = true;
@@ -250,11 +280,18 @@ fn borrowed_decimal() {
             Err(Fault::Host(fmt::Error))
         );
         host.refuse = false;
-        host.request = Request::Short;
-        assert_eq!(
-            finish(bigint_format::with_decimal(&host, &mut budget, value, read)),
-            Err(Fault::Capacity)
-        );
+        for request in [Request::Short, Request::Resize(-1), Request::Resize(1)] {
+            host.request = request;
+            let result: Result<(), _> = finish(bigint_format::with_decimal(
+                &host,
+                &mut budget,
+                value,
+                |_, _| panic!("invalid extent reached the decimal reader"),
+            ));
+            assert_eq!(result, Err(Fault::Capacity));
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
         host.request = Request::Pending;
         {
             let request = pin!(bigint_format::with_decimal(&host, &mut budget, value, read));
@@ -279,6 +316,37 @@ fn borrowed_decimal() {
             }
             assert_eq!(meter.used(Resource::MemoryBytes), 0);
         }
+    }
+}
+
+/// A buffer that fits just the magnitude lacks room for the sign.
+/// Retrying after any short write must produce the exact signed spelling.
+#[test]
+fn bounded_decimal() {
+    let host = Provider {
+        refuse: true,
+        ..Provider::default()
+    };
+    let value = BigInt::new(true, &[0, 0, 1]).unwrap();
+    let digits = b"-18446744073709551616".map(u16::from);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut scratch = [0xffff; 22];
+        for length in 0..digits.len() {
+            assert_eq!(
+                bigint_format::decimal(&host, &mut budget, value, &mut scratch[..length]),
+                Err(Fault::Capacity)
+            );
+            let result =
+                bigint_format::decimal(&host, &mut budget, value, &mut scratch[..digits.len()]);
+            assert_eq!(result.unwrap(), digits);
+        }
+        assert_eq!(
+            bigint_format::decimal(&host, &mut budget, value, &mut scratch).unwrap(),
+            digits
+        );
+        assert_eq!(scratch[digits.len()], 0xffff);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
 }
 

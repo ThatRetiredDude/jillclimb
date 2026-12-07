@@ -367,6 +367,9 @@ fn reject_forged_snapshot() {
     finish(table.intern(&host, &mut budget, BigInt::NEG_ONE)).unwrap();
     let (stream, checkpoint) = save(&host, &budget, &table);
     for (index, atom) in [
+        // Neither entry count accounts for all the claimed limbs.
+        (1, Atom::U32(0)),
+        (1, Atom::U32(1)),
         (1, Atom::U32(u32::MAX)),
         (2, Atom::U64(u64::MAX)),
         (3, Atom::U8(2)),
