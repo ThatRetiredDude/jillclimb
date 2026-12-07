@@ -552,3 +552,73 @@ fn locale_case_failures() {
     "#,
     );
 }
+
+/// `CreateHTML` converts the receiver before the attribute. It preserves lone
+/// surrogates and escapes every double quote in the attribute alone.
+#[test]
+fn html_attribute_coercion() {
+    check(
+        r#"
+        const p = String.prototype, marker = {};
+        let order = "", failures = 0;
+        const subject = { toString() { order += "s"; return '"<&\ud800'; } };
+        const attribute = { toString() { order += "a"; return '<""&\udfff'; } };
+        const result = p.link.call(subject, attribute);
+        try { p.anchor.call(null, attribute); }
+        catch (e) { if (e instanceof TypeError) failures++; }
+        try { p.fontsize.call({toString() { throw marker; }}, attribute); }
+        catch (e) { if (e === marker) failures++; }
+        try { p.fontcolor.call(subject, Symbol()); }
+        catch (e) { if (e instanceof TypeError) failures++; }
+        failures === 3 && order === "sas" &&
+            result === '<a href="<&quot;&quot;&\udfff">"<&\ud800</a>' &&
+            "x".anchor() === '<a name="undefined">x</a>' &&
+            p.fontsize.call(false, 42n) === '<font size="42">false</font>' &&
+            p.fontcolor.call(7, null) === '<font color="null">7</font>'
+        "#,
+    );
+}
+
+/// Tag-only methods emit the prescribed tag and never observe an extra argument.
+#[test]
+fn html_ignores_unused_arguments() {
+    check(
+        r#"
+        const tags = {
+            big: "big", blink: "blink", bold: "b", fixed: "tt", italics: "i",
+            small: "small", strike: "strike", sub: "sub", sup: "sup"
+        };
+        const ignored = { get [Symbol.toPrimitive]() { throw 1; } };
+        let count = 0;
+        for (const method of Object.keys(tags)) {
+            const tag = tags[method];
+            const result = String.prototype[method].call(17, ignored);
+            if (result !== "<" + tag + ">17</" + tag + ">") throw method;
+            count++;
+        }
+        count === 9
+        "#,
+    );
+}
+
+/// `substr` clamps indices in UTF-16 units and still converts a supplied
+/// length when the start already lies past the end of the string.
+#[test]
+fn substr_clamps_after_ordered_conversions() {
+    check(
+        r#"
+        let order = "";
+        const text = "A\ud83d\ude00Z", marker = {};
+        const receiver = { toString() { order += "r"; return text; } };
+        const start = { valueOf() { order += "s"; return -2.9; } };
+        const length = { valueOf() { order += "l"; return 1.5; } };
+        const half = String.prototype.substr.call(receiver, start, length);
+        let caught = false;
+        try { text.substr(Infinity, { valueOf() { throw marker; } }); }
+        catch (e) { caught = e === marker; }
+        caught && order === "rsl" && half === "\ude00" &&
+            text.substr(-Infinity, Infinity) === text && text.substr(-1) === "Z" &&
+            text.substr(1, -Infinity) === "" && text.substr(1, NaN) === ""
+        "#,
+    );
+}
