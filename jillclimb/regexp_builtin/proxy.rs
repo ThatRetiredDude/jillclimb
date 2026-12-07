@@ -247,3 +247,76 @@ fn nested_test() {
         .join()
         .unwrap();
 }
+
+/// Trap-free forwarding preserves the receiver. Revocation stops a flags
+/// read even after an earlier getter returned successfully.
+#[test]
+fn flags_forwarding_and_revocation() {
+    check(
+        r#"
+        const flags = Object.getOwnPropertyDescriptor(RegExp.prototype, "flags").get;
+        const p = new Proxy({hasIndices: true, global: true, unicodeSets: 1, sticky: true}, {});
+        let events = "";
+        const rev = Proxy.revocable({
+            get hasIndices() {
+                if (this !== rev.proxy) throw 1;
+                events += "d";
+                rev.revoke();
+                return true;
+            },
+            get global() { events += "g"; return true; }
+        }, {});
+        let failed = false;
+        try { flags.call(rev.proxy); } catch (e) { failed = e instanceof TypeError; }
+        flags.call(p) === "dgvy" && failed && events === "d"
+    "#,
+    );
+}
+
+/// Borrowed accessors keep their brand check under different property names.
+/// An incompatible source aborts before reading flags.
+#[test]
+fn aliased_getter_observes_the_original_receiver() {
+    check(
+        r#"
+        const p = RegExp.prototype;
+        const global = Object.getOwnPropertyDescriptor(p, "global").get;
+        const r = /a/g;
+        Object.defineProperty(r, "source", {get: global});
+        let reads = 0;
+        const holder = { get flags() { reads++; return "i"; } };
+        Object.defineProperty(holder, "source", {get: global});
+        let errors = 0;
+        for (const receiver of [holder, Object.create(p)]) {
+            try { p.toString.call(receiver); }
+            catch (e) { if (e instanceof TypeError) errors++; }
+        }
+        const numbers = { source: -18446744073709551617n, flags: 12n };
+        p.toString.call(r) === "/true/g" && reads === 0 && errors === 2 &&
+            p.toString.call(numbers) === "/-18446744073709551617/12"
+    "#,
+    );
+}
+
+/// A non-callable exec override falls back without reading its properties.
+/// Even a non-global matcher converts `lastIndex` and propagates type errors.
+#[test]
+fn fallback_still_converts_the_index() {
+    check(
+        r#"
+        const r = /a/;
+        let traps = 0;
+        r.exec = new Proxy({}, { get() { traps++; throw 1; } });
+        const boxed = Object(19);
+        r.lastIndex = boxed;
+        const hit = r.test("a") && r.lastIndex === boxed;
+        let errors = 0;
+        for (const index of [Symbol(), 1n]) {
+            r.lastIndex = index;
+            try { r.test("a"); }
+            catch (e) { if (e instanceof TypeError && r.lastIndex === index) errors++; }
+        }
+        hit && errors === 2 && traps === 0
+    "#,
+    );
+}

@@ -32,14 +32,13 @@ impl Realm {
     }
 
     fn getter(&mut self, name: &str) -> ObjectId {
+        self.install_getter(name, Builtin::Object(ObjectMethod::ValueOf))
+    }
+
+    fn install_getter(&mut self, name: &str, getter: Builtin) -> ObjectId {
         let callee = self
             .heap
-            .create_object(
-                &Local,
-                &mut self.budget,
-                ObjectKind::Builtin(Builtin::Object(ObjectMethod::ValueOf)),
-                None,
-            )
+            .create_object(&Local, &mut self.budget, ObjectKind::Builtin(getter), None)
             .unwrap();
         let key = PropertyKey::String(
             self.heap
@@ -229,35 +228,85 @@ fn resume_checks_budget() {
 #[test]
 fn aliased_source_getter() {
     let mut f = Realm::new();
-    let key = PropertyKey::String(f.heap.intern_str(&Local, &mut f.budget, "flags").unwrap());
-    let getter = f
-        .heap
-        .create_object(
-            &Local,
-            &mut f.budget,
-            ObjectKind::Builtin(Builtin::RegExp(RegExpMethod::Source)),
-            None,
-        )
-        .unwrap();
-    let desc = Descriptor {
-        configurable: true,
-        enumerable: false,
-        kind: Kind::Accessor {
-            get: Some(getter),
-            set: None,
-        },
-    };
-    assert!(
-        f.heap
-            .define(&Local, &mut f.budget, f.id, key, desc.into())
-            .unwrap()
-    );
+    let getter = f.install_getter("flags", Builtin::RegExp(RegExpMethod::Source));
+    assert!(matches!(
+        regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id),
+        Err(Fault::Unsupported)
+    ));
     let step = ready(begin_flags(&Local, &mut f.budget, &mut f.heap, f.id)).unwrap();
     let state = call(step, getter, f.id);
     assert!(matches!(
         f.delivered(state, Err(Value::Null)),
         CallStep::Complete(BuiltinStep::Throw(Value::Null))
     ));
+}
+
+/// Both the native and resumable paths must apply a borrowed flag getter
+/// to the same receiver. Only the intrinsic prototype has a brand exception.
+#[test]
+fn aliased_flag_getters_check_the_receiver() {
+    let mut f = Realm::new();
+    let proto = f
+        .heap
+        .intrinsic(intrinsic::Intrinsic::RegExpPrototype)
+        .unwrap();
+    f.install_getter("global", Builtin::RegExp(RegExpMethod::Global));
+    for getter in [RegExpMethod::Flags, RegExpMethod::Global] {
+        f.install_getter("flags", Builtin::RegExp(getter));
+        assert!(
+            regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            ready(begin_flags(&Local, &mut f.budget, &mut f.heap, f.id)).unwrap(),
+            CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+        ));
+    }
+    f.id = proto;
+    f.install_getter("flags", Builtin::RegExp(RegExpMethod::Global));
+    let raw = ready(begin_flags(&Local, &mut f.budget, &mut f.heap, f.id)).unwrap();
+    assert!(matches!(
+        raw,
+        CallStep::Complete(BuiltinStep::Return(Value::Undefined))
+    ));
+    let flags = regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(flags.units(&f.heap).unwrap(), b"undefined".map(u16::from));
+}
+
+/// Replacing a flags override cannot change a previously captured spelling.
+/// Interning that spelling must reuse its string even with lone surrogates.
+#[test]
+fn captured_override_survives_redefinition() {
+    let mut f = Realm::new();
+    let key = PropertyKey::String(f.heap.intern_str(&Local, &mut f.budget, "flags").unwrap());
+    let units = [0xd800, u16::from(b'i'), 0xdc00];
+    let original = f.heap.intern(&Local, &mut f.budget, &units).unwrap();
+    let desc = Descriptor::data(Value::String(original));
+    assert!(
+        f.heap
+            .define(&Local, &mut f.budget, f.id, key, desc.into())
+            .unwrap()
+    );
+    let spelling = regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id)
+        .unwrap()
+        .unwrap();
+    f.getter("flags");
+    assert!(matches!(
+        regexp_get::native_flags(&Local, &mut f.budget, &f.heap, f.id),
+        Err(Fault::Unsupported)
+    ));
+    let slots = f.heap.slot_count().unwrap();
+    let bytes = f.budget.used(Resource::MemoryBytes);
+    assert_eq!(spelling.units(&f.heap).unwrap(), units);
+    assert_eq!(
+        ready(spelling.intern(&Local, &mut f.budget, &mut f.heap)).unwrap(),
+        original
+    );
+    assert_eq!(f.heap.slot_count().unwrap(), slots);
+    assert_eq!(f.budget.used(Resource::MemoryBytes), bytes);
 }
 
 /// Inert matching must not allocate a temporary canonical spelling.
