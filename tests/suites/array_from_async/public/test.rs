@@ -525,6 +525,54 @@ fn boxed_source_identity() {
     );
 }
 
+/// A retained primitive wrapper can become both an element and a cyclic
+/// source. Mapper writes must still be visible on the next job after restore.
+#[test]
+fn retained_primitive_cycle() {
+    for literal in ["false", "Symbol('x')", "18446744073709551617n"] {
+        let body = r#"
+            let ok = false, box, log = "";
+            const proto = Object.getPrototypeOf(item), target = {};
+            Object.defineProperty(proto, "length", {get() {
+                log += "L"; box = this; return 2;
+            }});
+            Object.defineProperty(proto, "0", {get() { log += "G"; return this }});
+            function C(n) { if (n !== 2) throw 1; log += "C"; return target }
+            Array.fromAsync.call(C, item, function(v, i) {
+                if (this !== target || v !== box) throw 2;
+                log += i;
+                if (i === 0) box[1] = box;
+                return v;
+            }, target).then(a => {
+                ok = log === "LCG01" && a === target && a.length === 2 &&
+                    a[0] === box && a[1] === box && box[1] === box &&
+                    box.valueOf() === item;
+            });
+            !ok && log === "LCG"
+        "#;
+        check_parked(5, &format!("const item = {literal}; {body}"));
+    }
+}
+
+/// Without an iterator the source contributes individual UTF-16 units.
+/// Neither a job nor a restore may reacquire a replacement iterator.
+#[test]
+fn parked_string_indices() {
+    check_parked(
+        4,
+        r#"
+        let ok = false;
+        String.prototype[Symbol.iterator] = undefined;
+        Array.fromAsync("\ud83d\ude00\ud800").then(a => {
+            ok = a.length === 3 && a[0] === "\ud83d" &&
+                a[1] === "\ude00" && a[2] === "\ud800";
+        });
+        String.prototype[Symbol.iterator] = function() { throw 1 };
+        !ok
+        "#,
+    );
+}
+
 /// A throw from the captured `next` method rejects without closing.
 /// Restore must preserve revocation even though the first step succeeded.
 #[test]
