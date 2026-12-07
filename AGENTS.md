@@ -295,6 +295,12 @@
   reconstruct job links before exposing a restored realm. Structural
   verification does not prove a guest snapshot came from the recorded
   program. Authenticate the whole payload when provenance matters.
+- Authorize historical restore explicitly. Authenticate the writer revision,
+  its storage element widths, the original checkpoint and the entire payload
+  together. A writer ordinal is meaningful only within its recorded ancestry.
+  Never let a stream choose which historical interpretation to authorize.
+  Check old references within their original domains before adding addressable
+  slots. Reconcile original memory charges and receiving capacities separately.
 - Version persisted schemas and semantics independently of host codecs.
   Declare old representations, supported forward steps and fallible upgrades
   beside the types that own them. Compose those steps iteratively for caches
