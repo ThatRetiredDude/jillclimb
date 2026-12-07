@@ -1,4 +1,4 @@
-//! Idle promise state observed through the public embedding API.
+//! Idle promise and job state observed through the public embedding API.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -9,15 +9,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, HeapSlot, Host, Limit,
-    Policy, Program, Realm, Resource, Runtime, UnhandledRejections, Value, compile,
+    Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Program,
+    Realm, Resource, Runtime, UnhandledRejections, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
     (HeapSlots, heap_slots, $element:ty) => {
-        type HeapSlots = Slots;
-        async fn heap_slots(&self, count: usize) -> Result<Slots, Self::Error> {
+        storage!(@observed HeapSlots, heap_slots, $element);
+    };
+    (JobBuffer, job_buffer, $element:ty) => {
+        storage!(@observed JobBuffer, job_buffer, $element);
+    };
+    (@observed $buffer:ident, $request:ident, $element:ty) => {
+        type $buffer = Slots<$element>;
+        async fn $request(&self, count: usize) -> Result<Self::$buffer, Self::Error> {
             Ok(Slots {
                 data: jillclimb_host::storage(count)?,
                 controls: self.controls.clone(),
@@ -40,6 +46,7 @@ struct Controls {
     short_at: AtomicUsize,
     cancel_at: AtomicUsize,
     cancelled: AtomicBool,
+    imports: AtomicBool,
 }
 
 impl Host for Probe {
@@ -48,18 +55,22 @@ impl Host for Probe {
     fn cancelled(&self) -> bool {
         self.controls.cancelled.load(Ordering::Relaxed)
     }
+
+    fn allow_dynamic_import(&self) -> bool {
+        self.controls.imports.load(Ordering::Relaxed)
+    }
 }
 
 impl ExtensionHost for Probe {}
 jillclimb_host::implement_storage!(Probe => storage);
 
-struct Slots {
-    data: Vec<HeapSlot>,
+struct Slots<T> {
+    data: Vec<T>,
     controls: Arc<Controls>,
 }
 
-impl AsRef<[HeapSlot]> for Slots {
-    fn as_ref(&self) -> &[HeapSlot] {
+impl<T> AsRef<[T]> for Slots<T> {
+    fn as_ref(&self) -> &[T] {
         let read = self.controls.reads.fetch_add(1, Ordering::Relaxed) + 1;
         if read == self.controls.cancel_at.load(Ordering::Relaxed) {
             self.controls.cancelled.store(true, Ordering::Relaxed);
@@ -71,8 +82,8 @@ impl AsRef<[HeapSlot]> for Slots {
     }
 }
 
-impl AsMut<[HeapSlot]> for Slots {
-    fn as_mut(&mut self) -> &mut [HeapSlot] {
+impl<T> AsMut<[T]> for Slots<T> {
+    fn as_mut(&mut self) -> &mut [T] {
         &mut self.data
     }
 }
@@ -148,6 +159,8 @@ fn identity_and_exclusion() {
     let inner = realm
         .with_string(id, |_| realm.has_unhandled_rejection())
         .unwrap();
+    assert!(matches!(inner, Err(ExecutionError::Busy)));
+    let inner = realm.with_string(id, |_| realm.has_ready_job()).unwrap();
     assert!(matches!(inner, Err(ExecutionError::Busy)));
     assert!(realm.has_unhandled_rejection().unwrap());
     let inner = realm
@@ -431,8 +444,150 @@ fn failed_write_has_no_observable_promise_state() {
             realm.unhandled_rejections(),
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
+        assert!(matches!(
+            realm.has_ready_job(),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
         let other = Realm::new(&host, &policy);
         assert_eq!(execute(&other, &fresh).unwrap(), Value::Number(8.0));
         assert!(!other.has_unhandled_rejection().unwrap());
+    }
+}
+
+/// A synchronous throw may leave a ready callback and an unready
+/// reaction. Observing the queue preserves both and their effects.
+#[test]
+fn passive_inspection_preserves_async_effects() {
+    let start = program(
+        "var seen = 0, finish, reason = new TypeError();
+         new Promise(resolve => { finish = resolve }).then(() => { seen++ });
+         let child = Promise.resolve().then(() => { seen++; throw reason });
+         throw reason;",
+    );
+    let count = program("seen");
+    let finish = program("child.catch(() => { finish() })");
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let policy = Policy::default();
+        let original = Realm::new(&Local, &policy);
+        assert!(matches!(
+            execute(&original, &start),
+            Err(ExecutionError::Exception(Value::Object(_)))
+        ));
+        let mut out = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut out).unwrap();
+        let restored = run(pin!(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut out.input()
+        )))
+        .unwrap();
+        for realm in [&original, &restored] {
+            assert!(realm.has_ready_job().unwrap());
+            assert!(realm.has_ready_job().unwrap());
+            assert!(!realm.has_unhandled_rejection().unwrap());
+            assert_eq!(execute(realm, &count).unwrap(), Value::Number(0.0));
+            assert!(advance(realm).unwrap());
+            assert!(!realm.has_ready_job().unwrap());
+            assert!(realm.has_unhandled_rejection().unwrap());
+            execute(realm, &finish).unwrap();
+            assert!(!realm.has_unhandled_rejection().unwrap());
+            assert!(realm.has_ready_job().unwrap());
+            assert!(advance(realm).unwrap());
+            assert!(realm.has_ready_job().unwrap());
+            assert_eq!(execute(realm, &count).unwrap(), Value::Number(1.0));
+            assert!(advance(realm).unwrap());
+            assert!(!realm.has_ready_job().unwrap());
+            assert_eq!(execute(realm, &count).unwrap(), Value::Number(2.0));
+        }
+    }
+}
+
+/// A pending import stays visible after revocation. Neither a passive
+/// check nor an ordinary job step can reveal or execute the request.
+#[test]
+fn ready_import_still_requires_authority() {
+    let host = Probe::default();
+    let realm = Realm::new(&host, &Policy::default());
+    host.controls.imports.store(true, Ordering::Relaxed);
+    execute(&realm, &program("import('dep')")).unwrap();
+    host.controls.imports.store(false, Ordering::Relaxed);
+    assert!(realm.has_ready_job().unwrap());
+    assert!(matches!(
+        realm.pending_module(|_| panic!("revoked grant")),
+        Err(ExecutionError::Fault(Fault::MissingCapability(
+            Capability::ModuleLoader
+        )))
+    ));
+    assert!(matches!(
+        advance(&realm),
+        Err(ExecutionError::Fault(Fault::MissingCapability(
+            Capability::ModuleLoader
+        )))
+    ));
+    assert!(realm.has_ready_job().unwrap());
+    host.controls.imports.store(true, Ordering::Relaxed);
+    assert_eq!(
+        realm
+            .pending_module(|request| request.specifier().iter().copied().eq("dep".encode_utf16()))
+            .unwrap(),
+        Some(true)
+    );
+}
+
+/// Empty and nonempty observations each spend exactly one unit. A short
+/// queue view can retry. Cancellation on the final read remains latched.
+#[test]
+fn passive_queue_checks_are_metered_and_cancellable() {
+    let submit = program("Promise.resolve().then(() => 7)");
+    for preset in [Policy::default(), Policy::permissive()] {
+        for units in [0, 1] {
+            let mut policy = preset.clone();
+            policy.set(Resource::Fuel, Limit::Finite(units));
+            let realm = Realm::new(&Local, &policy);
+            if units == 1 {
+                assert!(!realm.has_ready_job().unwrap());
+            }
+            assert!(matches!(
+                realm.has_ready_job(),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+            assert!(matches!(
+                advance(&realm),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+        }
+        let host = Probe::default();
+        let realm = Realm::new(&host, &preset);
+        execute(&realm, &submit).unwrap();
+        let spent = || {
+            realm
+                .snapshot(&mut Output::new(Encoding::Fixed))
+                .unwrap()
+                .budget()
+                .used(Resource::Fuel)
+        };
+        let before = spent();
+        let controls = &host.controls;
+        controls.reads.store(0, Ordering::Relaxed);
+        controls.short_at.store(1, Ordering::Relaxed);
+        assert!(matches!(
+            realm.has_ready_job(),
+            Err(ExecutionError::Fault(Fault::Capacity))
+        ));
+        controls.short_at.store(0, Ordering::Relaxed);
+        assert!(realm.has_ready_job().unwrap());
+        assert_eq!(spent() - before, 2);
+        controls.reads.store(0, Ordering::Relaxed);
+        controls.cancel_at.store(1, Ordering::Relaxed);
+        assert!(matches!(
+            realm.has_ready_job(),
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
+        controls.cancelled.store(false, Ordering::Relaxed);
+        assert!(matches!(
+            advance(&realm),
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
     }
 }

@@ -335,6 +335,27 @@ impl<'h, H: Runtime> Realm<'h, H> {
         )?)
     }
 
+    /// Inspect the head of the ready job queue without consuming it or
+    /// running guest code. An import still needs its loader. This excludes
+    /// dormant reactions, remote notifications and timers. Every observation
+    /// costs one unit of execution fuel, including an empty queue.
+    pub fn has_ready_job(&self) -> Result<bool, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let Some((state, _)) = lease.edit() else {
+            return Err(ExecutionError::Fault(Fault::InvalidState));
+        };
+        if let Err(stop) = state.budget.spend(self.host, Resource::Fuel, 1) {
+            return Err(ExecutionError::Fault(stop.fault()));
+        }
+        let ready = state.jobs.peek()?.is_some();
+        if let Err(stop) = state.budget.poll(self.host) {
+            return Err(ExecutionError::Fault(stop.fault()));
+        }
+        Ok(ready)
+    }
+
     /// Check stored native promises for an unhandled rejection, including
     /// detached promises and promises in secondary globals. This reports
     /// current state without keeping history or running guest code.

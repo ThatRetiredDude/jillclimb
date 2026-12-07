@@ -202,6 +202,10 @@
   retained outcomes and pending jobs. Supply all loader authority separately.
 - Expose `%AbstractModuleSource%` only by explicit host binding. Its
   prototype confers neither module authority nor a module source brand.
+- `Realm::has_ready_job` checks the active FIFO without advancing it or
+  exposing a request. Charge one unit of execution fuel even when empty.
+  A ready import still needs authorization. An empty FIFO says nothing
+  about dormant reactions, remote notifications or timers.
 - Synchronous module execution returns undefined on success. Asynchronous
   evaluation returns a realm-local Promise. Advance jobs explicitly and
   observe `Realm::promise_result` until fulfillment or rejection. Pending at
