@@ -2,13 +2,53 @@
 #![forbid(unsafe_code)]
 
 use std::collections::TryReserveError;
+use std::pin::{Pin, pin};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::Duration;
 
+use jillclimb_agents::{Agent, Task};
 use jillclimb_interpreter::{
-    ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host, HostBinding, HostCall,
-    HostResult, ObjectId, OwnValue, Realm, RealmSetup, Value,
+    CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
+    HostBinding, HostCall, HostResult, ObjectId, OwnValue, Policy, Realm, RealmSetup, SharedId,
+    SharedMemory, Timeout, Value, compile,
 };
+
+pub use jillclimb_agents::{AgentError, AgentGrant};
+
+macro_rules! storage {
+    (BufferBytes, buffer_bytes, $element:ty) => {
+        jillclimb_host::implement_storage!(BufferBytes, buffer_bytes, $element);
+
+        fn can_suspend(&self) -> bool {
+            self.agent.as_ref().is_some_and(Agent::can_block)
+        }
+
+        fn wake_waiters(&self) {
+            if let Some(agent) = &self.agent {
+                agent.wake();
+            }
+        }
+
+        async fn suspend(
+            &self,
+            signal: jillclimb_interpreter::WaitSignal<'_>,
+            deadline: Option<i64>,
+        ) -> Result<Option<()>, Self::Error> {
+            let Some(agent) = &self.agent else {
+                return Ok(None);
+            };
+            Ok(pin!(agent.suspend(signal, deadline)).await)
+        }
+
+        fn shared_memory(&self, key: SharedId) -> Option<&SharedMemory<'_>> {
+            self.agent.as_ref()?.shared_memory(key)
+        }
+    };
+    ($buffer:ident, $request:ident, $element:ty) => {
+        jillclimb_host::implement_storage!($buffer, $request, $element);
+    };
+}
 
 const PRINT: ExtensionId = ExtensionId::new(0);
 const UNAVAILABLE: ExtensionId = ExtensionId::new(1);
@@ -28,7 +68,7 @@ const GROUP: &[(&str, HostBinding)] = &[
     ("evalScript", function(1, EVALUATE)),
     ("gc", function(0, GC)),
 ];
-// TODO(anp) Grant agent operations when the guest scheduler supports them.
+// Requests without an agent grant cannot initiate external work.
 const AGENT: &[(&str, HostBinding)] = &[
     ("start", function(1, UNAVAILABLE)),
     ("broadcast", function(2, UNAVAILABLE)),
@@ -43,7 +83,8 @@ const CHILD: RealmSetup = RealmSetup::new(Some("$262"), GROUP)
 /// All realms of a request share these services. Each request starts
 /// with fresh state and no authority to create secondary realms.
 #[derive(Default)]
-pub struct Services {
+pub struct Services<'a, 'b> {
+    agent: Option<Agent<'a, 'b>>,
     signal: Mutex<Signal>,
     fault: Mutex<Option<Fault<TryReserveError>>>,
     clock: AtomicI64,
@@ -52,7 +93,122 @@ pub struct Services {
     module_requests: AtomicBool,
 }
 
-impl Services {
+impl<'a, 'b> Services<'a, 'b> {
+    fn clustered(agent: Agent<'a, 'b>) -> Self {
+        Self {
+            agent: Some(agent),
+            ..Self::default()
+        }
+    }
+
+    /// The ordinary embedding promises immediate responses. Explicit agent
+    /// services may suspend, so the owning thread drives its own futures.
+    fn drive<T>(
+        &self,
+        future: Pin<&mut impl Future<Output = Result<T, ExecutionError<TryReserveError>>>>,
+    ) -> Result<T, ExecutionError<TryReserveError>> {
+        match &self.agent {
+            Some(agent) => agent.drive(future),
+            None => jillclimb_host::run(future),
+        }
+    }
+
+    /// Pin the large guest future once in a dedicated frame. Several
+    /// callers also retain compiler state or the entire owning realm.
+    pub fn execute(
+        &self,
+        realm: &Realm<'_, Self>,
+        program: &jillclimb_interpreter::Program<Vec<u8>>,
+    ) -> Result<Value, ExecutionError<TryReserveError>> {
+        self.drive(pin!(realm.execute(program)))
+    }
+
+    pub fn drain(&self, realm: &Realm<'_, Self>) -> Result<(), ExecutionError<TryReserveError>> {
+        while self.drive(pin!(self.ready_jobs(realm)))? {
+            // No runnable work in this dedicated executor. A notification
+            // unparks it; periodic polls service deadlines and cancellation.
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    /// Use one pinned future for the three alternative guest operations.
+    /// Return true only if pending work still needs a wake or timer.
+    async fn ready_jobs(
+        &self,
+        realm: &Realm<'_, Self>,
+    ) -> Result<bool, ExecutionError<TryReserveError>> {
+        loop {
+            while pin!(realm.run_next_job()).await? {}
+            let Some(agent) = &self.agent else {
+                return Ok(false);
+            };
+            let atomic = pin!(realm.poll_timeout()).await?;
+            if atomic == Timeout::Fired {
+                continue;
+            }
+            match agent.task()? {
+                Task::Ready(callback) => {
+                    pin!(realm.call(callback, Value::Undefined, &[])).await?;
+                }
+                Task::Idle => return Ok(atomic != Timeout::Idle),
+                Task::Pending => return Ok(true),
+            }
+        }
+    }
+
+    fn agent_realm(&self, policy: &Policy) -> Result<(Realm<'_, Self>, Entry), AgentError> {
+        let agent = self.agent.as_ref().ok_or(AgentError::Protocol)?;
+        let mut realm = Realm::new(self, policy);
+        realm
+            .join_wait_queue(agent.queue())
+            .map_err(|error| match error.reason() {
+                Ok(reason) => AgentError::Fault(Fault::SharedBinding(reason)),
+                Err(fault) => AgentError::Fault(fault.widen()),
+            })?;
+        let global =
+            jillclimb_host::run(pin!(self.install(&realm))).map_err(AgentError::Execution)?;
+        let entry = if let Some((source, _)) = agent.setup() {
+            let code =
+                jillclimb_host::run(compile(self, source, CompileOptions::default(), policy))
+                    .map_err(AgentError::Compilation)?;
+            match self.execute(&realm, &code).map_err(AgentError::Execution)? {
+                Value::Undefined => Entry::Parent(global),
+                Value::Object(observer) => Entry::Worker(observer),
+                _ => return Err(AgentError::Protocol),
+            }
+        } else {
+            Entry::Parent(global)
+        };
+        Ok((realm, entry))
+    }
+
+    fn finish_worker(
+        &self,
+        realm: &Realm<'_, Self>,
+        observer: ObjectId,
+        result: Value,
+    ) -> Result<(), AgentError> {
+        self.drive(pin!(realm.call(observer, Value::Undefined, &[result])))
+            .map_err(AgentError::Execution)?;
+        self.drain(realm).map_err(AgentError::Execution)?;
+        if let Some(error) = self.take_fault() {
+            return Err(AgentError::Fault(error));
+        }
+        if self.signal() == Signal::Failed {
+            return Err(AgentError::Rejected);
+        }
+        // A detached promise can reject without contributing to the
+        // script or callback result. Wait for queued handlers first.
+        if realm
+            .has_unhandled_rejection()
+            .map_err(AgentError::Execution)?
+        {
+            return Err(AgentError::UnhandledRejection);
+        }
+        Ok(())
+    }
+
     /// Install the Test262 globals before evaluating any harness scripts.
     /// Secondary realms receive the same API but no harness globals.
     pub async fn install(
@@ -60,21 +216,25 @@ impl Services {
         realm: &Realm<'_, Self>,
     ) -> Result<ObjectId, ExecutionError<TryReserveError>> {
         for &(name, binding) in GLOBALS {
-            realm.install(None, name, binding).await?;
+            pin!(realm.install(None, name, binding)).await?;
         }
-        let object = realm.install(None, "$262", HostBinding::Object).await?;
+        let object = pin!(realm.install(None, "$262", HostBinding::Object)).await?;
         let mut global = None;
         for &(name, binding) in GROUP {
-            let id = realm.install(Some(object), name, binding).await?;
+            let id = pin!(realm.install(Some(object), name, binding)).await?;
             if matches!(binding, HostBinding::Global) {
                 global = Some(id);
             }
         }
-        let agent = realm
-            .install(Some(object), "agent", HostBinding::Object)
-            .await?;
-        for &(name, binding) in AGENT {
-            realm.install(Some(agent), name, binding).await?;
+        let agent = pin!(realm.install(Some(object), "agent", HostBinding::Object)).await?;
+        if let Some((_, bindings)) = self.agent.as_ref().and_then(Agent::setup) {
+            for (name, arity, service) in bindings {
+                pin!(realm.install(Some(agent), name, function(arity, service))).await?;
+            }
+        } else {
+            for &(name, binding) in AGENT {
+                pin!(realm.install(Some(agent), name, binding)).await?;
+            }
         }
         let global = global.ok_or(ExecutionError::Fault(Fault::InvalidState))?;
         self.secondary_realms.store(true, Ordering::Release);
@@ -126,11 +286,11 @@ impl Services {
     }
 }
 
-impl Host for Services {
+impl Host for Services<'_, '_> {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        false
+        self.agent.as_ref().is_some_and(Agent::cancelled)
     }
 
     /// Tests may invoke eval or a function constructor. Their source uses
@@ -147,9 +307,12 @@ impl Host for Services {
         self.module_requests.load(Ordering::Acquire)
     }
 
-    /// Start each request at the Unix epoch. Advancing one millisecond
-    /// per read lets elapsed-time loops progress without a system clock.
+    /// Ordinary requests advance one virtual millisecond per read.
+    /// Granted agents use their shared elapsed time for waits.
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
+        if let Some(agent) = &self.agent {
+            return Ok(Some(i64::from(agent.millis())));
+        }
         Ok(self
             .clock
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |millis| {
@@ -169,7 +332,7 @@ impl Host for Services {
     }
 }
 
-impl ExtensionHost for Services {
+impl ExtensionHost for Services<'_, '_> {
     async fn extension(
         &self,
         service: ExtensionId,
@@ -207,13 +370,19 @@ impl ExtensionHost for Services {
                 }
                 HostResult::Return(Value::Undefined)
             }
-            _ => return Ok(None),
+            UNAVAILABLE => return Ok(None),
+            _ => {
+                let Some(agent) = &self.agent else {
+                    return Ok(None);
+                };
+                return Ok(pin!(agent.extension(service, call)).await);
+            }
         };
         Ok(Some(result))
     }
 }
 
-jillclimb_host::implement_storage!(Services);
+jillclimb_host::implement_storage!(Services<'_, '_> => storage, jillclimb_host::Local::ADDRESSABLE_BYTES);
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub enum Signal {
@@ -287,6 +456,58 @@ impl HarnessError {
         };
         realm.with_string(id, |units| units == b"Test262Error".map(u16::from))
     }
+}
+
+enum Entry {
+    Parent(ObjectId),
+    Worker(ObjectId),
+}
+
+/// Explicit Test262 host grant. Every worker runs the original script in a
+/// separate interpreter. No handles, jobs or mutable globals cross agents.
+pub fn with_agents<T>(
+    policy: &Policy,
+    grant: AgentGrant,
+    timeout: Duration,
+    parent: impl for<'a, 'b> FnOnce(&Services<'a, 'b>, &Realm<'_, Services<'a, 'b>>, ObjectId) -> T,
+) -> Result<T, AgentError> {
+    jillclimb_agents::request(
+        grant,
+        timeout,
+        |agent| {
+            let services = Services::clustered(agent);
+            let (realm, Entry::Parent(global)) = services.agent_realm(policy)? else {
+                return Err(AgentError::Protocol);
+            };
+            let result = parent(&services, &realm, global);
+            if let Some(error) = services.take_fault() {
+                return Err(AgentError::Fault(error));
+            }
+            Ok(result)
+        },
+        |agent, source| {
+            let services = Services::clustered(agent);
+            let code = jillclimb_host::run(compile(
+                &services,
+                source,
+                CompileOptions::default(),
+                policy,
+            ))
+            .map_err(AgentError::Compilation)?;
+            let (realm, Entry::Worker(observer)) = services.agent_realm(policy)? else {
+                return Err(AgentError::Protocol);
+            };
+            services
+                .agent
+                .as_ref()
+                .ok_or(AgentError::Protocol)?
+                .ready()?;
+            let result = services
+                .execute(&realm, &code)
+                .map_err(AgentError::Execution)?;
+            services.finish_worker(&realm, observer, result)
+        },
+    )?
 }
 
 const fn function(arity: u32, service: ExtensionId) -> HostBinding {

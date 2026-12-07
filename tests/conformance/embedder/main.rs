@@ -12,7 +12,7 @@ use jillclimb_interpreter::{
     ObjectId, Policy, Pristine, Program, Realm, Resource, UnhandledRejections, Value, compile,
     parse,
 };
-use jillclimb_services::{HarnessError, Services, Signal};
+use jillclimb_services::{AgentError, AgentGrant, HarnessError, Services, Signal, with_agents};
 
 /// Keep only verified code. Every helper still executes in the new realm.
 /// Helper options and compilation policy are fixed throughout a suite.
@@ -32,17 +32,23 @@ impl Helpers {
         }
     }
 
-    fn execute(&mut self, realm: &Realm<'_, Services>, source: &str, policy: &Policy) -> Reply {
+    fn execute<'a, 'b>(
+        &mut self,
+        services: &Services<'a, 'b>,
+        realm: &Realm<'_, Services<'a, 'b>>,
+        source: &str,
+        policy: &Policy,
+    ) -> Reply {
         for program in &self.programs {
             if program.source_bytes() == Some(source.as_bytes()) {
-                return Reply::execution(realm, run(realm.execute(program)));
+                return Reply::execution(realm, services.execute(realm, program));
             }
         }
         let program = match run(compile(&Local, source, CompileOptions::default(), policy)) {
             Ok(program) => program,
             Err(error) => return Reply::compilation(error),
         };
-        let result = Reply::execution(realm, run(realm.execute(&program)));
+        let result = Reply::execution(realm, services.execute(realm, &program));
         if let Some(remaining) = self
             .remaining
             .checked_sub(program.byte_len())
@@ -69,6 +75,7 @@ enum Reply {
     HarnessError,
     Unsupported,
     Terminal(Fault<TryReserveError>),
+    Agent(AgentError),
     NoCompletion,
     PendingModule,
     Withheld(Completion, PostError),
@@ -134,10 +141,22 @@ impl fmt::Display for Reply {
                 )) => "unsupported",
                 PostError::FailedSignal | PostError::Execution(_) => "failure",
             }),
-            Self::Unsupported => f.write_str("unsupported"),
-            Self::Terminal(_) | Self::NoCompletion | Self::PendingModule | Self::Failure => {
-                f.write_str("failure")
-            }
+            Self::Unsupported
+            | Self::Agent(
+                AgentError::Execution(ExecutionError::Fault(
+                    Fault::Unsupported | Fault::MissingCapability(_),
+                ))
+                | AgentError::Compilation(CompileError::Fault(
+                    Fault::Unsupported | Fault::MissingCapability(_),
+                ))
+                | AgentError::Fault(Fault::Unsupported | Fault::MissingCapability(_))
+                | AgentError::InvalidSource,
+            ) => f.write_str("unsupported"),
+            Self::Agent(_)
+            | Self::Terminal(_)
+            | Self::NoCompletion
+            | Self::PendingModule
+            | Self::Failure => f.write_str("failure"),
         }
     }
 }
@@ -221,6 +240,13 @@ impl fmt::Display for PostError {
             Self::Execution(error) => error.fmt(f),
         }
     }
+}
+
+struct Prepared<'a> {
+    subject: Subject<'a>,
+    program: Program<Vec<u8>>,
+    modules: Fixtures<'a>,
+    files: Parts<'a>,
 }
 
 struct Subject<'a> {
@@ -350,6 +376,7 @@ fn run_cases(mut ordinal: u64, stride: u64) -> io::Result<()> {
         }
         match &reply {
             Reply::Terminal(error) => diagnostic(ordinal, error)?,
+            Reply::Agent(error) => diagnostic(ordinal, error)?,
             Reply::NoCompletion => diagnostic(ordinal, "missing async completion")?,
             Reply::PendingModule => diagnostic(ordinal, "missing module completion")?,
             Reply::Withheld(completion, post) => {
@@ -373,12 +400,12 @@ fn diagnostic(ordinal: u64, message: impl fmt::Display) -> io::Result<()> {
 
 /// The harness sends a mode followed by decimal byte counts, LF and the
 /// concatenated parts. Source bytes can contain LF or invalid UTF-8.
-fn request(
+fn request<'a, 'b>(
     payload: &[u8],
-    realm: &Realm<'_, Services>,
+    realm: &Realm<'_, Services<'a, 'b>>,
     policy: &Policy,
     helpers: &mut Helpers,
-    services: &Services,
+    services: &Services<'a, 'b>,
 ) -> io::Result<Reply> {
     let mut lines = payload.splitn(2, |byte| *byte == b'\n');
     let header = lines.next().ok_or_else(invalid)?;
@@ -424,13 +451,13 @@ fn request(
     }
 }
 
-fn test262(
-    realm: &Realm<'_, Services>,
+fn test262<'a, 'b, 'src>(
+    realm: &Realm<'_, Services<'a, 'b>>,
     policy: &Policy,
-    subject: Subject<'_>,
-    mut parts: Parts<'_>,
+    subject: Subject<'src>,
+    mut parts: Parts<'src>,
     helpers: &mut Helpers,
-    services: &Services,
+    services: &Services<'a, 'b>,
 ) -> io::Result<Reply> {
     let can_block = parts.next()?.ok_or_else(invalid)?;
     if !matches!(can_block, b"default" | b"true" | b"false") {
@@ -438,8 +465,12 @@ fn test262(
     }
     // A malformed frame must fail even if the subject has an early error.
     let mut modules = Fixtures::new(subject.name)?;
-    let mut files = parts.clone();
+    let files = parts.clone();
+    let mut agents = false;
     while let Some((path, bytes)) = parts.file()? {
+        if path == "harness/atomicsHelper.js" {
+            agents = true;
+        }
         if path.starts_with("harness/") && str::from_utf8(bytes).is_err() {
             return Err(invalid());
         }
@@ -447,9 +478,18 @@ fn test262(
             modules.add(name, bytes)?;
         }
     }
-    // TODO(anp) Enable blocking agents when supported. An unavailable
-    // agent configuration cannot satisfy even a parse-negative request.
-    if can_block == b"true" {
+    let grant = if agents {
+        Some(AgentGrant::Concurrent {
+            can_block: can_block != b"false",
+        })
+    } else if can_block == b"true" {
+        Some(AgentGrant::BlockingOnly)
+    } else {
+        None
+    };
+    // The synchronous fixture loader cannot drive suspended agent calls.
+    // Unavailable modes cannot supply a phase of a negative test.
+    if grant.is_some() && (subject.goal == Goal::Module || modules.has_files()) {
         return Ok(Reply::Unsupported);
     }
     let options = CompileOptions {
@@ -462,18 +502,52 @@ fn test262(
         Ok(program) => program,
         Err(error) => return Ok(Reply::compilation(error)),
     };
+    let case = Prepared {
+        subject,
+        program,
+        modules,
+        files,
+    };
+    if let Some(grant) = grant {
+        return match with_agents(
+            policy,
+            grant,
+            std::time::Duration::from_secs(12),
+            |services, realm, global| evaluate(services, realm, global, policy, helpers, case),
+        ) {
+            Ok(reply) => reply,
+            Err(error) => Ok(Reply::Agent(error)),
+        };
+    }
     let global = match run(services.install(realm)) {
         Ok(global) => global,
         Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
     };
+    evaluate(services, realm, global, policy, helpers, case)
+}
+
+fn evaluate<'a, 'b>(
+    services: &Services<'a, 'b>,
+    realm: &Realm<'_, Services<'a, 'b>>,
+    global: ObjectId,
+    policy: &Policy,
+    helpers: &mut Helpers,
+    case: Prepared<'_>,
+) -> io::Result<Reply> {
+    let Prepared {
+        subject,
+        program,
+        modules,
+        mut files,
+    } = case;
     while let Some((path, bytes)) = files.file()? {
         if path.starts_with("harness/") {
             let helper = str::from_utf8(bytes).map_err(|_| invalid())?;
-            match helpers.execute(realm, helper, policy) {
+            match helpers.execute(services, realm, helper, policy) {
                 Reply::Ok => {}
                 other => return Ok(other.setup()),
             }
-            if let Err(error) = drain_jobs(realm) {
+            if let Err(error) = services.drain(realm) {
                 return Ok(Reply::execution(realm, Err(error)).setup());
             }
         }
@@ -493,7 +567,9 @@ fn test262(
     };
     let result = match (subject.goal, &mut requests) {
         (Goal::Module, Some(modules)) => modules.execute(program),
-        (Goal::Script, _) => run(realm.execute(&program)).map_err(ModuleError::Execution),
+        (Goal::Script, _) => services
+            .execute(realm, &program)
+            .map_err(ModuleError::Execution),
         (Goal::Module, None) | (Goal::Eval, _) => return Ok(Reply::Terminal(Fault::InvalidState)),
     };
     let capture = |error: ExecutionError<TryReserveError>| {
@@ -532,7 +608,7 @@ fn test262(
     // A synchronous throw must not mask a queued, denied module request.
     let drained = match &mut requests {
         Some(modules) => modules.drain(),
-        None => drain_jobs(realm),
+        None => services.drain(realm),
     };
     if let Err(error) = drained {
         return Ok(match observation {

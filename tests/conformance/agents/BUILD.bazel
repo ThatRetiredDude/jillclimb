@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "agents",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = [
+        "parent.js",
+        "worker.js",
+    ],
+    visibility = [
+        "//tests/conformance/embedder:__subpackages__",
+        "//tests/suites/agents:__pkg__",
+    ],
+    deps = ["//jillclimb"],
+)

@@ -393,6 +393,16 @@
   nested calls, jobs, restoration and cancellation on bounded native stacks.
   Record aggregate use including caller frames. The lint cannot bound a whole
   call chain. Hosts must allow for their own service, codec and polling stacks.
+- Scope Test262 agents, shared blocks, timers and deadlines to one request.
+  Grant blocking permission independently of worker creation. Run worker
+  sources as separate scripts. Confirm each shared attachment before
+  distributing or acknowledging it. Join every worker and check leaving,
+  returned promises and callback completion before accepting the parent's
+  reply. Once worker jobs drain, check for unhandled promise rejections.
+  The metered idle query reports current state, which can change when a
+  job installs a handler. A worker error cannot satisfy a negative test
+  in the parent. Keep fixture requests with their module registry and
+  decline agent grants for modules and scripts carrying fixtures.
 - Keep test identities, expectations and verdicts in the test host. Preserve
   raw replies and identify unsupported matches separately. A missing method
   that happens to throw the expected error earns no credit. Require every

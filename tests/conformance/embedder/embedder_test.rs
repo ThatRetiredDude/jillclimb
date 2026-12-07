@@ -856,7 +856,11 @@ fn contradictory_observations() {
     for mode in ["script", "module"] {
         assert_eq!(
             request_parts(mode, &["/*", "a.js", "true"]),
-            "unsupported\n"
+            if mode == "module" {
+                "unsupported\n"
+            } else {
+                "parse SyntaxError\n"
+            }
         );
         assert_eq!(
             request_parts(mode, &["/*", "a.js", "false"]),
@@ -1257,4 +1261,113 @@ fn dynamic_fixture_rejection() {
             b"request 1: unhandled promise rejection after ok\n"
         );
     }
+}
+
+/// A request can run concurrent services only with a host grant. Worker
+/// exceptions never satisfy a parent negative, even after leaving.
+#[test]
+fn agent_grant_is_local() {
+    let source = "$262.agent.start('$262.agent.leaving()')";
+    let grant = |code: &str| {
+        request_parts(
+            "script",
+            &[code, "a.js", "default", "harness/atomicsHelper.js", ""],
+        )
+    };
+    assert_eq!(grant(source), "ok\n");
+    assert_eq!(raw(source), "unsupported\n");
+    assert_eq!(
+        grant("$262.agent.start('$262.agent.leaving(); throw new TypeError()')"),
+        "failure\n",
+    );
+    for (reaction, expected) in [("", "failure\n"), (".catch(() => {})", "throw TypeError\n")] {
+        let source = format!(
+            "$262.agent.start('Promise.reject(7){reaction}; $262.agent.leaving()'); throw new TypeError()"
+        );
+        assert_eq!(grant(&source), expected);
+    }
+}
+
+/// Synchronous suspension is independent of the grant to spawn workers.
+#[test]
+fn blocking_permission() {
+    let wait =
+        "if (Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,2) !== 'timed-out') throw 1";
+    assert_eq!(request_parts("script", &[wait, "x.js", "true"]), "ok\n");
+    assert_eq!(
+        request_parts("script", &[wait, "x.js", "false"]),
+        "throw TypeError\n"
+    );
+    assert_eq!(
+        request_parts(
+            "script",
+            &[wait, "x.js", "false", "harness/atomicsHelper.js", ""]
+        ),
+        "throw TypeError\n"
+    );
+    assert_eq!(
+        request_parts("script", &["$262.agent.start('')", "x.js", "true"]),
+        "unsupported\n"
+    );
+}
+
+/// A granted parent must service timers before checking an abrupt completion.
+/// A detached failure and a late handler have opposite effects on credit.
+#[test]
+fn agent_parent_finishes_jobs() {
+    let mut bytes = Vec::new();
+    for code in [
+        "setTimeout(() => { Promise.reject(9) }, 1); throw new TypeError()",
+        "const p = Promise.reject(8); setTimeout(() => { p.catch(() => {}) }, 1); throw new TypeError()",
+        "setTimeout(() => { Promise.reject(7) }, 1);",
+    ] {
+        let source = format!("$262.agent.start('$262.agent.leaving()'); {code}");
+        bytes.extend(frame(
+            "script",
+            &[&source, "a.js", "default", "harness/atomicsHelper.js", ""],
+        ));
+    }
+    let output = send(&bytes);
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        b"unsupported\nthrow TypeError\nunsupported\n"
+    );
+    assert_eq!(
+        output.stderr,
+        b"request 1: unhandled promise rejection after throw TypeError\nrequest 3: unhandled promise rejection after ok\n"
+    );
+}
+
+/// Fixture jobs require the live registry. A suspended agent needs a
+/// different executor. A conflicting grant cannot supply a negative error.
+#[test]
+fn fixtures_decline_suspended_agents() {
+    let mut bytes = Vec::new();
+    let mut expected = String::new();
+    for mode in ["script", "async-script", "module", "async-module"] {
+        for source in ["/*", "throw new RangeError()"] {
+            let mut fields = vec![source, "root.js", "true", "./dep.js", "export default 1"];
+            bytes.extend(frame(mode, &fields));
+            fields[2] = "false";
+            fields.extend(["harness/atomicsHelper.js", ""]);
+            bytes.extend(frame(mode, &fields));
+            expected.push_str("unsupported\nunsupported\n");
+        }
+    }
+    bytes.extend(frame(
+        "module",
+        &[
+            "import n from './dep.js'; if (n !== 1) throw 0",
+            "root.js",
+            "false",
+            "./dep.js",
+            "export default 1",
+        ],
+    ));
+    expected.push_str("ok\n");
+    let output = send(&bytes);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, expected.as_bytes());
+    assert!(output.stderr.is_empty());
 }
