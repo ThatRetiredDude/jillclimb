@@ -2,12 +2,14 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::collections::TryReserveError;
+
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, ObjectMethod, WellKnownSymbol};
 use jillclimb_object_iterable::{Resume, begin, resume};
-use jillclimb_policy::{Budget, Policy};
+use jillclimb_policy::{Budget, Fault, Policy};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -21,7 +23,11 @@ struct Test {
 
 impl Test {
     fn new() -> Self {
-        let mut budget = Budget::new(&Policy::default());
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
         let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
         let f = heap.intrinsic(Intrinsic::Number).unwrap();
         let iter = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator).unwrap());
@@ -80,22 +86,48 @@ impl Test {
         value
     }
 
-    fn begin(&mut self, method: ObjectMethod) -> Resume {
-        let items = Value::Object(self.items);
-        let args = [items, Value::Object(self.f)];
-        let step = ready(begin(
+    fn start(
+        &mut self,
+        method: ObjectMethod,
+        args: &[Value],
+    ) -> Result<CallStep<Resume>, Fault<TryReserveError>> {
+        ready(begin(
             &Local,
             &mut self.budget,
             &mut self.heap,
             method,
-            call(&args),
+            call(args),
         ))
-        .unwrap();
+    }
+
+    fn begin(&mut self, method: ObjectMethod) -> Resume {
+        let items = Value::Object(self.items);
+        let step = self.start(method, &[items, Value::Object(self.f)]).unwrap();
         let r = requested(step, self.f, items, &[]);
         self.next(r, Ok(items))
     }
 
+    // The library's result object is inaccessible to JavaScript. Use the
+    // public heap API to simulate a changed host view while it is suspended.
+    fn begin_hidden(&mut self, method: ObjectMethod) -> (ObjectId, Resume) {
+        let index = self.heap.slot_count().unwrap();
+        let step = self.begin(method);
+        assert_eq!(
+            self.heap.object_at(index).unwrap(),
+            Some(ObjectKind::Ordinary)
+        );
+        (ObjectId::new(index), step)
+    }
+
     fn resume(&mut self, r: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
+        self.reply(r, result).unwrap()
+    }
+
+    fn reply(
+        &mut self,
+        r: Resume,
+        result: Result<Value, Value>,
+    ) -> Result<CallStep<Resume>, Fault<TryReserveError>> {
         let args = [Value::Object(self.items), Value::Object(self.f)];
         ready(resume(
             &Local,
@@ -105,7 +137,6 @@ impl Test {
             call(&args),
             result,
         ))
-        .unwrap()
     }
 
     fn next(&mut self, r: Resume, result: Result<Value, Value>) -> Resume {
@@ -377,4 +408,164 @@ fn uninitialized_entry() {
     let object = t.finish(r);
     let key = PropertyKey::String(t.text("0"));
     assert_eq!(t.own(object, key), Value::Number(4.0));
+}
+
+/// A consumer must recheck its hidden result after key conversion. If a
+/// definition fails, even the new group's staged array must disappear.
+#[test]
+fn nonextensible_result_after_key_conversion() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for method in [ObjectMethod::FromEntries, ObjectMethod::GroupBy] {
+            let mut t = Test::with_policy(&policy);
+            let key = t.text("group");
+            let entry = Value::Object(t.result);
+            t.set(t.result, "value", entry);
+            t.set(t.result, "0", entry);
+            t.set(t.result, "1", Value::Boolean(true));
+            t.set(t.result, "toString", Value::Object(t.f));
+            let (target, mut r) = t.begin_hidden(method);
+            if method == ObjectMethod::GroupBy {
+                r = requested(
+                    t.resume(r, Ok(entry)),
+                    t.f,
+                    Value::Undefined,
+                    &[entry, Value::Number(0.0)],
+                );
+            }
+            let r = requested(t.resume(r, Ok(entry)), t.f, entry, &[]);
+            t.heap
+                .prevent_extensions(&Local, &mut t.budget, target)
+                .unwrap();
+            let slots = t.heap.slot_count().unwrap();
+            assert!(matches!(
+                t.reply(r, Ok(Value::String(key))),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(t.heap.slot_count().unwrap(), slots);
+            assert!(
+                t.heap
+                    .own(&Local, &mut t.budget, target, PropertyKey::String(key))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+}
+
+/// The group must still be an own data property naming a writable array
+/// after a callback. A refused append leaves its length and first item intact.
+#[test]
+fn changed_group_after_callback() {
+    enum Change {
+        Accessor,
+        Primitive,
+        Ordinary,
+        NoExtensions,
+        Full,
+    }
+    for policy in [Policy::default(), Policy::permissive()] {
+        for change in [
+            Change::Accessor,
+            Change::Primitive,
+            Change::Ordinary,
+            Change::NoExtensions,
+            Change::Full,
+        ] {
+            let mut t = Test::with_policy(&policy);
+            let key = t.text("group");
+            let item = Value::Object(t.items);
+            t.set(t.result, "value", item);
+            let (target, r) = t.begin_hidden(ObjectMethod::GroupBy);
+            let callback = |t: &mut Test, step, index| {
+                requested(
+                    t.resume(step, Ok(Value::Object(t.result))),
+                    t.f,
+                    Value::Undefined,
+                    &[item, Value::Number(index)],
+                )
+            };
+            let r = callback(&mut t, r, 0.0);
+            let next = t.next(r, Ok(Value::String(key)));
+            let Value::Object(group) = t.own(target, PropertyKey::String(key)) else {
+                panic!()
+            };
+            let r = callback(&mut t, next, 1.0);
+            match change {
+                Change::Accessor => t.define(
+                    target,
+                    PropertyKey::String(key),
+                    Descriptor {
+                        kind: Kind::Accessor {
+                            get: Some(t.f),
+                            set: None,
+                        },
+                        enumerable: true,
+                        configurable: true,
+                    },
+                ),
+                Change::Primitive => t.set(target, "group", Value::Null),
+                Change::Ordinary => t.set(target, "group", item),
+                Change::NoExtensions => t
+                    .heap
+                    .prevent_extensions(&Local, &mut t.budget, group)
+                    .unwrap(),
+                Change::Full => assert!(
+                    t.heap
+                        .set_array_length(&Local, &mut t.budget, group, u32::MAX)
+                        .unwrap()
+                ),
+            }
+            let slots = t.heap.slot_count().unwrap();
+            let shape = t.heap.kind(group).unwrap();
+            let error = t.reply(r, Ok(Value::String(key))).unwrap_err();
+            if matches!(change, Change::Full) {
+                assert!(matches!(error, Fault::Overflow));
+            } else {
+                assert!(matches!(error, Fault::InvalidState));
+            }
+            assert_eq!(t.heap.slot_count().unwrap(), slots);
+            assert_eq!(t.heap.kind(group).unwrap(), shape);
+            let first = PropertyKey::String(t.text("0"));
+            assert_eq!(t.own(group, first), item);
+        }
+    }
+}
+
+/// Invalid guest callbacks reject before iterator lookup. A misrouted
+/// internal method is a terminal fault. Neither allocates a result object.
+#[test]
+fn admission_before_iterator_lookup() {
+    let mut t = Test::new();
+    let symbol = t.heap.well_known(WellKnownSymbol::Iterator).unwrap();
+    t.define(
+        t.items,
+        PropertyKey::Symbol(symbol),
+        Descriptor {
+            kind: Kind::Accessor {
+                get: Some(t.f),
+                set: None,
+            },
+            enumerable: true,
+            configurable: true,
+        },
+    );
+    let slots = t.heap.slot_count().unwrap();
+    let items = Value::Object(t.items);
+    let f = Value::Object(t.f);
+    for args in [[items, Value::Null], [items, items], [Value::Null, f]] {
+        assert!(matches!(
+            t.start(ObjectMethod::GroupBy, &args),
+            Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
+        ));
+    }
+    assert!(matches!(
+        t.start(ObjectMethod::Create, &[items, f]),
+        Err(Fault::InvalidState)
+    ));
+    assert_eq!(t.heap.slot_count().unwrap(), slots);
+    let step = t.start(ObjectMethod::GroupBy, &[items, f]).unwrap();
+    let r = requested(step, t.f, items, &[]);
+    assert!(
+        matches!(t.resume(r, Err(f)), CallStep::Complete(BuiltinStep::Throw(value)) if value == f)
+    );
 }
