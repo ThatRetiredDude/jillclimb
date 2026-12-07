@@ -160,6 +160,58 @@ fn serbian_scripts() {
     );
 }
 
+/// Combined precision picks between significant and fraction rounding
+/// separately for each input. Spanish grouping starts later under auto.
+#[test]
+fn combined_precision() {
+    expect_true(
+        r"
+        const N = Intl.NumberFormat;
+        function fmt(roundingPriority, useGrouping) {
+            return new N('es', {roundingPriority, useGrouping, roundingMode:'halfEven',
+                maximumFractionDigits:1, maximumSignificantDigits:3});
+        }
+        const more = fmt('morePrecision','auto'), less = fmt('lessPrecision','always');
+        const m = more.resolvedOptions(), l = less.resolvedOptions();
+        m.roundingPriority === 'morePrecision' && m.useGrouping === 'auto' &&
+            l.roundingPriority === 'lessPrecision' && l.useGrouping === 'always' &&
+            more.format('0.25') === '0,25' && less.format('0.25') === '0,2' &&
+            more.format('1234.55') === '1234,6' && less.format('1234.55') === '1.230' &&
+            more.format(-1235n) === '-1235' && less.format(-1235n) === '-1.240';
+        ",
+    );
+}
+
+/// `SetNumberFormatDigitOptions` uses equal default fraction bounds for an
+/// increment of two. Explicit incompatible bounds stop before `compactDisplay`.
+#[test]
+fn increment_validation_order() {
+    expect_true(
+        r"
+        const N = Intl.NumberFormat;
+        function rejects(roundingPriority, expected) {
+            let log = '';
+            const opts = {
+                minimumFractionDigits:1, maximumFractionDigits:2,
+                get roundingIncrement() { log += 'i'; return 2; },
+                roundingPriority,
+                get trailingZeroDisplay() { log += 'z'; return 'auto'; },
+                get compactDisplay() { log += 'c'; throw 42; }
+            };
+            try { new N('en', opts); return false; }
+            catch (error) { return error instanceof expected && log === 'iz'; }
+        }
+        const p = new N('en', {style:'percent', roundingIncrement:2});
+        const u = new N('en', {style:'unit', unit:'meter', roundingIncrement:2});
+        const unit = u.resolvedOptions();
+        rejects('auto', RangeError) && rejects('morePrecision', TypeError) &&
+            p.resolvedOptions().style === 'percent' && p.format('0.03') === '4%' &&
+            unit.style === 'unit' && unit.minimumFractionDigits === 0 &&
+            unit.maximumFractionDigits === 0 && u.format('3') === '4 m';
+        ",
+    );
+}
+
 /// Deferred precision values retain their original types and binary64
 /// fractions. Inactive bounds cannot trigger conversion or errors.
 #[test]

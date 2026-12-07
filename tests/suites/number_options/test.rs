@@ -2,11 +2,11 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use jillclimb_call::{BuiltinStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_number_options::Resolved;
+use jillclimb_number_options::{Resolved, Service, Step};
 use jillclimb_number_style::{Grouping, Options, Precision, Range};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::Descriptor;
@@ -242,6 +242,68 @@ fn active_ranges() {
         js.parse(Value::Undefined, Value::Object(object)),
         Err(ErrorKind::Range)
     );
+}
+
+/// Without a guest stack, deferred digit conversion stops without an
+/// option result. Retrying with a continuation preserves the receiver.
+#[test]
+fn standalone_conversion_requires_guest_stack() {
+    let mut budget = Budget::new(&Policy::default());
+    let heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let mut js = Realm { budget, heap };
+    let convert = js.heap.intrinsic(Intrinsic::Number).unwrap();
+    let digits = js.object(&[]);
+    js.set(digits, "valueOf", Value::Object(convert));
+    let options = js.object(&[]);
+    js.set(options, "maximumFractionDigits", Value::Object(digits));
+    let slots = js.heap.slot_count().unwrap();
+    let memory = js.budget.used(Resource::MemoryBytes);
+    let result = ready(jillclimb_number_options::resolve(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        Value::Undefined,
+        Value::Object(options),
+    ));
+    assert!(matches!(result, Err(Fault::Unsupported)));
+    let step = ready(jillclimb_number_options::begin(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        Value::Undefined,
+        Value::Object(options),
+        Service::NumberFormat,
+    ))
+    .unwrap();
+    let Step::Invoke(CallStep::Call {
+        callee,
+        receiver,
+        resume,
+        ..
+    }) = step
+    else {
+        panic!("{step:?}")
+    };
+    assert_eq!(callee, convert);
+    assert_eq!(receiver, Value::Object(digits));
+    let step = ready(jillclimb_number_options::resume(
+        &Local,
+        &mut js.budget,
+        &mut js.heap,
+        resume,
+        Ok(Value::Number(0.0)),
+    ))
+    .unwrap();
+    let Step::Ready(result) = step else {
+        panic!("{step:?}")
+    };
+    assert_eq!(
+        result.options.digits.precision(),
+        Precision::Fraction(Range { min: 0, max: 0 })
+    );
+    assert_eq!(js.heap.slot_count().unwrap(), slots);
+    assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
+    assert_eq!(js.budget.used(Resource::HostOperations), 0);
 }
 
 /// Boolean false disables grouping while the string "false" means the
