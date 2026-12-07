@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, pending};
+use std::ops::Range;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -29,7 +30,7 @@ struct TestHost {
     cancelled: AtomicBool,
     response: Mutex<Response>,
     views: Arc<Mutex<Option<usize>>>,
-    exposed: Arc<Mutex<Option<usize>>>,
+    exposed: Arc<Mutex<View>>,
 }
 
 impl Host for TestHost {
@@ -71,13 +72,28 @@ impl EnvironmentHost for TestHost {
 struct Buffer {
     data: Vec<EnvironmentSlot>,
     views: Arc<Mutex<Option<usize>>>,
-    exposed: Arc<Mutex<Option<usize>>>,
+    exposed: Arc<Mutex<View>>,
+}
+
+impl Buffer {
+    fn range(&self, write: bool) -> Range<usize> {
+        let shift = match *self.exposed.lock().unwrap() {
+            View::Length(len) => return 0..len,
+            View::Original => false,
+            View::ShiftRead => !write,
+            View::ShiftWrite => write,
+        };
+        if shift {
+            1..self.data.len()
+        } else {
+            0..self.data.len() - 1
+        }
+    }
 }
 
 impl AsRef<[EnvironmentSlot]> for Buffer {
     fn as_ref(&self) -> &[EnvironmentSlot] {
-        let len = self.exposed.lock().unwrap().unwrap_or(self.data.len() - 1);
-        &self.data[..len]
+        &self.data[self.range(false)]
     }
 }
 
@@ -86,9 +102,20 @@ impl AsMut<[EnvironmentSlot]> for Buffer {
         if let Some(n) = self.views.lock().unwrap().as_mut() {
             *n = n.saturating_sub(1);
         }
-        let len = self.exposed.lock().unwrap().unwrap_or(self.data.len() - 1);
-        &mut self.data[..len]
+        let range = self.range(true);
+        &mut self.data[range]
     }
+}
+
+/// Shifted views deliberately violate the host's stable-storage contract
+/// while preserving the advertised capacity.
+#[derive(Default)]
+enum View {
+    #[default]
+    Original,
+    Length(usize),
+    ShiftRead,
+    ShiftWrite,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -700,12 +727,12 @@ fn interrupted_retirement() {
         let reserved = budget.used(Resource::MemoryBytes);
         let capacity = reserved / size_of::<EnvironmentSlot>();
         for wrong in [capacity - 1, capacity + 1] {
-            *host.exposed.lock().unwrap() = Some(wrong);
+            *host.exposed.lock().unwrap() = View::Length(wrong);
             assert_eq!(
                 env.enter_private_call(&host, &mut budget, next, Some(base), 5),
                 Err(Fault::Capacity)
             );
-            *host.exposed.lock().unwrap() = None;
+            *host.exposed.lock().unwrap() = View::Original;
             assert_eq!(env.get(cell), Ok(Some(Value::Null)));
             assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
         }
@@ -717,6 +744,35 @@ fn interrupted_retirement() {
         assert_eq!(env.get(cell), Ok(Some(Value::Null)));
         assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
         assert_eq!(budget.used(Resource::MemoryBytes), reserved);
+    }
+}
+
+/// A different slot at the final mutable view cannot retire a call.
+/// Exposing the original call invalidates the proof for a later retry.
+#[test]
+fn retirement_needs_unchanged_private_records() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let (mut env, base, cell) = private_scope(&host, &mut budget);
+        let next = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        assert_eq!(
+            env.enter_private_call(&host, &mut budget, base, None, 5),
+            Err(Fault::InvalidState)
+        );
+        *host.exposed.lock().unwrap() = View::ShiftWrite;
+        assert_eq!(
+            env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+            Err(Fault::InvalidState)
+        );
+        *host.exposed.lock().unwrap() = View::Original;
+        env.expose_call();
+        assert_eq!(
+            env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+            Ok(next)
+        );
+        assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+        assert_eq!(env.own(&host, &mut budget, base, X), Ok(Some(cell)));
     }
 }
 
@@ -987,7 +1043,7 @@ fn accepted_extent() {
         for size in [capacity - 1, capacity + 1] {
             let mut group = env.declarations(scope).unwrap();
             group.private(&host, &mut budget, Y).unwrap().unwrap();
-            *host.exposed.lock().unwrap() = Some(size);
+            *host.exposed.lock().unwrap() = View::Length(size);
             assert_eq!(group.commit(&host, &mut budget), Err(Fault::Capacity));
             assert_eq!(env.get(key), Err(Fault::Capacity));
             assert_eq!(
@@ -995,11 +1051,137 @@ fn accepted_extent() {
                 Err(Fault::Capacity)
             );
             assert_eq!(env.nest_module(&host, &mut budget), Err(Fault::Capacity));
-            *host.exposed.lock().unwrap() = None;
+            *host.exposed.lock().unwrap() = View::Original;
             assert_eq!(env.get(key), Ok(Some(Value::Null)));
             assert_eq!(env.resolve_private(&host, &mut budget, scope, Y), Ok(None));
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
         }
+    }
+}
+
+/// A derived receiver cannot be installed if the writable slot has a
+/// different new.target or is no longer a constructor scope.
+#[test]
+fn bind_receiver_rechecks_the_writable_record() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for constructor in [false, true] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, 2)).unwrap();
+            let callee = ObjectId::new(1);
+            let target = ObjectId::new(2);
+            let receiver = ObjectId::new(3);
+            let base = env
+                .nest_derived(&host, &mut budget, GLOBAL, callee, callee)
+                .unwrap();
+            let other = if constructor {
+                env.nest_derived(&host, &mut budget, GLOBAL, callee, target)
+                    .unwrap()
+            } else {
+                env.nest_checked(&host, &mut budget, GLOBAL).unwrap()
+            };
+            let before = env.this(&host, &mut budget, other).unwrap();
+            *host.exposed.lock().unwrap() = View::ShiftWrite;
+            assert_eq!(
+                env.bind_receiver(&host, &mut budget, base, callee, receiver),
+                Err(Fault::InvalidState)
+            );
+            *host.exposed.lock().unwrap() = View::Original;
+            assert_eq!(env.this(&host, &mut budget, other).unwrap(), before);
+            assert!(
+                env.bind_receiver(&host, &mut budget, base, callee, receiver)
+                    .unwrap()
+            );
+            let bound = env.this(&host, &mut budget, base).unwrap().unwrap();
+            assert_eq!(bound.receiver(), Some(Value::Object(receiver)));
+            assert_eq!(bound.new_target, Some(callee));
+        }
+    }
+}
+
+/// Reject a binding in place of a scope before publishing any related
+/// heap changes. One and two declaration destinations must both roll back.
+#[test]
+fn declaration_commit_rejects_replaced_scope() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for split in [false, true] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, 4)).unwrap();
+            let parent = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+            let scope = env.nest_checked(&host, &mut budget, parent).unwrap();
+            let variables = if split { parent } else { scope };
+            for retry in [false, true] {
+                let mut group = env
+                    .eval_declarations(&host, &mut budget, scope, variables)
+                    .unwrap();
+                let x = group
+                    .create(&host, &mut budget, X, BindingKind::Mutable, None)
+                    .unwrap()
+                    .unwrap();
+                let y = group
+                    .create(
+                        &host,
+                        &mut budget,
+                        Y,
+                        BindingKind::EvalVar,
+                        Some(Value::Null),
+                    )
+                    .unwrap()
+                    .unwrap();
+                if retry {
+                    group.commit(&host, &mut budget).unwrap();
+                    assert_eq!(env.own(&host, &mut budget, scope, X), Ok(Some(x)));
+                    assert_eq!(env.own(&host, &mut budget, variables, Y), Ok(Some(y)));
+                } else {
+                    *host.exposed.lock().unwrap() = View::ShiftWrite;
+                    assert_eq!(
+                        group.commit_with(|| panic!("published a changed scope")),
+                        Err(Fault::InvalidState)
+                    );
+                    *host.exposed.lock().unwrap() = View::Original;
+                    assert_eq!(env.own(&host, &mut budget, scope, X), Ok(None));
+                    assert_eq!(env.own(&host, &mut budget, variables, Y), Ok(None));
+                }
+            }
+        }
+    }
+}
+
+/// A vacant slot under a shifted read cannot supply a private name or
+/// a complete snapshot. Restoring the view retains the original owner.
+#[test]
+fn private_lookup_and_export_reject_replaced_slot() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 3)).unwrap();
+        let outer = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let inner = env.nest_checked(&host, &mut budget, outer).unwrap();
+        let mut group = env.declarations(inner).unwrap();
+        let id = group.private(&host, &mut budget, X).unwrap().unwrap();
+        group.commit(&host, &mut budget).unwrap();
+        *host.exposed.lock().unwrap() = View::ShiftRead;
+        assert_eq!(
+            env.resolve_private(&host, &mut budget, outer, X),
+            Err(Fault::InvalidState)
+        );
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        assert!(matches!(
+            env.write_snapshot(&mut out),
+            Err(SnapshotError::Fault(Fault::InvalidState))
+        ));
+        *host.exposed.lock().unwrap() = View::Original;
+        assert_eq!(env.resolve_private(&host, &mut budget, outer, X), Ok(None));
+        assert_eq!(
+            env.resolve_private(&host, &mut budget, inner, X),
+            Ok(Some(id))
+        );
+        assert_eq!(env.check_private(id), Ok((inner, X)));
     }
 }
 
