@@ -7,6 +7,7 @@ use core::pin::pin;
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, Call, CallStep, ErrorKind};
+use jillclimb_constructor_prototype::Step;
 use jillclimb_disposal::{Action, List, Mode, ResourceId, Stack};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{DisposableMethod, Intrinsic, WellKnownSymbol};
@@ -21,7 +22,10 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Prototype(Mode),
+    Prototype {
+        mode: Mode,
+        target: ObjectId,
+    },
     Method {
         root: ObjectId,
         resource: ObjectId,
@@ -73,10 +77,20 @@ where
             } else {
                 Mode::Async
             };
-            let key = heap
-                .find(host, budget, &b"prototype".map(u16::from))?
-                .ok_or(Fault::InvalidState)?;
-            return get(heap, target, Value::String(key), Phase::Prototype(mode));
+            let step = pin!(jillclimb_constructor_prototype::begin(
+                host,
+                budget,
+                heap,
+                target,
+                prototype(mode)
+            ))
+            .await?;
+            return match step {
+                Step::Ready(proto) => pin!(create(host, budget, heap, mode, proto)).await,
+                Step::Invoke(step) => {
+                    Ok(step.map_resume(|()| Resume(Phase::Prototype { mode, target })))
+                }
+            };
         }
         DisposableMethod::Adopt => (Mode::Sync, Operation::Adopt),
         DisposableMethod::AsyncAdopt => (Mode::Async, Operation::Adopt),
@@ -182,17 +196,20 @@ where
 {
     budget.check(host)?;
     match (resume.0, result) {
-        (Phase::Method { .. } | Phase::Prototype(_), Err(value)) => Ok(Complete(Throw(value))),
-        (Phase::Prototype(mode), Ok(value)) => {
-            let proto = if let Value::Object(id) = value {
-                id
-            } else {
-                heap.intrinsic(prototype(mode))?
+        (Phase::Method { .. } | Phase::Prototype { .. }, Err(value)) => Ok(Complete(Throw(value))),
+        (Phase::Prototype { mode, target }, Ok(value)) => {
+            let Some(proto) = jillclimb_constructor_prototype::finish(
+                host,
+                budget,
+                heap,
+                target,
+                value,
+                prototype(mode),
+            )?
+            else {
+                return Ok(TYPE_ERROR);
             };
-            pin!(heap.reserve(host, budget, 1, 0)).await?;
-            let kind = ObjectKind::DisposableStack(Stack::Original(List::new(mode)));
-            let object = heap.create_object(host, budget, kind, Some(proto))?;
-            Ok(Complete(Return(Value::Object(object))))
+            pin!(create(host, budget, heap, mode, proto)).await
         }
         (
             Phase::Method {
@@ -308,6 +325,22 @@ const fn prototype(mode: Mode) -> Intrinsic {
     }
 }
 
+async fn create<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    mode: Mode,
+    proto: ObjectId,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    pin!(heap.reserve(host, budget, 1, 0)).await?;
+    let kind = ObjectKind::DisposableStack(Stack::Original(List::new(mode)));
+    let object = heap.create_object(host, budget, kind, Some(proto))?;
+    Ok(Complete(Return(Value::Object(object))))
+}
+
 fn lookup_method<H>(
     heap: &Heap<H>,
     root: ObjectId,
@@ -323,31 +356,14 @@ where
         WellKnownSymbol::Dispose
     };
     let key = Value::Symbol(heap.well_known(symbol)?);
-    get(
-        heap,
-        resource,
-        key,
-        Phase::Method {
-            root,
-            resource,
-            lookup,
-        },
-    )
-}
-
-fn get<H>(
-    heap: &Heap<H>,
-    target: ObjectId,
-    key: Value,
-    phase: Phase,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
     Ok(CallStep::Call {
         callee: heap.intrinsic(Intrinsic::ReflectGet)?,
         receiver: Value::Undefined,
-        args: Arguments::Two([Value::Object(target), key]),
-        resume: Resume(phase),
+        args: Arguments::Two([Value::Object(resource), key]),
+        resume: Resume(Phase::Method {
+            root,
+            resource,
+            lookup,
+        }),
     })
 }

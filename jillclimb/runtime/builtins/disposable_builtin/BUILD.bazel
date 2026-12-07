@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/constructor_prototype",
         "//jillclimb/runtime/disposal",
         "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
