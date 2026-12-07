@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/coerce",
         "//jillclimb/runtime/constructor_prototype",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

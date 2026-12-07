@@ -5,6 +5,7 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_constructor_prototype::Step as Prototype;
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Builtin, Intrinsic, IteratorMethod};
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -37,24 +38,7 @@ where
 {
     budget.charge(host, Resource::Fuel, 1)?;
     if method == IteratorMethod::Constructor {
-        let Some(target) = call.new_target else {
-            return Ok(TYPE_ERROR);
-        };
-        if target == heap.intrinsic(Intrinsic::Iterator)? {
-            return Ok(TYPE_ERROR);
-        }
-        let step = pin!(jillclimb_constructor_prototype::begin(
-            host,
-            budget,
-            heap,
-            target,
-            Intrinsic::IteratorPrototype
-        ))
-        .await?;
-        return match step {
-            Prototype::Ready(prototype) => pin!(construct(host, budget, heap, prototype)).await,
-            Prototype::Invoke(step) => Ok(step.map_resume(|()| Resume(Next::Prototype(target)))),
-        };
+        return pin!(constructor(host, budget, heap, call.new_target)).await;
     }
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
@@ -182,14 +166,52 @@ where
                 else {
                     return Ok(TYPE_ERROR);
                 };
-                pin!(construct(host, budget, heap, prototype)).await
+                pin!(create_instance(host, budget, heap, prototype)).await
             }
             Err(reason) => Ok(Step::Complete(BuiltinStep::Throw(reason))),
         },
     }
 }
 
-async fn construct<H>(
+/// Only a different new target reaches `GetPrototypeFromConstructor`.
+async fn constructor<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    target: Option<ObjectId>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let issue = match target {
+        None => Diagnostic::Type("Iterator constructor must be called with 'new'"),
+        Some(target) if target == heap.intrinsic(Intrinsic::Iterator)? => {
+            Diagnostic::Type("Abstract class Iterator cannot be constructed directly")
+        }
+        Some(target) => {
+            let step = pin!(jillclimb_constructor_prototype::begin(
+                host,
+                budget,
+                heap,
+                target,
+                Intrinsic::IteratorPrototype
+            ))
+            .await?;
+            return match step {
+                Prototype::Ready(prototype) => {
+                    pin!(create_instance(host, budget, heap, prototype)).await
+                }
+                Prototype::Invoke(step) => {
+                    Ok(step.map_resume(|()| Resume(Next::Prototype(target))))
+                }
+            };
+        }
+    };
+    let object = pin!(issue.create(host, budget, heap)).await?;
+    Ok(Step::Complete(BuiltinStep::Throw(Value::Object(object))))
+}
+
+async fn create_instance<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
