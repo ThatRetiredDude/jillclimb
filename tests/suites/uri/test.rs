@@ -147,3 +147,12 @@ fn legacy_escapes() {
     check(Escape, "", "");
     check(Unescape, "", "");
 }
+
+/// Malformed input stays out of the diagnostic and its error chain.
+#[test]
+fn diagnostic_omits_input() {
+    let error = transform(DecodeUri, &units("private?q=%80")).unwrap_err();
+    assert_eq!(error, Malformed);
+    assert_eq!(error.to_string(), "malformed URI sequence");
+    assert!(std::error::Error::source(&error).is_none());
+}

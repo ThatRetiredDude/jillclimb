@@ -100,3 +100,49 @@ fn hexadecimal_code_units() {
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
+
+/// Nested URI calls and a caught error must retain the outer decoding mode.
+/// Construction must fail before the proxy sees a conversion request.
+#[test]
+fn nested_uri_conversions() {
+    let source = r"
+        let events = '';
+        const input = new Proxy({}, {
+            get(target, key, receiver) {
+                if (key !== Symbol.toPrimitive || receiver !== input) throw 1;
+                events += 'get;';
+                return function(hint) {
+                    if (this !== input) throw 2;
+                    events += hint + ';';
+                    try { encodeURI('\uD800'); }
+                    catch (e) {
+                        if (!(e instanceof URIError)) throw e;
+                        events += 'caught;';
+                    }
+                    return '%2f' + encodeURIComponent({
+                        toString() { events += 'inner;'; return '\u{10000}'; }
+                    });
+                };
+            }
+        });
+        try { new decodeURI(input); }
+        catch (e) {
+            if (!(e instanceof TypeError)) throw e;
+            events += 'new;';
+        }
+        decodeURI(input) === '%2f\u{10000}' &&
+            decodeURIComponent(input) === '/\u{10000}' &&
+            events === 'new;get;string;caught;inner;get;string;caught;inner;'
+    ";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}

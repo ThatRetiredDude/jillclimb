@@ -292,3 +292,49 @@ fn full_heap() {
         }
     }
 }
+
+/// Direct calls cannot invoke guest conversion. Even resumable calls
+/// must reject a callable of the wrong kind in the integer formatter slot.
+#[test]
+fn formatter_admission() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
+        ready(heap.reserve(&Local, &mut budget, roots + 1, 0)).unwrap();
+        heap.initialize_roots(&Local, &mut budget).unwrap();
+        let kind = ObjectKind::Builtin(Builtin::Object(ObjectMethod::Constructor));
+        let other = heap.create_object(&Local, &mut budget, kind, None).unwrap();
+        heap.install_intrinsic(Intrinsic::BigIntToString, other)
+            .unwrap();
+        let integer = Value::BigInt(BigIntId::new(1));
+        let method = UriMethod::DecodeUri;
+        let slots = heap.slot_count().unwrap();
+        let memory = budget.used(Resource::MemoryBytes);
+        for value in [integer, Value::Object(other)] {
+            let input = [value];
+            let mut args = frame(&input);
+            assert!(matches!(
+                ready(call(&Local, &mut budget, &mut heap, method, args)),
+                Err(Fault::Unsupported)
+            ));
+            args.new_target = Some(other);
+            assert_eq!(
+                ready(call(&Local, &mut budget, &mut heap, method, args)).unwrap(),
+                BuiltinStep::Error(ErrorKind::Type)
+            );
+        }
+        assert!(matches!(
+            ready(begin(
+                &Local,
+                &mut budget,
+                &mut heap,
+                method,
+                frame(&[integer])
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(heap.slot_count().unwrap(), slots);
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+    }
+}
