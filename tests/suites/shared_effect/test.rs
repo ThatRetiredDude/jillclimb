@@ -148,6 +148,13 @@ enum Resume {
     Drop,
 }
 
+#[derive(Clone, Copy)]
+enum ResumeOrder {
+    Race,
+    Original,
+    Restored,
+}
+
 fn script(source: &str) -> Program<Vec<u8>> {
     run(compile(
         &Local,
@@ -158,9 +165,18 @@ fn script(source: &str) -> Program<Vec<u8>> {
     .unwrap()
 }
 
+/// Keep the pinned future for each immediate evaluation in one reusable frame.
+/// A suspended grant must still be pinned separately by the caller.
+fn immediate(
+    realm: &Realm<'_, Services<'_>>,
+    program: &Program<Vec<u8>>,
+) -> Result<Value, ExecutionError<TryReserveError>> {
+    run(pin!(realm.execute(program)))
+}
+
 fn check(realm: &Realm<'_, Services<'_>>, source: &str) {
     assert_eq!(
-        run(realm.execute(&script(source))).unwrap(),
+        immediate(realm, &script(source)).unwrap(),
         Value::Boolean(true),
         "{source}"
     );
@@ -243,7 +259,7 @@ fn rejected_grants_are_uncatchable() {
             let program = script(&format!(
                 "{LOCAL} try{{ {source}; bytes[0]=55; }}catch(e){{ 123; }}"
             ));
-            let error = run(realm.execute(&program)).unwrap_err();
+            let error = immediate(&realm, &program).unwrap_err();
             let ExecutionError::Fault(fault) = error else {
                 panic!("{error:?}")
             };
@@ -285,7 +301,7 @@ fn suspended_attachment() {
                         .is_pending()
                 );
                 assert!(matches!(
-                    run(receiver.execute(&transfer)),
+                    immediate(&receiver, &transfer),
                     Err(ExecutionError::Busy)
                 ));
                 check(&sender, "bytes[1]=17; bytes[2]===48");
@@ -356,6 +372,20 @@ fn reject_invalid_initial_storage() {
 /// even when independent hosts use identical registry keys.
 #[test]
 fn restored_join_races_the_original() {
+    restored_grants(0, ResumeOrder::Race);
+}
+
+/// Either agent may complete its grant first. Signed overflow on the
+/// selected lane must preserve its neighbor in the same backing word.
+#[test]
+fn restored_grants_preserve_the_neighbor_in_both_orders() {
+    for initial in [i32::MAX, i32::MIN, -7, 0] {
+        restored_grants(initial, ResumeOrder::Original);
+        restored_grants(initial, ResumeOrder::Restored);
+    }
+}
+
+fn restored_grants(initial: i32, order: ResumeOrder) {
     let setup = script(
         "var block = new SharedArrayBuffer(8), cells = new Int32Array(block);
          cells[0] = 73; var xor = false;
@@ -369,6 +399,11 @@ fn restored_join_races_the_original() {
          } catch (e) { -1; }",
     );
     let inspect = script("cells[0]");
+    let adjacent = script("cells[1]");
+    let offer = format!(
+        "var fresh = new SharedArrayBuffer(8); var v = new Int32Array(fresh);
+         v[0] = {initial}; v[1] = -2147483647; offer(null, fresh) === fresh"
+    );
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             for shared in [false, true] {
@@ -378,13 +413,10 @@ fn restored_join_races_the_original() {
                 let isolated = Services::new(&mut right);
                 let receiver = if shared { &sender } else { &isolated };
                 for service in [&sender, &isolated] {
-                    check(
-                        &service.realm(&policy),
-                        "var fresh = new SharedArrayBuffer(8); offer(null, fresh) === fresh",
-                    );
+                    check(&service.realm(&policy), &offer);
                 }
                 let original = sender.realm(&policy);
-                let Value::Object(callback) = run(pin!(original.execute(&setup))).unwrap() else {
+                let Value::Object(callback) = immediate(&original, &setup).unwrap() else {
                     panic!("expected a callable")
                 };
                 let mut image = Output::new(encoding);
@@ -400,7 +432,7 @@ fn restored_join_races_the_original() {
                 };
                 let denied = restore();
                 assert!(matches!(
-                    run(pin!(denied.execute(&step))),
+                    immediate(&denied, &step),
                     Err(ExecutionError::Fault(Fault::MissingCapability(
                         Capability::Extension
                     )))
@@ -418,32 +450,45 @@ fn restored_join_races_the_original() {
                     receiver.pause.store(true, SeqCst);
                     assert!(b.as_mut().poll(&mut cx).is_pending());
                     let ready = &Barrier::new(2);
-                    thread::scope(|scope| {
-                        let one = scope.spawn(move || {
+                    thread::scope(|scope| match order {
+                        ResumeOrder::Race => {
+                            let one = scope.spawn(move || {
+                                ready.wait();
+                                run(a).unwrap()
+                            });
                             ready.wait();
-                            run(a).unwrap()
-                        });
-                        ready.wait();
-                        let two = run(b).unwrap();
-                        [one.join().unwrap(), two]
+                            let two = run(b).unwrap();
+                            [one.join().unwrap(), two]
+                        }
+                        ResumeOrder::Original => {
+                            let one = scope.spawn(move || run(a).unwrap()).join().unwrap();
+                            [one, run(b).unwrap()]
+                        }
+                        ResumeOrder::Restored => {
+                            let two = scope.spawn(move || run(b).unwrap()).join().unwrap();
+                            [run(a).unwrap(), two]
+                        }
                     })
                 };
+                let num = |v: i32| Value::Number(f64::from(v));
+                let added = initial.wrapping_add(7);
+                let flipped = initial ^ 3;
                 let expected = if shared {
-                    if pair == [Value::Number(0.0), Value::Number(7.0)] {
-                        [4.0, 4.0]
+                    if pair == [num(initial), num(added)] {
+                        assert!(!matches!(order, ResumeOrder::Restored));
+                        [added ^ 3; 2]
                     } else {
-                        assert_eq!(pair, [Value::Number(3.0), Value::Number(0.0)]);
-                        [10.0, 10.0]
+                        assert!(!matches!(order, ResumeOrder::Original));
+                        assert_eq!(pair, [num(flipped), num(initial)]);
+                        [flipped.wrapping_add(7); 2]
                     }
                 } else {
-                    assert_eq!(pair, [Value::Number(0.0); 2]);
-                    [7.0, 3.0]
+                    assert_eq!(pair, [num(initial); 2]);
+                    [added, flipped]
                 };
                 for (realm, value) in [&original, &restored].into_iter().zip(expected) {
-                    assert_eq!(
-                        run(pin!(realm.execute(&inspect))).unwrap(),
-                        Value::Number(value)
-                    );
+                    assert_eq!(immediate(realm, &inspect).unwrap(), num(value));
+                    assert_eq!(immediate(realm, &adjacent).unwrap(), num(i32::MIN + 1));
                 }
             }
         }
