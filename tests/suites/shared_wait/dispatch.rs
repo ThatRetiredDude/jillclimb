@@ -10,9 +10,10 @@ use std::thread;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    BindError, Capability, CompileOptions, DynamicRequest, ExecutionError, Fault, Goal, Limit,
-    ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm,
-    Resource, SharedId, SharedMemory, SnapshotError, Timeout, Value, WaitQueue, WaitSlot, compile,
+    BindError, Capability, Checkpoint, CompileOptions, DynamicRequest, ExecutionError, Fault, Goal,
+    Limit, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program,
+    Realm, Resource, SharedId, SharedMemory, SnapshotError, Timeout, Value, WaitQueue, WaitSlot,
+    compile,
 };
 use jillclimb_shared_probe::Probe;
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -63,8 +64,56 @@ fn script(source: &str) -> Program<Vec<u8>> {
     .unwrap()
 }
 
+fn module(source: &str) -> Program<Vec<u8>> {
+    let options = CompileOptions {
+        goal: Goal::Module,
+        strict: false,
+    };
+    run(pin!(compile(&Local, source, options, &Policy::default()))).unwrap()
+}
+
+fn restore_realm<'h, 'm>(
+    host: &'h Probe<'m>,
+    policy: &Policy,
+    checkpoint: &Checkpoint,
+    output: &Output,
+) -> Realm<'h, Probe<'m>> {
+    run(pin!(Realm::restore(
+        host,
+        policy,
+        checkpoint,
+        &mut output.input()
+    )))
+    .unwrap()
+}
+
+// Give repeated immediate polls their own frame. run checks for completion
+// on the first poll. Contended operations use drive below.
+fn execute(
+    realm: &Realm<'_, Probe<'_>>,
+    program: &Program<Vec<u8>>,
+) -> Result<Value, ExecutionError<io::Error>> {
+    run(pin!(realm.execute(program)))
+}
+
+fn ready_job(realm: &Realm<'_, Probe<'_>>) -> Result<bool, ExecutionError<io::Error>> {
+    run(pin!(realm.run_next_job()))
+}
+
+fn module_job(
+    realm: &Realm<'_, Probe<'_>>,
+    modules: &[Program<Vec<u8>>],
+    loader: &Loader,
+) -> Result<bool, ExecutionError<io::Error>> {
+    run(pin!(realm.run_next_module_job(modules, loader)))
+}
+
+fn poll_timeout(realm: &Realm<'_, Probe<'_>>) -> Result<Timeout, ExecutionError<io::Error>> {
+    run(pin!(realm.poll_timeout()))
+}
+
 fn eval(realm: &Realm<'_, Probe<'_>>, source: &str) -> Value {
-    run(pin!(realm.execute(&script(source)))).unwrap()
+    execute(realm, &script(source)).unwrap()
 }
 
 fn setup(realm: &Realm<'_, Probe<'_>>) {
@@ -91,9 +140,9 @@ fn setup(realm: &Realm<'_, Probe<'_>>) {
 
 fn jobs(realm: &Realm<'_, Probe<'_>>, count: usize) {
     for _ in 0..count {
-        assert!(run(pin!(realm.run_next_job())).unwrap());
+        assert!(ready_job(realm).unwrap());
     }
-    assert!(!run(pin!(realm.run_next_job())).unwrap());
+    assert!(!ready_job(realm).unwrap());
 }
 
 /// Contending for the waiter list may yield. No guest registration
@@ -181,13 +230,7 @@ fn exercise_witness(stack: usize) {
             let cp = sender.snapshot(&mut snapshot).unwrap();
             sender.bind_shared(id, SharedId::new(0)).unwrap();
             let restore = |key| {
-                let realm = run(pin!(Realm::restore(
-                    &host,
-                    &policy,
-                    &cp,
-                    &mut snapshot.input()
-                )))
-                .unwrap();
+                let realm = restore_realm(&host, &policy, &cp, &snapshot);
                 realm.bind_shared(id, SharedId::new(key)).unwrap();
                 realm
             };
@@ -320,13 +363,13 @@ fn local_and_remote_delivery() {
         );
         thread::scope(|threads| {
             let value = threads
-                .spawn(|| run(pin!(left.execute(&wake))).unwrap())
+                .spawn(|| execute(&left, &wake).unwrap())
                 .join()
                 .unwrap();
             assert_eq!(value, Value::Boolean(true));
         });
         for realm in [&left, &right] {
-            assert_eq!(run(pin!(realm.poll_timeout())).unwrap(), Timeout::Idle);
+            assert_eq!(poll_timeout(realm).unwrap(), Timeout::Idle);
             assert!(matches!(
                 realm.snapshot(&mut Output::new(Encoding::Fixed)),
                 Err(SnapshotError::Busy)
@@ -373,7 +416,7 @@ fn explicit_membership_and_cleanup() {
             }
             setup(&realm);
             assert!(matches!(
-                run(pin!(realm.execute(&wait))),
+                execute(&realm, &wait),
                 Err(ExecutionError::Fault(Fault::MissingCapability(
                     Capability::AtomicWait
                 )))
@@ -385,36 +428,27 @@ fn explicit_membership_and_cleanup() {
         realm.join_wait_queue(&queue).unwrap();
         setup(&realm);
         assert!(matches!(
-            run(pin!(realm.execute(&wait))),
+            execute(&realm, &wait),
             Err(ExecutionError::Fault(Fault::Exhausted(Resource::Jobs)))
         ));
         for _ in 0..2 {
             let mut owner = Realm::new(&host, &policy);
             owner.join_wait_queue(&queue).unwrap();
             setup(&owner);
-            assert_eq!(
-                run(pin!(owner.execute(&wait))).unwrap(),
-                Value::Boolean(true)
-            );
+            assert_eq!(execute(&owner, &wait).unwrap(), Value::Boolean(true));
             drop(owner);
             assert_eq!(eval(&observer, "Atomics.notify(a,0)"), Value::Number(0.0));
         }
         let mut owner = Realm::new(&host, &policy);
         owner.join_wait_queue(&queue).unwrap();
         setup(&owner);
-        assert_eq!(
-            run(pin!(owner.execute(&wait))).unwrap(),
-            Value::Boolean(true)
-        );
+        assert_eq!(execute(&owner, &wait).unwrap(), Value::Boolean(true));
         assert!(matches!(
-            run(pin!(owner.execute(&wait))),
+            execute(&owner, &wait),
             Err(ExecutionError::Fault(Fault::Capacity))
         ));
         assert_eq!(eval(&observer, "Atomics.notify(a,0)"), Value::Number(0.0));
-        assert_eq!(
-            run(pin!(observer.execute(&wait))).unwrap(),
-            Value::Boolean(true)
-        );
+        assert_eq!(execute(&observer, &wait).unwrap(), Value::Boolean(true));
         assert_eq!(eval(&observer, "Atomics.notify(a,0)"), Value::Number(1.0));
     }
 }
@@ -450,21 +484,18 @@ fn cancellation_before_guest_mutation_retires_registrations() {
             let Value::Object(object) = eval(&owner, "({ x: 1 })") else {
                 panic!("expected ordinary object")
             };
-            assert_eq!(
-                run(pin!(owner.execute(&wait))).unwrap(),
-                Value::Boolean(true)
-            );
+            assert_eq!(execute(&owner, &wait).unwrap(), Value::Boolean(true));
             if matches!(boundary, Boundary::Clock) {
                 assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
             }
             host.cancel();
             match boundary {
                 Boundary::Job => assert!(matches!(
-                    run(pin!(owner.run_next_job())),
+                    ready_job(&owner),
                     Err(ExecutionError::Fault(Fault::Cancelled))
                 )),
                 Boundary::Clock => assert!(matches!(
-                    run(pin!(owner.poll_timeout())),
+                    poll_timeout(&owner),
                     Err(ExecutionError::Fault(Fault::Cancelled))
                 )),
                 Boundary::Inspect => assert!(matches!(
@@ -482,12 +513,9 @@ fn cancellation_before_guest_mutation_retires_registrations() {
             }
             host.reset_cancellation();
             assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(0.0));
-            assert_eq!(
-                run(pin!(peer.execute(&wait))).unwrap(),
-                Value::Boolean(true)
-            );
+            assert_eq!(execute(&peer, &wait).unwrap(), Value::Boolean(true));
             assert!(matches!(
-                run(pin!(owner.run_next_job())),
+                ready_job(&owner),
                 Err(ExecutionError::Fault(Fault::Cancelled))
             ));
             assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
@@ -506,18 +534,11 @@ fn restored_import_waits_on_its_own_grant() {
          import('dep').then(m => { second = m; trace += '2'; });
          view.buffer",
     );
-    let modules = [run(pin!(compile(
-        &Local,
+    let modules = [module(
         "trace += 'P'; await new Promise(resolve => { release = resolve; });
          trace += 'W'; export const reply = await Atomics.waitAsync(view,1,0).value;
          export const digit = Atomics.load(view,1); trace += 'R';",
-        CompileOptions {
-            goal: Goal::Module,
-            strict: false
-        },
-        &Policy::default(),
-    )))
-    .unwrap()];
+    )];
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut slots = [WaitSlot::default(), WaitSlot::default()];
@@ -539,21 +560,15 @@ fn restored_import_waits_on_its_own_grant() {
             let Value::Object(buffer) = try_eval(&live, &prepare).unwrap() else {
                 panic!("expected the buffer from the trusted script");
             };
-            assert!(run(pin!(live.run_next_module_job(&modules, &loader))).unwrap());
+            assert!(module_job(&live, &modules, &loader).unwrap());
             let mut output = Output::new(encoding);
             let checkpoint = live.snapshot(&mut output).unwrap();
-            let mut restored = run(pin!(Realm::restore(
-                &fresh,
-                &policy,
-                &checkpoint,
-                &mut output.input()
-            )))
-            .unwrap();
+            let mut restored = restore_realm(&fresh, &policy, &checkpoint, &output);
             for realm in [&mut live, &mut restored] {
                 assert_eq!(eval(realm, "trace === 'P'"), Value::Boolean(true));
                 realm.bind_shared(buffer, SharedId::new(0)).unwrap();
                 realm.join_wait_queue(&queue).unwrap();
-                assert!(run(pin!(realm.run_next_module_job(&modules, &loader))).unwrap());
+                assert!(module_job(realm, &modules, &loader).unwrap());
                 assert_eq!(eval(realm, "release()"), Value::Undefined);
                 jobs(realm, 1);
                 assert_eq!(eval(realm, "trace === 'PW'"), Value::Boolean(true));
@@ -600,16 +615,7 @@ fn selected_wait_preserves_the_import_fifo() {
         Rejections,
         Ready,
     }
-    let modules = [run(pin!(compile(
-        &Local,
-        "export const digit = await 2;",
-        CompileOptions {
-            goal: Goal::Module,
-            strict: false
-        },
-        &Policy::default(),
-    )))
-    .unwrap()];
+    let modules = [module("export const digit = await 2;")];
     let register = script(
         "var trace = 0, waiting = Atomics.waitAsync(a,0,0).value;
          waiting.then(() => { trace = trace * 10 + 3 });
@@ -653,7 +659,7 @@ fn selected_wait_preserves_the_import_fifo() {
             assert!(owner.has_ready_job().unwrap());
             assert_eq!(owner.pending_module(|_| ()).unwrap(), Some(()));
             assert!(matches!(
-                run(pin!(owner.run_next_job())),
+                ready_job(&owner),
                 Err(ExecutionError::Fault(Fault::MissingCapability(
                     Capability::ModuleLoader
                 )))
@@ -665,9 +671,7 @@ fn selected_wait_preserves_the_import_fifo() {
                     Cancel::Inspect => owner
                         .pending_module(|_| panic!("cancelled request"))
                         .unwrap_err(),
-                    Cancel::Load => {
-                        run(pin!(owner.run_next_module_job(&modules, &loader))).unwrap_err()
-                    }
+                    Cancel::Load => module_job(&owner, &modules, &loader).unwrap_err(),
                     Cancel::Result => owner.promise_result(wait).unwrap_err(),
                     Cancel::Rejections => owner.unhandled_rejections().unwrap_err(),
                     Cancel::Ready => owner.has_ready_job().unwrap_err(),
@@ -680,14 +684,14 @@ fn selected_wait_preserves_the_import_fifo() {
                     Value::Boolean(true)
                 );
                 assert!(matches!(
-                    run(pin!(owner.run_next_job())),
+                    ready_job(&owner),
                     Err(ExecutionError::Fault(Fault::Cancelled))
                 ));
                 drop(owner);
                 assert_eq!(eval(&peer, "Atomics.notify(a,0)"), Value::Number(1.0));
                 continue;
             }
-            assert!(run(pin!(owner.run_next_module_job(&modules, &loader))).unwrap());
+            assert!(module_job(&owner, &modules, &loader).unwrap());
             assert_eq!(loader.requests.load(Ordering::Relaxed), 1);
             for _ in 0..16 {
                 // Only an empty FIFO permits delivery of the selected wake.
