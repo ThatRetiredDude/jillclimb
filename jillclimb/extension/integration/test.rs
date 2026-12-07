@@ -139,6 +139,78 @@ fn realm_local_bindings() {
     ));
 }
 
+/// A binding names a service. The default host still denies the request,
+/// even through a bound proxy, and guest exception handlers cannot catch it.
+#[test]
+fn installed_service_needs_host_permission() {
+    let source = "const proxy = new Proxy(read, { getPrototypeOf() { return null; } });
+                  const saved = Function.prototype.bind.call(proxy, null, 42);
+                  if (Object.getPrototypeOf(saved) !== null) throw 0;
+                  delete globalThis.read;
+                  try { saved(); } catch (e) { 1; }";
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        run(realm.install(None, "read", METHOD)).unwrap();
+        assert!(matches!(
+            run(realm.execute(&code)),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::Extension
+            )))
+        ));
+        let host = Services::default();
+        let enabled = Realm::new(&host, &policy);
+        run(enabled.install(None, "read", METHOD)).unwrap();
+        assert_eq!(run(enabled.execute(&code)).unwrap(), Value::Number(42.0));
+        drop(enabled);
+        assert_eq!(host.requests.into_inner(), 1);
+    }
+}
+
+/// Refusing a non-extensible parent or a proxy must leave the target
+/// untouched, bypass guest traps and allow installation on a valid parent.
+#[test]
+fn rejected_binding_never_publishes() {
+    let policy = Policy::default();
+    let options = CompileOptions::default();
+    let source = "const target = {}, fixed = Object.preventExtensions(Object.create(null));
+                  let calls = 0;
+                  const traps = new Proxy({}, { get() { calls++; throw 1; } });
+                  const proxy = new Proxy(target, traps);
+                  fixed;";
+    let setup = run(compile(&Local, source, options, &policy)).unwrap();
+    let proxy = run(compile(&Local, "proxy", options, &policy)).unwrap();
+    let check = "calls === 0 && !('read' in target) && !('read' in fixed) &&
+                 typeof read === 'function' && read.length === 1";
+    let check = run(compile(&Local, check, options, &policy)).unwrap();
+    for policy in [policy, Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let parents = [&setup, &proxy].map(|code| run(realm.execute(code)).unwrap());
+        let [Value::Object(fixed), Value::Object(wrapper)] = parents else {
+            panic!("expected objects");
+        };
+        for parent in [fixed, wrapper] {
+            assert!(matches!(
+                run(realm.install(Some(parent), "read", METHOD)),
+                Err(ExecutionError::Fault(Fault::InvalidState))
+            ));
+        }
+        let key = b"read".map(u16::from);
+        let property = realm.inspect_ordinary(fixed, &key).unwrap().unwrap();
+        assert_eq!(property.value(), OwnValue::Absent);
+        assert_eq!(property.prototype(), None);
+        assert!(realm.inspect_ordinary(wrapper, &key).unwrap().is_none());
+        run(realm.install(None, "read", METHOD)).unwrap();
+        assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Fresh and cached code have identical effects and throws on independent
 /// hosts. Neither carries a service grant or overrides the active limit.
 #[test]
