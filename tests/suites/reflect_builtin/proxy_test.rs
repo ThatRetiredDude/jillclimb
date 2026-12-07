@@ -294,3 +294,148 @@ fn inherited_write_outcomes() {
         None,
     );
 }
+
+/// A nested Proxy reads the descriptor after the trap. Errors are fresh,
+/// use the realm intrinsic and reveal neither the key nor the rejected value.
+#[test]
+fn property_trap_diagnostics() {
+    check(
+        &[r"
+        const Type = TypeError;
+        TypeError = function() { throw 42; };
+        const raw = {}, key = Symbol('secret-name'), marker = {};
+        const poison = { [Symbol.toPrimitive]() { throw marker; } };
+        let trace = '', answer = poison, previous;
+        const inner = new Proxy(raw, {
+            getOwnPropertyDescriptor(t, k) {
+                trace += 'd';
+                return Reflect.getOwnPropertyDescriptor(t, k);
+            },
+            isExtensible() { throw marker; }
+        });
+        const outer = new Proxy(inner, {
+            get(t, k) {
+                trace += 'g';
+                if (k === key) Object.defineProperty(raw, key, {value: -0});
+                return answer;
+            },
+            set() { trace += 's'; return poison; },
+            has() { trace += 'h'; return 0; },
+            deleteProperty() { trace += 'r'; return poison; }
+        });
+        function reject(op, property, reason, order) {
+            trace = '';
+            try { Reflect[op](outer, property, poison); }
+            catch (e) {
+                if (Object.getPrototypeOf(e) !== Type.prototype || e === previous) return false;
+                previous = e;
+                const d = Object.getOwnPropertyDescriptor(e, 'message');
+                return trace === order && d.writable && d.configurable && !d.enumerable &&
+                    d.value.includes(op + ' trap') && d.value.includes(reason) &&
+                    !d.value.includes('secret-name');
+            }
+            return false;
+        }
+        answer = +0;
+        if (!reject('get', key, 'non-writable', 'gd') ||
+            !reject('set', key, 'non-writable', 'sd') ||
+            !reject('has', key, 'non-configurable', 'hd') ||
+            !reject('deleteProperty', key, 'non-configurable', 'rd')) throw 1;
+        if (!Reflect.set(outer, key, -0)) throw 2;
+        Object.defineProperty(raw, 'secret-name', {get: undefined, set: undefined});
+        answer = poison;
+        if (!reject('get', 'secret-name', 'undefined get', 'gd') ||
+            !reject('set', 'secret-name', 'undefined set', 'sd')) throw 3;
+        answer = undefined;
+        Reflect.get(outer, 'secret-name') === undefined
+    "],
+        None,
+    );
+}
+
+/// Prototype lookup runs only after a successful extensibility check.
+/// Nested abrupt completions take precedence over outer Proxy errors.
+#[test]
+fn prototype_trap_diagnostics() {
+    check(
+        &[r"
+        const raw = Object.create(null), marker = {};
+        let trace = '', fail = false, proto = 1;
+        const inner = new Proxy(raw, {
+            isExtensible(t) {
+                trace += 'e';
+                if (fail) throw marker;
+                return Reflect.isExtensible(t);
+            },
+            getPrototypeOf(t) { trace += 'p'; return Reflect.getPrototypeOf(t); }
+        });
+        const outer = new Proxy(inner, {
+            getPrototypeOf() { trace += 'g'; return proto; },
+            setPrototypeOf() { trace += 's'; return 1; },
+            isExtensible() { trace += 'i'; return false; },
+            preventExtensions() { trace += 'n'; return true; }
+        });
+        function reject(op, reason, order) {
+            trace = '';
+            try { Reflect[op](outer, marker); }
+            catch (e) {
+                return trace === order && e instanceof TypeError &&
+                    e.message.includes(op + ' trap') && e.message.includes(reason);
+            }
+            return false;
+        }
+        if (!reject('getPrototypeOf', 'object or null', 'g') ||
+            !reject('isExtensible', 'extensibility', 'ie') ||
+            !reject('preventExtensions', 'extensible', 'ne')) throw 1;
+        proto = marker;
+        trace = '';
+        if (Reflect.getPrototypeOf(outer) !== marker || trace !== 'ge') throw 2;
+        Object.preventExtensions(raw);
+        if (!reject('getPrototypeOf', 'non-extensible', 'gep') ||
+            !reject('setPrototypeOf', 'non-extensible', 'sep') ||
+            !Reflect.setPrototypeOf(outer, null)) throw 3;
+        fail = true;
+        trace = '';
+        let thrown;
+        try { Reflect.getPrototypeOf(outer); } catch (e) { thrown = e; }
+        thrown === marker && trace === 'ge'
+    "],
+        None,
+    );
+}
+
+/// A non-extensible target cannot hide an own property. Once the trap
+/// really deletes it, an inherited property imposes no such restriction.
+#[test]
+fn successful_delete_and_hidden_own_property() {
+    check(
+        &[r"
+        const raw = Object.create({key: 1});
+        raw.key = 2;
+        Object.preventExtensions(raw);
+        let erase = false, trace = '';
+        const inner = new Proxy(raw, {
+            getOwnPropertyDescriptor(t, k) { trace += 'd'; return Reflect.getOwnPropertyDescriptor(t, k); },
+            isExtensible(t) { trace += 'e'; return Reflect.isExtensible(t); }
+        });
+        const outer = new Proxy(inner, {
+            deleteProperty() { if (erase) delete raw.key; return true; },
+            has() { return false; }
+        });
+        let rejects = 0;
+        for (const op of ['has', 'deleteProperty']) {
+            trace = '';
+            try { Reflect[op](outer, 'key'); }
+            catch (e) {
+                if (trace === 'de' && e instanceof TypeError &&
+                    e.message.includes(op + ' trap') && e.message.includes('non-extensible')) ++rejects;
+            }
+        }
+        erase = true;
+        trace = '';
+        rejects === 2 && Reflect.deleteProperty(outer, 'key') && !Reflect.has(outer, 'key') &&
+            trace === 'dd' && raw.key === 1
+    "],
+        None,
+    );
+}

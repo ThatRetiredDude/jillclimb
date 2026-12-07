@@ -2,8 +2,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use jillclimb_call::BuiltinStep::{Error, Return, Throw};
-use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
+use jillclimb_call::BuiltinStep::{Return, Throw};
+use jillclimb_call::{BuiltinStep, CallStep};
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
@@ -12,7 +12,6 @@ use jillclimb_property::{Descriptor, Kind, Partial};
 use jillclimb_proxy_method::{Request, Resume, begin, resume};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
-const TYPE_ERROR: BuiltinStep = Error(ErrorKind::Type);
 const TRUE: Value = Value::Boolean(true);
 const FALSE: Value = Value::Boolean(false);
 
@@ -115,7 +114,24 @@ impl Fixture {
     }
 
     fn step(&mut self, next: Resume, result: Result<Value, Value>) -> CallStep<Resume> {
-        resume(&Local, &mut self.budget, &self.heap, next, result).unwrap()
+        ready(resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            next,
+            result,
+        ))
+        .unwrap()
+    }
+
+    fn reject(&mut self, next: Resume, answer: Value) {
+        let Throw(Value::Object(error)) = self.finish(next, answer) else {
+            panic!("expected an intrinsic TypeError")
+        };
+        assert_eq!(
+            self.heap.prototype(error).unwrap(),
+            Some(self.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+        );
     }
 
     fn finish(&mut self, next: Resume, value: Value) -> BuiltinStep {
@@ -141,18 +157,18 @@ fn frozen_data() {
             panic!("valid answer rejected")
         };
         assert!(returned.same_value(value));
-        assert_eq!(t.finish(get, Value::Number(0.0)), TYPE_ERROR);
+        t.reject(get, Value::Number(0.0));
         let wrong = t.start(Request::Set {
             key: t.key,
             value: Value::Null,
             receiver: Value::Null,
         });
         assert_eq!(t.finish(wrong, Value::Null), Return(FALSE));
-        assert_eq!(t.finish(wrong, TRUE), TYPE_ERROR);
+        t.reject(wrong, TRUE);
         let has = t.start(Request::Has(t.key));
         let delete = t.start(Request::Delete(t.key));
-        assert_eq!(t.finish(has, FALSE), TYPE_ERROR);
-        assert_eq!(t.finish(delete, TRUE), TYPE_ERROR);
+        t.reject(has, FALSE);
+        t.reject(delete, TRUE);
         assert_eq!(t.finish(has, Value::Object(t.callee)), Return(TRUE));
         assert_eq!(t.finish(delete, FALSE), Return(FALSE));
     }
@@ -179,13 +195,13 @@ fn missing_accessors() {
         receiver: Value::Undefined,
     });
     assert_eq!(t.finish(get, Value::Undefined), Return(Value::Undefined));
-    assert_eq!(t.finish(get, Value::Null), TYPE_ERROR);
+    t.reject(get, Value::Null);
     let set = t.start(Request::Set {
         key: t.key,
         value: Value::Undefined,
         receiver: Value::Undefined,
     });
-    assert_eq!(t.finish(set, TRUE), TYPE_ERROR);
+    t.reject(set, TRUE);
 }
 
 /// An extensible target admits different reported prototypes and hidden
@@ -201,9 +217,9 @@ fn extension_and_prototype() {
     let delete = t.start(Request::Delete(t.key));
     let has = t.start(Request::Has(t.key));
     let proto = Value::Object(t.callee);
-    assert_eq!(t.finish(close, TRUE), TYPE_ERROR);
-    assert_eq!(t.finish(open, FALSE), TYPE_ERROR);
-    assert_eq!(t.finish(get, Value::Undefined), TYPE_ERROR);
+    t.reject(close, TRUE);
+    t.reject(open, FALSE);
+    t.reject(get, Value::Undefined);
     assert_eq!(t.finish(get, proto), Return(proto));
     assert_eq!(t.finish(set, TRUE), Return(TRUE));
     assert_eq!(t.finish(delete, TRUE), Return(TRUE));
@@ -213,13 +229,13 @@ fn extension_and_prototype() {
         .unwrap();
     assert_eq!(t.finish(close, TRUE), Return(TRUE));
     assert_eq!(t.finish(open, FALSE), Return(FALSE));
-    assert_eq!(t.finish(open, TRUE), TYPE_ERROR);
-    assert_eq!(t.finish(get, proto), TYPE_ERROR);
+    t.reject(open, TRUE);
+    t.reject(get, proto);
     assert_eq!(t.finish(get, Value::Null), Return(Value::Null));
-    assert_eq!(t.finish(set, TRUE), TYPE_ERROR);
+    t.reject(set, TRUE);
     assert_eq!(t.finish(set, FALSE), Return(FALSE));
-    assert_eq!(t.finish(delete, TRUE), TYPE_ERROR);
-    assert_eq!(t.finish(has, FALSE), TYPE_ERROR);
+    t.reject(delete, TRUE);
+    t.reject(has, FALSE);
 }
 
 /// With a nested target, extensibility precedes the prototype check.

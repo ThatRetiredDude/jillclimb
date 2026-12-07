@@ -264,7 +264,14 @@ where
     match resume.0 {
         Phase::Keys(_) => Err(Fault::InvalidState),
         Phase::Proxy(next) => {
-            let step = jillclimb_proxy_method::resume(host, budget, heap, next, Ok(value))?;
+            let step = pin!(jillclimb_proxy_method::resume(
+                host,
+                budget,
+                heap,
+                next,
+                Ok(value)
+            ))
+            .await?;
             Ok(step.map_resume(|next| Resume(Phase::Proxy(next))))
         }
         Phase::Describe(next) => {
