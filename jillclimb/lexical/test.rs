@@ -376,6 +376,56 @@ fn live_module_bindings() {
     }
 }
 
+/// An export index alone grants no access. A direct binding in another
+/// module cannot initialize, read or write the same-named owner's cell.
+#[test]
+fn module_cell_requires_the_owning_binding() {
+    for limits in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&limits);
+        let mut env = Environments::new();
+        run(env.reserve(&READY, &mut budget, 4)).unwrap();
+        let first = env.nest_module(&READY, &mut budget).unwrap();
+        let second = env.nest_module(&READY, &mut budget).unwrap();
+        let mut heap = Heap::new();
+        run(heap.reserve(&READY, &mut budget, 2, 4)).unwrap();
+        let name = heap.intern_str(&READY, &mut budget, "cell").unwrap();
+        let owner = env
+            .create(&READY, &mut budget, first, name, BindingKind::Mutable)
+            .unwrap();
+        let other = env
+            .create(&READY, &mut budget, second, name, BindingKind::Mutable)
+            .unwrap();
+        let mut batch = heap.batch();
+        let cell = batch
+            .create_export(&READY, &mut budget, owner.index(), None)
+            .unwrap();
+        env.link_export(&READY, &mut budget, owner, cell).unwrap();
+        batch.commit();
+        // A link stored by the environment may disagree with the heap.
+        env.link_export(&READY, &mut budget, other, cell).unwrap();
+        let mut b = Bindings {
+            host: &READY,
+            budget: &mut budget,
+            heap: &mut heap,
+            env: &mut env,
+            scope: second,
+        };
+        assert_eq!(b.initialize(name, Value::Null), Err(Fault::InvalidState));
+        assert_eq!(b.heap.export(cell), Ok(None));
+        b.scope = first;
+        let value = Value::Boolean(true);
+        b.initialize(name, value).unwrap();
+        b.scope = second;
+        assert_eq!(b.load(name, true), Err(Fault::InvalidState));
+        assert_eq!(
+            run(b.store(name, Value::Null, false)),
+            Err(Fault::InvalidState)
+        );
+        b.scope = first;
+        assert_eq!(b.load(name, false), Ok(Access::Value(value)));
+    }
+}
+
 /// One class evaluation creates fresh private identities. A redeclaration
 /// rolls back the whole group without shadowing an enclosing identity.
 #[test]
@@ -408,10 +458,41 @@ fn class_prologue() {
         budget: &mut budget,
         heap: &mut heap,
         env: &mut env,
-        scope: class,
+        scope: EnvironmentId::GLOBAL,
     };
+    assert_eq!(
+        run(b.instantiate(&script, Target(0))),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(
+        run(b.instantiate(&script, Target(1))),
+        Err(Fault::InvalidState)
+    );
+    assert_eq!(b.private(key), Err(Fault::InvalidState));
+    b.scope = class;
     assert_eq!(run(b.instantiate(&script, Target(1))), Ok(Ok(Target(2))));
     let first = b.private(key).unwrap();
+    // An operand from a second program resolves by exact UTF-16 content.
+    let operands = program(
+        Goal::Script,
+        &[35, 121, 35, 120],
+        &[
+            Constant::String(Text { start: 0, len: 2 }),
+            Constant::String(Text { start: 2, len: 1 }),
+            Constant::String(Text { start: 2, len: 2 }),
+            Constant::Null,
+        ],
+        &[],
+    );
+    let count = b.heap.slot_count().unwrap();
+    for index in [0, 1, 3, 4] {
+        assert_eq!(
+            b.private_operand(&operands, ConstantId(index)),
+            Err(Fault::InvalidState)
+        );
+    }
+    assert_eq!(b.private_operand(&operands, ConstantId(2)), Ok(first));
+    assert_eq!(b.heap.slot_count(), Ok(count));
     assert_eq!(b.load(key, true).unwrap(), Access::Value(Value::Undefined));
     b.scope = b.env.nest_checked(b.host, b.budget, class).unwrap();
     assert_eq!(
@@ -420,7 +501,9 @@ fn class_prologue() {
     );
     assert_eq!(b.private(key), Ok(first));
     assert_eq!(run(b.instantiate(&script, Target(1))), Ok(Ok(Target(2))));
-    assert_ne!(b.private(key).unwrap(), first);
+    let second = b.private(key).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(b.private_operand(&operands, ConstantId(2)), Ok(second));
 }
 
 /// Global declarations publish as a group. Duplicate var declarations
@@ -1100,6 +1183,13 @@ fn with_candidate_and_fallback() {
     };
     run(b.store(name, Value::Number(8.0), false)).unwrap();
     b.scope = child;
+    // These operations must defer the unscopables lookup to the VM.
+    assert_eq!(b.load(name, true), Err(Fault::Unsupported));
+    assert_eq!(
+        run(b.store(name, Value::Undefined, false)),
+        Err(Fault::Unsupported)
+    );
+    assert_eq!(b.delete(name), Err(Fault::Unsupported));
     let Candidate::With(r, o) = b.resolve_from(child, name).unwrap() else {
         panic!()
     };
