@@ -192,7 +192,7 @@ fn qualified_record_steps() {
         (Stack, 743..=746, Some(740), None),
         (Realms, 1316..=1465, Some(757), Some(1189)),
         (Threaded, 1326..=1377, Some(757), Some(1189)),
-        (Integrated, 1326..=1429, Some(757), Some(1189)),
+        (Integrated, 1326..=1463, Some(757), Some(1189)),
     ] {
         for at in writers {
             let origin = SnapshotOrigin::at(anchor, at).unwrap();
