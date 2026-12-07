@@ -28,6 +28,7 @@ const Y: StringId = StringId::new(1);
 #[derive(Default)]
 struct TestHost {
     cancelled: AtomicBool,
+    secondary: AtomicBool,
     response: Mutex<Response>,
     views: Arc<Mutex<Option<usize>>>,
     exposed: Arc<Mutex<View>>,
@@ -35,6 +36,10 @@ struct TestHost {
 
 impl Host for TestHost {
     type Error = fmt::Error;
+
+    fn allow_secondary_realms(&self) -> bool {
+        self.secondary.load(Relaxed)
+    }
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(Relaxed) || *self.views.lock().unwrap() == Some(0)
@@ -408,6 +413,140 @@ fn restore_name_chains_with_exact_work() {
                 assert_eq!(staged.used(Resource::MemoryBytes), 0);
                 assert_eq!(staged.used(Resource::HostOperations), 0);
             }
+        }
+    }
+}
+
+/// An empty scope store can round-trip under zero memory and host-operation
+/// limits without acquiring a buffer or validating any external links.
+#[test]
+fn empty_snapshot_needs_no_host_storage() {
+    let host = TestHost::default();
+    *host.response.lock().unwrap() = Response::Refused;
+    let mut policy = Policy::default();
+    policy.set(Resource::MemoryBytes, Limit::Finite(0));
+    policy.set(Resource::HostOperations, Limit::Finite(0));
+    let budget = Budget::new(&policy);
+    let env = Environments::new();
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    env.write_snapshot(&mut out).unwrap();
+    let cp = out.finish().unwrap();
+    let (mut input, mut staged) = Decoder::new(&host, &mut tape, &cp, &policy, 1).unwrap();
+    let copy = done(Environments::read_snapshot(
+        &host,
+        &mut staged,
+        &mut input,
+        |_| false,
+        |_| false,
+    ))
+    .unwrap();
+    copy.check_parameters(&mut input, |_, _, _| panic!("unexpected parameter"))
+        .unwrap();
+    input.finish().unwrap();
+    assert_eq!(copy.outer(GLOBAL), Ok(None));
+    assert_eq!(copy.environment(1), Err(Fault::InvalidState));
+    assert_eq!(staged.used(Resource::MemoryBytes), 0);
+    assert_eq!(staged.used(Resource::HostOperations), 0);
+}
+
+/// A linked secondary global still needs a grant from the restoring host.
+/// Malformed roots and a grant revoked during validation release all storage.
+#[test]
+fn secondary_scope_rechecks_restore_authority() {
+    use jillclimb_environment::SnapshotLink;
+    use jillclimb_policy::Capability;
+    use jillclimb_value::RealmId;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        let id = RealmId::new(1);
+        done(env.reserve(&host, &mut budget, 4)).unwrap();
+        assert_eq!(
+            env.create_global(&host, &mut budget, RealmId::PRIMARY),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            env.create_global(&host, &mut budget, id),
+            Err(Fault::MissingCapability(Capability::SecondaryRealms))
+        );
+        assert_eq!(env.environment(1), Err(Fault::InvalidState));
+        host.secondary.store(true, Relaxed);
+        let child = env.create_global(&host, &mut budget, id).unwrap();
+        let inner = env.nest_checked(&host, &mut budget, child).unwrap();
+        assert_eq!(
+            env.declarations(inner)
+                .unwrap()
+                .body_var(&host, &mut budget, X, true),
+            Err(Fault::InvalidState)
+        );
+        for (root, value) in [(GLOBAL, Value::Null), (child, Value::Undefined)] {
+            let slot = env
+                .create(&host, &mut budget, root, X, BindingKind::Mutable)
+                .unwrap();
+            env.initialize(&host, &mut budget, slot, value).unwrap();
+        }
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let cp = out.finish().unwrap();
+        assert_eq!(tape.0[3], Atom::U8(16));
+        for (edit, revoke) in [
+            (Some((4, Atom::U32(0))), false),
+            (Some((4, Atom::U32(2))), false),
+            (Some((5, Atom::U8(1))), false),
+            (None, true),
+            (None, false),
+        ] {
+            let fresh = TestHost::default();
+            fresh.secondary.store(true, Relaxed);
+            let mut data = tape.clone();
+            if let Some((index, atom)) = edit {
+                data.0[index] = atom;
+            }
+            let (mut input, mut staged) = Decoder::new(&fresh, &mut data, &cp, &policy, 1).unwrap();
+            let result = done(Environments::read_linked_snapshot(
+                &fresh,
+                &mut staged,
+                &mut input,
+                |v| Ok([Value::String(X), Value::Null, Value::Undefined].contains(&v)),
+                |_, _| Ok(false),
+                |link| {
+                    if revoke {
+                        fresh.secondary.store(false, Relaxed);
+                    }
+                    Ok(matches!(link, SnapshotLink::Global { realm, scope }
+                            if realm == id && scope.get() == child.index()))
+                },
+                |_, _, _| Ok(false),
+            ));
+            if edit.is_some() {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+            } else if revoke {
+                assert!(matches!(
+                    result,
+                    Err(SnapshotError::Fault(Fault::MissingCapability(
+                        Capability::SecondaryRealms
+                    )))
+                ));
+            } else {
+                let copy = result.unwrap();
+                input.finish().unwrap();
+                assert_eq!(copy.outer(child), Ok(None));
+                assert_eq!(copy.realm(inner), Ok(id));
+                for (scope, expected) in [(GLOBAL, Value::Null), (inner, Value::Undefined)] {
+                    let slot = copy
+                        .resolve(&fresh, &mut staged, scope, X)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(copy.get(slot), Ok(Some(expected)));
+                }
+                continue;
+            }
+            assert_eq!(staged.used(Resource::MemoryBytes), 0);
+            assert_eq!(staged.used(Resource::HostOperations), 0);
         }
     }
 }
@@ -1817,6 +1956,77 @@ fn mapped_scope_snapshot() {
             assert_eq!(copy.parameter(id).unwrap(), ParameterId::new(10));
         }
     }
+}
+
+/// Two invocations of the same function have separate arguments objects.
+/// Owner validation shares each result only with links of that invocation.
+#[test]
+fn mapped_owners_are_per_invocation() {
+    use jillclimb_value::ParameterId;
+
+    let policy = Policy::default();
+    let host = TestHost::default();
+    let mut budget = Budget::new(&policy);
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 6)).unwrap();
+    let callee = ObjectId::new(1);
+    let mut expected = Vec::new();
+    for first in [1, 3] {
+        let scope = env
+            .nest_callee(&host, &mut budget, GLOBAL, callee, Value::Null, None)
+            .unwrap();
+        for name in [X, Y] {
+            let cell = env
+                .create(&host, &mut budget, scope, name, BindingKind::Mutable)
+                .unwrap();
+            env.initialize(&host, &mut budget, cell, Value::Null)
+                .unwrap();
+        }
+        env.map_arguments(&host, &mut budget, scope, |_, name| {
+            Ok(ParameterId::new(first + name.index()))
+        })
+        .unwrap();
+        let arguments = ObjectId::new(first + 1);
+        expected.push((scope, Y, first + 1, None, arguments));
+        expected.push((scope, X, first, Some(arguments), arguments));
+    }
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    env.write_snapshot(&mut out).unwrap();
+    let cp = out.finish().unwrap();
+    let (mut input, mut staged) = Decoder::new(&host, &mut tape, &cp, &policy, 1).unwrap();
+    let copy = done(Environments::read_mapped_snapshot(
+        &host,
+        &mut staged,
+        &mut input,
+        |v| {
+            [
+                Value::Null,
+                Value::Object(callee),
+                Value::String(X),
+                Value::String(Y),
+            ]
+            .contains(&v)
+        },
+        |_, _| Ok(false),
+        |id| (1..=4).contains(&id.index()),
+        |parent, id, _| parent == GLOBAL && id == callee,
+    ))
+    .unwrap();
+    let mut records = expected.into_iter();
+    copy.check_parameters(&mut input, |_, binding, owner| {
+        let (scope, name, id, previous, arguments) = records.next().unwrap();
+        assert_eq!(binding.callee, callee);
+        assert_eq!(
+            (binding.scope, binding.name, binding.id.index()),
+            (scope, name, id)
+        );
+        assert_eq!(owner, previous);
+        Ok(arguments)
+    })
+    .unwrap();
+    assert!(records.next().is_none());
+    input.finish().unwrap();
 }
 
 /// Scope creation checks cancellation after obtaining the mutable view.
