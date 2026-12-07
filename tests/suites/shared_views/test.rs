@@ -426,6 +426,28 @@ fn growing_during_reservation() {
         ("src.toReversed().toHex() === '040327'", "01270304"),
         ("src.slice().toHex() === '270304'", "01270304"),
         ("src.with(1,100).toHex() === '276404'", "01270304"),
+        // Growth during a nested reversal must not change which original
+        // element -2 replaces. The value conversion sees the new elements.
+        (
+            "var trace = '', copy = src.with({
+                 get valueOf() {
+                     trace += src.toReversed().toHex();
+                     return () => -2;
+                 }
+             }, { valueOf() { trace += 'v'; return src.at(3); } });
+             trace === '040327v' && copy.toHex() === '272a04'",
+            "01270304",
+        ),
+        // Index 3 exists by the time coercion finishes, but only a
+        // subsequent lookup may use the new length.
+        (
+            "var inner, before = src.at({valueOf() {
+                 inner = src.with(-2, 100);
+                 return 3;
+             }});
+             inner.toHex() === '276404' && before === undefined && src.at(3) === 42",
+            "01270304",
+        ),
         (
             "var r=dst.setFromHex('11223344556677'); r.read===8 && r.written===4",
             "11223344",
