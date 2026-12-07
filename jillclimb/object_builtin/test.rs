@@ -250,6 +250,20 @@ impl Realm {
         ))
         .unwrap()
     }
+
+    fn reject_reply(&mut self, state: object_builtin::Resume, call: Call<'_>, value: Value) {
+        let slots = self.heap.slot_count().unwrap();
+        let result = ready(object_builtin::resume(
+            &Local,
+            &mut self.budget,
+            &mut self.heap,
+            state,
+            call,
+            Ok(value),
+        ));
+        assert!(matches!(result, Err(Fault::InvalidState)), "{result:?}");
+        assert_eq!(self.heap.slot_count().unwrap(), slots);
+    }
 }
 
 /// Defining a numeric key returns the original object. Descriptor reflection
@@ -1553,6 +1567,174 @@ fn proxy_prototype_chain() {
         );
     }
     assert_eq!(r.call(ObjectMethod::ValueOf, proxy, &[]), Return(proxy));
+}
+
+/// Only null ends a prototype walk. A malformed internal Reflect reply
+/// must not be mistaken for absence or wrapped as a primitive object.
+#[test]
+fn prototype_reply_shapes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::with_policy(&policy);
+        let proxy = r.proxy();
+        let key = r.text("missing");
+        for (method, arg, expected) in [
+            (ObjectMethod::GetPrototypeOf, proxy, Value::Null),
+            (ObjectMethod::IsPrototypeOf, proxy, Value::Boolean(false)),
+            (ObjectMethod::LookupGetter, key, Value::Undefined),
+        ] {
+            let call = Call {
+                receiver: proxy,
+                new_target: None,
+                args: &[arg],
+            };
+            for reply in [Value::Undefined, Value::Null] {
+                let mut step = r.begin(method, call);
+                if method == ObjectMethod::LookupGetter {
+                    let next = r.request(
+                        step,
+                        Intrinsic::ReflectGetOwnPropertyDescriptor,
+                        &[proxy, key],
+                    );
+                    step = r.resume(next, call, Ok(Value::Undefined));
+                }
+                let next = r.request(step, Intrinsic::ReflectGetPrototypeOf, &[proxy]);
+                if reply == Value::Null {
+                    assert!(
+                        matches!(r.resume(next, call, Ok(reply)), CallStep::Complete(Return(v)) if v == expected)
+                    );
+                } else {
+                    r.reject_reply(next, call, reply);
+                }
+            }
+        }
+    }
+}
+
+/// The original Reflect methods return boolean statuses. A truthy
+/// non-boolean cannot authorize a mutation or advance a seal operation.
+#[test]
+fn mutation_reply_shapes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::with_policy(&policy);
+        let proxy = r.proxy();
+        let key = r.text("field");
+        let define = [proxy, key, r.attrs(true)];
+        let set = [proxy, Value::Null];
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: None,
+            args: &[proxy],
+        };
+        for (method, trap, args) in [
+            (
+                ObjectMethod::SetPrototypeOf,
+                Intrinsic::ReflectSetPrototypeOf,
+                &set[..],
+            ),
+            (
+                ObjectMethod::DefineProperty,
+                Intrinsic::ReflectDefineProperty,
+                &define[..],
+            ),
+            (
+                ObjectMethod::Seal,
+                Intrinsic::ReflectPreventExtensions,
+                call.args,
+            ),
+        ] {
+            let call = Call { args, ..call };
+            let step = r.begin(method, call);
+            let next = r.request(step, trap, args);
+            r.reject_reply(next, call, Value::Number(1.0));
+        }
+        let keys = r.array(&[key]);
+        let step = r.begin(ObjectMethod::Seal, call);
+        let prevent = r.request(step, Intrinsic::ReflectPreventExtensions, &[proxy]);
+        let step = r.resume(prevent, call, Ok(Value::Boolean(true)));
+        let own = r.request(step, Intrinsic::ReflectOwnKeys, &[proxy]);
+        let step = r.resume(own, call, Ok(keys));
+        let (next, _) = r.definition(step, proxy, key);
+        r.reject_reply(next, call, Value::Number(1.0));
+        assert!(!r.heap.has_work());
+    }
+}
+
+/// A static Object method rejects construction before requesting proxy
+/// effects. An ordinary call without a guest dispatcher declines the trap.
+#[test]
+fn seal_needs_dispatch_only_when_called() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::with_policy(&policy);
+        let target = r.proxy();
+        let slots = r.heap.slot_count().unwrap();
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: Some(r.heap.intrinsic(Intrinsic::Object).unwrap()),
+            args: &[target],
+        };
+        assert!(matches!(
+            r.begin(ObjectMethod::Seal, call),
+            CallStep::Complete(TYPE_ERROR)
+        ));
+        let call = Call {
+            new_target: None,
+            ..call
+        };
+        let result = ready(object_builtin::call(
+            &Local,
+            &mut r.budget,
+            &mut r.heap,
+            ObjectMethod::Seal,
+            call,
+        ));
+        assert_eq!(result, Err(Fault::Unsupported));
+        assert!(!r.heap.has_work());
+        assert_eq!(r.heap.slot_count().unwrap(), slots);
+    }
+}
+
+/// A namespace cannot acquire a new property. A malformed reply releases
+/// only the inner descriptor list. The outer rejection remains a guest error.
+#[test]
+fn nested_namespace_definitions() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::with_policy(&policy);
+        let id = ready(r.heap.create_namespace(&Local, &mut r.budget, 0)).unwrap();
+        let target = Value::Object(id);
+        let key = r.text("missing");
+        let attrs = r.attrs(true);
+        let source = r.object(Value::Null);
+        r.put(source, "missing", attrs);
+        let method = ObjectMethod::DefineProperties;
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: None,
+            args: &[target, Value::Object(source)],
+        };
+        assert_eq!(
+            ready(object_builtin::call(
+                &Local,
+                &mut r.budget,
+                &mut r.heap,
+                method,
+                call
+            )),
+            Err(Fault::Unsupported)
+        );
+        assert!(!r.heap.has_work());
+        let step = r.begin(method, call);
+        let (outer, _) = r.definition(step, target, key);
+        let step = r.begin(method, call);
+        let (inner, _) = r.definition(step, target, key);
+        r.reject_reply(inner, call, Value::Number(1.0));
+        assert!(r.heap.has_work());
+        assert!(matches!(
+            r.resume(outer, call, Ok(Value::Boolean(false))),
+            CallStep::Complete(TYPE_ERROR)
+        ));
+        assert!(!r.heap.has_work());
+        assert!(r.descriptor(id, "missing").is_none());
+    }
 }
 
 /// Static and legacy prototype setters reject the same failed trap
