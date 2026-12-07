@@ -9,6 +9,7 @@ _PROFILES = [
     "libjs",
     "quickjs_ng",
     "chakra",
+    "duktape",
     "boa",
     "double_conversion",
     "ryu",
