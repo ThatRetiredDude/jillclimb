@@ -1,0 +1,2 @@
+# Pinned supplemental data, kept separate from the original six suites.
+include("//tests/conformance/additional/mjsunit:pins.MODULE.bazel")

@@ -1,0 +1,123 @@
+# V8 mjsunit ES6 iteration and generator language profile. Take immediate
+# test/mjsunit/es6/*.js names containing iterat, iterab, generator, yield or
+# for-of. Of 95 candidates, 22 use only standard JS. Keep all their original
+# assertions, including V8-specific message text.
+#
+# The generators-objects and for-of-array-iterator-optimization-custom-prototype
+# sources permit native syntax but use none. for-of-iterator-protocol-integrity
+# requests an optimization flag but checks only observable JS behavior. We run
+# the language tests unchanged, without flags, shell helpers or JIT modes.
+#
+# Exclusions by extensionless basename:
+#   generators-iteration calls gc().
+#   promise-all-custom-array-iteration loads scripts via d8.file.
+# The following use native intrinsics:
+#   arguments-iterator
+#   array-iterator-detached
+#   array-iterator-turbo
+#   array-iterator
+#   call-with-spread-modify-array-iterator
+#   collection-iterator
+#   collections-constructor-custom-iterator
+#   collections-constructor-iterator-side-effect
+#   for-of-array-iterator-maglev-no-elements-protector-invalidated
+#   for-of-array-iterator-optimization-baseline
+#   for-of-array-iterator-optimization-ignition
+#   for-of-array-iterator-optimization-maglev-custom-prototype
+#   for-of-array-iterator-optimization-maglev-eager-check-missing-done
+#   for-of-array-iterator-optimization-maglev-eager-check
+#   for-of-array-iterator-optimization-maglev-eager-next-call
+#   for-of-array-iterator-optimization-maglev-eager-value-check
+#   for-of-array-iterator-optimization-maglev-elements-kinds
+#   for-of-array-iterator-optimization-maglev-iterated-map-check
+#   for-of-array-iterator-optimization-maglev-lazy-check
+#   for-of-array-iterator-optimization-maglev-lazy-next-call-done-deopt
+#   for-of-array-iterator-optimization-maglev-lazy-next-call
+#   for-of-array-iterator-optimization-maglev-lazy-value-check
+#   for-of-array-iterator-optimization-maglev-loop-peeling-abort
+#   for-of-array-iterator-optimization-maglev-map-check
+#   for-of-array-iterator-optimization-maglev-megamorphic
+#   for-of-array-iterator-optimization-maglev-monkey-patch-iterator-from-another-object
+#   for-of-array-iterator-optimization-maglev-monkey-patch-next
+#   for-of-array-iterator-optimization-maglev-no-elements-protector-already-invalid
+#   for-of-array-iterator-optimization-maglev-non-array-object
+#   for-of-array-iterator-optimization-maglev-polymorphic
+#   for-of-array-iterator-optimization-maglev-protector
+#   for-of-array-iterator-optimization-maglev-typed-array
+#   for-of-array-iterator-optimization-maglev
+#   for-of-array-iterator-optimization-turbofan
+#   generator-fast-prototype
+#   generator-input-not-retained
+#   generators-resume-trampoline
+#   iterator-call-lazy-deopt
+#   iterator-eager-deopt
+#   iterator-get-lazy-deopt
+#   iterator-invalid-receiver-opt
+#   map-iterator-1
+#   map-iterator-10
+#   map-iterator-2
+#   map-iterator-3
+#   map-iterator-4
+#   map-iterator-5
+#   map-iterator-6
+#   map-iterator-7
+#   map-iterator-8
+#   map-iterator-9
+#   regress-class-member-init-reparse-await-yield-arguments
+#   set-iterator-1
+#   set-iterator-10
+#   set-iterator-2
+#   set-iterator-3
+#   set-iterator-4
+#   set-iterator-5
+#   set-iterator-6
+#   set-iterator-7
+#   set-iterator-8
+#   set-iterator-9
+#   string-iterator2
+#   string-iterator3
+#   string-iterator4
+#   string-iterator5
+#   string-iterator6
+#   string-iterator7
+#   string-iterator8
+#   super-with-spread-modify-array-iterator
+#   typedarray-iteration
+
+# test/mjsunit/testcfg.py and mjsunit.status define the source order and
+# mode variants. This profile runs only ordinary synchronous Scripts.
+# Both BSD notices apply. None of the named third-party exceptions are here.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_mjsunit",
+    files = {
+        "LICENSE": "6ab33af8774a0f396ee3aeeb761e3229057682d6f9fa7f572e390c2cb3a6e509",
+        "LICENSE.v8": "4af93c12062c58058378de2397dc1c92bbff9ddfb1d583a01c84127557ce97ca",
+        "test/mjsunit/es6/for-of-array-iterator-optimization-custom-prototype.js": "f76f3510a0c1a065030d0c8393054c0ff01decb75f7fea85865262ebbed5d150",
+        "test/mjsunit/es6/for-of-iterator-protocol-integrity.js": "f0d2b15b21d08fded56093458e427694e8e9d43a9e6295646977d66ed7c25b94",
+        "test/mjsunit/es6/for-of.js": "c1fbf776ed1a7f5dcac40b54bae979dca80db8e42a8e23d708c180c7167d5a2b",
+        "test/mjsunit/es6/generator-destructuring.js": "36866be2343e58982186c3a124aec87ca9def89ecf38f9296fc1133b6e4239b7",
+        "test/mjsunit/es6/generators-objects.js": "cd6a676982b654900813ac963c939dbe0124b11db912995e6e17d9a9deaee73c",
+        "test/mjsunit/es6/generators-parsing.js": "456996930d06c87a2a0b1ea8263dc32676e297c19c285942790c42482b300611",
+        "test/mjsunit/es6/generators-poisoned-properties.js": "68ef443c6aece150ad71c0e3aadb458bb15be2d6d5320cbab2e1b682cd7e6b43",
+        "test/mjsunit/es6/generators-runtime.js": "858a5afaf1224d5b75edae66ef292776cf8b0a70e97ccead16ca3bae653af744",
+        "test/mjsunit/es6/generators-states.js": "ec959e0fce3b1c1123527ef427c8fbedbc634abf87a8d945853b3a5085fafe83",
+        "test/mjsunit/es6/iteration-semantics.js": "7b6be6ddc51c250b22677d57da470bc37beea4e30032f6b4ba20baf5da9b035b",
+        "test/mjsunit/es6/iteration-syntax.js": "2814d00d13d8fd8e3d8d46eefc56cd3ffcf01305e40568414a4c0e0cb33f7db9",
+        "test/mjsunit/es6/iterator-close.js": "b99258d5b1c0cdf915d7d20e64a188856de9ea6c41a7fb8437a047ffc06a216f",
+        "test/mjsunit/es6/iterator-prototype.js": "4bd3f8056388e8bdbf26bb1983af78753daea6f6eeeff9c097c4eda6c73f41da",
+        "test/mjsunit/es6/map-iterator-11.js": "f35a2300051f005b186523b3846134e4ec0edd3a30b156fa5a09a434e6894190",
+        "test/mjsunit/es6/regress-for-of-async-property.js": "45a946201b7071e15f5f1c7b4ab019b1eebbcda5e63a56fd3d42b3c95729581e",
+        "test/mjsunit/es6/regress-yield-expression-scope.js": "5c14c1099338649597652d1208f82b61cc5cebe7f59524f4a8ab8a386f2e0491",
+        "test/mjsunit/es6/set-ctor-from-set-iterator-slow-path.js": "39d6b67e4caa2c365db254247ed7f643df9f7275d1b3913127cf6c001a8acd6d",
+        "test/mjsunit/es6/set-iterator-11.js": "de3f6ea1a7a8cb715cb044d8d68390d3c197035e10652cebbb7b41a23d998d58",
+        "test/mjsunit/es6/sloppy-no-duplicate-generators.js": "e6781aa481b6a67c5988673d0acf19f7e11e551d6e85ee08d4710eb083c88c22",
+        "test/mjsunit/es6/string-iterator.js": "41aacb3c88834caad0c6bb00440237ddff83f5b2cd62f0a525534fa08ed50a69",
+        "test/mjsunit/es6/typed-array-iterator.js": "242697c0b218895005f90528114d5e9a31500798a26002100082fcb79fa4dd68",
+        "test/mjsunit/es6/typedarray-from-nonfunction-iterator.js": "dcc89a5ab9bb2503a8952dc2caca5ed7978e416c3228aee586317e9cbe31402a",
+        "test/mjsunit/mjsunit.js": "b72b6d1b7d70598e1c96b12505cec7d4eeef48c0cd1f65f70fd2cd526a2d09dd",
+    },
+    project = "v8/v8",
+    revision = "ab166a0961293925c0739c698cccfcc35c1e1585",
+)
