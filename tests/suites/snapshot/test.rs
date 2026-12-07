@@ -552,3 +552,46 @@ fn bounded_history() {
         }
     }
 }
+
+/// A nested verifier can spend only what remains on this stream. Failed
+/// or dropped verification cannot resume with the same uncharged balance.
+#[test]
+fn nested_verification_reserves_remaining_snapshot_work() {
+    let host = TestHost::default();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let budget = Budget::new(&policy);
+        let mut tape = Fields::default();
+        let checkpoint = Encoder::new(&host, &mut tape, &budget, VERSION)
+            .unwrap()
+            .finish()
+            .unwrap();
+        policy.set(Resource::SnapshotWork, Limit::Finite(4));
+        for units in [0, 3, 4] {
+            let mut copy = tape.clone();
+            let (mut input, _) =
+                Decoder::new(&host, &mut copy, &checkpoint, &policy, VERSION).unwrap();
+            let verification = input.defer_work().unwrap();
+            assert_eq!(verification.remaining().unwrap(), Limit::Finite(3));
+            let result = verification.complete(units);
+            if units <= 3 {
+                result.unwrap();
+                input.work(3 - units).unwrap();
+                input.finish().unwrap();
+            } else {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::SnapshotWork)));
+                assert_eq!(
+                    input.finish(),
+                    Err(SnapshotError::Fault(Fault::Exhausted(
+                        Resource::SnapshotWork
+                    )))
+                );
+            }
+        }
+        let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+        drop(input.defer_work().unwrap());
+        assert_eq!(
+            input.finish(),
+            Err(SnapshotError::Fault(Fault::InvalidState))
+        );
+    }
+}

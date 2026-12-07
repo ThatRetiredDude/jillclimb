@@ -9,7 +9,10 @@ use core::pin::pin;
 use jillclimb_bytecode::{CodeHost, Function, FunctionId, Goal, Program};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Decoder, Encoder, MigrationError, MigrationIssue, Reader, Section, SnapshotError,
+    SnapshotOrigin, SnapshotRecordError, SnapshotVersion, Store, Writer,
+};
 use jillclimb_value::ObjectId;
 
 /// Return exclusively owned, initialized slots. Both slice views must expose
@@ -252,13 +255,16 @@ impl<H: ProgramHost> Programs<H> {
     where
         R: Reader,
     {
+        let mut expected = decoder.expected(Resource::Modules);
+        let schema = SlotSchema::for_origin(decoder.origin(), expected)?;
         let count = decoder.u32()?;
         let size = usize::try_from(count).map_err(|_| SnapshotError::Invalid)?;
         let capacity = usize::try_from(decoder.u32()?).map_err(|_| SnapshotError::Invalid)?;
+        if expected > size {
+            return Err(SnapshotRecordError::Usage(Resource::Modules).into());
+        }
         // Growth either fits exactly or doubles an earlier full table.
-        let mut expected = decoder.expected(Resource::Modules);
-        if expected > size
-            || capacity < size
+        if capacity < size
             || (capacity > size && (!capacity.is_multiple_of(2) || capacity >> 1 >= size))
         {
             return Err(SnapshotError::Invalid);
@@ -267,10 +273,12 @@ impl<H: ProgramHost> Programs<H> {
             budget.check(host)?;
             return Ok(Self::new());
         }
-        let bytes = capacity
-            .checked_mul(size_of::<ProgramSlot<H::BytecodeBuffer>>())
-            .ok_or(SnapshotError::Invalid)?;
-        decoder.require_memory(budget, bytes)?;
+        decoder.require_store::<ProgramSlot<H::BytecodeBuffer>>(
+            budget,
+            Store::Programs,
+            capacity,
+            capacity,
+        )?;
         decoder.require_remaining(
             size.checked_mul(size_of::<u32>())
                 .ok_or(SnapshotError::Invalid)?,
@@ -287,13 +295,14 @@ impl<H: ProgramHost> Programs<H> {
             *slot = ProgramSlot::default();
         }
         for slot in occupied {
-            let (code, guard) = pin!(Program::read_snapshot(host, &mut memory, decoder)).await?;
-            let mut meta = None;
-            if code.options().goal == Goal::Module {
-                expected = expected.checked_sub(1).ok_or(SnapshotError::Invalid)?;
-                if decoder.flag()? {
-                    meta = Some(ObjectId::new(decoder.u32()?));
-                }
+            let (code, guard) =
+                pin!(Program::read_retained_snapshot(host, &mut memory, decoder)).await?;
+            let module = code.options().goal == Goal::Module;
+            let meta = schema.read_meta(decoder, module)?;
+            if module {
+                expected = expected
+                    .checked_sub(1)
+                    .ok_or(SnapshotRecordError::Usage(Resource::Modules))?;
             }
             guard.keep();
             memory.reclaim_storage(code.byte_len())?;
@@ -303,7 +312,7 @@ impl<H: ProgramHost> Programs<H> {
             };
         }
         if expected != 0 {
-            return Err(SnapshotError::Invalid);
+            return Err(SnapshotRecordError::Usage(Resource::Modules).into());
         }
         memory.check(host)?;
         memory.keep();
@@ -400,6 +409,76 @@ impl<B> Default for ProgramSlot<B> {
         Self {
             code: None,
             meta: None,
+        }
+    }
+}
+
+/// The code ID is always the row index. Module accounting began within
+/// realm v2 and module metadata first appeared in v8.
+#[derive(Clone, Copy)]
+enum SlotSchema {
+    Scripts,
+    Modules,
+    ImportMeta,
+}
+
+impl SlotSchema {
+    const UNCOUNTED: MigrationError = MigrationError::Record {
+        section: Section::Programs,
+        at: 432,
+        issue: MigrationIssue::WriterMismatch,
+    };
+
+    const fn for_origin(origin: SnapshotOrigin, modules: usize) -> Result<Self, MigrationError> {
+        use SnapshotVersion::{V1, V2, V3, V4, V5, V8, V9, V11, V12};
+
+        match origin.version() {
+            V1 => Err(MigrationError::Incompatible {
+                section: Section::Programs,
+                from: V1,
+            }),
+            V2 if matches!(origin.writer(), Some(314..=431)) => {
+                if modules != 0 {
+                    return Err(Self::UNCOUNTED);
+                }
+                Ok(Self::Scripts)
+            }
+            V2 | V3 | V4 | V5 => Ok(Self::Modules),
+            V8 | V9 | V11 | V12 => Ok(Self::ImportMeta),
+        }
+    }
+
+    fn read_meta<H, R>(
+        mut self,
+        decoder: &mut Decoder<'_, H, R>,
+        module: bool,
+    ) -> Result<Option<ObjectId>, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let meta = if matches!(self, Self::ImportMeta) && module && decoder.flag()? {
+            Some(ObjectId::new(decoder.u32()?))
+        } else {
+            None
+        };
+        loop {
+            self = match self {
+                Self::Scripts => {
+                    decoder.work(1)?;
+                    if module {
+                        return Err(Self::UNCOUNTED.into());
+                    }
+                    Self::Modules
+                }
+                Self::Modules => {
+                    // Before v8 no module could have initialized an
+                    // import.meta object. Preserve this uninitialized state.
+                    decoder.work(1)?;
+                    Self::ImportMeta
+                }
+                Self::ImportMeta => return Ok(meta),
+            };
         }
     }
 }

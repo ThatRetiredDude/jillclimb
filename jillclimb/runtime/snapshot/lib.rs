@@ -6,7 +6,8 @@ use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
 
-use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
+use jillclimb_code_history::CodeMigrationError;
+use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot_layout::Ledger;
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
@@ -470,6 +471,17 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         Ok(())
     }
 
+    /// Borrow the remaining traversal allowance for a verifier with its
+    /// own work meter. The verifier must cap work before doing it.
+    pub fn defer_work(&mut self) -> Result<DeferredWork<'_, H>, Fault<H::Error>> {
+        self.meter.check(self.host)?;
+        Ok(DeferredWork {
+            meter: &mut self.meter,
+            host: self.host,
+            complete: false,
+        })
+    }
+
     fn read(&mut self) -> Result<Atom, SnapshotError<H::Error, R::Error>> {
         self.work(1)?;
         self.require_remaining(1)?;
@@ -543,8 +555,46 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     }
 }
 
+/// The decoder cannot advance while separately metered verification is
+/// pending. Abandoning an unsettled charge invalidates this stream.
+pub struct DeferredWork<'a, H> {
+    meter: &'a mut Budget,
+    host: &'a H,
+    complete: bool,
+}
+
+impl<H: Host> DeferredWork<'_, H> {
+    pub fn remaining(&self) -> Result<Limit, Fault<H::Error>> {
+        let resource = Resource::SnapshotWork;
+        match self.meter.policy().limit(resource) {
+            Limit::Unlimited => Ok(Limit::Unlimited),
+            Limit::Finite(limit) => Ok(Limit::Finite(
+                limit
+                    .checked_sub(self.meter.used(resource))
+                    .ok_or(Fault::InvalidState)?,
+            )),
+        }
+    }
+
+    pub fn complete(mut self, units: usize) -> Result<(), Fault<H::Error>> {
+        self.meter
+            .charge(self.host, Resource::SnapshotWork, units)?;
+        self.complete = true;
+        Ok(())
+    }
+}
+
+impl<H> Drop for DeferredWork<'_, H> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.meter.invalidate();
+        }
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum SnapshotError<E, C> {
+    CodeMigration(CodeMigrationError),
     Busy,
     Version,
     Incomplete,
@@ -595,6 +645,12 @@ impl<E, C> SnapshotError<E, C> {
     }
 }
 
+impl<E, C> From<CodeMigrationError> for SnapshotError<E, C> {
+    fn from(error: CodeMigrationError) -> Self {
+        Self::CodeMigration(error)
+    }
+}
+
 impl<E, C> From<Fault<E>> for SnapshotError<E, C> {
     fn from(fault: Fault<E>) -> Self {
         Self::Fault(fault)
@@ -616,6 +672,7 @@ impl<E, C> From<MigrationError> for SnapshotError<E, C> {
 impl<E, C> fmt::Display for SnapshotError<E, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::CodeMigration(error) => error.fmt(f),
             Self::Busy => f.write_str("instance is busy"),
             Self::Version => f.write_str("incompatible snapshot version"),
             Self::Incomplete => f.write_str("incomplete snapshot"),
@@ -633,6 +690,7 @@ impl<E, C> fmt::Display for SnapshotError<E, C> {
 impl<E: Error + 'static, C: Error + 'static> Error for SnapshotError<E, C> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::CodeMigration(error) => Some(error),
             Self::Codec(e) => Some(e),
             Self::Fault(e) => Some(e),
             Self::Record(e) => Some(e),

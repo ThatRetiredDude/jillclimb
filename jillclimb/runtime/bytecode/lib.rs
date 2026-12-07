@@ -8,6 +8,7 @@ use core::num::NonZeroU32;
 use core::ops::Range;
 use core::pin::pin;
 
+use jillclimb_image_snapshot::{Claim, Framing};
 use jillclimb_patches::{PendingWrites, Site};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_records::Encoding;
@@ -85,54 +86,122 @@ impl<B: AsRef<[u8]>> Program<B> {
         )
     }
 
-    /// Reverify guest bytes before constructing executable code. The host
-    /// controls snapshot provenance. No host service is serialized here.
-    pub async fn read_snapshot<'a, H, R>(
+    /// Read a standalone code image in an embedder-selected envelope.
+    /// The embedder authenticates the image and its compilation identity.
+    pub fn read_snapshot<'a, H, R>(
         host: &H,
         budget: &'a mut Budget,
         decoder: &mut Decoder<'_, H, R>,
+    ) -> impl Future<Output = Result<(Self, Reservation<'a>), SnapshotError<H::Error, R::Error>>>
+    where
+        H: CodeHost<BytecodeBuffer = B>,
+        B: AsMut<[u8]>,
+        R: Reader,
+    {
+        Self::read_image(host, budget, decoder, Framing::Standalone)
+    }
+
+    /// Require the code version and tags issued by the authenticated
+    /// realm writer. A current checkpoint admits only current images.
+    pub fn read_retained_snapshot<'a, H, R>(
+        host: &H,
+        budget: &'a mut Budget,
+        decoder: &mut Decoder<'_, H, R>,
+    ) -> impl Future<Output = Result<(Self, Reservation<'a>), SnapshotError<H::Error, R::Error>>>
+    where
+        H: CodeHost<BytecodeBuffer = B>,
+        B: AsMut<[u8]>,
+        R: Reader,
+    {
+        Self::read_image(host, budget, decoder, Framing::Retained)
+    }
+
+    async fn read_image<'a, H, R>(
+        host: &H,
+        budget: &'a mut Budget,
+        decoder: &mut Decoder<'_, H, R>,
+        framing: Framing,
     ) -> Result<(Self, Reservation<'a>), SnapshotError<H::Error, R::Error>>
     where
         H: CodeHost<BytecodeBuffer = B>,
         B: AsMut<[u8]>,
         R: Reader,
     {
-        let header = jillclimb_image_snapshot::Header::read(decoder, BYTECODE_VERSION)?;
-        admit(host, budget, &header.image, header.work)?;
+        let header = jillclimb_image_snapshot::Header::read(decoder, framing)?;
+        let prepaid = header.prepaid()?;
+        admit(host, budget, &header.image, prepaid)?;
         let bytes = header.image.bytes;
         if Limit::Finite(bytes) > budget.policy().limit(Resource::ImportBytes) {
             return Err(Fault::Exhausted(Resource::ImportBytes).into());
         }
-        decoder.require_memory(budget, bytes)?;
-        decoder.work(header.work)?;
+        decoder.require_bytes(budget, bytes, bytes)?;
+        decoder.work(prepaid)?;
         decoder.work(header.image.source)?;
-        let (mut buffer, mut memory) = budget
-            .storage(host, bytes, || host.bytecode_buffer(bytes))
-            .await?;
-        let mut verification = header.read_payload(host, &mut memory, decoder, buffer.as_mut())?;
+        let (mut buffer, mut memory) =
+            pin!(budget.storage(host, bytes, || host.bytecode_buffer(bytes))).await?;
+        // Keep one storage view from loading through final verification.
+        let payload = buffer.as_mut();
+        header.read_payload(host, &mut memory, decoder, payload)?;
+        let claim = header.claim();
+        let writer = decoder.origin().writer();
+        let extra = match claim {
+            Claim::Current => None,
+            Claim::Records(_) | Claim::Scopes(_) => Some(decoder.defer_work()?),
+        };
+        let remaining = if let Some(work) = &extra {
+            Some(work.remaining()?)
+        } else {
+            None
+        };
+        let (mut verification, bound) = header.verifier(host, &memory, remaining)?;
         let options = header.options;
         let mut image = header.image;
-        let highest_handler_end = match verify_image(
+        match jillclimb_context_upgrade::migrate::<H, SnapshotError<H::Error, R::Error>>(
+            host,
+            &mut verification,
+            &image,
+            options,
+            payload,
+            header.upgrade,
+            writer,
+        ) {
+            Err(SnapshotError::Fault(Fault::Exhausted(Resource::VerifyWork))) => {
+                return Err(bound.exhausted().into());
+            }
+            Err(error) => return Err(error),
+            Ok(()) => {}
+        }
+        let highest_handler_end = match pin!(verify_image(
             host,
             &mut verification,
             &mut image,
-            buffer.as_ref(),
+            payload,
             options,
-        )
+            claim,
+        ))
         .await
         {
-            // Admission already checked the host ceiling. This temporary
-            // verifier is capped by the payload's declared work alone.
             Err(Fault::Exhausted(Resource::VerifyWork)) => {
-                return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
+                return Err(bound.exhausted().into());
             }
             Err(error) => return Err(error.into()),
             Ok(end) => end,
         };
-        if image.work != header.work {
+        if let Some(work) = extra {
+            let additional = verification
+                .used(Resource::VerifyWork)
+                .checked_sub(header.work)
+                .ok_or(Fault::Bytecode(BytecodeError::WorkMismatch))?;
+            work.complete(additional)?;
+        } else if image.work != header.work {
             return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
         }
-        memory.check(host)?;
+        confirm_view(
+            host,
+            &mut memory,
+            core::ptr::from_ref(payload),
+            buffer.as_ref(),
+        )?;
         Ok((
             Self {
                 buffer,
@@ -581,7 +650,8 @@ impl<H: CodeHost> Builder<H> {
             budget,
             &mut image,
             payload,
-            self.options
+            self.options,
+            Claim::Current,
         ))
         .await?;
         confirm_view(
@@ -702,11 +772,16 @@ async fn verify_image<H>(
     image: &mut Image,
     bytes: &[u8],
     options: CompileOptions,
+    claim: Claim,
 ) -> Result<Target, Fault<H::Error>>
 where
     H: CodeHost,
 {
-    let before = budget.used(Resource::VerifyWork);
+    // Charges for migration or earlier programs do not belong to this
+    // image. Its historical claim covers the minimum and paid phases.
+    let Some(prior) = budget.used(Resource::VerifyWork).checked_sub(image.work) else {
+        return Err(Fault::Bytecode(BytecodeError::WorkMismatch));
+    };
     let Some(bytes) = image.view(bytes) else {
         return Err(Fault::Capacity);
     };
@@ -714,6 +789,11 @@ where
         Ok(analysis) => analysis,
         Err(error) => return Err(error.widen()),
     };
+    if let Claim::Records(expected) = claim
+        && budget.used(Resource::VerifyWork).checked_sub(prior) != Some(expected)
+    {
+        return Err(Fault::Bytecode(BytecodeError::WorkMismatch));
+    }
     if analysis.depths {
         let Ok(count) = usize::try_from(image.layout.instructions) else {
             return Err(Fault::Overflow);
@@ -721,9 +801,8 @@ where
         if let Err(stop) = budget.spend(host, Resource::VerifyWork, count) {
             return Err(stop.fault());
         }
-        let (mut slots, mut scratch) = budget
-            .storage(host, count, || host.verification_slots(count))
-            .await?;
+        let (mut slots, mut scratch) =
+            pin!(budget.storage(host, count, || host.verification_slots(count))).await?;
         let result = jillclimb_flow::verify(host, &mut scratch, image, bytes, slots.as_mut());
         drop(slots);
         if let Err(stop) = scratch.poll(host) {
@@ -733,17 +812,19 @@ where
             return Err(error.widen());
         }
     }
+    if let Claim::Scopes(expected) = claim
+        && budget.used(Resource::VerifyWork).checked_sub(prior) != Some(expected)
+    {
+        return Err(Fault::Bytecode(BytecodeError::WorkMismatch));
+    }
     if let Some(maximum) = analysis.pattern_units {
         pin!(jillclimb_pattern_verify::check(
             host, budget, image, bytes, maximum
         ))
         .await?;
     }
-    let Some(extra) = budget.used(Resource::VerifyWork).checked_sub(before) else {
+    let Some(work) = budget.used(Resource::VerifyWork).checked_sub(prior) else {
         return Err(Fault::Bytecode(BytecodeError::WorkMismatch));
-    };
-    let Some(work) = image.work.checked_add(extra) else {
-        return Err(Fault::Overflow);
     };
     image.work = work;
     Ok(Target(analysis.highest_handler_end))

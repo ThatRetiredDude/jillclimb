@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
-    BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, Function,
-    FunctionKind, Instruction, Layout, PatternHost, PatternSlot, Program, Register, Sections,
-    Target, Text, VerificationSlot,
+    BinaryOp, Builder, BytecodeError, CodeHost, CodeMigrationError, CodeRecord, CodeStep,
+    CodeUpgrade, CompileOptions, Condition, Constant, Function, FunctionKind, Instruction, Layout,
+    PatternHost, PatternSlot, Program, Register, Sections, Target, Text, VerificationSlot,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -912,5 +912,158 @@ fn recorded_verification_work_is_not_authority() {
             }
             host.released(&budget);
         }
+    }
+}
+
+/// Pre-depth and pre-pattern images must attest the exact old verification
+/// cost and pay for the newly required checks under both current ceilings.
+#[test]
+fn historical_work_is_checked_at_its_original_phase() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        for (version, declared) in [(2, 4), (3, 4), (4, 8), (10, 8)] {
+            let mut builder = Budget::new(&policy);
+            let image = if version < 4 {
+                ready(host.assemble(&mut builder, &BLOCK, None)).unwrap()
+            } else {
+                ready(host.literals(&mut builder, u16::from(b'z'), 1)).unwrap()
+            };
+            assert!(image.verify_work() > declared);
+            let mut saved = Budget::new(&policy);
+            let (code, memory) = ready(image.duplicate(&host, &mut saved)).unwrap();
+            memory.keep();
+            let mut stream = Stream(vec![]);
+            let mut out = Encoder::new(&host, &mut stream, &saved, 1).unwrap();
+            code.write_snapshot(&mut out).unwrap();
+            let checkpoint = out.finish().unwrap();
+            let current = stream.0.clone();
+            stream.0[1] = Atom::U32(version);
+            let cost = stream.0.len() - image.byte_len() - 1;
+            for wrong in [declared - 1, declared + 1] {
+                stream.0[cost] = Atom::U64(u64::try_from(wrong).unwrap());
+                let mut reader = Input(stream.0.iter());
+                let (mut input, mut budget) =
+                    Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+                assert!(matches!(
+                    ready(Program::read_snapshot(&host, &mut budget, &mut input)),
+                    Err(SnapshotError::Fault(Fault::Bytecode(
+                        BytecodeError::WorkMismatch
+                    )))
+                ));
+                host.released(&budget);
+            }
+            stream.0[cost] = Atom::U64(u64::try_from(declared).unwrap());
+            let path = CodeUpgrade::image(version).unwrap();
+            let context = if version == 2 { 2 } else { 0 };
+            let required = image.verify_work()
+                + context * usize::try_from(image.layout().instructions).unwrap()
+                + image
+                    .layout()
+                    .migration_work(image.sections(), path)
+                    .unwrap();
+            for (resource, total) in [
+                (Resource::VerifyWork, required),
+                (Resource::SnapshotWork, stream.0.len() + required),
+            ] {
+                for limit in [total - 1, total, total + 1] {
+                    let mut ceiling = policy.clone();
+                    ceiling.set(resource, Limit::Finite(limit));
+                    let mut reader = Input(stream.0.iter());
+                    let (mut input, mut budget) =
+                        Decoder::new(&host, &mut reader, &checkpoint, &ceiling, 1).unwrap();
+                    {
+                        let result = ready(Program::read_snapshot(&host, &mut budget, &mut input));
+                        if limit < total {
+                            assert!(
+                                matches!(result, Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource)
+                            );
+                        } else {
+                            let (restored, memory) = result.unwrap();
+                            input.finish().unwrap();
+                            assert_eq!(memory.used(Resource::Fuel), saved.used(Resource::Fuel));
+                            assert_eq!(restored.verify_work(), code.verify_work());
+                            let mut again = Stream(vec![]);
+                            let mut out = Encoder::new(&host, &mut again, &memory, 1).unwrap();
+                            restored.write_snapshot(&mut out).unwrap();
+                            out.finish().unwrap();
+                            assert_eq!(again.0, current);
+                        }
+                    }
+                    host.released(&budget);
+                }
+            }
+        }
+    }
+}
+
+/// Historical packed bytes reject malformed padding or newer instructions
+/// at the original edge. Suspending and dropping added scope verification
+/// releases storage and prevents reuse of its unsettled work allowance.
+#[test]
+fn abandoned_and_invalid_old_images_do_not_publish_code() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut original = Budget::new(&policy);
+        let code = ready(host.assemble(&mut original, &BLOCK, None)).unwrap();
+        let mut stream = Stream(vec![]);
+        let mut out = Encoder::new(&host, &mut stream, &original, 1).unwrap();
+        code.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let payload = stream.0.len() - code.byte_len();
+        stream.0[1] = Atom::U32(2);
+        stream.0[payload - 1] = Atom::U64(4);
+        for (position, replacement, cause) in [
+            (1, Atom::U32(1), CodeMigrationError::UnknownVersion),
+            (1, Atom::U32(u32::MAX), CodeMigrationError::FutureVersion),
+            (
+                payload + 2,
+                Atom::U8(1),
+                CodeStep::References.malformed(CodeRecord::Instruction),
+            ),
+            (
+                payload,
+                Atom::U8(86),
+                CodeStep::References.incompatible(CodeRecord::Instruction),
+            ),
+        ] {
+            let previous = std::mem::replace(&mut stream.0[position], replacement);
+            let mut reader = Input(stream.0.iter());
+            let (mut input, mut budget) =
+                Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+            let error = ready(Program::read_snapshot(&host, &mut budget, &mut input))
+                .err()
+                .unwrap();
+            assert!(matches!(error, SnapshotError::CodeMigration(e) if e == cause));
+            assert_eq!(
+                std::error::Error::source(&error).unwrap().downcast_ref(),
+                Some(&cause)
+            );
+            assert_eq!(error.to_string(), cause.to_string());
+            host.released(&budget);
+            stream.0[position] = previous;
+        }
+        let mut reader = Input(stream.0.iter());
+        let (mut input, mut budget) =
+            Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+        *host.mode.lock().unwrap() = Mode::Pause;
+        {
+            let task = pin!(Program::read_snapshot(&host, &mut budget, &mut input));
+            assert!(
+                task.poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert!(matches!(
+            input.finish(),
+            Err(SnapshotError::Fault(Fault::InvalidState))
+        ));
+        host.released(&budget);
+        *host.mode.lock().unwrap() = Mode::Normal;
+        let mut reader = Input(stream.0.iter());
+        let (mut input, mut budget) =
+            Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+        drop(ready(Program::read_snapshot(&host, &mut budget, &mut input)).unwrap());
+        input.finish().unwrap();
+        host.released(&budget);
     }
 }
