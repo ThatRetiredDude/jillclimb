@@ -235,7 +235,7 @@ impl BufferSchema {
             (SnapshotAnchor::Original, 1158..=1325)
             | (SnapshotAnchor::Realms, 1316..=1465)
             | (SnapshotAnchor::Threaded, 1326..=1377)
-            | (SnapshotAnchor::Integrated, 1326..=1429) => Ok(Self::Immutable),
+            | (SnapshotAnchor::Integrated, 1326..=1463) => Ok(Self::Immutable),
             _ => Err(MigrationError::Record {
                 section: Section::Buffers,
                 at,

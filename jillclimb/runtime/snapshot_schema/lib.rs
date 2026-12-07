@@ -45,7 +45,7 @@ impl SnapshotOrigin {
             | (SnapshotAnchor::Integrated, 1326..=1417) => SnapshotVersion::V11,
             (SnapshotAnchor::Realms, 1391..=1465)
             | (SnapshotAnchor::Threaded, 1326..=1377)
-            | (SnapshotAnchor::Integrated, 1418..=1429) => SnapshotVersion::V12,
+            | (SnapshotAnchor::Integrated, 1418..=1463) => SnapshotVersion::V12,
             _ => return Err(MigrationError::UnknownWriter),
         };
         Ok(Self {
@@ -122,7 +122,8 @@ pub enum SnapshotAnchor {
     Threaded,
     /// 609d80e910302d82d7c5e97ed00380bc870d59f1
     Stack,
-    /// 3ab8de89077e8d790056a0341a5f25b18ae000f1
+    /// Primary first-parent history through ef0f5bf2c9493a24518ba9c78a27fab34089ca6e.
+    /// Its prefix through 3ab8de89077e8d790056a0341a5f25b18ae000f1 ends at ordinal 1429.
     Integrated,
 }
 

@@ -114,7 +114,7 @@ fn qualified_root_layouts() {
         (SnapshotAnchor::Original, 1297, 1325, None),
         (SnapshotAnchor::Realms, 1316, 1465, Some(1387)),
         (SnapshotAnchor::Threaded, 1326, 1377, Some(1326)),
-        (SnapshotAnchor::Integrated, 1326, 1429, Some(1418)),
+        (SnapshotAnchor::Integrated, 1326, 1463, Some(1418)),
     ] {
         for at in start..=end {
             let origin = SnapshotOrigin::at(anchor, at).unwrap();

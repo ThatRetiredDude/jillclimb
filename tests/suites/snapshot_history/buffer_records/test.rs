@@ -114,7 +114,7 @@ fn buffer_generations_follow_authenticated_histories() {
         (
             SnapshotAnchor::Integrated,
             1326,
-            1429,
+            1463,
             BufferSchema::Immutable,
         ),
     ] {

@@ -244,7 +244,7 @@ fn bounded_writer_domains() {
                 | (SnapshotAnchor::Integrated, 1326..=1417) => SnapshotVersion::V11,
                 (SnapshotAnchor::Realms, 1391..=1465)
                 | (SnapshotAnchor::Threaded, 1326..=1377)
-                | (SnapshotAnchor::Integrated, 1418..=1429) => SnapshotVersion::V12,
+                | (SnapshotAnchor::Integrated, 1418..=1463) => SnapshotVersion::V12,
                 _ => {
                     assert_eq!(origin, Err(SnapshotMigrationError::UnknownWriter));
                     continue;
@@ -266,6 +266,27 @@ fn bounded_writer_domains() {
                     })) if from == version
                 ));
             }
+        }
+    }
+}
+
+/// Relocating the interpreter preserved the primary writer's v12 header.
+/// An equal header and ordinal on the other history still identify a different writer.
+#[test]
+fn relocated_writers_have_distinct_identities() {
+    for ordinal in 1430..=1463 {
+        let primary = SnapshotOrigin::at(SnapshotAnchor::Integrated, ordinal).unwrap();
+        let other = SnapshotOrigin::at(SnapshotAnchor::Realms, ordinal).unwrap();
+        assert_ne!(primary.key(), other.key());
+        assert_ne!(primary, SnapshotOrigin::CURRENT);
+        assert_eq!(primary.version(), other.version());
+        for header in [0, 11, 13, u32::MAX] {
+            assert_eq!(
+                primary.check_header(header),
+                Err(SnapshotMigrationError::HeaderMismatch {
+                    expected: SnapshotVersion::V12
+                })
+            );
         }
     }
 }
