@@ -17,6 +17,7 @@ interpreter_library(
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/shared_lane",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/view_access",
     ],

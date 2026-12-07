@@ -8,7 +8,7 @@ use core::pin::pin;
 use jillclimb_atomics_wait::NextTimeout;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bootstrap::Pristine;
-use jillclimb_buffers::{BufferHost, Buffers};
+use jillclimb_buffers::{BindError, BufferHost, Buffers, SharedId};
 use jillclimb_builtin::BuiltinHost;
 use jillclimb_bytecode::{FunctionId, FunctionKind, Goal, Instruction, Program, Register};
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
@@ -217,6 +217,36 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
         jillclimb_extension::bind(self.host, &mut state.budget, heap, object, service)?;
+        changes.mark();
+        changes.publish(self.host, &mut state.budget)?;
+        Ok(())
+    }
+
+    /// Authorize an isolated `SharedArrayBuffer` to use an existing
+    /// host block. All views observe the replacement. The isolated bytes
+    /// are discarded, never copied into another agent's memory. Only grant
+    /// known objects from this instance. This is a one-time operation.
+    pub fn bind_shared(&self, object: ObjectId, key: SharedId) -> Result<(), BindError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state) else {
+            return Err(BindError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let heap = state.heap.as_ref().ok_or(BindError::WrongKind)?;
+        state.budget.check(self.host)?;
+        let ObjectKind::ArrayBuffer(id) = heap.kind(object)? else {
+            return Err(BindError::WrongKind);
+        };
+        // Registrations belong to a block and byte offset. Replacing a
+        // block with an outstanding local wait would orphan the waiter.
+        for slot in 0..heap.slot_count()? {
+            state.budget.charge(self.host, Resource::Fuel, 1)?;
+            if let Some(ObjectKind::Promise(promise)) = heap.object_at(slot)?
+                && promise.waiter().is_some_and(|wait| wait.buffer == object)
+            {
+                return Err(BindError::PendingWait);
+            }
+        }
+        state.buffers.bind(self.host, &mut state.budget, id, key)?;
         changes.mark();
         changes.publish(self.host, &mut state.budget)?;
         Ok(())

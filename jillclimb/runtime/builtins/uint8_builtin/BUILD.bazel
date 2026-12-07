@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/runtime/binary",
         "//jillclimb/runtime/buffers",
         "//jillclimb/runtime/builtins/buffer_builtin",
+        "//jillclimb/runtime/builtins/buffer_span",
         "//jillclimb/runtime/builtins/proxy_trap",
         "//jillclimb/runtime/builtins/typed_create",
         "//jillclimb/runtime/builtins/uint8_codec",

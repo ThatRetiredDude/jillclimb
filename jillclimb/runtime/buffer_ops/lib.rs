@@ -5,6 +5,7 @@ use core::fmt;
 use core::pin::pin;
 
 use jillclimb_binary::to_integer_saturating;
+use jillclimb_buffer_span::{Overlap, Span};
 use jillclimb_buffers::{BufferHost, BufferId, Buffers};
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_coerce::to_number;
@@ -64,7 +65,7 @@ impl<H: HeapHost + BufferHost> Inputs<'_, H> {
         Ok(Backing {
             object,
             id,
-            shape: self.buffers.get(id)?.0,
+            shape: self.buffers.shape(self.host, id)?,
         })
     }
 }
@@ -106,7 +107,13 @@ impl<H: HeapHost + BufferHost> State<'_, H> {
         let mut prepared = pin!(self.buffers.prepare(host, self.budget, shape)).await?;
         if let Source::Slice(id, start) = source {
             prepared = prepared.initialize(|store, data, meter| {
-                copy(host, meter, store.get(id)?.1, data, start)
+                let end = store.shape(host, id)?.byte_length();
+                for (index, byte) in (start..end).zip(data) {
+                    meter.charge(host, Resource::Fuel, 1)?;
+                    let next = index.checked_add(1).ok_or(Fault::Overflow)?;
+                    store.read(host, id, index..next, core::slice::from_mut(byte))?;
+                }
+                Ok::<_, Fault<H::Error>>(())
             })?;
         }
         pin!(self.heap.reserve(host, prepared.budget(), 1, 0)).await?;
@@ -132,17 +139,17 @@ impl<H: HeapHost + BufferHost> State<'_, H> {
     ) -> Result<(), Fault<H::Error>> {
         let host = self.host;
         self.budget.check(host)?;
-        if size == 0 || start >= self.buffers.get(source)?.0.byte_length() {
+        if size == 0 {
             return Ok(());
         }
-        pin!(
-            self.buffers
-                .update(host, self.budget, target, |store, data, meter| {
-                    let dest = data.get_mut(..size).ok_or(Fault::InvalidState)?;
-                    copy(host, meter, store.get(source)?.1, dest, start)
-                })
-        )
-        .await
+        let length = self.buffers.shape(host, source)?.byte_length();
+        let size = size.min(length.saturating_sub(start));
+        if size == 0 {
+            return Ok(());
+        }
+        let source = Span::bytes(source, start, size)?;
+        let target = Span::bytes(target, 0, size)?;
+        pin!(target.copy_from(host, self.budget, self.buffers, source, Overlap::Forward)).await
     }
 }
 
@@ -206,23 +213,4 @@ impl<E: core::error::Error + 'static> core::error::Error for Failure<E> {
             Self::Fault(fault) => Some(fault),
         }
     }
-}
-
-fn copy<H>(
-    host: &H,
-    meter: &mut Budget,
-    src: &[u8],
-    dest: &mut [u8],
-    start: usize,
-) -> Result<(), Fault<H::Error>>
-where
-    H: BufferHost,
-{
-    let start = start.min(src.len());
-    let available = src.get(start..).ok_or(Fault::InvalidState)?;
-    for (slot, byte) in dest.iter_mut().zip(available) {
-        meter.charge(host, Resource::Fuel, 1)?;
-        *slot = *byte;
-    }
-    Ok(())
 }

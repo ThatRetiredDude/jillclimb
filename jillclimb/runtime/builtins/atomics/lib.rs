@@ -1,16 +1,17 @@
-//! Integer atomic operations on the exclusive backing blocks of one agent.
+//! Integer atomic operations on isolated and explicitly shared byte blocks.
 #![no_std]
 
 use core::ops::Range;
 use core::pin::pin;
 
-use jillclimb_bigint_store::BigIntHost;
+use jillclimb_bigint_store::{BigIntHost, Prepared};
 use jillclimb_binary::{ElementType, Numeric, to_uint32};
 use jillclimb_buffer_builtin::Failure;
 use jillclimb_buffers::{BufferHost, BufferId, Buffers};
 use jillclimb_call::ErrorKind;
 use jillclimb_heap::{HeapHost, ObjectKind};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Fault, Resource};
+use jillclimb_shared_lane::Lane;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::{ORDER, Views};
 
@@ -143,41 +144,46 @@ impl Access {
         };
         let location = self.location(state)?;
         let buffers = &mut *state.buffers;
-        let (coerced, destination) = if matches!(value, Value::Number(_) | Value::BigInt(_)) {
-            let destination = location.destination(buffers)?;
-            state.budget.check(host)?;
-            (value, destination)
-        } else {
-            let stage =
-                move |_: &mut Budget, id| Ok((Value::BigInt(id), location.destination(buffers)?));
-            if let Value::String(string) = value {
-                pin!(jillclimb_bigint_ops::from_string_with(
-                    host,
-                    state.budget,
-                    state.integers,
-                    state.heap.string(string)?,
-                    stage
-                ))
-                .await?
-                .ok_or(Fault::InvalidState)?
-            } else if matches!(value, Value::Boolean(_)) {
-                pin!(
-                    state
-                        .integers
-                        .intern64_with(host, state.budget, bits, false, stage)
-                )
-                .await?
-            } else {
-                return Err(Fault::InvalidState.into());
-            }
+        if matches!(value, Value::Number(_) | Value::BigInt(_)) {
+            let raw = bits.to_le_bytes();
+            let bytes = raw.get(..self.element.size()).ok_or(Fault::InvalidState)?;
+            buffers.write(host, state.budget, location.id, location.range, bytes)?;
+            return Ok(value);
+        }
+        // The full ToBigInt result can be wider than the element. Acquire
+        // the current destination only after that result has been staged.
+        let mut commit = move |integer: Prepared<'_, H>| {
+            let id = match location.destination(host, buffers)? {
+                Destination::Local(bytes) => integer.commit(|| publish(bytes, bits))?,
+                Destination::Shared(lane) => {
+                    let word = lane.word().ok_or(Fault::InvalidState)?;
+                    integer.commit(|| word.store(bits))?
+                }
+            };
+            Ok(Value::BigInt(id))
         };
-        publish(destination, bits);
+        let coerced = if let Value::String(string) = value {
+            pin!(jillclimb_bigint_ops::from_string_with(
+                host,
+                state.budget,
+                state.integers,
+                state.heap.string(string)?,
+                commit
+            ))
+            .await?
+            .ok_or(Fault::InvalidState)?
+        } else if matches!(value, Value::Boolean(_)) {
+            let integer = pin!(state.integers.prepare64(host, state.budget, bits, false)).await?;
+            commit(integer)?
+        } else {
+            return Err(Fault::InvalidState.into());
+        };
         Ok(coerced)
     }
 
-    /// Return the signed or unsigned old value. In the `BigInt` case, acquire
-    /// the destination while the result is provisional, then publish bytes
-    /// only after interning has succeeded. No fallible work follows that commit.
+    /// Reads and unsuccessful guest comparisons linearize at the load.
+    /// A shared write linearizes at the successful compare-and-exchange.
+    /// Reserve the exact result first, with no lock held across suspension.
     pub async fn modify<H>(
         self,
         state: &mut Views<'_, H>,
@@ -187,29 +193,38 @@ impl Access {
         H: HeapHost + BufferHost + BigIntHost,
     {
         let location = self.location(state)?;
-        let old = location.read(state.buffers, self.element)?;
-        let bits = self.bits(old);
-        let Some(replacement) = action.apply(bits) else {
-            return Ok(pin!(state.value(old)).await?);
-        };
         let host = state.host;
-        let buffers = &mut *state.buffers;
-        let (value, destination) = if let Numeric::Number(n) = old {
-            let destination = location.destination(buffers)?;
-            state.budget.check(host)?;
-            (Value::Number(n), destination)
-        } else {
-            pin!(state.integers.intern64_with(
-                host,
-                state.budget,
-                bits,
-                self.element == ElementType::BigInt64,
-                move |_, id| Ok((Value::BigInt(id), location.destination(buffers)?)),
-            ))
-            .await?
-        };
-        publish(destination, replacement);
-        Ok(value)
+        loop {
+            let old = location.read(host, state.buffers, self.element)?;
+            let bits = self.bits(old);
+            let Some(replacement) = action.apply(bits) else {
+                return Ok(pin!(state.value(old)).await?);
+            };
+            if let Numeric::Number(n) = old {
+                let destination = location.destination(host, state.buffers)?;
+                state.budget.check(host)?;
+                if destination.try_replace(bits, replacement) {
+                    return Ok(Value::Number(n));
+                }
+            } else {
+                let integer = pin!(state.integers.prepare64(
+                    host,
+                    state.budget,
+                    bits,
+                    self.element == ElementType::BigInt64,
+                ))
+                .await?;
+                let destination = location.destination(host, state.buffers)?;
+                if let Some(id) =
+                    integer.commit_if(|| destination.try_replace(bits, replacement))?
+                {
+                    return Ok(Value::BigInt(id));
+                }
+            }
+            // A competing write invalidated the sample. Discard the
+            // provisional result and retry without repeating guest effects.
+            state.budget.charge(host, Resource::Fuel, 1)?;
+        }
     }
 
     /// Only an aligned shared integer location can have waiters.
@@ -243,7 +258,9 @@ impl Access {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        let current = self.location(state)?.read(state.buffers, self.element)?;
+        let current = self
+            .location(state)?
+            .read(state.host, state.buffers, self.element)?;
         Ok(self.bits(current) == expected)
     }
 
@@ -338,29 +355,53 @@ struct Location {
 impl Location {
     fn read<H>(
         &self,
+        host: &H,
         buffers: &Buffers<H>,
         element: ElementType,
     ) -> Result<Numeric, Fault<H::Error>>
     where
         H: BufferHost,
     {
-        let raw = buffers
-            .get(self.id)?
-            .1
-            .get(self.range.clone())
-            .ok_or(Fault::Capacity)?;
+        let mut raw = [0; 8];
+        let raw = raw.get_mut(..element.size()).ok_or(Fault::InvalidState)?;
+        buffers.read(host, self.id, self.range.clone(), raw)?;
         element.get(raw, ORDER).map_err(|_| Fault::InvalidState)
     }
 
-    fn destination<H>(self, buffers: &mut Buffers<H>) -> Result<&mut [u8], Fault<H::Error>>
+    fn destination<'a, H>(
+        &self,
+        host: &'a H,
+        buffers: &'a mut Buffers<H>,
+    ) -> Result<Destination<'a>, Fault<H::Error>>
     where
         H: BufferHost,
     {
-        buffers
+        if let Some(lane) = buffers.shared_lane(host, self.id, self.range.clone())? {
+            return Ok(Destination::Shared(lane));
+        }
+        let bytes = buffers
             .get_mut(self.id)?
             .1
-            .get_mut(self.range)
-            .ok_or(Fault::Capacity)
+            .get_mut(self.range.clone())
+            .ok_or(Fault::Capacity)?;
+        Ok(Destination::Local(bytes))
+    }
+}
+
+enum Destination<'a> {
+    Local(&'a mut [u8]),
+    Shared(Lane<'a>),
+}
+
+impl Destination<'_> {
+    fn try_replace(self, expected: u64, replacement: u64) -> bool {
+        match self {
+            Self::Local(bytes) => {
+                publish(bytes, replacement);
+                true
+            }
+            Self::Shared(lane) => lane.try_replace(expected, replacement),
+        }
     }
 }
 

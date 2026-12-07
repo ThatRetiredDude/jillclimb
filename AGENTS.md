@@ -133,12 +133,17 @@
   on different threads in tests. A thread switch preserves the exclusive
   realm lease, cancellation and budget. Hold the host's realm lock only
   while transferring state, never while calling a service or polling a future.
-- Share memory across agents only by explicit host grant. Synchronize all
-  access to the same backing store, including overlapping views, ordinary
-  accesses of different widths and growth. Make atomic updates linearizable.
-  Complete conversions and reserve result storage before committing an update.
-  Specify what cancellation or refusal can observe on either side of commit.
+- Share memory across agents only by explicit host grant. Use the same
+  sequentially consistent atomic words for ordinary and atomic accesses of
+  every width. Preserve adjacent bytes across overlapping writes and growth.
+  Recheck the address after guest conversions. After suspension, resolve
+  the grant again before accessing the store and reject a changed identity.
   Require explicit rebinding or authorized coherent capture for snapshots.
+- Atomic loads and failed guest comparisons take effect at the sampled read.
+  Stage result storage, check charges and check cancellation before the
+  irreversible atomic write. On a contested update, meter each retry and
+  discard provisional integers without repeating guest conversions. A later
+  fault or cancellation cannot undo a write another agent could observe.
 - Serialize waiter registration with comparison and notification. Resolve
   races with timeout and cancellation exactly once, preserve waiter order
   and deliver effects in the owning agent. The host grants blocking permission

@@ -17,7 +17,7 @@ use jillclimb_typed_array::TypedArray;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
 
-/// A single agent uses little-endian order for typed arrays on every platform.
+/// All agents use little-endian order for typed arrays on every platform.
 pub const ORDER: ByteOrder = ByteOrder::Little;
 
 pub struct Views<'a, H: HeapHost + BufferHost + BigIntHost> {
@@ -67,7 +67,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         let ObjectKind::ArrayBuffer(id) = self.heap.kind(buffer)? else {
             return Err(Fault::InvalidState);
         };
-        let shape = self.buffers.get(id)?.0;
+        let shape = self.buffers.shape(self.host, id)?;
         Ok(Indexed {
             view,
             backing: Backing {
@@ -207,8 +207,10 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         let Some(range) = indexed.range(index) else {
             return Ok(None);
         };
-        let bytes = self.buffers.get(indexed.backing.id)?.1;
-        let raw = bytes.get(range).ok_or(Fault::Capacity)?;
+        let mut bytes = [0; 8];
+        let raw = bytes.get_mut(..range.len()).ok_or(Fault::InvalidState)?;
+        self.buffers
+            .read(self.host, indexed.backing.id, range, raw)?;
         let value = indexed
             .view
             .element()
@@ -234,12 +236,13 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         let Some(range) = indexed.range(index) else {
             return Ok(());
         };
-        let bytes = self.buffers.get_mut(indexed.backing.id)?.1;
-        let raw = bytes.get_mut(range).ok_or(Fault::Capacity)?;
-        self.budget.check(self.host)?;
+        let mut bytes = [0; 8];
+        let raw = bytes.get_mut(..range.len()).ok_or(Fault::InvalidState)?;
         element
             .set(raw, ORDER, numeric)
             .map_err(|_| Fault::InvalidState)?;
+        self.buffers
+            .write(self.host, self.budget, indexed.backing.id, range, raw)?;
         Ok(())
     }
 

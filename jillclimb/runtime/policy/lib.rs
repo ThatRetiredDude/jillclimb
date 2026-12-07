@@ -673,6 +673,8 @@ pub enum Capability {
     Extension,
     StringCompilation,
     SecondaryRealms,
+    SharedMemory,
+    AtomicWait,
 }
 
 fn storage_bytes<T>(slots: usize) -> Result<usize, Stop> {

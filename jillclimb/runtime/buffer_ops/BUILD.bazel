@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/runtime/access",
         "//jillclimb/runtime/binary",
         "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/buffer_span",
         "//jillclimb/runtime/builtins/typed_array",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/coerce",

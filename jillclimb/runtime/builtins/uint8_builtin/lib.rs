@@ -6,6 +6,7 @@ use core::pin::pin;
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_binary::ElementType;
 use jillclimb_buffer_builtin::Failure;
+use jillclimb_buffer_span::Span;
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
@@ -60,19 +61,14 @@ impl Operation {
                     let object = summary(host, state.budget, &mut batch, result)?;
                     Ok(Value::Object(object))
                 };
-                // Publish the prefix even on a guest SyntaxError. A terminal
-                // fault or dropped future rolls back both stores.
+                // A guest SyntaxError still publishes the decoded prefix.
+                // Stage it before writing to a shared destination.
                 if result.written() > 0 {
-                    pin!(state.buffers.update(
-                        host,
-                        state.budget,
-                        view.backing.id,
-                        |_, bytes, budget| {
-                            let target = bytes.get_mut(bounds).ok_or(Fault::Capacity)?;
-                            let out = target.get_mut(..result.written()).ok_or(Fault::Capacity)?;
-                            result.write(host, budget, batch.string(string)?, out)
-                        }
-                    ))
+                    let target = Span::bytes(view.backing.id, bounds.start, result.written())?;
+                    pin!(
+                        target.replace(host, state.budget, state.buffers, |_, out, budget| result
+                            .write(host, budget, batch.string(string)?, out))
+                    )
                     .await?;
                 } else {
                     state.budget.check(host)?;
@@ -85,17 +81,21 @@ impl Operation {
                 let bounds = view.view.bounds(view.backing.shape)?;
                 let length = codec.size(bounds.len()).ok_or(Fault::Overflow)?;
                 pin!(state.heap.reserve(host, state.budget, 1, length)).await?;
-                let input = state
-                    .buffers
-                    .get(view.backing.id)?
-                    .1
-                    .get(bounds)
-                    .ok_or(Fault::Capacity)?;
                 let string =
                     state
                         .heap
                         .create_string(host, state.budget, length, |_, out, budget| {
-                            codec.write(host, budget, input, out)?;
+                            codec.write_range(host, budget, bounds, out, |index| {
+                                let end = index.checked_add(1).ok_or(Fault::Overflow)?;
+                                let mut byte = 0;
+                                state.buffers.read(
+                                    host,
+                                    view.backing.id,
+                                    index..end,
+                                    core::slice::from_mut(&mut byte),
+                                )?;
+                                Ok(byte)
+                            })?;
                             Ok(length)
                         })?;
                 Ok(Value::String(string))

@@ -1,4 +1,4 @@
-//! ECMA-262 Atomics for a single, nonblocking agent with exclusive buffers.
+//! ECMA-262 Atomics on isolated and explicitly shared data blocks.
 #![no_std]
 
 use core::pin::pin;
@@ -9,9 +9,9 @@ use jillclimb_bigint_store::BigIntHost;
 use jillclimb_buffer_builtin::Failure;
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::HeapHost;
+use jillclimb_heap::{HeapHost, ObjectKind};
 use jillclimb_intrinsic::AtomicsMethod as Method;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::{Capability, Fault, Resource};
 use jillclimb_primitive::Hint;
 use jillclimb_value::Value;
 use jillclimb_view_access::Views;
@@ -93,7 +93,7 @@ impl Pending {
         match self {
             Self::Size => {
                 let size = state.inputs().integer(value)?;
-                // Access to an exclusive block never acquires another lock.
+                // Shared integer accesses use lock-free atomic words.
                 Ok(Action::Return(Value::Boolean(matches!(
                     size,
                     1 | 2 | 4 | 8
@@ -180,10 +180,16 @@ impl Pending {
                 if timeout <= 0.0 {
                     return Ok(Action::Wait(Outcome::TimedOut));
                 }
-                Ok(Action::Wait(Outcome::Pending(
-                    access.address(state)?,
-                    timeout,
-                )))
+                let address = access.address(state)?;
+                let ObjectKind::ArrayBuffer(id) = state.heap.kind(address.buffer)? else {
+                    return Err(Fault::InvalidState.into());
+                };
+                // A realm-local promise cannot observe another agent's
+                // notifications. Require a cluster-wide registration service.
+                if state.buffers.shared(state.host, id)?.is_some() {
+                    return Err(Fault::MissingCapability(Capability::AtomicWait).into());
+                }
+                Ok(Action::Wait(Outcome::Pending(address, timeout)))
             }
         }
     }

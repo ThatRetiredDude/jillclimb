@@ -5,6 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = [
         "//jillclimb/runtime/buffers:__pkg__",
+        "//jillclimb/runtime/builtins/buffer_span:__pkg__",
         "//jillclimb/runtime/builtins/json_work:__pkg__",
         "//jillclimb/runtime/builtins/regexp/regexp_exec:__pkg__",
         "//jillclimb/runtime/collection:__pkg__",

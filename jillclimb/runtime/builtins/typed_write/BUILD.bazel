@@ -9,7 +9,7 @@ interpreter_library(
         "//jillclimb/runtime/binary",
         "//jillclimb/runtime/buffers",
         "//jillclimb/runtime/builtins/buffer_builtin",
-        "//jillclimb/runtime/builtins/typed_create",
+        "//jillclimb/runtime/builtins/buffer_span",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/length",

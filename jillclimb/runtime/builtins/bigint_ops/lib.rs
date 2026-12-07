@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use jillclimb_bigint::{Arithmetic, BigInt, Error, Power};
 use jillclimb_bigint_bits::{Bitwise, Shift, Width};
-use jillclimb_bigint_store::{BigIntHost, BigInts};
+use jillclimb_bigint_store::{BigIntHost, BigInts, Prepared};
 use jillclimb_bytecode::{BinaryOp, UnaryOp};
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -156,30 +156,29 @@ pub fn from_string<H>(
 where
     H: BigIntHost,
 {
-    from_string_with(host, budget, store, units, |_, id| Ok(id))
+    from_string_with(host, budget, store, units, |integer| integer.commit(|| {}))
 }
 
-/// Stage a dependent result under [`BigInts::intern_with`]. The callback
-/// runs only on valid input and must leave writes unpublished until success.
+/// Consume a provisional integer before releasing conversion scratch.
+/// Invalid input never invokes the callback.
 pub async fn from_string_with<H, T>(
     host: &H,
     budget: &mut Budget,
     store: &mut BigInts<H>,
     units: &[u16],
-    stage: impl FnOnce(&mut Budget, BigIntId) -> Result<T, Fault<H::Error>>,
+    commit: impl FnOnce(Prepared<'_, H>) -> Result<T, Fault<H::Error>>,
 ) -> Result<Option<T>, Fault<H::Error>>
 where
     H: BigIntHost,
 {
     let size = jillclimb_bigint_convert::parse_capacity(units.len());
-    let (mut scratch, mut guard) = budget
-        .storage(host, size, || host.bigint_buffer(size))
-        .await?;
+    let (mut scratch, mut guard) =
+        pin!(budget.storage(host, size, || host.bigint_buffer(size))).await?;
     let Some(value) = parse(host, &mut guard, units, scratch.as_mut())? else {
         return Ok(None);
     };
-    let result = pin!(store.intern_with(host, &mut guard, value, stage)).await?;
-    Ok(Some(result))
+    let integer = pin!(store.prepare(host, &mut guard, value)).await?;
+    Ok(Some(commit(integer)?))
 }
 
 /// Explicit conversion by the `BigInt` function. A non-integral Number

@@ -1,25 +1,25 @@
-//! Bulk updates of a typed array through a staged backing block.
+//! Bulk updates of isolated and externally shared typed arrays.
 #![no_std]
 
 use core::pin::pin;
 
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_binary::Numeric;
-use jillclimb_buffer_builtin::{Failure, Inputs};
+use jillclimb_buffer_builtin::Failure;
+use jillclimb_buffer_span::{Overlap, Span};
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::ErrorKind;
 use jillclimb_heap::HeapHost;
 use jillclimb_length::Length;
-use jillclimb_policy::Fault;
-use jillclimb_typed_create::{Selection, Source};
+use jillclimb_policy::{Fault, Resource};
 use jillclimb_value::Value;
-use jillclimb_view_access::{Indexed, Views};
+use jillclimb_view_access::{Indexed, Views, numeric};
 
 pub struct Update<'a> {
     target: Indexed,
     start: usize,
     count: usize,
-    source: Source<'a>,
+    operation: Operation<'a>,
     result: Value,
 }
 
@@ -32,7 +32,7 @@ impl<'a> Update<'a> {
             target,
             start: 0,
             count: length.min(values.len()),
-            source: Source::List(values),
+            operation: Operation::Write(Values::List(values)),
             result,
         }
     }
@@ -44,7 +44,7 @@ impl<'a> Update<'a> {
             target,
             start: 0,
             count: if length > 1 { length } else { 0 },
-            source: Source::View(target, Selection::Reverse),
+            operation: Operation::Reverse,
             result,
         })
     }
@@ -61,11 +61,11 @@ impl<'a> Update<'a> {
     ) -> Result<Self, Failure<E>> {
         let shape = target.backing.shape;
         let current = target.view.length(shape);
-        let (start, count, source) = match operation {
+        let (start, count, operation) = match operation {
             Edit::Fill(value) => {
                 target.view.bounds(shape)?;
                 let count = end.min(current).saturating_sub(first);
-                (first, count, Source::Fill(value))
+                (first, count, Operation::Write(Values::Fill(value)))
             }
             Edit::CopyTo(start) => {
                 let count = end
@@ -77,20 +77,24 @@ impl<'a> Update<'a> {
                     target.view.bounds(shape)?;
                 }
                 let count = count.min(current.saturating_sub(first.max(start)));
-                (start, count, Source::View(target, Selection::Raw { first }))
+                (
+                    start,
+                    count,
+                    Operation::Copy(target, first, Overlap::Within),
+                )
             }
         };
         Ok(Self {
             target,
             start,
             count,
-            source,
+            operation,
             result,
         })
     }
 
     /// Typed sources bypass their public length and integer properties.
-    /// Reading the original block into the staged update handles overlap.
+    /// A shared source and target can alias even with distinct identities.
     pub fn set<E>(target: Indexed, start: usize, source: Indexed) -> Result<Self, Failure<E>> {
         target.view.bounds(target.backing.shape)?;
         source.view.bounds(source.backing.shape)?;
@@ -106,7 +110,7 @@ impl<'a> Update<'a> {
             target,
             start,
             count,
-            source: Source::View(source, Selection::Raw { first: 0 }),
+            operation: Operation::Copy(source, 0, Overlap::Clone),
             result: Value::Undefined,
         })
     }
@@ -124,44 +128,81 @@ impl<'a> Update<'a> {
         let host = state.host;
         let target = self.target;
         let element = target.view.element();
-        let first = target
-            .view
-            .index(target.backing.shape, self.start)
-            .ok_or(Fault::InvalidState)?
-            .start;
-        let count = self
-            .count
-            .checked_mul(element.size())
-            .ok_or(Fault::Overflow)?;
-        let end = first.checked_add(count).ok_or(Fault::Overflow)?;
-        let error = pin!(state.buffers.update(
-            host,
-            state.budget,
-            target.backing.id,
-            |buffers, bytes, budget| {
-                let dest = bytes.get_mut(first..end).ok_or(Fault::Capacity)?;
-                let mut input = Inputs {
-                    host,
-                    budget,
-                    heap: state.heap,
-                    buffers,
-                };
-                match self
-                    .source
-                    .initialize(&mut input, state.integers, element, dest)
-                {
-                    Ok(()) => Ok(None),
-                    Err(Failure::Guest(error)) => Ok(Some(error)),
-                    Err(Failure::Fault(fault)) => Err(fault),
+        let id = target.backing.id;
+        let span = Span::elements(
+            id,
+            target.view,
+            target.backing.shape,
+            self.start,
+            self.count,
+        )?;
+        match self.operation {
+            Operation::Copy(from, first, overlap) => {
+                let input = Span::elements(
+                    from.backing.id,
+                    from.view,
+                    from.backing.shape,
+                    first,
+                    self.count,
+                )?;
+                pin!(span.copy_from(host, state.budget, state.buffers, input, overlap)).await?;
+            }
+            Operation::Reverse => {
+                pin!(
+                    span.edit(host, state.budget, state.buffers, |writes, budget| {
+                        writes.reverse(budget)
+                    })
+                )
+                .await?;
+            }
+            Operation::Write(values) => {
+                let error = pin!(
+                    span.edit(host, state.budget, state.buffers, |writes, budget| {
+                        budget.charge(host, Resource::Fuel, self.count)?;
+                        for index in 0..self.count {
+                            let value = match values {
+                                Values::Fill(n) => n,
+                                Values::List(items) => {
+                                    let item = *items.get(index).ok_or(Fault::InvalidState)?;
+                                    match numeric(
+                                        host,
+                                        budget,
+                                        state.heap,
+                                        state.integers,
+                                        element,
+                                        item,
+                                    ) {
+                                        Ok(n) => n,
+                                        Err(Failure::Guest(error)) => return Ok(Some(error)),
+                                        Err(Failure::Fault(fault)) => return Err(fault),
+                                    }
+                                }
+                            };
+                            writes.set(budget, index, value)?;
+                        }
+                        Ok(None)
+                    })
+                )
+                .await?;
+                if let Some(error) = error {
+                    return Err(Failure::Guest(error));
                 }
             }
-        ))
-        .await?;
-        if let Some(error) = error {
-            return Err(Failure::Guest(error));
         }
         Ok(self.result)
     }
+}
+
+enum Operation<'a> {
+    Reverse,
+    Copy(Indexed, usize, Overlap),
+    Write(Values<'a>),
+}
+
+#[derive(Clone, Copy)]
+enum Values<'a> {
+    Fill(Numeric),
+    List(&'a [Value]),
 }
 
 #[derive(Clone, Copy, Debug)]

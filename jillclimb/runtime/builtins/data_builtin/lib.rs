@@ -112,7 +112,7 @@ impl Create {
         let ObjectKind::ArrayBuffer(id) = state.heap.kind(self.buffer)? else {
             return Err(Fault::InvalidState);
         };
-        let shape = state.buffers.get(id)?.0;
+        let shape = state.buffers.shape(state.host, id)?;
         let view = match DataView::new(shape, self.offset, self.length) {
             Ok(view) => view,
             Err(error) => return Ok(CallStep::Complete(Failure::from(error).completion()?)),
@@ -160,25 +160,18 @@ impl Access {
         };
         let backing = state.inputs().buffer(Value::Object(buffer))?;
         let span = view.access(backing.shape, index, element)?;
+        let mut raw = [0; 8];
+        let bytes = raw.get_mut(..element.size()).ok_or(Fault::InvalidState)?;
         if let Some(value) = value {
-            let bytes = state
-                .buffers
-                .get_mut(backing.id)?
-                .1
-                .get_mut(span)
-                .ok_or(Fault::Capacity)?;
-            state.budget.check(state.host)?;
             element
                 .set(bytes, order, value)
                 .map_err(|_| Fault::InvalidState)?;
+            state
+                .buffers
+                .write(state.host, state.budget, backing.id, span, bytes)?;
             Ok(Action::Return(Value::Undefined))
         } else {
-            let bytes = state
-                .buffers
-                .get(backing.id)?
-                .1
-                .get(span)
-                .ok_or(Fault::Capacity)?;
+            state.buffers.read(state.host, backing.id, span, bytes)?;
             let numeric = element.get(bytes, order).map_err(|_| Fault::InvalidState)?;
             Ok(Action::Read(numeric))
         }

@@ -9,7 +9,9 @@ use jillclimb_parser::ParseError;
 
 pub use jillclimb_bigint_store::BigIntHost;
 pub use jillclimb_bootstrap::Pristine;
-pub use jillclimb_buffers::{BufferHost, BufferSlot};
+pub use jillclimb_buffers::{
+    BindError, BufferHost, BufferSlot, SharedError, SharedId, SharedMemory,
+};
 pub use jillclimb_builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
 pub use jillclimb_bytecode as bytecode;
 pub use jillclimb_bytecode::{CodeHost, CompileOptions, Goal, Program, VerificationSlot};

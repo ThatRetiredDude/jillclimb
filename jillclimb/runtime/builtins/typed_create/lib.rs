@@ -59,7 +59,7 @@ impl Layout {
     pub fn copy<E>(self, indexed: Indexed) -> Result<Creation<'static>, Failure<E>> {
         let shape = indexed.backing.shape;
         indexed.view.bounds(shape)?;
-        let source = Source::View(indexed, Selection::Raw { first: 0 });
+        let source = Source::View(indexed, Selection::Raw);
         Ok(self.allocate(indexed.view.length(shape), source))
     }
 
@@ -138,7 +138,7 @@ impl Creation<'_> {
         let pending = pin!(state.buffers.prepare(host, state.budget, shape)).await?;
         // InitializeTypedArrayFromTypedArray allocates before comparing
         // content types, even for a copy containing no elements.
-        if let Source::View(indexed, Selection::Raw { .. }) = &source
+        if let Source::View(indexed, Selection::Raw) = &source
             && indexed.view.element().is_bigint() != element.is_bigint()
         {
             drop(pending);
@@ -188,7 +188,6 @@ impl Argument {
 
 pub enum Source<'a> {
     Zeros,
-    Fill(Numeric),
     Decoded(StringId, Decoded),
     View(Indexed, Selection),
     Object(ObjectId),
@@ -237,38 +236,36 @@ impl Source<'_> {
                     let shape = indexed.backing.shape;
                     let src_type = indexed.view.element();
                     let position = match selection {
-                        Selection::Raw { first } => first.checked_add(k).ok_or(Fault::Overflow)?,
                         Selection::Reverse => indexed
                             .view
                             .length(shape)
                             .checked_sub(k)
                             .and_then(|n| n.checked_sub(1))
                             .ok_or(Fault::InvalidState)?,
-                        Selection::With { .. } | Selection::Values => k,
+                        Selection::Raw | Selection::With { .. } | Selection::Values => k,
                     };
                     let range = indexed
                         .view
                         .index(shape, position)
                         .ok_or(Fault::InvalidState)?;
-                    let raw = input
-                        .buffers
-                        .get(indexed.backing.id)?
-                        .1
-                        .get(range)
-                        .ok_or(Fault::Capacity)?;
-                    if matches!(selection, Selection::Raw { .. } | Selection::Reverse)
+                    if matches!(selection, Selection::Raw | Selection::Reverse)
                         && src_type == element
                     {
-                        // Both slices are one complete element. Preserve raw NaN payloads.
-                        if raw.len() != out.len() {
-                            return Err(Fault::InvalidState.into());
-                        }
-                        out.copy_from_slice(raw);
+                        // Keep raw encodings, including NaN payloads.
+                        input
+                            .buffers
+                            .read(input.host, indexed.backing.id, range, out)?;
                         continue;
                     }
+                    let mut bytes = [0; 8];
+                    let raw = bytes
+                        .get_mut(..src_type.size())
+                        .ok_or(Fault::InvalidState)?;
+                    input
+                        .buffers
+                        .read(input.host, indexed.backing.id, range, raw)?;
                     src_type.get(raw, ORDER).map_err(|_| Fault::InvalidState)?
                 }
-                Self::Fill(value) => value,
                 Self::Object(object) => {
                     let value = item(input, object, k)?;
                     numeric(
@@ -303,7 +300,7 @@ impl Source<'_> {
 
 #[derive(Clone, Copy)]
 pub enum Selection {
-    Raw { first: usize },
+    Raw,
     Values,
     Reverse,
     With { index: usize, value: Numeric },

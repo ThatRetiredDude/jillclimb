@@ -6,7 +6,10 @@ use std::fmt;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint::{Arithmetic, BigInt, Error};
@@ -549,5 +552,65 @@ fn cancelled_stage() {
             }));
         assert_eq!(result, Err(Fault::Capacity));
         retained(&table, &budget);
+    }
+}
+
+/// Losing a compare-and-exchange after suspension spends fuel but
+/// publishes no ID. A retry returns precisely the bits it replaces.
+#[test]
+fn conditional_commit() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (host, mut budget, mut table) = populated(&policy);
+        let word = AtomicU64::new(10);
+        let before = budget.used(Resource::Fuel);
+        let attempt = |value| word.compare_exchange(value, 0, SeqCst, SeqCst).is_ok();
+        *host.failure.lock().unwrap() = Some((1, Failure::Pause));
+        {
+            let mut pending = pin!(table.prepare64(&host, &mut budget, 10, true));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(pending.as_mut().poll(&mut context).is_pending());
+            std::thread::scope(|scope| {
+                scope.spawn(|| word.store(u64::MAX, SeqCst));
+            });
+            let Poll::Ready(Ok(prepared)) = pending.poll(&mut context) else {
+                panic!("integer reservation did not finish");
+            };
+            assert_eq!(prepared.commit_if(|| attempt(10)), Ok(None));
+        }
+        retained(&table, &budget);
+        assert!(budget.used(Resource::Fuel) > before);
+        let existing = finish(table.prepare64(&host, &mut budget, 1, true)).unwrap();
+        assert_eq!(existing.commit_if(|| attempt(1)), Ok(None));
+        retained(&table, &budget);
+        let bits = word.load(SeqCst);
+        assert_eq!(bits, u64::MAX);
+        let pending = finish(table.prepare64(&host, &mut budget, bits, true)).unwrap();
+        let id = pending.commit_if(|| attempt(bits)).unwrap().unwrap();
+        assert_eq!(word.load(SeqCst), 0);
+        assert_eq!(id, BigIntId::new(2));
+        assert_eq!(table.bits64(id).unwrap(), bits);
+        assert!(table.get(id).unwrap().negative());
+        assert_eq!(budget.used(Resource::MemoryBytes), 16);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+}
+
+/// Neither an existing nor a freshly staged result permits publication
+/// after cancellation. Dropping a staged result also preserves the table.
+#[test]
+fn interrupted_commit() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for bits in [0, 1, u64::MAX] {
+            let (host, mut budget, mut table) = populated(&policy);
+            drop(finish(table.prepare64(&host, &mut budget, bits, false)).unwrap());
+            retained(&table, &budget);
+            let pending = finish(table.prepare64(&host, &mut budget, bits, false)).unwrap();
+            host.cancelled.store(true, Relaxed);
+            assert_eq!(
+                pending.commit_if(|| panic!("cancelled write")),
+                Err(Fault::Cancelled)
+            );
+            retained(&table, &budget);
+        }
     }
 }

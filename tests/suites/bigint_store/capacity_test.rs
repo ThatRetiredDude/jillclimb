@@ -5,7 +5,8 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::pin::pin;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint::{BigInt, Error};
@@ -19,10 +20,14 @@ use jillclimb_value::BigIntId;
 enum Change {
     Read,
     Write,
+    Commit,
 }
 
 #[derive(Default)]
-struct Services(Mutex<Option<(Change, isize)>>);
+struct Services {
+    next: Mutex<Option<(Change, isize)>>,
+    retained: Arc<AtomicIsize>,
+}
 
 impl Host for Services {
     type Error = Infallible;
@@ -39,8 +44,10 @@ impl BigIntHost for Services {
         Ok(Buffer {
             words: vec![0; count + 1],
             count,
-            change: self.0.lock().unwrap().take(),
+            change: self.next.lock().unwrap().take(),
+            retained: Arc::clone(&self.retained),
             writes: 0,
+            prepared: AtomicBool::new(false),
         })
     }
 }
@@ -49,14 +56,21 @@ struct Buffer {
     words: Vec<u32>,
     count: usize,
     change: Option<(Change, isize)>,
+    retained: Arc<AtomicIsize>,
     writes: usize,
+    prepared: AtomicBool,
 }
 
 impl AsRef<[u32]> for Buffer {
     fn as_ref(&self) -> &[u32] {
         let delta = match self.change {
             Some((Change::Read, n)) if self.writes > 1 => n,
-            _ => 0,
+            Some((Change::Commit, n))
+                if self.writes > 1 && self.prepared.swap(true, Ordering::Relaxed) =>
+            {
+                n
+            }
+            _ => self.retained.load(Ordering::Relaxed),
         };
         &self.words[..self.count.checked_add_signed(delta).unwrap()]
     }
@@ -110,15 +124,15 @@ fn temporary_views() {
         let digits = b"0000000000000123".map(u16::from);
         for delta in [-1, 1] {
             let change = Some((Change::Write, delta));
-            *host.0.lock().unwrap() = change;
+            *host.next.lock().unwrap() = change;
             let result = ready(store.create(&host, &mut budget, 2, |_, _, _| Ok(BigInt::ZERO)));
             assert_eq!(result, Err(Error::Interrupted(Fault::Capacity)));
-            *host.0.lock().unwrap() = change;
+            *host.next.lock().unwrap() = change;
             assert_eq!(
                 ready(from_string(&host, &mut budget, &mut store, &[0xd800])),
                 Err(Fault::Capacity)
             );
-            *host.0.lock().unwrap() = change;
+            *host.next.lock().unwrap() = change;
             assert_eq!(
                 ready(truncate_string(
                     &host,
@@ -130,7 +144,7 @@ fn temporary_views() {
                 )),
                 Err(Fault::Capacity)
             );
-            *host.0.lock().unwrap() = change;
+            *host.next.lock().unwrap() = change;
             let zero = BigIntId::new(0);
             assert_eq!(
                 ready(compare(
@@ -169,7 +183,7 @@ fn retained_views() {
         let checkpoint = out.finish().unwrap();
         for change in [Change::Write, Change::Read] {
             for delta in [-1, 1] {
-                *host.0.lock().unwrap() = Some((change, delta));
+                *host.next.lock().unwrap() = Some((change, delta));
                 assert_eq!(
                     ready(store.intern64(&host, &mut budget, 8, false)),
                     Err(Fault::Capacity)
@@ -178,7 +192,7 @@ fn retained_views() {
                 assert!(!store.contains(BigIntId::new(2)));
                 assert_eq!(budget.used(Resource::MemoryBytes), used);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
-                *host.0.lock().unwrap() = Some((change, delta));
+                *host.next.lock().unwrap() = Some((change, delta));
                 let mut copy = stream.clone();
                 let (mut input, mut target) =
                     Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
@@ -198,5 +212,69 @@ fn retained_views() {
         input.finish().unwrap();
         assert_eq!(restored.bits64(id), Ok(7));
         assert_eq!(target.used(Resource::MemoryBytes), used);
+    }
+}
+
+/// An integer buffer whose read view changes after preparation cannot
+/// publish a dependent write. A retry reuses the uncommitted identity.
+#[test]
+fn provisional_views() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let mut budget = Budget::new(&policy);
+        let mut store = BigInts::new();
+        let id = ready(store.intern64(&host, &mut budget, 7, false)).unwrap();
+        for delta in [-1, 1] {
+            *host.next.lock().unwrap() = Some((Change::Commit, delta));
+            let staged = ready(store.prepare64(&host, &mut budget, 8, false)).unwrap();
+            assert_eq!(
+                staged.commit_if(|| panic!("unexpected publication")),
+                Err(Fault::Capacity)
+            );
+            assert_eq!(store.bits64(id), Ok(7));
+            assert!(!store.contains(BigIntId::new(2)));
+            assert_eq!(budget.used(Resource::MemoryBytes), 8);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        let staged = ready(store.prepare64(&host, &mut budget, 8, false)).unwrap();
+        assert_eq!(staged.commit_if(|| true), Ok(Some(BigIntId::new(2))));
+        assert_eq!(budget.used(Resource::MemoryBytes), 16);
+    }
+}
+
+/// Reusing a stored integer still requires a valid read view at commit.
+/// A failed staging attempt preserves both the identity and the destination.
+#[test]
+fn changed_retained_extent_prevents_publication() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let mut budget = Budget::new(&policy);
+        let mut store = BigInts::new();
+        let id = ready(store.intern64(&host, &mut budget, 7, false)).unwrap();
+        for delta in [-1, 1] {
+            let mut destination = 7;
+            let prepared = ready(store.prepare64(&host, &mut budget, 7, false)).unwrap();
+            host.retained.store(delta, Ordering::Relaxed);
+            let result = prepared.commit(|| destination = 8);
+            assert_eq!(destination, 7);
+            assert_eq!(result, Err(Fault::Capacity));
+            host.retained.store(0, Ordering::Relaxed);
+            let result = ready(
+                store.intern64_with(&host, &mut budget, 7, false, |_, found| {
+                    assert_eq!(found, id);
+                    host.retained.store(delta, Ordering::Relaxed);
+                    Ok(found)
+                }),
+            );
+            assert_eq!(result, Err(Fault::Capacity));
+            host.retained.store(0, Ordering::Relaxed);
+            let retry = ready(store.prepare64(&host, &mut budget, 7, false)).unwrap();
+            assert_eq!(retry.commit(|| destination = 8), Ok(id));
+            assert_eq!(destination, 8);
+            assert_eq!(store.bits64(id), Ok(7));
+            assert!(!store.contains(BigIntId::new(2)));
+            assert_eq!(budget.used(Resource::MemoryBytes), 8);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
     }
 }

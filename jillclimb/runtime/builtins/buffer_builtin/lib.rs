@@ -1,10 +1,10 @@
-//! Resumable `ArrayBuffer` and single-agent `SharedArrayBuffer` operations.
+//! Resumable `ArrayBuffer` and `SharedArrayBuffer` operations.
 #![no_std]
 
 use core::pin::pin;
 
 use jillclimb_buffer_ops::Source;
-use jillclimb_buffers::{BufferHost, BufferId, Buffers};
+use jillclimb_buffers::{BufferHost, BufferId, Buffers, Resized};
 use jillclimb_call::BuiltinStep::{Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, Call, CallStep, ErrorKind};
@@ -77,7 +77,7 @@ impl Input {
             Self::Maximum(ctor, size) => ctor.prepare(size, Some(state.inputs().index(value)?)),
             Self::Resize(id) => {
                 let n = state.inputs().index(value)?;
-                let shape = state.buffers.get(id)?.0;
+                let shape = state.buffers.shape(state.host, id)?;
                 let shape = if shape.is_shared() {
                     shape.grown(n)?
                 } else {
@@ -247,7 +247,7 @@ impl Slice {
         if target.shape.is_shared() != self.is_shared()
             || target.shape.is_detached()
             || target.shape.is_immutable()
-            || target.id == source.id
+            || state.buffers.same_block(state.host, target.id, source.id)?
             || target.shape.byte_length() < self.length.get()
             || source.shape.is_detached()
         {
@@ -342,8 +342,12 @@ where
         pending = match action {
             Action::Return(value) => return Ok(Complete(Return(value))),
             Action::Resize(id, shape) => {
-                pin!(state.buffers.resize(state.host, state.budget, id, shape)).await?;
-                return Ok(Complete(Return(Value::Undefined)));
+                let result =
+                    pin!(state.buffers.resize(state.host, state.budget, id, shape)).await?;
+                return Ok(Complete(match result {
+                    Resized::Complete => Return(Value::Undefined),
+                    Resized::Outgrown => jillclimb_call::BuiltinStep::Error(ErrorKind::Range),
+                }));
             }
             Action::Create(shape, prototype, source) => {
                 // Block feasibility follows any observable prototype lookup.
@@ -454,7 +458,10 @@ fn transfer<H>(
 where
     H: HeapHost + BufferHost,
 {
-    let shape = state.buffers.get(id)?.0.transferred(size, mode)?;
+    let shape = state
+        .buffers
+        .shape(state.host, id)?
+        .transferred(size, mode)?;
     Ok(Action::Create(
         shape,
         state.heap.intrinsic(Intrinsic::ArrayBufferPrototype)?,

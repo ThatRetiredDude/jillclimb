@@ -8,7 +8,7 @@ use core::mem::size_of_val;
 use core::pin::pin;
 
 use jillclimb_bigint::{BigInt, Error};
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::BigIntId;
 
@@ -100,6 +100,19 @@ impl<H: BigIntHost> BigInts<H> {
         signed: bool,
         stage: impl FnOnce(&mut Budget, BigIntId) -> Result<T, Fault<H::Error>>,
     ) -> Result<T, Fault<H::Error>> {
+        let prepared = pin!(self.prepare64(host, budget, bits, signed)).await?;
+        prepared.finish(stage)
+    }
+
+    /// Stage the canonical result of a typed-array update without exposing
+    /// an ID. A concurrent writer may still invalidate the sampled bits.
+    pub async fn prepare64<'a>(
+        &'a mut self,
+        host: &'a H,
+        budget: &'a mut Budget,
+        bits: u64,
+        signed: bool,
+    ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
         let number = if signed {
             i128::from(bits.cast_signed())
         } else {
@@ -107,7 +120,7 @@ impl<H: BigIntHost> BigInts<H> {
         };
         let mut limbs = [0; 4];
         let value = BigInt::from_i128(number, &mut limbs);
-        pin!(self.intern_with(host, budget, value, stage)).await
+        pin!(self.prepare(host, budget, value)).await
     }
 
     /// Intern an exact epoch nanosecond count or other signed integer.
@@ -165,6 +178,18 @@ impl<H: BigIntHost> BigInts<H> {
         value: BigInt<'_>,
         stage: impl FnOnce(&mut Budget, BigIntId) -> Result<T, Fault<H::Error>>,
     ) -> Result<T, Fault<H::Error>> {
+        let prepared = pin!(self.prepare(host, budget, value)).await?;
+        prepared.finish(stage)
+    }
+
+    /// Stage a canonical value without publishing it. The resulting
+    /// reservation does not borrow the input magnitude.
+    pub async fn prepare<'a>(
+        &'a mut self,
+        host: &'a H,
+        budget: &'a mut Budget,
+        value: BigInt<'_>,
+    ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         let existing = if value.limbs().is_empty() {
             Some(BigIntId::new(0))
@@ -174,9 +199,13 @@ impl<H: BigIntHost> BigInts<H> {
             })?
         };
         if let Some(id) = existing {
-            let result = stage(budget, id)?;
-            budget.check(host)?;
-            return Ok(result);
+            return Ok(Prepared {
+                host,
+                table: self,
+                id,
+                replacement: None,
+                guard: budget.reserve(host, Resource::MemoryBytes, 0)?,
+            });
         }
 
         let last = self.last.checked_add(1).ok_or(Fault::Overflow)?;
@@ -189,9 +218,8 @@ impl<H: BigIntHost> BigInts<H> {
             .map_err(|_| Fault::Overflow)?
             .checked_add(used)
             .ok_or(Fault::Overflow)?;
-        let (mut replacement, mut guard) = budget
-            .storage(host, size, || host.bigint_buffer(size))
-            .await?;
+        let (mut replacement, mut guard) =
+            pin!(budget.storage(host, size, || host.bigint_buffer(size))).await?;
         let View { ends, limbs } = self.view()?;
         let old_bytes = size_of_val(ends)
             .checked_add(size_of_val(limbs))
@@ -210,14 +238,17 @@ impl<H: BigIntHost> BigInts<H> {
             return Err(Fault::Capacity);
         }
         guard.check(host)?;
-        let result = stage(&mut guard, BigIntId::new(last))?;
-        guard.check(host)?;
-        guard.release(Resource::MemoryBytes, old_bytes)?;
-        self.words = Some(replacement);
-        self.last = last;
-        self.used = used;
-        guard.keep();
-        Ok(result)
+        Ok(Prepared {
+            host,
+            table: self,
+            id: BigIntId::new(last),
+            replacement: Some(Replacement {
+                old_bytes,
+                words: replacement,
+                used,
+            }),
+            guard,
+        })
     }
 
     /// Emit all nonzero integers in ID order, without exposing packed offsets.
@@ -358,6 +389,82 @@ impl<H: BigIntHost> Default for BigInts<H> {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// An exclusive, provisional integer reservation. Dropping it or losing a
+/// compare-and-exchange releases the replacement and preserves existing IDs.
+#[must_use]
+pub struct Prepared<'a, H: BigIntHost> {
+    host: &'a H,
+    table: &'a mut BigInts<H>,
+    id: BigIntId,
+    replacement: Option<Replacement<H>>,
+    guard: Reservation<'a>,
+}
+
+impl<H: BigIntHost> Prepared<'_, H> {
+    /// Commit an unconditional dependent write before releasing any
+    /// storage. No host callback runs between admission and publication.
+    pub fn commit(self, publish: impl FnOnce()) -> Result<BigIntId, Fault<H::Error>> {
+        let id = self.id;
+        self.commit_if(|| {
+            publish();
+            true
+        })?;
+        Ok(id)
+    }
+
+    /// Run one infallible, synchronous publication after validating the
+    /// charge transfer and cancellation. Return the ID only if it succeeds.
+    /// The operation must leave its destination unchanged on `false`.
+    pub fn commit_if(
+        mut self,
+        publish: impl FnOnce() -> bool,
+    ) -> Result<Option<BigIntId>, Fault<H::Error>> {
+        if let Some(next) = self.replacement {
+            if self.guard.storage_bytes() != Some(size_of_val(next.words.as_ref())) {
+                return Err(Fault::Capacity);
+            }
+            // Protect both charges before the irreversible write. Drop the
+            // old reservation only on success, the new one only on failure.
+            let mut old = self.guard.reserve(self.host, Resource::MemoryBytes, 0)?;
+            old.reclaim_storage(next.old_bytes)?;
+            if !publish() {
+                old.keep();
+                return Ok(None);
+            }
+            // The old backing remains charged through its destructor.
+            self.table.words = Some(next.words);
+            self.table.last = self.id.index();
+            self.table.used = next.used;
+            drop(old);
+            self.guard.keep();
+        } else {
+            // Staging a dependent result can change the host's view of a
+            // previously valid entry. Zero needs no backing.
+            self.table.get(self.id)?;
+            self.guard.check(self.host)?;
+            if !publish() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(self.id))
+    }
+
+    fn finish<T>(
+        mut self,
+        stage: impl FnOnce(&mut Budget, BigIntId) -> Result<T, Fault<H::Error>>,
+    ) -> Result<T, Fault<H::Error>> {
+        let result = stage(&mut self.guard, self.id)?;
+        self.commit(|| {})?;
+        Ok(result)
+    }
+}
+
+struct Replacement<H: BigIntHost> {
+    old_bytes: usize,
+    words: H::BigIntBuffer,
+    used: usize,
 }
 
 /// Read-only access to a realm's integer table. Each lookup checks its ID,

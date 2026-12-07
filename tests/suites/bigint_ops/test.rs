@@ -404,7 +404,8 @@ fn staged_string_conversion() {
         let mut budget = Budget::new(&policy);
         let mut store = BigInts::new();
         let units = b"18446744073709551616".map(u16::from);
-        let reject = |_: &mut Budget, _: BigIntId| Err::<(), _>(Fault::Capacity);
+        let reject =
+            |_: jillclimb_bigint_store::Prepared<'_, Runtime>| Err::<(), _>(Fault::Capacity);
         assert_eq!(
             finish(jillclimb_bigint_ops::from_string_with(
                 &Runtime,

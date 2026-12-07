@@ -11,6 +11,8 @@ interpreter_library(
         "//jillclimb/runtime/builtins/typed_array",
         "//jillclimb/runtime/heap_storage",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/shared_lane",
+        "//jillclimb/runtime/shared_memory",
         "//jillclimb/runtime/snapshot",
     ],
 )

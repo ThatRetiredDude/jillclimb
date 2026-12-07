@@ -1,6 +1,8 @@
 //! The byte and UTF-16 transformations for ECMA-262 `Uint8Array` codecs.
 #![no_std]
 
+use core::ops::Range;
+
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_utf16::Hex;
 
@@ -301,26 +303,46 @@ impl Encode {
     where
         H: Host,
     {
+        self.write_range(host, budget, 0..input.len(), output, |index| {
+            input.get(index).copied().ok_or(Fault::Capacity)
+        })
+    }
+
+    /// Read bytes in increasing order. A shared source stays live without
+    /// requiring a byte slice or an intermediate copy of the whole input.
+    pub fn write_range<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        mut input: Range<usize>,
+        output: &mut [u16],
+        mut read: impl FnMut(usize) -> Result<u8, Fault<H::Error>>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
         budget.check(host)?;
-        if output.len() != self.size(input.len()).ok_or(Fault::Overflow)? {
+        if input.start > input.end
+            || output.len() != self.size(input.len()).ok_or(Fault::Overflow)?
+        {
             return Err(Fault::Capacity);
         }
         match self {
             Self::Hex => {
-                for (&byte, pair) in input.iter().zip(output.as_chunks_mut::<2>().0) {
+                for (index, pair) in input.zip(output.as_chunks_mut::<2>().0) {
                     budget.charge(host, Resource::Fuel, 1)?;
-                    *pair = Hex::Lower.byte(byte);
+                    *pair = Hex::Lower.byte(read(index)?);
                 }
             }
             Self::Base64 { alphabet, .. } => {
-                for (bytes, chunk) in input.chunks(3).zip(output.chunks_mut(4)) {
-                    budget.charge(host, Resource::Fuel, bytes.len())?;
-                    let [a, b, c] = match *bytes {
-                        [a, b, c] => [a, b, c],
-                        [a, b] => [a, b, 0],
-                        [a] => [a, 0, 0],
-                        _ => return Err(Fault::InvalidState),
-                    };
+                for chunk in output.chunks_mut(4) {
+                    let length = input.len().min(3);
+                    budget.charge(host, Resource::Fuel, length)?;
+                    let mut bytes = [0; 3];
+                    for (byte, index) in bytes.iter_mut().zip(&mut input) {
+                        *byte = read(index)?;
+                    }
+                    let [a, b, c] = bytes;
                     let digits = [
                         a >> 2,
                         ((a & 3) << 4) | (b >> 4),
@@ -328,7 +350,7 @@ impl Encode {
                         c & 63,
                     ];
                     for (i, (unit, digit)) in chunk.iter_mut().zip(digits).enumerate() {
-                        *unit = if i > bytes.len() {
+                        *unit = if i > length {
                             u16::from(b'=')
                         } else {
                             code(alphabet.table(), digit)?

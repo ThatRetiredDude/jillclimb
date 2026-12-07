@@ -1,18 +1,24 @@
 //! Realm-local ownership of `ArrayBuffer` storage. Views share a buffer
-//! identity and obtain a fresh witness and byte slice for each access.
+//! identity and obtain a fresh witness for each access. Explicit host grants
+//! route all accesses to a shared data block without exposing a byte slice.
 
 #![no_std]
 
 use core::mem::{size_of_val, swap};
+use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_heap_storage::Storage;
-use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource};
+use jillclimb_shared_lane::Lane;
+use jillclimb_shared_memory::Grant;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_typed_array::{Buffer, Transfer};
 
-/// Storage for one agent. Neither service can provide externally shared
-/// mutable memory. Slots own independent, stable, initialized byte blocks.
+pub use jillclimb_shared_memory::{BindError, Block, Resized, SharedError, SharedId, SharedMemory};
+
+/// Storage for one agent. Private slots and bytes are exclusively owned.
+/// Other agents can share a block only through an explicit binding.
 pub trait BufferHost: Host {
     /// Largest contiguous data block this host can represent, in bytes.
     /// Supply a smaller value only for a permanent addressing constraint.
@@ -24,6 +30,12 @@ pub trait BufferHost: Host {
         + AsMut<[BufferSlot<Self::BufferBytes>]>
         + Send
         + Sync;
+
+    /// Resolve an active grant. Returning None revokes future accesses.
+    /// Keys are local to this host and must never be retargeted.
+    fn shared_memory(&self, _key: SharedId) -> Option<&SharedMemory<'_>> {
+        None
+    }
 
     fn buffer_slots(
         &self,
@@ -96,6 +108,38 @@ impl<H: BufferHost> Buffers<H> {
         })
     }
 
+    /// Replace an isolated shared buffer with an existing host block.
+    /// Aliases keep their local identity. No bytes cross into the block.
+    /// The caller excludes pending waits before binding.
+    pub fn bind(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BufferId,
+        key: SharedId,
+    ) -> Result<(), BindError<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let slot = self.slot_mut(id)?;
+        let entry = match slot {
+            Slot::Local(entry) => entry,
+            Slot::Shared(_) => return Err(BindError::AlreadyBound),
+            Slot::Vacant => return Err(Fault::InvalidState.into()),
+        };
+        if !entry.shape.is_shared() {
+            return Err(BindError::WrongKind);
+        }
+        let bytes = entry.bytes()?.len();
+        let block = host
+            .shared_memory(key)
+            .ok_or(Fault::MissingCapability(Capability::SharedMemory))?;
+        let (grant, size) = Grant::bind(key, block, entry.shape)?;
+        let mut memory = budget.reserve(host, Resource::MemoryBytes, size)?;
+        memory.release(Resource::MemoryBytes, bytes)?;
+        *slot = Slot::Shared(grant);
+        memory.keep();
+        Ok(())
+    }
+
     /// Apply a checked resize or growth. Failure leaves the original block
     /// visible to every alias. Bytes lost through shrinkage never reappear.
     pub async fn resize(
@@ -104,8 +148,11 @@ impl<H: BufferHost> Buffers<H> {
         budget: &mut Budget,
         id: BufferId,
         shape: Buffer,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<Resized, Fault<H::Error>> {
         budget.check(host)?;
+        if let Some(block) = self.shared(host, id)? {
+            return block.grow(host, budget, shape);
+        }
         let original = self.get(id)?.0;
         let next = if original.is_shared() {
             original.grown(shape.byte_length())
@@ -116,7 +163,7 @@ impl<H: BufferHost> Buffers<H> {
             return Err(Fault::InvalidState);
         }
         if shape == original {
-            return Ok(());
+            return Ok(Resized::Complete);
         }
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
         memory.charge(host, Resource::Fuel, shape.byte_length())?;
@@ -127,7 +174,7 @@ impl<H: BufferHost> Buffers<H> {
         memory.release(Resource::MemoryBytes, original.byte_length())?;
         *old = entry;
         memory.keep();
-        Ok(())
+        Ok(Resized::Complete)
     }
 
     /// Stage a bulk write. Source views see the original bytes, including
@@ -167,16 +214,99 @@ impl<H: BufferHost> Buffers<H> {
         self.entry_mut(id)?.detach(budget, 0)
     }
 
+    pub fn shape(&self, host: &H, id: BufferId) -> Result<Buffer, Fault<H::Error>> {
+        match self.slot(id)? {
+            Slot::Local(entry) => {
+                entry.bytes()?;
+                Ok(entry.shape)
+            }
+            Slot::Shared(grant) => grant.resolve(host.shared_memory(grant.key()))?.shape(),
+            Slot::Vacant => Err(Fault::InvalidState),
+        }
+    }
+
+    /// Return a checked local registry key only for externally shared storage.
+    pub fn shared_id(&self, host: &H, id: BufferId) -> Result<Option<SharedId>, Fault<H::Error>> {
+        match self.slot(id)? {
+            Slot::Local(_) => Ok(None),
+            Slot::Shared(grant) => {
+                grant.resolve(host.shared_memory(grant.key()))?;
+                Ok(Some(grant.key()))
+            }
+            Slot::Vacant => Err(Fault::InvalidState),
+        }
+    }
+
+    /// Distinct objects and different registry keys can share one data block.
+    pub fn same_block(&self, host: &H, a: BufferId, b: BufferId) -> Result<bool, Fault<H::Error>> {
+        let left = self.shared(host, a)?;
+        let right = self.shared(host, b)?;
+        Ok(match (left, right) {
+            (Some(left), Some(right)) => left.same(right),
+            (None, None) => a == b,
+            (Some(_), None) | (None, Some(_)) => false,
+        })
+    }
+
+    /// Borrow an aligned integer location for one synchronous operation.
+    /// Reacquire after an await. No guest handle or slice accompanies it.
+    pub fn shared_lane<'h>(
+        &self,
+        host: &'h H,
+        id: BufferId,
+        range: Range<usize>,
+    ) -> Result<Option<Lane<'h>>, Fault<H::Error>> {
+        let Some(block) = self.shared(host, id)? else {
+            return Ok(None);
+        };
+        Ok(Some(block.lane(range)?))
+    }
+
+    pub fn read(
+        &self,
+        host: &H,
+        id: BufferId,
+        range: Range<usize>,
+        out: &mut [u8],
+    ) -> Result<(), Fault<H::Error>> {
+        if let Some(block) = self.shared(host, id)? {
+            return block.read(range, out);
+        }
+        let bytes = self.get(id)?.1.get(range).ok_or(Fault::Capacity)?;
+        if bytes.len() != out.len() || out.len() > 8 {
+            return Err(Fault::InvalidState);
+        }
+        out.copy_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn write(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        id: BufferId,
+        range: Range<usize>,
+        src: &[u8],
+    ) -> Result<(), Fault<H::Error>> {
+        if let Some(block) = self.shared(host, id)? {
+            return block.write(host, budget, range, src);
+        }
+        let bytes = self.get_mut(id)?.1.get_mut(range).ok_or(Fault::Capacity)?;
+        if bytes.len() != src.len() || src.len() > 8 {
+            return Err(Fault::InvalidState);
+        }
+        budget.check(host)?;
+        bytes.copy_from_slice(src);
+        Ok(())
+    }
+
+    /// Slice access is only possible for exclusive, realm-local storage.
     pub fn get(&self, id: BufferId) -> Result<(Buffer, &[u8]), Fault<H::Error>> {
-        let index = id.slot(self.count)?;
-        let slots = self.slots.read()?;
-        let entry = slots
-            .get(index)
-            .ok_or(Fault::Capacity)?
-            .0
-            .as_ref()
-            .ok_or(Fault::InvalidState)?;
-        Ok((entry.shape, entry.bytes()?))
+        match self.slot(id)? {
+            Slot::Local(entry) => Ok((entry.shape, entry.bytes()?)),
+            Slot::Shared(_) => Err(Fault::Unsupported),
+            Slot::Vacant => Err(Fault::InvalidState),
+        }
     }
 
     pub fn get_mut(&mut self, id: BufferId) -> Result<(Buffer, &mut [u8]), Fault<H::Error>> {
@@ -200,6 +330,8 @@ impl<H: BufferHost> Buffers<H> {
         out.size(self.count)?;
         for index in 0..self.count {
             let id = BufferId(u32::try_from(index).map_err(|_| Fault::Overflow)?);
+            // TODO(anp) encode a rebinding marker when the snapshot schema
+            // supports external blocks. Never serialize a key or racing data.
             let (shape, bytes) = self.get(id)?;
             shape.write_snapshot(out)?;
             for &byte in bytes {
@@ -261,24 +393,45 @@ impl<H: BufferHost> Buffers<H> {
                 *byte = input.u8()?;
             }
             let slot = slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
-            slot.0 = Some(entry);
+            slot.0 = Slot::Local(entry);
         }
         memory.check(host)?;
         memory.keep();
         Ok(Self { slots, count })
     }
 
+    pub fn shared<'h>(
+        &self,
+        host: &'h H,
+        id: BufferId,
+    ) -> Result<Option<Block<'h>>, Fault<H::Error>> {
+        match self.slot(id)? {
+            Slot::Local(_) => Ok(None),
+            Slot::Shared(grant) => Ok(Some(grant.resolve(host.shared_memory(grant.key()))?)),
+            Slot::Vacant => Err(Fault::InvalidState),
+        }
+    }
+
+    fn slot(&self, id: BufferId) -> Result<&Slot<H::BufferBytes>, Fault<H::Error>> {
+        let index = id.slot(self.count)?;
+        let slot = self.slots.read()?.get(index).ok_or(Fault::Capacity)?;
+        Ok(&slot.0)
+    }
+
+    fn slot_mut(&mut self, id: BufferId) -> Result<&mut Slot<H::BufferBytes>, Fault<H::Error>> {
+        let index = id.slot(self.count)?;
+        let slot = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
+        Ok(&mut slot.0)
+    }
+
     /// No mutable access to a published immutable block. Fresh buffers
     /// and snapshot data are initialized in isolation before publication.
     fn entry_mut(&mut self, id: BufferId) -> Result<&mut Entry<H::BufferBytes>, Fault<H::Error>> {
-        let index = id.slot(self.count)?;
-        let slots = self.slots.write()?;
-        let entry = slots
-            .get_mut(index)
-            .ok_or(Fault::Capacity)?
-            .0
-            .as_mut()
-            .ok_or(Fault::InvalidState)?;
+        let entry = match self.slot_mut(id)? {
+            Slot::Local(entry) => entry,
+            Slot::Shared(_) => return Err(Fault::Unsupported),
+            Slot::Vacant => return Err(Fault::InvalidState),
+        };
         if entry.shape.is_immutable() {
             return Err(Fault::InvalidState);
         }
@@ -432,12 +585,18 @@ impl<H: BufferHost> Prepared<'_, H> {
 }
 
 /// Initialize host storage using `Default`. Slots cannot be cloned.
-pub struct BufferSlot<B>(Option<Entry<B>>);
+pub struct BufferSlot<B>(Slot<B>);
 
 impl<B> Default for BufferSlot<B> {
     fn default() -> Self {
-        Self(None)
+        Self(Slot::Vacant)
     }
+}
+
+enum Slot<B> {
+    Vacant,
+    Local(Entry<B>),
+    Shared(Grant),
 }
 
 struct Entry<B> {
@@ -478,17 +637,14 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Entry<B> {
         let (vacant, previous) = slots.split_last_mut().ok_or(Fault::Capacity)?;
         if let Some(id) = detach {
             let index = id.slot(previous.len())?;
-            let old = previous
-                .get_mut(index)
-                .ok_or(Fault::Capacity)?
-                .0
-                .as_mut()
-                .ok_or(Fault::InvalidState)?;
+            let Slot::Local(old) = &mut previous.get_mut(index).ok_or(Fault::Capacity)?.0 else {
+                return Err(Fault::InvalidState);
+            };
             old.detach(budget, old_table_bytes)?;
         } else {
             budget.release(Resource::MemoryBytes, old_table_bytes)?;
         }
-        vacant.0 = Some(self);
+        vacant.0 = Slot::Local(self);
         Ok(())
     }
 

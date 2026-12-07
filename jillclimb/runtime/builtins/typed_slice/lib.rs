@@ -4,6 +4,7 @@
 use core::pin::pin;
 
 use jillclimb_bigint_store::BigIntHost;
+use jillclimb_buffer_span::{Overlap, Span};
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::BuiltinStep::{Error, Return};
 use jillclimb_call::CallStep::Complete;
@@ -15,7 +16,7 @@ use jillclimb_policy::{Fault, Resource};
 use jillclimb_primitive::Hint;
 use jillclimb_typed_species::Request;
 use jillclimb_value::{ObjectId, Value};
-use jillclimb_view_access::{Indexed, ORDER, Views};
+use jillclimb_view_access::Views;
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 
@@ -228,68 +229,21 @@ where
     }
     let from = views.indexed(copy.source)?;
     let to = views.indexed(target)?;
-    let host = views.host;
-    pin!(views.buffers.update(
-        host,
+    let source = Span::elements(
+        from.backing.id,
+        from.view,
+        from.backing.shape,
+        copy.first,
+        count,
+    )?;
+    let target = Span::elements(to.backing.id, to.view, to.backing.shape, 0, count)?;
+    pin!(target.copy_from(
+        views.host,
         views.budget,
-        to.backing.id,
-        |buffers, bytes, budget| {
-            let original = buffers.get(from.backing.id)?.1;
-            for i in 0..count {
-                budget.charge(host, Resource::Fuel, 1)?;
-                let index = copy.first.checked_add(i).ok_or(Fault::Overflow)?;
-                transfer(original, bytes, from, index, to, i)?;
-            }
-            Ok(())
-        }
+        views.buffers,
+        source,
+        Overlap::Forward
     ))
     .await?;
     Ok(done)
-}
-
-/// In a slice the custom result may alias the source. Read each element
-/// after the preceding write. Equal element kinds have aligned offsets, so
-/// a whole raw element gives the specified forward byte order even on overlap.
-fn transfer<E>(
-    original: &[u8],
-    bytes: &mut [u8],
-    from: Indexed,
-    index: usize,
-    to: Indexed,
-    dest: usize,
-) -> Result<(), Fault<E>> {
-    let source = from
-        .view
-        .index(from.backing.shape, index)
-        .ok_or(Fault::InvalidState)?;
-    let target = to
-        .view
-        .index(to.backing.shape, dest)
-        .ok_or(Fault::InvalidState)?;
-    let data = if from.backing.id == to.backing.id {
-        &*bytes
-    } else {
-        original
-    };
-    let raw = data.get(source).ok_or(Fault::Capacity)?;
-    let element = from.view.element();
-    let output = to.view.element();
-    if element == output {
-        // Preserve NaN payloads, including signalling encodings.
-        let mut storage = [0; 8];
-        let saved = storage.get_mut(..raw.len()).ok_or(Fault::InvalidState)?;
-        saved.copy_from_slice(raw);
-        let slot = bytes.get_mut(target).ok_or(Fault::Capacity)?;
-        if slot.len() != saved.len() {
-            return Err(Fault::InvalidState);
-        }
-        slot.copy_from_slice(saved);
-    } else {
-        let value = element.get(raw, ORDER).map_err(|_| Fault::InvalidState)?;
-        let slot = bytes.get_mut(target).ok_or(Fault::Capacity)?;
-        output
-            .set(slot, ORDER, value)
-            .map_err(|_| Fault::InvalidState)?;
-    }
-    Ok(())
 }
