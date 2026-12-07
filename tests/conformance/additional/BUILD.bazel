@@ -1,3 +1,4 @@
+load("//build:inventory.bzl", "rust_inventory")
 load("//build:upstream_files.bzl", "upstream_files_test")
 
 upstream_files_test(name = "upstream_files_test")
@@ -39,3 +40,5 @@ test_suite(
     tags = ["manual"],
     tests = ["//tests/conformance/additional/%s:%s_strict" % (name, name) for name in _PROFILES],
 )
+
+rust_inventory()

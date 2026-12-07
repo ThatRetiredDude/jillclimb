@@ -1,3 +1,5 @@
+load("//build:inventory.bzl", "rust_inventory")
+
 exports_files([
     "softfloat.BUILD.bazel",
     "testfloat.BUILD.bazel",
@@ -32,3 +34,5 @@ genrule(
     tags = ["manual"],
     tools = ["@berkeley_testfloat//:testfloat_gen"],
 )
+
+rust_inventory()
