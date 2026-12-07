@@ -113,6 +113,66 @@ fn strict() {
     );
 }
 
+/// An undefined yield still counts as a value. Strict mode rejects a
+/// later exhaustion and longest mode emits exactly one all-undefined row.
+#[test]
+fn undefined_yield_is_distinct_from_exhaustion() {
+    check(
+        r"
+        let log = '';
+        function input(name, live) {
+            return {
+                next() {
+                    log += name;
+                    if (!live) return {done:true, get value() { throw 1 }};
+                    live = false;
+                    return {get value() { log += 'v' }};
+                },
+                return() { log += name; throw 2 }
+            };
+        }
+        const a = Iterator.zip([input('a',true), input('b'), input('c')], {mode:'strict'});
+        let typed = false;
+        try { a.next() } catch (e) { typed = e instanceof TypeError }
+        if (!typed || !a.next().done || log !== 'avbca') throw 3;
+        log = '';
+        const b = Iterator.zipKeyed({x:input('x'), y:input('y',true), z:input('z')},
+                                    {mode:'longest'});
+        const row = b.next();
+        !row.done && Object.keys(row.value).join('') === 'xyz' &&
+            row.value.x === undefined && row.value.y === undefined && row.value.z === undefined &&
+            b.next().done && b.next().done && log === 'xyvzy';
+        ",
+    );
+}
+
+/// A strict end probe that throws in done closes only the remaining
+/// inputs. Neither a value getter nor a failing return can replace it.
+#[test]
+fn strict_end_probe_keeps_the_original_throw() {
+    check(
+        r"
+        const cause = {};
+        let log = '';
+        function input(name) {
+            return {
+                next() {
+                    return {
+                        get done() { log += name; if (name === 'c') throw cause; return true },
+                        get value() { throw 1 }
+                    };
+                },
+                get return() { log += name; throw 2 }
+            };
+        }
+        const h = Iterator.zip(['a','b','c','d','e'].map(input), {mode:'strict'});
+        let thrown;
+        try { h.next() } catch (e) { thrown = e }
+        thrown === cause && log === 'abced' && h.next().done;
+        ",
+    );
+}
+
 /// Longest mode consumes at most one padding value per iterator. A
 /// still-open padding iterator is closed even for zero inputs.
 #[test]
