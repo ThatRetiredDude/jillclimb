@@ -401,6 +401,67 @@ fn integer_ranges() {
     );
 }
 
+/// Unknown currency names retain their canonical code. A narrow symbol
+/// applies to exact scaled integers and special values as well.
+#[test]
+fn currency_fallback() {
+    expect_true(
+        r"
+        const N = Intl.NumberFormat;
+        const code = new N('en',{style:'currency',currency:'zzz',currencyDisplay:'name'});
+        const narrow = new N('en',{style:'currency',currency:'CAD',
+            currencyDisplay:'narrowSymbol',notation:'compact'});
+        const parts = narrow.formatToParts(2300000n);
+        code.resolvedOptions().currency === 'ZZZ' && code.format('2.5') === '2.50 ZZZ' &&
+            parts[0].type === 'currency' && parts[0].value === '$' &&
+            parts.map(p => p.value).join('') === '$2.3M' &&
+            narrow.format(Infinity) === '$∞' && narrow.format(NaN) === '$NaN';
+        ",
+    );
+}
+
+/// Identical infinite endpoints share one approximation while signed
+/// infinities remain distinct. Nonfinite unit counts select the other form.
+#[test]
+fn infinite_ranges() {
+    expect_true(
+        r"
+        const N = Intl.NumberFormat;
+        const n = new N('en-u-nu-arab',{notation:'compact'});
+        const equal = n.formatRangeToParts(Infinity, Infinity);
+        const signed = n.formatRangeToParts(-Infinity, Infinity);
+        const mixed = n.formatRangeToParts(Infinity, 8n);
+        const meters = new N('en',{style:'unit',unit:'meter',unitDisplay:'long'});
+        equal.map(p => p.type).join() === 'approximatelySign,infinity' &&
+            equal.map(p => p.value).join('') === '~∞' && equal.every(p => p.source === 'shared') &&
+            signed.filter(p => p.type === 'infinity').map(p => p.source).join() === 'startRange,endRange' &&
+            mixed.filter(p => p.source === 'startRange').map(p => p.type).join() === 'infinity' &&
+            mixed.filter(p => p.source === 'endRange').map(p => p.value).join('') === '٨' &&
+            mixed.map(p => p.value).join('') === n.formatRange(Infinity, 8n) &&
+            meters.format(-Infinity) === '-∞ meters' && meters.format(NaN) === 'NaN meters';
+        ",
+    );
+}
+
+/// Negative sign display uses the rounded value. The selected Arabic digit
+/// system also determines the directional marks on signs and exponents.
+#[test]
+fn localized_signs_after_rounding() {
+    expect_true(
+        r"
+        const N = Intl.NumberFormat;
+        const p = new N('en-u-nu-arabext', {style:'percent', signDisplay:'negative'});
+        const e = new N('en-u-nu-arab', {notation:'scientific'});
+        const exponent = e.formatToParts('0.01');
+        p.format('-0.0049') === '۰٪' && p.format(-0) === '۰٪' &&
+            p.format('-0.005') === '\u200e-\u200e۱٪' && p.format(-1n) === '\u200e-\u200e۱۰۰٪' &&
+            exponent.map(p => p.type).join() === 'integer,exponentSeparator,literal,exponentMinusSign,exponentInteger' &&
+            exponent.map(p => p.value).join('') === '١اس\u061c-٢' &&
+            e.format('0.01') === '١اس\u061c-٢';
+        ",
+    );
+}
+
 /// A shared currency affix includes its sign and spacing. Parts and text
 /// must agree and distinguish mixed signs, even with accounting parentheses.
 #[test]
