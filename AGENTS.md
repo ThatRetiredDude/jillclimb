@@ -253,6 +253,11 @@
   for top-level compilation and cache import. Persist execution charges across
   calls in the same realm. Release only live reservations. Cumulative work
   and the first terminal budget failure survive cleanup.
+- Use `Budget::spend` for synchronous work and `Budget::poll` for an
+  uncharged cancellation check. Both return a compact `Stop`. In scans
+  that cannot produce a host error, propagate `Stop` or `Fault<Infallible>`
+  and convert with `Stop::fault` or `Fault::widen` at the host boundary.
+  This keeps large host error payloads out of inner native stack frames.
 - Deny guest string compilation by default. Only the executing host may
   enable it with `Host::allow_string_compilation`. Guest `eval` and function
   constructors share the realm's cumulative source, parsing, compilation,

@@ -34,7 +34,7 @@ pub use module_graph::{
     ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, module_specifier,
 };
 pub use parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Tree};
-pub use policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
+pub use policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
 pub use programs::{ProgramHost, ProgramSlot};
 pub use snapshot::{
     Atom, Checkpoint, Reader as SnapshotReader, SnapshotError, Writer as SnapshotWriter,

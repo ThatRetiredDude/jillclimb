@@ -9,7 +9,7 @@ use std::str::ParseBoolError;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jillclimb::bytecode::BytecodeError;
-use jillclimb::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
+use jillclimb::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
 
 #[derive(Default)]
 struct CancelOnSecondPoll(AtomicUsize);
@@ -32,6 +32,7 @@ fn uncharged_poll() {
         let mut budget = Budget::new(&policy);
         assert_eq!(budget.poll(&host), Ok(()));
         let stop = budget.poll(&host).unwrap_err();
+        assert_eq!(stop, Stop::Cancelled);
         assert_eq!(stop.fault::<Infallible>(), Fault::Cancelled);
         assert_eq!(budget.poll(&host), Err(stop));
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
@@ -43,6 +44,7 @@ fn uncharged_poll() {
         let host = CancelOnSecondPoll::default();
         let mut budget = Budget::new(&policy);
         let stop = budget.spend(&host, Resource::Fuel, 1).unwrap_err();
+        assert_eq!(stop, Stop::Exhausted(Resource::Fuel));
         assert_eq!(stop.fault::<Infallible>(), Fault::Exhausted(Resource::Fuel));
         assert_eq!(budget.poll(&host), Err(stop));
         assert_eq!(host.0.load(Ordering::Relaxed), 1);
