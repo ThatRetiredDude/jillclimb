@@ -197,6 +197,22 @@
   that happens to throw the expected error earns no credit. Require every
   mode exactly once across a complete run and count modern specification
   conflicts as failures in the original inventory.
+- Keep supplemental profiles in `tests/conformance/additional` separate from
+  the six pinned suites. Before measuring, review each upstream family, its
+  license, overlap and exclusions. Pin the revision, file hashes and ordered
+  case IDs. Identify internal algorithm checks and freeze generated vectors,
+  seeds and offline reference builds separately.
+- Run upstream scripts only through the bounded public test host. Preserve
+  original assertions and require evidence they ran. Exercise negative
+  controls for missing operations, skipped assertions and wrong errors.
+  Treat upstream shell directives and tool sources as inert data.
+- Start new profiles with all failures expected. Update each baseline from
+  reviewed observations and reject stale, missing or duplicate IDs. Compare
+  the complete normal and strict reports at the same revision. Keep raw
+  per-case evidence, unexpected passes and failures, unsupported and
+  ambiguous outcomes, exhausted quotas, timeouts and infrastructure errors.
+  Report each profile's own denominator. Crashes and incomplete runs
+  invalidate the assessment.
 - Compare trusted probes with the pinned test-only engines. Use seeded
   simulations to reproduce inputs, host responses and scheduling. Minimize
   disagreements, consult the specification and add regression tests.
