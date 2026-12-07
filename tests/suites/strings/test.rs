@@ -96,6 +96,40 @@ fn trimming() {
     );
 }
 
+/// Refusal while trimming either edge returns the exact cause immediately.
+/// A retry scans both edges and preserves the lone surrogate between them.
+#[test]
+fn retry_interrupted_trim() {
+    #[derive(Debug, PartialEq)]
+    struct RefusedAt(usize);
+
+    let units = [0xfeff, 0xa0, 0xd800, 0x2009];
+    let text = Text::new(&units);
+    // Both scans stop at the surrogate, so they visit three and two units.
+    for refuse_at in 1..=5 {
+        let mut steps = 0;
+        let result = text.trim(Trim::Both, || {
+            steps += 1;
+            if steps == refuse_at {
+                return Err(RefusedAt(steps));
+            }
+            Ok(())
+        });
+        assert_eq!(result, Err(RefusedAt(refuse_at)));
+        assert_eq!(steps, refuse_at);
+    }
+    let mut steps = 0;
+    let range = text
+        .trim(Trim::Both, || {
+            steps += 1;
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    assert_eq!(steps, 5);
+    assert_eq!(range, 2..3);
+    assert_eq!(&units[range], &[0xd800]);
+}
+
 /// Expensive searches stop on the exact comparison that exceeds the
 /// budget, including comparisons within each long common prefix.
 #[test]

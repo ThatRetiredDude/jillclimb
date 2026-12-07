@@ -86,3 +86,47 @@ fn metered() {
     while scan.next(&input, &mut advance).unwrap().is_some() {}
     assert!(steps <= 2 * input.len());
 }
+
+/// Refusal at any step leaves the current piece and named lookups intact.
+/// Retrying on the same scanner consumes each piece exactly once.
+#[test]
+fn retry_interrupted_pieces() {
+    #[derive(Debug, PartialEq)]
+    struct RefusedAt(usize);
+
+    let input = "a$<foo>xy$&".encode_utf16().collect::<Vec<_>>();
+    let mut scan = Template::new(0, true);
+    for (expected, cost) in [
+        (Piece::Text(0..1), 1),
+        (Piece::Named(3..6), 5),
+        (Piece::Text(7..9), 2),
+        (Piece::Match, 1),
+    ] {
+        for refuse_at in 1..=cost {
+            let mut steps = 0;
+            let result = scan.next(&input, || {
+                steps += 1;
+                if steps == refuse_at {
+                    return Err(RefusedAt(steps));
+                }
+                Ok(())
+            });
+            assert_eq!(result, Err(RefusedAt(refuse_at)));
+            assert_eq!(steps, refuse_at);
+        }
+        let mut steps = 0;
+        let result = scan.next(&input, || {
+            steps += 1;
+            Ok::<_, Infallible>(())
+        });
+        assert_eq!(result, Ok(Some(expected)));
+        assert_eq!(steps, cost);
+    }
+    let mut steps = 0;
+    let result = scan.next(&input, || {
+        steps += 1;
+        Err(RefusedAt(steps))
+    });
+    assert_eq!(result, Ok(None));
+    assert_eq!(steps, 0);
+}
