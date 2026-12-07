@@ -125,3 +125,93 @@ fn continuation_layout() {
     assert!(align_of::<jillclimb_temporal_builtin::Resume>() <= align_of::<u64>());
     assert!(size_of::<jillclimb_temporal_builtin::Resume>() <= 160);
 }
+
+/// Epoch limits are inclusive. Invalid epochs precede zone validation,
+/// and a Date conversion rejects an unbranded receiver without coercion.
+#[test]
+fn epoch_boundaries() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        check(
+            &realm,
+            r"
+            const from = Temporal.Instant.fromEpochMilliseconds;
+            const convert = Date.prototype.toTemporalInstant;
+            const limit = 8640000000000000, ns = 8640000000000000000000n;
+            function rejects(kind, action) {
+                try { action(); } catch (e) { return e instanceof kind; }
+                return false;
+            }
+            const trap = { get [Symbol.toPrimitive]() { throw 42; } };
+            from(-limit).epochNanoseconds === -ns && from(limit).epochNanoseconds === ns &&
+            convert.call(new Date(-limit)).epochNanoseconds === -ns &&
+            convert.call(new Date(limit)).epochNanoseconds === ns &&
+            rejects(RangeError, () => from(limit + 1)) &&
+            rejects(RangeError, () => from(-limit - 1)) &&
+            rejects(RangeError, () => convert.call(new Date(NaN))) &&
+            rejects(TypeError, () => convert.call(0)) &&
+            rejects(TypeError, () => convert.call(trap)) &&
+            rejects(RangeError, () => new Temporal.ZonedDateTime(ns + 1n, trap)) &&
+            rejects(TypeError, () => new Temporal.ZonedDateTime(ns, trap))
+            ",
+        );
+    }
+}
+
+/// Both numeric conversion hooks run before the prototype lookup.
+/// An invalid calendar or date stops construction before that lookup.
+#[test]
+fn constructor_prototype_order() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(
+        &realm,
+        r"
+        let log = '';
+        const year = {
+            get valueOf() { log += 'v'; return () => { log += 'o'; return this; }; },
+            get toString() { log += 's'; return () => { log += 't'; return '2000.9'; }; }
+        };
+        const day = { valueOf() { log += 'd'; return 29; } };
+        const target = new Proxy(function () {}, {
+            get(t, key) { if (key !== 'prototype') throw key; log += 'p'; return null; }
+        });
+        function date(y,m,c) { return Reflect.construct(Temporal.PlainDate, [y,m,day,c], target); }
+        const leap = date(year,2);
+        const valid = log === 'vostdp' && leap.year === 2000 && leap.day === 29 &&
+                      Object.getPrototypeOf(leap) === Temporal.PlainDate.prototype;
+        log = '';
+        let badYear, badMonth, badCalendar, called;
+        try { date(4294967296,2); } catch(e) { badYear = e instanceof RangeError; }
+        try { date(2000,-1); } catch(e) { badMonth = e instanceof RangeError; }
+        try { date(2000,-1,null); } catch(e) { badCalendar = e instanceof TypeError; }
+        try { Temporal.PlainDate(year,2,day); } catch(e) { called = e instanceof TypeError; }
+        valid && badYear && badMonth && badCalendar && called && log === 'ddd'
+        ",
+    );
+}
+
+/// In a skipped local hour no offset can match. Applying an explicit
+/// offset and resolving wall time can select instants one hour apart.
+#[test]
+fn offset_during_gap() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(
+        &realm,
+        r"
+        const wall = '2024-03-10T02:30:00.012345678-05:00[America/New_York]';
+        const from = Temporal.ZonedDateTime.from;
+        let rejected;
+        try { from(wall, { disambiguation: 'later' }); }
+        catch(e) { rejected = e instanceof RangeError; }
+        const earlier = from(wall, { offset: 'ignore', disambiguation: 'earlier' });
+        const later = from(wall, { offset: 'use', disambiguation: 'reject' });
+        const fixed = earlier.withTimeZone('-05:00');
+        rejected && earlier.hour === 1 && later.hour === 3 && later.hoursInDay === 23 &&
+        later.epochNanoseconds - earlier.epochNanoseconds === 3600000000000n &&
+        later.offsetNanoseconds - earlier.offsetNanoseconds === 3600000000000 &&
+        later.nanosecond === 678 && fixed.hoursInDay === 24 &&
+        fixed.getTimeZoneTransition('previous') === null &&
+        fixed.toPlainTime().toString({ smallestUnit: 'millisecond' }) === '01:30:00.012'
+        ",
+    );
+}
