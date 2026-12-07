@@ -6,6 +6,8 @@
 use std::cmp::Ordering;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::mpsc::SendError;
+use std::thread;
 
 use jillclimb::{Budget, Ducet, Fault, Host, Limit, Policy, Resource};
 
@@ -23,13 +25,26 @@ impl Host for TestHost {
     }
 }
 
-fn compare(
+struct WideHost;
+
+impl Host for WideHost {
+    type Error = SendError<[u8; 1024]>;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+fn compare<H>(
     order: Ducet,
-    host: &TestHost,
+    host: &H,
     budget: &mut Budget,
     left: &[u16],
     right: &[u16],
-) -> Result<Ordering, Fault<Infallible>> {
+) -> Result<Ordering, Fault<H::Error>>
+where
+    H: Host,
+{
     let size = Ducet::capacity(host, budget, left, right)?;
     order.compare(host, budget, left, right, &mut vec![0; size])
 }
@@ -177,4 +192,35 @@ fn interruptions() {
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
         }
     }
+}
+
+/// A wide host error must not inflate each inner comparison frame.
+/// Normal completion and a late interruption use the same bounded stack.
+#[test]
+fn wide_errors_on_a_bounded_stack() {
+    thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let left = [0x438, 0x327, 0x306, 0x4e00, 0x2d, 0x301].repeat(256);
+            let right = [0x439, 0x327, 0x4e00, 0x2d, 0x301].repeat(256);
+            let mut policy = Policy::default();
+            let mut budget = Budget::new(&policy);
+            assert_eq!(
+                compare(Ducet::Shifted, &WideHost, &mut budget, &left, &right),
+                Ok(Ordering::Equal)
+            );
+            policy.set(
+                Resource::Fuel,
+                Limit::Finite(budget.used(Resource::Fuel) - 1),
+            );
+            let mut budget = Budget::new(&policy);
+            assert_eq!(
+                compare(Ducet::Shifted, &WideHost, &mut budget, &left, &right),
+                Err(Fault::Exhausted(Resource::Fuel))
+            );
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

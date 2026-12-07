@@ -7,7 +7,7 @@ use core::cmp::Ordering;
 
 use collator_style::{CaseFirst, Order, Sensitivity, Settings, Tailoring, Usage};
 use normalize::{Form, combining_class};
-use policy::{Budget, Fault, Host, Resource};
+use policy::{Budget, Fault, Host, Resource, Stop};
 use utf16::CodePoint;
 use wide_primary::{HAN, Wide};
 
@@ -41,9 +41,14 @@ impl Ducet {
     where
         H: Host,
     {
-        let size = capacity(left, right, || budget.charge(host, Resource::Fuel, 1))?;
-        budget.check(host)?;
-        budget.growth::<u16, _>(0, size, usize::MAX)
+        capacity(left, right, || {
+            budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
+        })
+        .and_then(|size| {
+            budget.poll(host).map_err(Stop::fault)?;
+            budget.growth::<u16, _>(0, size, usize::MAX)
+        })
+        .map_err(Fault::widen)
     }
 
     /// Compare UTF-16 strings, including lone surrogates. Supply private
@@ -62,11 +67,17 @@ impl Ducet {
         H: Host,
     {
         let mut guard = budget.reserve(host, Resource::MemoryBytes, size_of_val(scratch))?;
-        let order = Profile::Ducet(self).compare(left, right, scratch, || {
-            guard.charge(host, Resource::Fuel, 1)
-        })?;
-        guard.check(host)?;
-        Ok(order)
+        // A synchronous scan cannot produce a host error. Widen once,
+        // after all per-unit and final cancellation checks have returned.
+        Profile::Ducet(self)
+            .compare(left, right, scratch, || {
+                guard.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
+            })
+            .and_then(|order| {
+                guard.poll(host).map_err(Stop::fault)?;
+                Ok(order)
+            })
+            .map_err(Fault::widen)
     }
 }
 

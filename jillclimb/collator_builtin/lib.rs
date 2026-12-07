@@ -15,7 +15,7 @@ use intl_option::Kind;
 use intl_record::{Data, Size};
 use intrinsic::{Builtin, CollatorMethod, Intrinsic, StringMethod};
 use language_tag::{Keyword, LanguageTag, is_well_formed_type};
-use policy::{Budget, Fault, Resource};
+use policy::{Budget, Fault, Resource, Stop};
 use utf16::Writer;
 use value::{ObjectId, StringId, Value};
 
@@ -372,8 +372,13 @@ impl<H: HeapHost> Context<'_, H> {
         let size = collation::capacity(
             left.units(self.heap.strings()?)?,
             right.units(self.heap.strings()?)?,
-            || self.budget.charge(self.host, Resource::Fuel, 1),
-        )?;
+            || {
+                self.budget
+                    .spend(self.host, Resource::Fuel, 1)
+                    .map_err(Stop::fault)
+            },
+        )
+        .map_err(Fault::widen)?;
         if size == 0 {
             return Ok(Value::Number(0.0));
         }
@@ -392,8 +397,13 @@ impl<H: HeapHost> Context<'_, H> {
             left.units(self.heap.strings()?)?,
             right.units(self.heap.strings()?)?,
             output,
-            || guard.charge(self.host, Resource::Fuel, 1),
-        )?;
+            || {
+                guard
+                    .spend(self.host, Resource::Fuel, 1)
+                    .map_err(Stop::fault)
+            },
+        )
+        .map_err(Fault::widen)?;
         drop(scratch);
         guard.check(self.host)?;
         Ok(Value::Number(match order {
