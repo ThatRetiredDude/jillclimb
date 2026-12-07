@@ -273,3 +273,18 @@ fn collection_capabilities() {
         }
     }
 }
+
+/// A captured iterator method and bound target remain aliases across restore.
+/// Changing the source property never grants the lost host authority.
+#[test]
+fn rebind_wrapped_iterator() {
+    check_rebinding(
+        "const use = record.bind(null);
+         const i = {next() {try {return {value:use(3)}} catch(e) {return {value:99}}}};
+         const wrapped = Iterator.from(i);
+         i.next = 0;
+         Promise.resolve().then(()=>wrapped.next().value).then(use);
+         record;",
+        0,
+    );
+}
