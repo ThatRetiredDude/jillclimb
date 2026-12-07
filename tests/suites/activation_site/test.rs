@@ -3,7 +3,7 @@
 #![cfg(test)]
 
 use jillclimb_activation_site::{Site, SyncResume, YieldSource, site};
-use jillclimb_bytecode::{FunctionId, Instruction, Target};
+use jillclimb_bytecode::{FunctionId, Instruction, Register, Target};
 use jillclimb_cursor::{Cursor, Receiver};
 use jillclimb_heap::{GeneratorState, Heap, ObjectKind};
 use jillclimb_host::{Local, run};
@@ -11,21 +11,39 @@ use jillclimb_interpreter::{CompileOptions, compile};
 use jillclimb_policy::{Budget, Fault, Policy};
 use jillclimb_programs::{CodeId, Programs};
 
+#[derive(Default)]
+struct Destinations {
+    first: Option<Register>,
+    varied: bool,
+}
+
+impl Destinations {
+    fn record(&mut self, dst: Register) {
+        self.varied |= *self.first.get_or_insert(dst) != dst;
+    }
+}
+
 /// Each suspension binds to one retained function and one window size.
 /// An identical code image at a different index cannot redirect the callee.
 /// Only an async generator can await a return request at a yield.
 #[test]
 fn retained_sites() {
-    let policy = Policy::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        check_sites(&policy);
+    }
+}
+
+fn check_sites(policy: &Policy) {
     let code = run(compile(
         &Local,
-        "function* s(x){yield 1; yield* x}
-        async function f(x){await x} async function* g(x){yield 0; await x; yield 2}",
+        "function* s(x){yield 1; yield* x; x + (yield 2)}
+        async function f(x){await x}
+        async function* g(x){yield 0; x + (await x); x + (yield 2)}",
         CompileOptions::default(),
-        &policy,
+        policy,
     ))
     .unwrap();
-    let mut budget = Budget::new(&policy);
+    let mut budget = Budget::new(policy);
     let mut programs = Programs::new();
     let id = run(programs.retain(&Local, &mut budget, &code)).unwrap();
     let other = run(programs.retain(&Local, &mut budget, &code)).unwrap();
@@ -35,6 +53,8 @@ fn retained_sites() {
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
         .unwrap();
     let mut observed = [false; 7];
+    let mut body = Destinations::default();
+    let mut returns = Destinations::default();
     for i in 0..3 {
         let callee = heap
             .create_object(
@@ -75,11 +95,16 @@ fn retained_sites() {
             }
             let kind = seen.unwrap();
             observed[category(kind)] = true;
-            check_await(
+            let returning = check_await(
                 kind,
                 instruction,
                 info.kind.is_async() && info.kind.is_generator(),
             );
+            match returning {
+                Some((dst, None)) => body.record(dst),
+                Some((dst, Some(_))) => returns.record(dst),
+                None => {}
+            }
             let start = kind.sync_resume(GeneratorState::SuspendedStart);
             let yielded = kind.sync_resume(GeneratorState::SuspendedYield);
             assert_eq!(kind.sync_resume(GeneratorState::Executing), None);
@@ -99,56 +124,31 @@ fn retained_sites() {
                     _ => panic!("unexpected synchronous site"),
                 }
             }
-            for invalid in [
-                Cursor {
-                    callee: None,
-                    ..cursor
-                },
-                Cursor {
-                    callee: Some(object),
-                    ..cursor
-                },
-                Cursor {
-                    construct: Some(Receiver::Base(object)),
-                    ..cursor
-                },
-                Cursor {
-                    code: None,
-                    ..cursor
-                },
-                Cursor {
-                    code: Some(CodeId(u32::MAX)),
-                    ..cursor
-                },
-                Cursor {
-                    function: None,
-                    ..cursor
-                },
-                Cursor {
-                    function: Some(FunctionId(u32::MAX)),
-                    ..cursor
-                },
-                Cursor {
-                    code: Some(other),
-                    ..cursor
-                },
-                Cursor {
-                    pc: bounds.end,
-                    ..cursor
-                },
-                Cursor {
-                    pc: Target(0),
-                    ..cursor
-                },
-                Cursor {
-                    function: Some(FunctionId((i + 1) % 3)),
-                    ..cursor
-                },
-            ] {
+            let reject = |invalid| {
                 assert!(matches!(
                     site(&heap, &programs, invalid, registers),
                     Err(Fault::InvalidState)
                 ));
+            };
+            for callee in [None, Some(object)] {
+                reject(Cursor { callee, ..cursor });
+            }
+            reject(Cursor {
+                construct: Some(Receiver::Base(object)),
+                ..cursor
+            });
+            for code in [None, Some(CodeId(u32::MAX)), Some(other)] {
+                reject(Cursor { code, ..cursor });
+            }
+            for function in [
+                None,
+                Some(FunctionId(u32::MAX)),
+                Some(FunctionId((i + 1) % 3)),
+            ] {
+                reject(Cursor { function, ..cursor });
+            }
+            for pc in [bounds.end, Target(0)] {
+                reject(Cursor { pc, ..cursor });
             }
             assert!(matches!(
                 site(&heap, &programs, cursor, registers + 1),
@@ -157,9 +157,16 @@ fn retained_sites() {
         }
     }
     assert_eq!(observed, [true; 7]);
+    // A live left operand keeps a constant destination from passing either check.
+    assert!(body.varied);
+    assert!(returns.varied);
 }
 
-fn check_await(kind: Site, instruction: Instruction, async_generator: bool) {
+fn check_await(
+    kind: Site,
+    instruction: Instruction,
+    async_generator: bool,
+) -> Option<(Register, Option<Target>)> {
     let waiting = kind.generator_await(false);
     let returning = kind.generator_await(true);
     match instruction {
@@ -173,6 +180,7 @@ fn check_await(kind: Site, instruction: Instruction, async_generator: bool) {
         }
         _ => assert_eq!((waiting, returning), (None, None)),
     }
+    returning
 }
 
 const fn category(kind: Site) -> usize {
