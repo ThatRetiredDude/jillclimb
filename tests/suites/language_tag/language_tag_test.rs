@@ -130,7 +130,12 @@ fn malformed() {
 /// confusing a terminal budget error with a malformed tag.
 #[test]
 fn limits_and_retry() {
-    let text = units("en-aaaaa-bbbbb-ccccc-t-de-aaaaa-ddddd-u-nu-latn-x-aa-bb");
+    check_debits("en-aaaaa-bbbbb-ccccc-t-de-aaaaa-ddddd-u-nu-latn-x-aa-bb");
+    check_debits("en-a-abc-def");
+}
+
+fn check_debits(input: &str) {
+    let text = units(input);
     let mut cost = 0;
     let tag = LanguageTag::parse(&text, || {
         cost += 1;

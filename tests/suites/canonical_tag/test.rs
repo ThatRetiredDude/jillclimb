@@ -382,6 +382,75 @@ fn keyword_overrides() {
     assert_eq!(update("en", &options), "en-u-ca-islamic-civil-kn-nu-latn");
 }
 
+/// A stop at any debit must leave both retained options intact. Retrying
+/// at the exact cost changes only the requested component.
+#[test]
+fn interrupted_option_replacements() {
+    #[derive(Debug, Eq, PartialEq)]
+    struct Stop(usize);
+
+    enum Change<'a> {
+        Variants(&'a [u16]),
+        Calendar(&'a [u16]),
+    }
+
+    impl<'a> Change<'a> {
+        fn try_set(&self, options: &mut Overrides<'a>, allowed: usize) -> Result<usize, Stop> {
+            let mut used = 0;
+            let step = || {
+                if used == allowed {
+                    return Err(Stop(used));
+                }
+                used += 1;
+                Ok(())
+            };
+            let valid = match self {
+                Self::Variants(text) => options.language(LanguageField::Variants, text, step),
+                Self::Calendar(text) => options.keyword(Keyword::Calendar, text, step),
+            }?;
+            assert!(valid);
+            Ok(used)
+        }
+    }
+
+    let original_variants = b"1901".map(u16::from);
+    let original_calendar = b"gregory".map(u16::from);
+    let variants = b"fonipa-1996".map(u16::from);
+    let calendar = b"islamic-civil".map(u16::from);
+    let mut options = Overrides::default();
+    assert_eq!(
+        options.language(LanguageField::Variants, &original_variants, STEP),
+        Ok(true)
+    );
+    assert_eq!(
+        options.keyword(Keyword::Calendar, &original_calendar, STEP),
+        Ok(true)
+    );
+    let source = "de-u-nu-latn";
+    let mut expected = "de-1901-u-ca-gregory-nu-latn";
+    assert_eq!(update(source, &options), expected);
+    for (edit, after) in [
+        (
+            Change::Variants(&variants),
+            "de-1996-fonipa-u-ca-gregory-nu-latn",
+        ),
+        (
+            Change::Calendar(&calendar),
+            "de-1996-fonipa-u-ca-islamic-civil-nu-latn",
+        ),
+    ] {
+        let cost = edit.try_set(&mut Overrides::default(), usize::MAX).unwrap();
+        assert!(cost > 1);
+        for allowed in 0..cost {
+            assert_eq!(edit.try_set(&mut options, allowed), Err(Stop(allowed)));
+            assert_eq!(update(source, &options), expected);
+        }
+        assert_eq!(edit.try_set(&mut options, cost), Ok(cost));
+        assert_eq!(update(source, &options), after);
+        expected = after;
+    }
+}
+
 /// Region overrides, subdivisions, numeric territory aliases and
 /// likely subtags are considered in the ECMA-402 preference order.
 #[test]
