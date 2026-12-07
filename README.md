@@ -17,7 +17,10 @@ bazel build //jillclimb
 bazel test --nocache_test_results \
   //tests/suites/host:example //tests/suites/host:functions \
   //tests/suites/cache:cache_test //tests/suites/extension/integration:extension_api_test \
-  //tests/suites/snapshot_examples:round_trip //tests/suites/snapshot_examples:rebind
+  //tests/suites/bytecode:bytecode_test //tests/suites/threads:threads_test \
+  //tests/suites/shared_store:shared_store_test //tests/suites/shared_effect:shared_effect_test \
+  //tests/suites/snapshot_examples:round_trip //tests/suites/snapshot_examples:rebind \
+  //tests/suites/snapshot_history/realms:realm_history_test
 ```
 
 ## Compile once, run in separate realms
@@ -52,15 +55,22 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
 - **Storage and isolation.** Implement `ParseHost` and `LowerHost` for
   compilation and [`Runtime`](jillclimb/runtime/vm/lib.rs) for execution. Provide
   fallible, purpose-specific buffers with stable, exclusive views of exactly
-  the requested length. Keep program storage immutable. The lock gives one
-  operation exclusive use of realm state even while suspended. Re-entry
-  returns `Busy`. Keep guest handles in their originating realm.
+  the requested length. Keep program storage immutable. Interpreter and host
+  futures are `Send`. An executor can [poll a suspended operation on another
+  thread](tests/suites/threads/test.rs). The operation retains exclusive use
+  of the realm. Re-entry returns `Busy`. Keep guest handles in their
+  originating realm.
 - **Authority and scheduling.** Clock, randomness and guest string compilation
   require host opt-in. Grant only the [extensions](tests/suites/extension/integration/test.rs)
   the guest may use. Authorize module access through the loader supplied to
   `Realm::execute_module`. Drive [promise jobs](tests/suites/host/functions.rs)
   with `Realm::run_next_job`. Signal cancellation through `Host::cancelled`
   and wake pending operations. Interruption can retire the realm.
+- **Sharing.** Agents are isolated by default. [Bind a shared buffer](tests/suites/shared_store/test.rs)
+  with `Realm::bind_shared` or [authorize attachment during a host call](tests/suites/shared_effect/test.rs).
+  Attachment replaces the local bytes and preserves aliases. Never redirect a
+  granted key to another block. Cancellation cannot undo a committed atomic
+  write. Cross-agent waits and snapshots of bound blocks are still unsupported.
 - **Budgets.** Start with `Policy::default()` for untrusted inputs. Set each
   [resource](jillclimb/runtime/policy/lib.rs) to `Limit::Finite(n)` or
   `Limit::Unlimited`. Zero permits no usage. Guest code cannot catch
@@ -70,17 +80,24 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   trusted code, which can then run forever or exhaust process resources.
   Verification, cancellation and capability checks still apply.
 - **Caches.** [Export and import](tests/suites/cache/cache_test.rs) use typed
-  records. Import checks source, options, script or module goal, version and
-  bytecode structure under the caller's limits. Authenticate cache entries.
+  records. Import accepts the current bytecode version and checks source,
+  options, script or module goal and bytecode structure under the caller's
+  limits. Authenticate cache entries.
   Verification cannot prove that the instructions implement the source.
+  For [hand-built bytecode](tests/suites/bytecode/bytecode_test.rs), resolve
+  forward patches within the issuing `Builder::writer` callback. Finishing
+  the builder still verifies the entire image.
 - **Snapshots.** [Snapshot between evaluations](tests/suites/snapshot_examples/round_trip.rs)
   using a [host-selected encoding](tests/suites/snapshot_examples/lib.rs).
-  Some suspended guest states still return `Fault::Unsupported`. Discard
+  Exporting a live module namespace returns `Fault::Unsupported`. Discard
   partial output. Keep the checkpoint separate from the guest stream.
   Authenticate the pair outside Jillclimb and prevent rollback. Restore
   into a fresh realm under the tighter of saved and current limits. Host
   functions start unbound. [Rebind by trusted identity](tests/suites/snapshot_examples/rebind.rs)
   with `Realm::bind_function` only if every alias may use the service.
+  [Historical upgrades](tests/suites/snapshot_history/realms/test.rs) also
+  require authenticated writer identity and storage widths. Earlier realm
+  schemas currently require an empty heap.
 
 ## Limits
 
@@ -88,8 +105,9 @@ Bound host allocation overhead, encoded input and codec work separately.
 Use the Bazel toolchain to enforce the core-only boundary and
 `-Funsafe_code`. Standalone Rust compilation does not inherit these checks.
 Measure native stack use with your actual host, executor, compiler and
-target. The 8 KiB lint estimates individual frames. It cannot bound an
-entire call chain or account for every host type.
+target, including polling, cancellation and drop. Inline host errors can
+push individual interpreter frames above the 8 KiB lint threshold. The
+lint cannot bound an entire call chain.
 
 Module loading, async state and locale coverage have gaps. A successful
 default conformance run allows [known failures](tests/conformance/known_failures.bzl)
