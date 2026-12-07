@@ -7,7 +7,7 @@ use std::error::Error;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Barrier, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
@@ -17,6 +17,7 @@ use jillclimb_interpreter::{
     ExtensionId, Fault, Host, HostBinding, HostCall, HostResult, Policy, Program, Realm,
     SharedArgument, SharedError, SharedId, SharedMemory, Value, compile,
 };
+use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
     (BufferBytes, buffer_bytes, $element:ty) => {
@@ -347,5 +348,104 @@ fn reject_invalid_initial_storage() {
             matches!(SharedMemory::from_bytes(&mut words, &data[..n], maximum), Err(e) if e==reason)
         );
         assert_eq!(words[0].load(SeqCst), 73);
+    }
+}
+
+/// A captured join callback needs a new grant after restore. Concurrent
+/// grants must preserve the atomic order and the identity of each store,
+/// even when independent hosts use identical registry keys.
+#[test]
+fn restored_join_races_the_original() {
+    let setup = script(
+        "var block = new SharedArrayBuffer(8), cells = new Int32Array(block);
+         cells[0] = 73; var xor = false;
+         var join = (f => () => f(null, block))(joinBlock);
+         joinBlock",
+    );
+    let step = script(
+        "try {
+            if (join() !== block) throw 1;
+            xor ? Atomics.xor(cells, 0, 3) : Atomics.add(cells, 0, 7);
+         } catch (e) { -1; }",
+    );
+    let inspect = script("cells[0]");
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            for shared in [false, true] {
+                let mut left = [AtomicU64::new(u64::MAX)];
+                let mut right = [AtomicU64::new(u64::MAX)];
+                let sender = Services::new(&mut left);
+                let isolated = Services::new(&mut right);
+                let receiver = if shared { &sender } else { &isolated };
+                for service in [&sender, &isolated] {
+                    check(
+                        &service.realm(&policy),
+                        "var fresh = new SharedArrayBuffer(8); offer(null, fresh) === fresh",
+                    );
+                }
+                let original = sender.realm(&policy);
+                let Value::Object(callback) = run(pin!(original.execute(&setup))).unwrap() else {
+                    panic!("expected a callable")
+                };
+                let mut image = Output::new(encoding);
+                let checkpoint = original.snapshot(&mut image).unwrap();
+                let restore = || {
+                    run(Realm::restore(
+                        receiver,
+                        &policy,
+                        &checkpoint,
+                        &mut image.input(),
+                    ))
+                    .unwrap()
+                };
+                let denied = restore();
+                assert!(matches!(
+                    run(pin!(denied.execute(&step))),
+                    Err(ExecutionError::Fault(Fault::MissingCapability(
+                        Capability::Extension
+                    )))
+                ));
+
+                let restored = restore();
+                restored.bind_function(callback, Some(JOIN)).unwrap();
+                check(&restored, "xor = true; cells[0] === 73");
+                let pair = {
+                    let mut a = pin!(original.execute(&step));
+                    let mut b = pin!(restored.execute(&step));
+                    let mut cx = Context::from_waker(Waker::noop());
+                    sender.pause.store(true, SeqCst);
+                    assert!(a.as_mut().poll(&mut cx).is_pending());
+                    receiver.pause.store(true, SeqCst);
+                    assert!(b.as_mut().poll(&mut cx).is_pending());
+                    let ready = &Barrier::new(2);
+                    thread::scope(|scope| {
+                        let one = scope.spawn(move || {
+                            ready.wait();
+                            run(a).unwrap()
+                        });
+                        ready.wait();
+                        let two = run(b).unwrap();
+                        [one.join().unwrap(), two]
+                    })
+                };
+                let expected = if shared {
+                    if pair == [Value::Number(0.0), Value::Number(7.0)] {
+                        [4.0, 4.0]
+                    } else {
+                        assert_eq!(pair, [Value::Number(3.0), Value::Number(0.0)]);
+                        [10.0, 10.0]
+                    }
+                } else {
+                    assert_eq!(pair, [Value::Number(0.0); 2]);
+                    [7.0, 3.0]
+                };
+                for (realm, value) in [&original, &restored].into_iter().zip(expected) {
+                    assert_eq!(
+                        run(pin!(realm.execute(&inspect))).unwrap(),
+                        Value::Number(value)
+                    );
+                }
+            }
+        }
     }
 }
