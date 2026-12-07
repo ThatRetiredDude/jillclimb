@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 use std::convert::Infallible;
+use std::error::Error as StdError;
+use std::io;
 
 use normalize::{Error, Form};
 
@@ -148,6 +150,27 @@ fn interruption() {
         assert_eq!(Form::Nfkc.write(&input, &mut output, step), expected);
     }
     assert_eq!(output, run(Form::Nfkc, &input));
+}
+
+/// Failed work debits keep their typed source private in diagnostics.
+/// Storage and representation errors remain distinct local failures.
+#[test]
+fn error_diagnostics() {
+    let error = Form::Nfd
+        .length(&[0xe9], || Err(io::Error::other("private")))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "normalization interrupted");
+    assert!(error.source().unwrap().is::<io::Error>());
+
+    let short = Form::Nfd
+        .write(&[0xe9], &mut [0], || Ok::<_, Infallible>(()))
+        .unwrap_err();
+    assert_eq!(short, Error::Capacity);
+    assert!(short.to_string().contains("buffer"));
+    assert!(short.source().is_none());
+    let overflow = Error::<Infallible>::Overflow;
+    assert!(overflow.to_string().contains("representation"));
+    assert!(overflow.source().is_none());
 }
 
 /// A descending run costs linear work for a fixed number of distinct classes.

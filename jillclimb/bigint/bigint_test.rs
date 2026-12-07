@@ -3,6 +3,8 @@
 
 use std::cmp::Ordering;
 use std::convert::Infallible;
+use std::error::Error as StdError;
+use std::io;
 
 use bigint::{Arithmetic, BigInt, Error, Power};
 
@@ -192,6 +194,31 @@ fn interruption() {
             assert_eq!(result.negative(), expected.negative());
             assert_eq!(result.limbs(), expected.limbs());
         }
+    }
+}
+
+/// Work failures retain their cause without displaying its payload.
+/// Local arithmetic failures have distinct diagnostics and no source.
+#[test]
+fn error_diagnostics() {
+    let n = BigInt::new(false, &[3]).unwrap();
+    let error = n
+        .compare(n, &mut || Err(io::Error::other("private")))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "BigInt operation interrupted");
+    assert!(error.source().unwrap().is::<io::Error>());
+
+    for (error, detail) in [
+        (Error::<Infallible>::Capacity, "storage"),
+        (Error::SizeOverflow, "representation"),
+        (Error::ZeroDivisor, "division by zero"),
+        (Error::NegativeExponent, "exponent"),
+        (Error::InvalidRadix, "radix"),
+        (Error::InvalidSyntax, "syntax"),
+        (Error::NonIntegral, "non-integral"),
+    ] {
+        assert!(error.to_string().contains(detail));
+        assert!(error.source().is_none());
     }
 }
 

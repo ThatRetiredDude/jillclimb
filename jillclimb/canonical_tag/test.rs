@@ -2,6 +2,8 @@
 #![cfg(test)]
 
 use std::convert::Infallible;
+use std::error::Error as StdError;
+use std::io;
 
 use canonical_tag::{Error, Likely, Overrides, canonicalize, is_canonical};
 use language_tag::{Keyword, LanguageField, LanguageTag};
@@ -170,6 +172,25 @@ fn interruptions() {
             Err(Error::Capacity)
         );
     }
+}
+
+/// Locale work failures do not display an embedder's payload. Only
+/// an interrupted operation carries a typed source.
+#[test]
+fn error_diagnostics() {
+    let units = [u16::from(b'i'), u16::from(b'w')];
+    let tag = parse(&units);
+    let error = canonicalize(tag, None, || Err(io::Error::other("private"))).unwrap_err();
+    assert_eq!(error.to_string(), "locale processing interrupted");
+    assert!(error.source().unwrap().is::<io::Error>());
+
+    let short = canonicalize(tag, Some(&mut [0]), STEP).unwrap_err();
+    assert_eq!(short, Error::Capacity);
+    assert!(short.to_string().contains("buffer"));
+    assert!(short.source().is_none());
+    let overflow = Error::<Infallible>::Overflow;
+    assert!(overflow.to_string().contains("representation"));
+    assert!(overflow.source().is_none());
 }
 
 /// Long field comparisons remain metered independently of the finite

@@ -225,12 +225,12 @@ pub enum Error<E> {
     Step(E),
 }
 
-impl<E: fmt::Display> fmt::Display for Error<E> {
+impl<E> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Overflow => f.write_str("locale identifier representation overflow"),
             Self::Capacity => f.write_str("locale identifier buffer is too small"),
-            Self::Step(error) => write!(f, "locale processing interrupted: {error}"),
+            Self::Step(_) => f.write_str("locale processing interrupted"),
         }
     }
 }

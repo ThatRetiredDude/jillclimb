@@ -611,13 +611,13 @@ pub enum Error<E> {
     InvalidState,
 }
 
-impl<E: fmt::Display> fmt::Display for Error<E> {
+impl<E> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Syntax => f.write_str("invalid regular expression"),
             Self::Capacity => f.write_str("insufficient regular expression storage"),
             Self::Overflow => f.write_str("regular expression representation overflow"),
-            Self::Work(error) => fmt::Display::fmt(error, f),
+            Self::Work(_) => f.write_str("regular expression processing interrupted"),
             Self::Unsupported => f.write_str("unsupported regular expression operation"),
             Self::InvalidState => f.write_str("invalid regular expression state"),
         }
@@ -626,10 +626,13 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 
 impl<E: error::Error + 'static> error::Error for Error<E> {
     fn source(&self) -> Option<&(dyn error::Error + 'static)> {
-        if let Self::Work(error) = self {
-            Some(error)
-        } else {
-            None
+        match self {
+            Self::Work(error) => Some(error),
+            Self::Syntax
+            | Self::Capacity
+            | Self::Overflow
+            | Self::Unsupported
+            | Self::InvalidState => None,
         }
     }
 }

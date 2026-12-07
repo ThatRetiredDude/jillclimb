@@ -336,10 +336,10 @@ pub enum Error<E = Infallible> {
     NonIntegral,
 }
 
-impl<E: fmt::Display> fmt::Display for Error<E> {
+impl<E> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Interrupted(error) => write!(f, "BigInt operation interrupted: {error}"),
+            Self::Interrupted(_) => f.write_str("BigInt operation interrupted"),
             Self::Capacity => f.write_str("insufficient BigInt storage"),
             Self::SizeOverflow => f.write_str("BigInt size exceeds the representation"),
             Self::ZeroDivisor => f.write_str("BigInt division by zero"),
@@ -353,10 +353,15 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 
 impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        if let Self::Interrupted(error) = self {
-            Some(error)
-        } else {
-            None
+        match self {
+            Self::Interrupted(error) => Some(error),
+            Self::Capacity
+            | Self::SizeOverflow
+            | Self::ZeroDivisor
+            | Self::NegativeExponent
+            | Self::InvalidRadix
+            | Self::InvalidSyntax
+            | Self::NonIntegral => None,
         }
     }
 }

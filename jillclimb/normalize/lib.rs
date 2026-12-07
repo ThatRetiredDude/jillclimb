@@ -161,12 +161,12 @@ pub enum Error<E> {
     Step(E),
 }
 
-impl<E: fmt::Display> fmt::Display for Error<E> {
+impl<E> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Overflow => f.write_str("normalization exceeded representation bounds"),
             Self::Capacity => f.write_str("normalization buffer is too small"),
-            Self::Step(error) => write!(f, "normalization interrupted: {error}"),
+            Self::Step(_) => f.write_str("normalization interrupted"),
         }
     }
 }

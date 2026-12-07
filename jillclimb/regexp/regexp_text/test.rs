@@ -127,7 +127,7 @@ fn metering() {
 }
 
 /// Saturation cannot hide descending decimal bounds. Refusal during the
-/// second pass preserves both the typed work error and the original cursor.
+/// second pass preserves the cursor and typed cause without displaying it.
 #[test]
 fn saturated_bounds_preserve_order_and_work_errors() {
     let lower = "18446744073709551617";
@@ -160,7 +160,7 @@ fn saturated_bounds_preserve_order_and_work_errors() {
         let failure = cursor
             .quantifier(&mut || {
                 if work == stop {
-                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "private"));
                 }
                 work += 1;
                 Ok(())
@@ -172,7 +172,11 @@ fn saturated_bounds_preserve_order_and_work_errors() {
             cause.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::Interrupted
         );
-        assert_eq!(failure.to_string(), cause.to_string());
+        assert_eq!(cause.to_string(), "private");
+        assert_eq!(
+            failure.to_string(),
+            "regular expression processing interrupted"
+        );
         assert_eq!(
             cursor.quantifier(&mut || Ok::<_, Infallible>(())),
             Ok(Some(Quantifier {
