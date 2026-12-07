@@ -79,6 +79,31 @@ fn rejected_extents_are_atomic() {
     ledger.reconcile(usize::MAX).unwrap();
 }
 
+/// Adding retained string bytes to either layout can overflow even when
+/// both slot products fit. Neither failure may spend the producer's balance.
+#[test]
+fn companion_bytes_are_checked_before_either_charge() {
+    let mut layout = WriterLayout::empty();
+    layout.set(Store::Heap, 1);
+    let mut ledger = Ledger::new(&layout, 7);
+    assert_eq!(
+        ledger.store_with_bytes::<u32>(Store::Heap, usize::MAX, 1, 2),
+        Err(LayoutError::SourceOverflow)
+    );
+    assert_eq!(
+        ledger.store_with_bytes::<u32>(Store::Heap, 1, usize::MAX / 4, 4),
+        Err(LayoutError::TargetOverflow)
+    );
+    assert_eq!(
+        ledger.store_with_bytes::<u32>(Store::Heap, 4, 2, 4),
+        Err(LayoutError::SourceExtent)
+    );
+    ledger
+        .store_with_bytes::<u32>(Store::Heap, 3, 2, 4)
+        .unwrap();
+    ledger.reconcile(12).unwrap();
+}
+
 /// Diagnostic causes expose fixed labels without printing saved usage or
 /// guest-controlled lengths.
 #[test]

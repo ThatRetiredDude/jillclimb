@@ -407,10 +407,24 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         old_count: usize,
         new_count: usize,
     ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.require_store_with_bytes::<T>(budget, store, old_count, new_count, 0)
+    }
+
+    /// Check a typed store and an unchanged byte extent before allocating
+    /// either. Historical accounting admits both extents or neither.
+    /// The caller must still reserve both buffers under the live budget.
+    pub fn require_store_with_bytes<T>(
+        &mut self,
+        budget: &Budget,
+        store: Store,
+        old_count: usize,
+        new_count: usize,
+        fixed_bytes: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
         if let Some(at) = self.origin().writer() {
-            self.work(1)?;
+            self.work(if fixed_bytes == 0 { 1 } else { 2 })?;
             self.memory
-                .store::<T>(store, old_count, new_count)
+                .store_with_bytes::<T>(store, old_count, new_count, fixed_bytes)
                 .map_err(|cause| MigrationError::Layout { at, cause })?;
         } else {
             if old_count != new_count {
@@ -418,6 +432,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             }
             let bytes = new_count
                 .checked_mul(size_of::<T>())
+                .and_then(|n| n.checked_add(fixed_bytes))
                 .ok_or(SnapshotRecordError::Size)?;
             self.require_memory(budget, bytes)?;
         }

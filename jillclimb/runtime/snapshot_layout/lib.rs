@@ -77,6 +77,18 @@ impl<'a> Ledger<'a> {
         old_count: usize,
         new_count: usize,
     ) -> Result<(), LayoutError> {
+        self.store_with_bytes::<T>(store, old_count, new_count, 0)
+    }
+
+    /// Admit a typed store and an accompanying fixed-width buffer together.
+    /// Both layouts retain exactly `fixed_bytes` in the companion buffer.
+    pub fn store_with_bytes<T>(
+        &mut self,
+        store: Store,
+        old_count: usize,
+        new_count: usize,
+        fixed_bytes: usize,
+    ) -> Result<(), LayoutError> {
         let width = self.layout.width(store);
         if old_count != 0 && width == 0 {
             return Err(LayoutError::MissingWidth(store));
@@ -86,9 +98,11 @@ impl<'a> Ledger<'a> {
         }
         let original = old_count
             .checked_mul(width)
+            .and_then(|n| n.checked_add(fixed_bytes))
             .ok_or(LayoutError::SourceOverflow)?;
         let current = new_count
             .checked_mul(size_of::<T>())
+            .and_then(|n| n.checked_add(fixed_bytes))
             .ok_or(LayoutError::TargetOverflow)?;
         self.bytes(original, current)
     }

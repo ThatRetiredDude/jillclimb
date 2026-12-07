@@ -463,6 +463,16 @@ fn current_store_boundaries() {
     );
     assert_eq!(input.require_bytes(&restored, 7, 8).unwrap_err(), invalid);
     assert_eq!(
+        input
+            .require_store_with_bytes::<u32>(&restored, Store::Heap, 1, 1, 5)
+            .unwrap_err(),
+        invalid
+    );
+    assert_eq!(
+        input.require_store_with_bytes::<u32>(&restored, Store::Heap, 1, 1, usize::MAX),
+        Err(SnapshotError::Record(SnapshotRecordError::Size))
+    );
+    assert_eq!(
         input.require_store::<u32>(&restored, Store::Heap, usize::MAX, usize::MAX),
         Err(SnapshotError::Record(SnapshotRecordError::Size))
     );
@@ -475,6 +485,51 @@ fn current_store_boundaries() {
     restored.charge(&host, Resource::MemoryBytes, 4).unwrap();
     input.reconcile(&restored).unwrap();
     input.finish().unwrap();
+}
+
+/// A synthetic historical header exercises storage accounting alone. An
+/// excessive combined size consumes work but leaves the ledger intact.
+#[test]
+fn historical_companion_bytes() {
+    let host = TestHost::default();
+    let origin = SnapshotOrigin::historical(595).unwrap();
+    let mut header_work = 1;
+    let mut version = origin.version();
+    while let Some(next) = version.next() {
+        header_work += 1;
+        version = next;
+    }
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut saved = Budget::new(&policy);
+        saved.charge(&host, Resource::MemoryBytes, 14).unwrap();
+        let mut layout = WriterLayout::empty();
+        layout.set(Store::Heap, 5);
+        let checkpoint =
+            Checkpoint::from_historical_parts(&host, &saved, 4, origin, layout).unwrap();
+        let mut ceiling = policy.clone();
+        // Two extents per attempt and one final reconciliation.
+        ceiling.set(Resource::SnapshotWork, Limit::Finite(header_work + 5));
+        let mut tape = Fields([Atom::U32(4)].into());
+        let (mut input, mut budget) =
+            Decoder::realm(&host, &mut tape, &checkpoint, &ceiling).unwrap();
+        assert_eq!(
+            input.require_store_with_bytes::<u64>(&budget, Store::Heap, 2, 2, 5),
+            Err(SnapshotError::Migration(MigrationError::Layout {
+                at: 595,
+                cause: LayoutError::SourceExtent,
+            }))
+        );
+        input
+            .require_store_with_bytes::<u64>(&budget, Store::Heap, 2, 2, 4)
+            .unwrap();
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        budget.charge(&host, Resource::MemoryBytes, 20).unwrap();
+        input.reconcile(&budget).unwrap();
+        let work = input.defer_work().unwrap();
+        assert_eq!(work.remaining(), Ok(Limit::Finite(0)));
+        work.complete(0).unwrap();
+        input.finish().unwrap();
+    }
 }
 
 /// A memory migration error retains the failing writer and local cause
