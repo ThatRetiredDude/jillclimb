@@ -8,7 +8,7 @@ use core::num::NonZeroU32;
 use core::ops::Range;
 use core::pin::pin;
 
-use jillclimb_image_snapshot::{Claim, Framing};
+use jillclimb_image_snapshot::{Claim, Framing, Header};
 use jillclimb_patches::{PendingWrites, Site};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_records::Encoding;
@@ -127,16 +127,9 @@ impl<B: AsRef<[u8]>> Program<B> {
         B: AsMut<[u8]>,
         R: Reader,
     {
-        let header = jillclimb_image_snapshot::Header::read(decoder, framing)?;
-        let prepaid = header.prepaid()?;
-        admit(host, budget, &header.image, prepaid)?;
+        let header = Header::read(decoder, framing)?;
+        admit_packed(host, budget, decoder, &header)?;
         let bytes = header.image.bytes;
-        if Limit::Finite(bytes) > budget.policy().limit(Resource::ImportBytes) {
-            return Err(Fault::Exhausted(Resource::ImportBytes).into());
-        }
-        decoder.require_bytes(budget, bytes, bytes)?;
-        decoder.work(prepaid)?;
-        decoder.work(header.image.source)?;
         let (mut buffer, mut memory) =
             pin!(budget.storage(host, bytes, || host.bytecode_buffer(bytes))).await?;
         // Keep one storage view from loading through final verification.
@@ -148,12 +141,7 @@ impl<B: AsRef<[u8]>> Program<B> {
             Claim::Current => None,
             Claim::Records(_) | Claim::Scopes(_) => Some(decoder.defer_work()?),
         };
-        let remaining = if let Some(work) = &extra {
-            Some(work.remaining()?)
-        } else {
-            None
-        };
-        let (mut verification, bound) = header.verifier(host, &memory, remaining)?;
+        let (mut verification, bound) = header.verifier(host, &memory, extra.as_ref())?;
         let options = header.options;
         let mut image = header.image;
         match jillclimb_context_upgrade::migrate::<H, SnapshotError<H::Error, R::Error>>(
@@ -188,10 +176,10 @@ impl<B: AsRef<[u8]>> Program<B> {
             Ok(end) => end,
         };
         if let Some(work) = extra {
-            let additional = verification
-                .used(Resource::VerifyWork)
-                .checked_sub(header.work)
-                .ok_or(Fault::Bytecode(BytecodeError::WorkMismatch))?;
+            let verified = verification.used(Resource::VerifyWork);
+            let Some(additional) = verified.checked_sub(header.work) else {
+                return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
+            };
             work.complete(additional)?;
         } else if image.work != header.work {
             return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
@@ -882,6 +870,29 @@ where
         }
     }
     Ok(())
+}
+
+/// Charge the snapshot and admit the image before requesting storage.
+/// Keep synchronous error conversions out of the reader's poll frame.
+fn admit_packed<H, R>(
+    host: &H,
+    budget: &mut Budget,
+    decoder: &mut Decoder<'_, H, R>,
+    header: &Header,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let prepaid = header.prepaid()?;
+    admit(host, budget, &header.image, prepaid)?;
+    let bytes = header.image.bytes;
+    if Limit::Finite(bytes) > budget.policy().limit(Resource::ImportBytes) {
+        return Err(Fault::Exhausted(Resource::ImportBytes).into());
+    }
+    decoder.require_bytes(budget, bytes, bytes)?;
+    decoder.work(prepaid)?;
+    decoder.work(header.image.source)
 }
 
 /// Compare both address and length before transferring verified bytes.

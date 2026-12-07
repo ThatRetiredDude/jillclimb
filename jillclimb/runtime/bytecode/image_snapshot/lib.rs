@@ -13,7 +13,7 @@ use jillclimb_records::{
     Target,
 };
 use jillclimb_sections::{CompileOptions, Goal, Image, Layout, Sections};
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{Decoder, DeferredWork, Encoder, Reader, SnapshotError, Writer};
 
 /// Holds the declared verification cost separately from the recomputed one.
 pub struct Header {
@@ -198,14 +198,14 @@ impl Header {
         &self,
         host: &H,
         budget: &Budget,
-        remaining: Option<Limit>,
+        extra: Option<&DeferredWork<'_, H>>,
     ) -> Result<(Budget, Bound), Fault<H::Error>>
     where
         H: Host,
     {
         let mut policy = budget.policy().clone();
-        let (limit, bound) = if let Some(remaining) = remaining {
-            let available = match remaining {
+        let (limit, bound) = if let Some(work) = extra {
+            let available = match work.remaining()? {
                 Limit::Finite(n) => Limit::Finite(self.work.checked_add(n).ok_or(Fault::Overflow)?),
                 Limit::Unlimited => Limit::Unlimited,
             };
