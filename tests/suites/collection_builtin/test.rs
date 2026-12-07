@@ -75,6 +75,24 @@ impl Test {
         returned(self.begin(method, call(this, args)))
     }
 
+    fn rejects(&mut self, method: Method, call: Call<'_>, expected: &str) {
+        let BuiltinStep::Throw(error) = outcome(self.begin(method, call)) else {
+            panic!("{method:?} must throw an intrinsic TypeError")
+        };
+        assert_eq!(self.heap.kind(object(error)).unwrap(), ObjectKind::Error);
+        assert_eq!(
+            self.heap.prototype(object(error)).unwrap(),
+            Some(self.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+        );
+        let Value::String(message) = self.property(error, "message") else {
+            panic!("missing message")
+        };
+        assert_eq!(
+            self.heap.string(message).unwrap(),
+            expected.encode_utf16().collect::<Vec<_>>()
+        );
+    }
+
     fn property(&mut self, source: Value, name: &str) -> Value {
         let units = name.encode_utf16().collect::<Vec<_>>();
         let Get::Value(value) =
@@ -183,9 +201,10 @@ fn requested(step: CallStep<Resume>, expected: ObjectId, this: Value, values: &[
 #[test]
 fn basic_map_and_entries() {
     let mut t = Test::new();
-    assert_eq!(
-        outcome(t.begin(Method::Map, call(Value::Null, &[]))),
-        TYPE_ERROR
+    t.rejects(
+        Method::Map,
+        call(Value::Null, &[]),
+        "cannot call `Map` constructor without new",
     );
     let map = t.construct(Method::Map, Intrinsic::Map);
     assert!(
@@ -193,9 +212,10 @@ fn basic_map_and_entries() {
             .set_prototype(&Local, &mut t.budget, object(map), None)
             .unwrap()
     );
-    assert_eq!(
-        outcome(t.begin(Method::SetSize, call(map, &[]))),
-        TYPE_ERROR
+    t.rejects(
+        Method::SetSize,
+        call(map, &[]),
+        "object does not contain required internal slot `Set`",
     );
     assert_eq!(
         t.invoke(
@@ -207,9 +227,10 @@ fn basic_map_and_entries() {
     );
     assert_eq!(t.invoke(Method::MapSize, map, &[]), Value::Number(1.0));
     let cursor = t.invoke(Method::MapEntries, map, &[]);
-    assert_eq!(
-        outcome(t.begin(Method::SetNext, call(cursor, &[]))),
-        TYPE_ERROR
+    t.rejects(
+        Method::SetNext,
+        call(cursor, &[]),
+        "incompatible collection iterator receiver",
     );
     let result = t.invoke(Method::MapNext, cursor, &[]);
     assert_eq!(t.property(result, "done"), Value::Boolean(false));
@@ -223,6 +244,57 @@ fn basic_map_and_entries() {
         assert_eq!(t.property(result, "value"), Value::Undefined);
         t.invoke(Method::MapSet, map, &[Value::Null]);
     }
+}
+
+/// A mismatched table owner and exhaustion during diagnostic creation
+/// are terminal faults. Neither publishes a partial error or changes the map.
+#[test]
+fn rejected_receiver_and_diagnostic_faults() {
+    let mut t = Test::new();
+    let map = t.construct(Method::Map, Intrinsic::Map);
+    t.invoke(Method::MapSet, map, &[map, Value::Null]);
+    t.rejects(
+        Method::MapClear,
+        Call {
+            new_target: Some(object(map)),
+            ..call(map, &[])
+        },
+        "collection method is not a constructor",
+    );
+    let brand = t.heap.kind(object(map)).unwrap();
+    let alias = t
+        .heap
+        .create_object(&Local, &mut t.budget, brand, None)
+        .unwrap();
+    let before = t.heap.slot_count().unwrap();
+    assert!(matches!(
+        ready(begin(
+            &Local,
+            &mut t.budget,
+            &mut t.heap,
+            &mut t.tables,
+            Method::SetClear,
+            call(Value::Object(alias), &[])
+        )),
+        Err(Fault::InvalidState)
+    ));
+    let mut policy = Policy::permissive();
+    for fuel in [0, 1, 2, 10] {
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        assert!(matches!(
+            ready(begin(
+                &Local,
+                &mut Budget::new(&policy),
+                &mut t.heap,
+                &mut t.tables,
+                Method::MapGetOrInsertComputed,
+                call(map, &[map])
+            )),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+        assert_eq!(t.heap.slot_count().unwrap(), before);
+    }
+    assert_eq!(t.invoke(Method::MapGet, map, &[map]), Value::Null);
 }
 
 /// Unique and well-known symbols are weakly holdable. Registered symbols
@@ -257,14 +329,9 @@ fn weak_keys() {
         Value::Undefined,
         Value::Null,
     ] {
-        assert_eq!(
-            outcome(t.begin(Method::WeakMapGetOrInsert, call(map, &[key]))),
-            TYPE_ERROR
-        );
-        assert_eq!(
-            outcome(t.begin(Method::WeakSetAdd, call(set, &[key]))),
-            TYPE_ERROR
-        );
+        let detail = "weak collections require an object or an unregistered symbol";
+        t.rejects(Method::WeakMapGetOrInsert, call(map, &[key]), detail);
+        t.rejects(Method::WeakSetAdd, call(set, &[key]), detail);
         assert_eq!(t.invoke(Method::WeakMapGet, map, &[key]), Value::Undefined);
         assert_eq!(
             t.invoke(Method::WeakSetHas, set, &[key]),
@@ -299,9 +366,10 @@ fn callback_mutation() {
         Value::Boolean(true)
     );
     assert_eq!(t.invoke(Method::MapSize, map, &[]), Value::Number(2.0));
-    assert_eq!(
-        outcome(t.begin(Method::MapGetOrInsertComputed, call(map, &args[..1]))),
-        TYPE_ERROR
+    t.rejects(
+        Method::MapGetOrInsertComputed,
+        call(map, &args[..1]),
+        "method `Map.prototype.getOrInsertComputed` called with non-callable callback function",
     );
     let each_args = [Value::Object(callback), Value::Null];
     let c = call(map, &each_args);

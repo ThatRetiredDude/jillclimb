@@ -16,6 +16,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/weak_builtin",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/collection",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

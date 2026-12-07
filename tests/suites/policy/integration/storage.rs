@@ -585,6 +585,16 @@ fn execution_storage() {
             &["collection_buffer"],
         ),
         (
+            "collection-diagnostic",
+            // Fill the string store with the rejected argument so that
+            // publishing the fixed error message requires further growth.
+            "let m = new Map(); m.set(m, 9);
+             try { m.getOrInsertComputed(m, 'x'.repeat(32768)); false }
+             catch (e) { e instanceof TypeError && e.message.includes('non-callable') &&
+                         e.message.length < 128 && m.size === 1 && m.get(m) === 9 }",
+            &["collection_buffer", "heap_slots", "string_units"],
+        ),
+        (
             "pending-constructors",
             "const gen = (function*() {}).constructor;
             const task = (async () => {}).constructor;

@@ -633,3 +633,90 @@ fn computed_insertion_order() {
         Value::Boolean(true)
     );
 }
+
+/// Constructors and borrowed methods create fresh intrinsic errors with
+/// own messages, without consulting public constructors or rejected inputs.
+#[test]
+fn collection_diagnostics_use_intrinsics() {
+    check_intercepted(
+        "
+        const proto = TypeError.prototype;
+        function poison() { throw 47; }
+        Object.defineProperty(globalThis, 'TypeError', {get: poison});
+        Object.defineProperty(proto, 'message', {get: poison, set: poison});
+        const traps = {get: poison, getPrototypeOf: poison};
+        let previous;
+        function check(action, expected) {
+            try { action(); } catch (e) {
+                const own = Object.getOwnPropertyDescriptor(e, 'message');
+                if (e === previous || Object.getPrototypeOf(e) !== proto ||
+                    !own || own.enumerable || !own.configurable || !own.writable ||
+                    own.value !== expected) throw 52;
+                previous = e;
+                return;
+            }
+            throw 53;
+        }
+        for (const C of [Map, Set, WeakMap, WeakSet]) {
+            const fake = new Proxy(new C(), traps);
+            const expected = 'object does not contain required internal slot `' + C.name + '`';
+            check(() => C(fake), 'cannot call `' + C.name + '` constructor without new');
+            check(() => C.prototype.has.call(fake, fake), expected);
+            check(() => C.prototype.delete.call(null, fake), expected);
+        }
+        const map = new Map(), set = new Set();
+        const poisonObject = new Proxy({}, traps);
+        check(() => Set.prototype.union.call(map, poisonObject),
+              'object does not contain required internal slot `Set`');
+        for (const c of [map, set]) {
+            check(() => c.forEach(poisonObject),
+                  'method `' + c.constructor.name + '.prototype.forEach` called with non-callable callback function');
+        }
+        const next = map.keys().next;
+        for (const invalid of [undefined, poisonObject, set.values()]) {
+            check(() => next.call(invalid), 'incompatible collection iterator receiver');
+        }
+        true
+        ",
+    );
+}
+
+/// Reject the receiver, weak key and callback in that order, even on
+/// a hit. A revoked callable throws only if a missing key demands a call.
+#[test]
+fn computed_insertion_validation_order() {
+    check_intercepted(
+        "
+        const map = new Map(), weak = new WeakMap();
+        const key = {};
+        map.set(-0, 11); weak.set(key, 12);
+        function reason(action) {
+            try { action(); } catch (e) {
+                if (e instanceof TypeError) return e.message;
+                throw e;
+            }
+            throw 1;
+        }
+        const bad = new Proxy({}, {get() { throw 2; }});
+        const rejected = WeakMap.prototype.getOrInsertComputed;
+        let ok = reason(() => rejected.call(map, 0, bad)) ===
+                 'object does not contain required internal slot `WeakMap`';
+        ok = ok && reason(() => weak.getOrInsertComputed(Symbol.for('x'), bad)) ===
+                   'weak collections require an object or an unregistered symbol';
+        ok = ok && reason(() => weak.getOrInsertComputed(key, bad)) ===
+                   'method `WeakMap.prototype.getOrInsertComputed` called with non-callable callback function';
+        ok = ok && reason(() => map.getOrInsertComputed(0, bad)) ===
+                   'method `Map.prototype.getOrInsertComputed` called with non-callable callback function';
+        const callable = Proxy.revocable(() => 3, {});
+        callable.revoke();
+        ok = ok && map.getOrInsertComputed(0, callable.proxy) === 11 &&
+                   weak.getOrInsertComputed(key, callable.proxy) === 12;
+        reason(() => map.getOrInsertComputed(key, callable.proxy));
+        try {
+            weak.getOrInsertComputed(map, () => { throw key; });
+            ok = false;
+        } catch (e) { ok = ok && e === key; }
+        ok && map.size === 1 && !weak.has(map)
+        ",
+    );
+}

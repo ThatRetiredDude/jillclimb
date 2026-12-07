@@ -182,14 +182,12 @@ pub async fn begin<H>(
     heap: &mut Heap<H>,
     tables: &mut Collections<H>,
     kind: Kind,
-    call: Call<'_>,
+    new_target: ObjectId,
+    items: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: HeapHost + CollectionHost,
 {
-    let Some(new_target) = call.new_target else {
-        return Ok(CallStep::Complete(TYPE_ERROR));
-    };
     let step = pin!(jillclimb_constructor_prototype::begin(
         host,
         budget,
@@ -201,16 +199,7 @@ where
     match step {
         Step::Invoke(step) => Ok(step.map_resume(|()| Resume(After::Prototype(kind)))),
         Step::Ready(proto) => {
-            pin!(initialize(
-                host,
-                budget,
-                heap,
-                tables,
-                kind,
-                proto,
-                call.arg(0)
-            ))
-            .await
+            pin!(initialize(host, budget, heap, tables, kind, proto, items)).await
         }
     }
 }

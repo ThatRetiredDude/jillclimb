@@ -3,16 +3,15 @@
 
 use core::pin::pin;
 
-use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep};
 use jillclimb_collection::{
     CollectionHost, CollectionId, CollectionIterator, Collections, Kind, Mode, canonical_key,
 };
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Builtin, CollectionMethod, Intrinsic};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
-
-const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Stage);
@@ -28,7 +27,7 @@ enum Stage {
 }
 
 enum Work {
-    Construct(Kind),
+    Construct(Kind, ObjectId),
     Weak(jillclimb_weak_builtin::Method),
     Group,
     SetLike(jillclimb_set_operation::Method, CollectionId),
@@ -36,11 +35,30 @@ enum Work {
     Store(CollectionId, Value),
     Delete(CollectionId),
     Clear(CollectionId),
-
     Compute(CollectionId, Value, ObjectId),
     Each(CollectionId, ObjectId),
     Return(Value),
-    TypeError,
+    Reject(Rejection),
+}
+
+impl Work {
+    const fn constructor(kind: Kind, new_target: Option<ObjectId>) -> Self {
+        match new_target {
+            Some(target) => Self::Construct(kind, target),
+            None => Self::Reject(Rejection::RequiresNew(kind)),
+        }
+    }
+
+    /// Use the same intrinsic mapping as the brand check. The diagnostic
+    /// names the required slot regardless of the receiver's actual kind.
+    fn wrong_receiver<E>(prototype: Intrinsic) -> Result<Self, Fault<E>> {
+        for kind in [Kind::Map, Kind::Set, Kind::WeakMap, Kind::WeakSet] {
+            if jillclimb_collection_constructor::prototype(kind) == prototype {
+                return Ok(Self::Reject(Rejection::Receiver(kind)));
+            }
+        }
+        Err(Fault::InvalidState)
+    }
 }
 
 enum Allocation {
@@ -56,10 +74,61 @@ enum Operation {
     Size,
     Set,
     Upsert,
-    Computed,
+    Callback(Callback),
     Iterator(Mode),
-    ForEach,
     SetLike(jillclimb_set_operation::Method),
+}
+
+enum Callback {
+    MapComputed,
+    WeakMapComputed,
+    MapForEach,
+    SetForEach,
+}
+
+/// The reason captures only intrinsic names. Diagnosing a rejection must
+/// never read properties of the receiver, key, callback or global object.
+enum Rejection {
+    RequiresNew(Kind),
+    ConstructMethod,
+    Receiver(Kind),
+    IteratorReceiver,
+    WeakKey,
+    Callback(Callback),
+}
+
+impl Rejection {
+    const fn diagnostic(self) -> Diagnostic {
+        Diagnostic::Type(match self {
+            Self::RequiresNew(Kind::Map) => "cannot call `Map` constructor without new",
+            Self::RequiresNew(Kind::Set) => "cannot call `Set` constructor without new",
+            Self::RequiresNew(Kind::WeakMap) => "cannot call `WeakMap` constructor without new",
+            Self::RequiresNew(Kind::WeakSet) => "cannot call `WeakSet` constructor without new",
+            Self::ConstructMethod => "collection method is not a constructor",
+            Self::Receiver(Kind::Map) => "object does not contain required internal slot `Map`",
+            Self::Receiver(Kind::Set) => "object does not contain required internal slot `Set`",
+            Self::Receiver(Kind::WeakMap) => {
+                "object does not contain required internal slot `WeakMap`"
+            }
+            Self::Receiver(Kind::WeakSet) => {
+                "object does not contain required internal slot `WeakSet`"
+            }
+            Self::IteratorReceiver => "incompatible collection iterator receiver",
+            Self::WeakKey => "weak collections require an object or an unregistered symbol",
+            Self::Callback(Callback::MapComputed) => {
+                "method `Map.prototype.getOrInsertComputed` called with non-callable callback function"
+            }
+            Self::Callback(Callback::WeakMapComputed) => {
+                "method `WeakMap.prototype.getOrInsertComputed` called with non-callable callback function"
+            }
+            Self::Callback(Callback::MapForEach) => {
+                "method `Map.prototype.forEach` called with non-callable callback function"
+            }
+            Self::Callback(Callback::SetForEach) => {
+                "method `Set.prototype.forEach` called with non-callable callback function"
+            }
+        })
+    }
 }
 
 pub async fn begin<H>(
@@ -79,8 +148,14 @@ where
         Work::Weak(method) => pin!(method.begin(host, budget, heap, call))
             .await
             .map(|s| s.map_resume(|r| Resume(Stage::Weak(r)))),
-        Work::Construct(kind) => pin!(jillclimb_collection_constructor::begin(
-            host, budget, heap, tables, kind, call
+        Work::Construct(kind, target) => pin!(jillclimb_collection_constructor::begin(
+            host,
+            budget,
+            heap,
+            tables,
+            kind,
+            target,
+            call.arg(0)
         ))
         .await
         .map(|s| s.map_resume(|r| Resume(Stage::Construct(r)))),
@@ -117,7 +192,10 @@ where
             call,
         ),
         Work::Return(value) => Ok(returned(value)),
-        Work::TypeError => Ok(TYPE_ERROR),
+        Work::Reject(reason) => {
+            let error = pin!(reason.diagnostic().create(host, budget, heap)).await?;
+            Ok(CallStep::Complete(BuiltinStep::Throw(Value::Object(error))))
+        }
     }
 }
 
@@ -135,7 +213,7 @@ where
     budget.charge(host, Resource::Fuel, 1)?;
     let builtin = Builtin::Collection(method);
     if call.new_target.is_some() && !builtin.is_constructor() {
-        return Ok(Work::TypeError);
+        return Ok(Work::Reject(Rejection::ConstructMethod));
     }
     let op = match method {
         CollectionMethod::WeakRef => {
@@ -153,10 +231,10 @@ where
         CollectionMethod::RegistryUnregister => {
             return Ok(Work::Weak(jillclimb_weak_builtin::Method::Unregister));
         }
-        CollectionMethod::Map => return Ok(Work::Construct(Kind::Map)),
-        CollectionMethod::Set => return Ok(Work::Construct(Kind::Set)),
-        CollectionMethod::WeakMap => return Ok(Work::Construct(Kind::WeakMap)),
-        CollectionMethod::WeakSet => return Ok(Work::Construct(Kind::WeakSet)),
+        CollectionMethod::Map => return Ok(Work::constructor(Kind::Map, call.new_target)),
+        CollectionMethod::Set => return Ok(Work::constructor(Kind::Set, call.new_target)),
+        CollectionMethod::WeakMap => return Ok(Work::constructor(Kind::WeakMap, call.new_target)),
+        CollectionMethod::WeakSet => return Ok(Work::constructor(Kind::WeakSet, call.new_target)),
         CollectionMethod::MapSpecies | CollectionMethod::SetSpecies => {
             return Ok(Work::Return(call.receiver));
         }
@@ -185,8 +263,9 @@ where
         CollectionMethod::MapGetOrInsert | CollectionMethod::WeakMapGetOrInsert => {
             Operation::Upsert
         }
-        CollectionMethod::MapGetOrInsertComputed | CollectionMethod::WeakMapGetOrInsertComputed => {
-            Operation::Computed
+        CollectionMethod::MapGetOrInsertComputed => Operation::Callback(Callback::MapComputed),
+        CollectionMethod::WeakMapGetOrInsertComputed => {
+            Operation::Callback(Callback::WeakMapComputed)
         }
         CollectionMethod::MapEntries | CollectionMethod::SetEntries => {
             Operation::Iterator(Mode::Entries)
@@ -195,7 +274,8 @@ where
             Operation::Iterator(Mode::Values)
         }
         CollectionMethod::MapKeys => Operation::Iterator(Mode::Keys),
-        CollectionMethod::MapForEach | CollectionMethod::SetForEach => Operation::ForEach,
+        CollectionMethod::MapForEach => Operation::Callback(Callback::MapForEach),
+        CollectionMethod::SetForEach => Operation::Callback(Callback::SetForEach),
         CollectionMethod::SetUnion => Operation::SetLike(jillclimb_set_operation::Method::Union),
         CollectionMethod::SetSymmetricDifference => {
             Operation::SetLike(jillclimb_set_operation::Method::SymmetricDifference)
@@ -216,18 +296,19 @@ where
             Operation::SetLike(jillclimb_set_operation::Method::Superset)
         }
     };
+    let prototype = builtin.definition().owner;
     let Value::Object(owner) = call.receiver else {
-        return Ok(Work::TypeError);
+        return Work::wrong_receiver(prototype);
     };
     let ObjectKind::Collection(id) = heap.kind(owner)? else {
-        return Ok(Work::TypeError);
+        return Work::wrong_receiver(prototype);
     };
     if tables.owner(id)? != owner {
         return Err(Fault::InvalidState);
     }
     let kind = tables.kind(id)?;
-    if jillclimb_collection_constructor::prototype(kind) != builtin.definition().owner {
-        return Ok(Work::TypeError);
+    if jillclimb_collection_constructor::prototype(kind) != prototype {
+        return Work::wrong_receiver(prototype);
     }
     let key = call.arg(0);
     let value = call.arg(1);
@@ -238,7 +319,7 @@ where
         if matches!(op, Operation::Has | Operation::Delete) {
             return Ok(Work::Return(Value::Boolean(false)));
         }
-        return Ok(Work::TypeError);
+        return Ok(Work::Reject(Rejection::WeakKey));
     }
     match op {
         Operation::Get => Ok(Work::Return(
@@ -263,10 +344,18 @@ where
             }
             Ok(Work::Store(id, if upsert { value } else { call.receiver }))
         }
-        Operation::Computed => {
-            let Some(callee) = callable(heap, value)? else {
-                return Ok(Work::TypeError);
+        Operation::Callback(role) => {
+            let computed = match role {
+                Callback::MapComputed | Callback::WeakMapComputed => true,
+                Callback::MapForEach | Callback::SetForEach => false,
             };
+            let argument = if computed { value } else { key };
+            let Some(callee) = callable(heap, argument)? else {
+                return Ok(Work::Reject(Rejection::Callback(role)));
+            };
+            if !computed {
+                return Ok(Work::Each(id, callee));
+            }
             let key = canonical_key(key);
             if let Some(value) = tables.get(host, budget, id, key)? {
                 return Ok(Work::Return(value));
@@ -283,12 +372,6 @@ where
             let prototype = heap.intrinsic(proto)?;
             let iter = CollectionIterator::new(id, mode);
             Ok(Work::Allocate(Allocation::Iterator(iter, prototype)))
-        }
-        Operation::ForEach => {
-            let Some(callee) = callable(heap, key)? else {
-                return Ok(Work::TypeError);
-            };
-            Ok(Work::Each(id, callee))
         }
         Operation::SetLike(method) => Ok(Work::SetLike(method, id)),
     }
@@ -371,13 +454,13 @@ where
     H: HeapHost + CollectionHost,
 {
     let Value::Object(object) = receiver else {
-        return Ok(Work::TypeError);
+        return Ok(Work::Reject(Rejection::IteratorReceiver));
     };
     let ObjectKind::CollectionIterator(mut cursor) = heap.kind(object)? else {
-        return Ok(Work::TypeError);
+        return Ok(Work::Reject(Rejection::IteratorReceiver));
     };
     if tables.kind(cursor.collection())? != kind {
-        return Ok(Work::TypeError);
+        return Ok(Work::Reject(Rejection::IteratorReceiver));
     }
     let item = tables.next(host, budget, &mut cursor)?;
     Ok(Work::Allocate(Allocation::Result(object, cursor, item)))
