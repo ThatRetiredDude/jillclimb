@@ -4,7 +4,8 @@
 
 use std::mem::size_of;
 
-use jillclimb_realm_roots::{Extension, IntlRoot, Population};
+use jillclimb_intrinsic::{Intrinsic, IteratorField};
+use jillclimb_realm_roots::{Extension, IntlRoot, Population, first_field};
 use jillclimb_snapshot::{MigrationError, MigrationIssue, Section, SnapshotAnchor, SnapshotOrigin};
 
 const CONTENT: &str = include_str!("writers.tsv");
@@ -169,4 +170,55 @@ fn early_branch_slots() {
         );
         assert_eq!(IntlRoot::at(origin), IntlRoot::Ordinary(at));
     }
+}
+
+/// Fourteen methods already had identities before they acquired roots.
+/// A restore must retain their objects even after a property is replaced.
+#[test]
+fn retained_methods() {
+    let origin = SnapshotOrigin::historical(250).unwrap();
+    let early = Extension::plan(origin, 99).unwrap().unwrap();
+    let methods = [
+        Intrinsic::ArrayValues,
+        Intrinsic::BigIntToString,
+        Intrinsic::PromiseResolve,
+        Intrinsic::ReflectDefineProperty,
+        Intrinsic::ReflectDeleteProperty,
+        Intrinsic::ReflectGet,
+        Intrinsic::ReflectGetOwnPropertyDescriptor,
+        Intrinsic::ReflectGetPrototypeOf,
+        Intrinsic::ReflectHas,
+        Intrinsic::ReflectIsExtensible,
+        Intrinsic::ReflectOwnKeys,
+        Intrinsic::ReflectPreventExtensions,
+        Intrinsic::ReflectSet,
+        Intrinsic::ReflectSetPrototypeOf,
+    ];
+    for &name in Intrinsic::ALL {
+        let expected = name.index() < 84 || methods.contains(&name);
+        assert_eq!(early.retains(name), expected);
+    }
+    let population = early.population(250).unwrap();
+    assert_eq!(population.work(172), 172);
+}
+
+/// Writers with all object roots may still need two iterator result
+/// names. Their work charge is independent of the declaration count.
+#[test]
+fn iterator_spelling_work() {
+    assert_eq!(first_field(IteratorField::Next), 250);
+    assert_eq!(first_field(IteratorField::Return), 259);
+    assert_eq!(first_field(IteratorField::Throw), 259);
+    assert_eq!(first_field(IteratorField::Done), 1095);
+    assert_eq!(first_field(IteratorField::Value), 1095);
+    let origin = SnapshotOrigin::historical(1094).unwrap();
+    let extension = Extension::plan(origin, 187).unwrap().unwrap();
+    assert_eq!(extension.prefix(), 172);
+    let remaining = extension.population(1094).unwrap();
+    assert_eq!(remaining, Population::Results);
+    assert_eq!(remaining.work(0), 2);
+    assert_eq!(remaining.work(172), 2);
+    let next = SnapshotOrigin::historical(1095).unwrap();
+    let extension = Extension::plan(next, 187).unwrap().unwrap();
+    assert_eq!(extension.population(1095), None);
 }
