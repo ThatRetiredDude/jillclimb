@@ -14,8 +14,9 @@ use std::thread;
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     BindingError, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost,
-    ExtensionId, Fault, Host, HostBinding, HostCall, HostResult, Policy, Program, Realm,
-    SharedArgument, SharedError, SharedId, SharedMemory, Value, compile,
+    ExtensionId, Fault, Goal, Host, HostBinding, HostCall, HostResult, Policy, Program, Realm,
+    SharedArgument, SharedError, SharedId, SharedMemory, Value, compile, export_cache,
+    import_cache,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -492,5 +493,66 @@ fn restored_grants(initial: i32, order: ResumeOrder) {
                 }
             }
         }
+    }
+}
+
+/// A module continuation observes a peer's intervening byte write through an
+/// offset view. Revocation before resumption must prevent the atomic update.
+#[test]
+fn resumed_module_checks_shared_grant() {
+    let source = "const tail = new Uint8Array(block, 1);
+                  await 0;
+                  try { if (Atomics.add(tail, 0, 2) !== 255) throw 1; }
+                  catch (error) { throw 2; }";
+    let options = CompileOptions {
+        goal: Goal::Module,
+        strict: false,
+    };
+    let compiled = run(compile(&Local, source, options, &Policy::default())).unwrap();
+    for revoke in [false, true] {
+        scenarios(|host, policy| {
+            let code = run(import_cache(
+                &Local,
+                source,
+                options,
+                policy,
+                &mut export_cache(&compiled),
+            ))
+            .unwrap();
+            let sender = host.realm(policy);
+            check(&sender, &format!("{LOCAL} {EXPORTED}"));
+            let receiver = host.realm(policy);
+            check(&receiver, &format!("{LOCAL} joinBlock(null,block)===block"));
+            let Value::Object(promise) = run(pin!(receiver.execute(&code))).unwrap() else {
+                panic!("expected a module evaluation promise")
+            };
+            assert_eq!(receiver.promise_result(promise).unwrap(), None);
+            thread::scope(|scope| {
+                scope.spawn(|| check(&sender, "bytes[1]=255; bytes[1]===255"));
+            });
+            host.revoked.store(revoke, SeqCst);
+            let resumed = run(pin!(receiver.run_next_job()));
+            if revoke {
+                assert!(matches!(
+                    resumed,
+                    Err(ExecutionError::Fault(Fault::MissingCapability(
+                        Capability::SharedMemory
+                    )))
+                ));
+                host.revoked.store(false, SeqCst);
+                check(&sender, "bytes.toHex()==='10ff30405060708090'");
+            } else {
+                assert!(resumed.unwrap());
+                check(&sender, "bytes.toHex()==='100130405060708090'");
+                assert_eq!(receiver.promise_result(promise).unwrap(), None);
+                assert!(run(pin!(receiver.run_next_job())).unwrap());
+                assert_eq!(
+                    receiver.promise_result(promise).unwrap(),
+                    Some(Value::Undefined)
+                );
+                assert!(!run(pin!(receiver.run_next_job())).unwrap());
+                check(&sender, "bytes.toHex()==='100130405060708090'");
+            }
+        });
     }
 }
