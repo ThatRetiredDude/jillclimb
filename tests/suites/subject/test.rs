@@ -198,6 +198,84 @@ fn jobs() {
         .unwrap();
 }
 
+/// Script completion precedes the detached inner job. A failing host
+/// assertion in that job bypasses both guest exception handlers.
+#[test]
+fn detached_job_assertions() {
+    let engine = Subject::new().unwrap();
+    let code = engine
+        .compile(
+            r#"
+            var calls = 0;
+            Promise.resolve().then(() => {
+                assert(++calls === 1);
+                Promise.resolve().then(() => {
+                    try { assert(condition); }
+                    catch (e) { assert(true); }
+                    calls++;
+                }).catch(() => assert(true));
+            });
+            calls;
+            "#,
+            CompileOptions::default(),
+        )
+        .unwrap();
+    for condition in [false, true] {
+        let run = engine.run(Grants::default(), |session| {
+            session.install_assert()?;
+            session.script(&format!("var condition = {condition};"))?;
+            assert!(matches!(session.execute(&code)?, Observed::Number(0.0)));
+            session.jobs()?;
+            session.script("calls")
+        });
+        if condition {
+            assert_eq!(run.assertions, 2);
+            assert!(matches!(run.result, Ok(Observed::Number(2.0))), "{run:?}");
+        } else {
+            assert_eq!(run.assertions, 1);
+            assert!(matches!(run.result, Err(Error::Assertion)), "{run:?}");
+        }
+    }
+}
+
+/// Reusing compiled code cannot transfer an eval grant between realms.
+/// Denial in a continuation escapes guest catch and rejection handlers.
+#[test]
+fn job_uses_current_eval_grant() {
+    let engine = Subject::new().unwrap();
+    let code = engine
+        .compile(
+            r#"
+            var answer = 0;
+            Promise.resolve().then(() => {
+                try { answer = eval('21 * 2'); }
+                catch (e) { answer = -1; }
+            }).catch(() => { answer = -2; });
+            answer;
+            "#,
+            CompileOptions::default(),
+        )
+        .unwrap();
+    for eval in [true, false, true] {
+        let run = engine.run(Grants { eval, print: false }, |session| {
+            assert!(matches!(session.execute(&code)?, Observed::Number(0.0)));
+            session.jobs()?;
+            session.script("answer")
+        });
+        if eval {
+            assert!(matches!(run.result, Ok(Observed::Number(42.0))), "{run:?}");
+        } else {
+            assert!(
+                matches!(
+                    run.result,
+                    Err(Error::Denied(Capability::StringCompilation))
+                ),
+                "{run:?}"
+            );
+        }
+    }
+}
+
 /// Branded throws can be inspected by a guest function without replaying
 /// their effects. No handle remains callable or passable in a new realm.
 #[test]
