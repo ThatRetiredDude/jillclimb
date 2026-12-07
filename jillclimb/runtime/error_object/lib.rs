@@ -54,6 +54,36 @@ impl Details {
     where
         H: HeapHost,
     {
+        let plan = Plan::new(host, budget, heap, prototype, message, self, errors)?;
+        pin!(heap.reserve(host, budget, plan.slots, plan.units)).await?;
+        plan.commit(host, budget, heap)
+    }
+}
+
+/// Sizes and the corresponding properties stay together across reservation.
+/// The plan retains handles, never borrowed views into the heap.
+struct Plan<'a> {
+    prototype: ObjectId,
+    text: Option<Message<Text>>,
+    fields: [Option<(&'static str, Value)>; 2],
+    errors: Option<&'a [Value]>,
+    slots: usize,
+    units: usize,
+}
+
+impl<'a> Plan<'a> {
+    fn new<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        prototype: ObjectId,
+        message: Option<Message<Value>>,
+        details: Details,
+        errors: Option<&'a [Value]>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         budget.charge(host, Resource::Fuel, 1)?;
         heap.kind(prototype)?;
         let mut slots = 1usize;
@@ -81,9 +111,9 @@ impl Details {
             }
             text = Some(prepared);
         }
-        let fields = match self {
-            Self::Cause(cause) => [cause.map(|value| ("cause", value)), None],
-            Self::Suppressed { error, suppressed } => {
+        let fields = match details {
+            Details::Cause(cause) => [cause.map(|value| ("cause", value)), None],
+            Details::Suppressed { error, suppressed } => {
                 [Some(("error", error)), Some(("suppressed", suppressed))]
             }
         };
@@ -108,10 +138,28 @@ impl Details {
                 heap.check_value(error)?;
             }
         }
-        pin!(heap.reserve(host, budget, slots, units)).await?;
+        Ok(Self {
+            prototype,
+            text,
+            fields,
+            errors,
+            slots,
+            units,
+        })
+    }
+
+    fn commit<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         let mut batch = heap.batch();
-        let object = batch.create_object(host, budget, ObjectKind::Error, Some(prototype))?;
-        if let Some(text) = text {
+        let object = batch.create_object(host, budget, ObjectKind::Error, Some(self.prototype))?;
+        if let Some(text) = &self.text {
             let message = match text {
                 Message::Guest(text) => text.intern(host, budget, &mut batch)?,
                 Message::Diagnostic(detail) => batch.intern_str(host, budget, detail)?,
@@ -125,10 +173,10 @@ impl Details {
                 Value::String(message),
             )?;
         }
-        for (key, value) in fields.into_iter().flatten() {
+        for (key, value) in self.fields.into_iter().flatten() {
             define(host, budget, &mut batch, object, key, value)?;
         }
-        if let Some(errors) = errors {
+        if let Some(errors) = self.errors {
             let list = jillclimb_array_like::array_from_list(host, budget, &mut batch, errors)?;
             define(
                 host,
