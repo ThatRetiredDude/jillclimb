@@ -1,0 +1,11 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "ryu",
+    size = "small",
+    src = "test.rs",
+    count = 127,
+    digest = "a95728e4e2d90df1d8fbb1154b555981d88d5f90e82b43985cf6f2e4e69078af",
+    known_failures = [],
+    deps = ["//tests/conformance/additional/decimal_spelling"],
+)

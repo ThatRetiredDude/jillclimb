@@ -1,0 +1,12 @@
+# Copyright 2018 Ulf Adams. Consume as inert data under the Boost-1.0 option.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_ryu",
+    files = {
+        "LICENSE-Boost": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566",
+        "ryu/tests/d2s_test.cc": "bf5ac2ae6c54c172eee0c7e65b98f2ead6a2649d7614bbd867965e499037445b",
+    },
+    project = "ulfjack/ryu",
+    revision = "4c0618b0e44f7ef027ebae05d2cc7812048f7c8f",
+)
