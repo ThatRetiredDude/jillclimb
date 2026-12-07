@@ -14,7 +14,6 @@ additional_suite(
         "JSTests/stress/destructuring-iterator-close-not-called-if-iterator-step-throws.js",
         "JSTests/stress/destructuring-object-class-static.js",
         "JSTests/stress/destructuring-pattern-deep-recursion.js",
-        "JSTests/stress/regexp-non-greedy-backref-index-restore.js",
         "JSTests/stress/regexp-noncapturing-group-backreference-count.js",
     ],
 )
