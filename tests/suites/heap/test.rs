@@ -5646,12 +5646,20 @@ fn namespace_images() {
     assert_eq!(host.live.load(Relaxed), 0);
 }
 
-/// A namespace's keys are available before initialization and preserve
-/// lexical order even for numeric names. Aliases share the same live cell.
+/// Namespace keys are ordered and visible before initialization. Rejected
+/// links, integrity checks and sealing must preserve the shared live cell.
 #[test]
 fn namespace_keys() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        check_namespace_keys(policy);
+    }
+}
+
+fn check_namespace_keys(mut policy: Policy) {
+    use jillclimb_heap::{NamespaceIntegrity, NamespaceTarget};
+
     let host = Provider::default();
-    let mut budget = Budget::new(&Policy::default());
+    let mut budget = Budget::new(&policy);
     let mut heap = finish(jillclimb_bootstrap::initialize(&host, &mut budget)).unwrap();
     let ns = finish(heap.create_namespace(&host, &mut budget, 0)).unwrap();
     assert!(!heap.extensible(ns).unwrap());
@@ -5663,15 +5671,23 @@ fn namespace_keys() {
     let mut batch = heap.batch();
     let cell = batch.create_export(&host, &mut budget, 1, None).unwrap();
     batch.commit();
-    let target = jillclimb_heap::NamespaceTarget::Cell(cell);
-    heap.prepend_export(
-        &host,
-        &mut budget,
-        ns,
-        z,
-        jillclimb_heap::NamespaceTarget::Namespace(ns),
-    )
-    .unwrap();
+    let target = NamespaceTarget::Cell(cell);
+    let ordinary = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    assert_eq!(
+        heap.namespace_integrity(&host, &mut budget, ordinary, Integrity::Sealed),
+        Err(Fault::InvalidState)
+    );
+    for (owner, invalid) in [
+        (ordinary, target),
+        (ns, NamespaceTarget::Namespace(ordinary)),
+    ] {
+        assert_eq!(
+            heap.prepend_export(&host, &mut budget, owner, z, invalid),
+            Err(Fault::InvalidState)
+        );
+    }
+    heap.prepend_export(&host, &mut budget, ns, z, NamespaceTarget::Namespace(ns))
+        .unwrap();
     for key in [two, ten] {
         heap.prepend_export(&host, &mut budget, ns, key, target)
             .unwrap();
@@ -5698,6 +5714,45 @@ fn namespace_keys() {
         );
     }
     assert_eq!(keys.next(&host, &mut budget, &mut heap).unwrap(), None);
+    for level in [Integrity::Sealed, Integrity::Frozen] {
+        assert_eq!(
+            heap.namespace_integrity(&host, &mut budget, ns, level),
+            Ok(NamespaceIntegrity::Uninitialized)
+        );
+        assert_eq!(
+            heap.test_integrity(&host, &mut budget, ns, level),
+            Err(Fault::Unsupported)
+        );
+        assert_eq!(
+            heap.set_integrity(&host, &mut budget, ns, level),
+            Err(Fault::Unsupported)
+        );
+    }
+    assert_eq!(heap.export(cell).unwrap(), None);
+    heap.set_export(&host, &mut budget, cell, Value::Null)
+        .unwrap();
+    let empty = finish(heap.create_namespace(&host, &mut budget, 1)).unwrap();
+    let start = budget.used(Resource::Fuel);
+    heap.set_integrity(&host, &mut budget, empty, Integrity::Frozen)
+        .unwrap();
+    let base = budget.used(Resource::Fuel) - start;
+    let start = budget.used(Resource::Fuel);
+    heap.set_integrity(&host, &mut budget, ns, Integrity::Sealed)
+        .unwrap();
+    let cost = budget.used(Resource::Fuel) - start;
+    // One visit per export, even if two of them alias the same cell.
+    assert!(cost >= base + 3);
+    policy.set(Resource::Fuel, Limit::Finite(cost - 1));
+    let mut restricted = Budget::new(&policy);
+    assert_eq!(
+        heap.set_integrity(&host, &mut restricted, ns, Integrity::Sealed),
+        Err(Fault::Exhausted(Resource::Fuel))
+    );
+    assert_eq!(
+        heap.set_integrity(&host, &mut budget, ns, Integrity::Frozen),
+        Err(Fault::Unsupported)
+    );
+    assert_eq!(heap.export(cell).unwrap(), Some(Value::Null));
     for v in [
         Value::Undefined,
         Value::Number(f64::NAN),

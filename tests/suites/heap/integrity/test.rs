@@ -6,7 +6,7 @@ use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, ObjectMethod};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind, Partial};
-use jillclimb_value::{ObjectId, PropertyKey, Value};
+use jillclimb_value::{ObjectId, ParameterId, PropertyKey, Value};
 
 /// Sealing preserves writable data and leaves inherited properties alone.
 /// Freezing includes symbols and retains accessor identity without a call.
@@ -145,6 +145,99 @@ fn virtual_array_length() {
             writable: false
         }
     );
+}
+
+/// Only a writable indexed property of a mapped arguments object can alias
+/// a parameter. Refusals publish no cell and leave a valid retry possible.
+#[test]
+fn mapping_requires_a_writable_argument() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&Local, &mut budget, 10, 3)).unwrap();
+        let [mapped, unmapped] = [true, false].map(|mapped| {
+            heap.create_object(&Local, &mut budget, ObjectKind::Arguments { mapped }, None)
+                .unwrap()
+        });
+        let index = heap.intern_index(&Local, &mut budget, 1).unwrap();
+        let padded = heap.intern_str(&Local, &mut budget, "01").unwrap();
+        let key = PropertyKey::String(index);
+        let data = Descriptor::data(Value::Null);
+        for (owner, name) in [(mapped, padded), (unmapped, index)] {
+            assert!(
+                heap.define(
+                    &Local,
+                    &mut budget,
+                    owner,
+                    PropertyKey::String(name),
+                    data.into()
+                )
+                .unwrap()
+            );
+        }
+        for (owner, name) in [(mapped, padded), (unmapped, index), (mapped, index)] {
+            assert!(matches!(
+                heap.map_parameter(&Local, &mut budget, owner, name, 1),
+                Err(Fault::InvalidState)
+            ));
+        }
+        for kind in [
+            Kind::Accessor {
+                get: None,
+                set: None,
+            },
+            Kind::Data {
+                value: Value::Null,
+                writable: false,
+            },
+        ] {
+            let descriptor = Descriptor { kind, ..data };
+            assert!(
+                heap.define(&Local, &mut budget, mapped, key, descriptor.into())
+                    .unwrap()
+            );
+            assert!(matches!(
+                heap.map_parameter(&Local, &mut budget, mapped, index, 1),
+                Err(Fault::InvalidState)
+            ));
+        }
+        assert!(
+            heap.define(&Local, &mut budget, mapped, key, data.into())
+                .unwrap()
+        );
+        assert!(matches!(
+            heap.map_parameter(&Local, &mut budget, mapped, index, 0),
+            Err(Fault::InvalidState)
+        ));
+        let wrong_kind = ParameterId::new(unmapped.index()).unwrap();
+        assert!(matches!(
+            heap.parameter_site(wrong_kind),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(heap.parameter_count(), 0);
+        let cell = heap
+            .map_parameter(&Local, &mut budget, mapped, index, 7)
+            .unwrap();
+        assert_eq!(heap.parameter_count(), 1);
+        assert_eq!(heap.parameter(cell).unwrap(), Value::Null);
+        heap.set_parameter(&Local, &mut budget, cell, Value::Boolean(true))
+            .unwrap();
+        heap.set_integrity(&Local, &mut budget, mapped, Integrity::Frozen)
+            .unwrap();
+        heap.set_parameter(&Local, &mut budget, cell, Value::Undefined)
+            .unwrap();
+        let site = heap.parameter_site(cell).unwrap();
+        assert_eq!((site.scope, site.owner, site.index), (7, mapped, 1));
+        for (name, expected) in [(index, Value::Boolean(true)), (padded, Value::Null)] {
+            let property = heap
+                .own(&Local, &mut budget, mapped, PropertyKey::String(name))
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(property.kind, Kind::Data { value, writable: false } if value == expected)
+            );
+        }
+    }
 }
 
 fn fixture(policy: &Policy) -> (Budget, Heap<Local>, ObjectId, [PropertyKey; 2]) {
