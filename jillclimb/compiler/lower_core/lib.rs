@@ -382,13 +382,14 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 
     /// Sizing reserves the same ordinal but has no image to write.
     fn reserve(&mut self, edge: Forward) -> Result<Option<Site>, Fault<H::Error>> {
-        let next = self
-            .layout
-            .instructions
-            .checked_add(1)
-            .ok_or(Fault::Overflow)?;
+        let Some(next) = self.layout.instructions.checked_add(1) else {
+            return Err(Fault::Overflow);
+        };
         let site = match &mut self.builder {
-            Some(builder) => Some(Site::open(*builder, edge)?),
+            Some(builder) => match Site::open(*builder, edge) {
+                Ok(site) => Some(site),
+                Err(error) => return Err(error.widen()),
+            },
             None => None,
         };
         self.layout.instructions = next;
@@ -414,7 +415,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     pub fn patch(&mut self, from: impl Into<Pending>, to: Target) -> Result<(), Fault<H::Error>> {
         let Pending { site, edge } = from.into();
         match (&mut self.builder, site) {
-            (Some(builder), Some(site)) => builder.resolve(site, edge, to),
+            (Some(builder), Some(site)) => builder.resolve(site, edge, to).map_err(Fault::widen),
             (None, None) => Ok(()),
             (Some(_), None) | (None, Some(_)) => Err(Fault::Bytecode(BytecodeError::ForeignPatch)),
         }

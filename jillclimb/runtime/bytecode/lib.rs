@@ -531,12 +531,12 @@ impl<H: CodeHost> Builder<H> {
     }
 
     pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::Error>> {
+        self.write_instruction(instruction).map_err(Fault::widen)
+    }
+
+    fn write_instruction(&mut self, instruction: Instruction) -> Result<Target, Fault<Infallible>> {
         let target = self.current();
-        self.instructions = match self.store(self.image.instruction(target), target.0, instruction)
-        {
-            Ok(next) => next,
-            Err(error) => return Err(error.widen()),
-        };
+        self.instructions = self.store(self.image.instruction(target), target.0, instruction)?;
         Ok(target)
     }
 
@@ -579,11 +579,11 @@ impl<H: CodeHost> Builder<H> {
 }
 
 impl<H: CodeHost> PendingWrites for Builder<H> {
-    type Error = Fault<H::Error>;
+    type Error = Fault<Infallible>;
 
     fn reserve(&mut self, forward: Forward) -> Result<NonZeroU32, Self::Error> {
         let pending = self.pending.checked_add(1).ok_or(Fault::Overflow)?;
-        self.emit(forward.to(Target(u32::MAX)))?;
+        self.write_instruction(forward.to(Target(u32::MAX)))?;
         self.pending = pending;
         NonZeroU32::new(self.instructions).ok_or(Fault::Overflow)
     }
@@ -598,10 +598,7 @@ impl<H: CodeHost> PendingWrites for Builder<H> {
             return Err(stale());
         }
         let range = self.image.instruction(site.target()).ok_or_else(stale)?;
-        let bytes = match self.slot(range) {
-            Ok(bytes) => bytes,
-            Err(error) => return Err(error.widen()),
-        };
+        let bytes = self.slot(range)?;
         // Compare and overwrite within one checked mutable view. This also
         // detects changed opcodes, operands and padding without decoding.
         let mut expected = [0; jillclimb_records::INSTRUCTION_BYTES];
@@ -643,7 +640,10 @@ impl<'a, H: CodeHost> Writer<'a, H> {
     }
 
     pub fn forward(&mut self, instruction: Forward) -> Result<Patch<'a>, Fault<H::Error>> {
-        let site = Site::open(self.builder, instruction)?;
+        let site = match Site::open(self.builder, instruction) {
+            Ok(site) => site,
+            Err(error) => return Err(error.widen()),
+        };
         Ok(Patch {
             owner: self.owner,
             site,
@@ -653,8 +653,11 @@ impl<'a, H: CodeHost> Writer<'a, H> {
 
     /// A failed write leaves the instruction pending and prevents publication.
     pub fn patch(&mut self, patch: Patch<'_>, to: Target) -> Result<(), Fault<H::Error>> {
-        let (site, edge) = patch.take(self.owner).map_err(Fault::Bytecode)?;
-        self.builder.resolve(site, edge, to)
+        let (site, edge) = match patch.take(self.owner) {
+            Ok(pair) => pair,
+            Err(error) => return Err(Fault::Bytecode(error)),
+        };
+        self.builder.resolve(site, edge, to).map_err(Fault::widen)
     }
 }
 
