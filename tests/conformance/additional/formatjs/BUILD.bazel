@@ -1,0 +1,22 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "formatjs",
+    src = "test.rs",
+    count = 19,
+    digest = "c81f7ac4d3cba706b6c3d787719990d5a343ae6cff0f51f75d79bc2ec3d9a755",
+    known_failures = [
+        "notation-composition/percent-tr",
+        "notation-composition/affix-zero",
+        "notation-composition/affix-neg-zero",
+        "notation-composition/affix-half",
+        "notation-composition/affix-negative",
+        "notation-composition/affix-nan",
+        "notation-composition/affix-infinity",
+        "notation-composition/affix-neg-infinity",
+        "notation-composition/accounting-long",
+        "notation-composition/round-9.995",
+        "notation-composition/round-9999.5",
+        "notation-composition/signed-endpoints",
+    ],
+)

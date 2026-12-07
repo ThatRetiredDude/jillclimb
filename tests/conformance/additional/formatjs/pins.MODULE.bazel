@@ -1,0 +1,13 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_formatjs",
+    files = {
+        "packages/intl-numberformat/LICENSE.md": "b1cc980e28e9e48f377db191578a9361494ca7117185b69dd66cabaf5b460fb7",
+        "packages/intl-numberformat/tests/notation-composition.test.ts": "808820db90feed6dae3ec5e9bcd10cbe7dfc9e26a2c9235afa46b944ada2d3fe",
+        "packages/intl-numberformat/tests/signDisplay-currency-zh-TW.test.ts": "77ba49de3861e45295dc288394213c33b28d2fe8b3f508e3dd1f11610ab15034",
+        "packages/intl-numberformat/tests/signDisplay-zh-TW.test.ts": "b2b500c4a7ed0a0661afbff17b06df7c6ac13f85d1eeff9969407c5845672f19",
+    },
+    project = "formatjs/formatjs",
+    revision = "62b73b7b1d9d43d3c90ab82f77ffa228b23616ea",
+)
