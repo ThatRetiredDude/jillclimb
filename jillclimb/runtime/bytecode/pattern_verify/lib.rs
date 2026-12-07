@@ -43,7 +43,7 @@ where
         }
     }
     let (mut storage, mut scratch) =
-        pin!(budget.storage(host, count, || host.regexp_pattern(count))).await?;
+        pin!(budget.storage(host, count, move || host.regexp_pattern(count))).await?;
     let result = match extent.view(storage.as_mut()) {
         Ok(slots) => literals(host, &mut scratch, image, bytes, code, slots),
         Err(error) => Err(error),

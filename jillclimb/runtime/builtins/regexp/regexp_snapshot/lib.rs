@@ -26,7 +26,7 @@ where
     let count = extent.slots();
     input.work(count)?;
     let (mut buffer, mut guard) =
-        pin!(budget.storage(host, count, || host.regexp_pattern(count))).await?;
+        pin!(budget.storage(host, count, move || host.regexp_pattern(count))).await?;
     let slots = buffer.as_mut();
     guard.check(host)?;
     let slots = extent.view(slots).map_err(Fault::widen)?;
