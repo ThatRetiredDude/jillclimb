@@ -3,7 +3,8 @@
 
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{
-    Decoder, Encoder, MigrationIssue, Reader, RecordStep, Section, SnapshotError, Writer,
+    Decoder, Encoder, MigrationError, MigrationIssue, Reader, RecordStep, Section, SnapshotAnchor,
+    SnapshotError, SnapshotOrigin, Writer,
 };
 use jillclimb_temporal::{Calendar, Date, DateTime, Instant, Slots, Temporal, Time, Zone};
 
@@ -13,6 +14,33 @@ const OFFSET_ZONES: RecordStep = RecordStep::new(Section::Temporal, 736);
 const NAMED_ZONES: RecordStep = RecordStep::new(Section::Temporal, 737);
 const REGIONAL_CALENDARS: RecordStep = RecordStep::new(Section::Temporal, 740);
 const EXTENDED_CALENDARS: RecordStep = RecordStep::new(Section::Temporal, 757);
+const UPGRADES: [RecordStep; 3] = [NAMED_ZONES, REGIONAL_CALENDARS, EXTENDED_CALENDARS];
+
+/// Identify the original slot domain for a qualified writer. A current
+/// image has no historical step. This lookup cannot authorize a checkpoint.
+pub fn writer_step(origin: SnapshotOrigin) -> Result<Option<RecordStep>, MigrationError> {
+    let Some(key) = origin.key() else {
+        return Ok(None);
+    };
+    let source = match key.anchor() {
+        SnapshotAnchor::Original => {
+            OFFSET_ZONES.admit(origin)?;
+            let mut source = OFFSET_ZONES;
+            for next in UPGRADES {
+                if key.ordinal() < next.first() {
+                    break;
+                }
+                source = next;
+            }
+            source
+        }
+        SnapshotAnchor::Stack => REGIONAL_CALENDARS,
+        SnapshotAnchor::Realms | SnapshotAnchor::Threaded | SnapshotAnchor::Integrated => {
+            EXTENDED_CALENDARS
+        }
+    };
+    Ok(Some(source))
+}
 
 pub fn write<H, W>(
     out: &mut Encoder<'_, H, W>,
@@ -64,7 +92,16 @@ where
     H: Host,
     R: Reader,
 {
-    let schema = original(input)?;
+    let schema = writer_step(input.origin())?;
+    if let Some(source) = schema {
+        // Pay each edge before reading the slot. Its tokens must still
+        // belong to the source domain and pass today's value checks.
+        for next in UPGRADES {
+            if source.first() < next.first() {
+                input.work(1)?;
+            }
+        }
+    }
     let tag = input.u8()?;
     let slots = match tag {
         0 | 4 => {
@@ -94,29 +131,6 @@ where
         _ => return Err(SnapshotError::malformed(schema)),
     };
     Temporal::new(slots).ok_or_else(|| SnapshotError::malformed(schema))
-}
-
-// Prepay each remaining identity-preserving upgrade. Retain the source
-// schema to check both the original and current domains before publication.
-fn original<H, R>(
-    input: &mut Decoder<'_, H, R>,
-) -> Result<Option<RecordStep>, SnapshotError<H::Error, R::Error>>
-where
-    H: Host,
-    R: Reader,
-{
-    let Some(writer) = OFFSET_ZONES.admit(input.origin())? else {
-        return Ok(None);
-    };
-    let mut source = OFFSET_ZONES;
-    for next in [NAMED_ZONES, REGIONAL_CALENDARS, EXTENDED_CALENDARS] {
-        if writer < next.first() {
-            input.work(1)?;
-        } else {
-            source = next;
-        }
-    }
-    Ok(Some(source))
 }
 
 fn date_time<H, R>(

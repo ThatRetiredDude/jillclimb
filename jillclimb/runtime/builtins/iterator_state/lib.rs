@@ -6,7 +6,8 @@ use core::ops::Range;
 
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{
-    Decoder, Encoder, MigrationIssue, Reader, RecordStep, Section, SnapshotError, Writer,
+    Decoder, Encoder, MigrationError, MigrationIssue, Reader, RecordStep, Section, SnapshotAnchor,
+    SnapshotError, SnapshotOrigin, Writer,
 };
 use jillclimb_value::ObjectId;
 
@@ -27,6 +28,32 @@ pub enum State {
 }
 
 impl State {
+    /// Identify the helper layout of a qualified writer. A current
+    /// image has no historical step. Heap references still require validation.
+    pub fn writer_step(origin: SnapshotOrigin) -> Result<Option<RecordStep>, MigrationError> {
+        let Some(key) = origin.key() else {
+            return Ok(None);
+        };
+        let source = match key.anchor() {
+            SnapshotAnchor::Original => {
+                CURSOR.admit(origin)?;
+                if key.ordinal() < BUFFERED.first() {
+                    CURSOR
+                } else {
+                    BUFFERED
+                }
+            }
+            SnapshotAnchor::Stack => {
+                return Err(RecordStep::new(Section::IteratorHelper, key.ordinal())
+                    .error(MigrationIssue::WriterMismatch));
+            }
+            SnapshotAnchor::Realms | SnapshotAnchor::Threaded | SnapshotAnchor::Integrated => {
+                BUFFERED
+            }
+        };
+        Ok(Some(source))
+    }
+
     /// The source, its captured next and the callback predate the
     /// helper. A flattened inner iterator and window history may be newer.
     /// Check object callability and private list lengths independently.
@@ -139,22 +166,19 @@ impl State {
         H: Host,
         R: Reader,
     {
-        let writer = CURSOR.admit(input.origin())?;
+        let schema = Self::writer_step(input.origin())?;
         let tag = input.u8()?;
-        let schema = match writer {
-            Some(at) if at < BUFFERED.first() => {
-                // The sole edge admits buffered histories. Completion and the
-                // before/after-yield discriminants keep their original fields.
-                match tag {
-                    0..=2 => input.work(1)?,
-                    3 => return Err(CURSOR.error(MigrationIssue::WriterMismatch).into()),
-                    _ => return Err(CURSOR.error(MigrationIssue::Malformed).into()),
-                }
-                Some(CURSOR)
+        if let Some(source) = schema
+            && source.first() == CURSOR.first()
+        {
+            // The sole edge admits buffered histories. Completion and the
+            // before/after-yield discriminants keep their original fields.
+            match tag {
+                0..=2 => input.work(1)?,
+                3 => return Err(CURSOR.error(MigrationIssue::WriterMismatch).into()),
+                _ => return Err(CURSOR.error(MigrationIssue::Malformed).into()),
             }
-            Some(_) => Some(BUFFERED),
-            None => None,
-        };
+        }
         let yielded = match tag {
             0 => return Ok(Self::Completed),
             1 => false,

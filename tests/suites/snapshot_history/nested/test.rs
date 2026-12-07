@@ -11,8 +11,9 @@ use jillclimb_interpreter::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_iterator_state::State;
 use jillclimb_snapshot::Atom::{U8, U16, U32, U64};
 use jillclimb_snapshot::{
-    Atom, Checkpoint, Decoder, Encoder, MigrationError, MigrationIssue, Reader, Section,
-    SnapshotError, SnapshotOrigin, SnapshotRecordError, Writer, WriterLayout,
+    Atom, Checkpoint, Decoder, Encoder, MigrationError, MigrationIssue, Reader, RecordStep,
+    Section, SnapshotAnchor, SnapshotError, SnapshotOrigin, SnapshotRecordError, Writer,
+    WriterLayout,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 use jillclimb_snapshot_history::record_fields;
@@ -120,21 +121,28 @@ impl<'a> Image<'a> {
     {
         let mut input = self.encoded.input();
         let (mut stream, live) = Decoder::realm(host, &mut input, &self.checkpoint, policy)?;
-        let current = SnapshotOrigin::CURRENT.version().number();
-        let mut exported = Output::new(self.encoding);
-        let mut out = Encoder::new(&Local, &mut exported, &live, current).unwrap();
         match self.kind {
             Kind::Temporal => {
                 let value = jillclimb_temporal_record::read(&mut stream)?;
                 stream.finish()?;
-                jillclimb_temporal_record::write(&mut out, value).unwrap();
+                self.export(&live, |out| {
+                    jillclimb_temporal_record::write(out, value).unwrap()
+                });
             }
             Kind::Helper => {
                 let value = State::read(&mut stream)?;
                 stream.finish()?;
-                value.write(&mut out).unwrap();
+                self.export(&live, |out| value.write(out).unwrap());
             }
         }
+        Ok(())
+    }
+
+    fn export(&self, live: &Budget, write: impl FnOnce(&mut Encoder<'_, Local, Output>)) {
+        let current = SnapshotOrigin::CURRENT.version().number();
+        let mut exported = Output::new(self.encoding);
+        let mut out = Encoder::new(&Local, &mut exported, live, current).unwrap();
+        write(&mut out);
         let next = out.finish().unwrap();
         assert_eq!(next.bytes(), self.checkpoint.bytes());
         assert_eq!(next.origin(), SnapshotOrigin::CURRENT);
@@ -144,7 +152,6 @@ impl<'a> Image<'a> {
             assert_eq!(input.read().unwrap(), Some(field));
         }
         assert_eq!(input.read().unwrap(), None);
-        Ok(())
     }
 
     fn rejects(&self, at: u16, issue: MigrationIssue) {
@@ -157,6 +164,57 @@ impl<'a> Image<'a> {
             panic!("wrong cause {result:?}")
         };
         assert_eq!(error, MigrationError::Record { section, at, issue });
+    }
+}
+
+/// Declarations use the complete writer key. An absent section reports
+/// the mismatched ordinal without granting authority to restore a realm.
+#[test]
+fn qualified_record_steps() {
+    use SnapshotAnchor::{Integrated, Original, Realms, Stack, Threaded};
+
+    let current = SnapshotOrigin::CURRENT;
+    assert!(
+        jillclimb_temporal_record::writer_step(current)
+            .unwrap()
+            .is_none()
+    );
+    assert!(State::writer_step(current).unwrap().is_none());
+    assert!(size_of::<Option<RecordStep>>() <= 4);
+    for (anchor, writers, temporal, helper) in [
+        (Original, 250..=735, None, None),
+        (Original, 736..=736, Some(736), None),
+        (Original, 737..=739, Some(737), None),
+        (Original, 740..=756, Some(740), None),
+        (Original, 757..=993, Some(757), None),
+        (Original, 994..=1188, Some(757), Some(994)),
+        (Original, 1189..=1325, Some(757), Some(1189)),
+        (Stack, 743..=746, Some(740), None),
+        (Realms, 1316..=1465, Some(757), Some(1189)),
+        (Threaded, 1326..=1377, Some(757), Some(1189)),
+        (Integrated, 1326..=1429, Some(757), Some(1189)),
+    ] {
+        for at in writers {
+            let origin = SnapshotOrigin::at(anchor, at).unwrap();
+            for (section, declared, expected) in [
+                (
+                    Section::Temporal,
+                    jillclimb_temporal_record::writer_step(origin),
+                    temporal,
+                ),
+                (Section::IteratorHelper, State::writer_step(origin), helper),
+            ] {
+                assert_eq!(
+                    declared.map(|step| step.unwrap().first()),
+                    expected.ok_or(MigrationError::Record {
+                        section,
+                        at,
+                        issue: MigrationIssue::WriterMismatch,
+                    }),
+                    "{anchor:?} {at} {section:?}"
+                );
+            }
+        }
     }
 }
 
