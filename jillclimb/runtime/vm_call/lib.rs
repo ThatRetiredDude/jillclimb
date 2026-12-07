@@ -1531,36 +1531,48 @@ where
         if matches!(method, Awaiting::Array(None) | Awaiting::Dispose(None)) {
             jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
         }
-        let step = match method {
+        // As in the synchronous dispatch, share one result slot. Widen
+        // a continuation only after the nested poll has returned.
+        let mut output = Err(Fault::InvalidState);
+        match method {
             Awaiting::Array(next) => {
                 let check = constructor_check(host, self.programs);
-                pin!(jillclimb_array_from_async::invoke(
-                    host,
-                    view.budget,
-                    self.heap,
-                    call,
-                    check,
-                    next.map(|(state, value)| (*state, value))
+                pin!(jillclimb_call::map_into(
+                    pin!(jillclimb_array_from_async::invoke(
+                        host,
+                        view.budget,
+                        self.heap,
+                        call,
+                        check,
+                        next.map(|(state, value)| (*state, value))
+                    )),
+                    |step| step.map_resume(Method::ArrayAsync),
+                    &mut output
                 ))
-                .await?
-                .map_resume(Method::ArrayAsync)
+                .await;
             }
-            Awaiting::Dispose(next) => pin!(jillclimb_async_dispose::invoke(
-                host,
-                view.budget,
-                self.heap,
-                call,
-                next.map(|(state, value)| (*state, value))
-            ))
-            .await?
-            .map_resume(Method::DisposeAsync),
-        };
-        match step {
-            AsyncStep::Run(ref step) => advance(host, stack, step, Resume::Method),
-            AsyncStep::Await(value, resume) => {
+            Awaiting::Dispose(next) => {
+                pin!(jillclimb_call::map_into(
+                    pin!(jillclimb_async_dispose::invoke(
+                        host,
+                        view.budget,
+                        self.heap,
+                        call,
+                        next.map(|(state, value)| (*state, value))
+                    )),
+                    |step| step.map_resume(Method::DisposeAsync),
+                    &mut output
+                ))
+                .await;
+            }
+        }
+        match output {
+            Ok(AsyncStep::Run(ref step)) => advance(host, stack, step, Resume::Method),
+            Ok(AsyncStep::Await(value, resume)) => {
                 native.resume = Some(Resume::Method(resume));
                 Ok(Flow::Async(Async::Value(value)))
             }
+            Err(error) => Err(error),
         }
     }
 
