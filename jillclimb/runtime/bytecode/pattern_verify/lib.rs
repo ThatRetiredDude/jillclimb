@@ -7,8 +7,8 @@ use core::pin::pin;
 use jillclimb_errors::BytecodeError;
 use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
 use jillclimb_records::{Constant, ConstantId, Encoding, INSTRUCTION_BYTES, Instruction};
-use jillclimb_regexp::{Error, capacity, parse_encoded};
-use jillclimb_regexp_host::{PatternHost, PatternSlot};
+use jillclimb_regexp::{Error, parse_encoded};
+use jillclimb_regexp_host::{PatternExtent, PatternHost, PatternSlot};
 use jillclimb_sections::Image;
 
 /// The structural pass found at least one literal. Reserve once even if
@@ -26,9 +26,11 @@ where
     let Ok(units) = usize::try_from(maximum) else {
         return Err(Fault::Overflow);
     };
-    let Some(count) = capacity(units) else {
-        return Err(Fault::Overflow);
+    let extent = match PatternExtent::for_units(units) {
+        Ok(extent) => extent,
+        Err(error) => return Err(error.widen()),
     };
+    let count = extent.slots();
     let Some(code) = bytes.get(image.instructions()) else {
         return Err(Fault::Capacity);
     };
@@ -42,11 +44,9 @@ where
     }
     let (mut storage, mut scratch) =
         pin!(budget.storage(host, count, || host.regexp_pattern(count))).await?;
-    let slots = storage.as_mut();
-    let result = if slots.len() == count {
-        literals(host, &mut scratch, image, bytes, code, slots)
-    } else {
-        Err(Fault::Capacity)
+    let result = match extent.view(storage.as_mut()) {
+        Ok(slots) => literals(host, &mut scratch, image, bytes, code, slots),
+        Err(error) => Err(error),
     };
     drop(storage);
     if let Err(stop) = scratch.poll(host) {

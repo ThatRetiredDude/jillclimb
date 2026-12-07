@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_regexp_host::{PatternHost, PatternSlot};
+use jillclimb_regexp_host::{PatternExtent, PatternHost, PatternSlot};
 use jillclimb_regexp_snapshot::check;
 use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Reader, SnapshotError};
 
@@ -41,7 +41,9 @@ impl PatternHost for Provider {
             Request::Refuse => return Err(ErrorKind::OutOfMemory.into()),
             Request::Short => slots - 1,
             Request::Long => slots + 1,
-            Request::Ready | Request::Pending | Request::CancelOnDrop => slots,
+            Request::Ready | Request::Pending | Request::CancelOnDrop | Request::Change { .. } => {
+                slots
+            }
         };
         let data = vec![PatternSlot::default(); count];
         assert!(!self.live.swap(true, Relaxed));
@@ -49,7 +51,8 @@ impl PatternHost for Provider {
             data,
             live: Arc::clone(&self.live),
             cancel: Arc::clone(&self.cancel),
-            cancel_on_drop: matches!(request, Request::CancelOnDrop),
+            request,
+            writes: 0,
         };
         if matches!(request, Request::Pending) {
             pending::<()>().await;
@@ -67,13 +70,18 @@ enum Request {
     Short,
     Long,
     CancelOnDrop,
+    Change {
+        delta: isize,
+        cancel: bool,
+    },
 }
 
 struct Scratch {
     data: Vec<PatternSlot>,
     live: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
-    cancel_on_drop: bool,
+    request: Request,
+    writes: usize,
 }
 
 impl AsRef<[PatternSlot]> for Scratch {
@@ -84,6 +92,14 @@ impl AsRef<[PatternSlot]> for Scratch {
 
 impl AsMut<[PatternSlot]> for Scratch {
     fn as_mut(&mut self) -> &mut [PatternSlot] {
+        self.writes += 1;
+        if self.writes == 2
+            && let Request::Change { delta, cancel } = self.request
+        {
+            let count = self.data.len().checked_add_signed(delta).unwrap();
+            self.data.resize(count, PatternSlot::default());
+            self.cancel.store(cancel, Relaxed);
+        }
         &mut self.data
     }
 }
@@ -91,7 +107,7 @@ impl AsMut<[PatternSlot]> for Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         assert!(self.live.swap(false, Relaxed));
-        if self.cancel_on_drop {
+        if matches!(self.request, Request::CancelOnDrop) {
             self.cancel.store(true, Relaxed);
         }
     }
@@ -236,5 +252,51 @@ fn suspended_requests() {
         *host.mode.lock().unwrap() = Request::Ready;
         host.cancel.store(false, Relaxed);
         verify(&host, &policy, "(?:ok)", "u").unwrap();
+    }
+}
+
+/// Empty patterns need a slot. Reject either arithmetic overflow before
+/// requesting storage, while keeping a program's optional extent one word.
+#[test]
+fn scratch_extent_boundaries() {
+    let last = (usize::MAX - 1) / 3;
+    let empty = PatternExtent::for_units(0).unwrap();
+    assert_eq!(empty.slots(), 1);
+    assert_eq!(
+        PatternExtent::for_units(last).unwrap().slots(),
+        last * 3 + 1
+    );
+    for count in [last + 1, usize::MAX] {
+        assert_eq!(PatternExtent::for_units(count), Err(Fault::Overflow));
+    }
+    assert_eq!(size_of::<Option<PatternExtent>>(), size_of::<usize>());
+}
+
+/// Restore cannot rely on the first provider view. A later resize aborts
+/// the restore, and cancellation at that borrow takes precedence.
+#[test]
+fn restore_rechecks_the_mutable_view() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for text in ["", "🚀", "("] {
+            for delta in [-1, 1] {
+                for cancel in [false, true] {
+                    let host = Provider::default();
+                    *host.mode.lock().unwrap() = Request::Change { delta, cancel };
+                    let result = verify(&host, &policy, text, "u");
+                    if cancel {
+                        assert!(matches!(
+                            result,
+                            Err(SnapshotError::Fault(Fault::Cancelled))
+                        ));
+                    } else {
+                        assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
+                    }
+                    assert_eq!(host.calls.load(Relaxed), 1);
+                    host.cancel.store(false, Relaxed);
+                    *host.mode.lock().unwrap() = Request::Ready;
+                    verify(&host, &policy, "🚀", "u").unwrap();
+                }
+            }
+        }
     }
 }

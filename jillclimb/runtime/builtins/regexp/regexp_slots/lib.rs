@@ -12,7 +12,7 @@ use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp::{Error, Flags, Pattern};
-use jillclimb_regexp_host::{PatternHost, PatternSlot};
+use jillclimb_regexp_host::{PatternExtent, PatternHost, PatternSlot};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -56,7 +56,9 @@ impl<'a> PatternSource<'a> {
     where
         H: PatternHost,
     {
-        let count = jillclimb_regexp::capacity(self.units.len()).ok_or(Fault::Overflow)?;
+        let count = PatternExtent::for_units(self.units.len())
+            .map_err(Fault::widen)?
+            .slots();
         budget.charge(host, Resource::Fuel, count)?;
         pin!(budget.storage(host, count, || host.regexp_pattern(count))).await
     }
@@ -98,10 +100,8 @@ impl<'a> PatternSource<'a> {
         budget.check(host)?;
         // The host supplied a new mutable view after reserve checked the
         // buffer. The pattern borrows this exact view for its whole lifetime.
-        let count = jillclimb_regexp::capacity(self.units.len()).ok_or(Fault::Overflow)?;
-        if slots.len() != count {
-            return Err(Fault::Capacity);
-        }
+        let extent = PatternExtent::for_units(self.units.len()).map_err(Fault::widen)?;
+        let slots = extent.view(slots).map_err(Fault::widen)?;
         match jillclimb_regexp::parse(self.units, self.flags, slots, || {
             budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
         }) {

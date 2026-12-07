@@ -3,12 +3,12 @@
 #![no_std]
 
 use core::convert::Infallible;
-use core::num::NonZeroUsize;
 use core::pin::pin;
 
 use jillclimb_parse_core::ParseError;
 use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
-use jillclimb_regexp::{Error, capacity, parse_literal};
+use jillclimb_regexp::{Error, parse_literal};
+use jillclimb_regexp_host::PatternExtent;
 use jillclimb_syntax::{Kind, Node};
 
 pub use jillclimb_regexp_host::{PatternHost, PatternSlot};
@@ -17,7 +17,7 @@ pub use jillclimb_regexp_host::{PatternHost, PatternSlot};
 struct Patterns<'a> {
     source: &'a str,
     nodes: &'a [Node],
-    slots: NonZeroUsize,
+    extent: PatternExtent,
 }
 
 impl<'a> Patterns<'a> {
@@ -31,26 +31,26 @@ impl<'a> Patterns<'a> {
         H: Host,
     {
         budget.poll(host).map_err(Stop::fault)?;
-        let mut count = 0;
+        let mut extent = None;
         for node in nodes {
             budget
                 .spend(host, Resource::ParseWork, 1)
                 .map_err(Stop::fault)?;
             if node.kind == Kind::RegExp {
                 let text = node.token.text(source).ok_or(Fault::InvalidState)?;
-                count = count.max(capacity(text.len()).ok_or(Fault::Overflow)?);
+                extent = extent.max(Some(PatternExtent::for_units(text.len())?));
             }
         }
-        let Some(slots) = NonZeroUsize::new(count) else {
+        let Some(extent) = extent else {
             return Ok(None);
         };
         budget
-            .spend(host, Resource::ParseWork, count)
+            .spend(host, Resource::ParseWork, extent.slots())
             .map_err(Stop::fault)?;
         Ok(Some(Self {
             source,
             nodes,
-            slots,
+            extent,
         }))
     }
 
@@ -65,9 +65,7 @@ impl<'a> Patterns<'a> {
         H: Host,
     {
         budget.poll(host).map_err(Stop::fault)?;
-        if slots.len() != self.slots.get() {
-            return Err(Fault::Capacity);
-        }
+        let slots = self.extent.view(slots)?;
         for node in self.nodes {
             budget
                 .spend(host, Resource::ParseWork, 1)
@@ -110,7 +108,7 @@ where
     let Some(patterns) = Patterns::new(host, budget, source, nodes).map_err(Fault::widen)? else {
         return Ok(());
     };
-    let count = patterns.slots.get();
+    let count = patterns.extent.slots();
     let (mut storage, mut reservation) =
         pin!(budget.storage(host, count, || host.regexp_pattern(count))).await?;
     let result = patterns.check(host, &mut reservation, storage.as_mut());
