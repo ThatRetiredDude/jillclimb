@@ -285,3 +285,75 @@ fn immutable_trap_invariants() {
          n===5 && Reflect.set(p,0,5) && a[0]===5",
     ]);
 }
+
+/// Proxy fields are read in order on both paths. Only an element coerces
+/// the value, after the last field, even if conversion calls two methods.
+#[test]
+fn intercepted_descriptor() {
+    cases(&[r"
+        var a = new BigInt64Array([7n]), log = '';
+        var v = {
+            valueOf() { log += ' valueOf'; return this },
+            toString() { log += ' toString'; return '-5' }
+        };
+        var d = new Proxy({ value: v, writable: true }, {
+            has(o, k) { log += ' ?' + k; return k in o },
+            get(o, k, receiver) {
+                if (receiver !== d) throw 1;
+                log += ' ' + k;
+                return o[k];
+            }
+        });
+        var key = { toString() { log += 'key'; return '0' } };
+        var fields = ' ?enumerable ?configurable ?value value ?writable writable ?get ?set';
+        var element = Reflect.defineProperty(a, key, d) && a[0] === -5n &&
+            log === 'key' + fields + ' valueOf toString';
+        log = '';
+        element && Object.defineProperty(a, '00', d) === a &&
+            log === fields && a['00'] === v && a[0] === -5n
+    "]);
+}
+
+/// Invalid accessors stop the read early. A mixed descriptor still reads
+/// its final field, whose own exception takes precedence. No write occurs.
+#[test]
+fn invalid_element_descriptor() {
+    cases(&[r"
+        var a = new Uint8Array([6]), log = '', thrown = {};
+        var key = { toString() { log += 'K'; return '0' } };
+        var v = { valueOf() { throw 1 } };
+        function rejected(d) {
+            try { Reflect.defineProperty(a, key, d) }
+            catch (e) {
+                if (e === thrown) log += 'X';
+                else if (e instanceof TypeError) log += 'T';
+                else throw e;
+            }
+        }
+        rejected(null);
+        rejected({ value: v, get: 1, get set() { throw thrown } });
+        rejected({ value: v, get: undefined, get set() { throw thrown } });
+        rejected({ value: v, get: undefined, set: undefined });
+        log === 'KTKTKXKT' && a[0] === 6
+    "]);
+}
+
+/// The last descriptor trap can remove or recreate the addressed element.
+/// Its live presence decides whether conversion runs.
+#[test]
+fn descriptor_trap_resizes_target() {
+    cases(&[r"
+        var b = new ArrayBuffer(1, { maxByteLength: 2 }), a = new Uint8Array(b);
+        var size = 0, calls = 0;
+        var d = new Proxy({ value: { valueOf() { calls++; return 259 } } }, {
+            has(o, k) {
+                if (k === 'set') b.resize(size);
+                return k in o;
+            }
+        });
+        var missing = !Reflect.defineProperty(a, 0, d) && calls === 0 && a.length === 0;
+        size = 2;
+        missing && Reflect.defineProperty(a, 1, d) && calls === 1 &&
+            a.length === 2 && a[0] === 0 && a[1] === 3
+    "]);
+}
