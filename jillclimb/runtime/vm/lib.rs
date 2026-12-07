@@ -1109,13 +1109,21 @@ impl<'h, H: Runtime> Realm<'h, H> {
             let Activation::Guest(context) = context else {
                 return Err(Fault::InvalidState);
             };
-            budget.charge(host, Resource::Fuel, 1)?;
+            if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+                return Err(stop.fault());
+            }
             let program = current(root, programs, context)?;
             let instruction = program.instruction(context.pc).ok_or(Fault::InvalidState)?;
             if !jillclimb_tail_call::keeps_scope_private(&instruction) {
                 environments.expose_call();
             }
-            let action = Action::select(instruction, slots, arguments, &program, heap.as_ref())?;
+            // Match the selected action directly to keep a second copy
+            // of this large result off the poll stack.
+            let action =
+                match Action::select(instruction, slots, arguments, &program, heap.as_ref()) {
+                    Ok(action) => action,
+                    Err(error) => return Err(error),
+                };
             let step = match action {
                 Action::Direct(step) => step.into(),
                 Action::SuperCall(op) => return Ok(Flow::SuperCall(op)),
@@ -1189,28 +1197,23 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     }
                 }
             };
-            budget.check(host)?;
-            return Ok(match step {
-                Step::Next => {
-                    context.advance()?;
-                    continue;
+            if let Err(stop) = budget.poll(host) {
+                return Err(stop.fault());
+            }
+            // Only ordinary completions advance after a successful register
+            // write. Neither operation can produce a host error.
+            let written: Result<(), Fault<Infallible>> = match step {
+                Step::Next => Ok(()),
+                Step::Write(dst, value) => write(slots, dst, value),
+                Step::SaveReference(dst, name, target) => {
+                    jillclimb_reference_slot::write(slots, dst, name, target)
                 }
                 Step::Jump(target) => {
                     context.pc = target;
                     continue;
                 }
-                Step::Write(dst, value) => {
-                    write(slots, dst, value)?;
-                    context.advance()?;
-                    continue;
-                }
-                Step::SaveReference(dst, name, target) => {
-                    jillclimb_reference_slot::write(slots, dst, name, target)?;
-                    context.advance()?;
-                    continue;
-                }
-                Step::Error(kind) => Flow::Error(kind),
-                Step::Throw(reason) => Flow::Complete(None, Err(reason)),
+                Step::Error(kind) => return Ok(Flow::Error(kind)),
+                Step::Throw(reason) => return Ok(Flow::Complete(None, Err(reason))),
                 Step::Return(value) => return finish_guest(host, stack, stores, Ok(value)),
                 Step::Call(target, args) => {
                     return Flow::call(host, stack, heap.as_ref(), instruction, target, args);
@@ -1219,7 +1222,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     let realm = environments.realm(context.base)?;
                     return pin!(jillclimb_vm_call::suspend(host, stack, realm, dst, step)).await;
                 }
-            });
+            };
+            if let Err(fault) = written {
+                return Err(fault.widen());
+            }
+            if let Err(fault) = context.advance() {
+                return Err(fault.widen());
+            }
         }
     }
 }

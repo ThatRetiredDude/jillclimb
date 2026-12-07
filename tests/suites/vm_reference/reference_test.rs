@@ -146,6 +146,57 @@ fn suspended_reference_is_realm_local() {
     }
 }
 
+/// Nested name assignments retain the original sum but see a replacement
+/// setter after yield. Failed writes and a loop continue run finally once.
+#[test]
+fn resume_nested_assignments() {
+    let start = program(
+        "'use strict';
+         let trace = '', total = 1, inner = 0;
+         Object.defineProperty(globalThis, 'item', {
+             configurable: true,
+             get() { trace += 'G'; return null; },
+             set() { throw 'stale'; }
+         });
+         function* update() {
+             for (let i = 0; i < 3; ++i) {
+                 try {
+                     if (i === 1) continue;
+                     total += (item ??= (inner = yield i));
+                 } finally { trace += i; }
+             }
+             return total;
+         }
+         const it = update(), paused = it.next();
+         !paused.done && paused.value === 0 && trace === 'G' && inner === 0",
+    );
+    let resume = program(
+        "'use strict';
+         total = 50;
+         Object.defineProperty(globalThis, 'item', {
+             get() { trace += 'g'; return inner; },
+             set(value) {
+                 if (this !== globalThis || value !== 4 || inner !== 4) throw 'order';
+                 trace += 'S';
+                 if (fail) throw 'stop';
+             }
+         });
+         let result, caught;
+         try { result = it.next(4); } catch (error) { caught = error; }
+         it.next().done && inner === 4 && (fail
+             ? caught === 'stop' && total === 50 && trace === 'GS0'
+             : result.done && result.value === 9 && total === 9 && trace === 'GS01g2')",
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        for mode in ["const fail = false", "const fail = true"] {
+            let realm = Realm::new(&Local, &policy);
+            run(realm.execute(&program(mode))).unwrap();
+            assert_eq!(run(realm.execute(&start)).unwrap(), Value::Boolean(true));
+            assert_eq!(run(realm.execute(&resume)).unwrap(), Value::Boolean(true));
+        }
+    }
+}
+
 /// Immutable writes report a fresh intrinsic `TypeError` without revealing
 /// names or values, invoking guest code, or undoing right-hand effects.
 #[test]
