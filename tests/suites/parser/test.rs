@@ -1213,6 +1213,33 @@ fn module_names() {
     );
 }
 
+/// A probe chain wrapping around the name table must distinguish exports
+/// and separate attribute clauses, while rejecting aliases within a clause.
+#[test]
+fn module_name_probe_wraps() {
+    // With 31 nodes every name ending in 'z' starts in the same bucket.
+    let prefix = "export {z,az,bz,cz,dz,ez,fz,gz,hz,iz} from 'm' \
+                  with {z:'0',az:'1',bz:'2',cz:'3'};\
+                  import 'n' with {z:'4',az:'5',bz:'6',";
+    let valid = format!(r"{prefix}'\x63z':'7'}}");
+    check_module_work(&valid);
+    let duplicate = format!(r"{prefix}'\x62z':'7'}}");
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    assert!(matches!(
+        run(parse(&host, &mut budget, &duplicate, true, false)),
+        Err(ParseError::Syntax(at)) if at == prefix.len()
+    ));
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    let tree = run(parse(&host, &mut budget, &valid, true, false)).unwrap();
+    assert!(
+        tree.nodes()
+            .unwrap()
+            .iter()
+            .all(|node| node.scratch.is_none())
+    );
+}
+
 /// At every work cutoff the parser releases its storage, including
 /// entries for colliding export names and replaced function definitions.
 #[test]
