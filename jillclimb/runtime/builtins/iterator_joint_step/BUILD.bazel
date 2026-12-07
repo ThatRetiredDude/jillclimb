@@ -13,6 +13,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/iterator_record",
         "//jillclimb/runtime/builtins/iterator_result",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
