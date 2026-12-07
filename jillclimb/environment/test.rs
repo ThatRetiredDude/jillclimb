@@ -280,6 +280,102 @@ fn restore_rejects_malformed_and_releases_partial_storage() {
     }
 }
 
+/// Restoring a pair of ordinary or private names costs a lookup per
+/// name and one comparison. Invalid owners and shortages release storage.
+#[test]
+fn restore_name_chains_with_exact_work() {
+    use environment::SnapshotLink;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        for private in [false, true] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, 4)).unwrap();
+            let object = ObjectId::new(1);
+            let with = env.nest_with(&host, &mut budget, GLOBAL, object).unwrap();
+            let scope = env.nest_checked(&host, &mut budget, with).unwrap();
+            let mut batch = env.declarations(scope).unwrap();
+            let names = [(X, BindingKind::Immutable), (Y, BindingKind::FunctionName)];
+            for (name, kind) in names {
+                if private {
+                    batch.private(&host, &mut budget, name).unwrap().unwrap();
+                } else {
+                    batch
+                        .create(&host, &mut budget, name, kind, None)
+                        .unwrap()
+                        .unwrap();
+                }
+            }
+            batch.commit(&host, &mut budget).unwrap();
+            let mut data = Tape::default();
+            let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+            env.write_snapshot(&mut out).unwrap();
+            let checkpoint = out.finish().unwrap();
+
+            // The with scope precedes the two declarations. An in-range
+            // index for that scope is still an invalid declaration owner.
+            assert_eq!(data.0[9], Atom::U8(if private { 9 } else { 2 }));
+            assert_eq!(data.0[10], Atom::U32(scope.index()));
+            let work = data.0.len() + 3;
+            for (edit, limit) in [
+                (Some((1, Atom::U32(3))), work),
+                (Some((9, Atom::U8(255))), work),
+                (Some((10, Atom::U32(with.index()))), work),
+                (None, work - 1),
+                (None, work),
+            ] {
+                let mut tape = data.clone();
+                if let Some((pos, field)) = edit {
+                    tape.0[pos] = field;
+                }
+                let mut ceiling = policy.clone();
+                ceiling.set(Resource::SnapshotWork, Limit::Finite(limit));
+                let (mut input, mut staged) =
+                    Decoder::new(&host, &mut tape, &checkpoint, &ceiling, 1).unwrap();
+                let result = done(Environments::read_linked_snapshot(
+                    &host,
+                    &mut staged,
+                    &mut input,
+                    |v| Ok([Value::String(X), Value::String(Y), Value::Object(object)].contains(&v)),
+                    |_, _| Ok(false),
+                    |link| Ok(private && matches!(link, SnapshotLink::PrivateName(X | Y))),
+                    |_, _, _| Ok(false),
+                ));
+                if edit.is_some() {
+                    assert!(matches!(result, Err(SnapshotError::Invalid)));
+                } else if limit < work {
+                    assert!(matches!(
+                        result,
+                        Err(SnapshotError::Fault(Fault::Exhausted(
+                            Resource::SnapshotWork
+                        )))
+                    ));
+                } else {
+                    let copy = result.unwrap();
+                    input.finish().unwrap();
+                    assert_eq!(copy.with_object(with), Ok(Some(object)));
+                    for (name, kind) in names {
+                        if private {
+                            let id = copy
+                                .resolve_private(&host, &mut staged, scope, name)
+                                .unwrap()
+                                .unwrap();
+                            assert_eq!(copy.check_private(id), Ok((scope, name)));
+                        } else {
+                            let id = copy.own(&host, &mut staged, scope, name).unwrap().unwrap();
+                            assert_eq!(copy.binding_kind(id), Ok(kind));
+                        }
+                    }
+                    continue;
+                }
+                assert_eq!(staged.used(Resource::MemoryBytes), 0);
+                assert_eq!(staged.used(Resource::HostOperations), 0);
+            }
+        }
+    }
+}
+
 fn done<T>(future: impl Future<Output = T>) -> T {
     let Poll::Ready(result) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
         panic!("unexpected suspension");
@@ -402,6 +498,34 @@ fn live_imports() {
         env.create(&host, &mut budget, a, X, BindingKind::Immutable),
         Err(Fault::InvalidState)
     );
+}
+
+/// Scope and binding handles from independent stores can share an
+/// index. Reads and writes to a record of the wrong kind must fail.
+#[test]
+fn mismatched_record_kinds() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut first = Environments::new();
+    let mut second = Environments::new();
+    done(first.reserve(&host, &mut budget, 1)).unwrap();
+    done(second.reserve(&host, &mut budget, 1)).unwrap();
+    let cell = first
+        .create(&host, &mut budget, GLOBAL, X, BindingKind::Mutable)
+        .unwrap();
+    let block = second.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    assert_eq!(cell.index(), block.index());
+    assert_eq!(first.outer(block), Err(Fault::InvalidState));
+    assert_eq!(second.get(cell), Err(Fault::InvalidState));
+    assert_eq!(
+        second.initialize(&host, &mut budget, cell, Value::Null),
+        Err(Fault::InvalidState)
+    );
+    assert!(matches!(
+        second.kind(block),
+        Ok(environment::ScopeKind::Lexical)
+    ));
+    assert_eq!(first.get(cell), Ok(None));
 }
 
 /// A refused, malformed or dropped storage request never publishes or
@@ -929,6 +1053,63 @@ fn parameter_mapping_is_atomic() {
     }
 }
 
+/// An invalid mapped parameter rolls back earlier links. Retrying with
+/// only the initialized mutable parameter preserves the other binding.
+#[test]
+fn reject_unmappable_parameter() {
+    use value::ParameterId;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        for kind in [BindingKind::Mutable, BindingKind::Immutable] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::default();
+            done(env.reserve(&host, &mut budget, 3)).unwrap();
+            let callee = ObjectId::new(1);
+            let base = env
+                .nest_callee(&host, &mut budget, GLOBAL, callee, Value::Null, None)
+                .unwrap();
+            let empty = |_: &mut Budget, _| panic!("empty scope called linker");
+            assert_eq!(
+                env.map_arguments(&host, &mut budget, GLOBAL, empty),
+                Err(Fault::InvalidState)
+            );
+            env.map_arguments(&host, &mut budget, base, empty).unwrap();
+            let x = env
+                .create(&host, &mut budget, base, X, BindingKind::Mutable)
+                .unwrap();
+            env.initialize(&host, &mut budget, x, Value::Null).unwrap();
+            let y = env.create(&host, &mut budget, base, Y, kind).unwrap();
+            if kind == BindingKind::Immutable {
+                env.initialize(&host, &mut budget, y, Value::Boolean(true))
+                    .unwrap();
+            }
+            let original = env.get(y).unwrap();
+            assert!(!env.delete(&host, &mut budget, y).unwrap());
+            let first = ParameterId::new(1).unwrap();
+            let second = ParameterId::new(2).unwrap();
+            let mut visited = Vec::new();
+            let result = env.map_arguments(&host, &mut budget, base, |_, name| {
+                visited.push(name);
+                Ok(Some(if name == X { first } else { second }))
+            });
+            assert_eq!(visited, [X, Y]);
+            assert_eq!(result, Err(Fault::InvalidState));
+            assert_eq!(env.parameter_count(), 0);
+            assert_eq!(env.get(x), Ok(Some(Value::Null)));
+            assert_eq!(env.get(y), Ok(original));
+            env.map_arguments(&host, &mut budget, base, |_, name| {
+                Ok((name == X).then_some(first))
+            })
+            .unwrap();
+            assert_eq!(env.parameter_count(), 1);
+            assert_eq!(env.parameter(x), Ok(Some(first)));
+            assert_eq!(env.parameter(y), Ok(None));
+            assert_eq!(env.get(y), Ok(original));
+        }
+    }
+}
+
 /// Fuel exhaustion or cancellation during linking must revert earlier
 /// links even though the budget can no longer pay for new work.
 #[test]
@@ -1111,6 +1292,70 @@ fn grouped_eval_scopes() {
             );
             assert!(env.own(&host, &mut probe, nested, Y).unwrap().is_none());
         }
+    }
+}
+
+/// Eval cannot install a local variable across an activation or create an
+/// uninitialized or global deletable cell. Refusal leaves both chains usable.
+#[test]
+fn eval_variable_destinations() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::default();
+        done(env.reserve(&host, &mut budget, 3)).unwrap();
+        let callee = ObjectId::new(1);
+        let base = env
+            .nest_callee(&host, &mut budget, GLOBAL, callee, Value::Null, None)
+            .unwrap();
+        let nested = env.nest_checked(&host, &mut budget, base).unwrap();
+        for lexical in [GLOBAL, base, nested] {
+            assert!(matches!(
+                env.eval_declarations(&host, &mut budget, lexical, GLOBAL),
+                Err(Fault::InvalidState)
+            ));
+        }
+        assert_eq!(
+            env.eval_conflict(&host, &mut budget, nested, GLOBAL, X),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(
+            env.declarations(GLOBAL).unwrap().create(
+                &host,
+                &mut budget,
+                X,
+                BindingKind::EvalVar,
+                Some(Value::Null)
+            ),
+            Err(Fault::InvalidState)
+        );
+        let mut group = env
+            .eval_declarations(&host, &mut budget, nested, nested)
+            .unwrap();
+        assert_eq!(
+            group.create(&host, &mut budget, X, BindingKind::EvalVar, None),
+            Err(Fault::InvalidState)
+        );
+        let id = group
+            .create(
+                &host,
+                &mut budget,
+                X,
+                BindingKind::EvalVar,
+                Some(Value::Null),
+            )
+            .unwrap()
+            .unwrap();
+        assert!(group.variable_conflict(&host, &mut budget, X).unwrap());
+        assert!(!group.variable_conflict(&host, &mut budget, Y).unwrap());
+        group.commit(&host, &mut budget).unwrap();
+        assert_eq!(env.own(&host, &mut budget, GLOBAL, X), Ok(None));
+        assert_eq!(env.own(&host, &mut budget, nested, X), Ok(Some(id)));
+        assert_eq!(env.own(&host, &mut budget, base, X), Ok(None));
+        assert_eq!(env.binding_kind(id), Ok(BindingKind::EvalVar));
+        assert!(env.delete(&host, &mut budget, id).unwrap());
+        assert_eq!(env.own(&host, &mut budget, nested, X), Ok(None));
+        assert!(env.known_binding(&host, &mut budget, nested, X).unwrap());
     }
 }
 
