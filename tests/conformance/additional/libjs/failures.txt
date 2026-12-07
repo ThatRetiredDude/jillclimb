@@ -36,18 +36,10 @@ builtins/Iterator/Iterator.zipKeyed.js::errors::@@iterator returns a non-Object
 builtins/Proxy/Proxy.handler-apply.js::[[Call]] invariants::target must have a [[Call]] slot
 builtins/Proxy/Proxy.handler-construct.js::[[Construct]] invariants::target must have a [[Construct]] slot
 builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap can't return false
-builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap cannot return true for a non-extensible target if the property does not exist
-builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap cannot return true for a non-configurable property if it doesn't already exist on the target
-builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap cannot return true for a non-configurable property if it already exists as a configurable property
 builtins/Proxy/Proxy.handler-deleteProperty.js::[[Delete]] invariants::cannot report a non-configurable own property as deleted
 builtins/Proxy/Proxy.handler-get.js::[[Get]] invariants::returned value must match the target property value if the property is non-configurable and non-writable
 builtins/Proxy/Proxy.handler-get.js::[[Get]] invariants::returned value must be undefined if the property is a non-configurable accessor with no getter
 builtins/Proxy/Proxy.handler-get.js::__$$TOP_LEVEL$$__::Proxy handler that has the Proxy itself as its prototype
-builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[[GetOwnProperty]] invariants::must return an object or undefined
-builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[[GetOwnProperty]] invariants::cannot return undefined for a non-configurable property
-builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[[GetOwnProperty]] invariants::cannot return undefined for an existing property if the target is non-extensible
-builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[[GetOwnProperty]] invariants::invalid property descriptors
-builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js::[[GetOwnProperty]] invariants::cannot report a property as non-configurable if it does not exist or is non-configurable
 builtins/Proxy/Proxy.handler-getPrototypeOf.js::[[GetPrototypeOf]] invariants::must return an object or null
 builtins/Proxy/Proxy.handler-getPrototypeOf.js::[[GetPrototypeOf]] invariants::different return object for non-extensible target
 builtins/Proxy/Proxy.handler-has.js::[[Has]] invariants::cannot return false if the property exists and is non-configurable
