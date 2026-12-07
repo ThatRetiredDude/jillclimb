@@ -12,6 +12,10 @@ use jillclimb_records::{
 };
 use jillclimb_sections::{CompileOptions, Goal, Image};
 
+const STEP: Step = Step::ScriptScopes;
+const MALFORMED: CodeMigrationError = STEP.malformed(CodeRecord::Instruction);
+const INCOMPATIBLE: CodeMigrationError = STEP.incompatible(CodeRecord::Instruction);
+
 struct Context<'a, H> {
     step: Step,
     host: &'a H,
@@ -97,7 +101,7 @@ impl<'a, H: Host> Context<'a, H> {
                 break;
             };
             if kind == Declaration::GlobalFunction {
-                // This writer marked hoists explicitly.
+                // This writer marked hoists. ScriptScopes checks each pair.
                 return Ok(());
             }
             has_var |= kind == Declaration::Var;
@@ -315,6 +319,144 @@ impl<'a, H: Host> Context<'a, H> {
         }
         Ok(())
     }
+
+    fn inspect(&mut self, options: CompileOptions) -> Result<Option<Hoists>, Cause> {
+        let mut prefix = 0;
+        let mut first = None;
+        let mut last = 0;
+        for index in 0..self.code.len() {
+            self.work(0)?;
+            let op = self.read(index)?;
+            if matches!(
+                op,
+                Instruction::EnterCatchScope | Instruction::StoreScriptFunction { .. }
+            ) {
+                return Err(INCOMPATIBLE.into());
+            }
+            if let Instruction::Declare { kind, .. } = op {
+                if kind == Declaration::GlobalFunction {
+                    if options.goal == Goal::Module || prefix != index {
+                        return Err(INCOMPATIBLE.into());
+                    }
+                    first.get_or_insert(index);
+                    last = index.checked_add(1).ok_or(Stop::Overflow)?;
+                }
+                if prefix == index {
+                    prefix = index.checked_add(1).ok_or(Stop::Overflow)?;
+                }
+            }
+            if let Instruction::Handler { target, .. } = op {
+                let at = usize::try_from(target.0).map_err(|_| Stop::Overflow)?;
+                if at <= index {
+                    return Err(MALFORMED.into());
+                }
+                if self.read(at)? == Instruction::EnterScope {
+                    let previous = self.read(at.checked_sub(1).ok_or(MALFORMED)?)?;
+                    if !matches!(previous, Instruction::Jump { target: skip } if skip.0 > target.0)
+                    {
+                        return Err(INCOMPATIBLE.into());
+                    }
+                }
+            }
+        }
+        let Some(first) = first else { return Ok(None) };
+        let end =
+            usize::try_from(self.function(FunctionId(0))?.entry.0).map_err(|_| Stop::Overflow)?;
+        let mut next = prefix;
+        for index in first..last {
+            self.work(0)?;
+            let Instruction::Declare { name, kind } = self.read(index)? else {
+                return Err(MALFORMED.into());
+            };
+            if matches!(kind, Declaration::Let | Declaration::Const) {
+                continue;
+            }
+            if kind != Declaration::GlobalFunction {
+                return Err(INCOMPATIBLE.into());
+            }
+            let closure = self.read(next)?;
+            let store = self.declared_store(next.checked_add(1).ok_or(Stop::Overflow)?)?;
+            next = next.checked_add(2).ok_or(Stop::Overflow)?;
+            let Instruction::Closure { dst, function } = closure else {
+                return Err(INCOMPATIBLE.into());
+            };
+            if next >= end || store.src != dst || (options.strict && !store.strict) {
+                return Err(INCOMPATIBLE.into());
+            }
+            let info = self.function(function)?;
+            if !declaration_kind(info.kind)
+                || info.name != Some(store.name)
+                || info.strict != store.strict
+            {
+                return Err(STEP.incompatible(CodeRecord::Function).into());
+            }
+            if !self.equal_names(name, store.name)? {
+                return Err(STEP.incompatible(CodeRecord::Constant).into());
+            }
+        }
+        Ok(Some(Hoists {
+            declarations: first..last,
+            closures: prefix,
+        }))
+    }
+
+    /// This prefix contains only declarations. Ordinary branch targets and
+    /// function entries must remain outside it. Preserve the order of both
+    /// lexical and variable bindings, which are instantiated separately.
+    fn group_functions(&mut self, hoists: Hoists) -> Result<(), Cause> {
+        let first = hoists.declarations.start;
+        let mut end = hoists.declarations.end;
+        for index in hoists.declarations.rev() {
+            self.work(0)?;
+            let op = self.read(index)?;
+            if !matches!(
+                op,
+                Instruction::Declare {
+                    kind: Declaration::GlobalFunction,
+                    ..
+                }
+            ) {
+                end = end.checked_sub(1).ok_or(MALFORMED)?;
+                self.write(end, op)?;
+            }
+        }
+        // The verified pairs still hold every function name in source order.
+        let mut next = hoists.closures;
+        for index in first..end {
+            self.work(0)?;
+            let store = next.checked_add(1).ok_or(Stop::Overflow)?;
+            let NameStore { name, src, .. } = self.declared_store(store)?;
+            self.write(
+                index,
+                Instruction::Declare {
+                    name,
+                    kind: Declaration::GlobalFunction,
+                },
+            )?;
+            self.write(store, Instruction::StoreScriptFunction { name, src })?;
+            next = next.checked_add(2).ok_or(Stop::Overflow)?;
+        }
+        Ok(())
+    }
+
+    /// Unbound catches and finally clauses load a constant at the target.
+    /// A scope later in those handlers remains an ordinary lexical block.
+    fn catches(&mut self) -> Result<(), Cause> {
+        for index in 0..self.code.len() {
+            self.work(0)?;
+            if let Instruction::Handler { target, .. } = self.read(index)? {
+                let at = usize::try_from(target.0).map_err(|_| Stop::Overflow)?;
+                let op = self.read(at)?;
+                if op == Instruction::EnterCatchScope {
+                    return Err(INCOMPATIBLE.into());
+                }
+                if op == Instruction::EnterScope {
+                    self.write(at, Instruction::EnterCatchScope)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Operands from one decoded record. Its enclosing declarations and
@@ -334,10 +476,16 @@ impl NameStore {
     }
 }
 
+struct Hoists {
+    declarations: Range<usize>,
+    closures: usize,
+}
+
 #[derive(Clone, Copy)]
 enum Edge {
     EarlyScript,
     StrictParameters,
+    ScriptScopes,
 }
 
 // A scan cannot receive host errors. Widen once so large embedder error
@@ -406,6 +554,7 @@ where
             Edge::StrictParameters,
             image.sections.functions != 0 && path.steps().contains(&Step::StrictAssignments),
         ),
+        (Edge::ScriptScopes, path.steps().contains(&STEP)),
     ] {
         if required && let Err(error) = upgrade(host, budget, image, options, bytes, edge) {
             return Err(error.widen());
@@ -431,6 +580,7 @@ where
         Edge::EarlyScript => (Step::References, 2),
         // Pay for individual functions and scanned regions instead.
         Edge::StrictParameters => (Step::StrictAssignments, 0),
+        Edge::ScriptScopes => (STEP, 6),
     };
     let invalid = step.malformed(CodeRecord::Instruction);
     budget.spend(host, Resource::VerifyWork, 0)?;
@@ -457,6 +607,12 @@ where
     match edge {
         Edge::EarlyScript => context.reject_ambiguous(options)?,
         Edge::StrictParameters => context.strict_parameters()?,
+        Edge::ScriptScopes => {
+            if let Some(hoists) = context.inspect(options)? {
+                context.group_functions(hoists)?;
+            }
+            context.catches()?;
+        }
     }
     context.work(0)?;
     Ok(())

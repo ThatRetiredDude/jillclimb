@@ -975,8 +975,8 @@ where
     pin!(context.run(action)).await
 }
 
-/// Prepare the next guest call. Failed allocation of a thenable's pair
-/// leaves the original job in the FIFO.
+/// Prepare the next guest call. Loads require an explicitly supplied loader.
+/// Failed allocation of a resolving pair leaves the original job in the FIFO.
 pub async fn next_job<H>(
     host: &H,
     budget: &mut Budget,
@@ -1005,13 +1005,7 @@ where
             if !promise.start_thenable(resolver) {
                 return Err(Fault::InvalidState);
             }
-            pin!(heap.reserve(host, budget, 9, 10)).await?;
-            let mut batch = heap.batch();
-            let pair = Functions::new(host, budget, &mut batch)?.callbacks(resolver)?;
-            batch.commit_transition(host, budget, resolver.promise(), |budget| {
-                jobs.pop(host, budget)?;
-                Ok(ObjectKind::Promise(promise))
-            })?;
+            let pair = pin!(issue(host, budget, heap, jobs, resolver, promise)).await?;
             Action::call(
                 then,
                 Value::Object(thenable),
@@ -1021,6 +1015,16 @@ where
                     returns: Delivery::Undefined,
                 },
             )
+        }
+        Job::Import(_) => {
+            return Err(Fault::MissingCapability(
+                jillclimb_policy::Capability::ModuleLoader,
+            ));
+        }
+        Job::Imported { .. } | Job::ImportReaction(_) => {
+            let (promise, resolver, outcome) = import_delivery(heap, queued.job)?;
+            let pair = pin!(issue(host, budget, heap, jobs, resolver, promise)).await?;
+            settlement_call(pair, outcome, Next::Forward)
         }
         Job::Reaction { promise, reactions } => {
             let ObjectKind::Promise(source) = heap.kind(promise)? else {
@@ -1046,6 +1050,83 @@ where
         return Err(Fault::InvalidState);
     };
     Ok(Some(step))
+}
+
+/// Both paths issue the same resolving functions. A successful evaluation
+/// looks up the namespace's live `then` when this job runs.
+fn import_delivery<H>(
+    heap: &Heap<H>,
+    job: Job,
+) -> Result<(Promise, Resolver, Settlement), Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let (id, promise, resolver, result) = match job {
+        Job::Imported {
+            promise: id,
+            result,
+        } => {
+            let ObjectKind::Promise(mut promise) = heap.kind(id)? else {
+                return Err(Fault::InvalidState);
+            };
+            let resolver = promise.start_imported().ok_or(Fault::InvalidState)?;
+            (id, promise, resolver, result)
+        }
+        Job::ImportReaction(reaction) => {
+            let ObjectKind::Promise(mut promise) = heap.kind(reaction.promise)? else {
+                return Err(Fault::InvalidState);
+            };
+            let ObjectKind::Promise(source) = heap.kind(reaction.evaluation)? else {
+                return Err(Fault::InvalidState);
+            };
+            let (resolver, result) = reaction
+                .start(&mut promise, &source)
+                .ok_or(Fault::InvalidState)?;
+            (reaction.promise, promise, resolver, result)
+        }
+        Job::Thenable { .. } | Job::Reaction { .. } | Job::Import(_) => {
+            return Err(Fault::InvalidState);
+        }
+    };
+    if resolver.promise() != id {
+        return Err(Fault::InvalidState);
+    }
+    let outcome = match result {
+        Ok(namespace) => {
+            if !matches!(heap.kind(namespace)?, ObjectKind::ModuleNamespace { .. }) {
+                return Err(Fault::InvalidState);
+            }
+            Settlement::Fulfilled(Value::Object(namespace))
+        }
+        Err(reason) => {
+            heap.check_value(reason)?;
+            Settlement::Rejected(reason)
+        }
+    };
+    Ok((promise, resolver, outcome))
+}
+
+/// Publish both callbacks and release the resolving pair with the dequeue.
+/// No guest code can observe a partially issued pair.
+async fn issue<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    jobs: &mut Jobs<H>,
+    resolver: Resolver,
+    promise: Promise,
+) -> Result<Callbacks, Fault<H::Error>>
+where
+    H: HeapHost + JobHost,
+{
+    pin!(heap.reserve(host, budget, 9, 10)).await?;
+    let mut batch = heap.batch();
+    let pair = Functions::new(host, budget, &mut batch)?.callbacks(resolver)?;
+    batch.commit_transition(host, budget, resolver.promise(), |budget| {
+        jobs.pop(host, budget)?.ok_or(Fault::InvalidState)?;
+        Ok(ObjectKind::Promise(promise))
+    })?;
+    Ok(pair)
 }
 
 const fn forward<E>(

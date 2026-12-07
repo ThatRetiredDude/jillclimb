@@ -181,8 +181,29 @@
   each identity once before filling cyclic namespace references. Preserve
   UTF-16 key order, including integer names, and distinguish membership
   from reading uninitialized exports.
+- Dynamic imports require explicit opt-in through `Host::allow_dynamic_import`.
+  Limit module loading to the primary realm. Check the initiating promise,
+  even after foreign callbacks, and reject foreign module owners on restore.
+  `Realm::pending_module` exposes the oldest ready request while the realm is
+  locked. Treat the retained referrer and exact UTF-16 specifier as guest data.
+  `Realm::run_next_module_job` requires a fresh `ModuleLoader::resolve_dynamic`
+  grant, including after restore and on repeated requests. Both grants default
+  to denial. Recheck consent across loader suspensions and keep registry keys
+  local to each operation. Reuse a pending or completed evaluation for the
+  same referrer and request only after comparing the full verified module
+  images under the active budget. Each authorized asynchronous import adds
+  one internal reaction to the evaluation promise owned by the module scope.
+  Check that link and the namespace for queued and dormant work on restore.
+  Queue the import result behind jobs from the evaluation.
+  Read a live namespace's `then` at Promise resolution. Snapshots preserve
+  retained outcomes and pending jobs. Supply all loader authority separately.
 - Expose `%AbstractModuleSource%` only by explicit host binding. Its
   prototype confers neither module authority nor a module source brand.
+- Synchronous module execution returns undefined on success. Asynchronous
+  evaluation returns a realm-local Promise. Advance jobs explicitly and
+  observe `Realm::promise_result` until fulfillment or rejection. Pending at
+  an empty queue does not mean success. A resumed module shares the original
+  budgets, environment and import metadata.
 - A realm's lock transfers exclusive ownership for one top-level operation.
   Re-entry while occupied by an evaluation returns Busy. Release temporary
   storage and check cancellation before exposing any guest return or throw.
@@ -345,6 +366,12 @@
   missing steps and incompatible data. Identify the schema and failing step.
   Never interpret a missing field as a current record, recompile source as an
   upgrade, grant a capability or trust a historical verification result.
+- Recover historical binding roles only from checked instruction sequences
+  and matching names. Meter the context scan and every name comparison.
+  Reject conflicting roles and selectors absent from the admitted schema.
+  Use the same upgrade and verification view for typed and packed code.
+  Restore a legacy program slot without referrer metadata as detached.
+  Never infer loader authority from source text or a historical slot number.
 - Charge migration work and temporary storage under the active policy.
   Preserve identity, linkage, pending jobs and spent budgets. Release all
   reservations on refusal, cancellation or drop. Apply current validation to

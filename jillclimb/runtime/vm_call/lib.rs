@@ -7,7 +7,9 @@ use core::pin::pin;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_builtin::BuiltinHost;
-use jillclimb_bytecode::{CallKind, FunctionId, FunctionKind, Instruction, Register, UnaryOp};
+use jillclimb_bytecode::{
+    CallKind, FunctionId, FunctionKind, Instruction, Program, Register, UnaryOp,
+};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
 use jillclimb_collection::{CollectionHost, Collections};
 use jillclimb_cursor::Cursor;
@@ -25,7 +27,7 @@ use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
 use jillclimb_shared_wait::Agent;
 use jillclimb_value::{ObjectId, RealmId, Value};
-use jillclimb_vm_dynamic::{Constructor, DynamicHost, Eval, FunctionCall, Outcome};
+use jillclimb_vm_dynamic::{Caller, Constructor, DynamicHost, Eval, FunctionCall, Outcome};
 
 // Each handler writes to the same slot. Borrow the successful step when
 // advancing and move only a fault out of the slot. Applying `?` to the
@@ -86,7 +88,7 @@ pub struct Native {
     target: Option<Invocation>,
     destination: Option<Register>,
     resume: Option<Resume>,
-    tail: bool,
+    tail: Option<Tail>,
 }
 
 impl Native {
@@ -96,7 +98,7 @@ impl Native {
             target,
             destination: None,
             resume: None,
-            tail: false,
+            tail: None,
         }
     }
 
@@ -120,7 +122,7 @@ impl Native {
         if let Some(Resume::Method(Method::Builtin(next))) = &self.resume {
             return next.forwards();
         }
-        if !self.tail {
+        if self.tail.is_none() {
             return false;
         }
         if let Some(Resume::Method(Method::ProxyCall(next))) = &self.resume {
@@ -207,7 +209,7 @@ impl Native {
             let Some(target) = self.target.as_mut() else {
                 return Err(Fault::InvalidState);
             };
-            self.tail = false;
+            self.tail = None;
             return Ok((target.destination.take(), state.take_output()));
         }
         if self.draining().is_none() {
@@ -477,12 +479,32 @@ impl Dynamic {
         stack: &mut Stack<'_, H, Activation>,
         heap: &mut Heap<H>,
         environments: &mut Environments<H>,
-        programs: &mut Programs<H>,
-        staged: &mut Pending<H>,
+        code: DynamicCode<'_, H>,
     ) -> Result<Flow, Fault<H::Error>>
     where
         H: FrameHost<Activation> + DynamicHost + HeapHost + ProgramHost + EnvironmentHost,
     {
+        let DynamicCode {
+            root,
+            programs,
+            staged,
+        } = code;
+        let mut retained = None;
+        // OrdinaryFunctionCreate and PerformEval inherit the active script
+        // or module even across forwarding built-ins such as Reflect.apply.
+        let caller = match Self::source(host, stack)? {
+            None => Caller::Detached,
+            Some(Activation::Guest(cursor)) => match cursor.code {
+                Some(id) => Caller::Retained(id),
+                None => Caller::Script(root.ok_or(Fault::InvalidState)?, &mut retained),
+            },
+            Some(Activation::Native(native)) => {
+                let Some(Tail::Guest(id)) = native.tail else {
+                    return Err(Fault::InvalidState);
+                };
+                Caller::Retained(id)
+            }
+        };
         match self {
             Self::Realm(setup) => {
                 let value = pin!(jillclimb_guest_realm::create(
@@ -496,23 +518,16 @@ impl Dynamic {
                 complete(host, stack, BuiltinStep::Return(Value::Object(value)))
             }
             Self::Eval(request) => {
+                // An indirect call can carry the replaced guest's source.
+                // Direct eval still needs its caller's lexical environment.
+                if matches!(stack.top()?.context, Activation::Native(_)) {
+                    stack.pop()?;
+                }
                 let outcome =
-                    pin!(request.begin(host, stack.budget(), heap, environments, programs)).await?;
-                Ok(match outcome {
-                    Outcome::Error(error) => Flow::Error(error),
-                    Outcome::Value(dst, value) => Flow::Complete(dst, Ok(value)),
-                    Outcome::Enter(cursor, registers) => {
-                        pin!(stack.push(
-                            host,
-                            Activation::Guest(cursor),
-                            registers,
-                            Arguments::Values(&[])
-                        ))
+                    pin!(request.begin(host, stack.budget(), heap, environments, programs, caller))
                         .await?;
-                        jillclimb_vm_dynamic::check(host, stack.budget())?;
-                        Flow::Run
-                    }
-                })
+                Self::save_root(host, stack, retained)?;
+                pin!(Self::enter(host, stack, outcome)).await
             }
             Self::Function(function) => {
                 if matches!(function, FunctionCall::Start(..)) {
@@ -521,12 +536,86 @@ impl Dynamic {
                 }
                 let view = stack.top()?;
                 let scope = environments.environment(heap.global_scope(heap.realm())?)?;
-                let step =
-                    pin!(function.advance(host, view, heap, programs, staged, scope)).await?;
-                advance(host, stack, &step, Resume::Dynamic)
+                let result =
+                    pin!(function.advance(host, view, heap, programs, staged, (scope, caller)))
+                        .await;
+                match result {
+                    Ok(ref step) => {
+                        Self::save_root(host, stack, retained)?;
+                        advance(host, stack, step, Resume::Dynamic)
+                    }
+                    Err(error) => Err(error),
+                }
             }
         }
     }
+
+    /// Push only after compilation has returned, keeping its native stack
+    /// separate from activation construction and stack growth.
+    async fn enter<H>(
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        outcome: Outcome,
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: FrameHost<Activation> + DynamicHost,
+    {
+        match outcome {
+            Outcome::Error(error) => Ok(Flow::Error(error)),
+            Outcome::Value(dst, value) => Ok(Flow::Complete(dst, Ok(value))),
+            Outcome::Enter(cursor, registers) => {
+                pin!(stack.push(
+                    host,
+                    Activation::Guest(cursor),
+                    registers,
+                    Arguments::Values(&[])
+                ))
+                .await?;
+                jillclimb_vm_dynamic::check(host, stack.budget())?;
+                Ok(Flow::Run)
+            }
+        }
+    }
+
+    fn source<'a, H>(
+        host: &H,
+        stack: &'a mut Stack<'_, H, Activation>,
+    ) -> Result<Option<&'a mut Activation>, Fault<H::Error>>
+    where
+        H: FrameHost<Activation>,
+    {
+        stack.nearest(host, |context| match context {
+            Activation::Guest(_) => true,
+            Activation::Native(native) => matches!(native.tail, Some(Tail::Guest(_))),
+        })
+    }
+
+    fn save_root<H>(
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        retained: Option<CodeId>,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: FrameHost<Activation>,
+    {
+        if let Some(id) = retained {
+            let Some(Activation::Guest(cursor)) = Self::source(host, stack)? else {
+                return Err(Fault::InvalidState);
+            };
+            if cursor.code.is_some() {
+                return Err(Fault::InvalidState);
+            }
+            cursor.code = Some(id);
+        }
+        Ok(())
+    }
+}
+
+/// Code owned or borrowed by the current evaluation.
+pub struct DynamicCode<'a, H: ProgramHost> {
+    pub root: Option<&'a Program<&'a [u8]>>,
+    pub programs: &'a mut Programs<H>,
+    pub staged: &'a mut Pending<H>,
 }
 
 pub struct Calls<'a, H>
@@ -575,7 +664,7 @@ where
             HostResult::Error(kind) => BuiltinStep::Error(kind),
             HostResult::CreateRealm(setup) => return Ok(Flow::Dynamic(Dynamic::Realm(setup))),
             HostResult::EvaluateScript(source) => {
-                let Activation::Native(native) = stack.pop()? else {
+                let Activation::Native(native) = stack.top()?.context else {
                     return Err(Fault::InvalidState);
                 };
                 let target = native.target.ok_or(Fault::InvalidState)?;
@@ -785,7 +874,7 @@ where
             && target.destination.is_none()
         {
             target.destination = caller.destination;
-            return Ok(Entry::Replace(None));
+            return Ok(Entry::Replace(None, native.tail.unwrap_or(Tail::Native)));
         }
         if let Activation::Guest(caller) = view.context
             && caller.function.is_some()
@@ -803,7 +892,7 @@ where
                 } else {
                     None
                 };
-                return Ok(Entry::Replace(base));
+                return Ok(Entry::Replace(base, Tail::Guest(code)));
             }
         }
         Ok(Entry::Push)
@@ -901,7 +990,7 @@ where
         };
         let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
         let previous = match entry {
-            Entry::Replace(base) => base,
+            Entry::Replace(base, _) => base,
             Entry::Push => None,
         };
         pin!(entry.enter(host, stack, Activation::Guest(context), registers, args)).await?;
@@ -1047,9 +1136,6 @@ where
         if let ObjectKind::Builtin(builtin) = kind
             && let Some(dynamic) = Dynamic::builtin(builtin, target, call.arg(0))
         {
-            if matches!(dynamic, Dynamic::Eval(_)) {
-                stack.pop()?;
-            }
             return Ok(Flow::Dynamic(dynamic));
         }
         let mut output = Err(Fault::InvalidState);
@@ -1216,7 +1302,7 @@ where
         };
         // Dropping an intervening tail caller cannot make its call a
         // direct invocation of an intrinsic reaction by a Promise job.
-        if native.tail
+        if native.tail.is_some()
             || stack.is_empty()
             || !matches!(
                 stack.top()?.context,
@@ -1431,6 +1517,7 @@ where
                     view.budget,
                     self.heap,
                     self.integers,
+                    self.jobs,
                     next,
                     result
                 )
@@ -1630,9 +1717,17 @@ enum Work {
     Resume(jillclimb_builtin_work::Resume, Result<Value, Value>),
 }
 
+/// Native forwarding must preserve the defining `ScriptOrModule` of a
+/// replaced caller, including code deliberately detached from any source.
+#[derive(Clone, Copy, Debug)]
+enum Tail {
+    Native,
+    Guest(CodeId),
+}
+
 enum Entry {
     Push,
-    Replace(Option<EnvironmentId>),
+    Replace(Option<EnvironmentId>, Tail),
 }
 
 impl Entry {
@@ -1651,7 +1746,10 @@ impl Entry {
         H: FrameHost<Activation>,
     {
         let frame = Activation::Native(Native {
-            tail: matches!(self, Self::Replace(_)),
+            tail: match self {
+                Self::Push => None,
+                Self::Replace(_, tail) => Some(tail),
+            },
             ..Native::new(realm, Some(*target))
         });
         pin!(self.enter(host, stack, frame, registers, args)).await
@@ -1670,7 +1768,7 @@ impl Entry {
     {
         match self {
             Self::Push => pin!(stack.push(host, frame, registers, args)).await,
-            Self::Replace(_) => pin!(stack.replace(host, frame, registers, args)).await,
+            Self::Replace(..) => pin!(stack.replace(host, frame, registers, args)).await,
         }
     }
 }

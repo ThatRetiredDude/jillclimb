@@ -74,6 +74,16 @@ impl<H: HeapHost> Heap<H> {
         encode(self.cursor.slots)
     }
 
+    /// Every exported cell needs a matching owner in the environment store.
+    pub fn export_at(&self, index: u32) -> Result<Option<(u32, ExportId)>, Fault<H::Error>> {
+        if let Entry::Export { owner, .. } = self.slot(index)? {
+            let id = ExportId::new(index).ok_or(Fault::InvalidState)?;
+            Ok(Some((owner, id)))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// External class and code references to check after restoring environments.
     pub fn private_at(&self, index: u32) -> Result<Option<PrivateBinding>, Fault<H::Error>> {
         if let Entry::Private(link) = self.slot(index)? {
@@ -2951,8 +2961,12 @@ impl<H: HeapHost> Heap<H> {
                     name: link.name,
                     member: link.member,
                 },
-                // TODO(anp) Encode live bindings once restore can verify environment owners.
-                Entry::Export { .. } | Entry::Namespace(_) => return Err(Fault::Unsupported.into()),
+                Entry::Export { owner, value } => Record::Export { owner, value },
+                Entry::Namespace(row) => Record::Namespace {
+                    owner: row.owner,
+                    name: row.name,
+                    target: row.target,
+                },
                 Entry::Parameter(cell) => {
                     let Some(HeapSlot(Entry::Property(p))) = slots.get(offset(cell.property)?)
                     else {
@@ -3124,8 +3138,20 @@ impl<H: HeapHost> Heap<H> {
             None => Err(SnapshotError::Invalid),
         };
         let mut parameter_group = None;
+        let mut max_module = None;
         jillclimb_heap_sequence::read(input, slot_count, |input, record, slot, capture| {
             let entry = match record {
+                Record::Export { owner, value } => {
+                    if max_module.is_none() || owner == 0 {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    Entry::Export { owner, value }
+                }
+                Record::Namespace {
+                    owner,
+                    name,
+                    target,
+                } => self.read_namespace(input, owner, name, target)?,
                 Record::Argument(item) => {
                     input.work(1)?;
                     if let Some((_, value)) = item {
@@ -3243,19 +3269,20 @@ impl<H: HeapHost> Heap<H> {
                     kind,
                     prototype,
                     extensible,
-                } => Entry::Object(Object {
-                    // Owners must already exist; prototypes and guest property
-                    // values may refer forward or across realm boundaries.
-                    realm: {
-                        self.global_scope(realm).map_err(SnapshotError::link)?;
-                        realm
-                    },
-                    kind,
-                    prototype,
-                    extensible,
-                    last: None,
-                    private: None,
-                }),
+                } => {
+                    // An owner must already exist. Guest values may refer forward.
+                    self.global_scope(realm).map_err(SnapshotError::link)?;
+                    let object = Object {
+                        realm,
+                        kind,
+                        prototype,
+                        extensible,
+                        last: None,
+                        private: None,
+                    };
+                    self.check_namespace_owner(input, &object, &mut max_module, &external)?;
+                    Entry::Object(object)
+                }
                 Record::Property {
                     owner,
                     key,
@@ -3371,6 +3398,12 @@ impl<H: HeapHost> Heap<H> {
                     self.check_intrinsics(input, realm)?;
                 }
                 Entry::Root(Some(id)) => self.check_root(input, realm, index, id)?,
+                Entry::Export {
+                    value: Some(value), ..
+                } => {
+                    check_bigint(value, external)?;
+                    self.check_value(value)?;
+                }
                 Entry::RegExpHead(_) => {
                     let owner = index.checked_sub(1).ok_or(SnapshotError::Invalid)?;
                     let ctor = ObjectId::new(encode(owner)?);
@@ -3441,10 +3474,12 @@ impl<H: HeapHost> Heap<H> {
                     check_bigint(cell.value, external)?;
                     self.check_value(cell.value)?;
                 }
-                Entry::Empty | Entry::Pending(..) | Entry::Export { .. } | Entry::Namespace(_) => {
+                Entry::Empty | Entry::Pending(..) => {
                     return Err(SnapshotError::Invalid);
                 }
                 Entry::Root(None)
+                | Entry::Export { value: None, .. }
+                | Entry::Namespace(_)
                 | Entry::ClassField(_)
                 | Entry::Argument { .. }
                 | Entry::DurationTail(_)
@@ -3520,6 +3555,120 @@ impl<H: HeapHost> Heap<H> {
             .checked_add(1)
             .ok_or(Fault::Overflow)?;
         Ok(Entry::Parameter(cell))
+    }
+
+    /// Each namespace belongs to one retained module. Only reordered
+    /// identities need a metered scan of the already validated prefix.
+    fn check_namespace_owner<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        object: &Object,
+        max_module: &mut Option<u32>,
+        external: &impl Fn(ObjectKind) -> Result<(), SnapshotError<H::Error, R::Error>>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let ObjectKind::ModuleNamespace { program, .. } = object.kind else {
+            return Ok(());
+        };
+        if object.realm != RealmId::PRIMARY || object.extensible || object.prototype.is_some() {
+            return Err(SnapshotError::Invalid);
+        }
+        external(object.kind)?;
+        if max_module.is_none_or(|id| program > id) {
+            *max_module = Some(program);
+            return Ok(());
+        }
+        for slot in self.slots()? {
+            input.work(1)?;
+            if let Entry::Object(Object {
+                kind: ObjectKind::ModuleNamespace { program: id, .. },
+                ..
+            }) = slot.0
+                && program == id
+            {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        Ok(())
+    }
+
+    /// The snapshot contains resolutions only. Build the sorted list from
+    /// the validated prefix so an input cannot supply links or form a cycle.
+    fn read_namespace<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        owner: ObjectId,
+        name: StringId,
+        target: NamespaceTarget,
+    ) -> Result<Entry, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let ObjectKind::ModuleNamespace { program, exports } = self.kind(owner)? else {
+            return Err(SnapshotError::Invalid);
+        };
+        self.namespace_value(target)?;
+        let text = self.string(name)?;
+        for scalar in char::decode_utf16(text.iter().copied()) {
+            input.work(1)?;
+            scalar.map_err(|_| SnapshotError::Invalid)?;
+        }
+        if let Some(head) = exports {
+            let first = self.namespace_entry(owner, head)?;
+            if !jillclimb_namespace::precedes(text, self.string(first.name)?, || input.work(1))? {
+                return Err(SnapshotError::Invalid);
+            }
+        }
+        let index = encode(self.cursor.slots)?;
+        self.object_mut(owner)?.kind = ObjectKind::ModuleNamespace {
+            program,
+            exports: Some(index),
+        };
+        Ok(Entry::Namespace(jillclimb_namespace::Export {
+            owner,
+            name,
+            target,
+            next: exports,
+        }))
+    }
+
+    /// The sole ordinary property is installed with the namespace shell.
+    /// Guest string keys always resolve through the immutable exports list.
+    fn check_namespace_tag(&self, index: u32, object: Object) -> Result<(), Fault<H::Error>> {
+        let last = object.last.ok_or(Fault::InvalidState)?;
+        if index.checked_add(1) != Some(last) {
+            return Err(Fault::InvalidState);
+        }
+        let Entry::Property(Property {
+            owner,
+            key: PropertyKey::Symbol(symbol),
+            descriptor:
+                Some(Descriptor {
+                    enumerable: false,
+                    configurable: false,
+                    kind:
+                        Kind::Data {
+                            value: Value::String(tag),
+                            writable: false,
+                        },
+                }),
+            previous: None,
+            parameter: None,
+            ..
+        }) = self.slot(last)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        if owner.index() != index
+            || symbol != self.well_known(WellKnownSymbol::ToStringTag)?
+            || tag.index() >= index
+            || self.string(tag)? != jillclimb_namespace::TAG
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
     }
 
     /// Registrations capture only already-created guest values. Rebuild
@@ -4190,9 +4339,8 @@ impl<H: HeapHost> Heap<H> {
                 self.object(regexp)?;
                 self.string(text)?;
             }
-            ObjectKind::HostFunction(Some(_))
-            | ObjectKind::HtmlDda(Some(_))
-            | ObjectKind::ModuleNamespace { .. } => {
+            ObjectKind::ModuleNamespace { .. } => self.check_namespace_tag(index, object)?,
+            ObjectKind::HostFunction(Some(_)) | ObjectKind::HtmlDda(Some(_)) => {
                 return Err(SnapshotError::Invalid);
             }
         }

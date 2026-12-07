@@ -290,15 +290,8 @@ where
     if node.kind == Kind::Block {
         return Scope::Block.start(pass, dst, node);
     }
-    // TODO(anp) Encode source and deferred requests when the module
-    // linker and dynamic loader implement their distinct semantics.
-    if matches!(
-        node.kind,
-        Kind::SourceImport
-            | Kind::DeferredImport
-            | Kind::SourceImportCall
-            | Kind::DeferredImportCall
-    ) {
+    // TODO(anp) Retain static import phases when the module linker supports them.
+    if matches!(node.kind, Kind::SourceImport | Kind::DeferredImport) {
         return Err(Fault::Unsupported);
     }
     if matches!(

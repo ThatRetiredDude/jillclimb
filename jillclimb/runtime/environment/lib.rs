@@ -139,6 +139,16 @@ impl<H: EnvironmentHost> Environments<H> {
         self.push_scope(host, budget, outer, ScopeKind::Lexical)
     }
 
+    /// The parameter environment is separate from the catch body's lexicals.
+    pub fn nest_catch(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        outer: EnvironmentId,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        self.push_scope(host, budget, outer, ScopeKind::Catch)
+    }
+
     /// Roll back an unexposed scope after failed declaration instantiation.
     /// Only its creator can know that no guest closure captures it.
     pub fn discard_empty_lexical(
@@ -278,18 +288,90 @@ impl<H: EnvironmentHost> Environments<H> {
         &mut self,
         host: &H,
         budget: &mut Budget,
+        program: u32,
     ) -> Result<EnvironmentId, Fault<H::Error>> {
-        let binding = FunctionBinding {
-            callee: None,
-            this: Some(Value::Undefined),
-            new_target: None,
-        };
         self.push_scope(
             host,
             budget,
             EnvironmentId::GLOBAL,
-            ScopeKind::Function(binding),
+            ScopeKind::Module(ModuleBinding {
+                program,
+                evaluation: None,
+            }),
         )
+    }
+
+    /// Bind a fresh top-level promise once. The scope owns the guest
+    /// identity even after evaluation resolves or rejects.
+    pub fn start_module(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        scope: EnvironmentId,
+        program: u32,
+        promise: ObjectId,
+    ) -> Result<(), Fault<H::Error>> {
+        let Record::Scope(Scope {
+            kind: ScopeKind::Module(binding),
+            ..
+        }) = self.record_mut(scope.index())?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        if binding.program != program || binding.evaluation.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        budget.check(host)?;
+        binding.evaluation = Some(promise);
+        Ok(())
+    }
+
+    /// Cached imports and restored jobs consult the same module identity.
+    /// A missing owner is distinct from a synchronous evaluation.
+    pub fn module_evaluation<E>(
+        &self,
+        program: u32,
+        mut work: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<ObjectId>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
+        let slots = self.slots.read()?;
+        for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
+            work()?;
+            if let Some(binding) = slot.module()
+                && binding.program == program
+            {
+                return Ok(binding.evaluation);
+            }
+        }
+        Err(Fault::InvalidState.into())
+    }
+
+    /// Visit module scopes in one metered pass after restoring the store.
+    /// Include settled evaluations even when no job refers to them anymore.
+    pub fn check_modules<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        mut check: impl FnMut(
+            &mut Decoder<'_, H, R>,
+            ModuleBinding,
+        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        if input.expected(Resource::Modules) == 0 {
+            return Ok(());
+        }
+        let slots = self.slots.read()?;
+        for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
+            input.work(1)?;
+            if let Some(binding) = slot.module() {
+                check(input, binding)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn nest_with(
@@ -305,7 +387,11 @@ impl<H: EnvironmentHost> Environments<H> {
     pub fn with_object(&self, id: EnvironmentId) -> Result<Option<ObjectId>, Fault<H::Error>> {
         Ok(match self.scope(id)?.kind {
             ScopeKind::With(object) => Some(object),
-            ScopeKind::Lexical | ScopeKind::Class(_) | ScopeKind::Function(_) => None,
+            ScopeKind::Lexical
+            | ScopeKind::Catch
+            | ScopeKind::Class(_)
+            | ScopeKind::Function(_)
+            | ScopeKind::Module(_) => None,
         })
     }
 
@@ -418,6 +504,14 @@ impl<H: EnvironmentHost> Environments<H> {
             budget.charge(host, Resource::Fuel, 1)?;
             let scope = self.scope(id)?;
             if let ScopeKind::Function(binding) = scope.kind {
+                return Ok(Some((id, binding)));
+            }
+            if let ScopeKind::Module(_) = scope.kind {
+                let binding = FunctionBinding {
+                    callee: None,
+                    this: Some(Value::Undefined),
+                    new_target: None,
+                };
                 return Ok(Some((id, binding)));
             }
             next = scope.outer;
@@ -637,7 +731,10 @@ impl<H: EnvironmentHost> Environments<H> {
         let private = match scope.kind {
             ScopeKind::Class(id) => Some(id),
             ScopeKind::With(_) => return Err(Fault::InvalidState),
-            ScopeKind::Lexical | ScopeKind::Function(_) => None,
+            ScopeKind::Lexical
+            | ScopeKind::Catch
+            | ScopeKind::Function(_)
+            | ScopeKind::Module(_) => None,
         };
         Ok(Declarations {
             lexical: Chain {
@@ -664,7 +761,7 @@ impl<H: EnvironmentHost> Environments<H> {
         if scope.outer.is_none()
             || !matches!(scope.kind, ScopeKind::Lexical)
             || scope.head.is_some()
-            || self.with_object(variable)?.is_some()
+            || matches!(self.kind(variable)?, ScopeKind::Catch | ScopeKind::With(_))
         {
             return Err(Fault::InvalidState);
         }
@@ -672,7 +769,7 @@ impl<H: EnvironmentHost> Environments<H> {
         while id != variable {
             budget.charge(host, Resource::Fuel, 1)?;
             let current = self.scope(id)?;
-            if matches!(current.kind, ScopeKind::Function(_)) {
+            if current.kind.is_activation() {
                 return Err(Fault::InvalidState);
             }
             id = current.outer.ok_or(Fault::InvalidState)?;
@@ -699,10 +796,14 @@ impl<H: EnvironmentHost> Environments<H> {
     ) -> Result<bool, Fault<H::Error>> {
         while from != variable {
             let current = self.scope(from)?;
-            if matches!(current.kind, ScopeKind::Function(_)) {
+            if current.kind.is_activation() {
                 return Err(Fault::InvalidState);
             }
-            if self.own(host, budget, from, name)?.is_some() {
+            // §19.2.1.4 and B.3.4 skip catch parameters for declaration
+            // conflicts. Ordinary identifier resolution still visits them.
+            if matches!(current.kind, ScopeKind::Catch) {
+                budget.charge(host, Resource::Fuel, 1)?;
+            } else if self.own(host, budget, from, name)?.is_some() {
                 return Ok(true);
             }
             from = current.outer.ok_or(Fault::InvalidState)?;
@@ -806,6 +907,12 @@ impl<H: EnvironmentHost> Environments<H> {
         })
     }
 
+    /// Check a provisional heap cell's back-reference before publication.
+    pub fn owns_export(&self, owner: u32, id: ExportId) -> Result<bool, Fault<H::Error>> {
+        let owner = BindingId(NonZeroU32::new(owner).ok_or(Fault::InvalidState)?);
+        Ok(self.export(owner)? == Some(id))
+    }
+
     /// The caller stages a heap cell with this binding's current value,
     /// then commits that batch immediately after this check succeeds.
     pub fn link_export(
@@ -817,10 +924,7 @@ impl<H: EnvironmentHost> Environments<H> {
     ) -> Result<(), Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         let owner = self.binding(id)?.owner;
-        if !matches!(
-            self.scope(owner)?.kind,
-            ScopeKind::Function(FunctionBinding { callee: None, .. })
-        ) {
+        if !self.scope(owner)?.accepts_exports() {
             return Err(Fault::InvalidState);
         }
         let binding = self.binding_mut(id)?;
@@ -1002,15 +1106,23 @@ impl<H: EnvironmentHost> Environments<H> {
                     out.u32(name.index())?;
                 }
                 Record::Binding(binding) => {
-                    // TODO(anp) Encode exports when both stores verify ownership.
-                    if matches!(binding.shared, Some(Shared::Export(_))) {
-                        return Err(Fault::Unsupported.into());
-                    }
-                    if let Some(Shared::Parameter(parameter)) = binding.shared {
-                        out.u8(6)?;
+                    if let Some(shared) = binding.shared {
+                        let (tag, index) = match shared {
+                            Shared::Parameter(id) => (6, id.index()),
+                            Shared::Export(id) => match binding.kind {
+                                BindingKind::Mutable => (11, id.index()),
+                                BindingKind::Immutable => (12, id.index()),
+                                BindingKind::Import(_)
+                                | BindingKind::FunctionName
+                                | BindingKind::EvalVar => {
+                                    return Err(Fault::InvalidState.into());
+                                }
+                            },
+                        };
+                        out.u8(tag)?;
                         out.u32(binding.owner.index())?;
                         out.u32(binding.name.index())?;
-                        out.u32(parameter.index())?;
+                        out.u32(index)?;
                         continue;
                     }
                     out.u8(match binding.kind {
@@ -1135,7 +1247,10 @@ impl<H: EnvironmentHost> Environments<H> {
             is_constructor,
             move |link| match link {
                 SnapshotLink::Parameter { id, .. } => Ok(valid_parameter(id)),
-                SnapshotLink::Global { .. } | SnapshotLink::PrivateName(_) => Ok(false),
+                SnapshotLink::Global { .. }
+                | SnapshotLink::Export { .. }
+                | SnapshotLink::PrivateName(_)
+                | SnapshotLink::Module(_) => Ok(false),
             },
             move |parent, id, binding| Ok(valid_callee(parent, id, binding)),
         )
@@ -1151,7 +1266,7 @@ impl<H: EnvironmentHost> Environments<H> {
             &mut Decoder<'_, H, R>,
             ObjectId,
         ) -> Result<bool, SnapshotError<H::Error, R::Error>>,
-        valid_link: impl Fn(SnapshotLink) -> Result<bool, Fault<H::Error>>,
+        valid_link: impl FnMut(SnapshotLink) -> Result<bool, Fault<H::Error>>,
         valid_callee: impl Fn(
             EnvironmentId,
             ObjectId,
@@ -1173,6 +1288,8 @@ impl<H: EnvironmentHost> Environments<H> {
             valid_value,
             valid_link,
             largest_parameter: 0,
+            last_module: None,
+            largest_result: None,
         };
         for _ in 0..len {
             match env.read_header(input, &links.valid_value)? {
@@ -1187,14 +1304,10 @@ impl<H: EnvironmentHost> Environments<H> {
                 Header::Scope(parent, prefix) => {
                     let kind = ScopeKind::read(prefix, input, &links.valid_value, &is_constructor)?;
                     if let ScopeKind::Function(binding) = kind {
-                        if let Some(callee) = binding.callee {
-                            SnapshotError::require_link(valid_callee(parent, callee, &binding))?;
-                        } else if parent != EnvironmentId::GLOBAL
-                            || binding.this != Some(Value::Undefined)
-                            || binding.new_target.is_some()
-                        {
-                            return Err(SnapshotError::Invalid);
-                        }
+                        let callee = binding.callee.ok_or(SnapshotError::Invalid)?;
+                        SnapshotError::require_link(valid_callee(parent, callee, &binding))?;
+                    } else if let ScopeKind::Module(binding) = kind {
+                        env.check_module(input, parent, binding, &mut links)?;
                     }
                     env.push_scope(host, &mut guard, parent, kind)?;
                 }
@@ -1251,7 +1364,7 @@ impl<H: EnvironmentHost> Environments<H> {
             return Ok(Header::Global(realm));
         }
         let parent = self.environment(owner).map_err(SnapshotError::link)?;
-        if matches!(tag, 0 | 7 | 8 | 10) {
+        if matches!(tag, 0 | 7 | 8 | 10 | 17) {
             return Ok(Header::Scope(parent, prefix));
         }
         if self.with_object(parent)?.is_some() {
@@ -1260,6 +1373,43 @@ impl<H: EnvironmentHost> Environments<H> {
         let name = StringId::new(input.u32()?);
         SnapshotError::require_link(valid_value(Value::String(name)))?;
         Ok(Header::Binding(BindingHeader { parent, name, tag }))
+    }
+
+    /// Scope order follows retained program order. Each asynchronous
+    /// evaluation must own a distinct Promise even when IDs arrive out of order.
+    fn check_module<R, V, L>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        parent: EnvironmentId,
+        binding: ModuleBinding,
+        links: &mut SnapshotLinks<V, L>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+        L: FnMut(SnapshotLink) -> Result<bool, Fault<H::Error>>,
+    {
+        if parent != EnvironmentId::GLOBAL
+            || links
+                .last_module
+                .is_some_and(|last| last >= binding.program)
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        links.last_module = Some(binding.program);
+        if let Some(id) = binding.evaluation {
+            if links.largest_result.is_some_and(|last| last >= id.index()) {
+                let slots = self.slots.read()?;
+                for prior in slots.get(..self.len).ok_or(Fault::Capacity)? {
+                    input.work(1)?;
+                    if prior.module().and_then(ModuleBinding::evaluation) == Some(id) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+            } else {
+                links.largest_result = Some(id.index());
+            }
+        }
+        SnapshotError::require_link((links.valid_link)(SnapshotLink::Module(binding)))
     }
 
     fn read_binding<R, V, L>(
@@ -1273,7 +1423,7 @@ impl<H: EnvironmentHost> Environments<H> {
     where
         R: Reader,
         V: Fn(Value) -> Result<bool, Fault<H::Error>>,
-        L: Fn(SnapshotLink) -> Result<bool, Fault<H::Error>>,
+        L: FnMut(SnapshotLink) -> Result<bool, Fault<H::Error>>,
     {
         let BindingHeader { parent, name, tag } = record;
         if tag == 9 {
@@ -1289,8 +1439,8 @@ impl<H: EnvironmentHost> Environments<H> {
             return Ok(());
         }
         let kind = match tag {
-            1 | 6 => BindingKind::Mutable,
-            2 => BindingKind::Immutable,
+            1 | 6 | 11 => BindingKind::Mutable,
+            2 | 12 => BindingKind::Immutable,
             3 => BindingKind::FunctionName,
             4 => BindingKind::Import(BindingId(
                 NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
@@ -1298,12 +1448,20 @@ impl<H: EnvironmentHost> Environments<H> {
             5 => BindingKind::EvalVar,
             _ => return Err(SnapshotError::Invalid),
         };
-        let parameter = if tag == 6 {
-            Some(self.read_parameter(input, parent, links)?)
+        let shared = if matches!(tag, 11 | 12) {
+            if !self.scope(parent)?.accepts_exports() {
+                return Err(SnapshotError::Invalid);
+            }
+            let id = ExportId::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
+            Some(Shared::Export(id))
+        } else if tag == 6 {
+            Some(Shared::Parameter(
+                self.read_parameter(input, parent, links)?,
+            ))
         } else {
             None
         };
-        let value = if parameter.is_none() && input.flag()? {
+        let value = if shared.is_none() && input.flag()? {
             let v = input.value()?;
             SnapshotError::require_link((links.valid_value)(v))?;
             Some(v)
@@ -1317,8 +1475,14 @@ impl<H: EnvironmentHost> Environments<H> {
             }
             Err(e) => return Err(e),
             Ok(Some(id)) => {
-                if let Some(parameter) = parameter {
-                    batch.env.binding_mut(id)?.shared = Some(Shared::Parameter(parameter));
+                if let Some(shared) = shared {
+                    if let Shared::Export(cell) = shared {
+                        SnapshotError::require_link((links.valid_link)(SnapshotLink::Export {
+                            owner: id,
+                            id: cell,
+                        }))?;
+                    }
+                    batch.env.binding_mut(id)?.shared = Some(shared);
                 }
                 batch.commit(host, budget)?;
             }
@@ -1334,7 +1498,7 @@ impl<H: EnvironmentHost> Environments<H> {
     ) -> Result<ParameterId, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
-        L: Fn(SnapshotLink) -> Result<bool, Fault<H::Error>>,
+        L: FnMut(SnapshotLink) -> Result<bool, Fault<H::Error>>,
     {
         let id = ParameterId::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
         let ScopeKind::Function(FunctionBinding {
@@ -1494,6 +1658,9 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         E: From<Fault<H::Error>>,
     {
         let chain = self.chain(kind);
+        if kind != BindingKind::Mutable && matches!(self.env.kind(chain.scope)?, ScopeKind::Catch) {
+            return Err(Fault::InvalidState.into());
+        }
         if kind == BindingKind::EvalVar && self.env.is_global(chain.scope)? {
             return Err(Fault::InvalidState.into());
         }
@@ -1658,6 +1825,8 @@ struct SnapshotLinks<V, L> {
     valid_value: V,
     valid_link: L,
     largest_parameter: u32,
+    last_module: Option<u32>,
+    largest_result: Option<u32>,
 }
 
 enum Header {
@@ -1673,12 +1842,32 @@ struct BindingHeader {
     tag: u8,
 }
 
+/// The retained source identity and optional top-level Promise of one
+/// module instance. Neither conveys a loader grant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModuleBinding {
+    program: u32,
+    evaluation: Option<ObjectId>,
+}
+
+impl ModuleBinding {
+    pub const fn program(self) -> u32 {
+        self.program
+    }
+
+    pub const fn evaluation(self) -> Option<ObjectId> {
+        self.evaluation
+    }
+}
+
 /// External links for which the realm must check the target's kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotLink {
     Global { realm: RealmId, scope: NonZeroU32 },
     Parameter { id: ParameterId, callee: ObjectId },
+    Export { owner: BindingId, id: ExportId },
     PrivateName(StringId),
+    Module(ModuleBinding),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1731,6 +1920,20 @@ struct PrivateCall {
     heap_slots: u32,
 }
 
+impl EnvironmentSlot {
+    const fn module(&self) -> Option<ModuleBinding> {
+        if let Record::Scope(Scope {
+            kind: ScopeKind::Module(binding),
+            ..
+        }) = self.0
+        {
+            Some(binding)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 enum Record {
     #[default]
@@ -1765,6 +1968,10 @@ impl Scope {
         )
     }
 
+    const fn accepts_exports(self) -> bool {
+        matches!(self.kind, ScopeKind::Module(_))
+    }
+
     const fn accepts_parameters(self) -> bool {
         matches!(
             self.kind,
@@ -1793,29 +2000,42 @@ impl Scope {
         };
         let parent = outer.index();
         match self.kind {
+            ScopeKind::Catch => {
+                out.u8(17)?;
+                out.u32(parent)?;
+                out.flag(false)
+            }
             ScopeKind::Lexical | ScopeKind::Class(_) => {
                 out.u8(0)?;
                 out.u32(parent)?;
                 out.flag(false)
             }
+            ScopeKind::Module(ModuleBinding {
+                program,
+                evaluation,
+            }) => {
+                out.u8(0)?;
+                out.u32(parent)?;
+                out.flag(true)?;
+                out.u32(program)?;
+                out.flag(evaluation.is_some())?;
+                if let Some(id) = evaluation {
+                    out.u32(id.index())?;
+                }
+                Ok(())
+            }
             ScopeKind::Function(binding) => {
+                let callee = binding.callee.ok_or(Fault::InvalidState)?;
                 let Some(receiver) = binding.this else {
-                    let callee = binding.callee.ok_or(Fault::InvalidState)?;
                     let target = binding.new_target.ok_or(Fault::InvalidState)?;
                     out.u8(10)?;
                     out.u32(parent)?;
                     out.u32(callee.index())?;
                     return out.u32(target.index());
                 };
-                if let Some(callee) = binding.callee {
-                    out.u8(7)?;
-                    out.u32(parent)?;
-                    out.u32(callee.index())?;
-                } else {
-                    out.u8(0)?;
-                    out.u32(parent)?;
-                    out.flag(true)?;
-                }
+                out.u8(7)?;
+                out.u32(parent)?;
+                out.u32(callee.index())?;
                 out.value(receiver)?;
                 out.flag(binding.new_target.is_some())?;
                 if let Some(target) = binding.new_target {
@@ -1835,12 +2055,19 @@ impl Scope {
 #[derive(Clone, Copy)]
 pub enum ScopeKind {
     Lexical,
+    Catch,
+    Module(ModuleBinding),
     Class(PrivateId),
     Function(FunctionBinding),
     With(ObjectId),
 }
 
 impl ScopeKind {
+    /// A nested lexical scope must never cross an activation boundary.
+    pub const fn is_activation(self) -> bool {
+        matches!(self, Self::Function(_) | Self::Module(_))
+    }
+
     fn read<H, R>(
         prefix: Prefix,
         input: &mut Decoder<'_, H, R>,
@@ -1856,8 +2083,20 @@ impl ScopeKind {
     {
         let tag = prefix.tag();
         let callee = match tag {
+            17 if !input.flag()? => return Ok(Self::Catch),
             0 if prefix == Prefix::Lexical => return Ok(Self::Lexical),
-            0 => None,
+            0 => {
+                let program = input.u32()?;
+                let evaluation = if input.flag()? {
+                    Some(ObjectId::new(input.u32()?))
+                } else {
+                    None
+                };
+                return Ok(Self::Module(ModuleBinding {
+                    program,
+                    evaluation,
+                }));
+            }
             7 | 8 | 10 => {
                 let id = ObjectId::new(input.u32()?);
                 SnapshotError::require_link(valid_value(Value::Object(id)))?;

@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::FunctionId;
 use jillclimb_call::ErrorKind;
-use jillclimb_cursor::{Cursor, Receiver};
+use jillclimb_cursor::{Block, Cursor, Receiver};
 use jillclimb_environment::{EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_value::{ObjectId, Value};
@@ -56,9 +56,9 @@ fn bounded_unwind() {
         .nest_checked(&Local, &mut budget, cursor.current)
         .unwrap();
     cursor.current = cursor.base;
-    ready(cursor.enter(&Local, &mut budget, &mut scopes)).unwrap();
+    ready(cursor.enter(&Local, &mut budget, &mut scopes, Block::Lexical)).unwrap();
     let outer = cursor.current;
-    ready(cursor.enter(&Local, &mut budget, &mut scopes)).unwrap();
+    ready(cursor.enter(&Local, &mut budget, &mut scopes, Block::Lexical)).unwrap();
     let inner = cursor.current;
     assert_eq!(
         cursor.unwind(&Local, &mut budget, &scopes, 3),
@@ -118,7 +118,7 @@ fn body_entry() {
                 ready(cursor.enter_body(&Local, &mut budget, &mut scopes, strict, true)),
                 Err(Fault::InvalidState)
             );
-            ready(cursor.enter(&Local, &mut budget, &mut scopes)).unwrap();
+            ready(cursor.enter(&Local, &mut budget, &mut scopes, Block::Lexical)).unwrap();
             assert_eq!(
                 ready(cursor.enter_body(&Local, &mut budget, &mut scopes, strict, false)),
                 Err(Fault::InvalidState)
@@ -134,7 +134,7 @@ fn body_entry() {
             ready(cursor.enter_body(&Local, &mut budget, &mut scopes, strict, true)),
             Err(Fault::InvalidState)
         );
-        ready(cursor.enter(&Local, &mut budget, &mut scopes)).unwrap();
+        ready(cursor.enter(&Local, &mut budget, &mut scopes, Block::Lexical)).unwrap();
         cursor.unwind(&Local, &mut budget, &scopes, depth).unwrap();
         assert_eq!(cursor.current, parameters);
         assert_eq!(cursor.variable_scope, cursor.base);
@@ -152,7 +152,7 @@ fn body_growth_failure() {
     let mut scopes = Environments::new();
     ready(scopes.reserve(&Local, &mut budget, 2)).unwrap();
     let mut cursor = function(&mut scopes, &mut budget);
-    ready(cursor.enter(&Local, &mut budget, &mut scopes)).unwrap();
+    ready(cursor.enter(&Local, &mut budget, &mut scopes, Block::Lexical)).unwrap();
     let parameters = cursor.current;
     assert_eq!(
         ready(cursor.enter_body(&Local, &mut budget, &mut scopes, false, true)),
@@ -221,7 +221,7 @@ fn inconsistent_depth_cannot_publish_an_unwind() {
     let mut frame = function(&mut scopes, &mut budget);
     ready(frame.enter_body(&Local, &mut budget, &mut scopes, true, true)).unwrap();
     let body = frame.variable_scope;
-    ready(frame.enter(&Local, &mut budget, &mut scopes)).unwrap();
+    ready(frame.enter(&Local, &mut budget, &mut scopes, Block::Lexical)).unwrap();
     assert_eq!(frame.depth, 2);
     for (current, depth) in [(frame.base, 1), (frame.current, 1), (frame.current, 3)] {
         let mut cursor = Cursor {

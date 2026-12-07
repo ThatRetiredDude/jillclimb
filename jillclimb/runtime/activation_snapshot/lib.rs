@@ -5,15 +5,17 @@ use core::pin::pin;
 
 use jillclimb_activation_site::{Site, YieldSource, site};
 use jillclimb_bigint_store::{BigIntHost, BigInts};
-use jillclimb_bytecode::{FunctionId, Instruction, Target};
+use jillclimb_bytecode::{FunctionId, Instruction, Program, Target};
 use jillclimb_cursor::{AsyncBody, Cursor};
 use jillclimb_environment::{EnvironmentHost, Environments, ScopeKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_jobs::{JobHost, Jobs};
+use jillclimb_jobs::{Job, JobHost, Jobs, Reactions};
 use jillclimb_parked_owner::Role;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Decoder, Encoder, Reader, Section, SnapshotError, SnapshotVersion, Writer,
+};
 use jillclimb_suspension::{ContextReader, Saved, SuspensionHost, Suspensions};
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_vm_call::{Activation, Native};
@@ -56,6 +58,12 @@ where
                 Role::Generator => out.u8(0)?,
                 Role::AsyncGenerator => out.u8(1)?,
                 Role::Function => out.u8(2)?,
+                Role::Module => {
+                    if !saved.arguments.is_empty() {
+                        return Err(Fault::InvalidState.into());
+                    }
+                    out.u8(6)?;
+                }
                 Role::Executing(owner) => {
                     out.u8(3)?;
                     out.u32(owner.index())?;
@@ -79,10 +87,14 @@ where
                 return Err(Fault::InvalidState.into());
             };
             out.u32(cursor.pc.0)?;
-            out.u32(cursor.callee.ok_or(Fault::InvalidState)?.index())?;
+            if let Some(id) = cursor.callee {
+                out.u32(id.index())?;
+            }
             out.u32(cursor.base.index())?;
             out.u32(cursor.current.index())?;
-            out.u32(cursor.variable_scope.index())?;
+            if role != Role::Module {
+                out.u32(cursor.variable_scope.index())?;
+            }
             out.u32(cursor.depth)
         })
     }
@@ -121,7 +133,12 @@ where
         let (role, generator, async_body) = match input.u8()? {
             0 => (Role::Generator, Some(owner), None),
             1 => (Role::AsyncGenerator, Some(owner), None),
-            2 => {
+            tag @ (2 | 6) => {
+                if tag == 6 {
+                    input
+                        .origin()
+                        .require_since(Section::Suspensions, SnapshotVersion::V13)?;
+                }
                 let ObjectKind::Await {
                     output: Some(callbacks),
                     ..
@@ -133,7 +150,11 @@ where
                     return Err(SnapshotError::Invalid);
                 };
                 (
-                    Role::Function,
+                    if tag == 2 {
+                        Role::Function
+                    } else {
+                        Role::Module
+                    },
                     None,
                     Some(AsyncBody {
                         promise: None,
@@ -162,44 +183,98 @@ where
             _ => return Err(SnapshotError::Invalid),
         };
         let pc = Target(input.u32()?);
-        let callee = ObjectId::new(input.u32()?);
-        // The callable is the sole source of both code identities. A parked
-        // frame cannot carry a caller destination or constructor receiver.
-        let ObjectKind::Function {
-            program, function, ..
-        } = self.heap.kind(callee)?
-        else {
-            return Err(SnapshotError::Invalid);
+        // The module base or function object supplies the code identity.
+        // Neither case admits a caller destination or constructor receiver.
+        let (callee, function, program, base) = if role == Role::Module {
+            let base = self.environments.environment(input.u32()?)?;
+            let ScopeKind::Module(module) = self.environments.kind(base)? else {
+                return Err(SnapshotError::Invalid);
+            };
+            input.work(1)?;
+            self.module_result(
+                module.evaluation().ok_or(SnapshotError::Invalid)?,
+                async_body.ok_or(SnapshotError::Invalid)?,
+            )?;
+            (None, None, module.program(), base)
+        } else {
+            let callee = ObjectId::new(input.u32()?);
+            let ObjectKind::Function {
+                program, function, ..
+            } = self.heap.kind(callee)?
+            else {
+                return Err(SnapshotError::Invalid);
+            };
+            let base = self.environments.environment(input.u32()?)?;
+            (Some(callee), Some(FunctionId(function)), program, base)
         };
         let cursor = Cursor {
             pc,
-            callee: Some(callee),
+            callee,
             code: Some(CodeId(program)),
-            function: Some(FunctionId(function)),
+            function,
             generator,
             async_body,
-            base: self.environments.environment(input.u32()?)?,
+            base,
             current: self.environments.environment(input.u32()?)?,
-            variable_scope: self.environments.environment(input.u32()?)?,
+            variable_scope: if role == Role::Module {
+                base
+            } else {
+                self.environments.environment(input.u32()?)?
+            },
             depth: input.u32()?,
             ..Cursor::script()
         };
         Ok((role, Activation::Guest(cursor)))
     }
 
-    async fn check_scopes<R>(
+    // The private body Promise forwards its only reaction to the explicit
+    // module result. Both remain pending while this activation is parked.
+    fn module_result(&self, evaluation: ObjectId, body: AsyncBody) -> Result<(), Fault<H::Error>> {
+        let source = self.heap.original_pair(body.callbacks)?.promise();
+        let ObjectKind::Promise(mut top) = self.heap.kind(evaluation)? else {
+            return Err(Fault::InvalidState);
+        };
+        let ObjectKind::Promise(promise) = self.heap.kind(source)? else {
+            return Err(Fault::InvalidState);
+        };
+        let mut dormant = promise.dormant();
+        if body.callbacks.reject.index() >= evaluation.index()
+            || promise.result().is_some()
+            || dormant.count() != 1
+        {
+            return Err(Fault::InvalidState);
+        }
+        let Some(Job::Reaction {
+            promise,
+            reactions:
+                Reactions {
+                    fulfilled: None,
+                    rejected: None,
+                    capability: Some(callbacks),
+                },
+        }) = dormant.next(self.jobs)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let pair = self.heap.original_pair(callbacks)?;
+        // Claim a local copy. The live result must still accept this pair.
+        if promise != source || pair.promise() != evaluation || !top.claim(pair) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(())
+    }
+
+    fn function_scope<R>(
         &self,
-        host: &H,
-        budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
-        cursor: Cursor,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+        cursor: &Cursor,
+        code: &Program<&[u8]>,
+        callee: ObjectId,
+    ) -> Result<(bool, u32), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
-        let callee = cursor.callee.ok_or(SnapshotError::Invalid)?;
         let ObjectKind::Function {
-            program,
             function,
             environment,
             ..
@@ -207,10 +282,6 @@ where
         else {
             return Err(SnapshotError::Invalid);
         };
-        let code = self
-            .programs
-            .borrowed(CodeId(program))
-            .map_err(SnapshotError::link)?;
         let meta = code
             .function(FunctionId(function))
             .ok_or(SnapshotError::Invalid)?;
@@ -246,15 +317,39 @@ where
                 break;
             }
         }
+        Ok((meta.strict, variables))
+    }
+
+    async fn check_scopes<R>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        cursor: Cursor,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let code = self
+            .programs
+            .borrowed(cursor.code.ok_or(SnapshotError::Invalid)?)
+            .map_err(SnapshotError::link)?;
+        let (strict, variables) = if let Some(callee) = cursor.callee {
+            self.function_scope(input, &cursor, &code, callee)?
+        } else {
+            // read_context derived this strict module from its base.
+            (true, 0)
+        };
         if cursor.depth < variables {
             return Err(SnapshotError::Invalid);
         }
+        let scopes = self.environments;
         let mut scope = cursor.current;
         for depth in (1..=cursor.depth).rev() {
             input.work(1)?;
             let kind = scopes.kind(scope)?;
-            if matches!(kind, ScopeKind::Function(_))
-                || (meta.strict && matches!(kind, ScopeKind::With(_)))
+            if kind.is_activation()
+                || (strict && matches!(kind, ScopeKind::With(_)))
                 || (depth <= variables && !matches!(kind, ScopeKind::Lexical))
                 || (depth == variables && cursor.variable_scope != scope)
             {
@@ -301,7 +396,12 @@ where
             self.guest(value)?;
         }
         let cursor = match &saved.context {
-            Activation::Guest(cursor) => *cursor,
+            Activation::Guest(cursor) => {
+                if cursor.function.is_none() && !saved.arguments.is_empty() {
+                    return Err(SnapshotError::Invalid);
+                }
+                *cursor
+            }
             Activation::Native(native) => {
                 if native.draining().is_some() {
                     if !saved.arguments.is_empty() {
@@ -340,7 +440,7 @@ where
         let public = jillclimb_parked_registers::public(
             input,
             &code,
-            cursor.function.ok_or(SnapshotError::Invalid)?,
+            cursor.function,
             self.heap,
             self.environments,
             earlier,

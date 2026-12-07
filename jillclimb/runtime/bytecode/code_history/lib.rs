@@ -30,7 +30,7 @@ macro_rules! edges {
     };
 }
 
-pub const BYTECODE_VERSION: u32 = 13;
+pub const BYTECODE_VERSION: u32 = 15;
 const FIRST_IMAGE: u32 = 2;
 const FIRST_CACHE: u32 = 4;
 
@@ -46,6 +46,7 @@ edges! {
     RegExpValidation: 10 => 11,
     DynamicImports: 11 => 12,
     AssignmentTargets: 12 => 13,
+    ScriptScopes: 13 => 15,
 }
 
 impl Step {

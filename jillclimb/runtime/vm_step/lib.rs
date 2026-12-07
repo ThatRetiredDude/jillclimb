@@ -8,15 +8,16 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_builtin::BuiltinHost;
 use jillclimb_bytecode::{
-    BinaryOp, Condition, Constant, ConstantId, FunctionId, Instruction, Limbs, MethodKind, Program,
-    Register, Text, UnaryOp,
+    BinaryOp, Condition, Constant, ConstantId, FunctionId, ImportPhase, Instruction, Limbs,
+    MethodKind, Program, Register, Text, UnaryOp,
 };
 use jillclimb_call::ErrorKind;
-use jillclimb_cursor::Cursor;
+use jillclimb_cursor::{Block, Cursor};
 use jillclimb_environment::{EnvironmentHost, Environments};
 use jillclimb_functions::{Heritage, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
+use jillclimb_jobs::{JobHost, Jobs};
 use jillclimb_lexical::Bindings;
 use jillclimb_method::Definition;
 use jillclimb_operators::{binary, to_boolean, unary};
@@ -57,7 +58,8 @@ impl<'a> Action<'a> {
             Instruction::GeneratorStart
             | Instruction::Yield { .. }
             | Instruction::YieldResult { .. } => Self::Park,
-            Instruction::EnterScope => Self::Enter(Scope::Block),
+            Instruction::EnterScope => Self::Enter(Scope::Block(Block::Lexical)),
+            Instruction::EnterCatchScope => Self::Enter(Scope::Block(Block::Catch)),
             Instruction::EnterBody {
                 parameter_expressions,
             } => Self::Enter(Scope::Body(parameter_expressions)),
@@ -195,6 +197,9 @@ impl<'a> Action<'a> {
             }
             Instruction::StoreBlockFunction { name, src } => {
                 Self::binding(Binding::StoreBlockFunction(name, read(slots, src)?))
+            }
+            Instruction::StoreScriptFunction { name, src } => {
+                Self::binding(Binding::StoreScriptFunction(name, read(slots, src)?))
             }
             Instruction::LoadName { name, dst } => {
                 Self::binding(Binding::Name(name, Name::Read(dst)))
@@ -335,12 +340,19 @@ impl<'a> Action<'a> {
             dst,
             specifier,
             options,
+            phase,
         } = instruction
         {
-            (
-                dst,
-                Expression::Import(read(slots, specifier)?, read(slots, options)?),
-            )
+            let request = jillclimb_module_import::Request {
+                phase,
+                specifier: read(slots, specifier)?,
+                options: if phase == ImportPhase::Source {
+                    Value::Undefined
+                } else {
+                    read(slots, options)?
+                },
+            };
+            (dst, Expression::Import(request))
         } else if let Instruction::ToString { dst, src } = instruction {
             (dst, Expression::String(read(slots, src)?))
         } else {
@@ -643,7 +655,7 @@ impl<'a> Action<'a> {
 /// Selecting a single scope entry keeps its storage futures and
 /// function metadata off the guest instruction loop's poll stack.
 pub enum Scope {
-    Block,
+    Block(Block),
     Body(bool),
     Iteration,
 }
@@ -662,7 +674,7 @@ impl Scope {
         B: AsRef<[u8]>,
     {
         match self {
-            Self::Block => pin!(context.enter(host, budget, env)).await,
+            Self::Block(block) => pin!(context.enter(host, budget, env, block)).await,
             Self::Body(expressions) => {
                 let id = context.function.ok_or(Fault::InvalidState)?;
                 let strict = program.function(id).ok_or(Fault::InvalidState)?.strict;
@@ -702,6 +714,7 @@ pub enum HeapAction<'a> {
 pub struct Code<'a, H: ProgramHost, B> {
     pub active: &'a Program<B>,
     pub retained: &'a Programs<H>,
+    pub context: &'a Cursor,
 }
 
 impl HeapAction<'_> {
@@ -738,13 +751,13 @@ impl HeapAction<'_> {
         self,
         mut bindings: Bindings<'_, H>,
         code: Code<'_, H, B>,
-        context: &Cursor,
         args: &[Value],
         integers: &mut BigInts<H>,
         buffers: &mut Buffers<H>,
+        jobs: &mut Jobs<H>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: BuiltinHost + EnvironmentHost + BigIntHost + BufferHost + ProgramHost,
+        H: BuiltinHost + EnvironmentHost + BigIntHost + BufferHost + ProgramHost + JobHost,
         B: AsRef<[u8]>,
     {
         let host = bindings.host;
@@ -752,6 +765,7 @@ impl HeapAction<'_> {
         let budget = &mut *bindings.budget;
         let program = code.active;
         let programs = code.retained;
+        let context = code.context;
         let direct: Step<Infallible> = match self {
             Self::Declare => match pin!(bindings.instantiate(program, context.pc)).await? {
                 Ok(next) => Step::Jump(next),
@@ -768,7 +782,17 @@ impl HeapAction<'_> {
                 Step::Error(ErrorKind::Type)
             }
             Self::Expression(dst, op) => {
-                return pin!(op.run(host, budget, heap, integers, dst)).await;
+                let referrer = if matches!(op, Expression::Import(..))
+                    && heap.realm() == jillclimb_value::RealmId::PRIMARY
+                    && host.allow_dynamic_import()
+                    && let Some(id) = context.code
+                {
+                    programs.source_of(id)?.map(|source| source.0)
+                } else {
+                    None
+                };
+                let caller = jillclimb_module_import::Caller { referrer, jobs };
+                return pin!(op.run(host, budget, heap, integers, dst, caller)).await;
             }
             Self::Literal(dst, literal) => {
                 let value =
@@ -906,7 +930,7 @@ impl Literal {
 pub enum Expression {
     Unary(UnaryOp, Value),
     Binary(BinaryOp, Value, Value),
-    Import(Value, Value),
+    Import(jillclimb_module_import::Request),
     String(Value),
 }
 
@@ -918,9 +942,10 @@ impl Expression {
         heap: &mut Heap<H>,
         integers: &mut BigInts<H>,
         dst: Register,
+        caller: jillclimb_module_import::Caller<'_, H>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: HeapHost + BigIntHost,
+        H: HeapHost + BigIntHost + JobHost,
     {
         let step = match self {
             Self::Unary(op, arg) => {
@@ -935,11 +960,8 @@ impl Expression {
                 ))
                 .await?
             }
-            Self::Import(specifier, options) => {
-                return pin!(import(
-                    host, budget, heap, integers, dst, specifier, options
-                ))
-                .await;
+            Self::Import(request) => {
+                return pin!(import(host, budget, heap, integers, dst, caller, request)).await;
             }
             Self::String(value) => {
                 pin!(jillclimb_operand::begin_string(
@@ -1094,14 +1116,14 @@ async fn import<H>(
     heap: &mut Heap<H>,
     integers: &mut BigInts<H>,
     dst: Register,
-    specifier: Value,
-    options: Value,
+    caller: jillclimb_module_import::Caller<'_, H>,
+    request: jillclimb_module_import::Request,
 ) -> Result<Step, Fault<H::Error>>
 where
-    H: HeapHost + BigIntHost,
+    H: HeapHost + BigIntHost + JobHost,
 {
     let step = pin!(jillclimb_module_import::begin(
-        host, budget, heap, integers, specifier, options
+        host, budget, heap, integers, caller, request
     ))
     .await?;
     Ok(Step::operation(Some(dst), step.map_resume(Resume::from)))

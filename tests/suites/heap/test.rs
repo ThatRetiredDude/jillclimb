@@ -5478,6 +5478,133 @@ fn live_exports() {
     }
 }
 
+/// Restore derives the namespace list and validates every owner and target.
+/// Mutable cell values can point forward, even into another namespace.
+#[test]
+fn namespace_images() {
+    use Atom::{U8, U32};
+    let host = Provider::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = finish(jillclimb_bootstrap::initialize(&host, &mut budget)).unwrap();
+        let left = finish(heap.create_namespace(&host, &mut budget, 7)).unwrap();
+        finish(heap.reserve(&host, &mut budget, 10, 5)).unwrap();
+        let two = heap.intern_index(&host, &mut budget, 2).unwrap();
+        let ten = heap.intern_index(&host, &mut budget, 10).unwrap();
+        let bad = heap.intern(&host, &mut budget, &[0xd800]).unwrap();
+        let mut batch = heap.batch();
+        let cell = batch.create_export(&host, &mut budget, 91, None).unwrap();
+        batch.commit();
+        for key in [two, ten] {
+            heap.prepend_export(
+                &host,
+                &mut budget,
+                left,
+                key,
+                jillclimb_heap::NamespaceTarget::Cell(cell),
+            )
+            .unwrap();
+        }
+        let right = finish(heap.create_namespace(&host, &mut budget, 4)).unwrap();
+        finish(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+        heap.prepend_export(
+            &host,
+            &mut budget,
+            right,
+            two,
+            jillclimb_heap::NamespaceTarget::Namespace(left),
+        )
+        .unwrap();
+        heap.set_export(&host, &mut budget, cell, Value::Object(right))
+            .unwrap();
+        let (image, checkpoint) = Packet::capture(&host, &budget, &heap);
+        let allow = |kind| {
+            Ok(matches!(
+                kind,
+                ObjectKind::ModuleNamespace { program: 4 | 7, .. }
+            ))
+        };
+        let mut data = image.clone();
+        let (mut input, mut restored_budget) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let restored = finish(Heap::stage_snapshot(
+            &host,
+            &mut restored_budget,
+            &mut input,
+            allow,
+        ))
+        .unwrap();
+        input.finish().unwrap();
+        assert_eq!(restored.export_at(cell.index()).unwrap(), Some((91, cell)));
+        assert_eq!(restored.export(cell).unwrap(), Some(Value::Object(right)));
+        assert_eq!(
+            Packet::capture(&host, &restored_budget, &restored).0.0,
+            image.0
+        );
+        drop(restored);
+
+        let mut data = image.clone();
+        let (mut input, mut staging) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        let live = host.live.load(Relaxed);
+        let locate = |pattern: &[Atom]| {
+            image
+                .clone()
+                .0
+                .make_contiguous()
+                .windows(pattern.len())
+                .rposition(|row| row == pattern)
+                .unwrap()
+        };
+        let shell = locate(&[U8(55), U32(4)]);
+        let cell_row = locate(&[U8(16), U32(91)]);
+        let alias = locate(&[U8(17), U32(left.index()), U32(ten.index())]);
+        let link = locate(&[U8(17), U32(right.index()), U32(two.index())]);
+        let tag = locate(&[U8(5), U32(right.index())]);
+        for (index, replacement) in [
+            (shell + 1, U32(7)),
+            (shell + 1, U32(5)),
+            (shell - 2, U8(1)),
+            (cell_row + 1, U32(0)),
+            (cell_row + 4, U32(cell.index())),
+            (cell_row + 4, U32(u32::MAX)),
+            (alias + 2, U32(two.index())),
+            (alias + 2, U32(bad.index())),
+            (alias + 3, U8(2)),
+            (alias + 4, U32(0)),
+            (alias + 4, U32(left.index())),
+            (alias + 1, U32(right.index())),
+            (link + 4, U32(cell.index())),
+            (tag + 5, U8(1)),
+            (tag + 6, U8(1)),
+            (tag + 8, U8(1)),
+            (tag + 10, U32(ten.index())),
+        ] {
+            let mut data = image.clone();
+            assert_ne!(data.0[index], replacement);
+            data.0[index] = replacement;
+            let (mut input, mut staging) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            let expected = if index == shell + 1 && replacement == U32(5) {
+                SnapshotError::Record(SnapshotRecordError::Reference)
+            } else if index == alias + 3 {
+                SnapshotError::Record(SnapshotRecordError::Flag)
+            } else {
+                SnapshotError::Invalid
+            };
+            let result = finish(Heap::stage_snapshot(&host, &mut staging, &mut input, allow));
+            assert_eq!(result.err(), Some(expected), "field {index}");
+            assert_eq!(staging.used(Resource::MemoryBytes), 0);
+            assert_eq!(host.live.load(Relaxed), live);
+        }
+    }
+    assert_eq!(host.live.load(Relaxed), 0);
+}
+
 /// A namespace's keys are available before initialization and preserve
 /// lexical order even for numeric names. Aliases share the same live cell.
 #[test]

@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/bootstrap",
         "//jillclimb/runtime/builtins/proxy_trap",
+        "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",

@@ -8,7 +8,7 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_bytecode::{ConstantId, Cursor, FunctionId, Goal, Program, Register, UnaryOp};
 use jillclimb_call::{Arguments, CallStep, ErrorKind};
-use jillclimb_environment::{EnvironmentHost, EnvironmentId};
+use jillclimb_environment::{EnvironmentHost, EnvironmentId, ScopeKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_lexical::{Access, Bindings, Candidate};
 use jillclimb_policy::{Budget, Fault};
@@ -19,6 +19,7 @@ use jillclimb_vm_private::Private;
 /// Operations that inspect an environment record or a class's private names.
 pub enum Binding<'a> {
     Name(ConstantId, Name),
+    StoreScriptFunction(ConstantId, Value),
     StoreBlockFunction(ConstantId, Value),
     Resolved(Cursor, Resolved, &'a [Value]),
     Private(ConstantId, Value, Private),
@@ -45,6 +46,26 @@ impl Binding<'_> {
                     .into());
             }
             Self::Name(id, op) => (id, op),
+            Self::StoreScriptFunction(id, value) => {
+                // Eval closures capture the current lexical environment,
+                // but §19.2.1.4 installs them in the variable environment.
+                let options = program.options();
+                if context.depth != 0
+                    || context.function.is_some()
+                    || context.current != context.base
+                    || !matches!(options.goal, Goal::Script | Goal::Eval)
+                    || ((options.goal == Goal::Script || options.strict)
+                        && context.variable_scope != context.base)
+                    || matches!(
+                        bindings.env.kind(context.variable_scope)?,
+                        ScopeKind::Catch | ScopeKind::Class(_) | ScopeKind::With(_)
+                    )
+                {
+                    return Err(Fault::InvalidState);
+                }
+                bindings.scope = context.variable_scope;
+                (id, Name::Store(value, false))
+            }
             Self::StoreBlockFunction(id, value) => {
                 // Only a nested scope can project a function. Keep the caller's
                 // cursor intact when selecting the variable environment.

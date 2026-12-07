@@ -410,8 +410,8 @@ fn live_module_bindings() {
             let mut budget = Budget::new(&limits);
             let mut env = Environments::new();
             run(env.reserve(&READY, &mut budget, 6)).unwrap();
-            let module = env.nest_module(&READY, &mut budget).unwrap();
-            let caller = env.nest_module(&READY, &mut budget).unwrap();
+            let module = env.nest_module(&READY, &mut budget, 0).unwrap();
+            let caller = env.nest_module(&READY, &mut budget, 1).unwrap();
             let mut heap = rooted_heap(&mut budget);
             let name = heap.intern_str(&READY, &mut budget, "cell").unwrap();
             let target = env.create(&READY, &mut budget, module, name, kind).unwrap();
@@ -485,8 +485,8 @@ fn module_cell_requires_the_owning_binding() {
         let mut budget = Budget::new(&limits);
         let mut env = Environments::new();
         run(env.reserve(&READY, &mut budget, 4)).unwrap();
-        let first = env.nest_module(&READY, &mut budget).unwrap();
-        let second = env.nest_module(&READY, &mut budget).unwrap();
+        let first = env.nest_module(&READY, &mut budget, 0).unwrap();
+        let second = env.nest_module(&READY, &mut budget, 1).unwrap();
         let mut heap = Heap::new();
         run(heap.reserve(&READY, &mut budget, 2, 4)).unwrap();
         let name = heap.intern_str(&READY, &mut budget, "cell").unwrap();

@@ -209,7 +209,7 @@ fn historical_writers_cannot_claim_later_tags() {
 /// consumes one extra unit without spending guest execution fuel.
 #[test]
 fn every_local_upgrade_is_metered() {
-    for (writer, cost) in [(1157, 13), (1158, 12)] {
+    for (writer, cost) in [(1157, 14), (1158, 13)] {
         let data = SectionData::new(writer, Encoding::Fixed, SLOT - 8, SLOT - 7, &record(0));
         for policy in [Policy::default(), Policy::permissive()] {
             for (quota, required) in [

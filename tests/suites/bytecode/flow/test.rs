@@ -954,7 +954,9 @@ fn historical_work_is_checked_at_its_original_phase() {
             }
             stream.0[cost] = Atom::U64(u64::try_from(declared).unwrap());
             let path = CodeUpgrade::image(version).unwrap();
-            let context = if version == 2 { 2 } else { 0 };
+            // Both paths pay for the six scope scans. Version 2 also
+            // checks whether the original declaration roles are known.
+            let context = if version == 2 { 8 } else { 6 };
             let required = image.verify_work()
                 + context * usize::try_from(image.layout().instructions).unwrap()
                 + image

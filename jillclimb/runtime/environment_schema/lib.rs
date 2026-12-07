@@ -54,10 +54,14 @@ impl Prefix {
                     }
                     // TODO(anp) admit modules once retained program order is
                     // verified and supplies the missing module identity.
-                    Schema::Current => {
+                    Schema::Modules => {
                         return Err(error(writer, MigrationIssue::LostInformation).into());
                     }
-                    Schema::Bindings | Schema::Eval | Schema::Classes | Schema::Derived => {}
+                    Schema::Bindings
+                    | Schema::Eval
+                    | Schema::Classes
+                    | Schema::Derived
+                    | Schema::Realms => {}
                 }
             }
             schema = next;
@@ -74,7 +78,8 @@ impl Prefix {
                 6..=8 => Ok(Schema::Calls),
                 9 => Ok(Schema::Classes),
                 10 => Ok(Schema::Derived),
-                11 | 12 | 16 | 17 => Ok(Schema::Current),
+                16 => Ok(Schema::Realms),
+                11 | 12 | 17 => Ok(Schema::Modules),
                 _ => Err(error(writer, MigrationIssue::Malformed)),
             },
         }
@@ -88,7 +93,8 @@ enum Schema {
     Calls,
     Classes,
     Derived,
-    Current,
+    Realms,
+    Modules,
 }
 
 impl Schema {
@@ -104,7 +110,9 @@ impl Schema {
             SnapshotVersion::V4 | SnapshotVersion::V5 => Ok(Self::Classes),
             SnapshotVersion::V8 if writer < 983 => Ok(Self::Classes),
             SnapshotVersion::V8 | SnapshotVersion::V9 | SnapshotVersion::V11 => Ok(Self::Derived),
-            SnapshotVersion::V12 => Err(error(writer, MigrationIssue::Schema)),
+            SnapshotVersion::V12 | SnapshotVersion::V13 => {
+                Err(error(writer, MigrationIssue::Schema))
+            }
         }
     }
 
@@ -114,8 +122,9 @@ impl Schema {
             Self::Eval => Some(Self::Calls),
             Self::Calls => Some(Self::Classes),
             Self::Classes => Some(Self::Derived),
-            Self::Derived => Some(Self::Current),
-            Self::Current => None,
+            Self::Derived => Some(Self::Realms),
+            Self::Realms => Some(Self::Modules),
+            Self::Modules => None,
         }
     }
 }

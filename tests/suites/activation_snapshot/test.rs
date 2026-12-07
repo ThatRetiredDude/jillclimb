@@ -7,8 +7,8 @@ use std::convert::Infallible;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
+    Atom, CompileOptions, ExecutionError, Fault, Goal, Limit, Policy, Realm, Resource,
+    SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -130,6 +130,100 @@ fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
 fn replay(init: &str, checks: &[&str]) {
     let steps: Vec<_> = checks.iter().map(|s| Check::Script(s)).collect();
     replay_steps(init, &steps);
+}
+
+/// Identical pending module bodies still have distinct scopes and result
+/// capabilities. Neither their owners nor their windows are interchangeable.
+#[test]
+fn reject_crossed_module_frames() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let options = CompileOptions {
+            goal: Goal::Module,
+            strict: false,
+        };
+        let code = run(compile(
+            &Local,
+            "{let x = await 42; throw x;}",
+            options,
+            &policy,
+        ))
+        .unwrap();
+        let a = run(realm.execute(&code)).unwrap();
+        let b = run(realm.execute(&code)).unwrap();
+        let (Value::Object(a), Value::Object(b)) = (a, b) else {
+            panic!("missing evaluation promises");
+        };
+        let mut stream = Stream::default();
+        let checkpoint = realm.snapshot(&mut stream).unwrap();
+        let frames: Vec<_> = stream
+            .atoms
+            .windows(8)
+            .enumerate()
+            .filter_map(|(i, fields)| {
+                matches!(
+                    fields,
+                    [
+                        Atom::U32(_),
+                        Atom::U64(0),
+                        Atom::U64(_),
+                        Atom::U8(6),
+                        Atom::U32(_),
+                        Atom::U32(_),
+                        Atom::U32(_),
+                        Atom::U32(_)
+                    ]
+                )
+                .then_some(i)
+            })
+            .collect();
+        let [left, right] = frames[..] else {
+            panic!("missing parked frames")
+        };
+        let Atom::U64(regs) = stream.atoms[left + 2] else {
+            panic!("missing registers")
+        };
+        for (offset, replacement) in [
+            (0, stream.atoms[right]),
+            (2, Atom::U64(regs - 1)),
+            (3, Atom::U8(2)),
+            (4, Atom::U32(0)),
+            (5, Atom::U32(0)),
+            (6, stream.atoms[right + 6]),
+            (7, Atom::U32(0)),
+        ] {
+            let mut bad = stream.clone();
+            bad.atoms[left + offset] = replacement;
+            assert!(
+                matches!(
+                    run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+                    Err(SnapshotError::Invalid)
+                ),
+                "offset {offset}"
+            );
+        }
+        let mut bad = stream.clone();
+        for offset in [5, 6] {
+            bad.atoms.swap(left + offset, right + offset);
+        }
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &checkpoint, &mut bad)),
+            Err(SnapshotError::Invalid)
+        ));
+        let copy = run(Realm::restore(&Local, &policy, &checkpoint, &mut stream)).unwrap();
+        for instance in [&realm, &copy] {
+            for _ in 0..4 {
+                assert!(run(instance.run_next_job()).unwrap());
+            }
+            assert!(!run(instance.run_next_job()).unwrap());
+            for id in [a, b] {
+                assert!(matches!(
+                    instance.promise_result(id),
+                    Err(ExecutionError::Exception(Value::Number(42.0)))
+                ));
+            }
+        }
+    }
 }
 
 fn replay_steps(init: &str, checks: &[Check<'_>]) {

@@ -5,6 +5,7 @@ host_test(
     src = "bytecode_test.rs",
     deps = [
         "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/bytecode/records",
         "//jillclimb/runtime/policy",
     ],
 )

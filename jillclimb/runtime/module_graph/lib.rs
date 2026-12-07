@@ -12,14 +12,18 @@ use jillclimb_modules::Instance;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
 use jillclimb_programs::{ProgramHost, Programs};
 use jillclimb_table::Table;
+use jillclimb_value::ObjectId;
 
-pub use jillclimb_requests::{ModuleLoader, ModuleRequest, ModuleResolution, module_specifier};
+pub use jillclimb_requests::{
+    DynamicRequest, ModuleLoader, ModuleRequest, ModuleResolution, Root, module_specifier,
+};
 pub use jillclimb_table::{LinkError, ModuleKey, ModuleSlot};
 
 /// References are fully resolved before any guest environments are created.
 pub struct Plan<'a, B, S> {
     sources: &'a [Program<B>],
     slots: Storage<S>,
+    root: Root,
     first: ModuleKey,
     search: jillclimb_resolver::Search,
 }
@@ -32,7 +36,7 @@ where
     pub async fn prepare<'m, H, L>(
         host: &H,
         budget: &'m mut Budget,
-        root: ModuleKey,
+        root: Root,
         sources: &'a [Program<B>],
         loader: &L,
     ) -> Result<(Self, Reservation<'m>), LinkError<H::Error>>
@@ -40,7 +44,7 @@ where
         H: Host,
         L: ModuleLoader<Error = H::Error, ModuleBuffer = S>,
     {
-        let index = usize::try_from(root.0).map_err(|_| Fault::Overflow)?;
+        let index = usize::try_from(root.key().0).map_err(|_| Fault::Overflow)?;
         let entry = sources.get(index).ok_or(Fault::InvalidState)?;
         if entry.options().goal != Goal::Module {
             return Err(Fault::InvalidState.into());
@@ -49,8 +53,10 @@ where
         drop(budget.reserve(host, Resource::Modules, 1)?);
         let capacity = Table::capacity(host, budget, sources)?;
         budget.charge(host, Resource::Fuel, capacity)?;
+        root.check(host)?;
         let (buffer, mut memory) =
             pin!(budget.storage(host, capacity, || loader.module_buffer(capacity))).await?;
+        root.check(host)?;
         let mut slots = Storage::accepted(buffer, capacity);
         let mut table = Table {
             host,
@@ -71,6 +77,7 @@ where
             Self {
                 sources,
                 slots,
+                root,
                 first,
                 search,
             },
@@ -109,17 +116,27 @@ where
                 code
             ))
             .await?;
+            // TODO(anp) Schedule asynchronous parents before accepting
+            // these graphs. Never start a partial graph.
+            if module.has_tla() && key != self.root.key() {
+                return Err(Fault::Unsupported);
+            }
             let node = table.node_mut(key)?;
             node.instance = Some(module);
             next = node.next;
         }
-        pin!(jillclimb_link::attach(
+        let imported = match self.root {
+            Root::Entry(_) => None,
+            Root::Import(key) => Some(key),
+        };
+        let namespace = pin!(jillclimb_link::attach(
             &mut table,
             &mut memory,
             heap,
             env,
             self.first,
-            self.search
+            self.search,
+            imported
         ))
         .await?;
         // Borrowed programs have no further use. Only the postorder and
@@ -136,6 +153,7 @@ where
         Ok(Evaluation {
             slots: self.slots,
             next: Some(self.first),
+            namespace,
             bytes,
         })
     }
@@ -146,6 +164,7 @@ where
 pub struct Evaluation<S> {
     slots: Storage<S>,
     next: Option<ModuleKey>,
+    namespace: Option<ObjectId>,
     bytes: usize,
 }
 
@@ -153,6 +172,11 @@ impl<S> Evaluation<S>
 where
     S: AsRef<[ModuleSlot]>,
 {
+    /// Dynamic loads must expose the same namespace as any cyclic import.
+    pub const fn namespace(&self) -> Option<ObjectId> {
+        self.namespace
+    }
+
     pub fn next_module<H>(
         &mut self,
         host: &H,

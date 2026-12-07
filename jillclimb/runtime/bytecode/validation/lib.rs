@@ -8,7 +8,8 @@ use jillclimb_module_rows::verify as verify_module;
 use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
 use jillclimb_records::{
     CONSTANT_BYTES, CallKind, Constant, ConstantId, Cursor, Declaration, Encoding, FUNCTION_BYTES,
-    Function, FunctionId, FunctionKind, INSTRUCTION_BYTES, Instruction, MethodKind, Register,
+    Function, FunctionId, FunctionKind, INSTRUCTION_BYTES, ImportPhase, Instruction, MethodKind,
+    Register,
 };
 use jillclimb_region::Region;
 use jillclimb_sections::{CompileOptions, Goal, Image};
@@ -220,13 +221,19 @@ impl Verifier<'_> {
             | Instruction::ToString { dst, src }
             | Instruction::Move { dst, src }
             | Instruction::ToPropertyKey { dst, src } => register(dst) && register(src),
+            Instruction::ImportCall {
+                dst,
+                specifier,
+                options,
+                phase,
+            } => {
+                register(dst)
+                    && register(specifier)
+                    && register(options)
+                    && (phase != ImportPhase::Source || options == dst)
+            }
             Instruction::Binary {
                 dst, left, right, ..
-            }
-            | Instruction::ImportCall {
-                dst,
-                specifier: left,
-                options: right,
             }
             | Instruction::SuppressedError {
                 dst,
@@ -389,7 +396,7 @@ impl Verifier<'_> {
                 dst,
                 scopes,
             } => {
-                region.branch(target)?;
+                region.handler(target)?;
                 if target.0 <= index
                     || index
                         .checked_sub(region.first())
@@ -409,6 +416,33 @@ impl Verifier<'_> {
                 kind: Declaration::PrivateName,
             } => self.private_name(name),
             Instruction::Declare { name, .. } => self.name(name),
+            Instruction::StoreScriptFunction { name, src } => {
+                let previous =
+                    region.instruction(index.checked_sub(1).ok_or(BytecodeError::ControlFlow)?)?;
+                let Instruction::Closure { dst, function } = previous else {
+                    return Err(BytecodeError::ControlFlow);
+                };
+                src == dst
+                    && self.function(function).is_some_and(|body| {
+                        body.name == Some(name)
+                            && matches!(
+                                body.kind,
+                                FunctionKind::Normal
+                                    | FunctionKind::Generator
+                                    | FunctionKind::Async
+                                    | FunctionKind::AsyncGenerator
+                            )
+                    })
+            }
+            Instruction::EnterCatchScope => {
+                // A normal completion of the try body skips the handler.
+                let previous =
+                    region.instruction(index.checked_sub(1).ok_or(BytecodeError::ControlFlow)?)?;
+                if !matches!(previous, Instruction::Jump { .. }) {
+                    return Err(BytecodeError::ControlFlow);
+                }
+                true
+            }
             Instruction::StoreBlockFunction { name, src }
             | Instruction::Initialize { name, src }
             | Instruction::StoreName { name, src, .. } => self.name(name) && register(src),

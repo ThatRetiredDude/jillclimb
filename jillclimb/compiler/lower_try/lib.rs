@@ -171,7 +171,7 @@ where
                 return pass.push(dst, Task::Node(first));
             }
             let body = binding.next.ok_or(Fault::InvalidState)?;
-            pass.emit(Instruction::EnterScope)?;
+            pass.emit(Instruction::EnterCatchScope)?;
             jillclimb_lower_pattern::declare(pass, first, Declaration::Let)?;
             pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
             pass.push(dst, Task::Node(body))?;

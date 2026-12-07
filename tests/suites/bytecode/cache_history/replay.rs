@@ -21,7 +21,8 @@ use jillclimb_interpreter::{
     export_cache, import_cache,
 };
 use jillclimb_records::{
-    CONSTANT_BYTES, Encoding, FUNCTION_BYTES, INSTRUCTION_BYTES, MODULE_ENTRY_BYTES,
+    CONSTANT_BYTES, ConstantId, Declaration, Encoding, FUNCTION_BYTES, INSTRUCTION_BYTES,
+    MODULE_ENTRY_BYTES,
 };
 use jillclimb_sha256::Sha256;
 
@@ -270,6 +271,9 @@ impl Fixture {
         for &step in plan.steps() {
             advance(&mut staged, step);
             check_step(step, &mut staged);
+            if step == CodeStep::ScriptScopes {
+                expected_scope_edits(case.name, &mut staged);
+            }
             let next = self.load(&staged, &import);
             let mut expected = export_cache(&code);
             let mut actual = export_cache(&next);
@@ -404,6 +408,64 @@ fn first(corpus: &Corpus, name: &str) -> Fixture {
     panic!("missing fixture {name}")
 }
 
+/// These are the only changed instruction sites in the authentic typed
+/// fixtures on the 13→15 edge. Check every operand that this projection
+/// overwrites. All other records are compared with the direct import.
+fn expected_scope_edits(name: &str, records: &mut [CacheRecord<'static>]) {
+    let start = records
+        .iter()
+        .position(|row| matches!(row, CacheRecord::Instruction(_)))
+        .unwrap();
+    let code = &mut records[start..];
+    let catch = match name {
+        "assignment" => Some(18),
+        "catch" if code.len() == 31 => Some(19),
+        "catch" => {
+            assert_eq!(code.len(), 32);
+            Some(20)
+        }
+        _ => None,
+    };
+    if let Some(site) = catch {
+        assert_eq!(
+            code[site],
+            CacheRecord::Instruction(Instruction::EnterScope)
+        );
+        code[site] = CacheRecord::Instruction(Instruction::EnterCatchScope);
+    }
+    let stores: &[(usize, u32)] = match name {
+        "assignment" | "async" | "generator" => &[(3, 2)],
+        "closure" => &[(4, 3)],
+        "template" => &[(3, 2), (5, 3)],
+        "top" => &[(2, 1)],
+        _ => &[],
+    };
+    for (declaration, &(site, id)) in stores.iter().enumerate() {
+        let old = ConstantId(u32::try_from(declaration).unwrap());
+        let kind = Declaration::GlobalFunction;
+        assert_eq!(
+            code[declaration],
+            CacheRecord::Instruction(Instruction::Declare { name: old, kind })
+        );
+        let CacheRecord::Instruction(Instruction::StoreName {
+            name: binding,
+            src,
+            strict,
+        }) = code[site]
+        else {
+            panic!("missing global function store");
+        };
+        assert_eq!(binding, ConstantId(id));
+        assert_eq!(strict, name == "top");
+        code[declaration] = CacheRecord::Instruction(Instruction::Declare {
+            name: binding,
+            kind,
+        });
+        code[site] =
+            CacheRecord::Instruction(Instruction::StoreScriptFunction { name: binding, src });
+    }
+}
+
 // An intermediate table is an unverified test input. Apply the real
 // record upgrades for this edge and submit it to the current verifier.
 fn advance(records: &mut [CacheRecord<'static>], step: CodeStep) {
@@ -474,7 +536,10 @@ fn old_cost_cannot_grant_extra_work() {
         + h.layout.constants
         + h.sections.functions
         + h.sections.module_entries;
-    let overhead = 1 + h.source_bytes + steps * usize::try_from(count).unwrap();
+    // The final scope upgrade scans each instruction and has no names
+    // to compare for this literal.
+    let context = 6 * usize::try_from(h.layout.instructions).unwrap();
+    let overhead = 1 + h.source_bytes + steps * usize::try_from(count).unwrap() + context;
     for mut policy in [Policy::default(), Policy::permissive()] {
         let current = f.load(&f.records, &policy).verify_work();
         assert!(current > f.work);
@@ -627,5 +692,85 @@ fn incompatible_formals() {
             Err(CacheError::Fault(Fault::Bytecode(BytecodeError::Operand)))
         ));
         f.case.execute(&f.load(&f.records, &load), &policy);
+    }
+}
+
+/// The authentic v13 assignment program needs both a bound catch and
+/// a hoisted function. Require the whole cost and reject false roles.
+#[test]
+fn scope_recovery_cost_and_roles() {
+    let image = first(&PROGRAMS, "assignment");
+    assert_eq!(image.header.version, 13);
+    assert_eq!(image.header.layout.instructions, 37);
+    // The header, 19 constants, one function and 37 instructions cross
+    // the edge. Compare one UTF-16 unit for the declaration named f.
+    let required = 1 + image.header.source_bytes + 58 + image.work + 6 * 37 + 1;
+    let start = image.records.len() - 37;
+    let CacheRecord::Instruction(Instruction::StoreName {
+        name,
+        src,
+        strict: false,
+    }) = image.records[start + 3]
+    else {
+        panic!("missing global function")
+    };
+    for preset in [Policy::default(), Policy::permissive()] {
+        for limit in [0, required - 1, required, required + 1] {
+            let mut policy = preset.clone();
+            policy.set(Resource::VerifyWork, Limit::Finite(limit));
+            let result = run(import_cache(
+                &Local,
+                image.case.source,
+                image.case.options,
+                &policy,
+                &mut Tape(image.records.iter()),
+            ));
+            if limit < required {
+                assert!(matches!(
+                    result,
+                    Err(CacheError::Fault(Fault::Exhausted(Resource::VerifyWork)))
+                ));
+            } else {
+                let code = result.unwrap();
+                assert_eq!(code.verify_work(), image.work);
+                image.case.execute(&code, &policy);
+            }
+        }
+        for (site, op, kind) in [
+            (
+                3,
+                Instruction::StoreName {
+                    name,
+                    src,
+                    strict: true,
+                },
+                CodeRecord::Function,
+            ),
+            (
+                3,
+                Instruction::StoreScriptFunction { name, src },
+                CodeRecord::Instruction,
+            ),
+            (18, Instruction::EnterCatchScope, CodeRecord::Instruction),
+        ] {
+            let mut forged = image.records.clone();
+            forged[start + site] = CacheRecord::Instruction(op);
+            let error = run(import_cache(
+                &Local,
+                image.case.source,
+                image.case.options,
+                &preset,
+                &mut Tape(forged.iter()),
+            ))
+            .err()
+            .unwrap();
+            assert!(
+                matches!(error, CacheError::Migration(cause) if cause == CodeStep::ScriptScopes.incompatible(kind)),
+                "{error:?}"
+            );
+        }
+        image
+            .case
+            .execute(&image.load(&image.records, &preset), &preset);
     }
 }

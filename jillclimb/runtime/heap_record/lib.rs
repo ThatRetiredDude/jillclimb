@@ -18,10 +18,12 @@ use jillclimb_object_kind::{
 };
 use jillclimb_policy::{Fault, Host};
 use jillclimb_property::Descriptor;
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Decoder, Encoder, Reader, Section, SnapshotError, SnapshotVersion, Writer,
+};
 use jillclimb_typed_array::{DataView, TypedArray};
 use jillclimb_value::{
-    BigIntId, ObjectId, PrivateId, PropertyKey, RealmId, StringId, SymbolId, Value,
+    BigIntId, ExportId, ObjectId, PrivateId, PropertyKey, RealmId, StringId, SymbolId, Value,
 };
 
 pub use jillclimb_for_in::KeyRole;
@@ -42,6 +44,15 @@ pub enum Record {
     BoundArgument(Value),
     RegExpHead(jillclimb_regexp_record::Head),
     RegExpTail(jillclimb_regexp_record::Tail),
+    Export {
+        owner: u32,
+        value: Option<Value>,
+    },
+    Namespace {
+        owner: ObjectId,
+        name: StringId,
+        target: jillclimb_namespace::Target,
+    },
     DurationTail([f64; 7]),
     FinalizationCell(ObjectId, jillclimb_weak_cell::Cell),
     JointItem(JointItem),
@@ -136,6 +147,34 @@ impl Record {
                 })
             }
             Self::Realm(scope) => write_words(out, 90, [scope.get()]),
+            Self::Export { owner, value } => {
+                out.u8(16)?;
+                out.u32(owner)?;
+                out.flag(value.is_some())?;
+                if let Some(value) = value {
+                    out.value(value)?;
+                }
+                Ok(())
+            }
+            Self::Namespace {
+                owner,
+                name,
+                target,
+            } => {
+                out.u8(17)?;
+                out.u32(owner.index())?;
+                out.u32(name.index())?;
+                match target {
+                    jillclimb_namespace::Target::Cell(id) => {
+                        out.flag(false)?;
+                        out.u32(id.index())
+                    }
+                    jillclimb_namespace::Target::Namespace(id) => {
+                        out.flag(true)?;
+                        out.u32(id.index())
+                    }
+                }
+            }
             Self::Root(id) => {
                 out.u8(0)?;
                 write_index(out, id)
@@ -284,6 +323,37 @@ impl Record {
             90 => Ok(Self::Realm(
                 NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
             )),
+            16 => {
+                input
+                    .origin()
+                    .require_since(Section::Heap, SnapshotVersion::V13)?;
+                let owner = input.u32()?;
+                let value = if input.flag()? {
+                    Some(input.value()?)
+                } else {
+                    None
+                };
+                Ok(Self::Export { owner, value })
+            }
+            17 => {
+                input
+                    .origin()
+                    .require_since(Section::Heap, SnapshotVersion::V13)?;
+                let owner = ObjectId::new(input.u32()?);
+                let name = StringId::new(input.u32()?);
+                let target = if input.flag()? {
+                    jillclimb_namespace::Target::Namespace(ObjectId::new(input.u32()?))
+                } else {
+                    jillclimb_namespace::Target::Cell(
+                        ExportId::new(input.u32()?).ok_or(SnapshotError::Invalid)?,
+                    )
+                };
+                Ok(Self::Namespace {
+                    owner,
+                    name,
+                    target,
+                })
+            }
             0 => Ok(Self::Root(read_index(input)?)),
             tag @ (6 | 11) => Ok(Self::Parameter {
                 cell: Parameter::read(input)?,
@@ -709,6 +779,7 @@ where
             out.u8(22)?;
             out.flag(mapped)
         }
+        ObjectKind::ModuleNamespace { program, .. } => write_words(out, 55, [program]),
         ObjectKind::ArrayBuffer(id) => write_words(out, 31, [id.index()]),
         ObjectKind::TypedArray { buffer, view } => {
             write_words(out, 32, [buffer.index()])?;
@@ -736,9 +807,6 @@ where
             out.u8(40)?;
             out.u8(tag)
         }
-        // TODO(anp) Add these brands when the corresponding store or
-        // internal-slot validator is available.
-        ObjectKind::ModuleNamespace { .. } => Err(Fault::Unsupported.into()),
         ObjectKind::AsyncGenerator(_) | ObjectKind::Await { .. } => {
             jillclimb_async_record::write(out, kind)
         }
@@ -866,6 +934,15 @@ where
         22 => ObjectKind::Arguments {
             mapped: input.flag()?,
         },
+        55 => {
+            input
+                .origin()
+                .require_since(Section::Heap, SnapshotVersion::V13)?;
+            ObjectKind::ModuleNamespace {
+                program: input.u32()?,
+                exports: None,
+            }
+        }
         31 => ObjectKind::ArrayBuffer(BufferId::new(input.u32()?)),
         32 => ObjectKind::TypedArray {
             buffer: ObjectId::new(input.u32()?),

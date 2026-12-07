@@ -217,7 +217,7 @@ impl BufferSchema {
     pub const fn at(origin: SnapshotOrigin) -> Result<Self, MigrationError> {
         let Some(key) = origin.key() else {
             let from = origin.version();
-            if !matches!(from, SnapshotVersion::V12) {
+            if !matches!(from, SnapshotVersion::V13) {
                 return Err(MigrationError::Incompatible {
                     section: Section::Buffers,
                     from,

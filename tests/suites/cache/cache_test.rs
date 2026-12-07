@@ -10,9 +10,9 @@ use std::sync::Mutex;
 use jillclimb_cache::import_with_budget;
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::bytecode::{
-    BYTECODE_VERSION, BytecodeError, CodeMigrationError, CodeRecord, CodeStep, Constant,
-    ConstantId, Cursor, Declaration, Instruction, Layout, ModuleEntry, Register, Sections, Target,
-    Text,
+    BYTECODE_VERSION, BytecodeError, CodeMigrationError, CodeRecord, CodeStep, CodeUpgrade,
+    Constant, ConstantId, Cursor, Declaration, Function, FunctionId, FunctionKind, Instruction,
+    Layout, ModuleEntry, Register, Sections, Target, Text,
 };
 use jillclimb_interpreter::{
     Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, Capability,
@@ -122,6 +122,14 @@ fn isolated_reuse() {
     assert!(imported.sections().functions > 0);
     assert!(imported.sections().text_units > 0);
     assert_eq!(original.source(), imported.source());
+    let mut budget = Budget::new(&policy);
+    assert!(
+        original
+            .borrowed()
+            .unwrap()
+            .identical(&Local, &mut budget, &imported.borrowed().unwrap())
+            .unwrap()
+    );
     assert_eq!(original.verify_work(), imported.verify_work());
     for program in [&original, &imported] {
         let realm = Realm::new(&Local, &policy);
@@ -145,6 +153,50 @@ fn isolated_reuse() {
         assert!(matches!(
             run(realm.execute(&imported)),
             Err(ExecutionError::Fault(Fault::Exhausted(which))) if which == resource
+        ));
+    }
+}
+
+/// A valid cache header and source can describe different verified programs.
+/// Comparing complete images consumes fuel from the receiving instance.
+#[test]
+fn identical_source_does_not_prove_identical_code() {
+    let mut h = header("");
+    h.options.goal = Goal::Module;
+    let load = |instruction| {
+        run(import_cache(
+            &Local,
+            "",
+            h.options,
+            &Policy::default(),
+            &mut Tape::new(&[CacheRecord::Header(h), instruction]),
+        ))
+        .unwrap()
+    };
+    let first = load(RETURN);
+    let second = load(CacheRecord::Instruction(Instruction::Throw {
+        src: Register(0),
+    }));
+    let first = first.borrowed().unwrap();
+    let second = second.borrowed().unwrap();
+    assert_eq!(first.source(), second.source());
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        assert!(
+            !first
+                .identical(&Local, &mut Budget::new(&policy), &second)
+                .unwrap()
+        );
+        let required = first.byte_len() + 1;
+        policy.set(Resource::Fuel, Limit::Finite(required));
+        assert!(
+            first
+                .identical(&Local, &mut Budget::new(&policy), &first)
+                .unwrap()
+        );
+        policy.set(Resource::Fuel, Limit::Finite(required - 1));
+        assert!(matches!(
+            first.identical(&Local, &mut Budget::new(&policy), &first),
+            Err(Fault::Exhausted(Resource::Fuel))
         ));
     }
 }
@@ -740,7 +792,9 @@ fn historical_records_preserve_bits_and_charge_work() {
     ];
     // One header, two source bytes, four structural units and four
     // records per edge. Source bytes are unchanged across these edges.
-    let work = 7 + 4 * usize::try_from(BYTECODE_VERSION - 4).unwrap();
+    // Bytecode 14 had no writer. The script-scope step also inspects
+    // both instructions, separately from reusable verification.
+    let work = 7 + 4 * CodeUpgrade::cache(4).unwrap().steps().len() + 6 * 2;
     for policy in [Policy::default(), Policy::permissive()] {
         for limit in [0, work - 1, work, work + 1] {
             let mut limited = policy.clone();
@@ -806,4 +860,167 @@ fn mixed_versions_are_rejected() {
     assert_eq!(error, CacheError::Migration(cause));
     assert_eq!(error.source().unwrap().downcast_ref(), Some(&cause));
     assert_eq!(error.to_string(), cause.to_string());
+}
+
+/// Script stores are tied to the declaration and immediately preceding
+/// closure. An imported back edge cannot replay either prologue step.
+#[test]
+fn script_function_store() {
+    let name = ConstantId(0);
+    let src = Register(1);
+    let mut h = header("");
+    h.layout.registers = 2;
+    h.layout.constants = 1;
+    h.layout.instructions = 5;
+    h.sections.functions = 1;
+    let store = Instruction::StoreScriptFunction { name, src };
+    let records = [
+        CacheRecord::Header(h),
+        CacheRecord::Constant(Constant::String(Text { start: 0, len: 0 })),
+        CacheRecord::Function(Function {
+            kind: FunctionKind::Normal,
+            strict: false,
+            entry: Target(4),
+            registers: 1,
+            length: 0,
+            name: Some(name),
+            source_start: 0,
+            source_end: 0,
+        }),
+        CacheRecord::Instruction(Instruction::Declare {
+            name,
+            kind: Declaration::GlobalFunction,
+        }),
+        CacheRecord::Instruction(Instruction::Closure {
+            dst: src,
+            function: FunctionId(0),
+        }),
+        CacheRecord::Instruction(store),
+        RETURN,
+        RETURN,
+    ];
+    let opts = CompileOptions::default();
+    run(import_cache(
+        &Local,
+        "",
+        opts,
+        &Policy::default(),
+        &mut Tape::new(&records),
+    ))
+    .unwrap();
+    for (offset, op, cause) in [
+        (
+            3,
+            Instruction::Declare {
+                name,
+                kind: Declaration::Var,
+            },
+            BytecodeError::ControlFlow,
+        ),
+        (
+            4,
+            Instruction::Move { dst: src, src },
+            BytecodeError::ControlFlow,
+        ),
+        (
+            5,
+            Instruction::StoreScriptFunction {
+                name,
+                src: Register(0),
+            },
+            BytecodeError::Operand,
+        ),
+        (
+            5,
+            Instruction::StoreScriptFunction {
+                name: ConstantId(1),
+                src,
+            },
+            BytecodeError::ControlFlow,
+        ),
+        (
+            6,
+            Instruction::Jump { target: Target(1) },
+            BytecodeError::ControlFlow,
+        ),
+        (
+            6,
+            Instruction::Jump { target: Target(2) },
+            BytecodeError::ControlFlow,
+        ),
+    ] {
+        let mut changed = records;
+        changed[offset] = CacheRecord::Instruction(op);
+        assert_eq!(
+            reject("", &changed),
+            CacheError::Fault(Fault::Bytecode(cause))
+        );
+    }
+}
+
+/// Catch scope entry belongs to an exception edge. Its declaration group
+/// accepts only mutable catch parameters, even on unreachable paths.
+#[test]
+fn catch_entry() {
+    let name = ConstantId(0);
+    let dst = Register(0);
+    let mut h = header("");
+    h.layout.constants = 1;
+    h.layout.instructions = 8;
+    let target = Target(3);
+    let records = [
+        CacheRecord::Header(h),
+        CacheRecord::Constant(Constant::String(Text { start: 0, len: 0 })),
+        CacheRecord::Instruction(Instruction::Handler {
+            target,
+            dst,
+            scopes: 0,
+        }),
+        CacheRecord::Instruction(Instruction::Throw { src: dst }),
+        CacheRecord::Instruction(Instruction::Jump { target: Target(7) }),
+        CacheRecord::Instruction(Instruction::EnterCatchScope),
+        CacheRecord::Instruction(Instruction::Declare {
+            name,
+            kind: Declaration::Let,
+        }),
+        CacheRecord::Instruction(Instruction::Initialize { name, src: dst }),
+        CacheRecord::Instruction(Instruction::LeaveScope),
+        RETURN,
+    ];
+    let opts = CompileOptions::default();
+    run(import_cache(
+        &Local,
+        "",
+        opts,
+        &Policy::default(),
+        &mut Tape::new(&records),
+    ))
+    .unwrap();
+    for (offset, op) in [
+        (2, Instruction::Return { src: dst }),
+        (3, Instruction::Jump { target }),
+        (4, Instruction::Move { dst, src: dst }),
+        (
+            6,
+            Instruction::Declare {
+                name,
+                kind: Declaration::Const,
+            },
+        ),
+        (
+            6,
+            Instruction::Declare {
+                name,
+                kind: Declaration::Var,
+            },
+        ),
+        (8, Instruction::Jump { target: Target(1) }),
+    ] {
+        let mut changed = records;
+        changed[offset] = CacheRecord::Instruction(op);
+        assert_eq!(
+            reject("", &changed),
+            CacheError::Fault(Fault::Bytecode(BytecodeError::ControlFlow))
+        );
+    }
 }

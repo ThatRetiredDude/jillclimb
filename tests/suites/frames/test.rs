@@ -814,3 +814,33 @@ fn cancellation_on_stack_replacement() {
     }
     assert!(missed.is_empty(), "missed {missed:?}");
 }
+
+/// Caller lookup skips popped frames, charges each visit and updates the
+/// nearest saved context without changing the active frame's register window.
+#[test]
+fn nearest_live_context() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut stack = Stack::new(&mut budget);
+        assert!(stack.nearest(&host, |_| true).unwrap().is_none());
+        for id in 0..7 {
+            ready(stack.push(&host, id, 1, NONE)).unwrap();
+            stack.top().unwrap().registers[0] = Value::Number(id as f64);
+        }
+        stack.pop().unwrap();
+        let initial = stack.budget().used(Resource::Fuel);
+        let hit = stack.nearest(&host, |id| id % 3 == 0).unwrap().unwrap();
+        assert_eq!(*hit, 3);
+        *hit = 33;
+        assert_eq!(stack.budget().used(Resource::Fuel), initial + 3);
+        assert_eq!(stack.top().unwrap().registers[0], Value::Number(5.0));
+        assert!(stack.nearest(&host, |id| *id == 6).unwrap().is_none());
+        assert_eq!(stack.budget().used(Resource::Fuel), initial + 9);
+        for expected in [5, 4, 33, 2, 1, 0] {
+            assert_eq!(stack.pop().unwrap(), expected);
+        }
+        drop(stack);
+        clean(&host, &budget);
+    }
+}

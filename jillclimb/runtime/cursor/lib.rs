@@ -5,7 +5,7 @@ use core::pin::pin;
 
 use jillclimb_bytecode::{FunctionId, Register, Target};
 use jillclimb_call::ErrorKind;
-use jillclimb_environment::{EnvironmentHost, EnvironmentId, Environments};
+use jillclimb_environment::{EnvironmentHost, EnvironmentId, Environments, ScopeKind};
 use jillclimb_jobs::Callbacks;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_programs::CodeId;
@@ -106,13 +106,17 @@ impl Cursor {
         host: &H,
         budget: &mut Budget,
         scopes: &mut Environments<H>,
+        block: Block,
     ) -> Result<(), Fault<H::Error>>
     where
         H: EnvironmentHost,
     {
         let depth = self.depth.checked_add(1).ok_or(Fault::Overflow)?;
         pin!(scopes.reserve(host, budget, 1)).await?;
-        self.current = scopes.nest_checked(host, budget, self.current)?;
+        self.current = match block {
+            Block::Lexical => scopes.nest_checked(host, budget, self.current)?,
+            Block::Catch => scopes.nest_catch(host, budget, self.current)?,
+        };
         self.depth = depth;
         Ok(())
     }
@@ -134,7 +138,9 @@ impl Cursor {
             return Err(Fault::InvalidState);
         }
         let valid = if nested {
-            self.depth == 1 && scopes.outer(self.current)? == Some(self.base)
+            self.depth == 1
+                && scopes.outer(self.current)? == Some(self.base)
+                && matches!(scopes.kind(self.current)?, ScopeKind::Lexical)
         } else {
             self.depth == 0 && self.current == self.base
         };
@@ -159,7 +165,7 @@ impl Cursor {
         self.check_parameters(scopes, parameter_expressions && !strict)?;
         budget.check(host)?;
         if parameter_expressions {
-            pin!(self.enter(host, budget, scopes)).await?;
+            pin!(self.enter(host, budget, scopes, Block::Lexical)).await?;
             self.variable_scope = self.current;
         }
         Ok(())
@@ -209,6 +215,13 @@ impl Cursor {
         *self = next;
         Ok(())
     }
+}
+
+/// Declarative scopes that can be entered inside a frame.
+#[derive(Clone, Copy, Debug)]
+pub enum Block {
+    Lexical,
+    Catch,
 }
 
 /// Only the initial call returns the promise. After suspension each

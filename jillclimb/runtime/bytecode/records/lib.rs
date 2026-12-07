@@ -241,6 +241,8 @@ records! {
     47 => Await { dst: Register, src: Register },
     // The frame owns the variable scope. Bytecode cannot supply its identity.
     48 => StoreBlockFunction { name: ConstantId, src: Register },
+    87 => EnterCatchScope,
+    88 => StoreScriptFunction { name: ConstantId, src: Register },
     49 => EnterBody {; parameter_expressions: bool },
     50 => AsyncIteratorKey { dst: Register },
     51 => AsyncFromSync { dst: Register, iterator: Register, next: Register },
@@ -269,7 +271,8 @@ records! {
     69 => HasPrivate { dst: Register, object: Register, name: ConstantId },
     70 => AddPrivate { object: Register, name: ConstantId, value: Register },
     71 => ImportMeta { dst: Register },
-    85 => ImportCall { dst: Register, specifier: Register, options: Register },
+    // Source imports have no options. Their unused operand repeats dst.
+    85 => ImportCall { dst: Register, specifier: Register, options: Register; phase: ImportPhase },
     // An evaluated Annex B.3.9 call cannot form a writable reference.
     86 => InvalidAssignmentTarget,
     // The reference window holds the receiver, the key and then the base.
@@ -315,8 +318,11 @@ impl Instruction {
             (72..=75, 0) | (74, 1) => 8,
             (76..=82, 0) | (82, 1) | (65, 4) => 9,
             (83, 0..=5) | (84, 0) => 10,
+            // V12 and v13 ImportCall had no phase. Its reserved byte
+            // was exactly zero, now the encoding of Evaluation.
             (85, 0) => 12,
             (86, 0) => 13,
+            (85, 1..=2) | (87..=88, 0) => 15,
             _ => return Err(step.incompatible(CodeRecord::Instruction)),
         };
         if step.from() < since {
@@ -361,6 +367,7 @@ operators!(BinaryOp {
     UnsignedRightShift = 18, Exponentiate = 19, In = 20, InstanceOf = 21,
 });
 operators!(CallKind { Call = 0, Eval = 1, StrictEval = 2, Construct = 3, Super = 4 });
+operators!(ImportPhase { Evaluation = 0, Source = 1, Deferred = 2 });
 operators!(Condition { Truthy = 0, Falsy = 1, Nullish = 2, NotNullish = 3 });
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

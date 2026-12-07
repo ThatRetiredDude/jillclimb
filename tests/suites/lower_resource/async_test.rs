@@ -20,9 +20,21 @@ fn program(source: &str, goal: Goal) -> Program<Vec<u8>> {
 fn check(source: &str) {
     let module = program(source, Goal::Module);
     let read = program("globalThis.result", Goal::Script);
-    let realm = Realm::new(&Local, &Policy::default());
-    assert_eq!(run(realm.execute(&module)).unwrap(), Value::Undefined);
-    assert_eq!(run(realm.execute(&read)).unwrap(), Value::Boolean(true));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let Value::Object(promise) = run(realm.execute(&module)).unwrap() else {
+            panic!("missing module evaluation promise");
+        };
+        // Cleanup does not suspend here. Only module completion needs a job.
+        assert_eq!(run(realm.execute(&read)).unwrap(), Value::Boolean(true));
+        assert_eq!(realm.promise_result(promise).unwrap(), None);
+        assert!(run(realm.run_next_job()).unwrap());
+        assert_eq!(
+            realm.promise_result(promise).unwrap(),
+            Some(Value::Undefined)
+        );
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
 }
 
 fn disposal_order(body: &str, initial: &str, final_order: &str) {

@@ -6,7 +6,7 @@ use std::error::Error;
 use std::mem::size_of;
 
 use jillclimb_snapshot_schema::{
-    MigrationError, MigrationIssue, Section, SnapshotOrigin, SnapshotVersion,
+    MigrationError, MigrationIssue, Section, SnapshotAnchor, SnapshotOrigin, SnapshotVersion,
 };
 
 /// The authenticated writer index covers exactly the observed realm
@@ -39,8 +39,11 @@ fn writer_history() {
             assert!(next > version);
             version = next;
         }
-        assert_eq!(version, SnapshotOrigin::CURRENT.version());
+        assert_eq!(version, SnapshotVersion::V12);
         assert_eq!(version.number(), 12);
+        version = version.next().unwrap();
+        assert_eq!(version, SnapshotOrigin::CURRENT.version());
+        assert_eq!(version.number(), 13);
         assert_eq!(version.next(), None);
     }
     assert_eq!(SnapshotOrigin::CURRENT.writer(), None);
@@ -52,7 +55,7 @@ fn writer_history() {
 fn headers_cannot_choose_the_origin() {
     for writer in [313, 450, 542, 795, 799, 1100, 1305, 1325] {
         let origin = SnapshotOrigin::historical(writer).unwrap();
-        for header in (0..=13).chain([u32::MAX]) {
+        for header in (0..=14).chain([u32::MAX]) {
             let expected = origin.version();
             if header == expected.number() {
                 assert_eq!(origin.check_header(header), Ok(()));
@@ -66,10 +69,16 @@ fn headers_cannot_choose_the_origin() {
     assert_eq!(
         SnapshotOrigin::CURRENT.check_header(11),
         Err(MigrationError::HeaderMismatch {
-            expected: SnapshotVersion::V12
+            expected: SnapshotVersion::V13
         })
     );
-    SnapshotOrigin::CURRENT.check_header(12).unwrap();
+    assert_eq!(
+        SnapshotOrigin::CURRENT.check_header(12),
+        Err(MigrationError::HeaderMismatch {
+            expected: SnapshotVersion::V13,
+        })
+    );
+    SnapshotOrigin::CURRENT.check_header(13).unwrap();
 }
 
 /// Errors carry only trusted schema information. Both types fit in one
@@ -116,6 +125,28 @@ fn local_failures_identify_the_step() {
         assert_eq!(
             error.to_string(),
             format!("snapshot DateTimeFormat at writer 577 has {message}")
+        );
+    }
+}
+
+/// A real historical writer cannot introduce a newer module record.
+/// Each rejection identifies the writer and the section making the check.
+#[test]
+fn record_introduction_checks_the_authenticated_writer() {
+    let old = SnapshotOrigin::at(SnapshotAnchor::Integrated, 1418).unwrap();
+    for section in [Section::Heap, Section::Jobs, Section::Suspensions] {
+        assert_eq!(old.require_since(section, SnapshotVersion::V12), Ok(()));
+        assert_eq!(
+            old.require_since(section, SnapshotVersion::V13),
+            Err(MigrationError::Record {
+                section,
+                at: 1418,
+                issue: MigrationIssue::WriterMismatch,
+            }),
+        );
+        assert_eq!(
+            SnapshotOrigin::CURRENT.require_since(section, SnapshotVersion::V13),
+            Ok(()),
         );
     }
 }

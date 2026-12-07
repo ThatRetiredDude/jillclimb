@@ -78,6 +78,12 @@ pub trait Host: Sync {
         false
     }
 
+    /// Allow guest import calls to enqueue load requests. Each load still
+    /// requires an explicit loader, including after snapshot restore.
+    fn allow_dynamic_import(&self) -> bool {
+        false
+    }
+
     /// Opt into a clock by returning UTC milliseconds since the Unix epoch.
     /// `None` denies the request. Only the executing realm may ask.
     fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> + Send {
@@ -706,6 +712,18 @@ pub enum Capability {
     SecondaryRealms,
     SharedMemory,
     AtomicWait,
+}
+
+/// Admission and lazy resolution require live consent even after a
+/// suspension. The caller must still supply a loader for each request.
+pub fn require_dynamic_import<H>(host: &H) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+{
+    if !host.allow_dynamic_import() {
+        return Err(Fault::MissingCapability(Capability::ModuleLoader));
+    }
+    Ok(())
 }
 
 fn storage_bytes<T>(slots: usize) -> Result<usize, Stop> {

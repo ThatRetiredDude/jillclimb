@@ -74,6 +74,13 @@ where
                     return Err(Fault::InvalidState);
                 };
                 let body = cursor.async_body.ok_or(Fault::InvalidState)?;
+                // A module discards its normal completion, including any
+                // object in the return register of imported bytecode.
+                let result = if cursor.function.is_none() && result.is_ok() {
+                    Ok(Value::Undefined)
+                } else {
+                    result
+                };
                 let step = AfterAsync::Return(body.promise).settle(body.callbacks, result);
                 pin!(jillclimb_vm_call::suspend(
                     self.host,
@@ -99,6 +106,35 @@ where
             self.heap
         ))
         .await?;
+        // ExecuteAsyncModule settles the top-level capability in a
+        // separate reaction, even when no await expression is reached.
+        let module = matches!(
+            stack.top()?.context,
+            Activation::Guest(cursor) if cursor.function.is_none()
+        );
+        let promise = if module {
+            let budget = stack.budget();
+            let top = pin!(jillclimb_promise_objects::Capability::intrinsic(
+                self.host, budget, self.heap
+            ))
+            .await?;
+            pin!(self.jobs.reserve(self.host, budget)).await?;
+            jillclimb_promise_objects::attach(
+                self.host,
+                budget,
+                self.heap.batch(),
+                self.jobs,
+                cap.promise,
+                Reactions {
+                    fulfilled: None,
+                    rejected: None,
+                    capability: Some(top.callbacks),
+                },
+            )?;
+            top.promise
+        } else {
+            cap.promise
+        };
         let view = stack.top()?;
         let Activation::Guest(cursor) = view.context else {
             return Err(Fault::InvalidState);
@@ -108,7 +144,7 @@ where
         }
         view.budget.check(self.host)?;
         cursor.async_body = Some(AsyncBody {
-            promise: Some(cap.promise),
+            promise: Some(promise),
             callbacks: cap.callbacks,
         });
         Ok(Flow::Run)

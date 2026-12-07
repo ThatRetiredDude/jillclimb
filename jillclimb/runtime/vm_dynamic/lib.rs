@@ -3,7 +3,7 @@
 
 use core::pin::pin;
 
-use jillclimb_bytecode::{FunctionId, FunctionKind, Register};
+use jillclimb_bytecode::{Function, FunctionId, FunctionKind, Program, Register};
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_cursor::Cursor;
 use jillclimb_dynamic::{Compiled, Entry, EvalScope, Source};
@@ -13,19 +13,53 @@ use jillclimb_functions::Closure;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_lexical::Bindings;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Reservation, Resource};
 use jillclimb_programs::{CodeId, Pending, PendingId, ProgramHost, Programs};
 use jillclimb_to_object::{Prototype, prototype, prototype_value};
 use jillclimb_value::{ObjectId, StringId, Value};
 
 pub use jillclimb_dynamic::{Constructor, DynamicHost, check};
 
+/// The guest context in which dynamic code is created. Top-level scripts
+/// are borrowed until the first successful creation needs their identity.
+pub enum Caller<'a> {
+    Detached,
+    Retained(CodeId),
+    Script(&'a Program<&'a [u8]>, &'a mut Option<CodeId>),
+}
+
+impl Caller<'_> {
+    async fn adopt<H>(
+        self,
+        host: &H,
+        programs: &mut Programs<H>,
+        code: Program<H::BytecodeBuffer>,
+        mut memory: Reservation<'_>,
+    ) -> Result<CodeId, Fault<H::Error>>
+    where
+        H: DynamicHost + ProgramHost,
+    {
+        check(host, &mut memory)?;
+        let caller = match self {
+            Self::Detached => None,
+            Self::Retained(id) => Some(id),
+            Self::Script(root, retained) => {
+                let id = pin!(programs.retain(host, &mut memory, root)).await?;
+                *retained = Some(id);
+                check(host, &mut memory)?;
+                Some(id)
+            }
+        };
+        pin!(programs.adopt_from(host, code, memory, caller)).await
+    }
+}
+
 /// An already evaluated argument and the caller context allowed to enter
 /// the script. Indirect eval never inherits lexical or strict mode state.
 pub struct Eval {
     argument: Argument,
     destination: Option<Register>,
-    caller: Option<Caller>,
+    caller: Option<EvalCaller>,
 }
 
 impl Eval {
@@ -38,7 +72,7 @@ impl Eval {
         Self {
             argument: Argument::Eval(argument),
             destination,
-            caller: Some(Caller {
+            caller: Some(EvalCaller {
                 lexical: caller.current,
                 variables: caller.variable_scope,
                 strict,
@@ -72,6 +106,7 @@ impl Eval {
         heap: &mut Heap<H>,
         env: &mut Environments<H>,
         programs: &mut Programs<H>,
+        referrer: Caller<'_>,
     ) -> Result<Outcome, Fault<H::Error>>
     where
         H: DynamicHost + HeapHost + EnvironmentHost + ProgramHost,
@@ -81,7 +116,7 @@ impl Eval {
             caller
         } else {
             let global = env.environment(heap.global_scope(heap.realm())?)?;
-            Caller {
+            EvalCaller {
                 lexical: global,
                 variables: global,
                 strict: false,
@@ -108,9 +143,10 @@ impl Eval {
             code,
             mut memory,
             entry,
-        } = match pin!(source.compile_in(host, budget, private)).await? {
-            Ok(compiled) => compiled,
-            Err(error) => return Ok(Outcome::Error(error)),
+        } = match pin!(source.compile_in(host, budget, private)).await {
+            Ok(Ok(compiled)) => compiled,
+            Ok(Err(error)) => return Ok(Outcome::Error(error)),
+            Err(fault) => return Err(fault),
         };
         let registers = usize::try_from(code.layout().registers).map_err(|_| Fault::Overflow)?;
         if entry == Entry::Script && matches!(self.argument, Argument::Script(_)) {
@@ -155,7 +191,7 @@ impl Eval {
                 return Ok(Outcome::Error(error));
             }
         };
-        let id = pin!(programs.adopt(host, code, memory)).await?;
+        let id = pin!(referrer.adopt(host, programs, code, memory)).await?;
         check(host, budget)?;
         let cursor = Cursor {
             pc,
@@ -170,13 +206,13 @@ impl Eval {
     }
 }
 
-struct Caller {
+struct EvalCaller {
     lexical: EnvironmentId,
     variables: EnvironmentId,
     strict: bool,
 }
 
-impl Caller {
+impl EvalCaller {
     /// `EvalDeclarationInstantiation` checks free names against captured
     /// classes before executing any guest instruction. Indirect eval has
     /// a global scope and cannot inherit a private name.
@@ -271,17 +307,43 @@ impl FunctionCall {
         heap: &mut Heap<H>,
         programs: &mut Programs<H>,
         staged: &mut Pending<H>,
-        scope: EnvironmentId,
+        context: (EnvironmentId, Caller<'_>),
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: DynamicHost + HeapHost + ProgramHost,
     {
-        let View {
-            budget,
-            arguments: args,
-            registers: primitives,
-            ..
-        } = frame;
+        // Coercion and compilation run on disjoint native stack frames.
+        let request =
+            match pin!(self.prepare(host, frame.budget, heap, frame.arguments, frame.registers))
+                .await
+            {
+                Ok(Preparation::Construct(request)) => request,
+                Ok(Preparation::Step(step)) => return Ok(step),
+                Err(error) => return Err(error),
+            };
+        pin!(construct(
+            host,
+            frame.budget,
+            heap,
+            programs,
+            staged,
+            request,
+            context
+        ))
+        .await
+    }
+
+    async fn prepare<'a, H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        args: &[Value],
+        primitives: &'a mut [Value],
+    ) -> Result<Preparation<'a>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         if args.len() != primitives.len() {
             return Err(Fault::InvalidState);
         }
@@ -289,10 +351,7 @@ impl FunctionCall {
             Self::Start(kind, target) => (kind, target, 0, None),
             Self::Resume(Resume(Stage::Prototype(next)), result) => {
                 let request = Request::Prototype(next, result);
-                return pin!(construct(
-                    host, budget, heap, programs, staged, request, scope
-                ))
-                .await;
+                return Ok(Preparation::Construct(request));
             }
             Self::Resume(
                 Resume(Stage::Argument {
@@ -320,18 +379,20 @@ impl FunctionCall {
                 pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await?
             };
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-                return Ok(step.map_resume(|step| {
+                return Ok(Preparation::Step(step.map_resume(|step| {
                     Resume(Stage::Argument {
                         kind,
                         target,
                         index,
                         step,
                     })
-                }));
+                })));
             };
             // Symbols fail before any later argument can have effects.
             if matches!(value, Value::Symbol(_)) {
-                return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+                return Ok(Preparation::Step(CallStep::Complete(BuiltinStep::Error(
+                    ErrorKind::Type,
+                ))));
             }
             *primitives.get_mut(index).ok_or(Fault::InvalidState)? = value;
             index = index.checked_add(1).ok_or(Fault::Overflow)?;
@@ -339,11 +400,13 @@ impl FunctionCall {
         // HostEnsureCanCompileStrings follows all observable conversions.
         // Only then may the compiler request source or bytecode storage.
         let request = Request::Compile(kind, target, primitives);
-        pin!(construct(
-            host, budget, heap, programs, staged, request, scope
-        ))
-        .await
+        Ok(Preparation::Construct(request))
     }
+}
+
+enum Preparation<'a> {
+    Construct(Request<'a>),
+    Step(CallStep<Resume>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -381,7 +444,7 @@ async fn construct<H>(
     programs: &mut Programs<H>,
     staged: &mut Pending<H>,
     request: Request<'_>,
-    scope: EnvironmentId,
+    (scope, caller): (EnvironmentId, Caller<'_>),
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: DynamicHost + HeapHost + ProgramHost,
@@ -403,9 +466,10 @@ where
                 code,
                 mut memory,
                 entry,
-            } = match pin!(source.compile(host, budget)).await? {
-                Ok(compiled) => compiled,
-                Err(error) => return Ok(CallStep::Complete(BuiltinStep::Error(error))),
+            } = match pin!(source.compile(host, budget)).await {
+                Ok(Ok(compiled)) => compiled,
+                Ok(Err(error)) => return Ok(CallStep::Complete(BuiltinStep::Error(error))),
+                Err(fault) => return Err(fault),
             };
             let Entry::Function(function) = entry else {
                 return Err(Fault::InvalidState);
@@ -451,12 +515,27 @@ where
         .checked_add("anonymous".len())
         .ok_or(Fault::Overflow)?;
     pin!(heap.reserve(host, &mut memory, slots, units)).await?;
-    let code = pin!(programs.adopt(host, code, memory)).await?;
+    let code = pin!(caller.adopt(host, programs, code, memory)).await?;
     let closure = Closure {
         code,
         function,
         environment: scope,
     };
+    publish(host, budget, heap, closure, meta, parent)
+}
+
+/// Publish the reserved function after rechecking the compilation grant.
+fn publish<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    closure: Closure,
+    meta: Function,
+    parent: ObjectId,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: DynamicHost + HeapHost,
+{
     let mut batch = heap.batch();
     let name = batch.intern_str(host, budget, "anonymous")?;
     let object = closure.create_reserved(host, budget, &mut batch, meta, Some(name))?;

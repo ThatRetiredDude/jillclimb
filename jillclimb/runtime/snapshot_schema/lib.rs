@@ -73,8 +73,27 @@ impl SnapshotOrigin {
     pub const fn version(self) -> SnapshotVersion {
         match self.writer {
             Some(writer) => writer.version(),
-            None => SnapshotVersion::V12,
+            None => SnapshotVersion::V13,
         }
+    }
+
+    /// Reject records whose first writer belongs to a newer schema.
+    /// Section readers still check every field and link.
+    pub fn require_since(
+        self,
+        section: Section,
+        first: SnapshotVersion,
+    ) -> Result<(), MigrationError> {
+        if let Some(writer) = self.key()
+            && writer.version() < first
+        {
+            return Err(MigrationError::Record {
+                section,
+                at: writer.ordinal(),
+                issue: MigrationIssue::WriterMismatch,
+            });
+        }
+        Ok(())
     }
 
     /// Check the stream before interpreting any section layout.
@@ -140,6 +159,8 @@ pub enum SnapshotVersion {
     V9,
     V11,
     V12,
+    /// Retained referrers, module namespaces, evaluation and import jobs.
+    V13,
 }
 
 impl SnapshotVersion {
@@ -162,7 +183,8 @@ impl SnapshotVersion {
             Self::V8 => (8, Some(Self::V9)),
             Self::V9 => (9, Some(Self::V11)),
             Self::V11 => (11, Some(Self::V12)),
-            Self::V12 => (12, None),
+            Self::V12 => (12, Some(Self::V13)),
+            Self::V13 => (13, None),
         }
     }
 }

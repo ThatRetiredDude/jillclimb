@@ -24,8 +24,8 @@ pub use jillclimb_flow::VerificationSlot;
 pub use jillclimb_patches::Forward;
 pub use jillclimb_records::{
     BinaryOp, CallKind, Condition, Constant, ConstantId, Cursor, Declaration, Function, FunctionId,
-    FunctionKind, Instruction, Limbs, MethodKind, ModuleEntry, ModuleEntryId, PrivateMethodKind,
-    Register, Target, Text, UnaryOp,
+    FunctionKind, ImportPhase, Instruction, Limbs, MethodKind, ModuleEntry, ModuleEntryId,
+    PrivateMethodKind, Register, Target, Text, UnaryOp,
 };
 pub use jillclimb_regexp_host::{PatternHost, PatternSlot};
 pub use jillclimb_sections::{CompileOptions, Goal, Layout, Sections};
@@ -137,9 +137,12 @@ impl<B: AsRef<[u8]>> Program<B> {
         header.read_payload(host, &mut memory, decoder, payload)?;
         let claim = header.claim();
         let epoch = header.epoch();
-        let extra = match claim {
-            Claim::Current => None,
-            Claim::Records(_) | Claim::Scopes(_) => Some(decoder.defer_work()?),
+        // A historical image can claim all current verifier phases
+        // and still owe work to recover catch and declaration roles.
+        let extra = if header.upgrade.steps().is_empty() {
+            None
+        } else {
+            Some(decoder.defer_work()?)
         };
         let (mut verification, bound) = header.verifier(host, &memory, extra.as_ref())?;
         let options = header.options;
@@ -175,14 +178,15 @@ impl<B: AsRef<[u8]>> Program<B> {
             Err(error) => return Err(error.into()),
             Ok(end) => end,
         };
+        if matches!(claim, Claim::Current) && image.work != header.work {
+            return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
+        }
         if let Some(work) = extra {
             let verified = verification.used(Resource::VerifyWork);
             let Some(additional) = verified.checked_sub(header.work) else {
                 return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
             };
             work.complete(additional)?;
-        } else if image.work != header.work {
-            return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
         }
         confirm_view(
             host,
@@ -384,6 +388,37 @@ impl<B: AsRef<[u8]>> Program<B> {
     pub fn instruction(&self, target: Target) -> Option<Instruction> {
         let slot = self.image.instruction(target)?;
         Instruction::decode(self.bytes()?.get(slot)?)
+    }
+}
+
+impl Program<&[u8]> {
+    /// Check the entire verified image before reusing a loaded module.
+    /// A cache can contain different instructions for the same source.
+    pub fn identical<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        other: &Program<&[u8]>,
+    ) -> Result<bool, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        if self.options != other.options
+            || self.layout() != other.layout()
+            || self.sections() != other.sections()
+            || self.source_len() != other.source_len()
+            || self.buffer.len() != other.buffer.len()
+        {
+            return Ok(false);
+        }
+        for (left, right) in self.buffer.chunks(256).zip(other.buffer.chunks(256)) {
+            budget.charge(host, Resource::Fuel, left.len())?;
+            if left != right {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 

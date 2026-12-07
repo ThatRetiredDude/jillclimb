@@ -30,6 +30,7 @@ interpreter_library(
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/length",
+        "//jillclimb/runtime/namespace",
         "//jillclimb/runtime/object_kind",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/private_element",

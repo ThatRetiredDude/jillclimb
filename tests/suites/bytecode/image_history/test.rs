@@ -168,12 +168,43 @@ impl Image {
         fields
     }
 
+    // Recover the strict parameters on 6→7. On 13→15, catch scopes are
+    // distinct and a hoisted function is bound using its store's name ID.
+    fn expected_body(&self, parameters: &[usize]) -> Vec<Atom> {
+        let mut fields = self.fields();
+        if self.version < 7 {
+            strict_stores(&mut fields, parameters);
+        }
+        let code = instructions(&mut fields);
+        let mut replace = |pc: usize, byte: usize, from, to| {
+            let field = &mut code[pc][byte];
+            assert_eq!(*field, Atom::U8(from));
+            *field = Atom::U8(to);
+        };
+        if matches!(self.name, "handler" | "tdz") {
+            replace(8, 0, 13, 87);
+        }
+        if self.name == "annex" {
+            replace(16, 0, 13, 87);
+        }
+        if self.name == "catch" {
+            replace(19, 0, 13, 87);
+        }
+        let (store, name) = match self.name {
+            "closure" => (4, 3),
+            "async" | "annex" => (3, 2),
+            "generator" | "spread" | "top" => (2, 1),
+            _ => return fields,
+        };
+        replace(0, 2, 0, name);
+        replace(store, 0, 11, 88);
+        replace(store, 1, u8::from(matches!(self.name, "spread" | "top")), 0);
+        fields
+    }
+
     fn check(&self, probe: &Probe, parameters: &[usize]) {
         let checkpoint = self.checkpoint();
-        let mut expected = self.fields();
-        if self.version < 7 {
-            strict_stores(&mut expected, parameters);
-        }
+        let mut expected = self.expected_body(parameters);
         expected[1] = Atom::U32(BYTECODE_VERSION);
         for (mut input, next) in [
             (Input::new(Encoding::Fixed, self.fixed), Encoding::Varint),
@@ -387,7 +418,10 @@ fn images(corpus: Corpus) -> Vec<Image> {
         versions.push(step.to());
     }
     assert_eq!(path.last(), Some(&BYTECODE_VERSION));
-    assert_eq!(BYTECODE_VERSION, 13);
+    assert_eq!(
+        CodeUpgrade::image(13).unwrap().steps(),
+        [CodeStep::ScriptScopes]
+    );
     assert_eq!(versions, path);
     assert_eq!(images.len(), corpus.count);
     images
@@ -598,7 +632,12 @@ fn historical_cost_is_checked_and_current_work_is_charged() {
             .find(|i| i.name == name && i.version == path.steps()[0].to())
             .unwrap();
         assert_eq!((image.work, next.work), (old, new));
-        let verification = travel + new;
+        let Atom::U32(instructions) = fields[7] else {
+            panic!()
+        };
+        // These three programs contain no hoists. Charge the bounded
+        // ScriptScopes scans as well as each record edge and verification.
+        let verification = travel + 6 * usize::try_from(instructions).unwrap() + new;
         for (resource, required) in [
             (Resource::VerifyWork, verification),
             (Resource::SnapshotWork, fields.len() + source + verification),
@@ -748,7 +787,7 @@ fn strict_parameter_costs() {
         assert_eq!(fields[10], Atom::U32(0));
         assert_eq!(image.work, 115);
         let travel = 63 * CodeUpgrade::image(image.version).unwrap().steps().len();
-        let verification = travel + scan + image.work;
+        let verification = travel + scan + 6 * 40 + image.work;
         for (resource, cost) in [
             (Resource::VerifyWork, verification),
             (Resource::SnapshotWork, fields.len() + 96 + verification),
@@ -847,6 +886,78 @@ fn partial_parameter_repair_never_publishes_a_program() {
                     .unwrap(),
                 after.work
             );
+        }
+    }
+}
+
+/// Bytecode 11–13 recorded every verifier phase. The independent cost
+/// of restoring declaration and catch roles cannot justify a forged claim.
+#[test]
+fn complete_old_claim_still_requires_scope_upgrade() {
+    let images = images(ORIGINAL);
+    for version in [11, 12, 13] {
+        let steps = CodeUpgrade::image(version).unwrap().steps();
+        for (name, units) in [("handler", 0), ("closure", "make".len())] {
+            let image = images
+                .iter()
+                .find(|i| i.version == version && i.name == name)
+                .unwrap();
+            let fields = image.fields();
+            let count = |slot| {
+                let Atom::U32(value) = fields[slot] else {
+                    panic!()
+                };
+                usize::try_from(value).unwrap()
+            };
+            let Atom::U64(source) = fields[4] else {
+                panic!()
+            };
+            let travel = steps.len() * (1 + count(6) + count(7) + count(9) + count(10));
+            let verify = image.work + travel + 6 * count(7) + units;
+            let snapshot = fields.len() + usize::try_from(source).unwrap() + verify;
+            for (codec, input) in [
+                (Encoding::Fixed, image.fixed),
+                (Encoding::Varint, image.varint),
+            ] {
+                for policy in [Policy::default(), Policy::permissive()] {
+                    for (resource, cost) in [
+                        (Resource::VerifyWork, verify),
+                        (Resource::SnapshotWork, snapshot),
+                    ] {
+                        for limit in [0, cost - 1, cost, cost + 1] {
+                            let mut ceiling = policy.clone();
+                            ceiling.set(resource, Limit::Finite(limit));
+                            let result = image.verify(Input::new(codec, input), &ceiling);
+                            if limit < cost {
+                                assert!(
+                                    matches!(result, Err(SnapshotError::Fault(Fault::Exhausted(id))) if id==resource),
+                                    "v{version} {name} {resource:?} {result:?}"
+                                );
+                            } else {
+                                assert_eq!(result.unwrap(), image.work);
+                            }
+                        }
+                    }
+                    for claim in [image.work - 1, image.work + 1, verify] {
+                        let mut forged = Output::new(codec);
+                        for (i, &field) in fields.iter().enumerate() {
+                            forged
+                                .write(if i == 11 {
+                                    Atom::U64(u64::try_from(claim).unwrap())
+                                } else {
+                                    field
+                                })
+                                .unwrap();
+                        }
+                        assert!(matches!(
+                            image.verify(forged.input(), &policy),
+                            Err(SnapshotError::Fault(Fault::Bytecode(
+                                BytecodeError::WorkMismatch
+                            )))
+                        ));
+                    }
+                }
+            }
         }
     }
 }

@@ -101,6 +101,8 @@ where
     let mut output = Output::new(Encoding::Varint);
     let checkpoint = realm.snapshot(&mut output).unwrap();
     let restored = restore(host, &policy, &checkpoint, &mut output.input());
+    // A module loader cannot consume an ordinary promise reaction.
+    assert!(!run(restored.run_next_module_job(&modules, loader)).unwrap());
     assert!(run(restored.run_next_job()).unwrap());
     assert!(!run(restored.run_next_job()).unwrap());
     assert_eq!(run(restored.poll_timeout()).unwrap(), Timeout::Idle);

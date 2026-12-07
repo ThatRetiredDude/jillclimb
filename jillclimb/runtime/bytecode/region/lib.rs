@@ -19,6 +19,7 @@ pub struct Region<'a> {
     strict: bool,
     phases: Phases,
     prologue: Prologue,
+    next_script_function: Option<u32>,
     arguments: Option<u32>,
     var_prefix: u32,
 }
@@ -48,6 +49,7 @@ impl<'a> Region<'a> {
             strict: body.map_or(options.strict || options.goal == Goal::Module, |f| f.strict),
             phases: Phases::default(),
             prologue: Prologue::Entry,
+            next_script_function: None,
             arguments,
             var_prefix: 0,
         })
@@ -188,6 +190,9 @@ impl<'a> Region<'a> {
             {
                 return false;
             }
+            if kind == Declaration::GlobalFunction {
+                self.next_script_function.get_or_insert(index);
+            }
             // Mapped arguments address a prefix of Var declarations in reverse
             // formal order. Check the prefix once, independent of claimed arity.
             if kind == Declaration::Var && index.checked_sub(self.first) == Some(self.var_prefix) {
@@ -196,13 +201,41 @@ impl<'a> Region<'a> {
                 };
                 self.var_prefix = next;
             }
-            if self.prologue == Prologue::Done
+            if matches!(
+                self.prologue,
+                Prologue::Done | Prologue::ScriptFunctions | Prologue::ScriptStore
+            ) || (self.prologue == Prologue::Catch && kind != Declaration::Let)
                 || (kind == Declaration::PrivateName && self.prologue != Prologue::Scope)
                 || (matches!(kind, Declaration::BodyVarCopy | Declaration::BodyVarShared)
                     && (self.first == 0 || self.prologue == Prologue::Entry))
             {
                 return false;
             }
+        } else if matches!(instruction, Instruction::Closure { .. })
+            && self.next_script_function.is_some()
+            && matches!(self.prologue, Prologue::Entry | Prologue::ScriptFunctions)
+        {
+            self.prologue = Prologue::ScriptStore;
+        } else if let Instruction::StoreScriptFunction { name, .. } = instruction {
+            // Consume the declaration prefix in order. No edge can replay
+            // a store or enter between creation and initialization.
+            let Some(declaration) = self.next_script_function else {
+                return false;
+            };
+            if self.prologue != Prologue::ScriptStore
+                || self.instruction(declaration)
+                    != Ok(Instruction::Declare {
+                        name,
+                        kind: Declaration::GlobalFunction,
+                    })
+                || !self.phases.enter(index)
+            {
+                return false;
+            }
+            self.next_script_function = declaration.checked_add(1);
+            self.prologue = Prologue::ScriptFunctions;
+        } else if matches!(instruction, Instruction::EnterCatchScope) {
+            self.prologue = Prologue::Catch;
         } else if matches!(instruction, Instruction::EnterScope) {
             self.prologue = Prologue::Scope;
         } else if matches!(instruction, Instruction::EnterBody { .. }) {
@@ -219,6 +252,8 @@ impl<'a> Region<'a> {
         if matches!(
             self.instruction(target.0)?,
             Instruction::Declare { .. }
+                | Instruction::EnterCatchScope
+                | Instruction::StoreScriptFunction { .. }
                 | Instruction::RunField { .. }
                 | Instruction::DerivedStart { .. }
                 | Instruction::BindThis { .. }
@@ -228,12 +263,22 @@ impl<'a> Region<'a> {
         }
         Ok(())
     }
+
+    pub fn handler(&mut self, target: Target) -> Result<(), BytecodeError> {
+        if self.instruction(target.0)? == Instruction::EnterCatchScope {
+            return self.phases.branch(target);
+        }
+        self.branch(target)
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Prologue {
     Entry,
+    ScriptStore,
+    ScriptFunctions,
     Scope,
+    Catch,
     Body,
     Done,
 }

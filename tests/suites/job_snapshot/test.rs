@@ -16,8 +16,8 @@ use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, PromiseMethod, WellKnownSymbol};
 use jillclimb_job_snapshot::{read_snapshot, write_snapshot};
 use jillclimb_jobs::{
-    Callback, Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request,
-    Requests, Resumption, Settlement,
+    Callback, Callbacks, Function, Import, Job, JobHost, JobSlot, Jobs, Promise, Reactions,
+    Request, Requests, Resumption, Settlement,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_promise_elements::{Element, Group, Kind, Link};
@@ -1088,5 +1088,143 @@ fn request_reservations_and_fifo() {
         }
         limits.set(Resource::Jobs, Limit::Finite(3));
         restore(tape, &limits).unwrap();
+    }
+}
+
+fn pending_imports(host: &Store, policy: &Policy) -> Instance {
+    let mut instance = Instance::empty(host, policy);
+    for id in [RESOLVE, REJECT] {
+        let f = Function::Thunk(Settlement::Rejected(Value::Null));
+        instance
+            .heap
+            .set_kind(id, ObjectKind::PromiseFunction(f))
+            .unwrap();
+    }
+    let specifier = instance
+        .heap
+        .intern(host, &mut instance.budget, &[0xd800])
+        .unwrap();
+    for id in [A, B] {
+        let (mut p, _) = Promise::new(id);
+        let load = Import {
+            promise: id,
+            referrer: 5,
+            specifier,
+        };
+        ready(instance.jobs.reserve(host, &mut instance.budget)).unwrap();
+        instance
+            .jobs
+            .import(host, &mut instance.budget, &mut p, load)
+            .unwrap();
+        instance.heap.set_kind(id, ObjectKind::Promise(p)).unwrap();
+    }
+    instance
+}
+
+/// Every pending import must link to exactly one job of the same phase.
+/// A provisional import cannot issue callbacks or admit an invalid name.
+#[test]
+fn load_jobs_link_once() {
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut source = pending_imports(&host, &policy);
+        let (point, tape) = source.write(&host);
+        let restored = Instance::restore(&host, tape.clone(), &point, &policy).unwrap();
+        assert_eq!(restored.write(&host).1, tape);
+        let end = tape.0.len();
+        for (offset, atom) in [
+            (2, Atom::U32(1)),
+            (4, Atom::U8(0)),
+            (4, Atom::U8(7)),
+            (end - 3, Atom::U32(A.index())),
+            (end - 1, Atom::U32(CTOR.index())),
+        ] {
+            let mut changed = tape.clone();
+            changed.0[offset] = atom;
+            let error = Instance::restore(&host, changed, &point, &policy)
+                .err()
+                .unwrap();
+            if offset == end - 1 {
+                assert!(matches!(
+                    error,
+                    SnapshotError::Record(SnapshotRecordError::Reference)
+                ));
+            } else {
+                assert!(matches!(error, SnapshotError::Invalid));
+            }
+        }
+        source
+            .heap
+            .set_kind(
+                RESOLVE,
+                ObjectKind::PromiseFunction(Function::Resolve(Promise::new(A).1)),
+            )
+            .unwrap();
+        let (point, tape) = source.write(&host);
+        assert!(matches!(
+            Instance::restore(&host, tape, &point, &policy),
+            Err(SnapshotError::Invalid)
+        ));
+    }
+}
+
+/// Rejections preserve the original value even in a stream consisting of
+/// minimum-size jobs. Invalid namespace and `BigInt` links cannot enter a job.
+#[test]
+fn imported_rejections_round_trip() {
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for reason in [
+            Value::Undefined,
+            Value::Object(THENABLE),
+            Value::Number(-0.0),
+            Value::Number(f64::NAN),
+        ] {
+            let mut source = pending_imports(&host, &policy);
+            for id in [A, B] {
+                let ObjectKind::Promise(mut promise) = source.heap.kind(id).unwrap() else {
+                    panic!("missing promise")
+                };
+                source.jobs.pop(&host, &mut source.budget).unwrap();
+                source
+                    .jobs
+                    .imported(&host, &mut source.budget, &mut promise, Err(reason))
+                    .unwrap();
+                source
+                    .heap
+                    .set_kind(id, ObjectKind::Promise(promise))
+                    .unwrap();
+            }
+            let (point, tape) = source.write(&host);
+            let mut replay = Instance::restore(&host, tape.clone(), &point, &policy).unwrap();
+            assert_eq!(replay.write(&host).1, tape);
+            for id in [A, B] {
+                let Some(Job::Imported {
+                    promise,
+                    result: Err(value),
+                }) = replay.jobs.pop(&host, &mut replay.budget).unwrap()
+                else {
+                    panic!("missing rejection")
+                };
+                assert_eq!(promise, id);
+                assert!(reason.same_value(value));
+            }
+            if matches!(reason, Value::Object(_)) {
+                let end = tape.0.len();
+                let mut wrong_kind = tape.clone();
+                wrong_kind.0[end - 2] = Atom::U8(8);
+                assert!(matches!(
+                    Instance::restore(&host, wrong_kind, &point, &policy),
+                    Err(SnapshotError::Record(SnapshotRecordError::Reference))
+                ));
+                let mut ordinary = tape;
+                ordinary.0[end - 3] = Atom::U8(1);
+                ordinary.0.remove(end - 2);
+                assert!(matches!(
+                    Instance::restore(&host, ordinary, &point, &policy),
+                    Err(SnapshotError::Invalid)
+                ));
+            }
+        }
     }
 }

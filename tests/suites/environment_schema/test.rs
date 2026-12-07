@@ -26,11 +26,11 @@ fn writer_matrix() {
     for writer in 250..=1325 {
         let origin = SnapshotOrigin::historical(writer).unwrap();
         let (max, steps) = match writer {
-            250..=298 => (4, 5),
-            299..=494 => (5, 4),
-            495..=758 => (8, 3),
-            759..=982 => (9, 2),
-            _ => (10, 1),
+            250..=298 => (4, 6),
+            299..=494 => (5, 5),
+            495..=758 => (8, 4),
+            759..=982 => (9, 3),
+            _ => (10, 2),
         };
         for tag in u8::MIN..=u8::MAX {
             let prefix = match NonZeroU8::new(tag) {
@@ -89,7 +89,7 @@ fn unlinked_receiver() {
 fn interrupted_steps() {
     type Failure = SnapshotError<Infallible, Infallible>;
     let origin = SnapshotOrigin::historical(250).unwrap();
-    for (prefix, steps) in [(Prefix::Lexical, 5), (Prefix::Receiver, 2)] {
+    for (prefix, steps) in [(Prefix::Lexical, 6), (Prefix::Receiver, 2)] {
         for interrupt in 1..=steps {
             let mut count = 0;
             let result = prefix.upgrade(origin, || {

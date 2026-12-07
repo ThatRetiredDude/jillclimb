@@ -361,6 +361,32 @@ where
         })
     }
 
+    /// Find an execution context through intervening native continuations.
+    /// Visit only live frames, from the active one back toward the caller.
+    pub fn nearest(
+        &mut self,
+        host: &H,
+        select: impl Fn(&C) -> bool,
+    ) -> Result<Option<&mut C>, Fault<H::Error>> {
+        let Some(saved) = self.depth.checked_sub(1) else {
+            self.budget.check(host)?;
+            return Ok(None);
+        };
+        let callers = self
+            .saved
+            .slots_mut()?
+            .get_mut(..saved)
+            .ok_or(Fault::Capacity)?;
+        for frame in core::iter::once(&mut self.active).chain(callers.iter_mut().rev()) {
+            self.budget.charge(host, Resource::Fuel, 1)?;
+            let context = frame.context.as_mut().ok_or(Fault::InvalidState)?;
+            if select(context) {
+                return Ok(Some(context));
+            }
+        }
+        Ok(None)
+    }
+
     /// Restore the caller and return the completed cursor. Retain charged
     /// buffer capacity for subsequent calls until the evaluation ends.
     pub fn pop(&mut self) -> Result<C, Fault<H::Error>> {

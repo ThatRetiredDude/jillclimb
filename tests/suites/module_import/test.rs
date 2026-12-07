@@ -53,6 +53,112 @@ fn arguments_throw_synchronously() {
     assert!(!next_job(&instance));
 }
 
+/// Source and deferred argument failures are synchronous, including an
+/// options failure before a specifier's string conversion.
+#[test]
+fn phase_arguments() {
+    let instance = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        evaluate(
+            &instance,
+            "
+            let trace = '', marker = {};
+            let spec = { toString() { throw 12; } };
+            function fail() { throw marker; }
+            if (false) import.source('unused');
+            false && import.defer('unused');
+            try { import.source(fail()); }
+            catch (e) { if (e === marker) trace += 'a'; }
+            try { import.defer(fail(), trace = 'unexpected'); }
+            catch (e) { if (e === marker) trace += 'b'; }
+            try { import.defer(spec, fail()); }
+            catch (e) { if (e === marker) trace += 'c'; }
+            try { import.source(absentName); }
+            catch (e) { if (e instanceof ReferenceError) trace += 'd'; }
+            trace === 'abcd';
+            "
+        ),
+        Value::Boolean(true)
+    );
+    assert!(!next_job(&instance));
+}
+
+/// Conversion and attribute errors reject intrinsic promises with their
+/// original values. Deferred options are evaluated before conversion.
+#[test]
+fn phase_rejection_order() {
+    let instance = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        evaluate(
+            &instance,
+            "
+        let trace = '', marker = {}, intrinsic = Promise;
+        let source = { [Symbol.toPrimitive](hint) { trace += hint; throw marker; } };
+        let deferred = { toString() { trace += 'c'; return 'dep'; } };
+        let options = { get with() { trace += 'd'; return {
+            get first() { trace += 'e'; return 1; },
+            get last() { trace += 'f'; throw marker; }
+        }; } };
+        Promise = function() { throw 1; };
+        let a = import.source(source);
+        let b = import.defer((trace += 'a', deferred), (trace += 'b', options),);
+        a.catch(e => { if (e === marker) trace += 'A'; });
+        b.catch(e => { if (e === marker) trace += 'B'; });
+        import.source(Symbol()).catch(e => { if (e instanceof TypeError) trace += 'C'; });
+        import.defer('dep', null).catch(e => { if (e instanceof TypeError) trace += 'D'; });
+        a instanceof intrinsic && b instanceof intrinsic && trace === 'stringabcdef';
+    "
+        ),
+        Value::Boolean(true)
+    );
+    for _ in 0..4 {
+        assert!(next_job(&instance));
+    }
+    assert_eq!(
+        evaluate(&instance, "trace === 'stringabcdefABCD'"),
+        Value::Boolean(true)
+    );
+    assert!(!next_job(&instance));
+}
+
+/// A live phase survives callbacks and cache reuse. Until explicitly
+/// supported by the loader, it must stop execution before ordinary resolution.
+#[test]
+fn live_phases_cannot_request_ordinary_loads() {
+    for source in [
+        "try { import.source('dep'); } catch(e) {}",
+        "import.source({ toString() { return 'dep'; }, get with() { throw 1; } })",
+        "import.defer('dep')",
+        "(() => import.defer({toString(){return 'dep'}}, {get with(){return {}}}))()",
+    ] {
+        for goal in [Goal::Module, Goal::Script] {
+            let options = CompileOptions {
+                goal,
+                strict: false,
+            };
+            let program = run(compile(&Local, source, options, &Policy::default())).unwrap();
+            for policy in [Policy::default(), Policy::permissive()] {
+                let imported = run(import_cache(
+                    &Local,
+                    source,
+                    options,
+                    &policy,
+                    &mut export_cache(&program),
+                ))
+                .unwrap();
+                for code in [&program, &imported] {
+                    let instance = Realm::new(&Local, &policy);
+                    let result = run(instance.execute(code));
+                    assert!(
+                        matches!(result, Err(ExecutionError::Fault(Fault::Unsupported))),
+                        "{source}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Coercion receives the string hint after options evaluation and before
 /// reading `with`. A throwing method rejects an intrinsic promise.
 #[test]

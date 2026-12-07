@@ -11,8 +11,10 @@ use jillclimb_jobs::{
 };
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_promise_elements::{Element, Kind, Link};
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_value::{BigIntId, ObjectId, RealmId, Value};
+use jillclimb_snapshot::{
+    Decoder, Encoder, Reader, Section, SnapshotError, SnapshotVersion, Writer,
+};
+use jillclimb_value::{BigIntId, ObjectId, RealmId, StringId, Value};
 
 /// Precedes a ready job tag only for a non-primary realm. Dormant
 /// reactions have no captured realm until the promise settles.
@@ -132,6 +134,27 @@ where
                 out.u32(thenable.index())?;
                 out.u32(then.index())?;
             }
+            Job::Import(request) => {
+                out.u8(2)?;
+                out.u32(request.promise.index())?;
+                out.u32(request.referrer)?;
+                out.u32(request.specifier.index())?;
+            }
+            Job::Imported { promise, result } => {
+                out.u8(3)?;
+                out.u32(promise.index())?;
+                out.flag(result.is_ok())?;
+                match result {
+                    Ok(namespace) => out.u32(namespace.index())?,
+                    Err(reason) => out.value(reason)?,
+                }
+            }
+            Job::ImportReaction(reaction) => {
+                out.u8(4)?;
+                out.u32(reaction.evaluation.index())?;
+                out.u32(reaction.promise.index())?;
+                out.u32(reaction.namespace.index())?;
+            }
         }
     }
     let slot_count = heap.slot_count()?;
@@ -156,13 +179,26 @@ where
         }
         out.u32(dormant.count())?;
         while let Some(job) = dormant.next(jobs)? {
-            let Job::Reaction { promise, reactions } = job else {
-                return Err(SnapshotError::Invalid);
-            };
-            if promise.index() != slot {
-                return Err(SnapshotError::Invalid);
+            match job {
+                Job::Reaction { promise, reactions } => {
+                    if promise.index() != slot {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    write_reactions(out, reactions)?;
+                }
+                Job::ImportReaction(reaction) => {
+                    if reaction.evaluation.index() != slot {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    // Ordinary dormant records begin with a 0/1 handler flag.
+                    out.u8(4)?;
+                    out.u32(reaction.promise.index())?;
+                    out.u32(reaction.namespace.index())?;
+                }
+                Job::Thenable { .. } | Job::Import(_) | Job::Imported { .. } => {
+                    return Err(SnapshotError::Invalid);
+                }
             }
-            write_reactions(out, reactions)?;
         }
     }
     Ok(())
@@ -190,10 +226,12 @@ where
 {
     Jobs::read_snapshot(host, budget, input, timers, |input, ready, jobs| {
         for _ in 0..ready {
-            read_ready(input, heap, jobs)?;
+            read_ready(input, heap, jobs, &valid_bigint)?;
         }
         let slot_count = heap.slot_count()?;
         let mut chains = Chains::default();
+        let mut first_unlinked = slot_count;
+        let mut last_unlinked = 0;
         for slot in 0..slot_count {
             input.work(1)?;
             let id = ObjectId::new(slot);
@@ -208,13 +246,28 @@ where
                         .ok_or(SnapshotError::Invalid)?;
                     input.require_remaining(min_bytes)?;
                     for _ in 0..count {
-                        jobs.reaction(&mut promise, read_reactions(input, heap, id)?, None)?;
+                        match input.u8()? {
+                            tag @ (0 | 1) => {
+                                let reactions = read_reactions(input, heap, id, tag == 1)?;
+                                jobs.reaction(&mut promise, reactions, None)?;
+                            }
+                            4 if heap.realm_of(id)? == RealmId::PRIMARY => {
+                                input
+                                    .origin()
+                                    .require_since(Section::Jobs, SnapshotVersion::V13)?;
+                                read_import_reaction(input, heap, jobs, &mut promise, false)?
+                            }
+                            _ => return Err(SnapshotError::Invalid),
+                        }
                     }
                     heap.set_kind(id, ObjectKind::Promise(promise))?;
                 } else if reserved {
                     heap.set_kind(id, ObjectKind::Promise(promise))?;
                 }
-                if !promise.valid_idle(id, slot_count) {
+                if promise.unlinked_import() {
+                    first_unlinked = first_unlinked.min(slot);
+                    last_unlinked = slot;
+                } else if !promise.valid_idle(id, slot_count) {
                     return Err(SnapshotError::Invalid);
                 }
                 if let Some(Settlement::Fulfilled(value) | Settlement::Rejected(value)) =
@@ -272,6 +325,18 @@ where
         }
         if chains.found != chains.linked || chains.required_pairs != chains.pairs {
             return Err(SnapshotError::Invalid);
+        }
+        // A dormant reaction can own an import allocated before its module.
+        // Check those owners after every dormant list has been restored.
+        if first_unlinked < slot_count {
+            for slot in first_unlinked..=last_unlinked {
+                input.work(1)?;
+                if let Some(ObjectKind::Promise(promise)) = heap.object_at(slot)?
+                    && !promise.valid_idle(ObjectId::new(slot), slot_count)
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+            }
         }
         Ok(())
     })
@@ -338,6 +403,7 @@ fn read_ready<H, R>(
     input: &mut Decoder<'_, H, R>,
     heap: &mut Heap<H>,
     jobs: &mut Restore<'_, H>,
+    valid_bigint: &impl Fn(BigIntId) -> bool,
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost + JobHost,
@@ -355,15 +421,25 @@ where
     } else {
         RealmId::PRIMARY
     };
+    if matches!(tag, 2..=4) {
+        input
+            .origin()
+            .require_since(Section::Jobs, SnapshotVersion::V13)?;
+    }
     let id = ObjectId::new(input.u32()?);
     let mut promise = source(heap, id)?;
+    if matches!(tag, 2..=4) && (realm != RealmId::PRIMARY || heap.realm_of(id)? != RealmId::PRIMARY)
+    {
+        return Err(SnapshotError::Invalid);
+    }
     match tag {
         0 => {
             let result = promise.result().ok_or(SnapshotError::Invalid)?;
-            let reactions = read_reactions(input, heap, id)?;
+            let fulfilled = input.flag()?;
+            let reactions = read_reactions(input, heap, id, fulfilled)?;
             let (handler, _) = reactions.selected(result);
             check_capture(input, heap, realm, id, handler)?;
-            jobs.reaction(&mut promise, reactions, Some(realm))
+            return jobs.reaction(&mut promise, reactions, Some(realm));
         }
         1 => {
             let thenable = ObjectId::new(input.u32()?);
@@ -373,11 +449,72 @@ where
             check_capture(input, heap, realm, id, Some(function))?;
             let then = Callback { function, realm };
             jobs.thenable(&mut promise, thenable, then)?;
-            heap.set_kind(id, ObjectKind::Promise(promise))?;
-            Ok(())
         }
-        _ => Err(SnapshotError::Invalid),
+        2 => {
+            // The VM verifies the referrer against its retained programs.
+            let referrer = input.u32()?;
+            let specifier = StringId::new(input.u32()?);
+            heap.string(specifier).map_err(SnapshotError::link)?;
+            jobs.import(&mut promise, referrer, specifier)?;
+        }
+        3 => {
+            let result = if input.flag()? {
+                Ok(read_namespace(input, heap)?)
+            } else {
+                let reason = input.value()?;
+                check_value(heap, reason, valid_bigint).map_err(SnapshotError::link)?;
+                Err(reason)
+            };
+            jobs.imported(&mut promise, result)?;
+        }
+        4 => return read_import_reaction(input, heap, jobs, &mut promise, true),
+        _ => return Err(SnapshotError::Invalid),
     }
+    heap.set_kind(id, ObjectKind::Promise(promise))?;
+    Ok(())
+}
+
+fn read_import_reaction<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    heap: &mut Heap<H>,
+    jobs: &mut Restore<'_, H>,
+    evaluation: &mut Promise,
+    ready: bool,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost + JobHost,
+    R: Reader,
+{
+    let id = ObjectId::new(input.u32()?);
+    let namespace = read_namespace(input, heap)?;
+    let mut promise = source(heap, id)?;
+    if heap.realm_of(id)? != RealmId::PRIMARY {
+        return Err(SnapshotError::Invalid);
+    }
+    // The module scope and load history are checked together once all
+    // stores exist. The owner can link exactly once, even across lists.
+    jobs.import_reaction(&mut promise, evaluation, namespace, ready)?;
+    heap.set_kind(id, ObjectKind::Promise(promise))?;
+    Ok(())
+}
+
+fn read_namespace<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    heap: &Heap<H>,
+) -> Result<ObjectId, SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost,
+    R: Reader,
+{
+    let id = ObjectId::new(input.u32()?);
+    if !matches!(
+        heap.kind(id).map_err(SnapshotError::link)?,
+        ObjectKind::ModuleNamespace { .. }
+    ) || heap.realm_of(id)? != RealmId::PRIMARY
+    {
+        return Err(SnapshotError::Invalid);
+    }
+    Ok(id)
 }
 
 /// A live chain has one possible realm. Revocation can erase its target
@@ -404,12 +541,13 @@ fn read_reactions<H, R>(
     input: &mut Decoder<'_, H, R>,
     heap: &mut Heap<H>,
     source: ObjectId,
+    fulfilled: bool,
 ) -> Result<Reactions, SnapshotError<H::Error, R::Error>>
 where
     H: HeapHost,
     R: Reader,
 {
-    let fulfilled = if input.flag()? {
+    let fulfilled = if fulfilled {
         Some(ObjectId::new(input.u32()?))
     } else {
         None

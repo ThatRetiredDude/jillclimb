@@ -9,11 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_jobs::{
-    Callback, Callbacks, Deadline, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request,
-    Requests, Resumption, Settlement, Waiter,
+    Callback, Callbacks, Deadline, Import, Job, JobHost, JobSlot, Jobs, Promise, Reactions,
+    Request, Requests, Resumption, Settlement, Waiter,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_value::{ObjectId, RealmId, Value};
+use jillclimb_value::{ObjectId, RealmId, StringId, Value};
 
 #[derive(Default)]
 struct Store {
@@ -750,5 +750,218 @@ fn ordered_deadlines_fit_the_heap_slot() {
     assert_eq!(previous, Some(Deadline::BEYOND_CLOCK));
     for millis in [i64::MIN, -edge, edge + 1, i64::MAX - 1] {
         assert!(Deadline::from_millis(millis).is_none());
+    }
+}
+
+/// Imports withhold the resolving pair through loading and dormant
+/// registrations. Completion follows jobs made ready by the module body.
+#[test]
+fn import_completion_owns_the_initial_pair() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let id = ObjectId::new(3);
+        let (mut promise, pair) = Promise::new(id);
+        let load = Import {
+            promise: id,
+            referrer: 2,
+            specifier: StringId::new(1),
+        };
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        jobs.import(&host, &mut budget, &mut promise, load).unwrap();
+        assert!(!pair.issued(promise));
+        assert!(!promise.claim(pair));
+        assert_eq!(promise.start_imported(), None);
+        assert!(!promise.start_thenable(pair));
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        jobs.then(
+            &host,
+            &mut budget,
+            &mut promise,
+            handlers(11),
+            RealmId::PRIMARY,
+        )
+        .unwrap();
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Import(load))
+        );
+
+        let other = ObjectId::new(4);
+        let mut evaluated = Promise::completed(other, Ok(()));
+        jobs.then(
+            &host,
+            &mut budget,
+            &mut evaluated,
+            handlers(12),
+            RealmId::PRIMARY,
+        )
+        .unwrap();
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        let result = Ok(ObjectId::new(5));
+        jobs.imported(&host, &mut budget, &mut promise, result)
+            .unwrap();
+        assert!(!pair.issued(promise));
+        assert!(!promise.claim(pair));
+        assert!(matches!(
+            jobs.imported(&host, &mut budget, &mut promise, result),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Reaction {
+                promise: other,
+                reactions: handlers(12)
+            })
+        );
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Imported {
+                promise: id,
+                result
+            })
+        );
+        assert_eq!(promise.start_imported(), Some(pair));
+        assert_eq!(promise.start_imported(), None);
+        assert!(pair.issued(promise));
+        assert!(promise.claim(pair));
+        let result = Settlement::Fulfilled(Value::Number(2.0));
+        promise = jobs
+            .prepare_settlement(promise, pair, result, |_| Ok(RealmId::PRIMARY))
+            .unwrap()
+            .commit(&host, &mut budget)
+            .unwrap();
+        assert_eq!(promise.result(), Some(result));
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Reaction {
+                promise: id,
+                reactions: handlers(11)
+            })
+        );
+        assert_eq!(budget.used(Resource::Jobs), 0);
+    }
+}
+
+/// A failed queue admission leaves the pair and ready queue unchanged.
+/// Freeing a load slot does not waive the separate completion quota.
+#[test]
+fn import_quota_at_each_transfer() {
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for limit in [0, 1] {
+            policy.set(Resource::Jobs, Limit::Finite(limit));
+            let host = Store::default();
+            let mut jobs = Jobs::new();
+            let mut budget = Budget::new(&policy);
+            let id = ObjectId::new(1);
+            let request = Import {
+                promise: id,
+                referrer: 0,
+                specifier: StringId::new(0),
+            };
+            let (mut promise, _) = Promise::new(id);
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            if limit != 0 {
+                jobs.import(&host, &mut budget, &mut promise, request)
+                    .unwrap();
+                jobs.pop(&host, &mut budget).unwrap();
+                let mut other = Promise::completed(ObjectId::new(2), Ok(()));
+                jobs.then(
+                    &host,
+                    &mut budget,
+                    &mut other,
+                    handlers(11),
+                    RealmId::PRIMARY,
+                )
+                .unwrap();
+                reserve(&mut jobs, &host, &mut budget).unwrap();
+            }
+            let before = promise;
+            let head = jobs.peek().unwrap();
+            let result = if limit == 0 {
+                jobs.import(&host, &mut budget, &mut promise, request)
+            } else {
+                jobs.imported(&host, &mut budget, &mut promise, Err(Value::Null))
+            };
+            assert!(matches!(result, Err(Fault::Exhausted(Resource::Jobs))));
+            assert_eq!(promise, before);
+            assert_eq!(jobs.peek().unwrap(), head);
+            assert_eq!(budget.used(Resource::Jobs), limit);
+        }
+    }
+}
+
+/// A failed realm selection cannot publish a prefix of an evaluation's
+/// reactions. Retrying captures the callback realm and preserves the
+/// primary realm and FIFO position of the import completion.
+#[test]
+fn retry_mixed_import_reactions() {
+    let primary = RealmId::PRIMARY;
+    let foreign = RealmId::new(9);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let request = Import {
+            promise: ObjectId::new(1),
+            referrer: 0,
+            specifier: StringId::new(0),
+        };
+        let (mut import, pair) = Promise::new(request.promise);
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        jobs.import(&host, &mut budget, &mut import, request)
+            .unwrap();
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Import(request))
+        );
+
+        let id = ObjectId::new(2);
+        let namespace = ObjectId::new(3);
+        let (mut evaluation, producer) = Promise::new(id);
+        let reactions = handlers(11);
+        jobs.then(&host, &mut budget, &mut evaluation, reactions, primary)
+            .unwrap();
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        jobs.await_import(&host, &mut budget, &mut import, &mut evaluation, namespace)
+            .unwrap();
+        assert!(evaluation.claim(producer));
+        let result = Settlement::Fulfilled(Value::Undefined);
+        assert!(matches!(
+            jobs.prepare_settlement(evaluation, producer, result, |_| Ok(foreign)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(jobs.peek().unwrap().is_none());
+        assert_eq!(budget.used(Resource::Jobs), 0);
+        assert!(!pair.issued(import));
+
+        evaluation = jobs
+            .prepare_settlement(evaluation, producer, result, |handler| {
+                Ok(if handler.is_some() { foreign } else { primary })
+            })
+            .unwrap()
+            .commit(&host, &mut budget)
+            .unwrap();
+        assert_eq!(budget.used(Resource::Jobs), 2);
+        assert_eq!(jobs.peek().unwrap().unwrap().realm, foreign);
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Reaction {
+                promise: id,
+                reactions
+            })
+        );
+        assert_eq!(jobs.peek().unwrap().unwrap().realm, primary);
+        let Some(Job::ImportReaction(reaction)) = jobs.pop(&host, &mut budget).unwrap() else {
+            panic!("expected the import completion")
+        };
+        assert_eq!(
+            reaction.start(&mut import, &evaluation),
+            Some((pair, Ok(namespace)))
+        );
+        assert_eq!(reaction.start(&mut import, &evaluation), None);
+        assert!(import.claim(pair));
+        assert_eq!(budget.used(Resource::Jobs), 0);
     }
 }

@@ -15,12 +15,12 @@ use jillclimb_bytecode::{
     Text,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_programs::{CodeId, Pending, ProgramHost, ProgramSlot, Programs};
+use jillclimb_programs::{CodeId, Load, Pending, ProgramHost, ProgramSlot, Programs};
 use jillclimb_snapshot::{
     Atom, Checkpoint, Decoder, Encoder, LayoutError, MigrationError, MigrationIssue, Reader,
-    Section, SnapshotError, SnapshotOrigin, Store, Writer, WriterLayout,
+    Section, SnapshotError, SnapshotOrigin, SnapshotRecordError, Store, Writer, WriterLayout,
 };
-use jillclimb_value::ObjectId;
+use jillclimb_value::{ObjectId, StringId, Value};
 
 #[derive(Default)]
 struct Storage {
@@ -288,6 +288,10 @@ fn incomplete_retained_storage() {
         let used = budget.used(Resource::MemoryBytes);
         for short in [&host.short_code, &host.short_slots] {
             short.store(true, Relaxed);
+            assert!(matches!(
+                programs.source_of(CodeId(0)),
+                Err(Fault::Capacity)
+            ));
             assert!(matches!(
                 programs.function(CodeId(0), FunctionId(0)),
                 Err(Fault::Capacity)
@@ -585,6 +589,9 @@ fn old_program_sections() {
             assert_eq!(receipt.origin(), SnapshotOrigin::CURRENT);
             let again = restore(&host, &current, &receipt, &policy).unwrap();
             for (mut table, budget) in [(table, budget), again] {
+                // Detached historical code never acquires a loader identity,
+                // including after a second export in the current format.
+                assert_eq!(table.source_of(id).unwrap(), None);
                 let code = table.borrowed(id).unwrap();
                 assert_eq!(code.options().goal, goal);
                 assert_eq!(budget.used(Resource::Fuel), 18);
@@ -598,6 +605,7 @@ fn old_program_sections() {
                 );
                 if goal == Goal::Module {
                     assert_eq!(code.sections().module_entries, 2);
+                    assert!(table.module(id).unwrap().result.is_none());
                     let meta = *table.import_meta(id).unwrap();
                     assert_eq!(meta, (writer >= 800).then_some(ObjectId::new(42)));
                 }
@@ -667,16 +675,17 @@ fn historical_table_limits_and_drop() {
         let (atoms, saved) = old_section(&host, &policy, 799, 7, Goal::Module);
         let path = jillclimb_bytecode::CodeUpgrade::image(7).unwrap();
         // Header, one constant, two module entries and an instruction.
-        let verify = code.verify_work() + 5 * path.steps().len();
+        // The 13→15 transition also inspects all instruction roles.
+        let verify = code.verify_work() + 5 * path.steps().len() + 6;
         let mut realm_edges = 0;
         let mut version = saved.origin().version();
         while let Some(next) = version.next() {
             realm_edges += 1;
             version = next;
         }
-        // One local slot upgrade, one capacity unit and three ledger
+        // Two local slot upgrades, one capacity unit and three ledger
         // operations (table, packed bytes and final reconciliation).
-        let traversal = atoms.len() + code.source_len() + verify + realm_edges + 1 + 1 + 3;
+        let traversal = atoms.len() + code.source_len() + verify + realm_edges + 2 + 1 + 3;
         for (resource, required) in [
             (Resource::Modules, 1),
             (
@@ -806,9 +815,17 @@ fn restored_eval_goal() {
     let (mut atoms, saved) = save(&programs, &budget);
     let (restored, _) = restore(&host, &atoms, &saved, &policy).unwrap();
     assert_eq!(restored.borrowed(id).unwrap().options(), options);
-    assert_eq!(atoms[4], Atom::U8(2));
+    assert_eq!(restored.source_of(id).unwrap(), None);
+    assert_eq!(atoms[3], Atom::U8(1));
+    atoms[3] = Atom::U8(0);
+    assert!(matches!(
+        restore(&host, &atoms, &saved, &policy),
+        Err(SnapshotError::Record(SnapshotRecordError::Reference))
+    ));
+    atoms[3] = Atom::U8(1);
+    assert_eq!(atoms[5], Atom::U8(2));
     for tag in [0, 1, 3] {
-        atoms[4] = Atom::U8(tag);
+        atoms[5] = Atom::U8(tag);
         assert!(restore(&host, &atoms, &saved, &policy).is_err());
     }
 }
@@ -872,12 +889,14 @@ fn broken_snapshots() {
         ready(programs.retain(&host, &mut budget, &code)).unwrap();
     }
     let (atoms, saved) = save(&programs, &budget);
-    let header = 3 + (atoms.len() - 3) / 2;
+    let origin = 3 + (atoms.len() - 3) / 2;
+    let header = origin + 1;
     let work = u64::try_from(code.verify_work()).unwrap();
     for (index, atom) in [
         (1, Atom::U32(3)),
         (1, Atom::U32(0)),
         (2, Atom::U32(u32::MAX)),
+        (origin, Atom::U8(255)),
         (header, Atom::U32(u32::MAX)),
         (header + 1, Atom::U8(255)),
         (header + 2, Atom::U8(2)),
@@ -906,36 +925,322 @@ fn broken_snapshots() {
     }
 }
 
-/// A supported standalone version cannot select a different writer in
-/// a current realm. A late mismatch releases all earlier reservations.
+/// Growth and restore preserve distinct referrers for repeated source
+/// programs and never promote an unassociated generated script or eval.
 #[test]
-fn retained_versions_require_the_checkpoint_writer() {
+fn referrer_identity() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
         let mut programs = Programs::new();
-        for _ in 0..2 {
-            ready(programs.retain(&host, &mut budget, &code())).unwrap();
-        }
-        let (mut atoms, saved) = save(&programs, &budget);
-        let second = 3 + (atoms.len() - 3) / 2;
-        atoms[second] = Atom::U32(12);
-        host.skip_code.store(1, Relaxed);
-        *host.code.lock().unwrap() = Mode::Refuse;
+        let script = code();
+        let eval = code_with_goal(Goal::Eval);
         assert!(matches!(
-            restore(&host, &atoms, &saved, &policy),
-            Err(SnapshotError::CodeMigration(
-                jillclimb_bytecode::CodeMigrationError::WriterMismatch
-            ))
+            ready(programs.retain(&host, &mut budget, &eval)),
+            Err(Fault::InvalidState)
         ));
-        assert_eq!(host.skip_code.load(Relaxed), 0);
-        atoms[second] = Atom::U32(jillclimb_bytecode::BYTECODE_VERSION);
-        *host.code.lock().unwrap() = Mode::default();
-        let (_, restored) = restore(&host, &atoms, &saved, &policy).unwrap();
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        let first = ready(programs.retain(&host, &mut budget, &script)).unwrap();
+        let (copy, guard) = ready(script.duplicate(&host, &mut budget)).unwrap();
+        let detached = ready(programs.adopt(&host, copy, guard)).unwrap();
+        let second = ready(programs.retain(&host, &mut budget, &script)).unwrap();
+        let module = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+        assert_ne!(first, second);
+        let (atoms, saved) = save(&programs, &budget);
+        let (restored, _) = restore(&host, &atoms, &saved, &policy).unwrap();
+        for table in [&programs, &restored] {
+            for id in [first, second, module] {
+                assert_eq!(table.source_of(id).unwrap(), Some(id));
+            }
+            assert_eq!(table.source_of(detached).unwrap(), None);
+            for invalid in [4, u32::MAX] {
+                assert!(matches!(
+                    table.source_of(CodeId(invalid)),
+                    Err(Fault::InvalidState)
+                ));
+            }
+        }
+    }
+}
+
+/// Every generated referrer must identify a distinct earlier source, even
+/// after nested compilation and restore. Reject dangling and chained links.
+#[test]
+fn inherited_referrers() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut programs = Programs::new();
+        let module = ready(programs.retain(&host, &mut budget, &module())).unwrap();
+        let eval = code_with_goal(Goal::Eval);
+        let (code, memory) = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let child = ready(programs.adopt_from(&host, code, memory, Some(module))).unwrap();
+        let (code, memory) = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let detached = ready(programs.adopt(&host, code, memory)).unwrap();
+        let (code, memory) = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let unassociated = ready(programs.adopt_from(&host, code, memory, Some(detached))).unwrap();
+        let offset = save(&programs, &budget).0.len();
+        let (code, memory) = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let nested = ready(programs.adopt_from(&host, code, memory, Some(child))).unwrap();
+        let (mut atoms, checkpoint) = save(&programs, &budget);
+        let (restored, _) = restore(&host, &atoms, &checkpoint, &policy).unwrap();
+        for table in [&programs, &restored] {
+            for generated in [child, nested] {
+                assert_eq!(table.source_of(generated).unwrap(), Some(module));
+            }
+            assert_eq!(table.source_of(unassociated).unwrap(), None);
+        }
         assert_eq!(
-            restored.used(Resource::MemoryBytes),
-            budget.used(Resource::MemoryBytes)
+            &atoms[offset..offset + 2],
+            &[Atom::U8(2), Atom::U32(module.0)]
         );
+        for invalid in [child.0, detached.0, nested.0, nested.0 + 1, u32::MAX] {
+            atoms[offset + 1] = Atom::U32(invalid);
+            assert!(matches!(
+                restore(&host, &atoms, &checkpoint, &policy),
+                Err(SnapshotError::Record(SnapshotRecordError::Reference))
+            ));
+        }
+        atoms[offset + 1] = Atom::U32(module.0);
+        atoms[offset + 3] = Atom::U8(0);
+        assert!(matches!(
+            restore(&host, &atoms, &checkpoint, &policy),
+            Err(SnapshotError::Record(SnapshotRecordError::Reference))
+        ));
+    }
+}
+
+/// Invalid referrers and goals fail atomically and refund the generated
+/// program's storage before it can acquire a code ID.
+#[test]
+fn invalid_adoption_origin() {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut programs = Programs::new();
+    let source = ready(programs.retain(&host, &mut budget, &code())).unwrap();
+    let before = budget.used(Resource::MemoryBytes);
+    for (code, caller) in [
+        (code(), source),
+        (module(), source),
+        (code_with_goal(Goal::Eval), CodeId(1)),
+    ] {
+        let memory = budget
+            .reserve(&host, Resource::MemoryBytes, code.byte_len())
+            .unwrap();
+        assert!(matches!(
+            ready(programs.adopt_from(&host, code, memory, Some(caller))),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            programs.borrowed(CodeId(1)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), before);
+        assert_eq!(budget.used(Resource::Modules), 0);
+    }
+}
+
+/// Identical referring sources have separate load histories. Successful
+/// namespaces and thrown values survive growth and restore independently.
+#[test]
+fn completed_imports() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut table = Programs::new();
+        let first = ready(table.retain(&host, &mut budget, &code())).unwrap();
+        let second = ready(table.retain(&host, &mut budget, &code())).unwrap();
+        let specifier = StringId::new(90);
+        let namespace = ObjectId::new(40);
+        let reason = Value::Object(ObjectId::new(41));
+        let good = ready(table.retain(&host, &mut budget, &module())).unwrap();
+        table
+            .record_load(&host, &mut budget, good, first, specifier, Ok(namespace))
+            .unwrap();
+        let bad = ready(table.retain(&host, &mut budget, &module())).unwrap();
+        table
+            .record_load(&host, &mut budget, bad, second, specifier, Err(reason))
+            .unwrap();
+        let extra = ready(table.retain(&host, &mut budget, &module())).unwrap();
+        let (atoms, saved) = save(&table, &budget);
+        let (mut restored, mut balance) = restore(&host, &atoms, &saved, &policy).unwrap();
+        for (programs, b) in [(&mut table, &mut budget), (&mut restored, &mut balance)] {
+            for (root, caller, name) in [
+                (extra, first, specifier),
+                (good, first, StringId::new(91)),
+                (first, second, specifier),
+                (extra, extra, specifier),
+            ] {
+                assert!(matches!(
+                    programs.record_load(&host, b, root, caller, name, Err(Value::Null)),
+                    Err(Fault::InvalidState)
+                ));
+            }
+            assert_eq!(
+                programs.loaded(&host, b, first, specifier).unwrap(),
+                Some(Load {
+                    code: good,
+                    result: Ok(namespace)
+                })
+            );
+            assert_eq!(
+                programs.loaded(&host, b, second, specifier).unwrap(),
+                Some(Load {
+                    code: bad,
+                    result: Err(reason)
+                })
+            );
+            assert_eq!(
+                programs.loaded(&host, b, first, StringId::new(91)).unwrap(),
+                None
+            );
+            assert!(programs.owns_namespace(good, namespace).unwrap());
+            assert!(!programs.owns_namespace(good, ObjectId::new(41)).unwrap());
+            assert!(!programs.owns_namespace(bad, namespace).unwrap());
+            assert!(!programs.owns_namespace(extra, namespace).unwrap());
+        }
+    }
+}
+
+/// Only distinct requests from original earlier sources may be restored.
+/// Forging the last entry must also refund all earlier provisional images.
+#[test]
+fn invalid_load_records() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut table = Programs::new();
+        let source = ready(table.retain(&host, &mut budget, &code())).unwrap();
+        let eval = code_with_goal(Goal::Eval);
+        let (code, guard) = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let child = ready(table.adopt_from(&host, code, guard, Some(source))).unwrap();
+        let (code, guard) = ready(eval.duplicate(&host, &mut budget)).unwrap();
+        let detached = ready(table.adopt(&host, code, guard)).unwrap();
+        let other = ready(table.retain(&host, &mut budget, &module())).unwrap();
+        table
+            .record_load(
+                &host,
+                &mut budget,
+                other,
+                source,
+                StringId::new(20),
+                Err(Value::Null),
+            )
+            .unwrap();
+        let root_offset = save(&table, &budget).0.len();
+        let root = ready(table.retain(&host, &mut budget, &module())).unwrap();
+        let name = StringId::new(21);
+        let result = Ok(ObjectId::new(42));
+        for caller in [child, detached, root, CodeId(u32::MAX)] {
+            assert!(matches!(
+                table.record_load(&host, &mut budget, root, caller, name, result),
+                Err(Fault::InvalidState)
+            ));
+        }
+        table
+            .record_load(&host, &mut budget, root, source, name, result)
+            .unwrap();
+        let (atoms, saved) = save(&table, &budget);
+        let last = atoms.len() - 5;
+        assert_eq!(
+            &atoms[last..],
+            &[
+                Atom::U8(1),
+                Atom::U32(source.0),
+                Atom::U32(21),
+                Atom::U8(1),
+                Atom::U32(42)
+            ]
+        );
+        for (index, atom) in [
+            (root_offset, Atom::U8(1)),
+            (last, Atom::U8(2)),
+            (last + 1, Atom::U32(child.0)),
+            (last + 1, Atom::U32(detached.0)),
+            (last + 1, Atom::U32(root.0)),
+            (last + 1, Atom::U32(u32::MAX)),
+            (last + 2, Atom::U32(20)),
+            (last + 3, Atom::U8(2)),
+        ] {
+            let mut invalid = atoms.clone();
+            invalid[index] = atom;
+            let expected = if index == last || index == last + 3 {
+                SnapshotError::Record(SnapshotRecordError::Flag)
+            } else if index == last + 2 {
+                SnapshotError::Invalid
+            } else {
+                SnapshotError::Record(SnapshotRecordError::Reference)
+            };
+            assert_eq!(
+                restore(&host, &invalid, &saved, &policy).err(),
+                Some(expected)
+            );
+        }
+        let mut stream = Input(atoms.iter());
+        let (mut input, mut b) = Decoder::new(&host, &mut stream, &saved, &policy, 7).unwrap();
+        let restored = ready(Programs::read_snapshot(&host, &mut b, &mut input)).unwrap();
+        for short in [&host.short_code, &host.short_slots] {
+            short.store(true, Relaxed);
+            assert!(matches!(
+                restored.check_loads(&mut input, |_, _| Ok(true)),
+                Err(SnapshotError::Fault(Fault::Capacity))
+            ));
+            short.store(false, Relaxed);
+        }
+        assert!(matches!(
+            restored.check_loads(&mut input, |_, _| Err(Fault::Capacity)),
+            Err(SnapshotError::Fault(Fault::Capacity))
+        ));
+        assert!(matches!(
+            restored.check_loads(&mut input, |_, load| Ok(load.result.is_err())),
+            Err(SnapshotError::Record(SnapshotRecordError::Reference))
+        ));
+    }
+}
+
+/// Load lookup and publication charge spent fuel across restore and
+/// never publish through cancellation or a shortened host view.
+#[test]
+fn load_limits_and_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut table = Programs::new();
+        let source = ready(table.retain(&host, &mut budget, &code())).unwrap();
+        let root = ready(table.retain(&host, &mut budget, &module())).unwrap();
+        let name = StringId::new(23);
+        let ns = ObjectId::new(24);
+        let (atoms, saved) = save(&table, &budget);
+        for extra in [0, 2, 3] {
+            let mut ceiling = policy.clone();
+            ceiling.set(
+                Resource::Fuel,
+                Limit::Finite(budget.used(Resource::Fuel) + extra),
+            );
+            let (mut restored, mut b) = restore(&host, &atoms, &saved, &ceiling).unwrap();
+            let result = restored.record_load(&host, &mut b, root, source, name, Ok(ns));
+            if extra == 3 {
+                result.unwrap();
+            } else {
+                assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+            }
+            assert_eq!(restored.owns_namespace(root, ns).unwrap(), extra == 3);
+        }
+        for short in [&host.short_code, &host.short_slots] {
+            short.store(true, Relaxed);
+            assert!(matches!(
+                table.record_load(&host, &mut budget, root, source, name, Ok(ns)),
+                Err(Fault::Capacity)
+            ));
+            short.store(false, Relaxed);
+            assert!(!table.owns_namespace(root, ns).unwrap());
+        }
+        *host.cancel_after.lock().unwrap() = Some(2);
+        assert!(matches!(
+            table.record_load(&host, &mut budget, root, source, name, Ok(ns)),
+            Err(Fault::Cancelled)
+        ));
+        assert!(!table.owns_namespace(root, ns).unwrap());
     }
 }
 
@@ -1105,9 +1410,9 @@ fn module_count() {
     let checkpoint = Checkpoint::from_trusted_parts(&host, &wrong, saved.bytes()).unwrap();
     assert!(matches!(
         restore(&host, &atoms, &checkpoint, &policy),
-        Err(SnapshotError::Record(
-            jillclimb_snapshot::SnapshotRecordError::Usage(Resource::Modules)
-        ))
+        Err(SnapshotError::Record(SnapshotRecordError::Usage(
+            Resource::Modules
+        )))
     ));
 }
 
@@ -1198,5 +1503,64 @@ fn pending_growth_faults() {
         }
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert!(pending.is_empty());
+    }
+}
+
+/// Treating a modern prefix as old code must fail before the image
+/// request. A wrong old layout cannot consume it or reserve a slot.
+#[test]
+fn historical_origin_cannot_consume_current_slot_tags() {
+    let host = Storage::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut atoms, saved) = old_section(&host, &policy, 1325, 13, Goal::Script);
+        *host.code.lock().unwrap() = Mode::Refuse;
+        atoms[3] = Atom::U8(0);
+        assert_eq!(
+            restore(&host, &atoms, &saved, &policy).err().unwrap(),
+            SnapshotError::Record(SnapshotRecordError::FieldType)
+        );
+        atoms[3] = Atom::U32(jillclimb_bytecode::BYTECODE_VERSION);
+        assert_eq!(
+            restore(&host, &atoms, &saved, &policy).err().unwrap(),
+            SnapshotError::CodeMigration(jillclimb_bytecode::CodeMigrationError::WriterMismatch)
+        );
+        *host.code.lock().unwrap() = Mode::Success;
+        atoms[3] = Atom::U32(13);
+        let (table, _) = restore(&host, &atoms, &saved, &policy).unwrap();
+        assert_eq!(table.source_of(CodeId(0)).unwrap(), None);
+    }
+}
+
+/// A supported standalone version cannot select a different writer in
+/// a current realm. A late mismatch releases all earlier reservations.
+#[test]
+fn retained_versions_require_the_checkpoint_writer() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let mut programs = Programs::new();
+        for _ in 0..2 {
+            ready(programs.retain(&host, &mut budget, &code())).unwrap();
+        }
+        let (mut atoms, saved) = save(&programs, &budget);
+        // Skip the origin byte to change only the second nested version.
+        let second = 4 + (atoms.len() - 3) / 2;
+        atoms[second] = Atom::U32(12);
+        host.skip_code.store(1, Relaxed);
+        *host.code.lock().unwrap() = Mode::Refuse;
+        assert!(matches!(
+            restore(&host, &atoms, &saved, &policy),
+            Err(SnapshotError::CodeMigration(
+                jillclimb_bytecode::CodeMigrationError::WriterMismatch
+            ))
+        ));
+        assert_eq!(host.skip_code.load(Relaxed), 0);
+        atoms[second] = Atom::U32(jillclimb_bytecode::BYTECODE_VERSION);
+        *host.code.lock().unwrap() = Mode::default();
+        let (_, restored) = restore(&host, &atoms, &saved, &policy).unwrap();
+        assert_eq!(
+            restored.used(Resource::MemoryBytes),
+            budget.used(Resource::MemoryBytes)
+        );
     }
 }

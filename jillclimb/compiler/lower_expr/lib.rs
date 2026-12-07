@@ -2,7 +2,7 @@
 #![no_std]
 
 use jillclimb_bytecode::{
-    BinaryOp, CodeHost, Condition, Constant, Forward, Instruction, Register, UnaryOp,
+    BinaryOp, CodeHost, Condition, Constant, Forward, ImportPhase, Instruction, Register, UnaryOp,
 };
 use jillclimb_lower_core::{Exit, Pass, Pending, Slot, Task};
 use jillclimb_lower_iterator::{IteratorKind, Protocol};
@@ -64,16 +64,29 @@ where
     if node.kind == Kind::Sequence {
         return pass.push(dst, Task::Statements(first()?, None));
     }
-    if node.kind == Kind::ImportCall {
+    let phase = if node.kind == Kind::ImportCall {
+        Some(ImportPhase::Evaluation)
+    } else if node.kind == Kind::DeferredImportCall {
+        Some(ImportPhase::Deferred)
+    } else if node.kind == Kind::SourceImportCall {
+        Some(ImportPhase::Source)
+    } else {
+        None
+    };
+    if let Some(phase) = phase {
         let first = first()?;
         let second = pass.node(first)?.next;
-        let next = pass.after(dst)?;
-        let (specifier, options) = if second.is_some() {
-            (dst, next)
+        let (specifier, options) = if phase == ImportPhase::Source {
+            if second.is_some() {
+                return Err(Fault::InvalidState);
+            }
+            (dst, dst)
+        } else if second.is_some() {
+            (dst, pass.after(dst)?)
         } else {
             // Keep the missing option below the first expression's scratch.
             pass.load(dst, Constant::Undefined)?;
-            (next, dst)
+            (pass.after(dst)?, dst)
         };
         pass.push(
             dst,
@@ -81,6 +94,7 @@ where
                 dst,
                 specifier,
                 options,
+                phase,
             }),
         )?;
         if let Some(id) = second {

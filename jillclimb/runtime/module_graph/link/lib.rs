@@ -160,7 +160,8 @@ pub async fn attach<H, B>(
     env: &mut Environments<H>,
     first: ModuleKey,
     mut search: Search,
-) -> Result<(), Fault<H::Error>>
+    dynamic: Option<ModuleKey>,
+) -> Result<Option<ObjectId>, Fault<H::Error>>
 where
     H: EnvironmentHost + HeapHost,
     B: AsRef<[u8]>,
@@ -179,10 +180,16 @@ where
         next = linker.table.node(key)?.next;
         pin!(linker.imports(key)).await?;
     }
+    let namespace = if let Some(root) = dynamic {
+        Some(pin!(linker.shell(root)).await?)
+    } else {
+        None
+    };
     while let Some(key) = linker.pending {
         linker.budget.charge(host, Resource::Fuel, 1)?;
         linker.pending = linker.table.node(key)?.pending_namespace;
         pin!(linker.populate(&mut search, key)).await?;
     }
-    linker.budget.check(host)
+    linker.budget.check(host)?;
+    Ok(namespace)
 }

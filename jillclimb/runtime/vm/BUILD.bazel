@@ -31,6 +31,7 @@ interpreter_library(
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/lexical",
         "//jillclimb/runtime/module_graph",
+        "//jillclimb/runtime/module_jobs",
         "//jillclimb/runtime/modules",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",

@@ -142,7 +142,7 @@ enum Slot<'a> {
 pub fn public<'a, H, R, B, C>(
     input: &mut Decoder<'_, H, R>,
     code: &Program<B>,
-    function: FunctionId,
+    function: Option<FunctionId>,
     heap: &Heap<H>,
     scopes: &Environments<H>,
     earlier: &Suspensions<H, C>,
@@ -154,11 +154,12 @@ where
     B: AsRef<[u8]>,
     C: Copy,
 {
-    let bounds = code.bounds(Some(function)).ok_or(SnapshotError::Invalid)?;
-    let count = code
-        .function(function)
-        .ok_or(SnapshotError::Invalid)?
-        .registers;
+    let bounds = code.bounds(function).ok_or(SnapshotError::Invalid)?;
+    let count = if let Some(id) = function {
+        code.function(id).ok_or(SnapshotError::Invalid)?.registers
+    } else {
+        code.layout().registers
+    };
     if usize::try_from(count).ok() != Some(saved.registers.len()) {
         return Err(SnapshotError::Invalid);
     }

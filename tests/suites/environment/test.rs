@@ -303,14 +303,14 @@ fn historical_alias_and_limits() {
     for policy in [Policy::default(), Policy::permissive()] {
         let (checkpoint, original) = historical_alias(&host, &policy, 48);
         let bytes = 3 * size_of::<EnvironmentSlot>();
-        // 15 fields, 7 realm steps, 4 local steps per record, 2 name
+        // 15 fields, 8 realm steps, 5 local steps per record, 2 name
         // lookups and 2 ledger checks.
         let mut exact = policy.clone();
-        exact.set(Resource::SnapshotWork, Limit::Finite(38));
+        exact.set(Resource::SnapshotWork, Limit::Finite(42));
         exact.set(Resource::MemoryBytes, Limit::Finite(bytes));
         for (quota, limit) in [
-            (Resource::SnapshotWork, 36),
-            (Resource::SnapshotWork, 37),
+            (Resource::SnapshotWork, 40),
+            (Resource::SnapshotWork, 41),
             (Resource::MemoryBytes, bytes - 1),
         ] {
             let mut ceiling = exact.clone();
@@ -326,7 +326,7 @@ fn historical_alias_and_limits() {
                 |_| false,
             ));
             let error = SnapshotError::Fault(Fault::Exhausted(quota));
-            if quota == Resource::SnapshotWork && limit == 37 {
+            if quota == Resource::SnapshotWork && limit == 41 {
                 let staged = result.unwrap();
                 assert_eq!(input.reconcile(&budget), Err(error));
                 drop(staged);
@@ -1485,7 +1485,7 @@ fn accepted_extent() {
                 env.set(&host, &mut budget, key, Value::Undefined, false),
                 Err(Fault::Capacity)
             );
-            assert_eq!(env.nest_module(&host, &mut budget), Err(Fault::Capacity));
+            assert_eq!(env.nest_module(&host, &mut budget, 0), Err(Fault::Capacity));
             *host.exposed.lock().unwrap() = View::Original;
             assert_eq!(env.get(key), Ok(Some(Value::Null)));
             assert_eq!(env.resolve_private(&host, &mut budget, scope, Y), Ok(None));
@@ -2334,7 +2334,7 @@ fn mapped_owners_are_per_invocation() {
 fn cancelled_scope_creation() {
     let callee = ObjectId::new(1);
     for policy in [Policy::default(), Policy::permissive()] {
-        for kind in 0..4 {
+        for kind in 0..5 {
             let host = TestHost::default();
             let mut budget = Budget::new(&policy);
             let mut env = Environments::new();
@@ -2343,11 +2343,77 @@ fn cancelled_scope_creation() {
             let result = match kind {
                 0 => env.nest_checked(&host, &mut budget, GLOBAL),
                 1 => env.nest_callee(&host, &mut budget, GLOBAL, callee, Value::Null, None),
-                2 => env.nest_module(&host, &mut budget),
+                2 => env.nest_module(&host, &mut budget, 0),
+                3 => env.nest_catch(&host, &mut budget, GLOBAL),
                 _ => env.nest_with(&host, &mut budget, GLOBAL, callee),
             };
             assert_eq!(result, Err(Fault::Cancelled));
             assert_eq!(env.environment(1), Err(Fault::InvalidState));
+        }
+    }
+}
+
+/// Restored catch scopes keep their conflict exemption and contain only
+/// ordinary mutable bindings. Bad flags, links and binding roles fail closed.
+#[test]
+fn catch_scope_snapshot() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 2)).unwrap();
+    let scope = env.nest_catch(&host, &mut budget, GLOBAL).unwrap();
+    env.create(&host, &mut budget, scope, X, BindingKind::Mutable)
+        .unwrap();
+    let mut data = Tape::default();
+    let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+    env.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let at = data.0.iter().position(|a| *a == Atom::U8(17)).unwrap();
+    for mutation in [
+        Some((at + 1, Atom::U32(scope.index()))),
+        Some((at + 2, Atom::U8(1))),
+        Some((at + 3, Atom::U8(2))),
+        Some((at + 3, Atom::U8(9))),
+        None,
+    ] {
+        let mut tape = data.clone();
+        if let Some((i, atom)) = mutation {
+            tape.0[i] = atom;
+        }
+        let (mut input, mut staged) =
+            Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+        let result = done(Environments::read_snapshot(
+            &host,
+            &mut staged,
+            &mut input,
+            |_| true,
+            |_| true,
+        ));
+        if let Some((index, atom)) = mutation {
+            let expected = if index == at + 1 || atom == Atom::U8(9) {
+                SnapshotError::Record(SnapshotRecordError::Reference)
+            } else {
+                SnapshotError::Invalid
+            };
+            assert_eq!(result.err(), Some(expected), "field {index}");
+            assert_eq!(staged.used(Resource::MemoryBytes), 0);
+        } else {
+            let restored = result.unwrap();
+            input.finish().unwrap();
+            assert!(
+                restored
+                    .own(&host, &mut staged, scope, X)
+                    .unwrap()
+                    .is_some()
+            );
+            let before = staged.used(Resource::Fuel);
+            assert!(
+                !restored
+                    .eval_conflict(&host, &mut staged, scope, GLOBAL, X)
+                    .unwrap()
+            );
+            assert!(staged.used(Resource::Fuel) > before);
         }
     }
 }
@@ -2361,27 +2427,39 @@ fn reject_impossible_module_scope() {
     let mut budget = Budget::new(&policy);
     done(env.reserve(&host, &mut budget, 2)).unwrap();
     env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
-    let module = env.nest_module(&host, &mut budget).unwrap();
+    let module = env.nest_module(&host, &mut budget, 0).unwrap();
     let mut data = Tape::default();
     let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
     env.write_snapshot(&mut out).unwrap();
     let checkpoint = out.finish().unwrap();
-    for change in [Some((7, Atom::U32(1))), Some((9, Atom::U8(1))), None] {
+    for change in [Some((7, Atom::U32(1))), Some((9, Atom::U32(1))), None] {
         let mut tape = data.clone();
         if let Some((pos, atom)) = change {
             tape.0[pos] = atom;
         }
         let (mut input, mut staged) =
             Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
-        let result = done(Environments::read_snapshot(
+        let result = done(Environments::read_linked_snapshot(
             &host,
             &mut staged,
             &mut input,
-            |_| true,
-            |_| true,
+            |_| Ok(true),
+            |_, _| Ok(true),
+            |link| {
+                Ok(matches!(
+                    link,
+                    jillclimb_environment::SnapshotLink::Module(module) if module.program() == 0 && module.evaluation().is_none()
+                ))
+            },
+            |_, _, _| Ok(false),
         ));
-        if change.is_some() {
-            assert!(matches!(result, Err(SnapshotError::Invalid)));
+        if let Some((index, _)) = change {
+            let expected = if index == 9 {
+                SnapshotError::Record(SnapshotRecordError::Reference)
+            } else {
+                SnapshotError::Invalid
+            };
+            assert_eq!(result.err(), Some(expected), "field {index}");
             assert_eq!(staged.used(Resource::MemoryBytes), 0);
         } else {
             let restored = result.unwrap();
@@ -2389,6 +2467,82 @@ fn reject_impossible_module_scope() {
             let receiver = restored.this(&host, &mut staged, module).unwrap().unwrap();
             assert_eq!(receiver.callee, None);
             assert_eq!(receiver.receiver(), Some(Value::Undefined));
+        }
+    }
+}
+
+/// Retained modules own distinct result promises even when evaluation
+/// starts out of order. A failed lookup or registration cannot replace one.
+#[test]
+fn unique_module_results() {
+    let host = TestHost::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut env = Environments::new();
+        let mut budget = Budget::new(&policy);
+        done(env.reserve(&host, &mut budget, 2)).unwrap();
+        let a = env.nest_module(&host, &mut budget, 12).unwrap();
+        let b = env.nest_module(&host, &mut budget, 23).unwrap();
+        let one = ObjectId::new(71);
+        let two = ObjectId::new(72);
+        let work = || Ok::<_, Fault<<TestHost as Host>::Error>>(());
+        assert_eq!(env.module_evaluation(99, work), Err(Fault::InvalidState));
+        assert_eq!(env.module_evaluation(12, work), Ok(None));
+        assert_eq!(
+            env.start_module(&host, &mut budget, a, 23, one),
+            Err(Fault::InvalidState)
+        );
+        env.start_module(&host, &mut budget, b, 23, one).unwrap();
+        env.start_module(&host, &mut budget, a, 12, two).unwrap();
+        assert_eq!(
+            env.start_module(&host, &mut budget, a, 12, one),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(env.module_evaluation(12, work), Ok(Some(two)));
+        assert_eq!(
+            env.module_evaluation(23, || Err::<(), Fault<<TestHost as Host>::Error>>(
+                Fault::Cancelled
+            )),
+            Err(Fault::Cancelled)
+        );
+        let mut data = Tape::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        for change in [Some((23, 12)), Some((72, 71)), None] {
+            let mut tape = data.clone();
+            if let Some((value, replacement)) = change {
+                let old = tape
+                    .0
+                    .iter_mut()
+                    .find(|atom| **atom == Atom::U32(value))
+                    .unwrap();
+                *old = Atom::U32(replacement);
+            }
+            let (mut input, mut staged) =
+                Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+            let result = done(Environments::read_linked_snapshot(
+                &host,
+                &mut staged,
+                &mut input,
+                |_| Ok(true),
+                |_, _| Ok(false),
+                |link| {
+                    Ok(matches!(
+                        link,
+                        jillclimb_environment::SnapshotLink::Module(_)
+                    ))
+                },
+                |_, _, _| Ok(false),
+            ));
+            if change.is_some() {
+                assert!(matches!(result, Err(SnapshotError::Invalid)));
+                assert_eq!(staged.used(Resource::MemoryBytes), 0);
+            } else {
+                let restored = result.unwrap();
+                input.finish().unwrap();
+                assert_eq!(restored.module_evaluation(12, work), Ok(Some(two)));
+                assert_eq!(restored.module_evaluation(23, work), Ok(Some(one)));
+            }
         }
     }
 }
@@ -2403,7 +2557,7 @@ fn link_module_export() {
         let mut budget = Budget::new(&policy);
         let mut env = Environments::new();
         done(env.reserve(&host, &mut budget, 5)).unwrap();
-        let module = env.nest_module(&host, &mut budget).unwrap();
+        let module = env.nest_module(&host, &mut budget, 0).unwrap();
         let inner = env.nest_checked(&host, &mut budget, module).unwrap();
         for scope in [GLOBAL, inner] {
             let id = env
@@ -2447,6 +2601,108 @@ fn link_module_export() {
     }
 }
 
+/// Export links retain their binding kind and import aliases.
+/// Wrong owners and host failures must discard the provisional environment.
+#[test]
+fn restore_module_links() {
+    use jillclimb_environment::SnapshotLink;
+    use jillclimb_value::ExportId;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 4)).unwrap();
+        let module = env.nest_module(&host, &mut budget, 0).unwrap();
+        let x = env
+            .create(&host, &mut budget, module, X, BindingKind::Mutable)
+            .unwrap();
+        let y = env
+            .create(&host, &mut budget, module, Y, BindingKind::Immutable)
+            .unwrap();
+        let alias = env
+            .create(&host, &mut budget, GLOBAL, Y, BindingKind::Import(x))
+            .unwrap();
+        let first = ExportId::new(101).unwrap();
+        let second = ExportId::new(102).unwrap();
+        env.link_export(&host, &mut budget, x, first).unwrap();
+        env.link_export(&host, &mut budget, y, second).unwrap();
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let pos = tape
+            .0
+            .iter()
+            .position(|atom| *atom == Atom::U32(102))
+            .unwrap();
+        for (mutation, fault) in [
+            (Some((pos - 2, 0)), false),
+            (Some((pos, 0)), false),
+            (Some((pos, 101)), false),
+            (Some((pos, u32::MAX)), false),
+            (None, true),
+            (None, false),
+        ] {
+            let mut data = tape.clone();
+            if let Some((at, value)) = mutation {
+                data.0[at] = Atom::U32(value);
+            }
+            let (mut input, mut staged) =
+                Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+            let result = done(Environments::read_linked_snapshot(
+                &host,
+                &mut staged,
+                &mut input,
+                |_| Ok(true),
+                |_, _| Ok(false),
+                |link| match link {
+                    SnapshotLink::Module(module) => {
+                        Ok(module.program() == 0 && module.evaluation().is_none())
+                    }
+                    SnapshotLink::Export { owner, id } if id == first => Ok(owner == x),
+                    SnapshotLink::Export { owner, id } if id == second => {
+                        if fault {
+                            return Err(Fault::Capacity);
+                        }
+                        Ok(owner == y)
+                    }
+                    SnapshotLink::Global { .. }
+                    | SnapshotLink::Export { .. }
+                    | SnapshotLink::PrivateName(_)
+                    | SnapshotLink::Parameter { .. } => Err(Fault::InvalidState),
+                },
+                |_, _, _| Ok(false),
+            ));
+            if fault {
+                assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
+            } else if let Some((index, value)) = mutation {
+                let expected = if index == pos && value != 0 {
+                    SnapshotError::Record(SnapshotRecordError::Reference)
+                } else {
+                    SnapshotError::Invalid
+                };
+                assert_eq!(result.err(), Some(expected), "field {index}");
+            } else {
+                let copy = result.unwrap();
+                input.finish().unwrap();
+                for &resource in Resource::ALL {
+                    assert_eq!(staged.used(resource), budget.used(resource));
+                }
+                assert_eq!(copy.owns_export(x.index(), first), Ok(true));
+                assert_eq!(copy.owns_export(y.index(), first), Ok(false));
+                assert_eq!(copy.owns_export(alias.index(), first), Ok(false));
+                assert_eq!(copy.owns_export(y.index(), second), Ok(true));
+                assert_eq!(copy.binding_kind(alias), Ok(BindingKind::Import(x)));
+                assert_eq!(copy.binding_kind(x), Ok(BindingKind::Mutable));
+                assert_eq!(copy.binding_kind(y), Ok(BindingKind::Immutable));
+                continue;
+            }
+            assert_eq!(staged.used(Resource::MemoryBytes), 0);
+        }
+    }
+}
+
 /// Only a fresh, unexposed lexical scope can be rolled back. Retry
 /// reuses its slot while retaining the capacity and its live charge.
 #[test]
@@ -2457,7 +2713,7 @@ fn discard_empty_lexical() {
         let mut env = Environments::new();
         done(env.reserve(&host, &mut budget, 5)).unwrap();
         let capacity = budget.used(Resource::MemoryBytes);
-        let base = env.nest_module(&host, &mut budget).unwrap();
+        let base = env.nest_module(&host, &mut budget, 0).unwrap();
         assert!(
             env.discard_empty_lexical(&host, &mut budget, GLOBAL)
                 .is_err()
@@ -2616,7 +2872,10 @@ fn private_scope_restore() {
         let checkpoint = out.finish().unwrap();
         let valid = |link| match link {
             SnapshotLink::PrivateName(id) => [X, Y].contains(&id),
-            SnapshotLink::Global { .. } | SnapshotLink::Parameter { .. } => false,
+            SnapshotLink::Global { .. }
+            | SnapshotLink::Export { .. }
+            | SnapshotLink::Parameter { .. }
+            | SnapshotLink::Module(_) => false,
         };
         // A failed read of any external link drops provisional bindings
         // and retains its storage error in both policies.

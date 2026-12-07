@@ -20,6 +20,7 @@ interpreter_library(
         "//jillclimb/runtime/functions",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/lexical",
         "//jillclimb/runtime/method",
         "//jillclimb/runtime/module_import",

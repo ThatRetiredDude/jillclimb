@@ -1,7 +1,7 @@
 //! Match a guest suspension to an instruction in retained, verified code.
 #![no_std]
 
-use jillclimb_bytecode::{Instruction, Register, Target};
+use jillclimb_bytecode::{Goal, Instruction, Register, Target};
 use jillclimb_cursor::Cursor;
 use jillclimb_heap::{GeneratorState, Heap, HeapHost, ObjectKind};
 use jillclimb_policy::Fault;
@@ -83,29 +83,43 @@ pub fn site<H>(
 where
     H: HeapHost + ProgramHost,
 {
-    let callee = cursor.callee.ok_or(Fault::InvalidState)?;
-    let ObjectKind::Function {
-        program, function, ..
-    } = heap.kind(callee)?
-    else {
-        return Err(Fault::InvalidState);
-    };
     let code = cursor.code.ok_or(Fault::InvalidState)?;
-    let id = cursor.function.ok_or(Fault::InvalidState)?;
     let table = programs.borrowed(code)?;
-    let meta = table.function(id).ok_or(Fault::InvalidState)?;
-    let bounds = table.bounds(Some(id)).ok_or(Fault::InvalidState)?;
-    if cursor.construct.is_some()
-        || code.0 != program
-        || id.0 != function
-        || usize::try_from(meta.registers).ok() != Some(registers)
-        || cursor.pc.0 < bounds.start.0
-        || cursor.pc.0 >= bounds.end.0
-    {
+    let bounds = table.bounds(cursor.function).ok_or(Fault::InvalidState)?;
+    if cursor.construct.is_some() || cursor.pc.0 < bounds.start.0 || cursor.pc.0 >= bounds.end.0 {
         return Err(Fault::InvalidState);
     }
-    let asynchronous = meta.kind.is_async();
-    let generator = meta.kind.is_generator();
+    let (window, asynchronous, generator) = match (cursor.function, cursor.callee) {
+        (Some(id), Some(callee)) => {
+            let ObjectKind::Function {
+                program, function, ..
+            } = heap.kind(callee)?
+            else {
+                return Err(Fault::InvalidState);
+            };
+            if code.0 != program || id.0 != function {
+                return Err(Fault::InvalidState);
+            }
+            let meta = table.function(id).ok_or(Fault::InvalidState)?;
+            (
+                meta.registers,
+                meta.kind.is_async(),
+                meta.kind.is_generator(),
+            )
+        }
+        (None, None)
+            if table.options().goal == Goal::Module
+                && cursor.generator.is_none()
+                && cursor.async_body.is_some()
+                && cursor.variable_scope == cursor.base =>
+        {
+            (table.layout().registers, true, false)
+        }
+        _ => return Err(Fault::InvalidState),
+    };
+    if usize::try_from(window).ok() != Some(registers) {
+        return Err(Fault::InvalidState);
+    }
     let instruction = table.instruction(cursor.pc).ok_or(Fault::InvalidState)?;
     if let Instruction::Await { dst, .. } = instruction
         && asynchronous

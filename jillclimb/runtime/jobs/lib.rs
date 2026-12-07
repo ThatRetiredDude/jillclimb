@@ -10,8 +10,10 @@ use jillclimb_date::Time;
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_promise_elements::Element;
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_value::{ObjectId, RealmId, Value};
+use jillclimb_snapshot::{
+    Decoder, Encoder, Reader, Section, SnapshotError, SnapshotVersion, Writer,
+};
+use jillclimb_value::{ObjectId, RealmId, StringId, Value};
 
 pub trait JobHost: Host {
     type JobBuffer: AsRef<[JobSlot]> + AsMut<[JobSlot]> + Send + Sync;
@@ -52,6 +54,25 @@ impl<H: JobHost> Jobs<H> {
 
     pub const fn ready_jobs(&self) -> Ready {
         Ready(Records(self.ready))
+    }
+
+    /// Check forward references in ready and dormant jobs, charging
+    /// every visited slot including spare capacity.
+    pub fn check_snapshot<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        check: impl Fn(&mut Decoder<'_, H, R>, Job) -> Result<(), SnapshotError<H::Error, R::Error>>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        for slot in self.slots.read()? {
+            input.work(1)?;
+            if let Some(Payload::Job(queued)) = slot.payload {
+                check(input, queued.job)?;
+            }
+        }
+        Ok(())
     }
 
     /// Ensure space for a reaction or a thenable. No promise borrow is needed
@@ -100,8 +121,18 @@ impl<H: JobHost> Jobs<H> {
             promise: promise.pair.promise,
             reactions,
         };
-        let (list, handled) = promise.state.reactions();
-        self.insert(host, budget, Queued { job, realm }, list)?;
+        self.attach(host, budget, promise, Queued { job, realm })
+    }
+
+    fn attach(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        source: &mut Promise,
+        job: Queued,
+    ) -> Result<(), Fault<H::Error>> {
+        let (list, handled) = source.state.reactions();
+        self.insert(host, budget, job, list)?;
         *handled = true;
         Ok(())
     }
@@ -127,19 +158,22 @@ impl<H: JobHost> Jobs<H> {
                 let Some(Payload::Job(queued)) = &mut slot.payload else {
                     return Err(Fault::InvalidState);
                 };
-                let Job::Reaction {
-                    promise: source,
-                    reactions,
-                } = queued.job
-                else {
-                    return Err(Fault::InvalidState);
+                let (source, handler) = match queued.job {
+                    Job::Reaction { promise, reactions } => (promise, reactions.selected(result).0),
+                    Job::ImportReaction(reaction) => (reaction.evaluation, None),
+                    Job::Thenable { .. } | Job::Import(_) | Job::Imported { .. } => {
+                        return Err(Fault::InvalidState);
+                    }
                 };
                 if source != pair.promise {
                     return Err(Fault::InvalidState);
                 }
                 list = list.rest(slot.next).ok_or(Fault::InvalidState)?;
-                let (handler, _) = reactions.selected(result);
-                queued.realm = select(handler)?;
+                let realm = select(handler)?;
+                if matches!(queued.job, Job::ImportReaction(_)) && realm != RealmId::PRIMARY {
+                    return Err(Fault::InvalidState);
+                }
+                queued.realm = realm;
             }
         }
         Ok(SettlementPlan {
@@ -185,9 +219,72 @@ impl<H: JobHost> Jobs<H> {
         promise.pair = resolver;
         promise.state = State::Pending {
             reactions,
-            phase: Phase::Adopting,
+            phase: Phase::Queued(Owner::Thenable),
             handled: promise.handled(),
         };
+        Ok(())
+    }
+
+    /// Transfer a fresh, unissued resolving pair to a module load job.
+    /// The record contains only guest identities. It grants no loader access.
+    pub fn import(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        promise: &mut Promise,
+        request: Import,
+    ) -> Result<(), Fault<H::Error>> {
+        if *promise != Promise::new(request.promise).0 {
+            return Err(Fault::InvalidState);
+        }
+        self.insert(host, budget, Queued::primary(Job::Import(request)), None)?;
+        promise.state = State::pending(Phase::Queued(Owner::Import), false);
+        Ok(())
+    }
+
+    /// After consuming the load, append its result behind the jobs scheduled
+    /// by module evaluation. Reactions attached in the meantime stay dormant.
+    pub fn imported(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        promise: &mut Promise,
+        result: Result<ObjectId, Value>,
+    ) -> Result<(), Fault<H::Error>> {
+        let job = Job::Imported {
+            promise: promise.pair.promise,
+            result,
+        };
+        let phase = promise
+            .phase(Phase::Queued(Owner::Import))
+            .ok_or(Fault::InvalidState)?;
+        self.insert(host, budget, Queued::primary(job), None)?;
+        *phase = Phase::Queued(Owner::Imported);
+        Ok(())
+    }
+
+    /// `ContinueDynamicImport` uses an internal reaction even if the
+    /// evaluation promise has settled. Only its result can release the pair.
+    pub fn await_import(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        promise: &mut Promise,
+        evaluation: &mut Promise,
+        namespace: ObjectId,
+    ) -> Result<(), Fault<H::Error>> {
+        let reaction =
+            ImportReaction::new(promise, evaluation, namespace).ok_or(Fault::InvalidState)?;
+        let phase = promise
+            .phase(Phase::Queued(Owner::Import))
+            .ok_or(Fault::InvalidState)?;
+        self.attach(
+            host,
+            budget,
+            evaluation,
+            Queued::primary(Job::ImportReaction(reaction)),
+        )?;
+        *phase = Phase::Queued(Owner::ImportReaction);
         Ok(())
     }
 
@@ -310,10 +407,10 @@ impl<H: JobHost> Jobs<H> {
         if u32::try_from(capacity).is_err() || queued > capacity {
             return Err(SnapshotError::Invalid);
         }
-        // Each ready record has a tag, owner and at least three flags.
+        // An import rejected with undefined needs a tag, owner, flag and value tag.
         // Each request has a completion tag, value and two callbacks.
         let minimum = count
-            .checked_mul(8)
+            .checked_mul(7)
             .and_then(|bytes| bytes.checked_add(requests.checked_mul(10)?))
             .ok_or(SnapshotError::Invalid)?;
         input.require_remaining(minimum)?;
@@ -454,11 +551,7 @@ impl Promise {
             promise: id,
             round: 0,
         };
-        let state = State::Pending {
-            reactions: List::EMPTY,
-            phase: Phase::Open,
-            handled: false,
-        };
+        let state = State::pending(Phase::Open, false);
         (Self { pair, state }, pair)
     }
 
@@ -537,14 +630,27 @@ impl Promise {
     /// The new pair cannot be used until the thenable job issues its
     /// resolving functions. No stale pair can reactivate a promise.
     pub fn start_thenable(&mut self, pair: Resolver) -> bool {
+        self.pair == pair && self.release(Owner::Thenable).is_some()
+    }
+
+    /// Issue the first resolving pair only to the import's completion job.
+    pub fn start_imported(&mut self) -> Option<Resolver> {
+        self.release(Owner::Imported)
+    }
+
+    fn release(&mut self, owner: Owner) -> Option<Resolver> {
+        *self.phase(Phase::Queued(owner))? = Phase::Open;
+        Some(self.pair)
+    }
+
+    fn phase(&mut self, expected: Phase) -> Option<&mut Phase> {
         let State::Pending { phase, .. } = &mut self.state else {
-            return false;
+            return None;
         };
-        if *phase != Phase::Adopting || self.pair != pair {
-            return false;
+        if *phase != expected {
+            return None;
         }
-        *phase = Phase::Open;
-        true
+        Some(phase)
     }
 
     pub const fn result(self) -> Option<Settlement> {
@@ -605,9 +711,14 @@ impl Promise {
                 phase: Phase::Open, ..
             } => out.u8(0),
             State::Pending {
-                phase: Phase::Adopting,
+                phase: Phase::Queued(owner),
                 ..
-            } => out.u8(1),
+            } => out.u8(match owner {
+                Owner::Thenable => 1,
+                Owner::Import => 4,
+                Owner::Imported => 7,
+                Owner::ImportReaction => 8,
+            }),
             State::Waiting { waiter, .. } => {
                 if let Some(deadline) = waiter.deadline {
                     out.u8(6)?;
@@ -624,7 +735,7 @@ impl Promise {
                 ..
             } => Err(SnapshotError::Busy),
             State::Pending {
-                phase: Phase::Unlinked | Phase::Reserved,
+                phase: Phase::Unlinked(_) | Phase::Reserved,
                 ..
             } => Err(SnapshotError::Invalid),
             State::Settled {
@@ -655,17 +766,18 @@ impl Promise {
     {
         let pair = Resolver::read_snapshot(input)?;
         let handled = input.flag()?;
-        let state = match input.u8()? {
-            0 => State::Pending {
-                reactions: List::EMPTY,
-                phase: Phase::Open,
-                handled,
-            },
-            1 if pair.round != 0 => State::Pending {
-                reactions: List::EMPTY,
-                phase: Phase::Unlinked,
-                handled,
-            },
+        let tag = input.u8()?;
+        if matches!(tag, 4 | 7 | 8) {
+            input
+                .origin()
+                .require_since(Section::Jobs, SnapshotVersion::V13)?;
+        }
+        let state = match tag {
+            0 => State::pending(Phase::Open, handled),
+            1 if pair.round != 0 => State::pending(Phase::Unlinked(Owner::Thenable), handled),
+            4 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::Import), handled),
+            7 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::Imported), handled),
+            8 if pair.round == 0 => State::pending(Phase::Unlinked(Owner::ImportReaction), handled),
             2 => {
                 let value = input.value()?;
                 if value == Value::Object(pair.promise) {
@@ -700,7 +812,7 @@ impl Promise {
         Ok(Self { pair, state })
     }
 
-    /// Every promised adoption must have been linked and no getter may
+    /// Every queued pair must have been linked and no getter may
     /// still be active at a checkpoint.
     pub fn valid_idle(self, id: ObjectId, slot_count: u32) -> bool {
         // Every completed adoption issued two heap objects in this append-only heap.
@@ -711,7 +823,7 @@ impl Promise {
             && match self.state {
                 State::Settled { .. } => true,
                 State::Pending {
-                    phase: Phase::Open | Phase::Adopting,
+                    phase: Phase::Open | Phase::Queued(_),
                     reactions,
                     handled,
                 }
@@ -720,6 +832,18 @@ impl Promise {
                 } => handled == (reactions.count != 0),
                 State::Pending { .. } => false,
             }
+    }
+
+    /// The owning reaction can appear later in the stream on another
+    /// promise's dormant list. Such owners need a final idle check.
+    pub const fn unlinked_import(&self) -> bool {
+        matches!(
+            self.state,
+            State::Pending {
+                phase: Phase::Unlinked(Owner::ImportReaction),
+                ..
+            }
+        )
     }
 
     fn claimed(self, pair: Resolver) -> Option<List> {
@@ -783,17 +907,33 @@ impl State {
             Self::Settled { handled, .. } => (None, handled),
         }
     }
+
+    const fn pending(phase: Phase, handled: bool) -> Self {
+        Self::Pending {
+            reactions: List::EMPTY,
+            phase,
+            handled,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
     Open,
     Claimed,
-    Adopting,
-    /// Awaiting exactly one thenable job in a provisional snapshot.
-    Unlinked,
+    Queued(Owner),
+    /// A provisional snapshot must supply exactly one matching job.
+    Unlinked(Owner),
     /// An exclusive async result during snapshot validation.
     Reserved,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Owner {
+    Thenable,
+    Import,
+    Imported,
+    ImportReaction,
 }
 
 /// The key is the backing object and its absolute byte index. Different
@@ -975,7 +1115,7 @@ impl Resolver {
         self.promise
     }
 
-    /// Queued thenables have not issued their callbacks. Earlier rounds
+    /// Queued pairs have not issued their callbacks. Earlier rounds
     /// may survive in guest objects, but remain permanently consumed.
     pub fn issued(self, promise: Promise) -> bool {
         self.promise == promise.pair.promise
@@ -984,7 +1124,7 @@ impl Resolver {
                     && !matches!(
                         promise.state,
                         State::Pending {
-                            phase: Phase::Adopting | Phase::Unlinked,
+                            phase: Phase::Queued(_) | Phase::Unlinked(_),
                             ..
                         }
                     )))
@@ -1017,6 +1157,68 @@ impl Resolver {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Import {
+    pub promise: ObjectId,
+    pub referrer: u32,
+    pub specifier: StringId,
+}
+
+/// One import waiting for a module's shared evaluation. The resolving
+/// pair is private until this reaction runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ImportReaction {
+    pub promise: ObjectId,
+    pub evaluation: ObjectId,
+    pub namespace: ObjectId,
+}
+
+impl ImportReaction {
+    fn new(promise: &Promise, evaluation: &Promise, namespace: ObjectId) -> Option<Self> {
+        let owner = promise.pair.promise;
+        let source = evaluation.pair.promise;
+        if owner == source
+            || owner == namespace
+            || source == namespace
+            || evaluation.pair.round != 0
+            || !matches!(
+                evaluation.state,
+                State::Pending {
+                    phase: Phase::Open,
+                    ..
+                } | State::Settled {
+                    result: Settlement::Fulfilled(Value::Undefined) | Settlement::Rejected(_),
+                    ..
+                }
+            )
+        {
+            return None;
+        }
+        Some(Self {
+            promise: owner,
+            evaluation: source,
+            namespace,
+        })
+    }
+
+    /// Read the immutable evaluation outcome once, before issuing
+    /// callbacks. A rejection keeps the original thrown value.
+    pub fn start(
+        self,
+        promise: &mut Promise,
+        evaluation: &Promise,
+    ) -> Option<(Resolver, Result<ObjectId, Value>)> {
+        if !evaluation.handled() || self != Self::new(promise, evaluation, self.namespace)? {
+            return None;
+        }
+        let result = match evaluation.result()? {
+            Settlement::Fulfilled(_) => Ok(self.namespace),
+            Settlement::Rejected(reason) => Err(reason),
+        };
+        Some((promise.release(Owner::ImportReaction)?, result))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Job {
     /// The settlement is immutable by the time the job becomes ready.
     Reaction {
@@ -1028,6 +1230,12 @@ pub enum Job {
         thenable: ObjectId,
         then: ObjectId,
     },
+    Import(Import),
+    Imported {
+        promise: ObjectId,
+        result: Result<ObjectId, Value>,
+    },
+    ImportReaction(ImportReaction),
 }
 
 /// A job's realm survives revocation of any proxy in its callback chain.
@@ -1035,6 +1243,16 @@ pub enum Job {
 pub struct Queued {
     pub job: Job,
     pub realm: RealmId,
+}
+
+impl Queued {
+    /// Module loads and their completions belong to the primary realm.
+    const fn primary(job: Job) -> Self {
+        Self {
+            job,
+            realm: RealmId::PRIMARY,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1185,16 +1403,46 @@ impl<H: JobHost> Restore<'_, H> {
         reactions: Reactions,
         realm: Option<RealmId>,
     ) -> Result<(), SnapshotError<H::Error, C>> {
+        let job = Job::Reaction {
+            promise: source.pair.promise,
+            reactions,
+        };
+        self.attach(source, job, realm)
+    }
+
+    pub fn import_reaction<C>(
+        &mut self,
+        promise: &mut Promise,
+        evaluation: &mut Promise,
+        namespace: ObjectId,
+        ready: bool,
+    ) -> Result<(), SnapshotError<H::Error, C>> {
+        let reaction =
+            ImportReaction::new(promise, evaluation, namespace).ok_or(SnapshotError::Invalid)?;
+        let phase = promise
+            .phase(Phase::Unlinked(Owner::ImportReaction))
+            .ok_or(SnapshotError::Invalid)?;
+        self.attach(
+            evaluation,
+            Job::ImportReaction(reaction),
+            ready.then_some(RealmId::PRIMARY),
+        )?;
+        *phase = Phase::Queued(Owner::ImportReaction);
+        Ok(())
+    }
+
+    fn attach<C>(
+        &mut self,
+        source: &mut Promise,
+        job: Job,
+        realm: Option<RealmId>,
+    ) -> Result<(), SnapshotError<H::Error, C>> {
         if !source.handled()
             || self.jobs.free.is_none()
             || source.result().is_some() != realm.is_some()
         {
             return Err(SnapshotError::Invalid);
         }
-        let job = Job::Reaction {
-            promise: source.pair.promise,
-            reactions,
-        };
         let (list, _) = source.state.reactions();
         self.jobs.link(
             self.host,
@@ -1214,27 +1462,65 @@ impl<H: JobHost> Restore<'_, H> {
         thenable: ObjectId,
         then: Callback,
     ) -> Result<(), SnapshotError<H::Error, C>> {
-        let State::Pending { phase, .. } = &mut source.state else {
-            return Err(SnapshotError::Invalid);
-        };
-        if *phase != Phase::Unlinked || source.pair.promise == thenable || self.jobs.free.is_none()
-        {
+        if source.pair.promise == thenable {
             return Err(SnapshotError::Invalid);
         }
-        self.jobs.link(
-            self.host,
-            self.budget,
-            Payload::Job(Queued {
-                job: Job::Thenable {
-                    resolver: source.pair,
-                    thenable,
-                    then: then.function,
-                },
+        let job = Job::Thenable {
+            resolver: source.pair,
+            thenable,
+            then: then.function,
+        };
+        self.queued(
+            source,
+            Owner::Thenable,
+            Queued {
+                job,
                 realm: then.realm,
-            }),
-            None,
-        )?;
-        *phase = Phase::Adopting;
+            },
+        )
+    }
+
+    pub fn import<C>(
+        &mut self,
+        source: &mut Promise,
+        referrer: u32,
+        specifier: StringId,
+    ) -> Result<(), SnapshotError<H::Error, C>> {
+        let job = Job::Import(Import {
+            promise: source.pair.promise,
+            referrer,
+            specifier,
+        });
+        self.queued(source, Owner::Import, Queued::primary(job))
+    }
+
+    pub fn imported<C>(
+        &mut self,
+        source: &mut Promise,
+        result: Result<ObjectId, Value>,
+    ) -> Result<(), SnapshotError<H::Error, C>> {
+        let job = Job::Imported {
+            promise: source.pair.promise,
+            result,
+        };
+        self.queued(source, Owner::Imported, Queued::primary(job))
+    }
+
+    fn queued<C>(
+        &mut self,
+        source: &mut Promise,
+        owner: Owner,
+        job: Queued,
+    ) -> Result<(), SnapshotError<H::Error, C>> {
+        let phase = source
+            .phase(Phase::Unlinked(owner))
+            .ok_or(SnapshotError::Invalid)?;
+        if self.jobs.free.is_none() {
+            return Err(SnapshotError::Invalid);
+        }
+        self.jobs
+            .link(self.host, self.budget, Payload::Job(job), None)?;
+        *phase = Phase::Queued(owner);
         Ok(())
     }
 }

@@ -6,8 +6,8 @@ use std::io::{ErrorKind, Write};
 
 use jillclimb_code_history::{CodeRecord, Upgrade};
 use jillclimb_records::{
-    CONSTANT_BYTES, Constant, Encoding, FUNCTION_BYTES, Function, INSTRUCTION_BYTES, Instruction,
-    Limbs, MODULE_ENTRY_BYTES, ModuleEntry, Text,
+    CONSTANT_BYTES, Constant, Encoding, FUNCTION_BYTES, Function, INSTRUCTION_BYTES, ImportPhase,
+    Instruction, Limbs, MODULE_ENTRY_BYTES, ModuleEntry, Register, Text,
 };
 
 // (Writer, last tag, compatible tag/selector pairs) from the record
@@ -26,6 +26,7 @@ const WRITERS: &[(u32, u8, usize)] = &[
     (11, 84, 150),
     (12, 85, 151),
     (13, 86, 152),
+    (15, 88, 156),
 ];
 
 /// Every representable header traverses each compatible path unchanged.
@@ -63,6 +64,7 @@ fn all_instruction_encodings() {
                 || (version == 2 && (56..=58).contains(&opcode))
                 || (version < 5 && (opcode, selector) == (8, 8))
                 || (version < 9 && (opcode, selector) == (65, 4))
+                || (version < 15 && opcode == 85 && selector != 0)
             {
                 let step = steps[0];
                 assert_eq!(
@@ -80,6 +82,38 @@ fn all_instruction_encodings() {
             admitted += 1;
         }
         assert_eq!(admitted, count, "writer {version}");
+    }
+}
+
+/// Pre-phase imports only evaluated modules. Reserved padding cannot
+/// request source access or deferred execution during an upgrade.
+#[test]
+fn pre_phase_imports() {
+    let mut bytes = [85, 0, 1, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0];
+    for origin in [12, 13] {
+        let steps = Upgrade::image(origin).unwrap().steps();
+        bytes[1] = 0;
+        let mut record = Instruction::decode(&bytes).unwrap();
+        for &step in steps {
+            record = record.upgrade(step).unwrap();
+        }
+        assert_eq!(
+            record,
+            Instruction::ImportCall {
+                dst: Register(1),
+                specifier: Register(2),
+                options: Register(1),
+                phase: ImportPhase::Evaluation,
+            }
+        );
+        for phase in [1, 2] {
+            bytes[1] = phase;
+            let forged = Instruction::decode(&bytes).unwrap();
+            assert_eq!(
+                forged.upgrade(steps[0]),
+                Err(steps[0].incompatible(CodeRecord::Instruction))
+            );
+        }
     }
 }
 

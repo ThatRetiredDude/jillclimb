@@ -19,18 +19,12 @@ fn program(source: &str) -> Program<Vec<u8>> {
     .unwrap_or_else(|error| panic!("failed to compile {source:?} with {error}"))
 }
 
-/// Valid phase requests cannot become ordinary loads or syntax errors
-/// while source and deferred execution are unavailable.
+/// Static phase requests require linker support and cannot become ordinary imports.
 #[test]
-fn phase_imports_require_backend_support() {
-    for (source, goal) in [
-        ("import.source('m')", Goal::Script),
-        ("import.defer('m', {})", Goal::Script),
-        ("import source x from 'm'", Goal::Module),
-        ("import defer * as x from 'm'", Goal::Module),
-    ] {
+fn static_import_phases_require_linker_support() {
+    for source in ["import source x from 'm'", "import defer * as x from 'm'"] {
         let options = CompileOptions {
-            goal,
+            goal: Goal::Module,
             ..CompileOptions::default()
         };
         assert!(
@@ -359,7 +353,10 @@ fn try_with_two_exits() {
         panic!("expected two handlers")
     };
     assert!(inner.0 < outer.0);
-    assert_eq!(program.instruction(*inner), Some(Instruction::EnterScope));
+    assert_eq!(
+        program.instruction(*inner),
+        Some(Instruction::EnterCatchScope)
+    );
     assert_eq!(finalizers, [Register(2)]);
 }
 

@@ -1,9 +1,9 @@
-//! Explicit, per-evaluation authority for static module requests.
+//! Explicit authority for static and dynamic module requests.
 
 #![no_std]
 
 use core::error::Error;
-use core::future::Future;
+use core::future::{Future, ready};
 use core::pin::pin;
 
 use jillclimb_bytecode::{Constant, ConstantId, Goal, ModuleEntry, ModuleEntryId, Program};
@@ -31,6 +31,16 @@ pub trait ModuleLoader: Sync {
         referrer: ModuleKey,
         request: ModuleRequest<'_>,
     ) -> impl Future<Output = Result<ModuleResolution, Self::Error>> + Send;
+
+    /// Authorize a single dynamic load in the registry supplied for this
+    /// job. Referrer code and specifiers are guest data, even after restore.
+    /// A static resolver conveys no authority for dynamic imports.
+    fn resolve_dynamic(
+        &self,
+        _request: DynamicRequest<'_>,
+    ) -> impl Future<Output = Result<ModuleResolution, Self::Error>> + Send {
+        ready(Ok(ModuleResolution::Denied))
+    }
 }
 
 /// A denial is terminal. A loader may report a guest error such as a
@@ -40,6 +50,55 @@ pub enum ModuleResolution {
     Module(ModuleKey),
     Denied,
     Rejected(ErrorKind),
+}
+
+/// Every dependency inherits the root's admission requirements.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum Root {
+    Entry(ModuleKey),
+    Import(ModuleKey),
+}
+
+impl Root {
+    pub const fn key(self) -> ModuleKey {
+        match self {
+            Self::Entry(key) | Self::Import(key) => key,
+        }
+    }
+
+    pub fn check<H>(self, host: &H) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        match self {
+            Self::Entry(_) => Ok(()),
+            Self::Import(_) => jillclimb_policy::require_dynamic_import(host),
+        }
+    }
+}
+
+/// Borrowed only while the realm is exclusively held. The specifier may
+/// contain unpaired surrogates. The referrer grants no host capabilities.
+pub struct DynamicRequest<'a> {
+    referrer: Program<&'a [u8]>,
+    specifier: &'a [u16],
+}
+
+impl<'a> DynamicRequest<'a> {
+    pub const fn new(referrer: Program<&'a [u8]>, specifier: &'a [u16]) -> Self {
+        Self {
+            referrer,
+            specifier,
+        }
+    }
+
+    pub const fn referrer(&self) -> &Program<&[u8]> {
+        &self.referrer
+    }
+
+    pub const fn specifier(&self) -> &[u16] {
+        self.specifier
+    }
 }
 
 /// Read-only decoded names. Attribute keys are sorted by UTF-16 code units.
@@ -100,7 +159,7 @@ where
 pub async fn load<H, B, L>(
     table: &mut Table<'_, H, B>,
     memory: &mut Reservation<'_>,
-    root: ModuleKey,
+    root: Root,
     loader: &L,
 ) -> Result<ModuleKey, LinkError<H::Error>>
 where
@@ -109,7 +168,7 @@ where
     L: ModuleLoader<Error = H::Error>,
 {
     let host = table.host;
-    let mut current = Some(root);
+    let mut current = Some(root.key());
     let mut head = None;
     let mut tail = None;
     let mut count = 0_usize;
@@ -157,7 +216,11 @@ where
                     specifier,
                     attributes: table.attributes(at)?,
                 };
-                match pin!(memory.host_call(host, || loader.resolve(key, request))).await? {
+                root.check(host)?;
+                let resolution =
+                    pin!(memory.host_call(host, || loader.resolve(key, request))).await?;
+                root.check(host)?;
+                match resolution {
                     ModuleResolution::Module(key) => key,
                     ModuleResolution::Denied => {
                         return Err(Fault::MissingCapability(Capability::ModuleLoader).into());

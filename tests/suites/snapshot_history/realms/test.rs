@@ -7,9 +7,9 @@ use std::path::Path;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotMigrationError, SnapshotOrigin, SnapshotReader, SnapshotRecordError, SnapshotVersion,
-    SnapshotWriter, Value, compile,
+    Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotAnchor,
+    SnapshotError, SnapshotMigrationError, SnapshotOrigin, SnapshotReader, SnapshotRecordError,
+    SnapshotVersion, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::Output;
 use jillclimb_snapshot_history::{Encoding, Fixture, alternate};
@@ -222,8 +222,8 @@ impl<'a> Scenario<'a> {
     }
 }
 
-/// The ledger covers every adjacent declared edge, in order. Additional
-/// writers within a schema must agree on its introduction and have images.
+/// The original ancestry has images in every schema through V11. Its
+/// successor is the separately authenticated integrated V12 writer.
 #[test]
 fn every_origin_has_an_image() {
     let mut versions = include_str!("versions.tsv").lines();
@@ -256,7 +256,11 @@ fn every_origin_has_an_image() {
         origins.push(writer);
     }
     assert!(origins.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(expected, SnapshotOrigin::CURRENT.version());
+    let integrated = SnapshotOrigin::at(SnapshotAnchor::Integrated, 1418).unwrap();
+    assert_eq!(expected, integrated.version());
+    assert_eq!(expected, SnapshotVersion::V12);
+    // TODO(anp) Add the authenticated V12 images in the integrated history.
+    assert_eq!(expected.next(), Some(SnapshotOrigin::CURRENT.version()));
     let mut covered = Vec::new();
     for entry in include_str!("cases.tsv").lines() {
         let case = Scenario::parse(entry);

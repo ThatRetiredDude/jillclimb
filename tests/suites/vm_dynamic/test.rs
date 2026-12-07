@@ -173,6 +173,69 @@ fn eval_errors() {
     );
 }
 
+/// Eval declarations pass through catch parameters. Initializers assign
+/// through the catch, but hoisted functions replace the outer variable.
+#[test]
+fn eval_catch_bindings() {
+    for source in [
+        "let got;
+         try {throw 1} catch (x) {eval('var x=2'); got=x}
+         got===2 && x===undefined && delete x && !('x' in globalThis)",
+        "function f() {
+           try {throw [1]} catch ([x]) {eval('var x=2'); if (x!==2) return false}
+           let ok=x===undefined && delete x;
+           try {x} catch (e) {return ok && e instanceof ReferenceError}
+         } f()",
+        "let got;
+         try {throw {x:4}} catch ({x}) {eval('function x(){return x}'); got=x}
+         got===4 && x()===4 && delete x",
+        "function f(x) {
+           try {throw 3} catch (x) {eval('function x(){return x}'); if (x!==3) return false}
+           return x===arguments[0] && x()===3 && !delete x
+         } f(1)",
+        "let got;
+         try {throw 4} catch (x) {eval('{function x(){return 8}}'); got=x}
+         got===4 && x()===8 && delete x",
+        "let tdz;
+         try { try {throw {}} catch ({x=eval('var x=2')}) {} }
+         catch (e) {tdz=e instanceof ReferenceError}
+         tdz && x===undefined && delete x",
+        "try {throw 0} catch {eval('var x=3')} x===3 && delete x",
+    ] {
+        let program = code(source);
+        for policy in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(
+                run(realm.execute(&program)).unwrap(),
+                Value::Boolean(true),
+                "{source}"
+            );
+        }
+    }
+}
+
+/// A catch parameter cannot hide a lexical conflict. Strict eval keeps
+/// its own variable scope even when the catch parameter has the same name.
+#[test]
+fn eval_catch_conflicts() {
+    for source in [
+        "let ok;
+         {let x; try {throw 1} catch (x) {
+            try {eval('var y; var x=2')}
+            catch (e) {ok=e instanceof SyntaxError && x===1}
+         }} ok && !('y' in globalThis)",
+        "let ok; try {throw 1} catch (x) {
+           {let x; try {eval('function x(){}')} catch (e) {ok=e instanceof SyntaxError}}
+         } ok && !('x' in globalThis)",
+        "let ok; try {throw 1} catch (x) {
+           ok=eval(\"'use strict';var x=2;x\")===2 && x===1
+         } ok && !('x' in globalThis)",
+    ] {
+        let realm = Realm::new(&Local, &Policy::default());
+        assert_eq!(eval(&realm, source), Value::Boolean(true), "{source}");
+    }
+}
+
 /// Dynamic functions capture only the global environment. They retain their
 /// specified source spelling without creating a binding named anonymous.
 #[test]

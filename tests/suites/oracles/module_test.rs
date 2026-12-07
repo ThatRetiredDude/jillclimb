@@ -7,14 +7,19 @@ use std::collections::TryReserveError;
 use std::env;
 use std::fmt::Write;
 use std::fs;
+use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::Command;
+use std::sync::Mutex;
+use std::task::{Context, Poll, Waker};
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Capability, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, ModuleError,
-    ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm,
-    Resource, SnapshotError, Value, compile, export_cache, import_cache,
+    Capability, Checkpoint, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
+    Fault, Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleError, ModuleKey,
+    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ObjectId, PatternHost, Policy,
+    Program, Realm, Resource, Runtime, SnapshotError, Value, compile, export_cache, import_cache,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -59,6 +64,111 @@ impl ModuleLoader for Loader {
             }
         }
         Ok(ModuleResolution::Denied)
+    }
+}
+
+#[derive(Default)]
+struct Relay {
+    namespace: Mutex<Option<Value>>,
+    effects: Mutex<String>,
+}
+
+impl Host for Relay {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+jillclimb_host::implement_storage!(Relay);
+
+impl ExtensionHost for Relay {
+    async fn extension(
+        &self,
+        service: ExtensionId,
+        call: HostCall<'_, Self>,
+    ) -> Result<Option<HostResult>, Self::Error> {
+        let receiver = call.receiver();
+        let tag = if receiver == Value::Undefined {
+            'U'
+        } else {
+            assert_eq!(Some(receiver), *self.namespace.lock().unwrap());
+            'N'
+        };
+        let [Value::Number(n)] = call.arguments() else {
+            panic!("unexpected call")
+        };
+        let key = service.index();
+        write!(self.effects.lock().unwrap(), "{tag}{key}={n}").unwrap();
+        let mut pending = true;
+        poll_fn(|cx| {
+            if pending {
+                pending = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(())
+        })
+        .await;
+        Ok(Some(match key {
+            1 | 2 => HostResult::Return(Value::Number(n + f64::from(key))),
+            3 => HostResult::Throw(Value::Number(*n)),
+            _ => panic!("unexpected service"),
+        }))
+    }
+}
+
+struct Image {
+    data: Output,
+    checkpoint: Checkpoint,
+}
+
+impl Image {
+    fn capture<H>(realm: &Realm<'_, H>, encoding: Encoding) -> Self
+    where
+        H: Runtime,
+    {
+        let mut data = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut data).unwrap();
+        assert_eq!(checkpoint.budget().used(Resource::HostOperations), 0);
+        Self { data, checkpoint }
+    }
+
+    fn restore<'h, H>(&self, host: &'h H, policy: &Policy) -> Realm<'h, H>
+    where
+        H: Runtime + PatternHost,
+    {
+        run(Realm::restore(
+            host,
+            policy,
+            &self.checkpoint,
+            &mut self.data.input(),
+        ))
+        .unwrap()
+    }
+
+    fn check_final<H>(&self, realm: &Realm<'_, H>, trace: &str)
+    where
+        H: Runtime,
+    {
+        let restored = Self::capture(realm, Encoding::Fixed);
+        assert!(
+            restored.data.bytes() == self.data.bytes(),
+            "final state for {trace}"
+        );
+        let original = self.checkpoint.budget();
+        let replay = restored.checkpoint.budget();
+        assert_eq!(original.used(Resource::Jobs), 0);
+        assert_eq!(original.used(Resource::Frames), 0);
+        assert_eq!(replay.policy(), original.policy());
+        for &resource in Resource::ALL {
+            assert_eq!(
+                replay.used(resource),
+                original.used(resource),
+                "{resource:?}"
+            );
+        }
     }
 }
 
@@ -176,6 +286,15 @@ fn shared_dependencies(seed: u32) -> Vec<String> {
     graph
 }
 
+fn directory(name: &str, sources: &[String]) -> PathBuf {
+    let path = PathBuf::from(env::var_os("TEST_TMPDIR").unwrap()).join(name);
+    fs::create_dir(&path).unwrap();
+    for (index, source) in sources.iter().enumerate() {
+        fs::write(path.join(format!("{index}.mjs")), source).unwrap();
+    }
+    path
+}
+
 fn native(engine: &str, directory: &Path) -> String {
     let output = Command::new(env::var_os(engine).unwrap())
         .env_clear()
@@ -278,17 +397,12 @@ fn observe(sources: &[String], cached: bool) -> Observation {
 }
 
 fn resume(realm: &Realm<'_, Local>, finish: &Program<Vec<u8>>, loaded: usize) -> (usize, String) {
-    let images = [Encoding::Fixed, Encoding::Varint].map(|encoding| {
-        let mut data = Output::new(encoding);
-        let checkpoint = realm.snapshot(&mut data).unwrap();
-        (data, checkpoint)
-    });
+    let images =
+        [Encoding::Fixed, Encoding::Varint].map(|encoding| Image::capture(realm, encoding));
     let expected = run_until_idle(realm, finish);
-    let mut final_state = Output::new(Encoding::Fixed);
-    let end = realm.snapshot(&mut final_state).unwrap();
-    assert_eq!(end.budget().used(Resource::Jobs), 0);
-    assert_eq!(end.budget().used(Resource::Frames), 0);
-    for (data, checkpoint) in images {
+    let end = Image::capture(realm, Encoding::Fixed);
+    for image in images {
+        let Image { data, checkpoint } = &image;
         assert_eq!(checkpoint.budget().used(Resource::Modules), loaded);
         for resource in [Resource::Modules, Resource::Jobs, Resource::Frames] {
             let Some(limit) = checkpoint.budget().used(resource).checked_sub(1) else {
@@ -300,34 +414,15 @@ fn resume(realm: &Realm<'_, Local>, finish: &Program<Vec<u8>>, loaded: usize) ->
                 run(Realm::restore(
                     &Local,
                     &restricted,
-                    &checkpoint,
+                    checkpoint,
                     &mut data.input()
                 )),
                 Err(SnapshotError::Fault(Fault::Exhausted(exceeded))) if exceeded == resource
             ));
         }
-        let restored = run(Realm::restore(
-            &Local,
-            &Policy::permissive(),
-            &checkpoint,
-            &mut data.input(),
-        ))
-        .unwrap();
+        let restored = image.restore(&Local, &Policy::permissive());
         assert_eq!(run_until_idle(&restored, finish), expected);
-        let mut state = Output::new(Encoding::Fixed);
-        let replay = restored.snapshot(&mut state).unwrap();
-        assert_eq!(replay.budget().policy(), end.budget().policy());
-        assert!(
-            state.bytes() == final_state.bytes(),
-            "final state for {expected:?}"
-        );
-        for &resource in Resource::ALL {
-            assert_eq!(
-                replay.budget().used(resource),
-                end.budget().used(resource),
-                "{resource:?}"
-            );
-        }
+        end.check_final(&restored, &expected.1);
     }
     expected
 }
@@ -340,18 +435,104 @@ fn seed() -> u32 {
     }
 }
 
+fn relay_job(realm: &Realm<'_, Relay>, relay: ObjectId) {
+    let mut job = pin!(realm.run_next_job());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(job.as_mut().poll(&mut cx).is_pending());
+    assert!(matches!(
+        realm.bind_function(relay, None),
+        Err(ExecutionError::Busy)
+    ));
+    assert!(matches!(
+        run(realm.run_next_job()),
+        Err(ExecutionError::Busy)
+    ));
+    let mut output = Output::new(Encoding::Fixed);
+    assert!(matches!(
+        realm.snapshot(&mut output),
+        Err(SnapshotError::Busy)
+    ));
+    assert!(output.bytes().is_empty());
+    assert!(matches!(job.as_mut().poll(&mut cx), Poll::Ready(Ok(true))));
+}
+
+fn replay_relay(
+    programs: &[Program<Vec<u8>>],
+    policy: &Policy,
+    prefix: usize,
+    service: ExtensionId,
+) -> String {
+    let options = CompileOptions::default();
+    let scope = run(compile(&Local, "globalThis.scope", options, policy)).unwrap();
+    let finish = run(compile(&Local, FINISH, options, policy)).unwrap();
+    let host = Relay::default();
+    let realm = Realm::new(&host, policy);
+    let relay = run(realm.install(
+        None,
+        "relay",
+        HostBinding::Function {
+            arity: 1,
+            service: ExtensionId::new(1),
+        },
+    ))
+    .unwrap();
+    run(realm.execute_module(ModuleKey(0), programs, &Loader(2))).unwrap();
+    let namespace = run(realm.execute(&scope)).unwrap();
+    assert!(matches!(namespace, Value::Object(_)));
+    *host.namespace.lock().unwrap() = Some(namespace);
+    for _ in 0..prefix {
+        relay_job(&realm, relay);
+    }
+    let images =
+        [Encoding::Fixed, Encoding::Varint].map(|encoding| Image::capture(&realm, encoding));
+    let before = host.effects.lock().unwrap().clone();
+    let complete = |host: &Relay, realm: &Realm<'_, Relay>| {
+        realm.bind_function(relay, Some(service)).unwrap();
+        for _ in prefix..2 {
+            relay_job(realm, relay);
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+        let Value::String(id) = run(realm.execute(&finish)).unwrap() else {
+            panic!("missing result")
+        };
+        let trace = realm.with_string(id, String::from_utf16).unwrap().unwrap();
+        format!("{trace}|{}", *host.effects.lock().unwrap())
+    };
+    let expected = complete(&host, &realm);
+    let end = Image::capture(&realm, Encoding::Fixed);
+    for image in images {
+        assert_eq!(image.checkpoint.budget().used(Resource::Jobs), 2 - prefix);
+        let target = Relay::default();
+        *target.namespace.lock().unwrap() = Some(namespace);
+        for revoke in [false, true] {
+            let denied = image.restore(&target, policy);
+            if revoke {
+                denied.bind_function(relay, Some(service)).unwrap();
+                denied.bind_function(relay, None).unwrap();
+            }
+            assert!(matches!(
+                run(denied.run_next_job()),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::Extension
+                )))
+            ));
+            assert!(target.effects.lock().unwrap().is_empty());
+        }
+        let restored = image.restore(&target, policy);
+        *target.effects.lock().unwrap() = before.clone();
+        assert_eq!(complete(&target, &restored), expected);
+        end.check_final(&restored, &expected);
+    }
+    expected
+}
+
 fn compare(seed: u32, cases: Vec<Vec<String>>, name: &str) {
-    let base = PathBuf::from(env::var_os("TEST_TMPDIR").unwrap());
     let mut report =
         String::from("seed\tcase\tsources\tphase\tjobs\tJILLCLIMB\tCACHED\tNODE\tBUN\tQJS\n");
     let mut mismatches = 0;
     for (case, sources) in cases.into_iter().enumerate() {
-        let directory = base.join(format!("{name}-{case}"));
-        fs::create_dir(&directory).unwrap();
+        let directory = directory(&format!("{name}-{case}"), &sources);
         fs::write(directory.join("driver.mjs"), format!("{SETUP}\n{DRIVER}")).unwrap();
-        for (index, source) in sources.iter().enumerate() {
-            fs::write(directory.join(format!("{index}.mjs")), source).unwrap();
-        }
         let [node, bun, qjs] = ENGINES.map(|engine| native(engine, &directory));
         let jill = observe(&sources, false);
         let cached = observe(&sources, true);
@@ -518,4 +699,123 @@ fn module_binding_rules() {
         assert_eq!(observe(&receiver, cached).trace, "normal|true");
         assert_eq!(observe(&alias, cached).trace, "normal|7");
     }
+}
+
+/// Every path around a namespace cycle must reach the same live binding,
+/// including when a retained callback traverses the cycle after restoration.
+#[test]
+fn seeded_namespace_cycles() {
+    let seed = seed();
+    let count = 2 + seed % 4;
+    let b = (seed >> 16) % 991;
+    let mut ring = vec![format!(
+        "import * as first from './1.mjs';let m=first;\
+         for(let i=0;i<{count};i++){{log+='D'+m.n;m.add(1);m=m.next}}\
+         log+=m===first;\
+         Promise.resolve().then(()=>{{first.next.add({b});log+='J'+first.next.n}});\
+         globalThis.finish=()=>log+='F'+m.n+'N'+m.next.n"
+    )];
+    for i in 1..=count {
+        let value = seed.rotate_right(i * 5) % 997;
+        let next = i % count + 1;
+        ring.push(format!(
+            "export * as next from './{next}.mjs';export let n={value};\
+             export function add(v){{n+=v}}"
+        ));
+    }
+    let diamond = vec![
+        format!(
+            "import * as pair from './1.mjs';import * as leaf from './2.mjs';\
+             let alias=pair.group;log+=alias===leaf;log+=pair.n;\
+             Promise.resolve().then(()=>{{alias.add({b});log+='J'+pair.n}});\
+             globalThis.finish=()=>{{leaf.add(1);log+='F'+alias.n}}"
+        ),
+        "export * as group from './2.mjs';export * from './2.mjs'".to_owned(),
+        format!("export let n={};export function add(v){{n+=v}}", seed % 997),
+    ];
+    compare(seed, vec![ring, diamond], "namespaces");
+}
+
+/// An empty namespace has a null prototype. Exported names, including
+/// decimal integer strings, appear in lexicographic UTF-16 order.
+#[test]
+fn namespace_properties() {
+    // Pinned Bun differs on the prototype. Node and QuickJS-NG sort
+    // integer keys as for ordinary objects. See ECMA-262 10.4.6.
+    let sources = [
+        "import * as empty from './1.mjs';import * as ns from './2.mjs';\
+         globalThis.finish=()=>{log+=Object.getPrototypeOf(empty)===null;\
+         let keys=Object.keys(ns);log+='|'+keys[0]+'|'+keys[1]}",
+        "export {};",
+        "export {x as '2',x as '10'};const x=0",
+    ]
+    .map(String::from);
+    for cached in [false, true] {
+        assert_eq!(observe(&sources, cached).trace, "normal|true|10|2");
+    }
+}
+
+/// A queued job calls the same host function through a module namespace
+/// and a captured alias. Both paths require the current realm's explicit grant.
+#[test]
+fn namespace_host_grants() {
+    let seed = seed();
+    let a = seed % 997;
+    let b = (seed >> 16) % 991;
+    let sources = [
+        format!(
+            "import * as ns from './1.mjs';globalThis.scope=ns;globalThis.relay=null;\
+            let it=ns.walk();globalThis.log='Y'+it.next().value;\
+            Promise.resolve().then(()=>log+='A'+it.next({b}).value);\
+            Promise.resolve().then(()=>{{const r=it.next();log+='B'+r.done+r.value}});\
+            globalThis.finish=()=>log+='F'+ns.n;"
+        ),
+        format!(
+            "import * as self from './1.mjs';export const step=relay;export let n={a};\
+            export function* walk(){{const f=step;const add=yield n;\
+            try{{n=self.step(n+add)}}catch(e){{n=e-1}}yield n;\
+            try{{n=f(n)}}catch(e){{n=e-2}}return n}}"
+        ),
+    ];
+    let fresh = registry(&sources, false);
+    let cached = registry(&sources, true);
+    let base = directory("relay", &sources);
+    let mut report =
+        String::from("seed\tprefix\tservice\tpreset\tsources\tFRESH\tCACHED\tNODE\tBUN\tQJS\n");
+    let mut mismatches = 0;
+    for prefix in 0..2 {
+        for service in [2, 3] {
+            let driver = format!(
+                "let calls=0, effects='';globalThis.relay=function(n){{\
+            const k=calls++<{prefix}?1:{service};\
+            effects+=(this===scope?'N':this===undefined?'U':'?')+k+'='+n;\
+            if(k===3)throw n;return n+k}};\
+            await import('./0.mjs');globalThis.finish();console.log(log+'|'+effects)"
+            );
+            fs::write(base.join("driver.mjs"), driver).unwrap();
+            let [node, bun, qjs] = ENGINES.map(|engine| native(engine, &base));
+            for (preset, mut policy) in [
+                ("default", Policy::default()),
+                ("permissive", Policy::permissive()),
+            ] {
+                policy.set(Resource::Modules, Limit::Finite(2));
+                policy.set(Resource::Jobs, Limit::Finite(2));
+                policy.set(Resource::HostOperations, Limit::Finite(1));
+                let [first, second] = [&fresh, &cached].map(|programs| {
+                    replay_relay(programs, &policy, prefix, ExtensionId::new(service))
+                });
+                writeln!(report,
+                          "{seed}\t{prefix}\t{service}\t{preset}\t{sources:?}\t{first}\t{second}\t{node}\t{bun}\t{qjs}"
+                ).unwrap();
+                if node != bun || bun != qjs || first != node || second != first {
+                    eprintln!("{seed} {prefix} {service} {first} {second} {node} {bun} {qjs}");
+                    mismatches += 1;
+                }
+            }
+        }
+    }
+    if let Some(path) = env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
+        fs::write(PathBuf::from(path).join("relay.tsv"), report).unwrap();
+    }
+    assert_eq!(mismatches, 0, "seed={seed}");
 }

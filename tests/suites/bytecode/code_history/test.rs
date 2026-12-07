@@ -13,11 +13,22 @@ use jillclimb_snapshot::{MigrationError, SnapshotAnchor, SnapshotOrigin};
 #[test]
 fn writer_paths() {
     for version in 2..=BYTECODE_VERSION {
+        if version == 14 {
+            assert_eq!(
+                Upgrade::image(version),
+                Err(CodeMigrationError::MissingStep)
+            );
+            assert_eq!(
+                Upgrade::cache(version),
+                Err(CodeMigrationError::MissingStep)
+            );
+            continue;
+        }
         let path = Upgrade::image(version).unwrap();
         let mut next = version;
         for step in path.steps() {
             assert_eq!(step.from(), next);
-            assert_eq!(step.to(), next + 1);
+            assert_eq!(step.to(), if next == 13 { 15 } else { next + 1 });
             next = step.to();
         }
         assert_eq!(next, BYTECODE_VERSION);

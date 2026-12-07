@@ -59,6 +59,7 @@ const GROUP: RealmSetup = RealmSetup::new(
 struct Services {
     children: AtomicBool,
     scripts: AtomicBool,
+    imports: bool,
     revoke: Option<Arc<Mutex<Grant>>>,
 }
 
@@ -67,6 +68,7 @@ impl Services {
         Self {
             children: AtomicBool::new(true),
             scripts: AtomicBool::new(true),
+            imports: false,
             revoke: None,
         }
     }
@@ -93,6 +95,10 @@ impl Host for Services {
 
     fn allow_string_compilation(&self) -> bool {
         self.scripts.load(Relaxed)
+    }
+
+    fn allow_dynamic_import(&self) -> bool {
+        self.imports
     }
 }
 
@@ -524,4 +530,49 @@ fn wrapped_constructor_realm_and_brands() {
         typeof Symbol.toPrimitive === 'symbol' && g.Symbol.toPrimitive === Symbol.toPrimitive
         ",
     );
+}
+
+/// The primary import grant follows the initiating realm even when a
+/// specifier's conversion runs in a different realm.
+#[test]
+fn import_grant_stays_in_the_primary_realm() {
+    let host = Services {
+        imports: true,
+        ..Services::enabled()
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let primary = fresh(&host, &policy);
+        let source = r#"const other=child(); import(other.exec("({toString(){return 'dep'}})"))"#;
+        let Value::Object(promise) = execute(&primary, source).unwrap() else {
+            panic!("missing import promise");
+        };
+        assert_eq!(primary.promise_result(promise).unwrap(), None);
+        assert_eq!(
+            primary
+                .pending_module(|request| {
+                    assert_eq!(request.referrer().source(), Some(source));
+                    request.specifier().iter().copied().eq("dep".encode_utf16())
+                })
+                .unwrap(),
+            Some(true)
+        );
+
+        for source in [
+            r#"try { child().exec("import('dep')") } catch (e) { 42 }"#,
+            r#"const load=child().exec("name => import(name)");
+               try { load({toString(){return 'dep'}}) } catch (e) { 42 }"#,
+            // This eval inherits the primary source, but the child owns the
+            // closure. Resolving its argument in the primary grants nothing.
+            r#"const load=child().global.eval("name => import(name)");
+               try { load({toString(){return 'dep'}}) } catch (e) { 42 }"#,
+        ] {
+            let realm = fresh(&host, &policy);
+            assert!(matches!(
+                execute(&realm, source),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::ModuleLoader
+                )))
+            ));
+        }
+    }
 }

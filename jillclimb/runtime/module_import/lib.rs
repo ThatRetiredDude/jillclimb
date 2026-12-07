@@ -1,26 +1,43 @@
-//! `EvaluateImportCall` after both argument expressions have completed.
+//! `EvaluateImportCall` after the argument expressions have completed.
 #![no_std]
 
 use core::pin::pin;
 
 use jillclimb_bigint_store::{BigIntHost, BigInts};
+use jillclimb_bytecode::ImportPhase;
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_jobs::Promise;
+use jillclimb_jobs::{Import, JobHost, Jobs, Promise};
 use jillclimb_own_properties::Properties;
 use jillclimb_policy::{Budget, Capability, Fault, Resource};
 use jillclimb_value::{ObjectId, StringId, Value};
+
+/// Resolve the caller before any conversion can run guest code. The
+/// caller's identity never grants permission to load a module.
+pub struct Caller<'a, H: JobHost> {
+    pub referrer: Option<u32>,
+    pub jobs: &'a mut Jobs<H>,
+}
+
+/// Evaluated operands and the phase specified by the instruction.
+pub struct Request {
+    pub phase: ImportPhase,
+    pub specifier: Value,
+    pub options: Value,
+}
 
 /// The promise is inaccessible to guest code until the import call returns.
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     promise: ObjectId,
-    phase: Phase,
+    referrer: Option<u32>,
+    phase: ImportPhase,
+    conversion: Conversion,
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Phase {
+enum Conversion {
     Specifier(Value, jillclimb_operand::Resume),
     With(StringId),
     Attributes(StringId, jillclimb_own_properties::Resume),
@@ -31,7 +48,7 @@ enum Next {
     Attributes(StringId, Value),
     Collected(StringId, Value),
     Request(StringId),
-    Step(CallStep<Phase>),
+    Step(CallStep<Conversion>),
 }
 
 impl Next {
@@ -39,7 +56,7 @@ impl Next {
         if let CallStep::Complete(BuiltinStep::Return(value)) = step {
             Self::Options(value, options)
         } else {
-            Self::Step(step.map_resume(|next| Phase::Specifier(options, next)))
+            Self::Step(step.map_resume(|next| Conversion::Specifier(options, next)))
         }
     }
 
@@ -47,7 +64,7 @@ impl Next {
         if let CallStep::Complete(BuiltinStep::Return(value)) = step {
             Self::Attributes(name, value)
         } else {
-            Self::Step(step.map_resume(|()| Phase::With(name)))
+            Self::Step(step.map_resume(|()| Conversion::With(name)))
         }
     }
 
@@ -55,7 +72,7 @@ impl Next {
         if let CallStep::Complete(BuiltinStep::Return(value)) = step {
             Self::Collected(name, value)
         } else {
-            Self::Step(step.map_resume(|next| Phase::Attributes(name, next)))
+            Self::Step(step.map_resume(|next| Conversion::Attributes(name, next)))
         }
     }
 
@@ -69,11 +86,11 @@ pub async fn begin<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     integers: &mut BigInts<H>,
-    specifier: Value,
-    options: Value,
+    caller: Caller<'_, H>,
+    request: Request,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BigIntHost,
+    H: HeapHost + BigIntHost + JobHost,
 {
     let prototype = heap.intrinsic(Intrinsic::PromisePrototype)?;
     pin!(heap.reserve(host, budget, 1, 0)).await?;
@@ -84,7 +101,11 @@ where
         pair.promise()
     };
     let step = pin!(jillclimb_operand::begin_string(
-        host, budget, heap, integers, specifier
+        host,
+        budget,
+        heap,
+        integers,
+        request.specifier
     ))
     .await?;
     pin!(advance(
@@ -92,7 +113,9 @@ where
         budget,
         heap,
         promise,
-        Next::specifier(options, step)
+        caller,
+        request.phase,
+        Next::specifier(request.options, step)
     ))
     .await
 }
@@ -102,25 +125,26 @@ pub async fn resume<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     integers: &mut BigInts<H>,
+    jobs: &mut Jobs<H>,
     state: Resume,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BigIntHost,
+    H: HeapHost + BigIntHost + JobHost,
 {
-    let next = match state.phase {
-        Phase::Specifier(options, next) => {
+    let next = match state.conversion {
+        Conversion::Specifier(options, next) => {
             let step = pin!(jillclimb_operand::resume(
                 host, budget, heap, integers, next, result
             ))
             .await?;
             Next::specifier(options, step)
         }
-        Phase::With(name) => match result {
+        Conversion::With(name) => match result {
             Ok(value) => Next::Attributes(name, value),
             Err(reason) => Next::Step(CallStep::Complete(BuiltinStep::Throw(reason))),
         },
-        Phase::Attributes(name, next) => {
+        Conversion::Attributes(name, next) => {
             let step = pin!(jillclimb_own_properties::resume(
                 host, budget, heap, next, result
             ))
@@ -128,7 +152,20 @@ where
             Next::entries(name, step)
         }
     };
-    pin!(advance(host, budget, heap, state.promise, next)).await
+    let caller = Caller {
+        referrer: state.referrer,
+        jobs,
+    };
+    pin!(advance(
+        host,
+        budget,
+        heap,
+        state.promise,
+        caller,
+        state.phase,
+        next
+    ))
+    .await
 }
 
 async fn advance<H>(
@@ -136,10 +173,12 @@ async fn advance<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     promise: ObjectId,
+    caller: Caller<'_, H>,
+    phase: ImportPhase,
     mut next: Next,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + JobHost,
 {
     let reason = loop {
         budget.charge(host, Resource::Fuel, 1)?;
@@ -183,16 +222,54 @@ where
                 }
             }
             Next::Options(..) | Next::Collected(..) => return Err(Fault::InvalidState),
+            // TODO(anp) Route other phases only to loaders that explicitly
+            // authorize source objects or deferred namespaces.
+            Next::Request(_) if phase != ImportPhase::Evaluation => {
+                return Err(Fault::Unsupported);
+            }
             Next::Request(name) => {
                 heap.string(name)?;
-                // TODO(anp) Let the embedder authorize individual dynamic loads.
-                return Err(Fault::MissingCapability(Capability::ModuleLoader));
+                let Some(referrer) = caller.referrer else {
+                    return Err(Fault::MissingCapability(Capability::ModuleLoader));
+                };
+                // Conversion may have invoked a function from another
+                // realm. The initiating promise retains its original owner.
+                if heap.realm() != jillclimb_value::RealmId::PRIMARY
+                    || heap.realm_of(promise)? != jillclimb_value::RealmId::PRIMARY
+                {
+                    return Err(Fault::MissingCapability(Capability::ModuleLoader));
+                }
+                jillclimb_policy::require_dynamic_import(host)?;
+                budget.check_charge(host, Resource::Jobs, 1)?;
+                pin!(caller.jobs.reserve(host, budget)).await?;
+                let ObjectKind::Promise(mut state) = heap.kind(promise)? else {
+                    return Err(Fault::InvalidState);
+                };
+                let request = Import {
+                    promise,
+                    referrer,
+                    specifier: name,
+                };
+                jillclimb_policy::require_dynamic_import(host)?;
+                caller.jobs.import(host, budget, &mut state, request)?;
+                heap.set_kind(promise, ObjectKind::Promise(state))?;
+                jillclimb_policy::require_dynamic_import(host)?;
+                return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
+                    promise,
+                ))));
             }
             Next::Step(CallStep::Complete(BuiltinStep::Throw(value))) => break value,
             Next::Step(CallStep::Complete(BuiltinStep::Error(kind))) => {
                 break pin!(jillclimb_bootstrap::guest_error(host, budget, heap, kind)).await?;
             }
-            Next::Step(step) => return Ok(step.map_resume(|phase| Resume { promise, phase })),
+            Next::Step(step) => {
+                return Ok(step.map_resume(|conversion| Resume {
+                    promise,
+                    referrer: caller.referrer,
+                    phase,
+                    conversion,
+                }));
+            }
         };
     };
     heap.check_value(reason)?;

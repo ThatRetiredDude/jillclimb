@@ -105,6 +105,262 @@ fn script(realm: &Realm<'_, Local>, source: &str) -> Value {
     run(realm.execute(&program)).unwrap()
 }
 
+/// Module awaits use FIFO jobs, preserve lexical cells and import.meta,
+/// and complete through a separate reaction after the final body effect.
+#[test]
+fn asynchronous_root() {
+    let sources = registry(&[
+        "import { value, bump } from '1';
+         globalThis.first = import.meta;
+         globalThis.read = () => value;
+         { let x = await value; if (x !== 40 || first !== import.meta) throw 1;
+           bump(); if (await value !== 41) throw 2; bump(); }
+         ({ get then() { throw 'not a returned thenable'; } });",
+        "export let value = 40; export function bump() { ++value; }
+         export async function later() { await 0; }",
+        "await 99; throw 3;",
+    ]);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let Value::Object(promise) =
+            run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap()
+        else {
+            panic!("missing evaluation promise");
+        };
+        for count in [40.0, 41.0, 42.0] {
+            assert_eq!(realm.promise_result(promise).unwrap(), None);
+            assert_eq!(script(&realm, "read()"), Value::Number(count));
+            assert!(run(realm.run_next_job()).unwrap());
+        }
+        assert_eq!(
+            realm.promise_result(promise).unwrap(),
+            Some(Value::Undefined)
+        );
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
+
+/// Even an unreachable await marks its module asynchronous. Uncaught
+/// throws and rejected awaits preserve the original exception identity.
+#[test]
+fn asynchronous_root_rejection() {
+    for source in [
+        "if(false) await 1; throw marker;",
+        "await Promise.reject(marker); throw 42;",
+        "try { await { then(resolve, reject) { reject(1) } }; }
+         finally { await 0; throw marker; }",
+    ] {
+        let programs = registry(&[source]);
+        for policy in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&Local, &policy);
+            let marker = script(&realm, "globalThis.marker = {};");
+            let Value::Object(promise) = run(realm.execute(&programs[0])).unwrap() else {
+                panic!("missing evaluation promise");
+            };
+            assert_eq!(realm.promise_result(promise).unwrap(), None);
+            for _ in 0..8 {
+                if !run(realm.run_next_job()).unwrap() {
+                    break;
+                }
+            }
+            assert!(matches!(
+                realm.promise_result(promise),
+                Err(ExecutionError::Exception(value)) if value == marker
+            ));
+            assert!(!run(realm.run_next_job()).unwrap());
+        }
+    }
+}
+
+/// A throwing promise constructor getter fails inside the awaiting try
+/// statement, before a continuation is parked. Only module completion
+/// needs a job.
+#[test]
+fn await_catches_constructor_error() {
+    let programs = registry(&["
+        const p = Promise.resolve();
+        const reason = {};
+        Object.defineProperty(p, 'constructor', {get() { throw reason; }});
+        try { await p; } catch (error) { globalThis.caught = error === reason; }
+    "]);
+    let realm = Realm::new(&Local, &Policy::default());
+    let Value::Object(result) = run(realm.execute(&programs[0])).unwrap() else {
+        panic!("missing module promise");
+    };
+    assert_eq!(script(&realm, "caught"), Value::Boolean(true));
+    assert_eq!(realm.promise_result(result).unwrap(), None);
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(
+        realm.promise_result(result).unwrap(),
+        Some(Value::Undefined)
+    );
+    assert!(!run(realm.run_next_job()).unwrap());
+}
+
+/// An empty job queue is not evidence of evaluation completion. Observation
+/// never reads a guest method or advances a parked evaluation.
+#[test]
+fn pending_module_and_explicit_resume() {
+    let programs =
+        registry(&["globalThis.answer = await new Promise(r => { globalThis.wake = r });"]);
+    let realm = Realm::new(&Local, &Policy::default());
+    let Value::Object(promise) = run(realm.execute(&programs[0])).unwrap() else {
+        panic!("missing evaluation promise");
+    };
+    assert!(!run(realm.run_next_job()).unwrap());
+    assert_eq!(realm.promise_result(promise).unwrap(), None);
+    script(
+        &realm,
+        "Promise.prototype.then = () => { throw 1 }; wake(42)",
+    );
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(script(&realm, "answer"), Value::Number(42.0));
+    assert_eq!(realm.promise_result(promise).unwrap(), None);
+    assert!(run(realm.run_next_job()).unwrap());
+    assert_eq!(
+        realm.promise_result(promise).unwrap(),
+        Some(Value::Undefined)
+    );
+    let Value::Object(other) = script(&realm, "({ get then() { throw 2 } })") else {
+        panic!("missing ordinary object");
+    };
+    assert!(matches!(
+        realm.promise_result(other),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+}
+
+/// A refused asynchronous dependency prevents *all* graph bodies. Job
+/// exhaustion terminates root evaluation outside guest exception handling.
+#[test]
+fn asynchronous_graph_admission() {
+    let deps = registry(&["import '1'; import '2';", "throw 42;", "await 1;"]);
+    let root = registry(&["try { await 1; } catch (e) {}"]);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert!(matches!(
+            run(realm.execute_module(ModuleKey(0), &deps, &Loader::default())),
+            Err(ModuleError::Execution(ExecutionError::Fault(
+                Fault::Unsupported
+            )))
+        ));
+        policy.set(Resource::Jobs, Limit::Finite(0));
+        let realm = Realm::new(&Local, &policy);
+        assert!(matches!(
+            run(realm.execute(&root[0])),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Jobs)))
+        ));
+    }
+}
+
+/// A top-level continuation can await repeatedly on a bounded native
+/// stack. Its final completion job survives either snapshot encoding.
+#[test]
+fn queued_module_completion() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let programs = registry(&["for (let i=0; i<128; ++i) await 0;"]);
+            for policy in [Policy::default(), Policy::permissive()] {
+                let realm = Realm::new(&Local, &policy);
+                let Value::Object(promise) = run(realm.execute(&programs[0])).unwrap() else {
+                    panic!("missing evaluation promise");
+                };
+                for _ in 0..128 {
+                    assert!(run(realm.run_next_job()).unwrap());
+                }
+                assert_eq!(realm.promise_result(promise).unwrap(), None);
+                for encoding in [Encoding::Fixed, Encoding::Varint] {
+                    let mut output = Output::new(encoding);
+                    let checkpoint = realm.snapshot(&mut output).unwrap();
+                    let copy = run(Realm::restore(
+                        &Local,
+                        &policy,
+                        &checkpoint,
+                        &mut output.input(),
+                    ))
+                    .unwrap();
+                    assert_eq!(copy.promise_result(promise).unwrap(), None);
+                    assert!(run(copy.run_next_job()).unwrap());
+                    assert!(!run(copy.run_next_job()).unwrap());
+                    assert_eq!(
+                        copy.promise_result(promise).unwrap(),
+                        Some(Value::Undefined)
+                    );
+                }
+                assert!(run(realm.run_next_job()).unwrap());
+                assert_eq!(
+                    realm.promise_result(promise).unwrap(),
+                    Some(Value::Undefined)
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Parked modules keep their namespace, private iteration cursor, import
+/// metadata and live lexical cells at every idle cut through both codecs.
+#[test]
+fn restored_module_awaits() {
+    let sources = registry(&[
+        "import * as ns from '1';
+         globalThis.read = () => ns.n;
+         let meta = import.meta, keys = '';
+         for (let key in {a:1, b:2}) {
+           keys += await key;
+           ns.bump();
+         }
+         try { await Promise.reject(meta); }
+         catch(e) { if (e !== import.meta || keys !== 'ab') throw 1; }
+         if (read() !== 42) throw 2;",
+        "export let n=40; export function bump(){n++}",
+    ]);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            let Value::Object(promise) =
+                run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap()
+            else {
+                panic!("missing evaluation promise");
+            };
+            for n in [40.0, 41.0, 42.0, 42.0] {
+                let mut out = Output::new(encoding);
+                let checkpoint = realm.snapshot(&mut out).unwrap();
+                let copy = run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &checkpoint,
+                    &mut out.input(),
+                ))
+                .unwrap();
+                for instance in [&realm, &copy] {
+                    assert_eq!(instance.promise_result(promise).unwrap(), None);
+                    assert_eq!(script(instance, "read()"), Value::Number(n));
+                    assert!(run(instance.run_next_job()).unwrap());
+                }
+                let mut original = Output::new(encoding);
+                let mut restored = Output::new(encoding);
+                let first = realm.snapshot(&mut original).unwrap();
+                let second = copy.snapshot(&mut restored).unwrap();
+                assert_eq!(original.bytes(), restored.bytes());
+                for &resource in Resource::ALL {
+                    assert_eq!(
+                        first.budget().used(resource),
+                        second.budget().used(resource)
+                    );
+                }
+            }
+            assert_eq!(
+                realm.promise_result(promise).unwrap(),
+                Some(Value::Undefined)
+            );
+            assert!(!run(realm.run_next_job()).unwrap());
+        }
+    }
+}
+
 /// One dependency executes once even if distinct specifiers map to the
 /// same key. Imports are immutable aliases of live, mutable source cells.
 #[test]
@@ -508,6 +764,47 @@ fn check_self_import(body: &str) {
     }
 }
 
+/// A module that throws can leave its namespace reachable. An uninitialized
+/// lexical export must still throw after restore, unlike a hoisted var.
+#[test]
+fn namespace_after_abrupt_evaluation() {
+    let modules = registry(&["import * as self from '0'; saved=self;
+         export function read() { return late }
+         throw 42;
+         export var early;
+         export const late=1;"]);
+    let inspect = "(() => {
+        let errors=0;
+        try { saved.late } catch(e) { if(e instanceof ReferenceError) errors++ }
+        try { saved.read() } catch(e) { if(e instanceof ReferenceError) errors++ }
+        return errors===2 && 'late' in saved && 'early' in saved && saved.early===undefined;
+    })()";
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        script(&realm, "let saved;");
+        assert!(matches!(
+            run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())),
+            Err(ModuleError::Execution(ExecutionError::Exception(
+                Value::Number(42.0)
+            )))
+        ));
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut data = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut data).unwrap();
+            let replay = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut data.input(),
+            ))
+            .unwrap();
+            for current in [&realm, &replay] {
+                assert_eq!(script(current, inspect), Value::Boolean(true));
+            }
+        }
+    }
+}
+
 /// A hoisted writable export settles the frozen check before a later
 /// uninitialized export. Seal still needs the later binding.
 #[test]
@@ -658,4 +955,152 @@ fn namespace_order() {
     ]);
     let realm = Realm::new(&Local, &Policy::default());
     run(realm.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
+}
+
+/// A static resolver and both policy presets leave dynamic authority
+/// disabled. The loader sees an exact UTF-16 request without normalization.
+#[test]
+fn static_resolver_does_not_authorize_import_calls() {
+    let loader = Loader::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let source = r"import('\ud800')";
+        let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        let request =
+            jillclimb_interpreter::DynamicRequest::new(code.borrowed().unwrap(), &[0xd800]);
+        assert_eq!(request.referrer().source(), Some(source));
+        assert_eq!(request.specifier(), &[0xd800]);
+        assert!(matches!(
+            run(loader.resolve_dynamic(request)).unwrap(),
+            ModuleResolution::Denied
+        ));
+        assert!(!jillclimb_interpreter::Host::allow_dynamic_import(&Local));
+    }
+    assert!(loader.requests.lock().unwrap().is_empty());
+}
+
+/// Repeated graphs retain different cells for the same program, while
+/// namespace, named import, and closure reads within a graph must agree.
+#[test]
+fn namespace_jobs_and_reciprocal_owners() {
+    use Atom::{U8, U32, U64};
+    use jillclimb_interpreter::{
+        Atom, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter,
+    };
+    let sources = registry(&[
+        "import * as b from '1'; import {live, set} from '2';
+         saved=b; read=()=>live; const index=++count;
+         Promise.resolve(index).then(n=>{ set(73+n); if (b.value!==live) throw 1;
+         trace=trace*10+n; });",
+        "export {live as value, fixed} from '2'; export * as base from '2';",
+        "export let live=73; export const fixed={}; export function set(n) { live=n; }",
+    ]);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            script(&realm, "let count=0, trace=0, saved, read;");
+            run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
+            script(&realm, "let old=saved, oldRead=read;");
+            run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
+            let mut output = Output::new(encoding);
+            let cp = realm.snapshot(&mut output).unwrap();
+            assert_eq!(cp.budget().used(Resource::Modules), 6);
+            let mut input = output.input();
+            let mut atoms = Vec::new();
+            while let Some(value) = input.read().unwrap() {
+                atoms.push(value);
+            }
+            let mut ids = Vec::new();
+            let mut owners = Vec::new();
+            for (i, row) in atoms.windows(5).enumerate() {
+                if let [U8(16), U32(owner), U8(1), U8(4), U64(bits)] = row
+                    && *bits == 73.0f64.to_bits()
+                {
+                    owners.push((i + 1, *owner));
+                }
+                if let [U8(17), U32(_), U32(_), U8(0), U32(cell)] = row {
+                    ids.push(*cell);
+                }
+            }
+            assert_eq!(owners.len(), 2);
+            let links = atoms
+                .windows(4)
+                .enumerate()
+                .filter_map(|(i, row)| {
+                    if let [U8(11 | 12), U32(_), U32(_), U32(cell)] = row
+                        && ids.contains(cell)
+                    {
+                        Some((i + 3, *cell))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(links.len(), 6);
+            for fields in [owners, links] {
+                for index in 0..fields.len() {
+                    let (pos, key) = fields[index];
+                    for bad in [0, fields[(index + 1) % fields.len()].1, u32::MAX] {
+                        let mut invalid = Output::new(encoding);
+                        atoms[pos] = U32(bad);
+                        for &atom in &atoms {
+                            invalid.write(atom).unwrap();
+                        }
+                        let result =
+                            run(Realm::restore(&Local, &policy, &cp, &mut invalid.input()));
+                        // Zero cannot represent an owner or export. A different
+                        // nonzero ID must fail the reciprocal reference check.
+                        let error = result.err().unwrap();
+                        if bad == 0 {
+                            assert!(matches!(error, SnapshotError::Invalid), "{pos} {error:?}");
+                        } else {
+                            assert!(
+                                matches!(
+                                    error,
+                                    SnapshotError::Record(SnapshotRecordError::Reference)
+                                ),
+                                "site {pos} {key} -> {bad} {error:?}"
+                            );
+                        }
+                        atoms[pos] = U32(key);
+                    }
+                }
+            }
+            let replay = run(Realm::restore(&Local, &policy, &cp, &mut output.input())).unwrap();
+            for r in [&realm, &replay] {
+                assert_eq!(
+                    script(
+                        r,
+                        "saved!==old && old.base!==saved.base && saved.fixed===saved.base.fixed
+                             && saved.fixed!==old.fixed"
+                    ),
+                    Value::Boolean(true)
+                );
+                assert!(run(r.run_next_job()).unwrap());
+                assert_eq!(
+                    script(
+                        r,
+                        "oldRead()===74 && old.value===74 && read()===73 && trace===1"
+                    ),
+                    Value::Boolean(true)
+                );
+                assert!(run(r.run_next_job()).unwrap());
+                assert!(!run(r.run_next_job()).unwrap());
+                assert_eq!(
+                    script(
+                        r,
+                        "old.base.live===74 && saved.base.live===75 && read()===75 && trace===12"
+                    ),
+                    Value::Boolean(true)
+                );
+            }
+            let mut live = Output::new(encoding);
+            let before = realm.snapshot(&mut live).unwrap();
+            let mut resumed = Output::new(encoding);
+            let after = replay.snapshot(&mut resumed).unwrap();
+            assert_eq!(live.bytes(), resumed.bytes());
+            for &r in Resource::ALL {
+                assert_eq!(before.budget().used(r), after.budget().used(r));
+            }
+        }
+    }
 }

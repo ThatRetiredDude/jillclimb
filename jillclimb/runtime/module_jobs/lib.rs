@@ -1,0 +1,247 @@
+//! Authority and realm-local identity for queued dynamic module requests.
+#![no_std]
+
+use core::pin::pin;
+
+use jillclimb_bytecode::{Goal, ModuleEntry, ModuleEntryId, Program};
+use jillclimb_call::ErrorKind;
+use jillclimb_environment::{EnvironmentHost, Environments};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_jobs::{Import, Job, JobHost, Jobs};
+use jillclimb_module_graph::{
+    DynamicRequest, ModuleKey, ModuleLoader, ModuleResolution, module_specifier,
+};
+use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
+use jillclimb_programs::{CodeId, Load, ProgramHost, Programs};
+use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
+use jillclimb_value::{ObjectId, RealmId, Value};
+
+/// Only a fresh load needs a graph. A module evaluation that threw is
+/// already complete and must keep its original exception on reuse.
+pub enum Dispatch<M> {
+    Load(M),
+    Cached(Load),
+    Reject(ErrorKind),
+}
+
+/// The module scope owns the evaluation promise for an asynchronous
+/// graph, even if evaluation has already fulfilled or rejected.
+#[derive(Clone, Copy)]
+pub struct ModuleResult {
+    pub namespace: ObjectId,
+    pub evaluation: Option<ObjectId>,
+}
+
+/// Inspect only the head of the FIFO. A loader grant is scoped to the
+/// primary realm, even if other ready jobs belong to secondary realms.
+pub fn pending<H>(jobs: &Jobs<H>) -> Result<Option<Import>, Fault<H::Error>>
+where
+    H: JobHost,
+{
+    let Some(queued) = jobs.peek()? else {
+        return Ok(None);
+    };
+    let Job::Import(import) = queued.job else {
+        return Ok(None);
+    };
+    if queued.realm != RealmId::PRIMARY {
+        return Err(Fault::InvalidState);
+    }
+    Ok(Some(import))
+}
+
+/// A restored load needs the current host's consent before a resolver can
+/// see its guest-controlled specifier. Generated code supplies its origin.
+pub fn request<'a, H>(
+    host: &H,
+    programs: &'a Programs<H>,
+    heap: &'a Heap<H>,
+    import: Import,
+) -> Result<DynamicRequest<'a>, Fault<H::Error>>
+where
+    H: HeapHost + ProgramHost,
+{
+    jillclimb_policy::require_dynamic_import(host)?;
+    let id = CodeId(import.referrer);
+    if heap.realm_of(import.promise)? != RealmId::PRIMARY || programs.source_of(id)? != Some(id) {
+        return Err(Fault::InvalidState);
+    }
+    Ok(DynamicRequest::new(
+        programs.borrowed(id)?,
+        heap.string(import.specifier)?,
+    ))
+}
+
+/// Each operation requires a fresh loader grant, including memoized
+/// imports. A registry key never outlives this operation.
+pub async fn resolve<H, B, L>(
+    host: &H,
+    budget: &mut Budget,
+    programs: &Programs<H>,
+    heap: &Heap<H>,
+    import: Import,
+    registry: &[Program<B>],
+    loader: &L,
+) -> Result<Dispatch<ModuleKey>, Fault<H::Error>>
+where
+    H: HeapHost + ProgramHost,
+    B: AsRef<[u8]> + Sync,
+    L: ModuleLoader<Error = H::Error>,
+{
+    let request = request(host, programs, heap, import)?;
+    check_static(host, budget, &request)?;
+    jillclimb_policy::require_dynamic_import(host)?;
+    let resolution = pin!(budget.host_call(host, || loader.resolve_dynamic(request))).await?;
+    jillclimb_policy::require_dynamic_import(host)?;
+    let key = match resolution {
+        ModuleResolution::Denied => return Err(Fault::MissingCapability(Capability::ModuleLoader)),
+        ModuleResolution::Rejected(kind) => return Ok(Dispatch::Reject(kind)),
+        ModuleResolution::Module(key) => key,
+    };
+    let index = usize::try_from(key.0).map_err(|_| Fault::Overflow)?;
+    let target = registry.get(index).ok_or(Fault::InvalidState)?;
+    if target.options().goal != Goal::Module {
+        return Err(Fault::InvalidState);
+    }
+    let Some(load) = programs.loaded(host, budget, CodeId(import.referrer), import.specifier)?
+    else {
+        return Ok(Dispatch::Load(key));
+    };
+    target.admit(host, budget)?;
+    let current = target.borrowed().ok_or(Fault::Capacity)?;
+    let previous = programs.borrowed(load.code)?;
+    if !previous.identical(host, budget, &current)? {
+        return Err(Fault::InvalidState);
+    }
+    Ok(Dispatch::Cached(load))
+}
+
+/// A static request from this referrer has already selected a module.
+/// TODO(anp) Retain static edges and reuse the existing evaluation here.
+fn check_static<H>(
+    host: &H,
+    budget: &mut Budget,
+    request: &DynamicRequest<'_>,
+) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+{
+    let source = request.referrer();
+    for index in 0..source.sections().module_entries {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let Some(name) = module_specifier(source, index) else {
+            continue;
+        };
+        let next = ModuleEntryId(index.checked_add(1).ok_or(Fault::Overflow)?);
+        if matches!(
+            source.module_entry(next),
+            Some(ModuleEntry::Attribute { .. })
+        ) || name.len() != request.specifier().len()
+        {
+            continue;
+        }
+        let mut matches = true;
+        for (a, &b) in name.zip(request.specifier()) {
+            budget.charge(host, Resource::Fuel, 1)?;
+            if a != b {
+                matches = false;
+                break;
+            }
+        }
+        if matches {
+            return Err(Fault::Unsupported);
+        }
+    }
+    Ok(())
+}
+
+/// Defer resolution until the evaluation reaction. In particular, read a
+/// live `then` export only after jobs enqueued by the module have run.
+pub async fn deliver<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    jobs: &mut Jobs<H>,
+    owner: ObjectId,
+    result: Result<ModuleResult, Value>,
+) -> Result<(), Fault<H::Error>>
+where
+    H: HeapHost + JobHost,
+{
+    let waiting = if let Ok(ModuleResult {
+        namespace,
+        evaluation: Some(id),
+    }) = result
+    {
+        let ObjectKind::Promise(source) = heap.kind(id)? else {
+            return Err(Fault::InvalidState);
+        };
+        Some((namespace, id, source))
+    } else {
+        None
+    };
+    if waiting.is_none_or(|(_, _, source)| source.result().is_some()) {
+        budget.check_charge(host, Resource::Jobs, 1)?;
+    }
+    pin!(jobs.reserve(host, budget)).await?;
+    let ObjectKind::Promise(mut promise) = heap.kind(owner)? else {
+        return Err(Fault::InvalidState);
+    };
+    if let Some((namespace, id, mut source)) = waiting {
+        jobs.await_import(host, budget, &mut promise, &mut source, namespace)?;
+        heap.set_kind(id, ObjectKind::Promise(source))?;
+    } else {
+        jobs.imported(
+            host,
+            budget,
+            &mut promise,
+            result.map(|module| module.namespace),
+        )?;
+    }
+    heap.set_kind(owner, ObjectKind::Promise(promise))
+}
+
+/// Job restore has verified each promise, specifier and result. After
+/// restoring scopes, match every import to its retained source and every
+/// namespace delivery to the exact module and its evaluation.
+pub fn check_links<H, R>(
+    input: &mut Decoder<'_, H, R>,
+    programs: &Programs<H>,
+    environments: &Environments<H>,
+    jobs: &Jobs<H>,
+    heap: Option<&Heap<H>>,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: HeapHost + ProgramHost + JobHost + EnvironmentHost,
+    R: Reader,
+{
+    jobs.check_snapshot(input, |input, job| {
+        let (namespace, expected) = match job {
+            Job::Import(import) => {
+                let id = CodeId(import.referrer);
+                return SnapshotError::require_link(
+                    programs.source_of(id).map(|source| source == Some(id)),
+                );
+            }
+            Job::Imported {
+                result: Ok(namespace),
+                ..
+            } => (namespace, None),
+            Job::ImportReaction(reaction) => (reaction.namespace, Some(reaction.evaluation)),
+            Job::Imported { result: Err(_), .. } | Job::Reaction { .. } | Job::Thenable { .. } => {
+                return Ok(());
+            }
+        };
+        let heap = heap.ok_or(SnapshotError::Invalid)?;
+        let ObjectKind::ModuleNamespace { program, .. } =
+            heap.kind(namespace).map_err(SnapshotError::link)?
+        else {
+            return Err(SnapshotError::Invalid);
+        };
+        SnapshotError::require_link(programs.owns_namespace(CodeId(program), namespace))?;
+        if environments.module_evaluation(program, || input.work(1))? != expected {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(())
+    })
+}

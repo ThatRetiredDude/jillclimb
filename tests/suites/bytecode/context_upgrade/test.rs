@@ -6,14 +6,16 @@ use core::convert::Infallible;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jillclimb_code_history::{CodeMigrationError, CodeRecord, Step, Upgrade};
+use jillclimb_code_history::{CodeMigrationError, CodeRecord, ImageEpoch, Step, Upgrade};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_records::{
     Constant, ConstantId, Declaration, Encoding, Function, FunctionId, FunctionKind, Instruction,
     Register, Target, Text,
 };
 use jillclimb_sections::{CompileOptions, Goal, Image, Layout, Sections};
+use jillclimb_snapshot::SnapshotOrigin;
 
+const STEP: Step = Step::ScriptScopes;
 const R: Register = Register(0);
 const RETURN: Instruction = Instruction::Return { src: R };
 const GLOBAL: Declaration = Declaration::GlobalFunction;
@@ -179,6 +181,17 @@ impl Fixture {
             None,
         )
     }
+
+    fn apply(&mut self, host: &Control, budget: &mut Budget) -> Result<(), Failure> {
+        self.migrate(13, host, budget)
+    }
+
+    fn reject(mut self, expected: Failure) {
+        let original = self.bytes.clone();
+        let mut budget = Budget::new(&Policy::permissive());
+        assert_eq!(self.apply(&Control::default(), &mut budget), Err(expected));
+        assert_eq!(self.bytes, original);
+    }
 }
 
 #[derive(Default)]
@@ -325,7 +338,8 @@ fn wide_host_on_bounded_stack() {
                 None,
             )
             .unwrap();
-            assert_eq!(budget.used(Resource::VerifyWork), 2 * 15 + 2);
+            // Role admission, two functions, scope scans and both names.
+            assert_eq!(budget.used(Resource::VerifyWork), 2 * 15 + 2 + 6 * 15 + 259);
             let failed = jillclimb_context_upgrade::migrate::<_, Failure<Payload>>(
                 &BoundedHost(true),
                 &mut budget,
@@ -368,17 +382,17 @@ fn early_scan_is_bounded_and_cancellable() {
     input.set(2, declaration(2, Declaration::Var));
     let len = name.encode_utf16().count();
     input.bytes[2 * len - 2] ^= 1;
-    // Successful admission continues through the two function records.
-    let work = 2 * 15 + len + 2;
+    // Successful admission continues through the function records and scope scans.
+    let work = 2 * 15 + len + 2 + 6 * 15;
     for policy in [Policy::default(), Policy::permissive()] {
         let mut exact = policy.clone();
         exact.set(Resource::VerifyWork, Limit::Finite(work));
         let mut budget = Budget::new(&exact);
         let success = Control::default();
-        input.migrate(2, &success, &mut budget).unwrap();
+        input.clone().migrate(2, &success, &mut budget).unwrap();
         assert_eq!(budget.used(Resource::VerifyWork), work);
         assert_eq!(
-            input.migrate(2, &Control::default(), &mut budget),
+            input.clone().migrate(2, &Control::default(), &mut budget),
             Err(Fault::Exhausted(Resource::VerifyWork).into())
         );
         assert_eq!(budget.used(Resource::VerifyWork), work);
@@ -391,7 +405,7 @@ fn early_scan_is_bounded_and_cancellable() {
             };
             let mut budget = Budget::new(&policy);
             assert_eq!(
-                input.migrate(2, &host, &mut budget),
+                input.clone().migrate(2, &host, &mut budget),
                 Err(Fault::Cancelled.into())
             );
             assert_eq!(budget.check(&host), Err(Fault::Cancelled));
@@ -449,9 +463,9 @@ fn strict_formal_selectors() {
     expected.set(11, parameter(2, true));
     // Two function records, two scans of the thirteen-instruction strict
     // function and nine UTF-16 units in the implicit binding name.
-    let work = 2 + 2 * 13 + 9;
+    let work = 2 + 2 * 13 + 9 + 6 * 15;
     for preset in [Policy::default(), Policy::permissive()] {
-        for limit in [0, 1, 27, work - 1, work, work + 1] {
+        for limit in [0, 1, 27, 36, work - 1, work, work + 1] {
             let mut policy = preset.clone();
             policy.set(Resource::VerifyWork, Limit::Finite(limit));
             let mut budget = Budget::new(&policy);
@@ -634,5 +648,319 @@ fn interrupt_formal_upgrade() {
             interrupted_edit |= copy.bytes != template.bytes && copy.bytes != complete.bytes;
         }
         assert!(interrupted_edit);
+    }
+}
+
+/// Only the proven declarations and stores and the bound catch change.
+/// Duplicate names, metadata and all branch and function offsets survive.
+#[test]
+fn precise_edits() {
+    for goal in [Goal::Script, Goal::Eval] {
+        let mut input = Fixture::new("𝒜");
+        input.options.goal = goal;
+        let mut expected = input.clone();
+        expected.set(0, declaration(3, GLOBAL));
+        expected.set(1, declaration(4, GLOBAL));
+        expected.set(2, declaration(1, Declaration::Let));
+        for (index, id) in [(4, 3), (6, 4)] {
+            expected.set(
+                index,
+                Instruction::StoreScriptFunction {
+                    name: ConstantId(id),
+                    src: R,
+                },
+            );
+        }
+        expected.set(10, Instruction::EnterCatchScope);
+        let mut budget = Budget::new(&Policy::default());
+        input.apply(&Control::default(), &mut budget).unwrap();
+        assert_eq!(input.bytes, expected.bytes);
+        assert_eq!(budget.used(Resource::VerifyWork), 6 * 15 + 3);
+        input.reject(STEP.incompatible(CodeRecord::Instruction).into());
+    }
+}
+
+/// Reject wrong roles and forged aliases even if the new instruction
+/// would erase the original strictness, destination or declaration name.
+#[test]
+fn incompatible_inputs() {
+    let instruction = STEP.incompatible(CodeRecord::Instruction);
+    let base = Fixture::new("f");
+    for (pc, op, reason) in [
+        (
+            0,
+            declaration(1, GLOBAL),
+            STEP.incompatible(CodeRecord::Constant),
+        ),
+        (
+            0,
+            declaration(99, GLOBAL),
+            STEP.malformed(CodeRecord::Constant),
+        ),
+        (1, declaration(1, Declaration::Var), instruction),
+        (3, RETURN, instruction),
+        (4, RETURN, instruction),
+        (
+            3,
+            Instruction::Closure {
+                dst: R,
+                function: FunctionId(99),
+            },
+            STEP.malformed(CodeRecord::Function),
+        ),
+        (
+            3,
+            Instruction::Closure {
+                dst: R,
+                function: FunctionId(1),
+            },
+            STEP.incompatible(CodeRecord::Function),
+        ),
+        (
+            3,
+            Instruction::Closure {
+                dst: Register(1),
+                function: FunctionId(0),
+            },
+            instruction,
+        ),
+        (7, handler(7), STEP.malformed(CodeRecord::Instruction)),
+        (
+            7,
+            handler(u32::MAX),
+            STEP.malformed(CodeRecord::Instruction),
+        ),
+        (9, RETURN, instruction),
+        (9, Instruction::Jump { target: Target(10) }, instruction),
+        (10, Instruction::EnterCatchScope, instruction),
+        (11, declaration(0, GLOBAL), instruction),
+    ] {
+        let mut input = base.clone();
+        input.set(pc, op);
+        input.reject(reason.into());
+    }
+    let mut input = base.clone();
+    input.options.strict = true;
+    input.reject(instruction.into());
+    let mut input = base.clone();
+    input.options.goal = Goal::Module;
+    input.reject(instruction.into());
+    let mut input = base.clone();
+    input.kind(FunctionKind::Arrow);
+    input.reject(STEP.incompatible(CodeRecord::Function).into());
+    let mut input = base.clone();
+    input.bytes[input.image.function(FunctionId(0)).unwrap().start + 1] |= 1;
+    input.reject(STEP.incompatible(CodeRecord::Function).into());
+    let mut input = base.clone();
+    input.bytes[input.image.instruction(Target(10)).unwrap().start] = 255;
+    input.reject(STEP.malformed(CodeRecord::Instruction).into());
+    let mut input = base.clone();
+    Constant::Undefined
+        .encode(&mut input.bytes[input.image.constant(ConstantId(0)).unwrap()])
+        .unwrap();
+    input.reject(STEP.malformed(CodeRecord::Constant).into());
+    let mut input = Fixture::new("longer");
+    input.set(0, declaration(1, GLOBAL));
+    input.reject(STEP.incompatible(CodeRecord::Constant).into());
+    let mut input = base.clone();
+    input.bytes.push(0);
+    input.reject(Fault::Capacity.into());
+    let mut input = base;
+    input.bytes.pop();
+    input.reject(Fault::Capacity.into());
+}
+
+/// Applicable edges compose once, in order. An early terminal failure
+/// cannot be hidden by a later step or transferred to the reusable image.
+#[test]
+fn versioned_context() {
+    let input = Fixture::new("f");
+    let host = Control::default();
+    let key = SnapshotOrigin::historical(362).unwrap().key();
+    let authenticated = ImageEpoch::retained(2, key).unwrap();
+    for (origin, epoch, work) in [(2, None, 124), (2, Some(authenticated), 94), (13, None, 92)] {
+        let path = Upgrade::image(origin).unwrap();
+        for limit in [0, work - 1, work, work + 1] {
+            let mut policy = Policy::default();
+            policy.set(Resource::VerifyWork, Limit::Finite(limit));
+            let mut budget = Budget::new(&policy);
+            let mut copy = input.clone();
+            let result = jillclimb_context_upgrade::migrate::<_, Failure>(
+                &host,
+                &mut budget,
+                &copy.image,
+                copy.options,
+                &mut copy.bytes,
+                path,
+                epoch,
+            );
+            if limit < work {
+                assert_eq!(
+                    result,
+                    Err(Failure::Fault(Fault::Exhausted(Resource::VerifyWork)))
+                );
+                assert_eq!(copy.bytes, input.bytes);
+            } else {
+                result.unwrap();
+                assert_eq!(budget.used(Resource::VerifyWork), work);
+                let mut expected = input.clone();
+                expected.apply(&host, &mut Budget::new(&policy)).unwrap();
+                assert_eq!(copy.bytes, expected.bytes);
+            }
+        }
+    }
+}
+
+/// Fixed scans and every compared UTF-16 unit share the caller's budget.
+/// Cancellation remains terminal at every poll, including after edits.
+#[test]
+fn work_and_cancellation() {
+    let name = "𝒜".repeat(129);
+    let base = Fixture::new(&name);
+    let work = 6 * 15 + name.encode_utf16().count() + 1;
+    for preset in [Policy::default(), Policy::permissive()] {
+        for limit in [0, work - 1, work, work + 1] {
+            let mut policy = preset.clone();
+            policy.set(Resource::VerifyWork, Limit::Finite(limit));
+            let mut budget = Budget::new(&policy);
+            let mut input = base.clone();
+            let result = input.apply(&Control::default(), &mut budget);
+            if limit < work {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::VerifyWork).into()));
+                assert_eq!(input.bytes, base.bytes);
+            } else {
+                result.unwrap();
+                assert_eq!(budget.used(Resource::VerifyWork), work);
+            }
+        }
+        let host = Control::default();
+        base.clone()
+            .apply(&host, &mut Budget::new(&preset))
+            .unwrap();
+        let mut polls = 0;
+        for stop in 0..host.polls.load(Ordering::Relaxed) {
+            let host = Control {
+                stop: Some(stop),
+                ..Control::default()
+            };
+            let mut budget = Budget::new(&preset);
+            assert_eq!(
+                base.clone().apply(&host, &mut budget),
+                Err(Fault::Cancelled.into())
+            );
+            assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+            polls += 1;
+        }
+        assert!(polls > 30);
+    }
+}
+
+/// A lexical function value uses Initialize. An unrelated global variable
+/// must not turn that initialization into a hoisted global function.
+#[test]
+fn lexical_initialization_stays_ordinary() {
+    for last in [Declaration::Let, Declaration::Var] {
+        let mut input = Fixture::new("f");
+        input.set(0, declaration(0, Declaration::Let));
+        input.set(2, declaration(2, last));
+        input.set(
+            4,
+            Instruction::Initialize {
+                name: ConstantId(3),
+                src: R,
+            },
+        );
+        if last == Declaration::Let {
+            input.set(
+                6,
+                Instruction::Initialize {
+                    name: ConstantId(4),
+                    src: R,
+                },
+            );
+        }
+        let mut expected = input.clone();
+        expected.set(10, Instruction::EnterCatchScope);
+        let mut budget = Budget::new(&Policy::default());
+        input.migrate(2, &Control::default(), &mut budget).unwrap();
+        assert_eq!(input.bytes, expected.bytes);
+        assert_eq!(budget.used(Resource::VerifyWork), 2 * 15 + 2 + 6 * 15);
+    }
+}
+
+/// A host view can match the reported capacity while contradicting the
+/// table offsets, record width or instruction count. Reject before scanning.
+#[test]
+fn inconsistent_layout_has_no_effect() {
+    let host = Control::default();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::VerifyWork, Limit::Finite(0));
+        let mut input = Fixture::new("f");
+        let code = input.image.instructions();
+        for size in [code.end + 1, code.start, code.start - 1] {
+            input.image.bytes = size;
+            input.bytes.resize(size, 0);
+            let original = input.bytes.clone();
+            let mut budget = Budget::new(&policy);
+            assert_eq!(
+                input.migrate(2, &host, &mut budget),
+                Err(Step::References.malformed(CodeRecord::Instruction).into())
+            );
+            assert_eq!(input.bytes, original);
+            assert_eq!(budget.used(Resource::VerifyWork), 0);
+        }
+    }
+}
+
+/// An unbound catch or finally starts with an ordinary value. A lexical
+/// block later in that handler cannot inherit catch-specific eval rules.
+#[test]
+fn unbound_handler_keeps_its_lexical_block() {
+    let mut input = Fixture::new("f");
+    for (index, op) in (0..).zip([
+        declaration(0, Declaration::Var),
+        handler(4),
+        Instruction::Throw { src: R },
+        Instruction::Jump { target: Target(12) },
+        Instruction::LoadConstant {
+            dst: R,
+            constant: ConstantId(3),
+        },
+        Instruction::EnterScope,
+        declaration(1, Declaration::Let),
+        Instruction::Initialize {
+            name: ConstantId(1),
+            src: R,
+        },
+        Instruction::LeaveScope,
+        RETURN,
+        RETURN,
+        RETURN,
+    ]) {
+        input.set(index, op);
+    }
+    let original = input.bytes.clone();
+    let mut budget = Budget::new(&Policy::default());
+    input.apply(&Control::default(), &mut budget).unwrap();
+    assert_eq!(input.bytes, original);
+    assert_eq!(budget.used(Resource::VerifyWork), 6 * 15);
+}
+
+/// Two old handlers cannot claim a single bound catch. The error
+/// requires the caller to discard the unpublished image, even after edits.
+#[test]
+fn conflicting_handler_roles_are_incompatible() {
+    let mut input = Fixture::new("f");
+    input.set(8, handler(10));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut pending = input.clone();
+        assert_eq!(
+            pending.apply(&Control::default(), &mut budget),
+            Err(STEP.incompatible(CodeRecord::Instruction).into())
+        );
+        assert_eq!(budget.used(Resource::VerifyWork), 6 * 15 + 2);
+        let metadata = input.image.instructions().start;
+        assert_eq!(pending.bytes[..metadata], input.bytes[..metadata]);
     }
 }

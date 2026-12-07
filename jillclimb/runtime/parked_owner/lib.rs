@@ -68,6 +68,7 @@ pub enum Role {
     Generator,
     AsyncGenerator,
     Function,
+    Module,
     Executing(ObjectId),
     Draining(ObjectId),
     Array,
@@ -115,15 +116,18 @@ impl Role {
         };
 
         let here = site(heap, programs, *cursor, registers)?;
-        let callee = cursor.callee.ok_or(Fault::InvalidState)?;
-        // The function allocates its generator or async result before
-        // returning to its caller. A borrowed resumer may be foreign.
+        // A module runs only in the primary realm and has no callee.
+        // Functions allocate their generator or promise after the callee.
         let result = origin(heap, context)?;
+        let realm = match (cursor.function, cursor.callee) {
+            (Some(_), Some(callee)) if callee.index() < result.index() => heap.realm_of(callee)?,
+            (None, None) if cursor.async_body.is_some() => jillclimb_value::RealmId::PRIMARY,
+            _ => return Err(Fault::InvalidState),
+        };
         if cursor.resumer.is_some()
             || cursor.destination.is_some()
-            || callee.index() >= result.index()
-            || heap.realm_of(callee)? != heap.realm_of(result)?
-            || (awaiting && heap.await_realm(holder)? != heap.realm_of(callee)?)
+            || realm != heap.realm_of(result)?
+            || (awaiting && heap.await_realm(holder)? != realm)
         {
             return Err(Fault::InvalidState);
         }
@@ -139,7 +143,11 @@ impl Role {
                     }
                 )
             {
-                return Ok(Self::Function);
+                return if cursor.function.is_some() {
+                    Ok(Self::Function)
+                } else {
+                    Ok(Self::Module)
+                };
             }
             return Err(Fault::InvalidState);
         }

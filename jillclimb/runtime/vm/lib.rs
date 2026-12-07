@@ -22,11 +22,14 @@ use jillclimb_functions::Invocation;
 use jillclimb_handler::Handler;
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind};
 use jillclimb_intrinsic::{Builtin, JsonMethod};
-use jillclimb_jobs::{JobHost, Jobs, Settlement};
+use jillclimb_jobs::{Job, JobHost, Jobs, Settlement};
 use jillclimb_lexical::Bindings;
-use jillclimb_module_graph::{Evaluation, LinkError, ModuleKey, ModuleLoader, Plan};
+use jillclimb_module_graph::{
+    DynamicRequest, Evaluation, LinkError, ModuleKey, ModuleLoader, Plan, Root,
+};
+use jillclimb_module_jobs::{Dispatch, ModuleResult};
 use jillclimb_modules::Instance;
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Limit, Policy, Resource};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
 use jillclimb_realm_lease::{Changes, ReadLease, Retirement, WriteLease};
 use jillclimb_regexp_host::PatternHost;
@@ -454,6 +457,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
 
     /// Run verified instructions without consuming or reparsing the program.
     /// Concurrent or recursive calls on this realm fail immediately.
+    /// For modules the result follows `execute_module`.
     pub async fn execute<B>(&self, program: &Program<B>) -> Result<Value, ExecutionError<H::Error>>
     where
         B: AsRef<[u8]> + Sync,
@@ -491,17 +495,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
             }
         };
         let result = pin!(self.drive(state, entry, changes)).await;
-        let value = state.finish(self.host, changes, result)?;
-        Ok(if matches!(entry, Entry::Module(_)) {
-            Value::Undefined
-        } else {
-            value
-        })
+        state.finish(self.host, changes, result)
     }
 
     /// Link a fresh, explicitly authorized graph of source-text modules.
     /// Identities are local to this call. A later call creates new bindings
     /// and cannot replace modules captured by earlier evaluations.
+    /// A synchronous graph succeeds with undefined. An asynchronous graph
+    /// returns its evaluation promise. Advance jobs and check `promise_result`
+    /// for fulfillment or rejection, even when the job queue is empty.
     pub async fn execute_module<B, L>(
         &self,
         root: ModuleKey,
@@ -517,8 +519,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         };
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let host = self.host;
-        let linked = pin!(self.link_modules(state, root, programs, loader, changes)).await;
-        let mut modules = match linked {
+        let linked =
+            pin!(self.link_modules(state, Root::Entry(root), programs, loader, changes)).await;
+        let modules = match linked {
             Ok(modules) => modules,
             Err(LinkError::Guest(kind)) => {
                 state.budget.check(host)?;
@@ -526,21 +529,36 @@ impl<'h, H: Runtime> Realm<'h, H> {
             }
             Err(LinkError::Fault(error)) => return Err(error.into()),
         };
+        let result = pin!(self.evaluate_modules(state, modules, changes)).await;
+        Ok(state.finish(host, changes, result)?)
+    }
+
+    /// Both entry points use the same postorder, including abrupt completion
+    /// and release of the link scratch before publishing guest results.
+    async fn evaluate_modules<S>(
+        &self,
+        state: &mut State<H>,
+        mut modules: Evaluation<S>,
+        changes: &mut Changes,
+    ) -> Result<Value, ExecutionError<H::Error>>
+    where
+        S: AsRef<[jillclimb_module_graph::ModuleSlot]> + Send,
+    {
         let mut result = Ok(Value::Undefined);
-        while let Some(instance) = modules.next_module(host, &mut state.budget)? {
-            if let Err(error) = pin!(self.drive(state, Entry::Module(instance), changes)).await {
-                result = Err(error);
+        while let Some(instance) = modules.next_module(self.host, &mut state.budget)? {
+            result = pin!(self.drive(state, Entry::Module(instance), changes)).await;
+            if result.is_err() {
                 break;
             }
         }
         modules.finish(&mut state.budget)?;
-        Ok(state.finish(host, changes, result)?)
+        result
     }
 
     async fn link_modules<B, L>(
         &self,
         state: &mut State<H>,
-        root: ModuleKey,
+        root: Root,
         programs: &[Program<B>],
         loader: &L,
         changes: &mut Changes,
@@ -558,6 +576,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             loader
         ))
         .await?;
+        root.check(host)?;
         changes.mark();
         let heap = pin!(self.heap(&mut memory, &mut state.heap)).await?;
         Ok(pin!(plan.instantiate(
@@ -682,6 +701,165 @@ impl<'h, H: Runtime> Realm<'h, H> {
         state.finish(host, changes, Ok(result)).map(|_| true)
     }
 
+    /// Inspect a dynamic load only if it is at the head of the job queue.
+    /// The loader must still authorize the actual request when it runs.
+    pub fn pending_module<T>(
+        &self,
+        read: impl FnOnce(DynamicRequest<'_>) -> T,
+    ) -> Result<Option<T>, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+        state.budget.check(self.host)?;
+        let Some(import) = jillclimb_module_jobs::pending(&state.jobs)? else {
+            return Ok(None);
+        };
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        let request = jillclimb_module_jobs::request(self.host, &state.programs, heap, import)?;
+        let result = read(request);
+        state.budget.check(self.host)?;
+        Ok(Some(result))
+    }
+
+    /// Authorize and execute one dynamic load at the head of the FIFO.
+    /// Returns false if the next job is an ordinary reaction or absent.
+    /// Guest load and evaluation errors reject the original import promise.
+    pub async fn run_next_module_job<B, L>(
+        &self,
+        programs: &[Program<B>],
+        loader: &L,
+    ) -> Result<bool, ExecutionError<H::Error>>
+    where
+        B: AsRef<[u8]> + Sync,
+        L: ModuleLoader<Error = H::Error>,
+    {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let host = self.host;
+        state.budget.check(host)?;
+        let Some(import) = jillclimb_module_jobs::pending(&state.jobs)? else {
+            return Ok(false);
+        };
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        let resolved = pin!(jillclimb_module_jobs::resolve(
+            host,
+            &mut state.budget,
+            &state.programs,
+            heap,
+            import,
+            programs,
+            loader
+        ))
+        .await?;
+        let action = match resolved {
+            Dispatch::Cached(result) => Dispatch::Cached(result),
+            Dispatch::Reject(kind) => Dispatch::Reject(kind),
+            Dispatch::Load(root) => {
+                match pin!(self.link_modules(state, Root::Import(root), programs, loader, changes))
+                    .await
+                {
+                    Ok(modules) => Dispatch::Load(modules),
+                    Err(LinkError::Guest(kind)) => Dispatch::Reject(kind),
+                    Err(LinkError::Fault(error)) => return Err(error.into()),
+                }
+            }
+        };
+        jillclimb_policy::require_dynamic_import(host)?;
+        changes.mark();
+        if state.jobs.pop(host, &mut state.budget)? != Some(Job::Import(import)) {
+            return Err(Fault::InvalidState.into());
+        }
+        let result = match action {
+            Dispatch::Cached(load) => {
+                let evaluation = state.environments.module_evaluation(load.code.0, || {
+                    state.budget.charge(host, Resource::Fuel, 1)
+                })?;
+                load.result.map(|namespace| ModuleResult {
+                    namespace,
+                    evaluation,
+                })
+            }
+            Dispatch::Reject(kind) => {
+                let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
+                Err(pin!(jillclimb_bootstrap::guest_error(
+                    host,
+                    &mut state.budget,
+                    heap,
+                    kind
+                ))
+                .await?)
+            }
+            Dispatch::Load(modules) => {
+                let namespace = modules.namespace().ok_or(Fault::InvalidState)?;
+                let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+                let ObjectKind::ModuleNamespace { program, .. } = heap.kind(namespace)? else {
+                    return Err(Fault::InvalidState.into());
+                };
+                let result = match pin!(self.evaluate_modules(state, modules, changes)).await {
+                    Ok(Value::Undefined) => Ok(ModuleResult {
+                        namespace,
+                        evaluation: None,
+                    }),
+                    Ok(Value::Object(id)) => Ok(ModuleResult {
+                        namespace,
+                        evaluation: Some(id),
+                    }),
+                    Ok(_) => return Err(Fault::Unsupported.into()),
+                    Err(ExecutionError::Exception(value)) => Err(value),
+                    Err(error) => return Err(error),
+                };
+                state.programs.record_load(
+                    host,
+                    &mut state.budget,
+                    CodeId(program),
+                    CodeId(import.referrer),
+                    import.specifier,
+                    result.map(|module| module.namespace),
+                )?;
+                result
+            }
+        };
+        let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
+        pin!(jillclimb_module_jobs::deliver(
+            host,
+            &mut state.budget,
+            heap,
+            &mut state.jobs,
+            import.promise,
+            result
+        ))
+        .await?;
+        changes.publish(host, &mut state.budget)?;
+        Ok(true)
+    }
+
+    /// Observe a realm-local Promise without invoking guest methods or
+    /// advancing any jobs. Pending returns None. Rejection returns the
+    /// original guest exception. An async module fulfills with undefined.
+    pub fn promise_result(
+        &self,
+        object: ObjectId,
+    ) -> Result<Option<Value>, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+        state.budget.charge(self.host, Resource::Fuel, 1)?;
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        let ObjectKind::Promise(promise) = heap.kind(object)? else {
+            return Err(Fault::InvalidState.into());
+        };
+        state.budget.check(self.host)?;
+        match promise.result() {
+            None => Ok(None),
+            Some(Settlement::Fulfilled(value)) => Ok(Some(value)),
+            Some(Settlement::Rejected(reason)) => Err(ExecutionError::Exception(reason)),
+        }
+    }
+
     /// Run one ready Promise job or, when none is ready, deliver one
     /// remote notification. Returns false when neither is available.
     /// The embedder chooses when to advance this realm's job queue.
@@ -707,6 +885,13 @@ impl<'h, H: Runtime> Realm<'h, H> {
             };
             return pin!(self.deliver(state, changes, ObjectId::new(token.get()), Reason::Notify))
                 .await;
+        }
+        if let Some(jillclimb_jobs::Queued {
+            job: Job::Import(_),
+            ..
+        }) = state.jobs.peek()?
+        {
+            return Err(Fault::MissingCapability(Capability::ModuleLoader).into());
         }
         let result = pin!(self.drive(state, Entry::Job, changes)).await;
         state.finish(self.host, changes, result).map(|_| true)
@@ -782,15 +967,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Flow::Dynamic(call) => {
                     let heap = stores.heap.as_mut().ok_or(Fault::InvalidState)?;
                     changes.mark();
-                    pin!(call.run(
-                        host,
-                        &mut stack,
-                        heap,
-                        stores.environments,
-                        stores.programs,
-                        &mut staged
-                    ))
-                    .await
+                    let code = jillclimb_vm_call::DynamicCode {
+                        root,
+                        programs: stores.programs,
+                        staged: &mut staged,
+                    };
+                    pin!(call.run(host, &mut stack, heap, stores.environments, code)).await
                 }
                 Flow::Error(kind) => {
                     let budget = stack.budget();
@@ -808,7 +990,23 @@ impl<'h, H: Runtime> Realm<'h, H> {
                         if let Some(heap) = stores.heap.as_mut() {
                             heap.enter_realm(RealmId::PRIMARY)?;
                         }
-                        return result.map_err(ExecutionError::Exception);
+                        let value = result.map_err(ExecutionError::Exception)?;
+                        if let Entry::Module(module) = entry {
+                            if !module.has_tla() {
+                                return Ok(Value::Undefined);
+                            }
+                            let Value::Object(promise) = value else {
+                                return Err(Fault::InvalidState.into());
+                            };
+                            stores.environments.start_module(
+                                host,
+                                stack.budget(),
+                                module.scope(),
+                                module.code().0,
+                                promise,
+                            )?;
+                        }
+                        return Ok(value);
                     }
                     let mut view = stack.top()?;
                     if let Some(heap) = stores.heap.as_mut() {
@@ -843,6 +1041,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             environments,
             integers,
             buffers,
+            jobs,
             ..
         } = stores;
         if let Some(heap) = heap.as_mut() {
@@ -885,8 +1084,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Action::Park => return Ok(Flow::Generator(Generator::Park)),
                 Action::Await(value) => {
                     if context.async_body.is_none() && context.generator.is_none() {
-                        // TODO(anp) Resume top-level module evaluation via its linking state.
-                        return Err(Fault::Unsupported);
+                        return Err(Fault::InvalidState);
                     }
                     return Ok(Flow::Async(Async::Value(value)));
                 }
@@ -902,17 +1100,18 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 Action::Heap(op) => {
                     let heap = pin!(self.heap(budget, heap)).await?;
                     changes.mark();
-                    // Closures and tagged template sites share the executing
-                    // script's realm-local code identity.
+                    // Closures, templates and allowed import calls share
+                    // the executing script's realm-local code identity.
                     if context.code.is_none()
-                        && matches!(
+                        && (matches!(
                             instruction,
                             Instruction::Closure { .. }
                                 | Instruction::NamedClosure { .. }
                                 | Instruction::DerivedClosure { .. }
                                 | Instruction::DefineMethod { .. }
                                 | Instruction::Template { .. }
-                        )
+                        ) || (matches!(instruction, Instruction::ImportCall { .. })
+                            && host.allow_dynamic_import()))
                     {
                         let original = root.ok_or(Fault::InvalidState)?;
                         context.code = Some(pin!(programs.retain(host, budget, original)).await?);
@@ -930,9 +1129,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     let code = jillclimb_vm_step::Code {
                         active: &program,
                         retained: programs,
+                        context,
                     };
-                    match pin!(op.run(bindings, code, context, arguments, integers, buffers)).await
-                    {
+                    match pin!(op.run(bindings, code, arguments, integers, buffers, jobs)).await {
                         Ok(step) => step,
                         Err(error) => return Err(error),
                     }
@@ -1020,7 +1219,11 @@ impl Entry<'_> {
             Arguments::Values(&[])
         ))
         .await?;
-        Ok(Flow::Run)
+        if matches!(self, Self::Module(module) if module.has_tla()) {
+            Ok(Flow::Async(Async::Start))
+        } else {
+            Ok(Flow::Run)
+        }
     }
 }
 
@@ -1179,6 +1382,8 @@ impl<H: Runtime> State<H> {
                     {
                         programs.function(CodeId(program), FunctionId(function))?;
                         Ok(true)
+                    } else if let ObjectKind::ModuleNamespace { program, .. } = kind {
+                        Ok(programs.borrowed(CodeId(program))?.options().goal == Goal::Module)
                     } else if let ObjectKind::BigInt(id) = kind {
                         Ok(valid_bigint(id))
                     } else {
@@ -1245,6 +1450,8 @@ impl<H: Runtime> State<H> {
             }
             Value::BigInt(id) => Ok(self.integers.contains(id)),
         };
+        jillclimb_modules::check_loads(input, programs, heap, valid_value)?;
+        let mut remaining_modules = input.expected(Resource::Modules);
         self.environments = pin!(Environments::read_linked_snapshot(
             host,
             &mut self.budget,
@@ -1263,9 +1470,34 @@ impl<H: Runtime> State<H> {
                     heap.ok_or(Fault::InvalidState)?.parameter(id)?;
                     Ok(true)
                 }
+                SnapshotLink::Module(module) => {
+                    if programs.borrowed(CodeId(module.program()))?.options().goal != Goal::Module {
+                        return Ok(false);
+                    }
+                    remaining_modules = remaining_modules
+                        .checked_sub(1)
+                        .ok_or(Fault::InvalidState)?;
+                    if let Some(id) = module.evaluation() {
+                        let heap = heap.ok_or(Fault::InvalidState)?;
+                        if heap.realm_of(id)? != RealmId::PRIMARY {
+                            return Ok(false);
+                        }
+                        let ObjectKind::Promise(promise) = heap.kind(id)? else {
+                            return Ok(false);
+                        };
+                        if let Some(Settlement::Fulfilled(value)) = promise.result() {
+                            return Ok(value == Value::Undefined);
+                        }
+                    }
+                    Ok(true)
+                }
                 SnapshotLink::PrivateName(id) => {
                     let text = heap.ok_or(Fault::InvalidState)?.string(id)?;
                     Ok(text.len() > 1 && text.first() == Some(&u16::from(b'#')))
+                }
+                SnapshotLink::Export { owner, id } => {
+                    let heap = heap.ok_or(Fault::InvalidState)?;
+                    Ok(heap.export_owner(id)? == owner.index())
                 }
             },
             |parent, id, binding| {
@@ -1297,6 +1529,13 @@ impl<H: Runtime> State<H> {
             },
         ))
         .await?;
+        if remaining_modules != 0 {
+            return Err(SnapshotError::Invalid);
+        }
+        self.environments.check_modules(input, |input, binding| {
+            jillclimb_modules::check_evaluation(input, programs, binding)
+        })?;
+        jillclimb_module_jobs::check_links(input, programs, &self.environments, &self.jobs, heap)?;
         // Captures can refer forward to bindings decoded after the heap.
         // Check scope IDs only after both tables exist, before publication.
         if let Some(heap) = heap {
@@ -1326,6 +1565,10 @@ impl<H: Runtime> State<H> {
                     {
                         return Err(SnapshotError::Invalid);
                     }
+                }
+
+                if let Some((owner, id)) = heap.export_at(index)? {
+                    SnapshotError::require_link(self.environments.owns_export(owner, id))?;
                 }
                 if let Some(binding) = heap.private_at(index)? {
                     jillclimb_vm_private::check_binding(
@@ -1402,7 +1645,11 @@ impl<H: Runtime> State<H> {
                         .environments
                         .environment(environment)
                         .map_err(SnapshotError::link)?;
-                    if self.environments.realm(scope)? != heap.realm_of(ObjectId::new(index))? {
+                    let realm = self.environments.realm(scope)?;
+                    if realm != heap.realm_of(ObjectId::new(index))?
+                        || (realm != RealmId::PRIMARY
+                            && programs.borrowed(CodeId(program))?.options().goal == Goal::Module)
+                    {
                         return Err(SnapshotError::Invalid);
                     }
                 }

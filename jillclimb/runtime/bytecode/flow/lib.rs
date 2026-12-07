@@ -58,6 +58,11 @@ impl Flow<'_> {
         for (i, bytes) in self.code.iter().enumerate() {
             work(0)?;
             let at = u32::try_from(i).map_err(|_| Fault::Overflow)?;
+            let instruction =
+                Instruction::decode(bytes).ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
+            if instruction == Instruction::EnterCatchScope && (handler == NONE || at != end) {
+                return Err(Fault::Bytecode(BytecodeError::ControlFlow).into());
+            }
             while handler != NONE && at >= end {
                 work(1)?;
                 handler = self
@@ -76,9 +81,7 @@ impl Flow<'_> {
                 handler,
                 ..VerificationSlot::default()
             };
-            if let Instruction::Handler { target, .. } =
-                Instruction::decode(bytes).ok_or(Fault::Bytecode(BytecodeError::Encoding))?
-            {
+            if let Instruction::Handler { target, .. } = instruction {
                 handler = at;
                 end = target.0;
             }
@@ -155,6 +158,7 @@ const fn depth_after(instruction: Instruction, depth: u32) -> Option<u32> {
         instruction,
         Instruction::EnterWith { .. }
             | Instruction::EnterScope
+            | Instruction::EnterCatchScope
             | Instruction::EnterBody {
                 parameter_expressions: true
             }
@@ -163,6 +167,9 @@ const fn depth_after(instruction: Instruction, depth: u32) -> Option<u32> {
     }
     if matches!(instruction, Instruction::LeaveScope) {
         return depth.checked_sub(1);
+    }
+    if matches!(instruction, Instruction::StoreScriptFunction { .. }) && depth != 0 {
+        return None;
     }
     if matches!(
         instruction,
@@ -273,6 +280,7 @@ const fn can_throw(instruction: Instruction) -> bool {
     !matches!(
         instruction,
         Instruction::EnterScope
+            | Instruction::EnterCatchScope
             | Instruction::EnterBody { .. }
             | Instruction::LeaveScope
             | Instruction::CloneScope

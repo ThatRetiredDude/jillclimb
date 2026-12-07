@@ -8,11 +8,12 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
     BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, ConstantId,
-    Cursor, Declaration, Function, FunctionId, FunctionKind, Instruction, Layout, Limbs,
-    MethodKind, Register, Sections, Target, Text, UnaryOp,
+    Cursor, Declaration, Function, FunctionId, FunctionKind, ImportPhase, Instruction, Layout,
+    Limbs, MethodKind, Register, Sections, Target, Text, UnaryOp,
 };
 use jillclimb_bytecode::{Forward, Goal, ModuleEntry, ModuleEntryId, Program};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_records::{Encoding, INSTRUCTION_BYTES};
 
 struct Storage;
 
@@ -1869,33 +1870,69 @@ fn import_call_registers() {
     let src = Register(0);
     let start = Instruction::StartList { list: Cursor(0) };
     let ret = Instruction::Return { src };
-    let import = |dst, specifier, options| Instruction::ImportCall {
-        dst,
-        specifier,
-        options,
-    };
     for goal in [Goal::Script, Goal::Module, Goal::Eval] {
         let options = CompileOptions {
             goal,
             strict: false,
         };
-        let valid = import(src, Register(1), Register(2));
-        let code = [start, valid, ret];
-        let program = verify_regions(options, &code, &code).unwrap();
-        for pc in [Target(1), Target(4)] {
-            assert_eq!(program.instruction(pc), Some(valid));
-        }
-        for invalid in [Register(3), Register(4), Register(u32::MAX)] {
-            for op in [
-                import(invalid, src, src),
-                import(src, invalid, src),
-                import(src, src, invalid),
-            ] {
-                let code = [start, ret, op, ret];
-                assert!(verify_regions(options, &code, &[]).is_err());
-                assert!(verify_regions(options, &[ret], &code).is_err());
+        for phase in [
+            ImportPhase::Evaluation,
+            ImportPhase::Source,
+            ImportPhase::Deferred,
+        ] {
+            let import = |dst, specifier, options| Instruction::ImportCall {
+                dst,
+                specifier,
+                options,
+                phase,
+            };
+            let mut valid = import(src, Register(1), Register(2));
+            if phase == ImportPhase::Source {
+                assert!(verify_regions(options, &[start, valid, ret], &[]).is_err());
+                valid = import(src, Register(1), src);
+            }
+            let code = [start, valid, ret];
+            let program = verify_regions(options, &code, &code).unwrap();
+            for pc in [Target(1), Target(4)] {
+                assert_eq!(program.instruction(pc), Some(valid));
+            }
+            for invalid in [Register(3), Register(4), Register(u32::MAX)] {
+                for op in [
+                    import(invalid, src, src),
+                    import(src, invalid, src),
+                    import(src, src, invalid),
+                ] {
+                    let code = [start, ret, op, ret];
+                    assert!(verify_regions(options, &code, &[]).is_err());
+                    assert!(verify_regions(options, &[ret], &code).is_err());
+                }
             }
         }
+    }
+}
+
+/// Unknown selectors never default to ordinary imports.
+#[test]
+fn packed_import_phase() {
+    let mut bytes = [0; INSTRUCTION_BYTES];
+    for (tag, phase) in [
+        (0, ImportPhase::Evaluation),
+        (1, ImportPhase::Source),
+        (2, ImportPhase::Deferred),
+    ] {
+        let op = Instruction::ImportCall {
+            dst: Register(1),
+            specifier: Register(2),
+            options: Register(1),
+            phase,
+        };
+        op.encode(&mut bytes).unwrap();
+        assert_eq!(bytes[1], tag);
+        assert_eq!(Instruction::decode(&bytes), Some(op));
+    }
+    for invalid in 3..=u8::MAX {
+        bytes[1] = invalid;
+        assert_eq!(Instruction::decode(&bytes), None);
     }
 }
 

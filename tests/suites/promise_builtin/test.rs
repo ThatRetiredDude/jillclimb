@@ -10,8 +10,10 @@ use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, PromiseMethod};
-use jillclimb_jobs::{Callback, Function, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
-use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
+use jillclimb_jobs::{
+    Callback, Function, Import, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement,
+};
+use jillclimb_policy::{Budget, Capability, Fault, Host, Policy, Resource};
 use jillclimb_promise_builtin::{Arguments, Resume, Step, call, invoke, next_job, resume};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, RealmId, Value};
@@ -978,4 +980,54 @@ fn invalid_dispatch_does_not_consume_the_resolver() {
     i.heap.set_kind(p, original).unwrap();
     undefined(dispatch(&mut i, input).unwrap());
     assert_eq!(i.result(p), Some(Settlement::Fulfilled(Value::Null)));
+}
+
+/// Without an explicit loader the head stays available. A loaded
+/// namespace and a thrown value take the normal intrinsic settlement path.
+#[test]
+fn import_jobs_require_a_loader_and_issue_once() {
+    let mut i = Instance::new();
+    let ns = ready(i.heap.create_namespace(&Local, &mut i.budget, 0)).unwrap();
+    let specifier = i.heap.intern(&Local, &mut i.budget, &[0xd800]).unwrap();
+    for result in [Ok(ns), Err(Value::Object(ns))] {
+        ready(i.heap.reserve(&Local, &mut i.budget, 1, 0)).unwrap();
+        let proto = i.heap.intrinsic(Intrinsic::PromisePrototype).unwrap();
+        let id = i
+            .heap
+            .create_object(&Local, &mut i.budget, ObjectKind::Ordinary, Some(proto))
+            .unwrap();
+        let (mut p, _) = Promise::new(id);
+        let load = Import {
+            promise: id,
+            referrer: 1,
+            specifier,
+        };
+        ready(i.jobs.reserve(&Local, &mut i.budget)).unwrap();
+        i.jobs.import(&Local, &mut i.budget, &mut p, load).unwrap();
+        i.heap.set_kind(id, ObjectKind::Promise(p)).unwrap();
+        assert!(matches!(
+            ready(next_job(&Local, &mut i.budget, &mut i.heap, &mut i.jobs)),
+            Err(Fault::MissingCapability(Capability::ModuleLoader))
+        ));
+        assert_eq!(
+            i.jobs.pop(&Local, &mut i.budget).unwrap(),
+            Some(Job::Import(load))
+        );
+        i.jobs
+            .imported(&Local, &mut i.budget, &mut p, result)
+            .unwrap();
+        i.heap.set_kind(id, ObjectKind::Promise(p)).unwrap();
+        let Some(Step::Call { callee, args, .. }) = i.next() else {
+            panic!("no settlement call")
+        };
+        assert_eq!(args.as_ref(), &[Value::Object(ns)]);
+        undefined(i.invoke(callee, args.as_ref()));
+        undefined(i.invoke(callee, &[Value::Null]));
+        let expected = match result {
+            Ok(id) => Settlement::Fulfilled(Value::Object(id)),
+            Err(reason) => Settlement::Rejected(reason),
+        };
+        assert_eq!(i.result(id), Some(expected));
+        assert!(i.next().is_none());
+    }
 }

@@ -84,7 +84,8 @@ impl Scope {
     {
         let mut entered = self != Self::Block;
         let mut functions = false;
-        let mut body_lexicals = false;
+        let mut script_name = None;
+        let mut first_lexical = None;
         let mut resources = None;
         let mut iter = items;
         while let Some((id, statement)) = iter.next(pass)? {
@@ -106,6 +107,9 @@ impl Scope {
                     if statement.legacy != Legacy::RepeatedFunction {
                         let name = declared_name(pass, statement)?;
                         let kind = if self == Self::Script {
+                            // Keep script declarations and their name constants
+                            // consecutive for the closure stores below.
+                            script_name.get_or_insert(name);
                             Declaration::GlobalFunction
                         } else {
                             self.var_kind()
@@ -113,8 +117,8 @@ impl Scope {
                         pass.emit(Instruction::Declare { name, kind })?;
                     }
                     functions = true;
-                } else if matches!(self, Self::Function { .. }) {
-                    body_lexicals = true;
+                } else if matches!(self, Self::Function { .. }) || script_name.is_some() {
+                    first_lexical.get_or_insert(id);
                 } else {
                     declare(pass, statement)?;
                 }
@@ -124,12 +128,17 @@ impl Scope {
             let first = items.item.ok_or(Fault::InvalidState)?;
             var_declarations(pass, first, |pass, item| self.variable(pass, item))?;
         }
-        if body_lexicals {
-            // Sloppy eval must distinguish lexical declarations from vars.
-            // Hoisted functions close over this inner lexical environment.
-            pass.emit(Instruction::EnterScope)?;
-            pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
-            let mut iter = items;
+        if let Some(first) = first_lexical {
+            if matches!(self, Self::Function { .. }) {
+                // Sloppy eval must distinguish lexical declarations from vars.
+                // Hoisted functions close over this inner environment.
+                pass.emit(Instruction::EnterScope)?;
+                pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
+            }
+            let mut iter = Items {
+                item: Some(first),
+                ..items
+            };
             while let Some((_, statement)) = iter.next(pass)? {
                 if lexical(statement.kind) {
                     declare(pass, statement)?;
@@ -137,7 +146,7 @@ impl Scope {
             }
         }
         if functions {
-            self.functions(pass, dst, items)?;
+            self.functions(pass, dst, items, script_name)?;
         }
         Ok(resources)
     }
@@ -186,6 +195,7 @@ impl Scope {
         pass: &mut Pass<'_, H, F>,
         dst: Register,
         mut items: Items,
+        mut script_name: Option<ConstantId>,
     ) -> Result<(), Fault<H::Error>>
     where
         H: CodeHost,
@@ -194,9 +204,16 @@ impl Scope {
         let src = pass.after(dst)?;
         while let Some((_, statement)) = items.next(pass)? {
             if hoisted_function(statement) {
-                let name = declared_name(pass, statement)?;
+                let name = if let Some(name) = script_name {
+                    script_name = Some(ConstantId(name.0.checked_add(1).ok_or(Fault::Overflow)?));
+                    name
+                } else {
+                    declared_name(pass, statement)?
+                };
                 jillclimb_lower_function::declaration(pass, src, statement, name)?;
-                let store = if self == Self::Block && statement.legacy != Legacy::RepeatedFunction {
+                let store = if self == Self::Script {
+                    Instruction::StoreScriptFunction { name, src }
+                } else if self == Self::Block && statement.legacy != Legacy::RepeatedFunction {
                     Instruction::Initialize { name, src }
                 } else {
                     Instruction::StoreName {
