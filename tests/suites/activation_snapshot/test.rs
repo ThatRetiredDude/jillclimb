@@ -833,6 +833,58 @@ fn resolved_symbol_key_survives_restore() {
     );
 }
 
+/// Both assignments retain the same receiver across await. Only += calls
+/// `GetValue` and fixes the property key before another job changes it.
+#[test]
+fn awaiting_writes_share_a_mutable_key() {
+    replay_steps(
+        "const x=Symbol('k'), y=Symbol('k'), original={[x]:2, [y]:3};
+         let log='', base=original;
+         const key={name:x, [Symbol.toPrimitive](hint) {
+             if (hint!=='string') throw 1;
+             log+=this.name===x?'x':'y';
+             return this.name;
+         }};
+         let index=key;
+         async function add(){ return base[index] += await 4 }
+         async function set(){ return base[index] = await 5 }
+         Promise.resolve().then(()=>{
+             log+='m';
+             original[x]=100;
+             key.name=y;
+             base=index=null;
+         });
+         add().then(value=>{ log+='a'+value });
+         set().then(value=>{ log+='s'+value });
+         log==='x' && original[x]===2 && original[y]===3",
+        &[
+            Check::Jobs,
+            Check::Script(
+                "log==='xmya6s5' && original[x]===6 && original[y]===5
+                 && base===null && index===null && key.name===y",
+            ),
+        ],
+    );
+}
+
+/// A rejected await preserves its reason. On fulfillment `PutValue` rejects
+/// a null base before converting the key. Neither path runs a guest hook.
+#[test]
+fn awaiting_write_to_null_skips_key_conversion() {
+    replay_steps(
+        "const reason={}, key={toString(){ log+='k'; throw 1 }};
+         let log='';
+         async function set(value) {
+             try { null[key] = await value }
+             catch(e) { log+=e===reason?'r':e instanceof TypeError?'n':'?' }
+         }
+         set(1);
+         set(Promise.reject(reason));
+         log===''",
+        &[Check::Jobs, Check::Script("log==='nr'")],
+    );
+}
+
 /// A saved index belongs to one invocation and its exact formal parameter.
 /// Equal values do not authorize swapping cells or reattaching a deleted index.
 #[test]
