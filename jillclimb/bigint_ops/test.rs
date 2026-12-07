@@ -446,3 +446,152 @@ fn staged_string_conversion() {
         assert_eq!(budget.used(Resource::MemoryBytes), before);
     }
 }
+
+/// The constant loader must check the actual word count even for zero.
+/// A lying iterator or a refused reservation cannot consume an identity.
+#[test]
+fn rejected_constants_preserve_the_integer_table() {
+    struct Words {
+        declared: usize,
+        actual: std::ops::Range<u32>,
+    }
+
+    impl Iterator for Words {
+        type Item = u32;
+
+        fn next(&mut self) -> Option<u32> {
+            self.actual.next()
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.declared, Some(self.declared))
+        }
+    }
+
+    impl ExactSizeIterator for Words {}
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut store = BigInts::default();
+        let first = finish(store.intern64(&Runtime, &mut budget, 9, false)).unwrap();
+        let memory = budget.used(Resource::MemoryBytes);
+        for (declared, actual, error) in [
+            (0, 1..2, Fault::InvalidState),
+            (2, 1..2, Fault::InvalidState),
+            (1, 1..3, Fault::InvalidState),
+            (usize::MAX, 1..2, Fault::Overflow),
+            (1025, 1..1026, Fault::Host(fmt::Error)),
+        ] {
+            let input = Words { declared, actual };
+            assert_eq!(
+                finish(constant(&Runtime, &mut budget, &mut store, input)),
+                Err(error)
+            );
+            assert_eq!(store.bits64(first).unwrap(), 9);
+            assert!(!store.contains(BigIntId::new(2)));
+            assert_eq!(budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        let second = finish(constant(&Runtime, &mut budget, &mut store, 1u32..3)).unwrap();
+        assert_eq!(second.index(), 2);
+        assert_eq!(store.get(second).unwrap().limbs(), [1, 2]);
+    }
+}
+
+/// A string with an invalid last digit is unordered only if parsing reaches
+/// it. Running out of fuel while scanning must release scratch and stay terminal.
+#[test]
+fn interrupted_comparison_is_not_unordered() {
+    let text = b"18446744073709551616!".map(u16::from);
+    let zero = BigIntId::new(0);
+    let store = BigInts::new();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut full = Budget::new(&policy);
+        let compare_text = |budget: &mut Budget| {
+            finish(compare(
+                &Runtime,
+                budget,
+                &store,
+                zero,
+                Operand::String(&text),
+            ))
+        };
+        assert_eq!(compare_text(&mut full), Ok(None));
+        let required = full.used(Resource::Fuel);
+        for fuel in [0, required - 1, required] {
+            policy.set(Resource::Fuel, policy::Limit::Finite(fuel));
+            let mut budget = Budget::new(&policy);
+            let result = compare_text(&mut budget);
+            if fuel == required {
+                assert_eq!(result, Ok(None));
+            } else {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+                assert_eq!(
+                    budget.check(&Runtime),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                );
+            }
+            assert_eq!(budget.used(Resource::Fuel), fuel);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert!(!store.contains(BigIntId::new(1)));
+        }
+    }
+}
+
+/// A nonzero high word makes the integer truthy. An oversized count
+/// saturates a right shift and rejects an impossible left shift or power.
+#[test]
+fn high_words_control_truthiness_and_shift_bounds() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut store = BigInts::new();
+        let zero = BigIntId::new(0);
+        let high = finish(constant(
+            &Runtime,
+            &mut budget,
+            &mut store,
+            [0, 0, 1].into_iter(),
+        ))
+        .unwrap();
+        let memory = budget.used(Resource::MemoryBytes);
+        for (op, input, expected) in [
+            (UnaryOp::Not, zero, Value::Boolean(true)),
+            (UnaryOp::Not, high, Value::Boolean(false)),
+            (UnaryOp::Void, high, Value::Undefined),
+        ] {
+            assert_eq!(
+                finish(unary(&Runtime, &mut budget, &mut store, op, input)),
+                Ok(BuiltinStep::Return(expected))
+            );
+        }
+        assert_eq!(
+            finish(unary(
+                &Runtime,
+                &mut budget,
+                &mut store,
+                UnaryOp::Typeof,
+                high
+            )),
+            Err(Fault::Unsupported)
+        );
+        for (op, expected) in [
+            (BinaryOp::Less, Err(Fault::Unsupported)),
+            (
+                BinaryOp::RightShift,
+                Ok(BuiltinStep::Return(Value::BigInt(zero))),
+            ),
+            (BinaryOp::LeftShift, Err(Fault::Overflow)),
+            (BinaryOp::Exponentiate, Err(Fault::Overflow)),
+        ] {
+            assert_eq!(
+                finish(binary(&Runtime, &mut budget, &mut store, op, high, high)),
+                expected
+            );
+        }
+        assert_eq!(store.get(high).unwrap().limbs(), [0, 0, 1]);
+        assert!(!store.contains(BigIntId::new(2)));
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+}

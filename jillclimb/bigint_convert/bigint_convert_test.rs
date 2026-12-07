@@ -440,6 +440,12 @@ fn text_failures() {
 /// complete grammar and never mistakes malformed text for overflow.
 #[test]
 fn exact_signed_words() {
+    for text in ["", "\u{feff}\u{a0}\r\n"] {
+        assert_eq!(
+            bigint_convert::parse_i128(&utf16(text), &mut unlimited()),
+            Ok(Some(0))
+        );
+    }
     let mut words = [u32::MAX; 4];
     let mut seed = 0xc3a9_2e7e_fb69_88b4_78af_ccde_9402_221f_u128;
     for i in 0..256 {
@@ -479,6 +485,7 @@ fn exact_signed_words() {
         "170141183460469231731687303715884105728",
         "-170141183460469231731687303715884105729",
         "0x100000000000000000000000000000000",
+        "0x100000000000000000000000000000000abcd",
     ] {
         let input = utf16(text);
         assert_eq!(
@@ -499,4 +506,59 @@ fn exact_signed_words() {
             Err(Error::InvalidSyntax)
         );
     }
+}
+
+/// Arithmetic and conversion failures retain distinct, operand-free
+/// diagnostics. An interrupted operation exposes the original typed cause.
+#[test]
+fn integer_errors_preserve_causes_without_revealing_digits() {
+    let secret = BigInt::new(false, &[901_927]).unwrap();
+    let huge = BigInt::new(false, &[0, 0, 1]).unwrap();
+    let mut messages = std::collections::BTreeSet::new();
+    for (error, expected) in [
+        (
+            secret.copy_into(&mut [], &mut unlimited()).unwrap_err(),
+            Error::Capacity,
+        ),
+        (
+            bigint::Power::new(secret, huge).err().unwrap(),
+            Error::SizeOverflow,
+        ),
+        (
+            bigint::Power::new(secret, secret.negated()).err().unwrap(),
+            Error::NegativeExponent,
+        ),
+        (
+            bigint::Arithmetic::Divide
+                .capacity(secret, BigInt::ZERO)
+                .unwrap_err(),
+            Error::ZeroDivisor,
+        ),
+        (format_capacity(secret, 1).unwrap_err(), Error::InvalidRadix),
+        (
+            parse_u64(&utf16("901927!"), &mut unlimited()).unwrap_err(),
+            Error::InvalidSyntax,
+        ),
+        (number_capacity(901_927.5).unwrap_err(), Error::NonIntegral),
+    ] {
+        assert_eq!(error, expected);
+        assert!(std::error::Error::source(&error).is_none());
+        let diagnostic = error.to_string();
+        assert!(!diagnostic.is_empty());
+        assert!(!diagnostic.contains("901927"));
+        assert!(messages.insert(diagnostic));
+    }
+    let stopped = secret
+        .copy_into(&mut [0], &mut || Err(std::fmt::Error))
+        .unwrap_err();
+    assert_eq!(stopped, Error::Interrupted(std::fmt::Error));
+    let cause = std::error::Error::source(&stopped).unwrap();
+    assert_eq!(
+        cause.downcast_ref::<std::fmt::Error>(),
+        Some(&std::fmt::Error)
+    );
+    let diagnostic = stopped.to_string();
+    assert!(!diagnostic.is_empty());
+    assert!(!diagnostic.contains("901927"));
+    assert!(messages.insert(diagnostic));
 }
