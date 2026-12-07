@@ -5,8 +5,5 @@ additional_suite(
     src = "test.rs",
     count = 4,
     digest = "68d4d7da553167c4711cae13380227e7a00099ecc63135303c471d21cbc1f82c",
-    known_failures = [
-        "tests/test_bigint.js",
-        "tests/test_closure.js",
-    ],
+    known_failures = ["tests/test_closure.js"],
 )

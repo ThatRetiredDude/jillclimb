@@ -19,6 +19,11 @@ The ordered IDs include `tests/` and a final LF per file. Their SHA-256 is
 
 ## What earns a pass
 
+Each realm in this profile receives 20,000,000 units of fuel. The full
+BigInt test builds, reads and deletes a 1,337-entry Map. A finite budget
+above the untrusted default allows those loops to finish without shortening
+them. Other resource quotas retain their defaults.
+
 The unmodified source and reachable fixtures must complete in a fresh realm
 and drain its jobs. The host then repeats the test in a second fresh realm.
 This replay increments a counter on entry to the original assertion helper
