@@ -1,13 +1,17 @@
-//! Duration comparison through the public compiler and running realm.
+//! Duration comparison through the public realm and its Temporal option context.
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::error::Error;
 use std::thread;
 
+use call::{BuiltinStep, CallStep};
 use host::{Local, run};
 use jillclimb::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    Budget, CompileOptions, ErrorKind, ExecutionError, Fault, Host, Limit, Policy, Realm, Resource,
+    StringId, Value, compile,
 };
+use temporal_compare::Context;
 use temporal_test::check;
 
 /// Fixed times compare exactly. Calendar and zoned comparisons use
@@ -148,4 +152,88 @@ fn nested_comparisons() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Temporal option failures keep their typed cause. A private unknown
+/// keyword is a guest error, while an invalid input handle is a fault.
+#[test]
+fn option_error_causes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut cx = Context {
+            host: &Local,
+            budget: &mut Budget::new(&policy),
+            heap: &mut Default::default(),
+            integers: &mut Default::default(),
+        };
+        let unknown = run(cx.name("private option")).unwrap();
+        let guest = cx.overflow(unknown).unwrap_err();
+        assert_eq!(guest.to_string(), "RangeError");
+        assert_eq!(
+            guest.source().unwrap().downcast_ref::<ErrorKind>(),
+            Some(&ErrorKind::Range)
+        );
+        assert!(matches!(
+            guest.finish::<()>(),
+            Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range)))
+        ));
+
+        let invalid = Value::String(StringId::new(u32::MAX));
+        let fault = cx.overflow(invalid).unwrap_err();
+        let cause = fault
+            .source()
+            .unwrap()
+            .downcast_ref::<Fault<<Local as Host>::Error>>()
+            .unwrap();
+        assert!(matches!(cause, Fault::InvalidState));
+        assert_eq!(fault.to_string(), cause.to_string());
+        assert!(matches!(fault.finish::<()>(), Err(Fault::InvalidState)));
+
+        let valid = run(cx.name("constrain")).unwrap();
+        assert_eq!(
+            cx.overflow(valid).unwrap(),
+            cx.overflow(Value::Undefined).unwrap()
+        );
+    }
+}
+
+/// Exhaustion while copying or interning a Temporal option leaves no
+/// published string or live host operation, even one unit below the cost.
+#[test]
+fn option_publication_requires_full_fuel() {
+    let units = b"reject".map(u16::from);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for name in [false, true] {
+            let publish = |policy: &Policy, succeeds| {
+                let mut cx = Context {
+                    host: &Local,
+                    budget: &mut Budget::new(policy),
+                    heap: &mut Default::default(),
+                    integers: &mut Default::default(),
+                };
+                let result = if name {
+                    run(cx.name("reject"))
+                } else {
+                    run(cx.text(&units))
+                };
+                assert_eq!(cx.budget.used(Resource::HostOperations), 0);
+                if succeeds {
+                    let Value::String(id) = result.unwrap() else {
+                        panic!("expected string")
+                    };
+                    assert_eq!(cx.heap.string(id).unwrap(), units);
+                } else {
+                    assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+                    assert_eq!(cx.heap.slot_count().unwrap(), 0);
+                }
+                cx.budget.used(Resource::Fuel)
+            };
+            let cost = publish(&policy, true);
+            assert!(cost > 1);
+            let mut limited = policy.clone();
+            for limit in [0, cost - 1, cost] {
+                limited.set(Resource::Fuel, Limit::Finite(limit));
+                publish(&limited, limit == cost);
+            }
+        }
+    }
 }

@@ -26,6 +26,7 @@ host_test(
         ":temporal_compare",
         "//conformance/host",
         "//jillclimb",
+        "//jillclimb/call",
         "//jillclimb/temporal_test",
     ],
 )
