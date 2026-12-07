@@ -18,6 +18,7 @@ _PROFILES = [
     "ryu",
     "fast_float",
     "testfloat",
+    "go_big",
     "cldr",
     "icu4c",
     "icu4x",
