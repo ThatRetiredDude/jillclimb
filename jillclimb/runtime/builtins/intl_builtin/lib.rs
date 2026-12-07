@@ -8,7 +8,7 @@ use core::pin::pin;
 use jillclimb_calendar::Calendar;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text, to_number};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intl_record::{Size, record};
 use jillclimb_intrinsic::{IntlMethod, Intrinsic};
 use jillclimb_length::Length;
@@ -110,19 +110,20 @@ where
                 let ObjectKind::Segments { segmenter, input } = self.heap.kind(segments)? else {
                     return Err(Fault::InvalidState);
                 };
-                if index == self.heap.string(input)?.len() {
-                    ResultObject::Done
+                let advance = if index == self.heap.string(input)?.len() {
+                    None
                 } else {
                     let data = self.find(segmenter, input, index)?;
                     if data.segment.start() != index {
                         return Err(Fault::InvalidState);
                     }
-                    ResultObject::Next {
+                    Some(Advance {
                         iterator: id,
                         segments,
                         data,
-                    }
-                }
+                    })
+                };
+                ResultObject::Iteration(advance)
             }
             IntlMethod::Segmenter
             | IntlMethod::SupportedLocalesOf
@@ -223,12 +224,7 @@ enum ResultObject {
     },
     Iterator(ObjectId),
     Containing(Data),
-    Next {
-        iterator: ObjectId,
-        segments: ObjectId,
-        data: Data,
-    },
-    Done,
+    Iteration(Option<Advance>),
 }
 
 impl ResultObject {
@@ -264,12 +260,12 @@ impl ResultObject {
             }
             | Self::Iterator(_) => size.slots = 1,
             Self::Containing(_) => {}
-            Self::Next { .. } | Self::Done => {
+            Self::Iteration(_) => {
                 size.slots = jillclimb_iterator_result::SLOTS;
                 size.units = jillclimb_iterator_result::UNITS;
             }
         }
-        if let Self::Containing(data) | Self::Next { data, .. } = self {
+        if let Self::Containing(data) | Self::Iteration(Some(Advance { data, .. })) = self {
             size.slots = size.slots.checked_add(1).ok_or(Fault::Overflow)?;
             size.units = size.units.checked_add(data.len()?).ok_or(Fault::Overflow)?;
             size.record(data.fields(Value::Undefined))?;
@@ -287,9 +283,55 @@ impl ResultObject {
         H: HeapHost,
     {
         let mut batch = heap.batch();
-        let value = match self {
+        let value = self.stage(host, budget, &mut batch)?;
+        if let Self::Iteration(Some(advance)) = self {
+            batch.commit_kind(
+                host,
+                budget,
+                advance.iterator,
+                ObjectKind::SegmentIterator {
+                    segments: advance.segments,
+                    index: advance.data.segment.end(),
+                },
+            )?;
+        } else {
+            if let Err(stop) = budget.poll(host) {
+                return Err(stop.fault());
+            }
+            batch.commit();
+        }
+        Ok(BuiltinStep::Return(value))
+    }
+
+    fn stage<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        batch: &mut Batch<'_, H>,
+    ) -> Result<Value, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (kind, prototype) = match *self {
             Self::Values { values, .. } => {
-                jillclimb_intl_record::strings(host, budget, &mut batch, values.names())?
+                return jillclimb_intl_record::strings(host, budget, batch, values.names());
+            }
+            Self::Options(fields) => return record(host, budget, batch, fields),
+            Self::Containing(data) => return data.create(host, budget, batch),
+            Self::Iteration(ref advance) => {
+                let item = if let Some(next) = advance {
+                    next.data.create(host, budget, batch)?
+                } else {
+                    Value::Undefined
+                };
+                return jillclimb_iterator_result::create(
+                    host,
+                    budget,
+                    batch,
+                    item,
+                    advance.is_none(),
+                )
+                .map(Value::Object);
             }
             Self::Segmenter {
                 locale,
@@ -298,77 +340,43 @@ impl ResultObject {
             } => {
                 let locale = batch.intern_str(host, budget, locale.name())?;
                 let granularity = match granularity {
-                    Some(name) => name.intern(host, budget, &mut batch)?,
-                    None => batch.intern_str(host, budget, DEFAULT_GRANULARITY)?,
-                };
-                Value::Object(batch.create_object(
-                    host,
-                    budget,
+                    Some(name) => name.intern(host, budget, batch),
+                    None => batch.intern_str(host, budget, DEFAULT_GRANULARITY),
+                }?;
+                (
                     ObjectKind::Segmenter {
                         locale,
                         granularity,
                     },
-                    Some(prototype),
-                )?)
+                    prototype,
+                )
             }
-            Self::Options(fields) => record(host, budget, &mut batch, fields)?,
             Self::Segments {
                 segmenter, text, ..
             } => {
-                let input = text.intern(host, budget, &mut batch)?;
+                let input = text.intern(host, budget, batch)?;
                 let prototype = batch.intrinsic(Intrinsic::SegmentsPrototype)?;
-                Value::Object(batch.create_object(
-                    host,
-                    budget,
-                    ObjectKind::Segments { segmenter, input },
-                    Some(prototype),
-                )?)
+                (ObjectKind::Segments { segmenter, input }, prototype)
             }
             Self::Iterator(segments) => {
                 let prototype = batch.intrinsic(Intrinsic::SegmentIteratorPrototype)?;
-                Value::Object(batch.create_object(
-                    host,
-                    budget,
+                (
                     ObjectKind::SegmentIterator { segments, index: 0 },
-                    Some(prototype),
-                )?)
+                    prototype,
+                )
             }
-            Self::Containing(data) => data.create(host, budget, &mut batch)?,
-            Self::Next { data, .. } => {
-                let item = data.create(host, budget, &mut batch)?;
-                Value::Object(jillclimb_iterator_result::create(
-                    host, budget, &mut batch, item, false,
-                )?)
-            }
-            Self::Done => Value::Object(jillclimb_iterator_result::create(
-                host,
-                budget,
-                &mut batch,
-                Value::Undefined,
-                true,
-            )?),
         };
-        if let Self::Next {
-            iterator,
-            segments,
-            data,
-        } = self
-        {
-            batch.commit_kind(
-                host,
-                budget,
-                iterator,
-                ObjectKind::SegmentIterator {
-                    segments,
-                    index: data.segment.end(),
-                },
-            )?;
-        } else {
-            budget.check(host)?;
-            batch.commit();
-        }
-        Ok(BuiltinStep::Return(value))
+        batch
+            .create_object(host, budget, kind, Some(prototype))
+            .map(Value::Object)
     }
+}
+
+/// A nonterminal result and the cursor movement committed with it.
+struct Advance {
+    iterator: ObjectId,
+    segments: ObjectId,
+    data: Data,
 }
 
 /// Lexicographic, duplicate-free values from the same data as the formatters.
@@ -403,12 +411,12 @@ impl Data {
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
+        batch: &mut Batch<'_, H>,
     ) -> Result<Value, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        let piece = heap.create_string(host, budget, self.len()?, |strings, units, budget| {
+        let piece = batch.create_string(host, budget, self.len()?, |strings, units, budget| {
             let input = strings.get(self.input).ok_or(Fault::InvalidState)?;
             let source = input
                 .get(self.segment.start()..self.segment.end())
@@ -416,7 +424,7 @@ impl Data {
             jillclimb_heap::copy(host, budget, source, units)?;
             Ok(source.len())
         })?;
-        record(host, budget, heap, self.fields(Value::String(piece)))
+        record(host, budget, batch, self.fields(Value::String(piece)))
     }
 
     fn len<E>(self) -> Result<usize, Fault<E>> {

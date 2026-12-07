@@ -5,7 +5,7 @@
 
 use std::collections::TryReserveError;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering::Relaxed};
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
@@ -22,6 +22,7 @@ const RANGE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
 struct Storage {
     refuse: AtomicBool,
     cancel: AtomicBool,
+    cancel_after: AtomicUsize,
 }
 
 impl Host for Storage {
@@ -29,6 +30,10 @@ impl Host for Storage {
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
+            || self
+                .cancel_after
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                == Ok(1)
     }
 }
 
@@ -558,14 +563,34 @@ fn check_iterator_limits(input: &str, next_index: usize) {
     for mut policy in [Policy::default(), Policy::permissive()] {
         let (mut js, it) = prepare(&policy);
         let start = js.budget.used(Resource::Fuel);
+        let before = js.budget.used(Resource::MemoryBytes);
+        js.host.cancel_after.store(usize::MAX, Relaxed);
         let first = js.invoke(IntlMethod::Next, it, &[]);
+        let polls = usize::MAX - js.host.cancel_after.swap(0, Relaxed);
+        let after = js.budget.used(Resource::MemoryBytes);
         let end = js.budget.used(Resource::Fuel);
+        assert!(polls > 0);
         assert_eq!(js.get(first, "done"), Value::Boolean(input.is_empty()));
         assert!(end > start);
         assert!(matches!(
             js.heap.kind(id(it)).unwrap(),
             ObjectKind::SegmentIterator { index, .. } if index == next_index
         ));
+        for poll in 1..=polls {
+            let (mut js, it) = prepare(&policy);
+            let slots = js.heap.slot_count().unwrap();
+            let cursor = js.heap.kind(id(it)).unwrap();
+            js.host.cancel_after.store(poll, Relaxed);
+            let step = js.method(IntlMethod::Next, it, &[]);
+            assert!(matches!(step, Err(Fault::Cancelled)));
+            assert!(matches!(js.budget.check(&js.host), Err(Fault::Cancelled)));
+            assert_eq!(js.heap.slot_count().unwrap(), slots);
+            assert_eq!(js.heap.kind(id(it)).unwrap(), cursor);
+            assert_eq!(js.budget.used(Resource::HostOperations), 0);
+            let bytes = js.budget.used(Resource::MemoryBytes);
+            assert!(bytes == before || bytes == after);
+            assert!((start..=end).contains(&js.budget.used(Resource::Fuel)));
+        }
         for limit in start..=end {
             policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(limit));
             let (mut js, it) = prepare(&policy);
@@ -593,8 +618,8 @@ fn check_iterator_limits(input: &str, next_index: usize) {
     }
 }
 
-/// Exhaustion in a boundary scan or even a final, empty iterator result
-/// cannot advance the cursor or publish a partly populated record.
+/// Exhaustion or cancellation, including the last publication poll of
+/// an empty iterator, cannot advance the cursor or expose a partial record.
 #[test]
 fn limited_result() {
     check_iterator_limits("ab", 1);
