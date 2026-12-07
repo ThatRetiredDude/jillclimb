@@ -5,14 +5,17 @@
 use std::error::Error;
 use std::thread;
 
-use jillclimb_call::{BuiltinStep, CallStep};
+use jillclimb_call::{BuiltinStep, Call, CallStep, WorkStep};
+use jillclimb_heap::ObjectKind;
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Budget, CompileOptions, ErrorKind, ExecutionError, Fault, Host, Limit, Policy, Realm, Resource,
-    StringId, Value, compile,
+    Budget, CompileOptions, ErrorKind, ExecutionError, Fault, Host, Limit, ObjectId, Policy, Realm,
+    Resource, StringId, Value, compile,
 };
-use jillclimb_temporal_compare::Context;
+use jillclimb_property::{Descriptor, Kind};
+use jillclimb_temporal_compare::{Context, begin, resume};
 use jillclimb_temporal_test::check;
+use jillclimb_value::PropertyKey;
 
 /// Fixed times compare exactly. Calendar and zoned comparisons use
 /// the relative date, including its leap day and clock transitions.
@@ -236,4 +239,158 @@ fn option_publication_requires_full_fuel() {
             }
         }
     }
+}
+
+/// Both durations are captured before relativeTo runs. A nested call
+/// can mutate the original inputs without changing either saved value.
+#[test]
+fn nested_relative_getter() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        check(
+            &realm,
+            r"
+            const cmp = Temporal.Duration.compare;
+            const a = { seconds: 1 }, b = { nanoseconds: 999999999 }, stop = {};
+            let trace = '', fail = false;
+            const opts = {get relativeTo() {
+                trace += 'r';
+                a.seconds = 0;
+                b.nanoseconds = 1000000001;
+                if (cmp(a,b) !== -1) throw 17;
+                trace += 'c';
+                if (fail) throw stop;
+            }};
+            const outer = cmp(a,b,opts);
+            fail = true;
+            let caught, invalid;
+            try { cmp(a,b,opts); } catch(e) { caught = e; }
+            try { cmp(null,b,opts); } catch(e) { invalid = e instanceof TypeError; }
+            outer === 1 && trace === 'rcrc' && invalid && caught === stop && cmp(a,b) === -1
+            ",
+        );
+    }
+}
+
+/// Check the register extent before writing either operand. Revalidate
+/// both operands after a getter yields and preserve guest throws.
+#[test]
+fn saved_operands() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut cx = Context {
+            host: &Local,
+            budget: &mut Budget::new(&policy),
+            heap: &mut Default::default(),
+            integers: &mut Default::default(),
+        };
+        let (args, getter) = comparison_inputs(&mut cx);
+        let call = Call {
+            receiver: Value::Undefined,
+            new_target: None,
+            args: &args,
+        };
+        check_window(&mut cx, call, getter);
+    }
+}
+
+/// Stop at the accessor call. The getter has no bound host capability.
+fn comparison_inputs(cx: &mut Context<'_, Local>) -> ([Value; 3], ObjectId) {
+    let a = run(cx.name("PT1S")).unwrap();
+    let b = run(cx.name("PT0.999999999S")).unwrap();
+    let key = PropertyKey::from_value(run(cx.name("relativeTo")).unwrap()).unwrap();
+    run(cx.heap.reserve(cx.host, cx.budget, 4, 0)).unwrap();
+    let options = cx
+        .heap
+        .create_object(cx.host, cx.budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let getter = cx
+        .heap
+        .create_object(cx.host, cx.budget, ObjectKind::HostFunction(None), None)
+        .unwrap();
+    let property = Descriptor {
+        kind: Kind::Accessor {
+            get: Some(getter),
+            set: None,
+        },
+        ..Descriptor::data(Value::Undefined)
+    };
+    assert!(
+        cx.heap
+            .define(cx.host, cx.budget, options, key, property.into())
+            .unwrap()
+    );
+    ([a, b, Value::Object(options)], getter)
+}
+
+fn check_window(cx: &mut Context<'_, Local>, call: Call<'_>, getter: ObjectId) {
+    let constructor = Call {
+        new_target: Some(getter),
+        ..call
+    };
+    assert!(matches!(
+        begin(constructor),
+        WorkStep::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
+    ));
+    let before = cx.heap.slot_count().unwrap();
+    let mut advance =
+        |window: &mut [Value], next, reply| run(resume(cx, call, window, next, reply));
+    let WorkStep::Prepare {
+        slots,
+        resume: start,
+    } = begin(call)
+    else {
+        panic!("missing window")
+    };
+    let ready = Ok(Value::Undefined);
+    let mut registers = vec![Value::Null; slots + 1];
+    for len in [0, slots / 2, slots - 1, slots + 1] {
+        assert!(matches!(
+            advance(&mut registers[..len], start, ready),
+            Err(Fault::InvalidState)
+        ));
+    }
+    let (window, guard) = registers.split_at_mut(slots);
+    for reply in [Ok(call.arg(0)), Err(Value::Undefined)] {
+        assert!(matches!(
+            advance(window, start, reply),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert!(window.iter().all(|v| *v == Value::Null));
+    let CallStep::Call {
+        callee,
+        receiver,
+        args,
+        resume: next,
+    } = advance(window, start, ready).unwrap()
+    else {
+        panic!("expected relativeTo getter")
+    };
+    assert_eq!(callee, getter);
+    assert_eq!(receiver, call.arg(2));
+    assert!(args.as_ref().is_empty());
+    let expected = window.to_vec();
+    assert_eq!(expected.len(), 20);
+    for (i, original) in expected.iter().enumerate() {
+        for changed in [receiver, Value::Number(0.5), Value::Number(f64::NAN)] {
+            window[i] = changed;
+            assert!(matches!(
+                advance(window, next, ready),
+                Err(Fault::InvalidState)
+            ));
+            assert!(window[i].same_value(changed));
+        }
+        window[i] = *original;
+    }
+    let thrown = advance(window, next, Err(receiver)).unwrap();
+    assert!(matches!(thrown, CallStep::Complete(BuiltinStep::Throw(value)) if value == receiver));
+    let valid = advance(window, next, ready).unwrap();
+    assert!(matches!(
+        valid,
+        CallStep::Complete(BuiltinStep::Return(Value::Number(1.0)))
+    ));
+    assert_eq!(window, expected);
+    assert_eq!(guard, [Value::Null]);
+    assert_eq!(cx.heap.slot_count().unwrap(), before);
+    assert_eq!(cx.budget.used(Resource::HostOperations), 0);
 }
