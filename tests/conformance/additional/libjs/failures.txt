@@ -36,29 +36,17 @@ builtins/Iterator/Iterator.zipKeyed.js::errors::@@iterator returns a non-Object
 builtins/Proxy/Proxy.handler-apply.js::[[Call]] invariants::target must have a [[Call]] slot
 builtins/Proxy/Proxy.handler-construct.js::[[Construct]] invariants::target must have a [[Construct]] slot
 builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap can't return false
-builtins/Proxy/Proxy.handler-deleteProperty.js::[[Delete]] invariants::cannot report a non-configurable own property as deleted
-builtins/Proxy/Proxy.handler-get.js::[[Get]] invariants::returned value must match the target property value if the property is non-configurable and non-writable
-builtins/Proxy/Proxy.handler-get.js::[[Get]] invariants::returned value must be undefined if the property is a non-configurable accessor with no getter
 builtins/Proxy/Proxy.handler-get.js::__$$TOP_LEVEL$$__::Proxy handler that has the Proxy itself as its prototype
-builtins/Proxy/Proxy.handler-getPrototypeOf.js::[[GetPrototypeOf]] invariants::must return an object or null
-builtins/Proxy/Proxy.handler-getPrototypeOf.js::[[GetPrototypeOf]] invariants::different return object for non-extensible target
-builtins/Proxy/Proxy.handler-has.js::[[Has]] invariants::cannot return false if the property exists and is non-configurable
-builtins/Proxy/Proxy.handler-has.js::[[Has]] invariants::cannot return false if the property exists and the target is non-extensible
 builtins/Proxy/Proxy.handler-has.js::__$$TOP_LEVEL$$__::Proxy handler that has the Proxy itself as its prototype
 builtins/Proxy/Proxy.handler-has.js::__$$TOP_LEVEL$$__::Proxy that has the Proxy itself as its prototype
-builtins/Proxy/Proxy.handler-isExtensible.js::[[Call]] invariants::return value must match the target's extensibility
 builtins/Proxy/Proxy.handler-ownKeys.js::[[OwnPropertyKeys]] invariants::result list of a huge length fails on its first element
 builtins/Proxy/Proxy.handler-ownKeys.js::[[OwnPropertyKeys]] invariants::cannot report new property of non-extensible object
 builtins/Proxy/Proxy.handler-ownKeys.js::[[OwnPropertyKeys]] invariants::cannot skip property of non-extensible object
 builtins/Proxy/Proxy.handler-ownKeys.js::[[OwnPropertyKeys]] invariants::cannot skip non-configurable property
 builtins/Proxy/Proxy.handler-preventExtensions.js::[[PreventExtensions]] invariants::cannot return false
-builtins/Proxy/Proxy.handler-preventExtensions.js::[[PreventExtensions]] invariants::cannot return true if the target is extensible
-builtins/Proxy/Proxy.handler-set.js::[[Set]] invariants::cannot return true for a non-configurable, non-writable property
-builtins/Proxy/Proxy.handler-set.js::[[Set]] invariants::cannot return true for a non-configurable accessor property with no setter
 builtins/Proxy/Proxy.handler-set.js::__$$TOP_LEVEL$$__::Proxy handler that has the Proxy itself as its prototype
 builtins/Proxy/Proxy.handler-set.js::__$$TOP_LEVEL$$__::Proxy that has the Proxy itself as its prototype
 builtins/Proxy/Proxy.handler-setPrototypeOf.js::[[SetPrototypeOf]] invariants::cannot return false
-builtins/Proxy/Proxy.handler-setPrototypeOf.js::[[SetPrototypeOf]] invariants::the argument must match the target's prototype if the target is non-extensible
 builtins/Proxy/Proxy.js::__$$TOP_LEVEL$$__::constructor argument count
 builtins/Proxy/Proxy.js::__$$TOP_LEVEL$$__::constructor requires objects
 builtins/Proxy/Proxy.js::__$$TOP_LEVEL$$__::constructor must be invoked with 'new'
