@@ -311,18 +311,21 @@ impl<'a> Action<'a> {
             Instruction::DeleteSuper | Instruction::InvalidAssignmentTarget => {
                 Self::Direct(Step::Error(ErrorKind::Reference))
             }
-            Instruction::This { dst } => Self::Heap(HeapAction::This(dst)),
-            Instruction::NewTarget { dst } => Self::Heap(HeapAction::NewTarget(dst)),
+            Instruction::This { dst } => Self::Heap(HeapAction::Direct(Synchronous::This(dst))),
+            Instruction::NewTarget { dst } => {
+                Self::Heap(HeapAction::Direct(Synchronous::NewTarget(dst)))
+            }
             Instruction::IteratorKey { .. }
             | Instruction::AsyncIteratorKey { .. }
             | Instruction::AsyncFromSync { .. }
             | Instruction::DisposeKey { .. }
             | Instruction::DisposeResult { .. }
             | Instruction::SuppressedError { .. } => return Self::protocol(instruction, slots),
-            Instruction::SetPrototype { object, value } => Self::Heap(HeapAction::SetPrototype(
-                read(slots, object)?,
-                read(slots, value)?,
-            )),
+            Instruction::SetPrototype { object, value } => {
+                let object = read(slots, object)?;
+                let value = read(slots, value)?;
+                Self::Heap(HeapAction::Direct(Synchronous::SetPrototype(object, value)))
+            }
             // Flow::call checks the original instruction and intrinsic for direct eval.
             Instruction::Call { dst, callee, count }
             | Instruction::CallEval {
@@ -459,16 +462,16 @@ impl<'a> Action<'a> {
             };
             HeapAction::Iteration(dst, Operation::DisposeResult(result))
         } else if let Instruction::IteratorKey { dst } = instruction {
-            HeapAction::Symbol(dst, WellKnownSymbol::Iterator)
+            HeapAction::Direct(Synchronous::Symbol(dst, WellKnownSymbol::Iterator))
         } else if let Instruction::AsyncIteratorKey { dst } = instruction {
-            HeapAction::Symbol(dst, WellKnownSymbol::AsyncIterator)
+            HeapAction::Direct(Synchronous::Symbol(dst, WellKnownSymbol::AsyncIterator))
         } else if let Instruction::DisposeKey { dst, asynchronous } = instruction {
             let key = if asynchronous {
                 WellKnownSymbol::AsyncDispose
             } else {
                 WellKnownSymbol::Dispose
             };
-            HeapAction::Symbol(dst, key)
+            HeapAction::Direct(Synchronous::Symbol(dst, key))
         } else {
             return Err(Fault::InvalidState);
         };
@@ -722,17 +725,14 @@ pub enum HeapAction<'a> {
     Property(Property),
     Expression(Register, Expression),
     Literal(Register, Literal),
-    This(Register),
+    Direct(Synchronous),
     Super(Super, &'a [Value]),
-    NewTarget(Register),
     Function(FunctionAction),
     Heritage(Register, ObjectId),
     Copy(Value, Value, &'a [Value]),
     ForInNext(Register, Value),
     Iteration(Register, Operation),
     List(Register, Option<(ArgumentList, Value)>),
-    Symbol(Register, WellKnownSymbol),
-    SetPrototype(Value, Value),
 }
 
 /// Current code and the retained programs of callable guest objects.
@@ -824,36 +824,10 @@ impl HeapAction<'_> {
                     pin!(literal.value(host, budget, heap, integers, program, context)).await?;
                 Step::Write(dst, value)
             }
-            Self::This(dst) | Self::NewTarget(dst) => {
-                let binding = bindings.env.this(host, budget, bindings.scope)?;
-                if matches!(self, Self::NewTarget(_)) {
-                    let Some(binding) = binding else {
-                        return Err(Fault::InvalidState);
-                    };
-                    let value = if let Some(id) = binding.new_target {
-                        Value::Object(id)
-                    } else {
-                        Value::Undefined
-                    };
-                    Step::Write(dst, value)
-                } else if let Some(binding) = binding {
-                    if let Some(receiver) = binding.receiver() {
-                        Step::Write(dst, receiver)
-                    } else {
-                        Step::Error(ErrorKind::Reference)
-                    }
-                } else {
-                    Step::Write(dst, Value::Object(heap.intrinsic(Intrinsic::Global)?))
-                }
-            }
             Self::Function(op) => {
-                // Match the wide step directly to avoid a second copy
-                // of the complete instruction result on the poll stack.
-                match pin!(op.run(bindings, program, context, args, programs)).await {
-                    Ok(step) => step,
-                    Err(fault) => return Err(fault),
-                }
+                return finish(pin!(op.run(bindings, program, context, args, programs)).await);
             }
+            Self::Direct(op) => return finish(op.run(&mut bindings)),
             Self::Copy(target, source, excluded) => {
                 return pin!(copy(host, budget, heap, target, source, excluded)).await;
             }
@@ -872,25 +846,70 @@ impl HeapAction<'_> {
                 let list = heap.extend_list(host, budget, item)?;
                 Step::Write(dst, list.token())
             }
-            Self::Symbol(dst, key) => Step::Write(dst, Value::Symbol(heap.well_known(key)?)),
+        };
+        Ok(direct.into())
+    }
+}
+
+/// Operations that need a realm but cannot suspend or call guest code.
+pub enum Synchronous {
+    This(Register),
+    NewTarget(Register),
+    Symbol(Register, WellKnownSymbol),
+    SetPrototype(Value, Value),
+}
+
+impl Synchronous {
+    fn run<H>(self, bindings: &mut Bindings<'_, H>) -> Result<Step<Infallible>, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentHost,
+    {
+        let step = match self {
+            Self::Symbol(dst, key) => {
+                Step::Write(dst, Value::Symbol(bindings.heap.well_known(key)?))
+            }
             Self::SetPrototype(object, value) => {
                 let Value::Object(id) = object else {
                     return Err(Fault::InvalidState);
                 };
-                if matches!(value, Value::Null | Value::Object(_)) {
-                    let prototype = if let Value::Object(id) = value {
-                        Some(id)
-                    } else {
-                        None
-                    };
-                    if !heap.set_prototype(host, budget, id, prototype)? {
-                        return Err(Fault::InvalidState);
-                    }
+                let parent = if let Value::Object(parent) = value {
+                    Some(parent)
+                } else if matches!(value, Value::Null) {
+                    None
+                } else {
+                    return Ok(Step::Next);
+                };
+                if !bindings
+                    .heap
+                    .set_prototype(bindings.host, bindings.budget, id, parent)?
+                {
+                    return Err(Fault::InvalidState);
                 }
                 Step::Next
             }
+            Self::This(dst) | Self::NewTarget(dst) => {
+                let binding = bindings
+                    .env
+                    .this(bindings.host, bindings.budget, bindings.scope)?;
+                let value = if matches!(self, Self::NewTarget(_)) {
+                    let binding = binding.ok_or(Fault::InvalidState)?;
+                    if let Some(target) = binding.new_target {
+                        Value::Object(target)
+                    } else {
+                        Value::Undefined
+                    }
+                } else if let Some(binding) = binding {
+                    let Some(receiver) = binding.receiver() else {
+                        return Ok(Step::Error(ErrorKind::Reference));
+                    };
+                    receiver
+                } else {
+                    Value::Object(bindings.heap.intrinsic(Intrinsic::Global)?)
+                };
+                Step::Write(dst, value)
+            }
         };
-        Ok(direct.into())
+        Ok(step)
     }
 }
 
@@ -1014,6 +1033,14 @@ enum ListUse {
         callee: Register,
         kind: CallKind,
     },
+}
+
+/// Widen a completed operation outside the async poll frame.
+fn finish<E>(result: Result<Step<Infallible>, Fault<E>>) -> Result<Step, Fault<E>> {
+    match result {
+        Ok(step) => Ok(step.into()),
+        Err(fault) => Err(fault),
+    }
 }
 
 fn property_key<E>(value: Value) -> Result<PropertyKey, Fault<E>> {

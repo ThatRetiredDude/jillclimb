@@ -389,6 +389,44 @@ fn nested_spread_across_construction() {
     );
 }
 
+/// Object initializers resume with the supplied prototype. Old iterables
+/// retain their intrinsic key and arrows retain the original caller's bindings.
+#[test]
+fn parked_prototype_and_lexical_bindings() {
+    replay(
+        "const receiver = {}, proto = { marker: 7 };
+         function Maker() {
+             const current = () => this, target = () => new.target;
+             return (function* () {
+                 const values = {
+                     *[Symbol.iterator]() { yield current(); yield target(); }
+                 };
+                 return { __proto__: yield current(), pair: [...values] };
+             })();
+         }
+         const plain = Maker.call(receiver), child = new Maker(), other = new Maker();
+         const p = plain.next(), c = child.next(), o = other.next();
+         const old = Maker.prototype;
+         Maker.prototype = {};
+         globalThis.Symbol = undefined;
+         !p.done && p.value === receiver && !c.done && !o.done &&
+         c.value !== o.value && Object.getPrototypeOf(c.value) === old",
+        &[
+            "const first = child.next(proto);
+             first.done && first.value.marker === 7 &&
+             Object.getPrototypeOf(first.value) === proto &&
+             first.value.pair[0] === c.value && first.value.pair[1] === Maker",
+            "const second = plain.next(null);
+             second.done && Object.getPrototypeOf(second.value) === null &&
+             second.value.pair[0] === receiver && second.value.pair[1] === undefined",
+            "const last = other.next(8);
+             last.done && Object.getPrototypeOf(last.value) === Object.prototype &&
+             !Object.hasOwn(last.value, '__proto__') &&
+             last.value.pair[0] === o.value && last.value.pair[1] === Maker",
+        ],
+    );
+}
+
 /// A parked delegation and the guest share collection cursors. Captured
 /// next, late return and edits after a clear survive both snapshot codecs.
 #[test]
