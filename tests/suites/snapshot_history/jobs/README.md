@@ -25,7 +25,12 @@ bazel test --nocache_test_results //tests/suites/snapshot_history/jobs:all
 ```
 
 The current tests reject unbound historical streams and interrupt new
-evaluations between jobs. For each bound image they count codec reads while
+evaluations between jobs, including the newly attached observer. Each
+restart checks the current schema, alternates codecs and compares the saved
+counters and bytes. With fuel limited to exactly the spent amount, restore
+succeeds and the next queued job stops with a fuel error.
+
+For each bound historical image the tests count codec reads while
 tightening the spent fuel, logical image size and work limits. One work unit
 per upgrade is required before the first section. These checks alone do not
 establish forward migration. The cases contain Promise reactions with

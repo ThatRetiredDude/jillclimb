@@ -7,8 +7,8 @@ use std::pin::pin;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, Budget, Checkpoint, CompileOptions, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotOrigin, SnapshotReader, Value, compile,
+    Atom, Budget, Checkpoint, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm,
+    Resource, SnapshotError, SnapshotOrigin, SnapshotReader, Value, compile,
 };
 use jillclimb_snapshot_examples::Output;
 use jillclimb_snapshot_history::{Encoding, Fixture};
@@ -53,9 +53,37 @@ impl Case {
         realm
     }
 
+    /// Compare an uninterrupted execution with an independently restored one.
+    /// Keep the observer out of the queue until the original reactions drain.
+    fn replay(
+        &self,
+        live: &Realm<'_, Local>,
+        saved: &Realm<'_, Local>,
+        policy: &Policy,
+        mut codec: Encoding,
+    ) -> (Checkpoint, Checkpoint) {
+        let mut resumed = restart(saved, policy, codec);
+        for _ in 0..self.steps {
+            assert!(run(pin!(live.run_next_job())).unwrap(), "{}", self.name);
+            assert!(run(pin!(resumed.run_next_job())).unwrap(), "{}", self.name);
+            codec = alternate(codec);
+            resumed = restart(&resumed, policy, codec);
+        }
+        for realm in [live, &resumed] {
+            assert!(!run(pin!(realm.run_next_job())).unwrap(), "{}", self.name);
+            evaluate(realm, OBSERVE, policy);
+        }
+        resumed = restart(&resumed, policy, alternate(codec));
+        self.observe(live, policy);
+        self.observe(&resumed, policy);
+        let before = live.snapshot(&mut Output::new(codec)).unwrap();
+        let after = resumed.snapshot(&mut Output::new(codec)).unwrap();
+        assert_eq!(before.budget().used(Resource::Jobs), 0);
+        assert_eq!(after.budget().used(Resource::Jobs), 0);
+        (before, after)
+    }
+
     fn observe(&self, realm: &Realm<'_, Local>, policy: &Policy) {
-        assert!(!run(pin!(realm.run_next_job())).unwrap(), "{}", self.name);
-        evaluate(realm, OBSERVE, policy);
         assert!(run(pin!(realm.run_next_job())).unwrap(), "{}", self.name);
         assert!(!run(pin!(realm.run_next_job())).unwrap(), "{}", self.name);
         assert_eq!(
@@ -86,6 +114,13 @@ fn fields<const N: usize>(line: &'static str) -> [&'static str; N] {
     let row = std::array::from_fn(|_| parts.next().unwrap());
     assert!(parts.next().is_none());
     row
+}
+
+fn alternate(codec: Encoding) -> Encoding {
+    match codec {
+        Encoding::Fixed => Encoding::Varint,
+        Encoding::Varint => Encoding::Fixed,
+    }
 }
 
 fn evaluate(realm: &Realm<'_, Local>, source: &str, policy: &Policy) -> Value {
@@ -147,6 +182,11 @@ fn check_admission(fixture: &Fixture<'_>, trusted: &Checkpoint, encoding: Encodi
 fn restart(realm: &Realm<'_, Local>, policy: &Policy, encoding: Encoding) -> Realm<'static, Local> {
     let mut data = Output::new(encoding);
     let cp = realm.snapshot(&mut data).unwrap();
+    assert_eq!(cp.origin(), SnapshotOrigin::CURRENT);
+    assert_eq!(
+        data.input().read().unwrap(),
+        Some(Atom::U32(cp.origin().version().number()))
+    );
     let ready = cp.budget().used(Resource::Jobs);
     if ready > 0 {
         let mut tight = Policy::permissive();
@@ -154,6 +194,17 @@ fn restart(realm: &Realm<'_, Local>, policy: &Policy, encoding: Encoding) -> Rea
         assert!(matches!(
             run(pin!(Realm::restore(&Local, &tight, &cp, &mut data.input()))),
             Err(SnapshotError::Fault(Fault::Exhausted(Resource::Jobs)))
+        ));
+        // Exactly spent fuel admits the snapshot but cannot run a queued job.
+        tight.set(Resource::Jobs, Limit::Unlimited);
+        tight.set(
+            Resource::Fuel,
+            Limit::Finite(cp.budget().used(Resource::Fuel)),
+        );
+        let exhausted = run(pin!(Realm::restore(&Local, &tight, &cp, &mut data.input()))).unwrap();
+        assert!(matches!(
+            run(pin!(exhausted.run_next_job())),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
         ));
     }
     let resumed = run(pin!(Realm::restore(&Local, policy, &cp, &mut data.input()))).unwrap();
@@ -173,23 +224,8 @@ fn current_jobs_survive_each_cut() {
             let live = case.start(&policy);
             let cp = live.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
             assert_eq!(cp.budget().used(Resource::Jobs), case.ready);
-            let mut resumed = restart(&live, &policy, Encoding::Fixed);
-            for step in 0..case.steps {
-                assert!(run(pin!(live.run_next_job())).unwrap());
-                assert!(run(pin!(resumed.run_next_job())).unwrap());
-                let encoding = if step % 2 == 0 {
-                    Encoding::Varint
-                } else {
-                    Encoding::Fixed
-                };
-                resumed = restart(&resumed, &policy, encoding);
-            }
-            case.observe(&live, &policy);
-            case.observe(&resumed, &policy);
-            let before = live.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
-            let after = resumed.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+            let (before, after) = case.replay(&live, &live, &policy, Encoding::Fixed);
             check_usage(before.budget(), after.budget());
-            assert_eq!(after.budget().used(Resource::Jobs), 0);
         }
     }
 }
