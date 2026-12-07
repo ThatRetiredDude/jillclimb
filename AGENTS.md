@@ -324,6 +324,9 @@
   that cannot produce a host error, propagate `Stop` or `Fault<Infallible>`
   and convert with `Stop::fault` or `Fault::widen` at the host boundary.
   This keeps large host error payloads out of inner native stack frames.
+  Apply this to both synchronous lowering passes. Share the public
+  builder's checked record writes. Preserve the caller's error type
+  through storage requests and public limb callbacks.
 - Deny guest string compilation by default. Only the executing host may
   enable it with `Host::allow_string_compilation`. Guest `eval` and function
   constructors share the realm's cumulative source, parsing, compilation,

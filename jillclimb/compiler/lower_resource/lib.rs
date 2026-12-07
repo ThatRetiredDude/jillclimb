@@ -1,6 +1,8 @@
 //! Resource records live in guest registers until lexical scope exit.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{BinaryOp, CodeHost, Condition, Constant, Forward, Instruction, Register};
 use jillclimb_lower_core::{Pass, Pending, Slot, Task};
 use jillclimb_policy::Fault;
@@ -29,7 +31,7 @@ impl Records {
         pass: &mut Pass<'_, H, F>,
         dst: Register,
         declarations: Resources,
-    ) -> Result<Self, Fault<H::Error>>
+    ) -> Result<Self, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -89,7 +91,7 @@ impl Records {
         pass: &mut Pass<'_, H, F>,
         src: Register,
         asynchronous: bool,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -146,7 +148,7 @@ impl Records {
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -232,7 +234,7 @@ impl Record {
         pass: &mut Pass<'_, H, F>,
         next: &mut Register,
         asynchronous: bool,
-    ) -> Result<Self, Fault<H::Error>>
+    ) -> Result<Self, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -270,7 +272,7 @@ where
     H: CodeHost,
     F: Slot<Task>,
 {
-    fn synchronous(&mut self, method: Register) -> Result<(), Fault<H::Error>> {
+    fn synchronous(&mut self, method: Register) -> Result<(), Fault<Infallible>> {
         let absent = self.branch(method, Condition::Nullish)?;
         self.deferred()?;
         let handler = self.call(method)?;
@@ -285,7 +287,7 @@ where
         &mut self,
         method: Register,
         fallback: Register,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<Infallible>> {
         let awaiting = self.awaiting.ok_or(Fault::InvalidState)?;
         let invoke = self.branch(method, Condition::NotNullish)?;
         self.compare(method, Constant::Null)?;
@@ -330,7 +332,7 @@ where
     /// Nullish async resources require a turn before a live synchronous
     /// method or at scope exit, unless an async result has been awaited.
     /// Awaiting a placeholder clears needsAwait without setting hasAwaited.
-    fn deferred(&mut self) -> Result<(), Fault<H::Error>> {
+    fn deferred(&mut self) -> Result<(), Fault<Infallible>> {
         let Some(awaiting) = self.awaiting else {
             return Ok(());
         };
@@ -346,7 +348,7 @@ where
         self.pass.patch(awaited, self.pass.current())
     }
 
-    fn error(&mut self) -> Result<(), Fault<H::Error>> {
+    fn error(&mut self) -> Result<(), Fault<Infallible>> {
         self.compare(self.tag, Constant::Boolean(true))?;
         let first_error = self.branch(self.test, Condition::Falsy)?;
         self.pass.emit(Instruction::SuppressedError {
@@ -362,7 +364,7 @@ where
         self.pass.load(self.tag, Constant::Boolean(true))
     }
 
-    fn compare(&mut self, left: Register, value: Constant) -> Result<(), Fault<H::Error>> {
+    fn compare(&mut self, left: Register, value: Constant) -> Result<(), Fault<Infallible>> {
         self.pass.load(self.test, value)?;
         self.pass.emit(Instruction::Binary {
             dst: self.test,
@@ -373,7 +375,7 @@ where
         Ok(())
     }
 
-    fn call(&mut self, callee: Register) -> Result<Pending, Fault<H::Error>> {
+    fn call(&mut self, callee: Register) -> Result<Pending, Fault<Infallible>> {
         let handler = self.handler()?;
         self.pass.emit(Instruction::Call {
             dst: self.result,
@@ -383,14 +385,14 @@ where
         Ok(handler)
     }
 
-    fn handler(&mut self) -> Result<Pending, Fault<H::Error>> {
+    fn handler(&mut self) -> Result<Pending, Fault<Infallible>> {
         self.pass.forward(Forward::Handler {
             dst: self.result,
             scopes: self.scopes,
         })
     }
 
-    fn branch(&mut self, test: Register, when: Condition) -> Result<Pending, Fault<H::Error>> {
+    fn branch(&mut self, test: Register, when: Condition) -> Result<Pending, Fault<Infallible>> {
         self.pass.forward(Forward::Branch { test, when })
     }
 }
@@ -406,7 +408,7 @@ fn get_method<H, F>(
     dst: Register,
     object: Register,
     asynchronous: bool,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

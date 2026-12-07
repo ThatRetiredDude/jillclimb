@@ -7,6 +7,8 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     BinaryOp, CodeHost, Condition, Constant, Forward, Instruction, Register, Target,
 };
@@ -87,7 +89,7 @@ where
         + Slot<jillclimb_lower_function::Step>
         + Slot<jillclimb_lower_try::Step>,
 {
-    fn start(&mut self, node: Node) -> Result<(), Fault<H::Error>> {
+    fn start(&mut self, node: Node) -> Result<(), Fault<Infallible>> {
         if matches!(node.kind, Kind::Break | Kind::Continue) {
             return self.abrupt(node);
         }
@@ -155,7 +157,7 @@ where
         self.pass.push(arg, Task::Node(first))
     }
 
-    fn resume(&mut self, action: Action) -> Result<(), Fault<H::Error>> {
+    fn resume(&mut self, action: Action) -> Result<(), Fault<Infallible>> {
         match action {
             Action::If(then) => {
                 let test = self.pass.after(self.dst)?;
@@ -299,18 +301,18 @@ where
         body: Id,
         entry: Option<Jump>,
         paths: Loop,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<Infallible>> {
         self.push(Action::Tested { body, entry, paths })?;
         let arg = self.pass.after(self.dst)?;
         self.pass.push(arg, Task::Node(test))
     }
 
-    fn loop_body(&mut self, body: Id, paths: Loop) -> Result<(), Fault<H::Error>> {
+    fn loop_body(&mut self, body: Id, paths: Loop) -> Result<(), Fault<Infallible>> {
         self.push(Action::LoopEnd(paths))?;
         self.pass.push(self.dst, Task::Node(body))
     }
 
-    fn scope(&mut self) -> Result<(), Fault<H::Error>> {
+    fn scope(&mut self) -> Result<(), Fault<Infallible>> {
         self.pass.emit(Instruction::EnterScope)?;
         self.pass
             .push(self.dst, Task::Emit(Instruction::LeaveScope))
@@ -324,7 +326,7 @@ where
         clause: Id,
         fallthrough: Option<Jump>,
         mut paths: Switch,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<Infallible>> {
         let node = self.pass.take(clause)?;
         if node.kind == Kind::Case {
             let test = node.first_child.ok_or(Fault::InvalidState)?;
@@ -352,7 +354,7 @@ where
         miss: Pending,
         fallthrough: Option<Jump>,
         paths: Switch,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<Infallible>> {
         if let Some(from) = fallthrough {
             self.pass.patch(from, self.pass.current())?;
         }
@@ -363,7 +365,7 @@ where
         Ok(())
     }
 
-    fn label(&mut self, node: Node) -> Result<(), Fault<H::Error>> {
+    fn label(&mut self, node: Node) -> Result<(), Fault<Infallible>> {
         let name = node.first_child.ok_or(Fault::InvalidState)?;
         let body = self.pass.take(name)?.next.ok_or(Fault::InvalidState)?;
         let (entry, exit) = self.trampoline()?;
@@ -372,7 +374,7 @@ where
         self.pass.push(self.dst, Task::Node(body))
     }
 
-    fn abrupt(&mut self, node: Node) -> Result<(), Fault<H::Error>> {
+    fn abrupt(&mut self, node: Node) -> Result<(), Fault<Infallible>> {
         let mut label = None;
         if let Some(id) = node.first_child {
             let name = self.pass.take(id)?;
@@ -429,7 +431,7 @@ where
         Err(Fault::InvalidState)
     }
 
-    fn unwind(&mut self, destination: usize, target: Target) -> Result<(), Fault<H::Error>> {
+    fn unwind(&mut self, destination: usize, target: Target) -> Result<(), Fault<Infallible>> {
         self.pass.push(
             self.dst,
             Task::Abrupt(Exit::Jump {
@@ -441,17 +443,17 @@ where
 
     // One forward exit jump serves any number of breaks without a
     // variable-sized list of pending instruction patches.
-    fn trampoline(&mut self) -> Result<(Jump, Jump), Fault<H::Error>> {
+    fn trampoline(&mut self) -> Result<(Jump, Jump), Fault<Infallible>> {
         let entry = self.pass.jump()?;
         let exit = self.pass.jump()?;
         Ok((entry, exit))
     }
 
-    fn push(&mut self, action: Action) -> Result<(), Fault<H::Error>> {
+    fn push(&mut self, action: Action) -> Result<(), Fault<Infallible>> {
         self.pass.push(self.dst, Step(action))
     }
 
-    fn sibling(&self, id: Id) -> Result<Id, Fault<H::Error>> {
+    fn sibling(&self, id: Id) -> Result<Id, Fault<Infallible>> {
         self.pass.node(id)?.next.ok_or(Fault::InvalidState)
     }
 }
@@ -461,7 +463,7 @@ pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>
@@ -477,7 +479,7 @@ pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     step: Step,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>

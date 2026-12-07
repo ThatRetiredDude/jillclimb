@@ -3,6 +3,8 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     CodeHost, Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction,
     Register, Target,
@@ -73,7 +75,7 @@ struct Body {
 }
 
 impl Body {
-    fn defer<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<FunctionId, Fault<H::Error>>
+    fn defer<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<FunctionId, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<Step>,
@@ -84,7 +86,7 @@ impl Body {
         pass.defer(Register(0), Step(Operation::Begin(self)))
     }
 
-    fn begin<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<H::Error>>
+    fn begin<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<Step>,
@@ -191,7 +193,7 @@ impl Body {
         dst: Register,
         entry: Target,
         length: u32,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -260,7 +262,7 @@ impl Parameter {
         id: Id,
         simple: bool,
         strict: bool,
-    ) -> Result<Self, Fault<H::Error>>
+    ) -> Result<Self, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -288,7 +290,7 @@ impl Parameter {
         pass: &mut Pass<'_, H, F>,
         dst: Register,
         index: u32,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -323,7 +325,7 @@ pub fn declaration<H, F>(
     dst: Register,
     node: Node,
     name: ConstantId,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -337,7 +339,7 @@ pub fn method<H, F>(
     pass: &mut Pass<'_, H, F>,
     id: Id,
     name: Option<ConstantId>,
-) -> Result<FunctionId, Fault<H::Error>>
+) -> Result<FunctionId, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -353,7 +355,7 @@ pub fn constructor<H, F>(
     id: Id,
     name: Option<ConstantId>,
     constructor: Constructor,
-) -> Result<FunctionId, Fault<H::Error>>
+) -> Result<FunctionId, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -372,7 +374,7 @@ pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     step: Step,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -408,7 +410,7 @@ pub fn start<H, F>(
     dst: Register,
     node: Node,
     mut name: Name,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -463,7 +465,7 @@ pub fn defer<H, F>(
     pass: &mut Pass<'_, H, F>,
     parameters: Id,
     name: Option<ConstantId>,
-) -> Result<FunctionId, Fault<H::Error>>
+) -> Result<FunctionId, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -481,7 +483,7 @@ fn initialize_arguments<H, F>(
     dst: Register,
     name: ConstantId,
     mapped: bool,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -493,7 +495,10 @@ where
 
 // With no parameter expressions, a top-level function or lexical
 // declaration of arguments replaces the implicit binding (§10.2.11).
-fn body_binds_arguments<H, F>(pass: &mut Pass<'_, H, F>, body: Id) -> Result<bool, Fault<H::Error>>
+fn body_binds_arguments<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    body: Id,
+) -> Result<bool, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -533,7 +538,7 @@ fn uses_arguments<H, F>(
     pass: &mut Pass<'_, H, F>,
     parameters: Node,
     body: Id,
-) -> Result<bool, Fault<H::Error>>
+) -> Result<bool, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

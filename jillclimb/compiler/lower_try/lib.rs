@@ -1,6 +1,8 @@
 //! Protected regions and shared cleanup paths for abrupt completions.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     BinaryOp, CodeHost, Condition, Constant, Declaration, Forward, Instruction, Register, Target,
 };
@@ -51,7 +53,7 @@ pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -92,7 +94,7 @@ pub fn resources<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     declarations: Resources,
-) -> Result<Register, Fault<H::Error>>
+) -> Result<Register, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -116,7 +118,7 @@ pub fn register<H, F>(
     pass: &mut Pass<'_, H, F>,
     src: Register,
     asynchronous: bool,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -130,7 +132,7 @@ pub fn acquire<H, F>(
     pass: &mut Pass<'_, H, F>,
     src: Register,
     asynchronous: bool,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -153,7 +155,7 @@ pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     step: Step,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -234,7 +236,7 @@ pub fn unwind<H, F>(
     pass: &mut Pass<'_, H, F>,
     mut dst: Register,
     exit: Exit,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_pattern::Step>,
@@ -329,7 +331,7 @@ fn route<H, F>(
     tag: Register,
     entry: Option<Jump>,
     previous: Option<Target>,
-) -> Result<Exits, Fault<H::Error>>
+) -> Result<Exits, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -357,7 +359,7 @@ fn jump_unless<H, F>(
     tag: Register,
     path: Constant,
     target: Target,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

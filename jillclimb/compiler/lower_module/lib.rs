@@ -2,6 +2,8 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{CodeHost, ConstantId, Declaration, Instruction, ModuleEntry, Register};
 use jillclimb_lower_core::{Pass, Slot, Task};
 use jillclimb_policy::Fault;
@@ -12,7 +14,7 @@ pub fn declare<H, F>(
     pass: &mut Pass<'_, H, F>,
     node: Node,
     exported: bool,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
@@ -64,7 +66,7 @@ pub fn item<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
@@ -107,7 +109,7 @@ fn hoisted<H, F>(
     pass: &mut Pass<'_, H, F>,
     node: Node,
     default: Option<ConstantId>,
-) -> Result<ConstantId, Fault<H::Error>>
+) -> Result<ConstantId, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
@@ -139,7 +141,7 @@ where
 
 /// Emit the trailing request and its attributes first, followed by the
 /// bindings which refer to it. The declaration itself emits no instructions.
-fn clause<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<(), Fault<H::Error>>
+fn clause<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -220,7 +222,7 @@ where
     Ok(())
 }
 
-fn child_name<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<ConstantId, Fault<H::Error>>
+fn child_name<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<ConstantId, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

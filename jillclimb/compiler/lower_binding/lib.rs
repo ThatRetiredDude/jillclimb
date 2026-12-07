@@ -1,6 +1,8 @@
 //! Declaration instantiation and initialization for blocks and scripts.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{CodeHost, Constant, ConstantId, Declaration, Instruction, Register};
 use jillclimb_lower_core::{Pass, PatternMode, Slot, Task};
 use jillclimb_policy::Fault;
@@ -23,7 +25,7 @@ impl Scope {
         pass: &mut Pass<'_, H, F>,
         dst: Register,
         node: Node,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
@@ -77,7 +79,7 @@ impl Scope {
         pass: &mut Pass<'_, H, F>,
         dst: Register,
         items: Items,
-    ) -> Result<Option<Id>, Fault<H::Error>>
+    ) -> Result<Option<Id>, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
@@ -164,7 +166,7 @@ impl Scope {
         }
     }
 
-    fn variable<H, F>(self, pass: &mut Pass<'_, H, F>, item: Node) -> Result<(), Fault<H::Error>>
+    fn variable<H, F>(self, pass: &mut Pass<'_, H, F>, item: Node) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
@@ -196,7 +198,7 @@ impl Scope {
         dst: Register,
         mut items: Items,
         mut script_name: Option<ConstantId>,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
@@ -240,7 +242,7 @@ impl Items {
     fn next<H, F>(
         &mut self,
         pass: &mut Pass<'_, H, F>,
-    ) -> Result<Option<(Id, Node)>, Fault<H::Error>>
+    ) -> Result<Option<(Id, Node)>, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -275,7 +277,7 @@ pub fn case_block<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     first: Id,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
@@ -302,7 +304,7 @@ pub fn evaluate_function<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -333,7 +335,10 @@ const fn lexical(kind: Kind) -> bool {
 }
 
 /// Class and function initializers consume their binding identifier later.
-fn declared_name<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<ConstantId, Fault<H::Error>>
+fn declared_name<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    node: Node,
+) -> Result<ConstantId, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -346,7 +351,7 @@ where
 }
 
 /// Emit all names of one declaration without evaluating its initializers.
-pub fn declare<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<(), Fault<H::Error>>
+pub fn declare<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -375,7 +380,7 @@ fn bindings<H, F>(
     pass: &mut Pass<'_, H, F>,
     node: Node,
     kind: Declaration,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -397,7 +402,7 @@ pub fn initialize<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     binding: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<jillclimb_lower_try::Step>,
@@ -448,8 +453,8 @@ where
 fn var_declarations<H, F>(
     pass: &mut Pass<'_, H, F>,
     first: Id,
-    mut visit: impl FnMut(&mut Pass<'_, H, F>, Node) -> Result<(), Fault<H::Error>>,
-) -> Result<(), Fault<H::Error>>
+    mut visit: impl FnMut(&mut Pass<'_, H, F>, Node) -> Result<(), Fault<Infallible>>,
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<jillclimb_lower_function::Step>,

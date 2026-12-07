@@ -1,12 +1,15 @@
 //! Metered task stack and bytecode emission shared by syntax-specific lowering.
 #![no_std]
 
+use core::convert::Infallible;
+
+use jillclimb_bigint::Error as BigIntError;
 use jillclimb_bytecode::{
     Builder, BytecodeError, CodeHost, Constant, ConstantId, Cursor, Forward, Function, FunctionId,
     Instruction, Layout, Limbs, Register, Sections, Target, Text,
 };
-use jillclimb_patches::{PendingWrites, Site};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_patches::{PendingWrites, RecordWrites, Site};
+use jillclimb_policy::{Budget, Fault, Resource, Stop};
 use jillclimb_syntax::{Id, Kind, Node};
 
 /// Each language construct can extend the compiler's task stack with its own steps.
@@ -63,7 +66,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         }
     }
 
-    pub const fn finish(self) -> Result<(Layout, Sections), Fault<H::Error>> {
+    pub const fn finish(self) -> Result<(Layout, Sections), Fault<Infallible>> {
         if self.remaining != 0 || self.depth != 0 || self.completed != self.sections.functions {
             return Err(Fault::InvalidState);
         }
@@ -74,11 +77,13 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         self.builder.is_none()
     }
 
-    pub fn charge(&mut self, amount: usize) -> Result<(), Fault<H::Error>> {
-        self.budget.charge(self.host, Resource::CompileWork, amount)
+    pub fn charge(&mut self, amount: usize) -> Result<(), Fault<Infallible>> {
+        self.budget
+            .spend(self.host, Resource::CompileWork, amount)
+            .map_err(Stop::fault)
     }
 
-    pub fn node(&self, id: Id) -> Result<Node, Fault<H::Error>> {
+    pub fn node(&self, id: Id) -> Result<Node, Fault<Infallible>> {
         let node = self
             .nodes
             .get(id.index())
@@ -105,17 +110,17 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(node)
     }
 
-    pub fn token(&self, node: Node) -> Result<&'a str, Fault<H::Error>> {
+    pub fn token(&self, node: Node) -> Result<&'a str, Fault<Infallible>> {
         node.token.text(self.source).ok_or(Fault::InvalidState)
     }
 
-    pub fn definition_head(&self, node: Node) -> Result<Id, Fault<H::Error>> {
+    pub fn definition_head(&self, node: Node) -> Result<Id, Fault<Infallible>> {
         node.definition_head(self.nodes).ok_or(Fault::InvalidState)
     }
 
     /// A class prefix can belong to the class itself or to its enclosing
     /// export. Only the latter lies outside the constructor's source text.
-    pub fn class_prefix(&self, node: Node) -> Result<Option<Id>, Fault<H::Error>> {
+    pub fn class_prefix(&self, node: Node) -> Result<Option<Id>, Fault<Infallible>> {
         let first = node.first_child.ok_or(Fault::InvalidState)?;
         if self.node(first)?.kind == Kind::Decorators {
             return Ok(Some(first));
@@ -137,7 +142,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     }
 
     /// Consume a node. The node count bounds traversal even with unlimited quotas.
-    pub fn take(&mut self, id: Id) -> Result<Node, Fault<H::Error>> {
+    pub fn take(&mut self, id: Id) -> Result<Node, Fault<Infallible>> {
         self.remaining = self.remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
         let node = self.node(id)?;
         self.charge(self.token(node)?.len())?;
@@ -145,7 +150,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     }
 
     /// Parentheses preserve references. Leave the enclosed node unconsumed.
-    pub fn ungroup(&mut self, mut id: Id) -> Result<Id, Fault<H::Error>> {
+    pub fn ungroup(&mut self, mut id: Id) -> Result<Id, Fault<Infallible>> {
         while self.node(id)?.kind == Kind::Group {
             self.charge(1)?;
             id = self.take(id)?.first_child.ok_or(Fault::InvalidState)?;
@@ -155,7 +160,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 
     /// Inspect a labelled statement during declaration instantiation.
     /// The statement compiler consumes the labels later.
-    pub fn unlabel(&mut self, mut node: Node) -> Result<Node, Fault<H::Error>> {
+    pub fn unlabel(&mut self, mut node: Node) -> Result<Node, Fault<Infallible>> {
         while node.kind == Kind::Label {
             self.charge(1)?;
             let label = self.node(node.first_child.ok_or(Fault::InvalidState)?)?;
@@ -164,7 +169,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(node)
     }
 
-    pub fn push<T>(&mut self, dst: Register, step: T) -> Result<(), Fault<H::Error>>
+    pub fn push<T>(&mut self, dst: Register, step: T) -> Result<(), Fault<Infallible>>
     where
         F: Slot<T>,
     {
@@ -178,7 +183,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(())
     }
 
-    pub fn pop(&mut self) -> Result<Option<F>, Fault<H::Error>> {
+    pub fn pop(&mut self) -> Result<Option<F>, Fault<Infallible>> {
         let index = if let Some(top) = self.depth.checked_sub(1) {
             self.depth = top;
             top
@@ -200,7 +205,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     /// Enqueue function bodies from the opposite end of the stack. Draining
     /// them in ID order after the current region keeps instruction ranges
     /// disjoint even for nested functions.
-    pub fn defer<T>(&mut self, dst: Register, step: T) -> Result<FunctionId, Fault<H::Error>>
+    pub fn defer<T>(&mut self, dst: Register, step: T) -> Result<FunctionId, Fault<Infallible>>
     where
         F: Slot<T>,
     {
@@ -218,7 +223,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     pub fn module_entry(
         &mut self,
         entry: jillclimb_bytecode::ModuleEntry,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<Infallible>> {
         self.charge(1)?;
         self.sections.module_entries = self
             .sections
@@ -226,24 +231,24 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             .checked_add(1)
             .ok_or(Fault::Overflow)?;
         if let Some(builder) = &mut self.builder {
-            builder.module_entry(entry)?;
+            builder.write_module_entry(entry)?;
         }
         Ok(())
     }
 
-    pub fn end_function(&mut self, mut function: Function) -> Result<(), Fault<H::Error>> {
+    pub fn end_function(&mut self, mut function: Function) -> Result<(), Fault<Infallible>> {
         if self.depth != 0 {
             return Err(Fault::InvalidState);
         }
         function.registers = self.function_registers.take().ok_or(Fault::InvalidState)?;
         if let Some(builder) = &mut self.builder {
-            builder.function(function)?;
+            builder.write_function(function)?;
         }
         self.completed = self.completed.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(())
     }
 
-    fn deferred_index(&self, index: u32) -> Result<usize, Fault<H::Error>> {
+    fn deferred_index(&self, index: u32) -> Result<usize, Fault<Infallible>> {
         let id = usize::try_from(index).map_err(|_| Fault::Overflow)?;
         self.frames
             .len()
@@ -257,7 +262,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     }
 
     /// Each active lexical scope has one pending exit on the task stack.
-    pub fn scopes(&mut self) -> Result<u32, Fault<H::Error>> {
+    pub fn scopes(&mut self) -> Result<u32, Fault<Infallible>> {
         let mut scopes = 0u32;
         for index in 0..self.depth() {
             if matches!(
@@ -270,7 +275,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(scopes)
     }
 
-    pub fn frame<T>(&mut self, index: usize) -> Result<Option<(Register, T)>, Fault<H::Error>>
+    pub fn frame<T>(&mut self, index: usize) -> Result<Option<(Register, T)>, Fault<Infallible>>
     where
         F: Slot<T>,
     {
@@ -287,7 +292,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         index: usize,
         dst: Register,
         step: T,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         F: Slot<T>,
     {
@@ -308,7 +313,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     }
 
     /// An expression may clobber its destination and higher public registers.
-    pub fn after(&mut self, dst: Register) -> Result<Register, Fault<H::Error>> {
+    pub fn after(&mut self, dst: Register) -> Result<Register, Fault<Infallible>> {
         let reg = dst.0.checked_add(1).ok_or(Fault::Overflow)?;
         let count = reg
             .checked_add(1)
@@ -320,7 +325,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     }
 
     /// Enumerators and assignment references share the private frame suffix.
-    pub fn begin_cursor(&mut self) -> Result<Cursor, Fault<H::Error>> {
+    pub fn begin_cursor(&mut self) -> Result<Cursor, Fault<Infallible>> {
         let cursor = Cursor(self.active_cursors);
         let end = self.active_cursors.checked_add(1).ok_or(Fault::Overflow)?;
         if end > self.reserved_cursors {
@@ -332,7 +337,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(cursor)
     }
 
-    pub fn end_cursor(&mut self) -> Result<(), Fault<H::Error>> {
+    pub fn end_cursor(&mut self) -> Result<(), Fault<Infallible>> {
         self.active_cursors = self
             .active_cursors
             .checked_sub(1)
@@ -342,7 +347,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 
     /// Retain the original binding across getter calls, initializers and
     /// suspension. Its matching write ends the slot's compile-time lifetime.
-    pub fn resolve(&mut self, name: ConstantId) -> Result<Cursor, Fault<H::Error>> {
+    pub fn resolve(&mut self, name: ConstantId) -> Result<Cursor, Fault<Infallible>> {
         // Name and base occupy a verified pair. Neither slot aliases a
         // public register or an active enumeration.
         let dst = self.begin_cursor()?;
@@ -352,7 +357,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     }
 
     /// A callee load can end the lifetime without emitting a write.
-    pub fn end_reference(&mut self, reference: Cursor) -> Result<(), Fault<H::Error>> {
+    pub fn end_reference(&mut self, reference: Cursor) -> Result<(), Fault<Infallible>> {
         if self.active_cursors.checked_sub(2) != Some(reference.0) {
             return Err(Fault::InvalidState);
         }
@@ -364,7 +369,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Target(self.layout.instructions)
     }
 
-    pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::Error>> {
+    pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<Infallible>> {
         if let Instruction::PutResolved { reference, .. } = instruction {
             self.end_reference(reference)?;
         }
@@ -375,53 +380,50 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             .checked_add(1)
             .ok_or(Fault::Overflow)?;
         if let Some(builder) = &mut self.builder {
-            builder.emit(instruction)?;
+            builder.write_instruction(instruction)?;
         }
         Ok(target)
     }
 
     /// Sizing reserves the same ordinal but has no image to write.
-    fn reserve(&mut self, edge: Forward) -> Result<Option<Site>, Fault<H::Error>> {
+    fn reserve(&mut self, edge: Forward) -> Result<Option<Site>, Fault<Infallible>> {
         let Some(next) = self.layout.instructions.checked_add(1) else {
             return Err(Fault::Overflow);
         };
         let site = match &mut self.builder {
-            Some(builder) => match Site::open(*builder, edge) {
-                Ok(site) => Some(site),
-                Err(error) => return Err(error.widen()),
-            },
+            Some(builder) => Some(Site::open(*builder, edge)?),
             None => None,
         };
         self.layout.instructions = next;
         Ok(site)
     }
 
-    pub fn forward(&mut self, edge: Forward) -> Result<Pending, Fault<H::Error>> {
+    pub fn forward(&mut self, edge: Forward) -> Result<Pending, Fault<Infallible>> {
         let site = self.reserve(edge)?;
         Ok(Pending { site, edge })
     }
 
-    pub fn jump(&mut self) -> Result<Jump, Fault<H::Error>> {
+    pub fn jump(&mut self) -> Result<Jump, Fault<Infallible>> {
         let target = self.current();
         let site = self.reserve(Forward::Jump)?;
         Ok(Jump { target, site })
     }
 
-    pub fn handler(&mut self, dst: Register, scopes: u32) -> Result<Handler, Fault<H::Error>> {
+    pub fn handler(&mut self, dst: Register, scopes: u32) -> Result<Handler, Fault<Infallible>> {
         let site = self.reserve(Forward::Handler { dst, scopes })?;
         Ok(Handler { site, dst, scopes })
     }
 
-    pub fn patch(&mut self, from: impl Into<Pending>, to: Target) -> Result<(), Fault<H::Error>> {
+    pub fn patch(&mut self, from: impl Into<Pending>, to: Target) -> Result<(), Fault<Infallible>> {
         let Pending { site, edge } = from.into();
         match (&mut self.builder, site) {
-            (Some(builder), Some(site)) => builder.resolve(site, edge, to).map_err(Fault::widen),
+            (Some(builder), Some(site)) => builder.resolve(site, edge, to),
             (None, None) => Ok(()),
             (Some(_), None) | (None, Some(_)) => Err(Fault::Bytecode(BytecodeError::ForeignPatch)),
         }
     }
 
-    pub fn constant(&mut self, value: Constant) -> Result<ConstantId, Fault<H::Error>> {
+    pub fn constant(&mut self, value: Constant) -> Result<ConstantId, Fault<Infallible>> {
         let constant = ConstantId(self.layout.constants);
         self.layout.constants = self
             .layout
@@ -429,13 +431,13 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             .checked_add(1)
             .ok_or(Fault::Overflow)?;
         if let Some(builder) = &mut self.builder {
-            builder.constant(value)?;
+            builder.write_constant(value)?;
         }
         Ok(constant)
     }
 
     /// Decode identifier or string escapes during compilation.
-    pub fn name(&mut self, node: Node) -> Result<ConstantId, Fault<H::Error>> {
+    pub fn name(&mut self, node: Node) -> Result<ConstantId, Fault<Infallible>> {
         let raw = self.token(node)?;
         self.charge(raw.len())?;
         if node.kind == Kind::TemplatePart || raw.starts_with(['\'', '"']) {
@@ -453,7 +455,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     pub fn string(
         &mut self,
         units: impl Iterator<Item = u16>,
-    ) -> Result<ConstantId, Fault<H::Error>> {
+    ) -> Result<ConstantId, Fault<Infallible>> {
         let start = self.sections.text_units;
         for unit in units {
             self.charge(1)?;
@@ -463,7 +465,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
                 .checked_add(1)
                 .ok_or(Fault::Overflow)?;
             if let Some(builder) = &mut self.builder {
-                builder.unit(unit)?;
+                builder.write_unit(unit)?;
             }
         }
         let len = self
@@ -474,7 +476,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         self.constant(Constant::String(Text { start, len }))
     }
 
-    pub fn load(&mut self, dst: Register, value: Constant) -> Result<(), Fault<H::Error>> {
+    pub fn load(&mut self, dst: Register, value: Constant) -> Result<(), Fault<Infallible>> {
         let constant = self.constant(value)?;
         self.emit(Instruction::LoadConstant { dst, constant })?;
         Ok(())
@@ -482,7 +484,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 
     /// Decode directly into the bytecode pool. Each limb occupies two units.
     /// The sizing pass reserves a bound, and only emission converts digits.
-    pub fn bigint(&mut self, token: &str) -> Result<ConstantId, Fault<H::Error>> {
+    pub fn bigint(&mut self, token: &str) -> Result<ConstantId, Fault<Infallible>> {
         let capacity = u32::try_from(jillclimb_bigint_convert::parse_capacity(token.len()))
             .map_err(|_| Fault::Overflow)?;
         let start = self.sections.text_units;
@@ -490,14 +492,20 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         self.sections.text_units = start.checked_add(units).ok_or(Fault::Overflow)?;
         let limbs = if let Some(builder) = &mut self.builder {
             let host = self.host;
-            builder.limbs(host, self.budget, capacity, |bytes, budget| {
-                let mut tick = || budget.charge(host, Resource::CompileWork, 1);
+            builder.write_limbs(host, self.budget, capacity, |bytes, budget| {
+                let mut tick = || budget.spend(host, Resource::CompileWork, 1);
                 match jillclimb_bigint_convert::encode_literal(token.as_bytes(), bytes, &mut tick) {
                     Ok(len) => Ok(len),
-                    Err(jillclimb_bigint::Error::Interrupted(error)) => Err(error),
-                    Err(jillclimb_bigint::Error::SizeOverflow) => Err(Fault::Overflow),
-                    Err(jillclimb_bigint::Error::Capacity) => Err(Fault::Capacity),
-                    Err(_) => Err(Fault::InvalidState),
+                    Err(BigIntError::Interrupted(stop)) => Err(stop.fault()),
+                    Err(BigIntError::SizeOverflow) => Err(Fault::Overflow),
+                    Err(BigIntError::Capacity) => Err(Fault::Capacity),
+                    Err(
+                        BigIntError::ZeroDivisor
+                        | BigIntError::NegativeExponent
+                        | BigIntError::InvalidRadix
+                        | BigIntError::InvalidSyntax
+                        | BigIntError::NonIntegral,
+                    ) => Err(Fault::InvalidState),
                 }
             })?
         } else {

@@ -2,6 +2,8 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     BinaryOp, CallKind, CodeHost, Condition, Constant, Cursor, Forward, Instruction, Register,
     Target,
@@ -43,7 +45,7 @@ struct Arguments {
 impl Arguments {
     /// Move any already evaluated arguments into the private list. Their
     /// window can then serve as scratch space for the rest of the call.
-    fn list<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<H::Error>>
+    fn list<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<Step>,
@@ -76,7 +78,7 @@ impl Arguments {
 
     /// Store interleaved cooked and raw constants before lowering substitutions.
     /// Only substitutions appear in the argument window after the template object.
-    fn template<H, F>(&mut self, pass: &mut Pass<'_, H, F>) -> Result<(), Fault<H::Error>>
+    fn template<H, F>(&mut self, pass: &mut Pass<'_, H, F>) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -135,7 +137,7 @@ pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -179,7 +181,7 @@ pub fn capture<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     id: Id,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -210,7 +212,7 @@ pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     step: Step,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -376,7 +378,7 @@ fn suffix<H, F>(
     node: Node,
     role: Role,
     short: Option<Target>,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -497,7 +499,7 @@ fn named_reference<H, F>(
     dst: Register,
     receiver: Register,
     id: Id,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -513,7 +515,7 @@ where
     pass.end_reference(reference)
 }
 
-fn property<H, F>(pass: &Pass<'_, H, F>, mut node: Node) -> Result<bool, Fault<H::Error>>
+fn property<H, F>(pass: &Pass<'_, H, F>, mut node: Node) -> Result<bool, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -528,7 +530,7 @@ fn branch<H, F>(
     pass: &mut Pass<'_, H, F>,
     test: Register,
     guard: Option<Target>,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

@@ -1,6 +1,8 @@
 //! Assignment and update of ECMAScript references.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     BinaryOp, CodeHost, Condition, ConstantId, Cursor, Forward, Instruction, Register, UnaryOp,
 };
@@ -22,7 +24,7 @@ impl Step {
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -129,7 +131,7 @@ impl Reference {
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
-    ) -> Result<Register, Fault<H::Error>>
+    ) -> Result<Register, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -193,7 +195,7 @@ pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -273,7 +275,7 @@ pub fn member<H, F, T>(
     object: Register,
     node: Node,
     then: impl FnOnce(Reference) -> T,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<T>,

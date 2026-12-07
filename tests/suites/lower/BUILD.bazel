@@ -23,3 +23,13 @@ host_test(
         "//tests/conformance/host",
     ],
 )
+
+host_test(
+    name = "publication_test",
+    size = "small",
+    src = "publication_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

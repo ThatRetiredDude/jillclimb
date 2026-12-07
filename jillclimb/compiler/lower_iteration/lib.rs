@@ -2,6 +2,8 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     CodeHost, Condition, Constant, Declaration, Instruction, Register, Target,
 };
@@ -22,7 +24,7 @@ pub struct Head {
 }
 
 impl Head {
-    pub fn new<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<Self, Fault<H::Error>>
+    pub fn new<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<Self, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -89,7 +91,11 @@ impl Head {
 
     /// The lexical names have uninitialized, mutable temporary bindings
     /// while the right-hand expression is evaluated (ECMA-262 §14.7.5).
-    pub fn rhs<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<H::Error>>
+    pub fn rhs<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        dst: Register,
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -123,7 +129,7 @@ impl Head {
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
-    ) -> Result<Tail, Fault<H::Error>>
+    ) -> Result<Tail, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -219,7 +225,7 @@ impl Head {
         pass: &mut Pass<'_, H, F>,
         dst: Register,
         tail: Tail,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<jillclimb_lower_try::Step>,
@@ -283,7 +289,7 @@ impl Tail {
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -380,7 +386,7 @@ struct Registers {
 }
 
 impl Registers {
-    fn new<H, F>(pass: &mut Pass<'_, H, F>, dst: Register) -> Result<Self, Fault<H::Error>>
+    fn new<H, F>(pass: &mut Pass<'_, H, F>, dst: Register) -> Result<Self, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,

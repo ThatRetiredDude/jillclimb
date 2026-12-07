@@ -2,6 +2,8 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{CodeHost, Condition, Constant, Forward, Instruction, Register, UnaryOp};
 use jillclimb_lower_core::{Handler, Pass, Pending, Slot, Task};
 use jillclimb_lower_iterator::Protocol;
@@ -17,7 +19,7 @@ pub struct Elements {
 }
 
 impl Elements {
-    pub fn open<H, F>(pass: &mut Pass<'_, H, F>, src: Register) -> Result<Self, Fault<H::Error>>
+    pub fn open<H, F>(pass: &mut Pass<'_, H, F>, src: Register) -> Result<Self, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -47,7 +49,7 @@ impl Elements {
         self,
         pass: &mut Pass<'_, H, F>,
         value: Option<Register>,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -67,7 +69,11 @@ impl Elements {
     }
 
     /// Collect the remaining values before storing or destructuring the new array.
-    pub fn rest<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<H::Error>>
+    pub fn rest<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        dst: Register,
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -96,7 +102,7 @@ impl Elements {
 
     /// Close a live iterator on either completion. Cleanup itself is
     /// outside the protected region, so it cannot attempt a second close.
-    pub fn finish<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<(), Fault<H::Error>>
+    pub fn finish<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -123,7 +129,7 @@ impl Elements {
         self,
         pass: &mut Pass<'_, H, F>,
         pending: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -141,7 +147,7 @@ impl Elements {
         self,
         pass: &mut Pass<'_, H, F>,
         value: Option<Register>,
-    ) -> Result<Pending, Fault<H::Error>>
+    ) -> Result<Pending, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -158,7 +164,7 @@ impl Elements {
         Ok(exhausted)
     }
 
-    fn if_done<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<Pending, Fault<H::Error>>
+    fn if_done<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<Pending, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,

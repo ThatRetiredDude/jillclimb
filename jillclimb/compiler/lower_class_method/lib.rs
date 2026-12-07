@@ -1,6 +1,8 @@
 //! Class method definitions and the synthetic method bodies of auto-accessors.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     CodeHost, Constant, ConstantId, Function, FunctionId, FunctionKind, Instruction, MethodKind,
     PrivateMethodKind, Register,
@@ -29,7 +31,7 @@ impl Home {
         pass: &mut Pass<'_, H, F>,
         member: Node,
         key: Node,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
@@ -101,7 +103,7 @@ impl Step {
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -155,7 +157,10 @@ enum Role {
 /// U+0000 cannot occur in an `IdentifierName`, even via an escape. The source
 /// offset distinguishes elements with the same evaluated key. Declaring the
 /// name in the class scope gives each evaluation a separate private identity.
-pub fn backing_name<H, F>(pass: &mut Pass<'_, H, F>, at: u32) -> Result<ConstantId, Fault<H::Error>>
+pub fn backing_name<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    at: u32,
+) -> Result<ConstantId, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

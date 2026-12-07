@@ -1,6 +1,8 @@
 //! Declaration, initialization and assignment of destructuring patterns.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     BinaryOp, CodeHost, Condition, Constant, Declaration, Forward, Instruction, Register,
 };
@@ -21,7 +23,7 @@ impl Step {
         self,
         pass: &mut Pass<'_, H, F>,
         pending: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -80,8 +82,8 @@ pub struct Bindings {
 pub fn for_each_name<H, F>(
     pass: &mut Pass<'_, H, F>,
     root: Id,
-    mut emit: impl FnMut(&mut Pass<'_, H, F>, Node) -> Result<(), Fault<H::Error>>,
-) -> Result<Bindings, Fault<H::Error>>
+    mut emit: impl FnMut(&mut Pass<'_, H, F>, Node) -> Result<(), Fault<Infallible>>,
+) -> Result<Bindings, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -132,7 +134,7 @@ where
     }
 }
 
-pub fn inspect<H, F>(pass: &mut Pass<'_, H, F>, id: Id) -> Result<Bindings, Fault<H::Error>>
+pub fn inspect<H, F>(pass: &mut Pass<'_, H, F>, id: Id) -> Result<Bindings, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -144,7 +146,7 @@ pub fn declare<H, F>(
     pass: &mut Pass<'_, H, F>,
     id: Id,
     kind: Declaration,
-) -> Result<Bindings, Fault<H::Error>>
+) -> Result<Bindings, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -163,7 +165,7 @@ pub fn start<H, F>(
     src: Register,
     id: Id,
     mode: PatternMode,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -221,7 +223,7 @@ pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     step: Step,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -370,7 +372,7 @@ fn prepare<H, F>(
     source: Source,
     id: Id,
     mode: PatternMode,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -431,7 +433,7 @@ fn transfer<H, F>(
     source: Source,
     store: Task,
     init: Option<Task>,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

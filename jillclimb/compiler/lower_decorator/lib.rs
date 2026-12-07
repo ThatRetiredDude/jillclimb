@@ -1,6 +1,8 @@
 //! Class decorator application and extra initializers using verified guest code.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     BinaryOp, CodeHost, Condition, Constant, ConstantId, Declaration, Forward, Function,
     FunctionId, FunctionKind, Instruction, MethodKind, Register,
@@ -21,7 +23,7 @@ impl Window {
         Self { output }
     }
 
-    pub fn name<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<Register, Fault<H::Error>>
+    pub fn name<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<Register, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -29,7 +31,7 @@ impl Window {
         pass.after(self.output)
     }
 
-    pub fn first<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<Register, Fault<H::Error>>
+    pub fn first<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<Register, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -45,7 +47,7 @@ impl Window {
         pass: &mut Pass<'_, H, F>,
         class: Register,
         scratch: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<Step>,
@@ -119,7 +121,7 @@ impl Window {
         pass: &mut Pass<'_, H, F>,
         class: Register,
         scratch: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -175,7 +177,7 @@ impl Step {
         self,
         pass: &mut Pass<'_, H, F>,
         dst: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -212,7 +214,7 @@ fn apply<H, F>(
     dst: Register,
     active: ConstantId,
     function: FunctionId,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -311,7 +313,7 @@ fn add_initializer<H, F>(
     pass: &mut Pass<'_, H, F>,
     head: Register,
     active: ConstantId,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -368,7 +370,7 @@ where
     Ok(())
 }
 
-fn text<H, F>(pass: &mut Pass<'_, H, F>, dst: Register, raw: &str) -> Result<(), Fault<H::Error>>
+fn text<H, F>(pass: &mut Pass<'_, H, F>, dst: Register, raw: &str) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

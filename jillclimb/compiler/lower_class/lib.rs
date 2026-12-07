@@ -2,6 +2,8 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     CodeHost, Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction,
     Register, Target,
@@ -50,7 +52,7 @@ impl Completion {
         pass: &mut Pass<'_, H, F>,
         class: Register,
         scratch: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task> + Slot<Step>,
@@ -65,7 +67,7 @@ impl Completion {
         self,
         pass: &mut Pass<'_, H, F>,
         class: Register,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -106,7 +108,7 @@ impl Accessors {
         current: Id,
         kind: Kind,
         key: Node,
-    ) -> Result<bool, Fault<H::Error>>
+    ) -> Result<bool, Fault<Infallible>>
     where
         H: CodeHost,
         F: Slot<Task>,
@@ -151,7 +153,7 @@ pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     step: Step,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>
@@ -237,7 +239,7 @@ pub fn start<H, F>(
     dst: Register,
     node: Node,
     inferred: InferredName,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
@@ -278,7 +280,7 @@ fn begin<H, F>(
     node: Node,
     position: Position,
     decorators: Option<Window>,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
@@ -344,7 +346,7 @@ fn instantiate<H, F>(
     class: Register,
     body: Node,
     definition: Definition,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
@@ -436,7 +438,7 @@ fn prepare<H, F>(
     pass: &mut Pass<'_, H, F>,
     body: Node,
     definition: Definition,
-) -> Result<(FunctionId, bool), Fault<H::Error>>
+) -> Result<(FunctionId, bool), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
@@ -507,7 +509,7 @@ fn element<H, F>(
     pass: &mut Pass<'_, H, F>,
     class: Register,
     cursor: Elements,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -546,7 +548,7 @@ fn define<H, F>(
     pass: &mut Pass<'_, H, F>,
     class: Register,
     mut cursor: Elements,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>
@@ -619,7 +621,7 @@ fn private_methods<H, F>(
     pass: &mut Pass<'_, H, F>,
     class: Register,
     first: Id,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<jillclimb_lower_class_method::Step> + Slot<jillclimb_lower_function::Step>,
@@ -658,7 +660,7 @@ fn capture_static<H, F>(
     class: Register,
     dst: Register,
     body: Id,
-) -> Result<Register, Fault<H::Error>>
+) -> Result<Register, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -679,7 +681,7 @@ fn statics<H, F>(
     class: Register,
     first: Id,
     scratch: Register,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -746,7 +748,7 @@ fn initializer<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     id: Id,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -799,7 +801,7 @@ where
     }
 }
 
-fn member<H, F>(pass: &Pass<'_, H, F>, outer: Node) -> Result<Node, Fault<H::Error>>
+fn member<H, F>(pass: &Pass<'_, H, F>, outer: Node) -> Result<Node, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

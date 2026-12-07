@@ -1,6 +1,8 @@
 //! Left-to-right evaluation and short-circuiting of expression operands.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{
     BinaryOp, CodeHost, Condition, Constant, Forward, ImportPhase, Instruction, Register, UnaryOp,
 };
@@ -22,7 +24,7 @@ pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -52,7 +54,7 @@ fn control<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -136,7 +138,7 @@ fn primary<H, F>(
     dst: Register,
     node: Node,
     token: &str,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -202,7 +204,7 @@ fn operator<H, F>(
     dst: Register,
     node: Node,
     token: &str,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -279,7 +281,7 @@ pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     step: Step,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -330,7 +332,7 @@ where
 pub fn async_generator<H, F>(
     pass: &mut Pass<'_, H, F>,
     mut node: Node,
-) -> Result<bool, Fault<H::Error>>
+) -> Result<bool, Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

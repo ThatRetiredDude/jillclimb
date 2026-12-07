@@ -1,6 +1,7 @@
 //! Nonrecursive lowering from a flat syntax tree to a verified program.
 #![no_std]
 
+use core::convert::Infallible;
 use core::pin::pin;
 
 use jillclimb_bytecode::{
@@ -87,7 +88,9 @@ pub async fn lower<H>(
 where
     H: LowerHost,
 {
-    let (root, children) = nodes.split_last().ok_or(Fault::InvalidState)?;
+    let Some((root, children)) = nodes.split_last() else {
+        return Err(Fault::InvalidState);
+    };
     if !matches!(
         (root.kind, options.goal),
         (Kind::Script, Goal::Script | Goal::Eval) | (Kind::Module, Goal::Module)
@@ -98,24 +101,34 @@ where
     // synthetic bodies in addition to their own suspended operation.
     let mut slots = nodes.len();
     for node in children {
-        budget.charge(host, Resource::CompileWork, 1)?;
+        if let Err(stop) = budget.spend(host, Resource::CompileWork, 1) {
+            return Err(stop.fault());
+        }
         if matches!(node.kind, Kind::AutoAccessor | Kind::Decorators) {
-            slots = slots.checked_add(2).ok_or(Fault::Overflow)?;
+            let Some(total) = slots.checked_add(2) else {
+                return Err(Fault::Overflow);
+            };
+            slots = total;
         }
     }
     let (mut storage, mut memory) =
         pin!(budget.storage(host, slots, || host.lower_frames(slots))).await?;
     // Keep one checked view across both passes and the intervening host call.
     let frames = storage.as_mut();
-    memory.check(host)?;
+    if let Err(stop) = memory.poll(host) {
+        return Err(stop.fault());
+    }
     if frames.len() != slots {
         return Err(Fault::Capacity);
     }
 
-    let (layout, sections) = run(
+    let (layout, sections) = match run(
         Pass::new(host, &mut memory, source, children, frames, None),
         root,
-    )?;
+    ) {
+        Ok(plan) => plan,
+        Err(error) => return Err(error.widen()),
+    };
     let (mut builder, mut code) = pin!(Builder::with_sections(
         host,
         &mut memory,
@@ -125,7 +138,7 @@ where
         sections
     ))
     .await?;
-    run(
+    if let Err(error) = run(
         Pass::new(
             host,
             &mut code,
@@ -135,16 +148,20 @@ where
             Some(&mut builder),
         ),
         root,
-    )?;
+    ) {
+        return Err(error.widen());
+    }
     let program = pin!(builder.finish(host, &mut code)).await?;
     code.keep();
     Ok(program)
 }
 
+/// Both passes operate on reserved storage. Widen their faults at the
+/// boundary where a storage request can return a host error.
 fn run<H>(
     mut pass: Pass<'_, H, LowerFrame>,
     root: &Node,
-) -> Result<(Layout, Sections), Fault<H::Error>>
+) -> Result<(Layout, Sections), Fault<Infallible>>
 where
     H: LowerHost,
 {
@@ -249,7 +266,7 @@ fn named<H>(
     dst: Register,
     id: Id,
     name: InferredName,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: LowerHost,
 {
@@ -263,7 +280,7 @@ fn definition<H>(
     dst: Register,
     node: Node,
     name: InferredName,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: LowerHost,
 {
@@ -283,7 +300,7 @@ fn visit<H>(
     pass: &mut Pass<'_, H, LowerFrame>,
     dst: Register,
     node: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: LowerHost,
 {

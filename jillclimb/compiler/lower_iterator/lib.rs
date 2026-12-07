@@ -2,6 +2,8 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{CodeHost, Condition, Constant, Forward, Instruction, Register};
 use jillclimb_lower_core::{Exit, Pass, Pending, Slot, Task};
 use jillclimb_policy::Fault;
@@ -22,7 +24,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         pass: &'p mut Pass<'a, H, F>,
         iterator: Register,
         callee: Register,
-    ) -> Result<Self, Fault<H::Error>> {
+    ) -> Result<Self, Fault<Infallible>> {
         let next = pass.after(iterator)?;
         if callee.0 <= next.0 {
             return Err(Fault::InvalidState);
@@ -45,7 +47,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
     }
 
     /// Replace the iterable with its iterator and retrieve the next method once.
-    pub fn open(&mut self) -> Result<(), Fault<H::Error>> {
+    pub fn open(&mut self) -> Result<(), Fault<Infallible>> {
         if self.kind == IteratorKind::Sync {
             return self.open_sync();
         }
@@ -71,7 +73,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
 
     /// Leave an iterator result in `result`. Patch the returned branch to
     /// the exhaustion path, which must skip reading the value and closing.
-    pub fn advance(&mut self, result: Register) -> Result<Pending, Fault<H::Error>> {
+    pub fn advance(&mut self, result: Register) -> Result<Pending, Fault<Infallible>> {
         if result.0 <= self.next.0 || result.0 >= self.callee.0 {
             return Err(Fault::InvalidState);
         }
@@ -89,18 +91,18 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
     }
 
     /// Read the value separately so elisions need not invoke its getter.
-    pub fn value(&mut self, result: Register) -> Result<(), Fault<H::Error>> {
+    pub fn value(&mut self, result: Register) -> Result<(), Fault<Infallible>> {
         self.get(result, result, "value")
     }
 
     /// Close after a break, continue out of the loop, or return.
-    pub fn close(&mut self) -> Result<(), Fault<H::Error>> {
+    pub fn close(&mut self) -> Result<(), Fault<Infallible>> {
         self.return_call(true)
     }
 
     /// A pending throw wins over a guest exception from retrieving or calling
     /// return. Host faults and quota exhaustion bypass these guest handlers.
-    pub fn close_on_throw(&mut self, thrown: Register) -> Result<(), Fault<H::Error>> {
+    pub fn close_on_throw(&mut self, thrown: Register) -> Result<(), Fault<Infallible>> {
         let scopes = self.pass.scopes()?;
         let handler = self.pass.forward(Forward::Handler {
             dst: self.callee,
@@ -114,7 +116,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
 
     /// ECMA-262 yield* delegates to the cached next method and looks up
     /// throw and return only on the corresponding abrupt resumption.
-    pub fn delegate(&mut self, sent: Register, result: Register) -> Result<(), Fault<H::Error>> {
+    pub fn delegate(&mut self, sent: Register, result: Register) -> Result<(), Fault<Infallible>> {
         if sent.0 >= self.iterator.0 || result.0 <= self.next.0 || result.0 >= self.callee.0 {
             return Err(Fault::InvalidState);
         }
@@ -201,19 +203,19 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
     }
 
     /// Even the first next call in a delegation receives one argument.
-    fn send(&mut self, sent: Register, result: Register) -> Result<(), Fault<H::Error>> {
+    fn send(&mut self, sent: Register, result: Register) -> Result<(), Fault<Infallible>> {
         self.call_result(result, Some(sent))?;
         self.pass.emit(Instruction::RequireObject { src: result })?;
         self.get(self.callee, result, "done")
     }
 
-    fn open_sync(&mut self) -> Result<(), Fault<H::Error>> {
+    fn open_sync(&mut self) -> Result<(), Fault<Infallible>> {
         self.method(Instruction::IteratorKey { dst: self.callee })?;
         self.create_iterator()?;
         self.get(self.next, self.iterator, "next")
     }
 
-    fn method(&mut self, key: Instruction) -> Result<(), Fault<H::Error>> {
+    fn method(&mut self, key: Instruction) -> Result<(), Fault<Infallible>> {
         self.pass.emit(key)?;
         self.pass.emit(Instruction::GetProperty {
             dst: self.callee,
@@ -223,14 +225,14 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         Ok(())
     }
 
-    fn create_iterator(&mut self) -> Result<(), Fault<H::Error>> {
+    fn create_iterator(&mut self) -> Result<(), Fault<Infallible>> {
         self.call(self.iterator, None)?;
         self.pass
             .emit(Instruction::RequireObject { src: self.iterator })?;
         Ok(())
     }
 
-    fn return_call(&mut self, check_result: bool) -> Result<(), Fault<H::Error>> {
+    fn return_call(&mut self, check_result: bool) -> Result<(), Fault<Infallible>> {
         self.get(self.callee, self.iterator, "return")?;
         let absent = self.pass.forward(Forward::Branch {
             test: self.callee,
@@ -248,7 +250,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         &mut self,
         dst: Register,
         sent: Option<Register>,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<Infallible>> {
         self.call(dst, sent)?;
         if self.kind == IteratorKind::Async {
             self.pass.emit(Instruction::Await { dst, src: dst })?;
@@ -256,7 +258,7 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         Ok(())
     }
 
-    fn call(&mut self, dst: Register, sent: Option<Register>) -> Result<(), Fault<H::Error>> {
+    fn call(&mut self, dst: Register, sent: Option<Register>) -> Result<(), Fault<Infallible>> {
         self.pass.emit(Instruction::Move {
             dst: self.receiver,
             src: self.iterator,
@@ -273,7 +275,12 @@ impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
         Ok(())
     }
 
-    fn get(&mut self, dst: Register, object: Register, name: &str) -> Result<(), Fault<H::Error>> {
+    fn get(
+        &mut self,
+        dst: Register,
+        object: Register,
+        name: &str,
+    ) -> Result<(), Fault<Infallible>> {
         let constant = self.pass.string(name.encode_utf16())?;
         self.pass.emit(Instruction::LoadConstant {
             dst: self.callee,
@@ -301,8 +308,8 @@ pub enum IteratorKind {
 pub fn spread<H, F>(
     pass: &mut Pass<'_, H, F>,
     iterator: Register,
-    append: impl FnOnce(&mut Pass<'_, H, F>, Register) -> Result<(), Fault<H::Error>>,
-) -> Result<(), Fault<H::Error>>
+    append: impl FnOnce(&mut Pass<'_, H, F>, Register) -> Result<(), Fault<Infallible>>,
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,

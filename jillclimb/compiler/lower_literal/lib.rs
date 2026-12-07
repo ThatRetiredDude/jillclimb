@@ -1,6 +1,8 @@
 //! Array and object initializers in source order on the compiler task stack.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_bytecode::{CodeHost, Constant, Instruction, MethodKind, Register, UnaryOp};
 use jillclimb_lower_core::{Pass, Slot, Task};
 use jillclimb_policy::Fault;
@@ -18,7 +20,7 @@ pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -43,7 +45,7 @@ pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     step: Step,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
@@ -63,7 +65,7 @@ fn element<H, F>(
     object: Register,
     id: Id,
     fixed: Option<u32>,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step>,
@@ -133,7 +135,7 @@ where
     pass.push(value, Task::Node(id))
 }
 
-fn spread<H, F>(pass: &mut Pass<'_, H, F>, object: Register) -> Result<(), Fault<H::Error>>
+fn spread<H, F>(pass: &mut Pass<'_, H, F>, object: Register) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
@@ -159,7 +161,7 @@ fn property<H, F>(
     pass: &mut Pass<'_, H, F>,
     object: Register,
     id: Id,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
@@ -246,7 +248,7 @@ fn property_key<H, F>(
     pass: &mut Pass<'_, H, F>,
     key: Register,
     name: Id,
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: CodeHost,
     F: Slot<Task>,
