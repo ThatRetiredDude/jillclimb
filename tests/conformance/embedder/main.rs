@@ -69,6 +69,7 @@ enum Reply {
     Unsupported,
     Terminal(Fault<TryReserveError>),
     NoCompletion,
+    Withheld(Completion, PostError),
     Failure,
 }
 
@@ -124,8 +125,78 @@ impl fmt::Display for Reply {
             Self::Resolution(kind) => write!(f, "resolution {kind}"),
             Self::Throw(kind) => write!(f, "throw {kind}"),
             Self::HarnessError => f.write_str("throw Test262Error"),
+            Self::Withheld(_, post) => f.write_str(match post {
+                PostError::Rejection
+                | PostError::Execution(ExecutionError::Fault(
+                    Fault::Unsupported | Fault::MissingCapability(_),
+                )) => "unsupported",
+                PostError::FailedSignal | PostError::Execution(_) => "failure",
+            }),
             Self::Unsupported => f.write_str("unsupported"),
             Self::Terminal(_) | Self::NoCompletion | Self::Failure => f.write_str("failure"),
+        }
+    }
+}
+
+/// Preserve an otherwise creditable subject observation while jobs drain.
+/// Capture the thrown error's class before those jobs can change its properties.
+#[derive(Clone, Copy)]
+enum Completion {
+    Normal,
+    Resolution(ErrorKind),
+    Throw(ErrorKind),
+    HarnessError,
+}
+
+impl Completion {
+    fn reply(self) -> Reply {
+        match self {
+            Self::Normal => Reply::Ok,
+            Self::Resolution(kind) => Reply::Resolution(kind),
+            Self::Throw(kind) => Reply::Throw(kind),
+            Self::HarnessError => Reply::HarnessError,
+        }
+    }
+
+    fn finish(self, realm: &Realm<'_, Services>, services: &Services, asynchronous: bool) -> Reply {
+        if let Err(error) = drain_jobs(realm) {
+            return if matches!(self, Self::Normal) {
+                Reply::execution(realm, Err(error)).setup()
+            } else {
+                Reply::Withheld(self, PostError::Execution(error))
+            };
+        }
+        if asynchronous {
+            match services.signal() {
+                Signal::Failed if matches!(self, Self::Normal) => return Reply::Failure,
+                Signal::Failed => return Reply::Withheld(self, PostError::FailedSignal),
+                Signal::Pending if matches!(self, Self::Normal) => return Reply::NoCompletion,
+                Signal::Complete | Signal::Pending => {}
+            }
+        }
+        // A detached async assertion can reject after a completion signal or
+        // alongside a synchronous throw. An idle scan also lets late handlers
+        // run. An intentional unhandled rejection is ambiguous to the host.
+        match realm.has_unhandled_rejection() {
+            Ok(false) => self.reply(),
+            Ok(true) => Reply::Withheld(self, PostError::Rejection),
+            Err(error) => Reply::Withheld(self, PostError::Execution(error)),
+        }
+    }
+}
+
+enum PostError {
+    Rejection,
+    FailedSignal,
+    Execution(ExecutionError<TryReserveError>),
+}
+
+impl fmt::Display for PostError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejection => f.write_str("unhandled promise rejection"),
+            Self::FailedSignal => f.write_str("failed async completion"),
+            Self::Execution(error) => error.fmt(f),
         }
     }
 }
@@ -258,6 +329,9 @@ fn run_cases(mut ordinal: u64, stride: u64) -> io::Result<()> {
         match &reply {
             Reply::Terminal(error) => diagnostic(ordinal, error)?,
             Reply::NoCompletion => diagnostic(ordinal, "missing async completion")?,
+            Reply::Withheld(completion, post) => {
+                diagnostic(ordinal, format_args!("{post} after {}", completion.reply()))?;
+            }
             _ => {}
         }
         writeln!(output, "{reply}")?;
@@ -390,10 +464,11 @@ fn test262(
         Ok(class) => class,
         Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
     };
+    let finish = |outcome: Completion| outcome.finish(realm, services, subject.asynchronous);
     let result = if subject.goal == Goal::Module {
         match modules.execute(realm, program, policy) {
             Ok(value) => Ok(value),
-            Err(ModuleError::Link(kind)) => return Ok(Reply::Resolution(kind)),
+            Err(ModuleError::Link(kind)) => return Ok(finish(Completion::Resolution(kind))),
             Err(ModuleError::Execution(error)) => Err(error),
         }
     } else {
@@ -412,24 +487,17 @@ fn test262(
             && let Some(class) = harness_error
         {
             match class.matches(realm, id) {
-                Ok(true) => return Ok(Reply::HarnessError),
+                Ok(true) => return Ok(finish(Completion::HarnessError)),
                 Ok(false) => {}
                 Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
             }
         }
-        return Ok(Reply::execution(realm, Err(error)));
-    }
-    if let Err(error) = drain_jobs(realm) {
-        return Ok(Reply::execution(realm, Err(error)).setup());
-    }
-    if subject.asynchronous {
-        return Ok(match services.signal() {
-            Signal::Pending => Reply::NoCompletion,
-            Signal::Complete => Reply::Ok,
-            Signal::Failed => Reply::Failure,
+        return Ok(match Reply::execution(realm, Err(error)) {
+            Reply::Throw(kind) => finish(Completion::Throw(kind)),
+            other => other,
         });
     }
-    Ok(Reply::Ok)
+    Ok(finish(Completion::Normal))
 }
 
 fn syntax(source: &str, goal: Goal, policy: &Policy) -> Reply {

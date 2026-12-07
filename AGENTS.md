@@ -344,6 +344,12 @@
   that happens to throw the expected error earns no credit. Require every
   mode exactly once across a complete run and count modern specification
   conflicts as failures in the original inventory.
+- Before crediting a Test262 subject's completion, drain runnable jobs and
+  inspect native promise rejections through the idle public API. A detached
+  assertion can fail after an async completion signal or beside a synchronous
+  exception. Preserve the original observation in a numbered diagnostic.
+  Treat unhandled rejections as ambiguous and withhold credit without
+  disclosing guest values or inspecting source to infer intent.
 - Keep supplemental profiles in `tests/conformance/additional` separate from
   the six pinned suites. Before measuring, review each upstream family, its
   license, overlap and exclusions. Pin the revision, file hashes and ordered

@@ -528,6 +528,106 @@ fn contradictory_observations() {
     }
 }
 
+/// Detached async assertions may fail on either side of a completion
+/// signal. Require an actual handler, including across secondary globals.
+#[test]
+fn detached_subject_rejections() {
+    let mut bytes = Vec::new();
+    let mut replies = String::new();
+    let mut diagnostics = String::new();
+    let mut ordinal = 2;
+    for mode in ["script", "async-script", "module", "async-module"] {
+        let done = if mode.starts_with("async-") {
+            "print('Test262:AsyncTestComplete');"
+        } else {
+            ""
+        };
+        for (body, handled) in [
+            ("Promise.reject('private');", false),
+            ("void (async function() { await 1; throw 2 })();", false),
+            ("Promise.reject(3).then(() => 4);", false),
+            (
+                "var p = $262.createRealm().global.Promise.reject(4); Object.setPrototypeOf(p, null);",
+                false,
+            ),
+            ("Promise.reject(3).then(() => 4).catch(() => {});", true),
+            (
+                "var p = Promise.reject(5); Promise.resolve().then(() => p.catch(() => {}));",
+                true,
+            ),
+            ("new Promise(() => {});", true),
+        ] {
+            let source = format!("{body} {done}");
+            bytes.extend(frame(mode, &[&source, "a.js", "default"]));
+            if handled {
+                replies.push_str("ok\n");
+            } else {
+                replies.push_str("unsupported\n");
+                diagnostics.push_str(&format!(
+                    "request {ordinal}: unhandled promise rejection after ok\n"
+                ));
+            }
+            ordinal += 3;
+        }
+    }
+    let output = send_lane(&bytes, &["2", "3"]);
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), replies);
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), diagnostics);
+}
+
+/// A matching guest exception cannot hide a later failed job or an
+/// explicit failure. A queued handler still preserves the original throw.
+#[test]
+fn rejection_beside_guest_error() {
+    for mode in ["async-script", "async-module"] {
+        let mut bytes = Vec::new();
+        for code in [
+            "Promise.resolve().then(() => { throw 1 }); throw new TypeError()",
+            "let p = Promise.reject(2); Promise.resolve().then(() => p.catch(() => {})); throw new TypeError()",
+            "Promise.resolve().then(() => print('Test262:AsyncTestFailure:assertion')); throw new TypeError()",
+        ] {
+            bytes.extend(frame(mode, &[code, "root.js", "default"]));
+        }
+        let output = send(&bytes);
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"unsupported\nthrow TypeError\nfailure\n");
+        assert_eq!(output.stderr, b"request 1: unhandled promise rejection after throw TypeError\nrequest 3: failed async completion after throw TypeError\n");
+    }
+}
+
+/// A prelude rejection cannot earn resolution or harness-error credit.
+/// Early parsing still takes place before the prelude executes.
+#[test]
+fn helper_rejection_and_error_phases() {
+    let mut bytes = Vec::new();
+    for code in [
+        "/*",
+        "import {item} from './dep.js';",
+        "throw new Test262Error()",
+    ] {
+        bytes.extend(frame(
+            "module",
+            &[
+                code,
+                "root.js",
+                "default",
+                "./dep.js",
+                "/*",
+                "harness/helper.js",
+                "function Test262Error(){}; Promise.reject(1);",
+            ],
+        ));
+    }
+    let output = send(&bytes);
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        b"parse SyntaxError\nunsupported\nunsupported\n"
+    );
+    assert_eq!(output.stderr, b"request 2: unhandled promise rejection after resolution SyntaxError\nrequest 3: unhandled promise rejection after throw Test262Error\n");
+}
+
 /// Parallel diagnostics must name the same global request as serial
 /// diagnostics. A missing completion remains a failure on every worker.
 #[test]
