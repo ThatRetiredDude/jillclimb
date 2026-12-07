@@ -287,6 +287,10 @@ pub enum Progress {
 }
 
 impl Progress {
+    fn closing(step: CallStep<Closing>) -> Self {
+        Self::Step(step.map_resume(|next| Resume(Stage::Close(next))))
+    }
+
     fn pending(step: CallStep<()>, stage: Stage) -> Self {
         Self::Step(step.map_resume(|()| Resume(stage)))
     }
@@ -313,21 +317,23 @@ impl Resume {
     pub const fn parked(self) -> Option<Await> {
         match self.0 {
             Stage::Result(Read::Value) => Some(Await::Next),
-            Stage::Closed(original) => Some(Await::Close(original)),
+            Stage::Close(next) => match next.stage {
+                Return::Method(_) => None,
+                Return::Result => Some(Await::Close(next.original)),
+            },
             Stage::Method(..)
             | Stage::Iterator
             | Stage::Next(_)
             | Stage::Result(Read::Result)
             | Stage::Done(..)
-            | Stage::Value
-            | Stage::Return(..) => None,
+            | Stage::Value => None,
         }
     }
 
     /// Async iteration awaits the result of calling next or return.
     /// It reads the iterator's getters synchronously.
     pub const fn awaits_result(self) -> bool {
-        matches!(self.0, Stage::Result(_) | Stage::Closed(_))
+        matches!(self.0, Stage::Result(_)) || self.parked().is_some()
     }
 
     /// Only guest throw completions pass through here. Terminal faults
@@ -343,26 +349,20 @@ impl Resume {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
-        let value = match result {
-            Ok(value) => value,
-            Err(error) => {
-                let thrown = BuiltinStep::Throw(error);
-                if let Stage::Return(_, original) | Stage::Closed(original) = self.0 {
-                    return Ok(close_error(original, thrown));
-                }
-                return Ok(Progress::complete(thrown));
+        match (self.0, result) {
+            (Stage::Close(next), result) => next.accept(heap, result).map(Progress::closing),
+            (_, Err(error)) => Ok(Progress::complete(BuiltinStep::Throw(error))),
+            (Stage::Method(source, kind), Ok(value)) => {
+                kind.method(host, budget, heap, source, value)
             }
-        };
-        match self.0 {
-            Stage::Method(source, kind) => kind.method(host, budget, heap, source, value),
-            Stage::Iterator => {
+            (Stage::Iterator, Ok(value)) => {
                 let Value::Object(object) = value else {
                     return Ok(Progress::complete(TYPE_ERROR));
                 };
                 Record::direct(host, budget, heap, object)
             }
-            Stage::Next(object) => Ok(Progress::Opened(Record::new(object, value))),
-            Stage::Result(read) => {
+            (Stage::Next(object), Ok(value)) => Ok(Progress::Opened(Record::new(object, value))),
+            (Stage::Result(read), Ok(value)) => {
                 let Value::Object(object) = value else {
                     return Ok(Progress::complete(TYPE_ERROR));
                 };
@@ -372,16 +372,10 @@ impl Resume {
                 }
                 Ok(Progress::pending(step, Stage::Done(object, read)))
             }
-            Stage::Done(object, read) => read_value(host, budget, heap, object, value, read),
-            Stage::Value => Ok(Progress::Value(value)),
-            Stage::Return(object, original) => close_with(heap, object, original, value),
-            Stage::Closed(original) => {
-                if matches!(value, Value::Object(_)) {
-                    Ok(Progress::complete(original))
-                } else {
-                    Ok(close_error(original, TYPE_ERROR))
-                }
+            (Stage::Done(object, read), Ok(value)) => {
+                read_value(host, budget, heap, object, value, read)
             }
+            (Stage::Value, Ok(value)) => Ok(Progress::Value(value)),
         }
     }
 }
@@ -397,7 +391,10 @@ impl Await {
     pub const fn resume(self) -> Resume {
         match self {
             Self::Next => Resume(Stage::Result(Read::Value)),
-            Self::Close(original) => Resume(Stage::Closed(original)),
+            Self::Close(original) => Resume(Stage::Close(Closing {
+                stage: Return::Result,
+                original,
+            })),
         }
     }
 }
@@ -410,13 +407,113 @@ enum Stage {
     Result(Read),
     Done(ObjectId, Read),
     Value,
-    Return(ObjectId, BuiltinStep),
-    Closed(BuiltinStep),
+    Close(Closing),
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Read {
     Value,
+    Result,
+}
+
+/// A pending `IteratorClose`. Only the return getter and method can
+/// suspend it. Neither can open the iterator or produce another item.
+#[derive(Clone, Copy, Debug)]
+pub struct Closing {
+    stage: Return,
+    original: BuiltinStep,
+}
+
+impl Closing {
+    pub fn begin<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        object: ObjectId,
+        original: BuiltinStep,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let next = Self {
+            stage: Return::Method(object),
+            original,
+        };
+        let step = field(host, budget, heap, object, IteratorField::Return)?;
+        match step {
+            CallStep::Complete(BuiltinStep::Return(value)) => next.accept(heap, Ok(value)),
+            CallStep::Complete(error @ (BuiltinStep::Error(_) | BuiltinStep::Throw(_))) => {
+                Ok(next.failed(error))
+            }
+            CallStep::Call { .. } | CallStep::Forward { .. } => Ok(step.map_resume(|()| next)),
+        }
+    }
+
+    pub fn resume<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        result: Result<Value, Value>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.accept(heap, result)
+    }
+
+    fn accept<H>(
+        self,
+        heap: &Heap<H>,
+        result: Result<Value, Value>,
+    ) -> Result<CallStep<Self>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let value = match result {
+            Ok(value) => value,
+            Err(reason) => return Ok(self.failed(BuiltinStep::Throw(reason))),
+        };
+        match self.stage {
+            Return::Method(object) => {
+                if matches!(value, Value::Undefined | Value::Null) {
+                    return Ok(CallStep::Complete(self.original));
+                }
+                if let Value::Object(callee) = value
+                    && heap.kind(callee)?.is_callable()
+                {
+                    return Ok(CallStep::Call {
+                        callee,
+                        receiver: Value::Object(object),
+                        args: Arguments::None,
+                        resume: Self {
+                            stage: Return::Result,
+                            ..self
+                        },
+                    });
+                }
+            }
+            Return::Result => {
+                if matches!(value, Value::Object(_)) {
+                    return Ok(CallStep::Complete(self.original));
+                }
+            }
+        }
+        Ok(self.failed(TYPE_ERROR))
+    }
+
+    const fn failed(self, error: BuiltinStep) -> CallStep<Self> {
+        CallStep::Complete(match self.original {
+            BuiltinStep::Return(_) => error,
+            BuiltinStep::Error(_) | BuiltinStep::Throw(_) => self.original,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Return {
+    Method(ObjectId),
     Result,
 }
 
@@ -432,16 +529,7 @@ pub fn close<H>(
 where
     H: HeapHost,
 {
-    let step = field(host, budget, heap, object, IteratorField::Return)?;
-    match step {
-        CallStep::Complete(BuiltinStep::Return(method)) => {
-            close_with(heap, object, completion, method)
-        }
-        CallStep::Complete(error) => Ok(close_error(completion, error)),
-        CallStep::Call { .. } | CallStep::Forward { .. } => {
-            Ok(Progress::pending(step, Stage::Return(object, completion)))
-        }
-    }
+    Closing::begin(host, budget, heap, object, completion).map(Progress::closing)
 }
 
 /// Resolve a retained protocol key through the original Reflect method
@@ -499,36 +587,4 @@ where
         return Ok(Progress::Value(value));
     }
     Ok(Progress::pending(step, Stage::Value))
-}
-
-fn close_with<H>(
-    heap: &Heap<H>,
-    object: ObjectId,
-    original: BuiltinStep,
-    method: Value,
-) -> Result<Progress, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    if matches!(method, Value::Undefined | Value::Null) {
-        return Ok(Progress::complete(original));
-    }
-    if let Value::Object(callee) = method
-        && heap.kind(callee)?.is_callable()
-    {
-        Ok(Progress::call(
-            callee,
-            Value::Object(object),
-            Stage::Closed(original),
-        ))
-    } else {
-        Ok(close_error(original, TYPE_ERROR))
-    }
-}
-
-const fn close_error(original: BuiltinStep, error: BuiltinStep) -> Progress {
-    match original {
-        BuiltinStep::Return(_) => Progress::complete(error),
-        BuiltinStep::Error(_) | BuiltinStep::Throw(_) => Progress::complete(original),
-    }
 }

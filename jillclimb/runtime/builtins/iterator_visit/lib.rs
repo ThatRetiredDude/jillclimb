@@ -43,7 +43,7 @@ impl Resume {
                 Progress::Opened(_) => Err(Fault::InvalidState),
             },
             State::Callback(visit, value) => cx.callback(visit, value, result),
-            State::Close(next) => closing(next.resume(host, cx.budget, heap, result)?),
+            State::Close(next) => next.resume(host, cx.budget, heap, result).map(closing),
         }
     }
 }
@@ -53,7 +53,7 @@ enum State {
     Open(Operation, jillclimb_iterator_record::Resume),
     Read(Visit, jillclimb_iterator_record::Resume),
     Callback(Visit, Value),
-    Close(jillclimb_iterator_record::Resume),
+    Close(jillclimb_iterator_record::Closing),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -190,13 +190,14 @@ where
     }
 
     fn close(&mut self, iterator: ObjectId, result: BuiltinStep) -> Result<Step, Fault<H::Error>> {
-        closing(jillclimb_iterator_record::close(
+        jillclimb_iterator_record::Closing::begin(
             self.host,
             self.budget,
             self.heap,
             iterator,
             result,
-        )?)
+        )
+        .map(closing)
     }
 }
 
@@ -262,9 +263,6 @@ where
     cx.opened(op, first)
 }
 
-fn closing<E>(item: Progress) -> Result<Step, Fault<E>> {
-    let Progress::Step(step) = item else {
-        return Err(Fault::InvalidState);
-    };
-    Ok(step.map_resume(|next| Resume(State::Close(next))))
+fn closing(step: CallStep<jillclimb_iterator_record::Closing>) -> Step {
+    step.map_resume(|next| Resume(State::Close(next)))
 }

@@ -6,7 +6,7 @@ use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
-use jillclimb_iterator_record::{Progress, Record, Resume, Strings};
+use jillclimb_iterator_record::{Await, Closing, Progress, Record, Resume, Strings};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -211,6 +211,8 @@ fn close_precedence() {
             getter,
             object,
         );
+        assert!(!r.awaits_result());
+        assert!(r.parked().is_none());
         complete(t.resume(r, Ok(Value::Null)), original);
         complete(
             t.resume(r, Err(Value::Undefined)),
@@ -218,12 +220,73 @@ fn close_precedence() {
         );
         complete(t.resume(r, Ok(Value::Boolean(false))), preserve(type_error));
         let r = call(t.resume(r, Ok(Value::Object(method))), method, object);
+        assert!(r.awaits_result());
+        let parked = r.parked().unwrap();
+        assert!(matches!(parked, Await::Close(saved) if saved == original));
+        complete(t.resume(parked.resume(), Ok(object)), original);
         complete(t.resume(r, Ok(object)), original);
         complete(t.resume(r, Ok(Value::Undefined)), preserve(type_error));
         complete(
             t.resume(r, Err(Value::Boolean(true))),
             preserve(BuiltinStep::Throw(Value::Boolean(true))),
         );
+    }
+}
+
+/// A close getter and the method it returns each need one unit of fuel.
+/// A pending guest throw cannot mask either exhaustion or a bad handle.
+#[test]
+fn close_resume_boundaries() {
+    let mut t = Test::new();
+    let iterator = t.object();
+    let key = t.key("return");
+    let getter = t.getter(iterator, key);
+    let method = t.callable();
+    let original = BuiltinStep::Throw(Value::Null);
+    let first = Closing::begin(&Local, &mut t.budget, &t.heap, iterator, original).unwrap();
+    let CallStep::Call { callee, resume, .. } = first else {
+        panic!("{first:?}")
+    };
+    assert_eq!(callee, getter);
+    let bad = Value::Object(ObjectId::new(u32::MAX));
+    assert!(matches!(
+        resume.resume(&Local, &mut t.budget, &t.heap, Ok(bad)),
+        Err(Fault::InvalidState)
+    ));
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Fuel, Limit::Finite(0));
+        let mut budget = Budget::new(&policy);
+        assert!(matches!(
+            resume.resume(&Local, &mut budget, &t.heap, Err(Value::Undefined)),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+        policy.set(Resource::Fuel, Limit::Finite(1));
+        let mut budget = Budget::new(&policy);
+        let step = resume
+            .resume(&Local, &mut budget, &t.heap, Ok(Value::Object(method)))
+            .unwrap();
+        let CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        } = step
+        else {
+            panic!("{step:?}")
+        };
+        assert_eq!(callee, method);
+        assert_eq!(receiver, Value::Object(iterator));
+        assert!(args.as_ref().is_empty());
+        assert!(matches!(
+            resume.resume(&Local, &mut budget, &t.heap, Err(Value::Undefined)),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+        let mut budget = Budget::new(&policy);
+        let step = resume
+            .resume(&Local, &mut budget, &t.heap, Err(Value::Undefined))
+            .unwrap();
+        assert!(matches!(step, CallStep::Complete(value) if value == original));
+        assert_eq!(budget.used(Resource::Fuel), 1);
     }
 }
 

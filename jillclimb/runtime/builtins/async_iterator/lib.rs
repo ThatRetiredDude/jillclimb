@@ -7,7 +7,7 @@ use core::pin::pin;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{AsyncIteratorMethod, Builtin, Intrinsic, IteratorField};
-use jillclimb_iterator_record::Progress;
+use jillclimb_iterator_record::Closing;
 use jillclimb_jobs::{Function, JobHost, Jobs, Reactions, Settlement};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_promise_objects::{Capability, Functions};
@@ -66,14 +66,14 @@ impl Operation {
             return Ok(Step::Complete(BuiltinStep::Return(result)));
         }
         if let Self::Reject(object) = self {
-            let progress = jillclimb_iterator_record::close(
+            let step = Closing::begin(
                 host,
                 cx.budget,
                 cx.heap,
                 object,
                 BuiltinStep::Throw(call.arg(0)),
             )?;
-            return pin!(cx.closed(None, progress)).await;
+            return pin!(cx.closed(None, step)).await;
         }
         if let Self::Dispose = self {
             let cap = pin!(Capability::intrinsic(host, cx.budget, cx.heap)).await?;
@@ -144,8 +144,8 @@ impl Resume {
                 return Ok(Step::Complete(BuiltinStep::Return(Value::Object(promise))));
             }
             Next::Close(cap, next) => {
-                let progress = next.resume(host, cx.budget, cx.heap, result)?;
-                return pin!(cx.closed(cap, progress)).await;
+                let step = next.resume(host, cx.budget, cx.heap, result)?;
+                return pin!(cx.closed(cap, step)).await;
             }
             Next::Call(cap, stage) => (cap, stage),
         };
@@ -155,14 +155,14 @@ impl Resume {
                 if let Stage::Wrapped(Reaction::Yield(Some(object))) = stage {
                     // PromiseResolve can throw synchronously while getting
                     // the constructor of a branded promise.
-                    let progress = jillclimb_iterator_record::close(
+                    let step = Closing::begin(
                         host,
                         cx.budget,
                         cx.heap,
                         object,
                         BuiltinStep::Throw(error),
                     )?;
-                    return pin!(cx.closed(Some(cap), progress)).await;
+                    return pin!(cx.closed(Some(cap), step)).await;
                 }
                 return Ok(settle(cap, Err(error)));
             }
@@ -200,7 +200,7 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Call(Capability, Stage),
-    Close(Option<Capability>, jillclimb_iterator_record::Resume),
+    Close(Option<Capability>, Closing),
     Settled(ObjectId),
 }
 
@@ -330,14 +330,14 @@ impl<H: HeapHost> Context<'_, H> {
                     Ok(settle(cap, Ok(result)))
                 }
                 Method::Throw(object) => {
-                    let progress = jillclimb_iterator_record::close(
+                    let step = Closing::begin(
                         self.host,
                         self.budget,
                         self.heap,
                         object,
                         BuiltinStep::Return(Value::Undefined),
                     )?;
-                    pin!(self.closed(Some(cap), progress)).await
+                    pin!(self.closed(Some(cap), step)).await
                 }
                 Method::Dispose(_) => Ok(settle(cap, Ok(Value::Undefined))),
             };
@@ -416,11 +416,8 @@ impl<H: HeapHost> Context<'_, H> {
     async fn closed(
         &mut self,
         cap: Option<Capability>,
-        progress: Progress,
+        step: CallStep<Closing>,
     ) -> Result<Step, Fault<H::Error>> {
-        let Progress::Step(step) = progress else {
-            return Err(Fault::InvalidState);
-        };
         if let (Some(cap), CallStep::Complete(outcome)) = (cap, step) {
             // A missing throw method closes normally first. Even a
             // successful close then rejects with a fresh TypeError.

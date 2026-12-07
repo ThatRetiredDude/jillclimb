@@ -4,14 +4,14 @@
 
 use jillclimb_call::{BuiltinStep, CallStep};
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_iterator_record::Progress;
+use jillclimb_iterator_record::Closing;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Resume {
     remaining: u32,
-    closing: jillclimb_iterator_record::Resume,
+    closing: Closing,
 }
 
 impl Resume {
@@ -26,9 +26,7 @@ impl Resume {
     where
         H: HeapHost,
     {
-        let Progress::Step(step) = self.closing.resume(host, budget, heap, result)? else {
-            return Err(Fault::InvalidState);
-        };
+        let step = self.closing.resume(host, budget, heap, result)?;
         match step {
             CallStep::Complete(completion) => {
                 begin(host, budget, heap, self.remaining, completion, at)
@@ -59,11 +57,7 @@ where
         let Some(object) = at(remaining)? else {
             continue;
         };
-        let Progress::Step(step) =
-            jillclimb_iterator_record::close(host, budget, heap, object, completion)?
-        else {
-            return Err(Fault::InvalidState);
-        };
+        let step = Closing::begin(host, budget, heap, object, completion)?;
         match step {
             CallStep::Complete(outcome) => completion = outcome,
             CallStep::Call { .. } | CallStep::Forward { .. } => {

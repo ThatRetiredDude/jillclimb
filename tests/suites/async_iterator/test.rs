@@ -176,6 +176,63 @@ fn rejected_yield_after_restore() {
     }
 }
 
+/// Nested consumers close aliased inputs separately. Only the async return
+/// result is awaited, and its rejection cannot replace the first close error.
+#[test]
+fn nested_close_awaits_result_only() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        eval(
+            &realm,
+            r#"
+            const first={}, second={}, gate=Promise.withResolvers();
+            let trace='', calls=0, caught=false;
+            const inner={
+                next(){ trace+='n'; return { value: 7 } },
+                get return(){
+                    trace+='g';
+                    return function(){
+                        if(this!==inner) throw 1;
+                        trace+='c';
+                        throw calls++===0 ? first : second;
+                    };
+                }
+            };
+            const outer={
+                [Symbol.asyncIterator](){ return this },
+                next(){ return { value: 7 } },
+                get return(){
+                    trace+='G';
+                    return function(){
+                        if(this!==outer) throw 2;
+                        trace+='C';
+                        return gate.promise;
+                    };
+                }
+            };
+            Array.fromAsync(outer, v=>Iterator.zip([inner,inner]).some(pair=>{
+                trace+='s';
+                return pair[0]===v && pair[1]===v;
+            })).catch(e=>{ trace+='r'; caught=e===first });
+        "#,
+        );
+        assert!(run(realm.run_next_job()).unwrap());
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(
+            eval(&realm, "trace==='nnsgcgcGC' && !caught"),
+            Value::Boolean(true)
+        );
+        eval(&realm, "gate.reject(second)");
+        assert!(run(realm.run_next_job()).unwrap());
+        assert!(run(realm.run_next_job()).unwrap());
+        assert!(!run(realm.run_next_job()).unwrap());
+        assert_eq!(
+            eval(&realm, "trace==='nnsgcgcGCr' && caught"),
+            Value::Boolean(true)
+        );
+    }
+}
+
 /// Only rejected values of unfinished next and throw results request
 /// a close. A returned result never requests a second return.
 #[test]
