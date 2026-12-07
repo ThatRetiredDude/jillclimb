@@ -177,9 +177,9 @@ fn rejected_yield_after_restore() {
 }
 
 /// Nested consumers close aliased inputs separately. Only the async return
-/// result is awaited, and its rejection cannot replace the first close error.
+/// result is awaited. Both codecs preserve the first error across that await.
 #[test]
-fn nested_close_awaits_result_only() {
+fn nested_close_survives_restore() {
     for policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         eval(
@@ -222,14 +222,29 @@ fn nested_close_awaits_result_only() {
             eval(&realm, "trace==='nnsgcgcGC' && !caught"),
             Value::Boolean(true)
         );
-        eval(&realm, "gate.reject(second)");
-        assert!(run(realm.run_next_job()).unwrap());
-        assert!(run(realm.run_next_job()).unwrap());
-        assert!(!run(realm.run_next_job()).unwrap());
-        assert_eq!(
-            eval(&realm, "trace==='nnsgcgcGCr' && caught"),
-            Value::Boolean(true)
-        );
+        let finish = |r: &Realm<'_, Local>| {
+            eval(r, "gate.reject(second)");
+            assert!(run(r.run_next_job()).unwrap());
+            assert!(run(r.run_next_job()).unwrap());
+            assert!(!run(r.run_next_job()).unwrap());
+            assert_eq!(
+                eval(r, "trace==='nnsgcgcGCr' && caught"),
+                Value::Boolean(true)
+            );
+        };
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut output = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut output).unwrap();
+            let restored = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut output.input(),
+            ))
+            .unwrap();
+            finish(&restored);
+        }
+        finish(&realm);
     }
 }
 
