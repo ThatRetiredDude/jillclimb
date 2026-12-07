@@ -170,7 +170,7 @@ pub const fn connector(settings: Settings) -> &'static str {
     }
 }
 
-/// Unit label for an hour without a minute or second.
+/// Suffix of a standalone hour, retained when a labelled second is appended.
 pub const fn hour_unit(settings: Settings, fields: Fields) -> &'static str {
     match settings.language {
         Language::Japanese => "時",
@@ -195,7 +195,7 @@ pub const fn second_label(language: Language) -> &'static str {
     match language {
         Language::German | Language::AustrianGerman => " (Sekunde: ",
         Language::French => " (seconde: ",
-        Language::Arabic | Language::EgyptianArabic => " (ثانية: ",
+        Language::Arabic | Language::EgyptianArabic => " (الثواني: ",
         Language::Chinese | Language::Japanese => " (秒: ",
         Language::English => " (second: ",
     }

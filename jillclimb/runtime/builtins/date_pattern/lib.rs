@@ -21,8 +21,9 @@ use jillclimb_utf16::Writer;
 // digits and a signed i32 related year, fields take at most
 // 10+21+4+21+23+4+4+4+6+16 units plus a zone label.
 // Date punctuation, a connector, and time punctuation take up to
-// 8+5+7 units. A labelled second without a minute costs up to seven
-// more, and has room for its closing literal in the omitted field.
+// 8+5+7 units. Appending a second uses up to 16 units for the hour
+// suffix, label and parentheses. With no minute or style, the two
+// colons, four minute units and three connector units are spare.
 // Zone names have a generated bound. UTC and offsets need at most 26.
 const MAX_PARTS: usize = 21;
 const MAX_UNITS: usize = 140
@@ -334,6 +335,7 @@ impl Buffer {
             self.push(Part::Period, format_args!("{label}"))?;
             separator = "";
         }
+        let appended = f.hour.is_some() && f.minute.is_none() && f.second.is_some();
         if let Some(width) = f.hour {
             let hour = match settings.hour_cycle {
                 HourCycle::H12 if c.hour.rem_euclid(12) == 0 => 12,
@@ -343,7 +345,7 @@ impl Buffer {
             };
             self.separator(separator)?;
             self.number(Part::Hour, hour, width)?;
-            if f.minute.is_none() && f.second.is_none() && f.fraction.is_none() {
+            if f.minute.is_none() && (appended || f.fraction.is_none()) {
                 self.separator(jillclimb_date_layout::hour_unit(settings, f))?;
             }
             separator = if clock_units { "時" } else { ":" };
@@ -353,7 +355,6 @@ impl Buffer {
             self.number(Part::Minute, c.minute, width)?;
             separator = if clock_units { "分" } else { ":" };
         }
-        let appended = f.hour.is_some() && f.minute.is_none() && f.second.is_some();
         if appended {
             // Without a minute, a colon would mislabel the second.
             if !early_period && let Some(label) = period {
