@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "realm_roots_test",
+    src = "test.rs",
+    compile_data = ["writers.tsv"],
+    deps = [
+        "//jillclimb/runtime/realm_roots",
+        "//jillclimb/runtime/snapshot",
+    ],
+)
