@@ -22,6 +22,7 @@ struct TestHost {
     inject: Mutex<Option<(Request, Failure)>>,
     cancelled: Arc<AtomicBool>,
     cancel_on_drop: Arc<AtomicBool>,
+    substitute: Arc<AtomicBool>,
     requests: AtomicUsize,
     live: Arc<AtomicUsize>,
 }
@@ -50,6 +51,8 @@ impl TestHost {
             live: Arc::clone(&self.live),
             cancelled: Arc::clone(&self.cancelled),
             cancel_on_drop: Arc::clone(&self.cancel_on_drop),
+            substitute: Arc::clone(&self.substitute),
+            blank: [initial],
         };
         if matches!(failure, Some(Failure::Pending)) {
             std::future::pending::<()>().await;
@@ -98,6 +101,8 @@ struct Buffer<T> {
     live: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
     cancel_on_drop: Arc<AtomicBool>,
+    substitute: Arc<AtomicBool>,
+    blank: [T; 1],
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
@@ -108,6 +113,9 @@ impl<T> AsRef<[T]> for Buffer<T> {
 
 impl<T> AsMut<[T]> for Buffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
+        if self.substitute.load(Relaxed) {
+            return &mut self.blank;
+        }
         &mut self.data
     }
 }
@@ -317,6 +325,41 @@ fn invalid_ranges() {
     assert_eq!(host.requests.load(Relaxed), 0);
     drop(stack);
     clean(&host, &budget);
+}
+
+/// One substituted slot still fits the live window but violates its charged
+/// extent. An empty caller in a correctly sized slot also blocks a return.
+#[test]
+fn changed_live_views() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut stack = Stack::new(&mut budget);
+        assert!(matches!(
+            ready(stack.push(&host, 1, 2, Arguments::Forward { skip: 0 })),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(host.requests.load(Relaxed), 0);
+        ready(stack.push(&host, 0, 2, NONE)).unwrap();
+        assert_eq!(stack.pop().unwrap(), 0);
+        ready(stack.push(&host, 1, 1, NONE)).unwrap();
+        stack.top().unwrap().registers[0] = Value::Number(42.0);
+        ready(stack.push(&host, 2, 0, Arguments::Registers { first: 0, count: 1 })).unwrap();
+        let bytes = stack.budget().used(Resource::MemoryBytes);
+        assert_eq!(bytes, 2 * size_of::<Value>() + size_of::<Frame<usize>>());
+        host.substitute.store(true, Relaxed);
+        assert!(matches!(stack.top(), Err(Fault::Capacity)));
+        assert!(matches!(stack.pop(), Err(Fault::InvalidState)));
+        assert_eq!(stack.budget().used(Resource::Frames), 2);
+        assert_eq!(stack.budget().used(Resource::MemoryBytes), bytes);
+        host.substitute.store(false, Relaxed);
+        assert_eq!(stack.top().unwrap().arguments, [Value::Number(42.0)]);
+        assert_eq!(stack.pop().unwrap(), 2);
+        assert_eq!(stack.top().unwrap().registers[0], Value::Number(42.0));
+        assert_eq!(stack.pop().unwrap(), 1);
+        drop(stack);
+        clean(&host, &budget);
+    }
 }
 
 /// Deep calls, returns and destruction require constant native stack space.
