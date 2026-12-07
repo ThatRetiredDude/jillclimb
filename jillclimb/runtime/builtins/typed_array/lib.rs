@@ -9,8 +9,8 @@ use core::ops::Range;
 use jillclimb_binary::ElementType;
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{
-    Decoder, Encoder, MigrationError, MigrationIssue, Reader, Section, SnapshotError,
-    SnapshotOrigin, Writer,
+    Decoder, Encoder, MigrationError, MigrationIssue, Reader, Section, SnapshotAnchor,
+    SnapshotError, SnapshotOrigin, SnapshotVersion, Writer,
 };
 
 // ToIndex and CreateByteDataBlock impose this limit independently of quotas.
@@ -207,7 +207,7 @@ impl Buffer {
 /// The realm buffer section began at writer 543. Both generations
 /// use the same length, optional maximum, bytes and view layouts.
 /// Detached records retain their old length but have no byte payload.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BufferSchema {
     Original,
     Immutable,
@@ -215,10 +215,28 @@ pub enum BufferSchema {
 
 impl BufferSchema {
     pub const fn at(origin: SnapshotOrigin) -> Result<Self, MigrationError> {
-        match origin.writer() {
-            Some(543..=1157) => Ok(Self::Original),
-            Some(1158..=1325) | None => Ok(Self::Immutable),
-            Some(at) => Err(MigrationError::Record {
+        let Some(key) = origin.key() else {
+            let from = origin.version();
+            if !matches!(from, SnapshotVersion::V12) {
+                return Err(MigrationError::Incompatible {
+                    section: Section::Buffers,
+                    from,
+                });
+            }
+            return Ok(Self::Immutable);
+        };
+        // Ordinals belong to the authenticated first-parent history.
+        // Recognizing this section does not authorize a realm checkpoint.
+        let at = key.ordinal();
+        match (key.anchor(), at) {
+            (SnapshotAnchor::Original, 543..=1157) | (SnapshotAnchor::Stack, 743..=746) => {
+                Ok(Self::Original)
+            }
+            (SnapshotAnchor::Original, 1158..=1325)
+            | (SnapshotAnchor::Realms, 1316..=1465)
+            | (SnapshotAnchor::Threaded, 1326..=1377)
+            | (SnapshotAnchor::Integrated, 1326..=1429) => Ok(Self::Immutable),
+            _ => Err(MigrationError::Record {
                 section: Section::Buffers,
                 at,
                 issue: MigrationIssue::Schema,

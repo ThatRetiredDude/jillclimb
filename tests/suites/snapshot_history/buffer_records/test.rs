@@ -12,9 +12,11 @@ use jillclimb_interpreter::{
     Atom, Budget, BufferSlot, Checkpoint, Fault, Limit, Policy, Resource, SnapshotError,
     SnapshotOrigin, SnapshotWriter, Store, WriterLayout,
 };
-use jillclimb_snapshot::{Decoder, Encoder, LayoutError, MigrationError, MigrationIssue, Section};
+use jillclimb_snapshot::{
+    Decoder, Encoder, LayoutError, MigrationError, MigrationIssue, Section, SnapshotAnchor,
+};
 use jillclimb_snapshot_examples::{Encoding, Output};
-use jillclimb_typed_array::{Buffer, DataView, TypedArray};
+use jillclimb_typed_array::{Buffer, BufferSchema, DataView, TypedArray};
 
 const SLOT: usize = size_of::<BufferSlot<Vec<u8>>>();
 const FIRST: BufferId = BufferId::new(0);
@@ -76,6 +78,55 @@ fn record(tag: u8) -> [Atom; 5] {
         Atom::U8(0),
         Atom::U8(255),
     ]
+}
+
+/// The same ordinal can identify several writers. Classify every known
+/// buffer section without granting permission to restore a realm.
+#[test]
+fn buffer_generations_follow_authenticated_histories() {
+    for writer in 250..543 {
+        let origin = SnapshotOrigin::historical(writer).unwrap();
+        assert_eq!(
+            BufferSchema::at(origin),
+            Err(MigrationError::Record {
+                section: Section::Buffers,
+                at: writer,
+                issue: MigrationIssue::Schema,
+            })
+        );
+    }
+    for (anchor, first, last, schema) in [
+        (SnapshotAnchor::Original, 543, 1157, BufferSchema::Original),
+        (SnapshotAnchor::Stack, 743, 746, BufferSchema::Original),
+        (
+            SnapshotAnchor::Original,
+            1158,
+            1325,
+            BufferSchema::Immutable,
+        ),
+        (SnapshotAnchor::Realms, 1316, 1465, BufferSchema::Immutable),
+        (
+            SnapshotAnchor::Threaded,
+            1326,
+            1377,
+            BufferSchema::Immutable,
+        ),
+        (
+            SnapshotAnchor::Integrated,
+            1326,
+            1429,
+            BufferSchema::Immutable,
+        ),
+    ] {
+        for writer in first..=last {
+            let origin = SnapshotOrigin::at(anchor, writer).unwrap();
+            assert_eq!(BufferSchema::at(origin), Ok(schema), "{anchor:?} {writer}");
+        }
+    }
+    assert_eq!(
+        BufferSchema::at(SnapshotOrigin::CURRENT),
+        Ok(BufferSchema::Immutable)
+    );
 }
 
 /// Every admitted writer preserves the original kind, bytes and charges.
