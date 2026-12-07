@@ -2,13 +2,14 @@
 //! of values. Sliding windows retain two immutable blocks between calls.
 #![no_std]
 
-use core::num::NonZeroU32;
 use core::pin::pin;
 
 use jillclimb_array_like::{array_from_list, list_capacity};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, IteratorMethod};
+use jillclimb_iterator_argument::Width;
 use jillclimb_iterator_record::{Progress, Record};
 use jillclimb_iterator_result::Resumption;
 use jillclimb_iterator_state::{BufferKind, Buffered, State};
@@ -45,7 +46,14 @@ impl Resume {
             heap,
             realms: self.realms,
         };
-        let work = cx.advance(self.pending, call, registers, result)?;
+        let work = match self.pending {
+            Pending::Begin(method) => pin!(cx.begin(call, method)).await,
+            Pending::Record(phase, pending) => {
+                let item = pending.resume(host, cx.budget, cx.heap, result)?;
+                cx.accept(phase, item, registers.len())
+            }
+            Pending::Store(visit, len, value) => cx.store(visit, len, value, registers, result),
+        }?;
         let realms = cx.realms;
         let (helper, output) = match work {
             Work::Step(step) => return Ok(step.map_resume(|pending| Self { pending, realms })),
@@ -186,38 +194,34 @@ struct Context<'a, H: HeapHost> {
 }
 
 impl<H: HeapHost> Context<'_, H> {
-    fn advance(
+    fn store(
         &mut self,
-        next: Pending,
-        call: Call<'_>,
+        visit: Visit,
+        len: usize,
+        value: Value,
         registers: &mut [Value],
         result: Result<Value, Value>,
     ) -> Result<Work, Fault<H::Error>> {
-        match next {
-            Pending::Begin(method) => self.begin(call, method),
-            Pending::Record(phase, pending) => {
-                let item = pending.resume(self.host, self.budget, self.heap, result)?;
-                self.accept(phase, item, registers.len())
-            }
-            Pending::Store(visit, len, value) => {
-                if len != registers.len() || !matches!(result, Ok(Value::Undefined)) {
-                    return Err(Fault::InvalidState);
-                }
-                let (last, prefix) = registers.split_last_mut().ok_or(Fault::InvalidState)?;
-                *last = value;
-                if let BufferKind::Sliding { full, tail } = visit.buffer.kind {
-                    self.load_history(full, tail, prefix)?;
-                }
-                if len == visit.width()? {
-                    Ok(Work::Report(visit.helper, Output::Full(visit.buffer)))
-                } else {
-                    self.read(visit, len)
-                }
-            }
+        if len != registers.len() || !matches!(result, Ok(Value::Undefined)) {
+            return Err(Fault::InvalidState);
+        }
+        let (last, prefix) = registers.split_last_mut().ok_or(Fault::InvalidState)?;
+        *last = value;
+        if let BufferKind::Sliding { full, tail } = visit.buffer.kind {
+            self.load_history(full, tail, prefix)?;
+        }
+        if len == visit.width()? {
+            Ok(Work::Report(visit.helper, Output::Full(visit.buffer)))
+        } else {
+            self.read(visit, len)
         }
     }
 
-    fn begin(&mut self, call: Call<'_>, method: IteratorMethod) -> Result<Work, Fault<H::Error>> {
+    async fn begin(
+        &mut self,
+        call: Call<'_>,
+        method: IteratorMethod,
+    ) -> Result<Work, Fault<H::Error>> {
         let Value::Object(iterator) = call.receiver else {
             return Ok(Work::Step(WorkStep::Run(CallStep::Complete(TYPE_ERROR))));
         };
@@ -227,28 +231,37 @@ impl<H: HeapHost> Context<'_, H> {
         ) {
             return self.helper(iterator, method == IteratorMethod::HelperReturn);
         }
-        let width = match width(call.arg(0)) {
-            Ok(width) => width,
-            Err(kind) => return self.close(iterator, None, BuiltinStep::Error(kind)),
-        };
-        let kind = if method == IteratorMethod::Chunks {
-            BufferKind::Chunks { yielded: false }
+        let role = if method == IteratorMethod::Chunks {
+            Width::Chunk
         } else if method == IteratorMethod::Windows {
-            let Some(partial) = self.partial(call.arg(1))? else {
-                return self.close(iterator, None, TYPE_ERROR);
-            };
-            BufferKind::Windows { partial }
+            Width::Window
         } else {
             return Err(Fault::InvalidState);
         };
-        let buffer = Buffered {
-            iterator,
-            next: None,
-            width,
-            kind,
+        let issue = match role.read(call.arg(0)) {
+            Ok(width) => {
+                let kind = match role {
+                    Width::Chunk => Some(BufferKind::Chunks { yielded: false }),
+                    Width::Window => self
+                        .partial(call.arg(1))?
+                        .map(|partial| BufferKind::Windows { partial }),
+                };
+                if let Some(kind) = kind {
+                    let buffer = Buffered {
+                        iterator,
+                        next: None,
+                        width,
+                        kind,
+                    };
+                    let opened = Record::direct(self.host, self.budget, self.heap, iterator)?;
+                    return self.accept(Phase::Open(buffer), opened, 0);
+                }
+                Diagnostic::Type("undersized must be 'only-full' or 'allow-partial'")
+            }
+            Err(issue) => issue,
         };
-        let opened = Record::direct(self.host, self.budget, self.heap, iterator)?;
-        self.accept(Phase::Open(buffer), opened, 0)
+        let id = pin!(issue.create(self.host, self.budget, self.heap)).await?;
+        self.close(iterator, None, BuiltinStep::Throw(Value::Object(id)))
     }
 
     fn partial(&self, option: Value) -> Result<Option<bool>, Fault<H::Error>> {
@@ -391,17 +404,6 @@ where
         realms: Resumption::new(heap.realm()),
     }
     .resume(host, budget, heap, call, &mut [], Ok(Value::Undefined))
-}
-
-fn width(value: Value) -> Result<NonZeroU32, ErrorKind> {
-    let Value::Number(n) = value else {
-        return Err(ErrorKind::Type);
-    };
-    if !n.is_finite() || n % 1.0 != 0.0 {
-        return Err(ErrorKind::Type);
-    }
-    let n = jillclimb_length::array_length(n).ok_or(ErrorKind::Range)?;
-    NonZeroU32::new(n).ok_or(ErrorKind::Range)
 }
 
 fn retain<H>(

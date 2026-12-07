@@ -7,9 +7,8 @@ use core::pin::pin;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::IteratorMethod;
-use jillclimb_iterator_argument::{Callback, Role};
+use jillclimb_iterator_argument::{Callback, Count, Role};
 use jillclimb_iterator_record::{Progress, Record};
-use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
 
@@ -72,27 +71,10 @@ enum Operation {
     Find(ObjectId),
     ForEach(ObjectId),
     Reduce(ObjectId, Option<Value>),
-    Includes(Value, f64),
+    Includes(Value, Count),
 }
 
 impl Operation {
-    fn includes(call: Call<'_>) -> Result<Self, ErrorKind> {
-        let input = call.arg(1);
-        let skip = if input == Value::Undefined {
-            0.0
-        } else if let Value::Number(n) = input
-            && (n.is_infinite() || n % 1.0 == 0.0)
-        {
-            n
-        } else {
-            return Err(ErrorKind::Type);
-        };
-        if skip < 0.0 || skip.is_finite() && skip > Length::MAX.number() {
-            return Err(ErrorKind::Range);
-        }
-        Ok(Self::Includes(call.arg(0), skip))
-    }
-
     const fn done(self) -> BuiltinStep {
         BuiltinStep::Return(match self {
             Self::Every(_) => Value::Boolean(true),
@@ -140,7 +122,7 @@ where
         let index = Value::Number(visit.index);
         let (callee, args) = match visit.op {
             Operation::Includes(target, skip) => {
-                if visit.index < skip {
+                if visit.index < skip.number() {
                     visit.index += 1.0;
                 } else if target.same_value_zero(value) {
                     return self.close(
@@ -235,7 +217,13 @@ where
         return Ok(Step::Complete(TYPE_ERROR));
     };
     let op = if method == IteratorMethod::Includes {
-        Operation::includes(call).map_err(BuiltinStep::Error)
+        match Count::skipped(call.arg(1)) {
+            Ok(skip) => Ok(Operation::Includes(call.arg(0), skip)),
+            Err(issue) => {
+                let id = pin!(issue.create(host, budget, heap)).await?;
+                Err(BuiltinStep::Throw(Value::Object(id)))
+            }
+        }
     } else {
         let role = if matches!(
             method,

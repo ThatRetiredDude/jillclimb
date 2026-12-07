@@ -1,4 +1,4 @@
-//! Iterator callback validation and abrupt completion through the public API.
+//! Iterator argument validation and abrupt completion through the public API.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -110,4 +110,98 @@ fn nested_closes() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Take and drop coerce once and preserve an initiating guest throw.
+/// A different failure in the return getter cannot replace the first one.
+#[test]
+fn limits() {
+    check(
+        r"
+        let log = '', count = 0;
+        const token = {};
+        const source = {
+            get next() { log += 'n'; throw 1; },
+            get return() { log += 'r'; throw 2; }
+        };
+        const cases = [
+            [NaN, RangeError, 'limit must not be NaN'],
+            [-Infinity, RangeError, 'limit must not be negative'],
+            [2 ** 53, RangeError, 'limit must be less than 2^53'],
+            [Symbol('private'), TypeError, 'Cannot convert symbol to number'],
+            [1n, TypeError, 'Cannot convert BigInt to number']
+        ];
+        for (const key of ['take', 'drop']) {
+            for (const [x, kind, message] of cases) {
+                log = '';
+                const arg = { [Symbol.toPrimitive](hint) { log += hint; return x; } };
+                try { Iterator.prototype[key].call(source, arg); }
+                catch (error) {
+                    if (log !== 'numberr' || !(error instanceof kind) || error.message !== message)
+                        throw 3;
+                    ++count;
+                }
+            }
+            log = '';
+            try {
+                Iterator.prototype[key].call(source, { valueOf() { log += 'v'; throw token; } });
+            } catch (error) {
+                if (error !== token || log !== 'vr') throw 4;
+                ++count;
+            }
+            log = '';
+            try {
+                Iterator.prototype[key].call(source, { [Symbol.toPrimitive]() { return {}; } });
+            } catch (error) {
+                if (!(error instanceof TypeError) || log !== 'r') throw 5;
+                ++count;
+            }
+        }
+        count === 14 &&
+            [1].values().take(-0.5).next().done && [1].values().drop(-0.5).next().value === 1 &&
+            [1].values().take(Infinity).next().value === 1 && [1].values().drop(Infinity).next().done &&
+            [1,2].values().drop('1.8').next().value === 2 &&
+            [1].values().take(Number.MAX_SAFE_INTEGER).next().value === 1
+        ",
+    );
+}
+
+/// Widths and skipped counts reject objects without coercion. A bad width
+/// takes precedence over a bad undersized policy and every rejection closes.
+#[test]
+fn noncoercing_counts() {
+    check(
+        r"
+        let next = 0, closes = 0, reads = 0, checked = 0;
+        const source = {
+            get next() { ++next; },
+            return() { ++closes; return false; }
+        };
+        const bad = new Proxy({}, { get() { ++reads; throw 1; } });
+        function rejects(method, first, second, kind, name) {
+            try { Iterator.prototype[method].call(source, first, second); }
+            catch (error) {
+                if (!(error instanceof kind) || !error.message.startsWith(name)) throw 2;
+                ++checked;
+            }
+        }
+        for (const key of ['chunks', 'windows']) {
+            const name = key === 'chunks' ? 'chunkSize' : 'windowSize';
+            for (const width of [bad, 1.25, NaN, Infinity])
+                rejects(key, width, bad, TypeError, name);
+            for (const width of [-0, -1, 2 ** 32])
+                rejects(key, width, bad, RangeError, name);
+        }
+        rejects('windows', 1, bad, TypeError, 'undersized');
+        for (const skip of [bad, -0.25, NaN, '1'])
+            rejects('includes', 1, skip, TypeError, 'skippedElements');
+        for (const skip of [-1, -Infinity, 2 ** 53])
+            rejects('includes', 1, skip, RangeError, 'skippedElements');
+        next === 0 && reads === 0 && closes === 22 && checked === closes &&
+            [NaN].values().includes(NaN) && [0].values().includes(-0, -0) &&
+            ![1].values().includes(1, Infinity) && ![1].values().includes(1, Number.MAX_SAFE_INTEGER) &&
+            [1].values().chunks(2 ** 32 - 1).next().value[0] === 1 &&
+            [1].values().windows(2 ** 32 - 1, 'allow-partial').next().value[0] === 1
+        ",
+    );
 }

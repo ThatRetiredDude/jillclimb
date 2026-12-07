@@ -5,13 +5,13 @@
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, IteratorMethod};
-use jillclimb_iterator_argument::{Callback, Role};
+use jillclimb_iterator_argument::{Callback, Count, Role};
 use jillclimb_iterator_record::{Progress, Protocol, Record};
 use jillclimb_iterator_result::Resumption;
 use jillclimb_iterator_state::{Cursor, Operation, State};
-use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, Value};
@@ -51,7 +51,7 @@ impl Resume {
                     host, cx.budget, cx.heap, next, result
                 ))
                 .await?;
-                cx.limit(iterator, operation, step)
+                pin!(cx.limit(iterator, operation, step)).await
             }
             Next::Open(op, count, next) => {
                 opened(op, count, next.resume(host, cx.budget, cx.heap, result)?)
@@ -135,14 +135,32 @@ impl<H> Context<'_, H>
 where
     H: HeapHost,
 {
-    fn limit(
+    async fn limit(
         &mut self,
         iterator: ObjectId,
         op: Operation,
         step: CallStep<jillclimb_primitive::Resume>,
     ) -> Result<Work, Fault<H::Error>> {
-        let value = match step {
-            CallStep::Complete(BuiltinStep::Return(value)) => value,
+        let issue = match step {
+            CallStep::Complete(BuiltinStep::Return(value)) => {
+                if let Some(n) =
+                    jillclimb_coerce::to_number(self.host, self.budget, self.heap, value)?
+                {
+                    match Count::limit(n) {
+                        Ok(count) => return self.open(iterator, op, count.number()),
+                        Err(issue) => issue,
+                    }
+                } else if matches!(value, Value::Symbol(_)) {
+                    Diagnostic::Type("Cannot convert symbol to number")
+                } else if matches!(value, Value::BigInt(_)) {
+                    Diagnostic::Type("Cannot convert BigInt to number")
+                } else {
+                    return Err(Fault::InvalidState);
+                }
+            }
+            CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)) => {
+                Diagnostic::Type("Cannot convert limit to a number")
+            }
             CallStep::Complete(error) => return self.invalid(iterator, error),
             CallStep::Call { .. } | CallStep::Forward { .. } => {
                 return Ok(Work::Step(
@@ -150,19 +168,8 @@ where
                 ));
             }
         };
-        let Some(n) = jillclimb_coerce::to_number(self.host, self.budget, self.heap, value)? else {
-            return self.invalid(iterator, TYPE_ERROR);
-        };
-        let count = if n == f64::INFINITY {
-            n
-        } else if !n.is_nan()
-            && let Some(n) = Length::from_index(n)
-        {
-            n.number()
-        } else {
-            return self.invalid(iterator, BuiltinStep::Error(ErrorKind::Range));
-        };
-        self.open(iterator, op, count)
+        let id = pin!(issue.create(self.host, self.budget, self.heap)).await?;
+        self.invalid(iterator, BuiltinStep::Throw(Value::Object(id)))
     }
 
     fn invalid(&mut self, outer: ObjectId, error: BuiltinStep) -> Result<Work, Fault<H::Error>> {
@@ -463,7 +470,7 @@ where
             Hint::Number
         ))
         .await?;
-        cx.limit(iterator, op, step)?
+        pin!(cx.limit(iterator, op, step)).await?
     } else {
         let role = if method == IteratorMethod::Filter {
             Role::Predicate

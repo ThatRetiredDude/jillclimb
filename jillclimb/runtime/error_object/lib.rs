@@ -234,33 +234,45 @@ impl Aggregate {
     }
 }
 
+/// Fixed guest diagnostics cannot observe or coerce the rejected input.
+#[derive(Clone, Copy)]
+pub enum Diagnostic {
+    Type(&'static str),
+    Range(&'static str),
+}
+
+impl Diagnostic {
+    /// Commit a fresh intrinsic error and its own message atomically.
+    pub async fn create<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.check(host)?;
+        let (intrinsic, detail) = match self {
+            Self::Type(detail) => (Intrinsic::TypeErrorPrototype, detail),
+            Self::Range(detail) => (Intrinsic::RangeErrorPrototype, detail),
+        };
+        let prototype = heap.intrinsic(intrinsic)?;
+        pin!(Details::Cause(None).publish(
+            host,
+            budget,
+            heap,
+            prototype,
+            Some(Message::Diagnostic(detail)),
+            None
+        ))
+        .await
+    }
+}
+
 enum Message<T> {
     Guest(T),
     Diagnostic(&'static str),
-}
-
-/// Create a fresh intrinsic `TypeError` without coercing rejected guest values.
-/// Its fixed diagnostic and own property are committed with the error object.
-pub async fn type_error<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    detail: &'static str,
-) -> Result<ObjectId, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    budget.check(host)?;
-    let prototype = heap.intrinsic(Intrinsic::TypeErrorPrototype)?;
-    pin!(Details::Cause(None).publish(
-        host,
-        budget,
-        heap,
-        prototype,
-        Some(Message::Diagnostic(detail)),
-        None
-    ))
-    .await
 }
 
 /// Disposal may combine two throws even if guest code replaced the
