@@ -314,3 +314,68 @@ fn reject_corrupt_weak_captures() {
         Value::Boolean(true)
     );
 }
+
+/// Key conversion runs once per item and may replace the iterator methods.
+/// Both consumers cache next, look up return at close and preserve the throw.
+#[test]
+fn restored_keys_change_iterator_methods() {
+    let policy = Policy::default();
+    let script = |source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(
+        "
+        const sym = Symbol('key'), reason = {};
+        function make(group, fail) {
+            let i = 0, trace = '';
+            const it = {
+                [Symbol.iterator]() { return this },
+                next() {
+                    if (++i === 4) return {done: true};
+                    return {value: group ? i : [key, i]};
+                },
+                return() { trace += 'wrong' }
+            };
+            const key = {
+                [Symbol.toPrimitive](hint) {
+                    trace += hint + i;
+                    it.next = null;
+                    if (i !== 2) return sym;
+                    if (!fail) return '__proto__';
+                    Object.defineProperty(it, 'return', { get() {
+                        trace += 'get';
+                        return function() { if (this === it) trace += 'close'; throw 8; }
+                    }});
+                    throw reason;
+                }
+            };
+            return () => {
+                try {
+                    const r = group ? Object.groupBy(it, () => key) : Object.fromEntries(it);
+                    return !fail && trace === 'string1string2string3' && Object.hasOwn(r, '__proto__') &&
+                        (group ? Object.getPrototypeOf(r) === null && r[sym].join() === '1,3' && r.__proto__[0] === 2
+                               : Object.getPrototypeOf(r) === Object.prototype && r[sym] === 3 && r.__proto__ === 2);
+                } catch (e) {
+                    return fail && e === reason && trace === 'string1string2getclose';
+                }
+            };
+        }
+        const checks = [make(true, true), make(false, true), make(true, false), make(false, false)];
+    ",
+    );
+    let check = script("checks.map(f => f()).join() === 'true,true,true,true'");
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let live = Realm::new(&Local, &policy);
+        run(live.execute(&setup)).unwrap();
+        let mut out = Output::new(encoding);
+        let checkpoint = live.snapshot(&mut out).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut out.input(),
+        ))
+        .unwrap();
+        for realm in [&live, &restored] {
+            assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+        }
+    }
+}
