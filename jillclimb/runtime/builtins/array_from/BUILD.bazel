@@ -8,6 +8,7 @@ interpreter_library(
         "//tests/suites:__subpackages__",
     ],
     deps = [
+        "//jillclimb/runtime/async_step",
         "//jillclimb/runtime/builtins/array_length",
         "//jillclimb/runtime/builtins/array_species",
         "//jillclimb/runtime/builtins/array_write",

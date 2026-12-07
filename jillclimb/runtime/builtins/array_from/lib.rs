@@ -18,35 +18,7 @@ const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 
 type Step = CallStep<Resume>;
 
-/// Await applies to guest values only. Terminal failures never enter
-/// the guest promise rejection or iterator close paths.
-#[derive(Debug)]
-pub enum Operation<R: Copy = Resume> {
-    Run(CallStep<R>),
-    Await(Value, R),
-}
-
-impl Operation {
-    const fn synchronous<E>(self) -> Result<Step, Fault<E>> {
-        match self {
-            Self::Run(step) => Ok(step),
-            Self::Await(..) => Err(Fault::InvalidState),
-        }
-    }
-}
-
-impl<R: Copy> Operation<R> {
-    /// Preserve the callback or await while adding the caller's state.
-    pub fn map_resume<T>(self, map: impl FnOnce(R) -> T) -> Operation<T>
-    where
-        T: Copy,
-    {
-        match self {
-            Self::Run(step) => Operation::Run(step.map_resume(map)),
-            Self::Await(value, next) => Operation::Await(value, map(next)),
-        }
-    }
-}
+pub type Operation<R = Resume> = jillclimb_async_step::AsyncStep<R>;
 
 /// The host and realm are borrowed only for the duration of one native step.
 pub struct Factory<'a, H: HeapHost, C> {
