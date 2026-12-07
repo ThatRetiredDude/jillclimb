@@ -201,7 +201,11 @@ fn callee(heap: &mut Heap<Local>, budget: &mut Budget) -> jillclimb_value::Objec
 }
 
 fn global() -> (Heap<Local>, Environments<Local>, Budget) {
-    let mut budget = Budget::new(&Policy::default());
+    global_with(&Policy::default())
+}
+
+fn global_with(policy: &Policy) -> (Heap<Local>, Environments<Local>, Budget) {
+    let mut budget = Budget::new(policy);
     (rooted_heap(&mut budget), Environments::new(), budget)
 }
 
@@ -707,6 +711,148 @@ fn failed_instantiation_releases_all_replacements() {
         }
         b.host = &READY;
         assert_eq!(run(b.instantiate(&code, Target(0))).unwrap(), Ok(Target(8)));
+    }
+}
+
+/// Every read of retained code must check the current host extent.
+/// Even a short view after staging the first name must leave no declaration behind.
+#[test]
+fn shrinking_code_cannot_publish_a_partial_prologue() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use jillclimb_bytecode::{Declaration, PatternHost, Target};
+    use jillclimb_policy::Resource;
+
+    #[derive(Default)]
+    struct Reads {
+        count: AtomicUsize,
+        short_at: AtomicUsize,
+    }
+
+    struct View<'a> {
+        bytes: Vec<u8>,
+        reads: &'a Reads,
+    }
+
+    impl AsRef<[u8]> for View<'_> {
+        fn as_ref(&self) -> &[u8] {
+            let read = self.reads.count.fetch_add(1, Ordering::Relaxed) + 1;
+            if read == self.reads.short_at.load(Ordering::Relaxed) {
+                return &[];
+            }
+            &self.bytes
+        }
+    }
+
+    impl AsMut<[u8]> for View<'_> {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.bytes
+        }
+    }
+
+    impl Host for &Reads {
+        type Error = fmt::Error;
+
+        fn cancelled(&self) -> bool {
+            false
+        }
+    }
+
+    impl PatternHost for &Reads {
+        type PatternBuffer = <Local as PatternHost>::PatternBuffer;
+
+        async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
+            READY.regexp_pattern(count).await
+        }
+    }
+
+    impl<'a> CodeHost for &'a Reads {
+        type BytecodeBuffer = View<'a>;
+        type VerificationSlots = <Local as CodeHost>::VerificationSlots;
+
+        async fn verification_slots(
+            &self,
+            n: usize,
+        ) -> Result<Self::VerificationSlots, Self::Error> {
+            READY.verification_slots(n).await
+        }
+
+        async fn bytecode_buffer(&self, bytes: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
+            Ok(View {
+                bytes: READY.bytecode_buffer(bytes).await?,
+                reads: self,
+            })
+        }
+    }
+
+    let units = [97, 98, 99, 100];
+    let code = program(
+        Goal::Script,
+        &units,
+        &[
+            Constant::String(Text { start: 0, len: 2 }),
+            Constant::String(Text { start: 2, len: 2 }),
+        ],
+        &[
+            Instruction::Declare {
+                name: ConstantId(0),
+                kind: Declaration::Let,
+            },
+            Instruction::Declare {
+                name: ConstantId(1),
+                kind: Declaration::GlobalFunction,
+            },
+        ],
+    );
+    for limits in [Policy::default(), Policy::permissive()] {
+        let reads = Reads::default();
+        let storage = &reads;
+        let mut memory = Budget::new(&limits);
+        let (retained, lease) = run(code.duplicate(&storage, &mut memory)).unwrap();
+        let attempt = |short_at: usize| {
+            let (mut heap, mut env, mut budget) = global_with(&limits);
+            run(env.reserve(&READY, &mut budget, 1)).unwrap();
+            let mut b = Bindings {
+                host: &READY,
+                budget: &mut budget,
+                heap: &mut heap,
+                env: &mut env,
+                scope: EnvironmentId::GLOBAL,
+            };
+            let slots = b.heap.slot_count().unwrap();
+            let bytes = b.budget.used(Resource::MemoryBytes);
+            reads.count.store(0, Ordering::Relaxed);
+            reads.short_at.store(short_at, Ordering::Relaxed);
+            let result = run(b.instantiate(&retained, Target(0)));
+            let observed = reads.count.load(Ordering::Relaxed);
+            if short_at == 0 {
+                assert_eq!(result, Ok(Ok(Target(2))));
+            } else {
+                assert!(observed >= short_at);
+                assert_eq!(result, Err(Fault::InvalidState), "view {short_at}");
+                assert_eq!(b.heap.slot_count(), Ok(slots));
+                assert_eq!(b.budget.used(Resource::MemoryBytes), bytes);
+                assert_eq!(b.budget.used(Resource::HostOperations), 0);
+                assert_eq!(b.heap.find(b.host, b.budget, &units[..2]), Ok(None));
+                assert_eq!(b.heap.find(b.host, b.budget, &units[2..]), Ok(None));
+                reads.short_at.store(0, Ordering::Relaxed);
+                assert_eq!(run(b.instantiate(&retained, Target(0))), Ok(Ok(Target(2))));
+            }
+            let local = b.heap.find(b.host, b.budget, &units[..2]).unwrap().unwrap();
+            let function = b.heap.find(b.host, b.budget, &units[2..]).unwrap().unwrap();
+            b.initialize(local, Value::Null).unwrap();
+            assert_eq!(b.load(local, false), Ok(Access::Value(Value::Null)));
+            assert_eq!(b.load(function, false), Ok(Access::Value(Value::Undefined)));
+            observed
+        };
+        let count = attempt(0);
+        assert!(count > 0);
+        for index in 1..=count {
+            attempt(index);
+        }
+        drop(retained);
+        drop(lease);
+        assert_eq!(memory.used(Resource::MemoryBytes), 0);
     }
 }
 
