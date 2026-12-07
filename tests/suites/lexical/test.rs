@@ -268,6 +268,25 @@ fn separate_global_roots() {
         env: &mut env,
         scope: root,
     };
+    // A stale selection must not split one prologue between two realms.
+    for (scope, active) in [(root, RealmId::PRIMARY), (EnvironmentId::GLOBAL, child)] {
+        b.scope = scope;
+        b.heap.enter_realm(active).unwrap();
+        let global = b.heap.intrinsic(Intrinsic::Global).unwrap();
+        let slots = b.heap.slot_count().unwrap();
+        assert_eq!(
+            run(b.instantiate(&program, Target(0))),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(b.heap.slot_count(), Ok(slots));
+        assert_eq!(b.env.own(b.host, b.budget, scope, y), Ok(None));
+        assert!(
+            b.heap
+                .own(b.host, b.budget, global, PropertyKey::String(x))
+                .unwrap()
+                .is_none()
+        );
+    }
     for (scope, realm, value) in [
         (root, child, Value::Null),
         (EnvironmentId::GLOBAL, RealmId::PRIMARY, Value::Number(4.0)),
