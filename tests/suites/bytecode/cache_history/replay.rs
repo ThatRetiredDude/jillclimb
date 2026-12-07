@@ -1016,3 +1016,64 @@ fn migrated_import_requires_a_fresh_grant() {
         }
     }
 }
+
+/// Cached global declarations must respect each receiving realm's earlier
+/// lexical bindings and restricted properties, even after re-export.
+#[test]
+fn migrated_declarations_use_the_receiving_global() {
+    let policy = Policy::default();
+    let load = import_policy(&policy);
+    let script =
+        |source: &str| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let assigned = script(
+        "o === globalThis.o && o.self === o &&
+         !Object.getOwnPropertyDescriptor(globalThis, 'o').enumerable",
+    );
+    for (fixture, name, property_error) in [
+        (first(&PARAMETERS, "top"), "add", Some(ErrorKind::Type)),
+        (first(&PROGRAMS, "cycle"), "o", None),
+    ] {
+        assert_eq!(fixture.header.version, 4);
+        let case = fixture.case;
+        let fresh = run(compile(&Local, case.source, case.options, &policy)).unwrap();
+        let migrated = fixture.load(&fixture.records, &load);
+        let reused = run(import_cache(
+            &Local,
+            case.source,
+            case.options,
+            &load,
+            &mut export_cache(&migrated),
+        ))
+        .unwrap();
+        let lexical = script(&format!("let {name}=17;"));
+        // Non-configurable, writable, non-enumerable data properties admit
+        // a var initializer, but CanDeclareGlobalFunction rejects them.
+        let property = script(&format!(
+            "Object.defineProperty(globalThis, '{name}', {{value:17, writable:true}})"
+        ));
+        let unchanged = script(&format!("{name}===17"));
+        for program in [&fresh, &migrated, &reused] {
+            for (setup, expected) in [
+                (&lexical, Some(ErrorKind::Syntax)),
+                (&property, property_error),
+            ] {
+                let realm = Realm::new(&Local, &policy);
+                run(realm.execute(setup)).unwrap();
+                let result = run(realm.execute(program));
+                if let Some(kind) = expected {
+                    let Err(ExecutionError::Exception(value)) = result else {
+                        panic!("expected global declaration rejection");
+                    };
+                    assert_eq!(realm.error_kind(value).unwrap(), Some(kind));
+                    assert_eq!(
+                        run(realm.execute(&unchanged)).unwrap(),
+                        Value::Boolean(true)
+                    );
+                } else {
+                    assert_eq!(result.unwrap(), Value::Boolean(true));
+                    assert_eq!(run(realm.execute(&assigned)).unwrap(), Value::Boolean(true));
+                }
+            }
+        }
+    }
+}
