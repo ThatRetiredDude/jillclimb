@@ -265,6 +265,78 @@ fn changed_frame_view() {
     }
 }
 
+/// Broken syntax links and spans must fail sizing. A mismatched `BigInt`
+/// token fails emission. Both release provisional storage before retry.
+#[test]
+fn malformed_postorder_tree() {
+    let source = "'é'; 'b'";
+    let options = CompileOptions::default();
+    let mut nodes = Vec::new();
+    let a = append(&mut nodes, source, Kind::String, "'é'", &[]);
+    let first = append(&mut nodes, source, Kind::ExpressionStatement, "", &[a]);
+    let b = append(&mut nodes, source, Kind::String, "'b'", &[]);
+    let last = append(&mut nodes, source, Kind::ExpressionStatement, "", &[b]);
+    let root = append(&mut nodes, source, Kind::Script, "", &[first, last]);
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut host = Storage {
+            pause: Some(Request::Code),
+            ..Storage::default()
+        };
+        let mut budget = Budget::new(&policy);
+        let mut reject = |edit: &dyn Fn(&mut [Node])| {
+            let mut changed = nodes.clone();
+            edit(&mut changed);
+            let paid = budget.used(Resource::CompileWork);
+            assert!(
+                matches!(
+                    poll(lower(&host, &mut budget, source, options, &changed)),
+                    Poll::Ready(Err(Fault::InvalidState))
+                ),
+                "{changed:?}"
+            );
+            assert!(budget.used(Resource::CompileWork) > paid);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        };
+        reject(&|n| n[first].first_child = Id::new(first));
+        reject(&|n| n[first].parent = Id::new(a));
+        reject(&|n| n[last].next = Id::new(first));
+        reject(&|n| n[last].next = Id::new(nodes.len()));
+        reject(&|n| n[a].parent = Id::new(last));
+        reject(&|n| n[last].parent = None);
+        reject(&|n| n[root].first_child = Id::new(last));
+        reject(&|n| n[a].token.end = 2); // Inside the UTF-8 encoding of é.
+
+        let mut changed = nodes.clone();
+        changed[b].kind = Kind::BigInt;
+        assert!(poll(lower(&host, &mut budget, source, options, &changed)).is_pending());
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        host.pause = None;
+        let paid = budget.used(Resource::CompileWork);
+        assert!(matches!(
+            poll(lower(&host, &mut budget, source, options, &changed)),
+            Poll::Ready(Err(Fault::InvalidState))
+        ));
+        assert!(budget.used(Resource::CompileWork) > paid);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+
+        let Poll::Ready(Ok(program)) = poll(lower(&host, &mut budget, source, options, &nodes))
+        else {
+            panic!("retry failed")
+        };
+        for (index, expected) in [(0, 0xe9), (1, 0x62)] {
+            let Some(Constant::String(text)) = program.constant(ConstantId(index)) else {
+                panic!("missing string")
+            };
+            assert!(program.text(text).unwrap().eq([expected]));
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), program.byte_len());
+    }
+}
+
 /// A failed emission releases both allocations and keeps completed work charged.
 #[test]
 fn emission_exhaustion() {
