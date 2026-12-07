@@ -66,11 +66,14 @@ fn sealed_action() -> Result<()> {
         register_child(&dir, 8).unwrap_err().kind(),
         std::io::ErrorKind::AlreadyExists
     );
+    fs::write(dir.join(format!("8-{ID}.profraw")), image())?;
     action().seal(&dir, 7, 0)?;
     let profiles = action().open(&dir)?;
     assert_eq!(profiles.parent, 7);
-    assert_eq!(profiles.children[&8], "fixture/child\n");
-    let measured = profiles.raw[&7].verify(ID)?;
+    let children = profiles.children.unwrap();
+    assert_eq!(children.program, "fixture/child\n");
+    assert_eq!(children.raw[&8].verify(ID)?.hits, 3);
+    let measured = profiles.primary.verify(ID)?;
     assert_eq!(measured.size, 240);
     assert_eq!(measured.hits, 3);
     for wrong in [
@@ -156,7 +159,7 @@ fn single_image() -> Result<()> {
         let dir = directory(&format!("image{index}"))?;
         fs::write(dir.join(format!("7-{ID}.profraw")), bad)?;
         action().seal(&dir, 7, 0)?;
-        action().open(&dir)?.raw[&7].verify(ID).unwrap_err();
+        action().open(&dir)?.primary.verify(ID).unwrap_err();
     }
     Ok(())
 }
@@ -179,10 +182,28 @@ fn atomic_child_identity() -> Result<()> {
     for (index, path) in ["", "wrong\n"].into_iter().enumerate() {
         let dir = directory(&format!("identity{index}"))?;
         fs::write(dir.join(format!("7-{ID}.profraw")), image())?;
+        fs::write(dir.join(format!("8-{ID}.profraw")), image())?;
         declare_child(&dir, "expected")?;
         fs::write(dir.join("8.child"), path)?;
         action().seal(&dir, 7, 0)?;
         assert!(action().open(&dir).is_err());
     }
+    Ok(())
+}
+
+/// A successful action and a complete sibling cannot excuse a lost profile.
+#[test]
+fn missing_registered_child() -> Result<()> {
+    let dir = directory("lost")?;
+    declare_child(&dir, "fixture/peer")?;
+    register_child(&dir, 8)?;
+    register_child(&dir, 9)?;
+    fs::write(dir.join(format!("7-{ID}.profraw")), image())?;
+    fs::write(dir.join(format!("9-{ID}.profraw")), image())?;
+    action().seal(&dir, 7, 0)?;
+    let Err(error) = action().open(&dir) else {
+        panic!("accepted an incomplete set of subprocess profiles");
+    };
+    assert_eq!(error.to_string(), "missing subprocess profile for PID 8");
     Ok(())
 }

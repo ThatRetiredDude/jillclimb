@@ -45,10 +45,8 @@
 //! Bazel graph, events, test logs, file digests and all process launches.
 //! A child killed before entering the launcher leaves no receipt. For each
 //! action compare the executed spawn/output sites in the parent's LLVM profile
-//! with the child markers and raw files. Inspect nested launches too. Reject
-//! missing interpreter processes and any unexplained differences. Document
-//! killed synthetic peers only after checking that they cannot reach the
-//! interpreter. `MISSING_HOST_ONLY` counts registered children lacking profiles.
+//! with the child markers and raw files. Inspect nested launches too. Require
+//! exact agreement for every child, including synthetic transport peers.
 //! External lint runners must still pass. They do not emit Rust profiles.
 //!
 //! `members.tsv` and `objects.sha256` identify the executable and archive inputs.
@@ -167,7 +165,6 @@ struct Collection {
     receipts: File,
     raw: Vec<PathBuf>,
     ids: BTreeSet<String>,
-    missing: usize,
     total: u128,
 }
 
@@ -190,7 +187,6 @@ impl Collection {
             receipts,
             raw: Vec::new(),
             ids: BTreeSet::new(),
-            missing: 0,
             total: 0,
         })
     }
@@ -213,34 +209,19 @@ impl Collection {
         if fs::read(dir.join("programs.sha256"))? != sha256(Path::new("bazel-bin"), names)? {
             return Err("action executable digest changed".into());
         }
-        self.profile(
-            target,
-            index,
-            profiles.parent,
-            target,
-            &profiles.raw[&profiles.parent],
-        )?;
-        if child.is_some() == profiles.children.is_empty() {
-            return Err("missing or unexpected subprocess launches".into());
-        }
-        for (pid, name) in profiles.children {
-            let program = child.ok_or("undeclared child")?;
-            if name != format!("{}\n", program.short) {
-                return Err("subprocess does not match the declared binary".into());
-            }
-            match profiles.raw.get(&pid) {
-                Some(raw) => self.profile(target, index, pid, program, raw)?,
-                None if program.kind == "host" => {
-                    // The transport controls kill synthetic peers. Every such
-                    // absence needs independent review against the test log.
-                    self.missing += 1;
-                    writeln!(
-                        self.receipts,
-                        "{}\t{index}\t{pid}\t{}\t{}\t-\t-\t-\tMISSING_HOST_ONLY",
-                        target.label, program.label, program.id
-                    )?;
+        self.profile(target, index, profiles.parent, target, &profiles.primary)?;
+        match (child, profiles.children) {
+            (Some(program), Some(children)) => {
+                if children.program != format!("{}\n", program.short) {
+                    return Err("subprocess does not match the declared binary".into());
                 }
-                None => return Err(format!("missing interpreter profile for PID {pid}").into()),
+                for (pid, raw) in children.raw {
+                    self.profile(target, index, pid, program, &raw)?;
+                }
+            }
+            (None, None) => {}
+            (None, Some(_)) | (Some(_), None) => {
+                return Err("missing or unexpected subprocess launches".into());
             }
         }
         Ok(())
@@ -439,11 +420,7 @@ fn main() -> Result<()> {
         ],
         "llvm-report.txt",
     )?;
-    println!(
-        "Collected {} profiles. {} missing host-only profiles require review.",
-        collection.raw.len(),
-        collection.missing
-    );
+    println!("Collected {} profiles.", collection.raw.len());
     Ok(())
 }
 

@@ -66,24 +66,27 @@ impl Action<'_> {
                 return Err(format!("unexpected output {name}").into());
             }
         }
-        if !raw.contains_key(&parent)
-            || raw
-                .keys()
-                .any(|p| *p != parent && !children.contains_key(p))
-        {
-            return Err("missing parent profile or unregistered child".into());
+        let primary = raw.remove(&parent).ok_or("missing parent profile")?;
+        if let Some(id) = children.keys().find(|id| !raw.contains_key(*id)) {
+            return Err(format!("missing subprocess profile for PID {id}").into());
+        }
+        if raw.len() != children.len() {
+            return Err("unregistered child".into());
         }
         let declaration = dir.join("child.path");
-        if declaration.try_exists()? || !children.is_empty() {
-            let path = fs::read_to_string(declaration)?;
-            if children.is_empty() || children.values().any(|record| *record != path) {
+        let children = if declaration.try_exists()? || !children.is_empty() {
+            let program = fs::read_to_string(declaration)?;
+            if children.is_empty() || children.values().any(|record| *record != program) {
                 return Err("missing or inconsistent child receipts".into());
             }
-        }
+            Some(Children { program, raw })
+        } else {
+            None
+        };
         Ok(Profiles {
             parent,
+            primary,
             children,
-            raw,
         })
     }
 
@@ -97,7 +100,13 @@ impl Action<'_> {
 
 pub struct Profiles {
     pub parent: u32,
-    pub children: BTreeMap<u32, String>,
+    pub primary: Raw,
+    pub children: Option<Children>,
+}
+
+/// Every registered launch of this program has a distinct sealed raw image.
+pub struct Children {
+    pub program: String,
     pub raw: BTreeMap<u32, Raw>,
 }
 
