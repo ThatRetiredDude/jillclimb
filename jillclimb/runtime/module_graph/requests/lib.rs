@@ -1,7 +1,6 @@
 //! Explicit, per-evaluation authority for static module requests.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::future::Future;

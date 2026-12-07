@@ -1,6 +1,5 @@
 //! Realm storage and locale resolution for ECMA-402 number formatting.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

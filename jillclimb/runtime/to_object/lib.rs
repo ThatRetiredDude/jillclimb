@@ -1,6 +1,5 @@
 //! ECMAScript conversion of primitives to fresh wrapper objects.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

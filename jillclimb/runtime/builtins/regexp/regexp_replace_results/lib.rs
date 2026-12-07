@@ -1,6 +1,5 @@
 //! Resolve the collected results of an observable `RegExp` exec in order.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

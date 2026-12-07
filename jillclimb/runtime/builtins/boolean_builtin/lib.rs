@@ -1,6 +1,5 @@
 //! ECMA-262 Boolean constructor and prototype methods.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

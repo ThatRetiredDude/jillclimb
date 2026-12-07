@@ -1,6 +1,5 @@
 //! Collect ordered own properties for Object and Reflect.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

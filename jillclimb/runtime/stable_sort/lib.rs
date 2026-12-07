@@ -2,7 +2,6 @@
 //! Comparisons return to the VM. The caller retains the same metered
 //! window of values until sorting finishes or a comparison throws.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 

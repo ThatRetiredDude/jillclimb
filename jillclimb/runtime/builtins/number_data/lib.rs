@@ -1,6 +1,5 @@
 //! Immutable number patterns and labels from the pinned CLDR release.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::iter::Copied;
 use core::slice::Iter;

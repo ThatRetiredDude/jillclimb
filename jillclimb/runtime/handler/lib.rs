@@ -1,5 +1,4 @@
 //! Exception regions in a single guest frame.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::ops::Range;

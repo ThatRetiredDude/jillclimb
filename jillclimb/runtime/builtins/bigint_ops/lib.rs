@@ -1,6 +1,5 @@
 //! `BigInt` operations on evaluated primitive operands in one realm.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::pin::pin;

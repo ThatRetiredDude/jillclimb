@@ -1,7 +1,6 @@
 //! Flat ECMAScript syntax in postorder. The root is the last node.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
 

@@ -1,7 +1,6 @@
 //! Observable construction and invocation of `Intl.DateTimeFormat`.
 //! Arguments and callbacks belong to the current VM frame.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

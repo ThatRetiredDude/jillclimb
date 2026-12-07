@@ -4,7 +4,6 @@
 //! enumeration cursor cannot replace one half with another valid half.
 //! The caller supplies the exact window of the verified instruction.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_binary::to_uint32;
 use jillclimb_bytecode::Cursor;

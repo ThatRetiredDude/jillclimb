@@ -1,7 +1,6 @@
 //! Private for-in cursors. Slot order encodes a queue of pending keys
 //! and a stack of visited keys. Snapshots store roles instead of links.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_value::{ObjectId, StringId};
 

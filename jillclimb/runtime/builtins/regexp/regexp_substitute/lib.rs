@@ -1,7 +1,6 @@
 //! Assemble completed `RegExp` replacements from an immutable frame window.
 //! No guest access or conversion callback takes place during either pass.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

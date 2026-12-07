@@ -1,6 +1,5 @@
 //! Synchronous iterator lifetime during array destructuring.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{CodeHost, Condition, Constant, Forward, Instruction, Register, UnaryOp};

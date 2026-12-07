@@ -1,5 +1,4 @@
 //! Keyed collection built-ins and explicit guest continuations.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

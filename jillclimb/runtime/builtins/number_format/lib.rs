@@ -4,7 +4,6 @@
 //! non-undefined argument, even when the receiver is NaN or infinite.
 //! Use None for both absent and undefined arguments.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::fmt;

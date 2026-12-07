@@ -2,7 +2,6 @@
 //! Captures are UTF-16 ranges into a single immutable subject.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::ops::Range;
 

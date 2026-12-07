@@ -1,7 +1,6 @@
 //! Shared operations for grammar productions on the explicit parser stack.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt;
 

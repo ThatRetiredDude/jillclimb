@@ -1,7 +1,6 @@
 //! Observable `RegExp` split operations on explicit guest frames.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::ops::Range;
 use core::pin::pin;

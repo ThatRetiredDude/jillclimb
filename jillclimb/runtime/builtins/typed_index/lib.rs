@@ -1,6 +1,5 @@
 //! Numeric keys of ECMAScript integer-indexed exotic objects.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_length::Length;
 use jillclimb_policy::Fault;

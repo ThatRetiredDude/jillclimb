@@ -1,7 +1,6 @@
 //! Integral Temporal duration fields and exact time arithmetic.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_binary::{from_int64, to_int64, to_uint32};
 use jillclimb_math::trunc;

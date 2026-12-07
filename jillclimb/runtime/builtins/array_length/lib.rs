@@ -1,6 +1,5 @@
 //! Resumable `LengthOfArrayLike` including getter and object coercion effects.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

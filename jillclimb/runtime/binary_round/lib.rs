@@ -1,6 +1,5 @@
 //! Round an exact binary magnitude once to the nearest binary64, ties to even.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 

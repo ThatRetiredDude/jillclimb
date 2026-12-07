@@ -1,6 +1,5 @@
 //! Links between provisional heap objects and their buffer storage.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};

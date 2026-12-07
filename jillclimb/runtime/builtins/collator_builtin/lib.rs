@@ -1,6 +1,5 @@
 //! ECMA-402 `Intl.Collator` and `String.prototype.localeCompare`.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::cmp::Ordering;

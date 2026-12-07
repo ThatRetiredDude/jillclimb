@@ -1,6 +1,5 @@
 //! Validation and atomic changes to the internal slots of regular expressions.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,7 +1,6 @@
 //! ECMA-262 pattern matching with explicit continuations and backtracking.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::ops::Range;
 

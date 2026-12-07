@@ -1,6 +1,5 @@
 //! Resumable indexed Array searches over array-like receivers.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

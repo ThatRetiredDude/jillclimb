@@ -1,6 +1,5 @@
 //! Resolved ECMA-402 number options carried by a formatter instance.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::fmt;

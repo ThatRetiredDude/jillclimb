@@ -1,7 +1,6 @@
 //! Gregorian civil dates and ISO week dates. The year before 1 CE is 0.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 const EPOCH: i32 = 719_162; // Days from 0001-01-01 to 1970-01-01.
 const CYCLE: i32 = 146_097; // Days in 400 years.

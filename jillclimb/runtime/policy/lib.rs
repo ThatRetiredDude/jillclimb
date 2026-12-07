@@ -1,5 +1,4 @@
 //! Resource accounting shared by compilation, verification and execution.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::convert::Infallible;

@@ -1,7 +1,6 @@
 //! Pinned CLDR labels for the shared proleptic calendars.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt::{self, Display, Formatter};
 

@@ -1,6 +1,5 @@
 //! ECMA-402 currency codes and sanctioned measurement units.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::iter::Copied;
 use core::slice::Iter;

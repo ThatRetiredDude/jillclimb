@@ -1,7 +1,6 @@
 //! Declarative environment records (ECMA-262 §9.1). Names are interned
 //! string handles. Closures retain the environment, sharing its bindings.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::future::Future;
 use core::num::NonZeroU32;

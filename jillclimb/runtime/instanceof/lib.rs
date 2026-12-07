@@ -1,6 +1,5 @@
 //! `InstanceofOperator` and `Function.prototype[Symbol.hasInstance]`.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};

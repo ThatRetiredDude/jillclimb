@@ -1,6 +1,5 @@
 //! Class private elements have lexical identities and their own per-object list.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
 

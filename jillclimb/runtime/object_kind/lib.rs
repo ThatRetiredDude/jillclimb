@@ -1,6 +1,5 @@
 //! Flat object internal slots shared by the heap and the interpreter.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_buffers::BufferId;
 use jillclimb_collection::{CollectionId, CollectionIterator};

@@ -1,6 +1,5 @@
 //! Private promise handlers for one suspension. Both identities must
 //! agree on their source, linkage and opposite settlement roles.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};

@@ -2,7 +2,6 @@
 //! suspend the consumer on the VM stack. Terminal faults bypass closing and
 //! rejection, including when a user-defined iterator is already open.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

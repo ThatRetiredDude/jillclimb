@@ -1,6 +1,5 @@
 //! `String.prototype.replace` and `replaceAll` on primitive inputs.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

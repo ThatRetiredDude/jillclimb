@@ -1,6 +1,5 @@
 //! Typed array searches and construction from a view's elements.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_binary::Numeric;

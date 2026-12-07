@@ -1,6 +1,5 @@
 //! For-in, for-of and for-await-of heads, bindings and cleanup.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{

@@ -1,5 +1,4 @@
 //! Check frame-relative lexical depths on all reachable control-flow edges.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::convert::Infallible;

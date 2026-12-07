@@ -1,7 +1,6 @@
 //! ECMAScript Date strings with UTC as the system time zone.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::fmt::{self, Display, Write};

@@ -1,7 +1,6 @@
 //! ECMA-402 list patterns for the bundled CLDR locales.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_number_locale::Families;
 

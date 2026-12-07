@@ -1,6 +1,5 @@
 //! Proxy property access, prototype and extensibility internal methods.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

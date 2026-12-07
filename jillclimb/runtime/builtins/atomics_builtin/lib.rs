@@ -1,6 +1,5 @@
 //! ECMA-262 Atomics for a single, nonblocking agent with exclusive buffers.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

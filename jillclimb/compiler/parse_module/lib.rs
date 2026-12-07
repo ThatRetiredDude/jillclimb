@@ -1,7 +1,6 @@
 //! Static import and export declarations in a module body (ECMA-262 §16.2).
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_lexer::{Kind as TokenKind, Token};
 use jillclimb_parse_core::{Action, Error, Form, Mark, ParseError, Reader, Rule, span};

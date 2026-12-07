@@ -1,7 +1,6 @@
 //! ECMAScript iterator chunks and windows. Scratch grows on receipt
 //! of values. Sliding windows retain two immutable blocks between calls.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
 use core::pin::pin;

@@ -2,7 +2,6 @@
 //! properties known to differ in a prefix of the key's hash. The caller
 //! still compares exact keys and keeps the original list for enumeration.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::Fault;
 use jillclimb_value::PropertyKey;

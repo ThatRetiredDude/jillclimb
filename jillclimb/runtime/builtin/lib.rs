@@ -1,6 +1,5 @@
 //! Dispatch through the native identity stored in a realm's function object.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

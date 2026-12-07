@@ -1,6 +1,5 @@
 //! Reconcile retained storage when a historical writer used different slot sizes.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::fmt;

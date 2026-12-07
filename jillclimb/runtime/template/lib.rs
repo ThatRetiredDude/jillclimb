@@ -1,7 +1,6 @@
 //! ECMA-262 `GetTemplateObject` for a verified site in retained code.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

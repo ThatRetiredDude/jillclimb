@@ -1,7 +1,6 @@
 //! Localized time-zone names from the pinned IANA and CLDR data.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_date_style::{Language, TimeZone, ZoneName};
 use jillclimb_time_zone::Zone;

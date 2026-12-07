@@ -1,6 +1,5 @@
 //! VM property references that can reach a typed array's indexed elements.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,7 +1,6 @@
 //! Bounded scratch shared while loading and linking a source-text module graph.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 

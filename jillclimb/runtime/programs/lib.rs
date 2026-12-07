@@ -1,7 +1,6 @@
 //! Immutable code retained by closures and modules in a single realm.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::future::Future;
 use core::mem;

@@ -1,7 +1,6 @@
 //! JSON traversal captures an array length or ordered property names.
 //! Access to the corresponding values remains live until each visit.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::ops::Range;
 use core::pin::pin;

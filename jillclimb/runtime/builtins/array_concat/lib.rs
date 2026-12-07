@@ -1,7 +1,6 @@
 //! Array.prototype.concat. Determine spreadability and length separately
 //! for each item, after any observable work on the previous item.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

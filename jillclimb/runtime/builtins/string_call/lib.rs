@@ -1,7 +1,6 @@
 //! Resumable String built-ins. Complete each observable conversion before
 //! reading the next operand, then dispatch the resulting primitives.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,6 +1,5 @@
 //! Private elements use the captured class identity and the receiver itself.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::convert::Infallible;
 use core::pin::pin;

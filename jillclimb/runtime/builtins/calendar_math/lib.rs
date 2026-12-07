@@ -1,6 +1,5 @@
 //! Temporal calendar arithmetic over epoch days and ordinal months.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_binary::{from_int64, to_int64};
 use jillclimb_calendar::{Calendar, Overflow};

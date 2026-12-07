@@ -1,7 +1,6 @@
 //! Ordered `Temporal.Duration.compare` operand and option conversions.
 //! Completed operands occupy metered registers in the native VM frame.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::pin::pin;

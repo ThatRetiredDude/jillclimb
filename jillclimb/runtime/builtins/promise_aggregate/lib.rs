@@ -2,7 +2,6 @@
 //! Staging the output and the last callback's state together prevents a
 //! failed reservation from consuming an element or exposing partial data.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

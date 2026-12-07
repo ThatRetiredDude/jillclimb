@@ -2,7 +2,6 @@
 //! before observing options. Keep selected spellings in metered registers.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

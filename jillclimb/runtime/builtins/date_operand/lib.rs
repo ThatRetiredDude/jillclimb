@@ -1,6 +1,5 @@
 //! ECMA-402 date-time operands after observable coercion.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::mem::discriminant;
 

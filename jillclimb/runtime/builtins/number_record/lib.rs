@@ -1,6 +1,5 @@
 //! Logical snapshot fields of number formatters and plural rules.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_intl_available::NAME_WIDTH;
 use jillclimb_number_style::{

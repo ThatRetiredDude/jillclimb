@@ -1,7 +1,6 @@
 //! ECMA-262 `Iterator.prototype.join`. Retain converted primitives in
 //! a metered native frame and copy their spellings once into the result.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

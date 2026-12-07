@@ -1,6 +1,5 @@
 //! Error constructors and generic, ordered error string conversion.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,7 +1,6 @@
 //! ECMA-262 `IteratorToList` and ECMA-402 `StringListFromIterable` using
 //! a metered native frame's registers.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

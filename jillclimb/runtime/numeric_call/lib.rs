@@ -1,6 +1,5 @@
 //! Numeric operations that share the calling realm's integer store.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

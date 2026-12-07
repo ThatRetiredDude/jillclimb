@@ -1,7 +1,6 @@
 //! Class definitions, including static blocks, fields, and private methods.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_parse_core::{Action, Context, Error, Form, FunctionKind, Mark, Reader, Rule, span};
 use jillclimb_parse_name::{Method, method_prefix, starts_name, static_name};

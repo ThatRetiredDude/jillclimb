@@ -1,7 +1,6 @@
 //! ECMA-262 `SpeciesConstructor` for operations that immediately construct
 //! their result. Only the fallback and the next property survive guest code.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

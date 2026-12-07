@@ -1,6 +1,5 @@
 //! Integer-indexed property operations and numeric conversion for buffer views.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::ops::Range;
 use core::pin::pin;

@@ -1,6 +1,5 @@
 //! Ordered reads, optional mapping and integer-indexed writes for typed arrays.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

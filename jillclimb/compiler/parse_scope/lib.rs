@@ -1,7 +1,6 @@
 //! Declaration early errors on a postorder tree with resolved cover grammars.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_lexer::identifier_chars;
 use jillclimb_parse_core::ParseError;

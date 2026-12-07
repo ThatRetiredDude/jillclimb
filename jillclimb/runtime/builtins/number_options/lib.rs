@@ -1,6 +1,5 @@
 //! Resolve number and plural options in ECMA-402 observable order.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

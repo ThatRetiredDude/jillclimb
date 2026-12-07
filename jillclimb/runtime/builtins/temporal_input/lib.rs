@@ -2,7 +2,6 @@
 //! each supplied field converted before fetching the next one.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_call::ErrorKind;

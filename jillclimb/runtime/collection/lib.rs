@@ -1,7 +1,6 @@
 //! ECMA-262 §24 keyed collections. A digital search tree indexes interned
 //! keys. A separate forward list preserves insertion order for live cursors.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
 use core::pin::pin;

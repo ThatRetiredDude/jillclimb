@@ -1,5 +1,4 @@
 //! Installed locales and resolved options for `Intl.DisplayNames`.
-#![forbid(unsafe_code)]
 #![no_std]
 
 macro_rules! choices {

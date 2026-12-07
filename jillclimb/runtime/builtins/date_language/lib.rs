@@ -2,7 +2,6 @@
 //! snapshot verification share the same canonical base names.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Language {

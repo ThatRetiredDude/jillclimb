@@ -1,7 +1,6 @@
 //! Context-sensitive early errors on the resolved, postorder syntax tree.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_lexer::identifier_chars;
 use jillclimb_parse_core::{Context, Error, FunctionKind, ParseError, reserved};

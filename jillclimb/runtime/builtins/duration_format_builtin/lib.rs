@@ -1,7 +1,6 @@
 //! `Intl.DurationFormat` and `Temporal.Duration.prototype.toLocaleString`.
 //! Option and operand reads use the same resumable Temporal conversions.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

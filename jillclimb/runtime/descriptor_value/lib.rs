@@ -1,6 +1,5 @@
 //! Conversion between ECMAScript property descriptors and guest objects.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

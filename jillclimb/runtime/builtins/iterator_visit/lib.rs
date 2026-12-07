@@ -1,7 +1,6 @@
 //! Synchronous consumers of `IteratorStepValue`. The VM invokes each
 //! getter, next method and callback on the metered guest frame stack.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};

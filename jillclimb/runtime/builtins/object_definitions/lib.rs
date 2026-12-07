@@ -1,7 +1,6 @@
 //! ECMA-262 `ObjectDefineProperties`. Finish descriptor conversion before
 //! defining any properties. Guest calls are returned to the VM.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

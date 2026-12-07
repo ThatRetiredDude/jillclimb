@@ -1,6 +1,5 @@
 //! ECMA-402 `FormatNumericToString` for finite decimal magnitudes.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::convert::Infallible;

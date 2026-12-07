@@ -1,6 +1,5 @@
 //! Reflect number and plural options using ordered data properties.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::iter::once;
 use core::pin::pin;

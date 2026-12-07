@@ -1,6 +1,5 @@
 //! The byte and UTF-16 transformations for ECMA-262 `Uint8Array` codecs.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_utf16::Hex;

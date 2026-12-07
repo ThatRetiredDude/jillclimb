@@ -1,6 +1,5 @@
 //! Iterator protocol expressed in ordinary guest calls.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{CodeHost, Condition, Constant, Forward, Instruction, Register};

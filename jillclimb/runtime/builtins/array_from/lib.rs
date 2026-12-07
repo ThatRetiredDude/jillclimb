@@ -1,7 +1,6 @@
 //! ECMAScript Array factories. The VM retains the arguments,
 //! including the mapper and its receiver, across guest callbacks.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

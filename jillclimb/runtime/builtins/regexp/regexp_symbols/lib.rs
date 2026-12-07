@@ -1,6 +1,5 @@
 //! Native regular expression match, search and iteration protocols.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

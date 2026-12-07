@@ -1,7 +1,6 @@
 //! Localized date and time patterns. Formatting and parts use the same text.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
 use core::ops::Range;

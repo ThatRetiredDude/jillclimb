@@ -1,6 +1,5 @@
 //! Read and reflect duration formatter options in ECMA-402 table order.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,6 +1,5 @@
 //! Resolve guest bindings and properties against realm-local state.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

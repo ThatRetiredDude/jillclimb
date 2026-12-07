@@ -1,7 +1,6 @@
 //! Disposable stack slots and captured calls. Restore derives both the
 //! resource links and the current owner in heap insertion order.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};

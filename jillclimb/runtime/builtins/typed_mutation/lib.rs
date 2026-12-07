@@ -1,6 +1,5 @@
 //! Resumable arguments and array-like sources of typed array mutations.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

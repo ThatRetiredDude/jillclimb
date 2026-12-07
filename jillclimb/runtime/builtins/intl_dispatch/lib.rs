@@ -1,7 +1,6 @@
 //! Intl calls that only require a realm heap. The VM handles methods
 //! that need its `BigInt` store or a variable-size argument window first.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

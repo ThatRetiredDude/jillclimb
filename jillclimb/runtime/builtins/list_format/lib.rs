@@ -2,7 +2,6 @@
 //! a fresh array of parts in unpublished heap storage.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intl_record::{Data, Parts, Size};

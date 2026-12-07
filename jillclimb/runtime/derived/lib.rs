@@ -1,5 +1,4 @@
 //! Resolve a super call in the enclosing constructor's function environment.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

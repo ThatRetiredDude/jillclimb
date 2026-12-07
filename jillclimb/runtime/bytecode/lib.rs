@@ -1,6 +1,5 @@
 //! Realm-independent ECMAScript bytecode and its structural verifier.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::future::Future;
 use core::num::NonZeroU32;

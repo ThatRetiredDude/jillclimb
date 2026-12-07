@@ -1,6 +1,5 @@
 //! Immutable values and explicit delimiters for two-pass JSON rendering.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

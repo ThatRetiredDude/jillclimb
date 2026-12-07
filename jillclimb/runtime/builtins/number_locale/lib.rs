@@ -1,6 +1,5 @@
 //! Canonical locale identities for resolved number formatters.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_numbering_system::System;
 

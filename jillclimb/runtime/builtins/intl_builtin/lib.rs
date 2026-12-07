@@ -1,6 +1,5 @@
 //! ECMAScript string normalization and default Unicode text segmentation.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

@@ -1,7 +1,6 @@
 //! Unicode properties accepted in `ECMAScript` regular expression escapes.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 static TABLES: Tables = include!("tables.inc");
 

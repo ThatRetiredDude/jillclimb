@@ -1,6 +1,5 @@
 //! Guest unary and binary operators on already evaluated operands.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

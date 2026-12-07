@@ -1,7 +1,6 @@
 //! Indexed writes by Array methods. New keys and properties are published
 //! together. A setter request leaves invocation to the calling native frame.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

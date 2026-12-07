@@ -1,5 +1,4 @@
 //! Left-to-right evaluation and short-circuiting of expression operands.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{

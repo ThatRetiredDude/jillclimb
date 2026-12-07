@@ -1,6 +1,5 @@
 //! Instance-local storage. Handles address flat slots, so cycles never
 //! require native recursion, even during destruction.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::num::NonZeroU32;

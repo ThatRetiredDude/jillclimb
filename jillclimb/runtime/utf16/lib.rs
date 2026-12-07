@@ -1,6 +1,5 @@
 //! ECMAScript strings contain arbitrary UTF-16 code units, including lone surrogates.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::fmt::{self, Write};

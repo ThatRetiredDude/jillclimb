@@ -2,7 +2,6 @@
 //! identity and obtain a fresh witness and byte slice for each access.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::mem::{size_of_val, swap};
 use core::pin::pin;

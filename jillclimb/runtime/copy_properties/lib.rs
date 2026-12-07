@@ -1,6 +1,5 @@
 //! `CopyDataProperties` and the single-source step of `Object.assign`.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

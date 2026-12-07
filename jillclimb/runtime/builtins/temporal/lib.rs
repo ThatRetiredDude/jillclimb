@@ -1,7 +1,6 @@
 //! Value-only Temporal internal slots. Epoch and clock arithmetic is integral.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_date_style::TimeZone;
 use jillclimb_zone_rules::{Possible, Rules};

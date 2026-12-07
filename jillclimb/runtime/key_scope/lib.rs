@@ -1,6 +1,5 @@
 //! Ownership of a temporary property list during one native frame step.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_call::CallStep;
 use jillclimb_heap::{Heap, HeapHost, Keys};

@@ -1,5 +1,4 @@
 //! Metered task stack and bytecode emission shared by syntax-specific lowering.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{

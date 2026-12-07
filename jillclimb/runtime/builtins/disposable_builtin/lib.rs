@@ -1,6 +1,5 @@
 //! ECMA-262 disposable stack objects. Observable reads and calls return
 //! to the VM, including disposal of a nested stack.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

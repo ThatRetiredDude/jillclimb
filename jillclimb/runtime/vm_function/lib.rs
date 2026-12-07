@@ -1,6 +1,5 @@
 //! Guest function creation, parameter objects and instance field activation.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::convert::Infallible;
 use core::pin::pin;

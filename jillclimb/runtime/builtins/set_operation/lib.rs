@@ -1,5 +1,4 @@
 //! ECMA-262 §24.2 algebra over a Set and a set-like object.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

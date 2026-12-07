@@ -1,6 +1,5 @@
 //! ECMAScript primitive operators that do not require a heap.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::mem::discriminant;

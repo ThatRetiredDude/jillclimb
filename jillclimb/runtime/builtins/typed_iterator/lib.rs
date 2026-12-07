@@ -1,6 +1,5 @@
 //! Array iterators backed by a typed array and a live buffer witness.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

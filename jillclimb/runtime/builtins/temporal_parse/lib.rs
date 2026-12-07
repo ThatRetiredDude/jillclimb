@@ -2,7 +2,6 @@
 //! Parsing checks syntax. Callers resolve calendars, zones and instant bounds.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_gregorian::Date;
 

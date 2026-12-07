@@ -1,5 +1,4 @@
 //! Wide primary weights for implicit characters and tailored ideographs.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::ops::Range;

@@ -1,7 +1,6 @@
 //! ECMAScript `BigInt` conversions. Only the returned prefix of an output buffer
 //! is a result. On failure callers must discard the uncommitted output.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::mem;

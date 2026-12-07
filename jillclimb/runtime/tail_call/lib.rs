@@ -1,6 +1,5 @@
 //! Recognize strict calls whose completion leaves the current function.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bytecode::{
     CallKind, Declaration, Function, FunctionKind, Instruction, Program, Register, Target,

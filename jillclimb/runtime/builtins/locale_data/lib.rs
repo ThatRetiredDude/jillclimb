@@ -1,6 +1,5 @@
 //! ECMA-402 script and territorial preferences from the pinned CLDR data.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_canonical_tag::{Error, RegionPreference, writing_system};

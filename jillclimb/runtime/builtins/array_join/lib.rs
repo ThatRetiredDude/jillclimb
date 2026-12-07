@@ -2,7 +2,6 @@
 //! The native frame retains one primitive per element across guest calls.
 //! Render the result in unpublished string storage after the last conversion.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

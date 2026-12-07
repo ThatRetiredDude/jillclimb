@@ -1,7 +1,6 @@
 //! Left-hand-side expressions and template components on the parser stack.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_lexer::{Goal, Kind as Lexeme, Token};
 use jillclimb_parse_core::{Action, Error, Mark, Reader, Rule, span};

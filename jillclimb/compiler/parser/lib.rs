@@ -1,7 +1,6 @@
 //! Nonrecursive script and module parsing with host-owned scratch storage.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::future::Future;
 use core::pin::pin;

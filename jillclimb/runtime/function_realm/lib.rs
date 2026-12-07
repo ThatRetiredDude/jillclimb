@@ -1,6 +1,5 @@
 //! ECMA-262 `GetFunctionRealm` without calls, allocation or native recursion.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_await_pair::Handlers;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxyKind};

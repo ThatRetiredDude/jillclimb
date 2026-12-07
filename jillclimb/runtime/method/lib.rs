@@ -1,6 +1,5 @@
 //! Closure creation and installation for public and private methods.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

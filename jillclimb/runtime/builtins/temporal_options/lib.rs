@@ -1,7 +1,6 @@
 //! Resolve rounding and difference options before performing Temporal arithmetic.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_binary::to_uint32;

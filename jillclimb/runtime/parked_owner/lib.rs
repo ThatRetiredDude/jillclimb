@@ -1,5 +1,4 @@
 //! Associate each suspended frame with its heap owner and logical operation.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_activation_site::{Site, site};

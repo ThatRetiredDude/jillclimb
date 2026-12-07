@@ -1,6 +1,5 @@
 //! Array construction, inspection and indexed search.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

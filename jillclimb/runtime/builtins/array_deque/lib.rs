@@ -1,6 +1,5 @@
 //! ECMA-262 push, pop, shift and unshift on array-like objects.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

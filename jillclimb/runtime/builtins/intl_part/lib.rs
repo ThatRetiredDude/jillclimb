@@ -1,6 +1,5 @@
 //! Borrowed formatter parts and their positions in a localized range.
 #![no_std]
-#![forbid(unsafe_code)]
 
 /// Labels are UTF-8. Prepared digits may include supplementary code points
 /// and use the same UTF-16 representation as guest strings.

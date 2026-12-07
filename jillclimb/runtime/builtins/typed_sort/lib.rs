@@ -1,7 +1,6 @@
 //! Stable typed-array sorting with numeric default order. A checked
 //! native frame owns all input values across guest comparator calls.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::pin::pin;

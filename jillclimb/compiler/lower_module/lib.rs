@@ -1,7 +1,6 @@
 //! Static module metadata and evaluation of exported declarations.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bytecode::{CodeHost, ConstantId, Declaration, Instruction, ModuleEntry, Register};
 use jillclimb_lower_core::{Pass, Slot, Task};

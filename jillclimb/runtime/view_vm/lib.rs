@@ -1,7 +1,6 @@
 //! Dispatch operations that require the realm's buffer store. Guest
 //! callbacks and their completions use the VM's ordinary frame stack.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

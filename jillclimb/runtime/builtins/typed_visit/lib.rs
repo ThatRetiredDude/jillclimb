@@ -1,6 +1,5 @@
 //! Typed array callback traversal with a captured range and live reads.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

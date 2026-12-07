@@ -1,5 +1,4 @@
 //! Typed bytecode records and their private packed encoding.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_code_history::{CodeMigrationError, CodeRecord, Step};

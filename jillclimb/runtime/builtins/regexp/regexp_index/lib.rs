@@ -1,6 +1,5 @@
 //! Dynamic flag checks and `AdvanceStringIndex` for `RegExp` symbol methods.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_policy::{Budget, Fault, Host, Resource};

@@ -1,7 +1,6 @@
 //! ECMAScript property descriptors and ordinary property compatibility.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_value::{ObjectId, Value};
 

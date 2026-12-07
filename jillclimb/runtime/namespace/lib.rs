@@ -1,7 +1,6 @@
 //! Live module namespace properties (ECMA-262 §10.4.6).
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::Fault;
 use jillclimb_property::{Change, Descriptor, Kind, Partial};

@@ -1,6 +1,5 @@
 //! Locale profiles for grapheme, word and sentence boundaries.
 #![no_std]
-#![forbid(unsafe_code)]
 
 /// These profiles use the default Unicode boundaries and applicable
 /// CLDR break rules. They do not enable optional abbreviation

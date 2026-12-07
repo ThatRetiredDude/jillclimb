@@ -1,7 +1,6 @@
 //! Temporal rounding and arithmetic independent of calendar and time zone.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_duration::{Duration, Unit};
 use jillclimb_temporal::{DateTime, Instant, NS_PER_DAY, Time};

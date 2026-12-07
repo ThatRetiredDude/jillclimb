@@ -2,7 +2,6 @@
 //! Scanning and each pass over the UTF-16 units are linear in token bytes.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt;
 use core::str::Chars;

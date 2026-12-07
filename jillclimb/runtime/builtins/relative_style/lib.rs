@@ -1,6 +1,5 @@
 //! Resolved slots for an `Intl.RelativeTimeFormat`.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_numbering_system::System;
 

@@ -2,7 +2,6 @@
 //! continuations for observable coercions. Pin nested futures in place
 //! to avoid large copies in native poll frames.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::pin::pin;

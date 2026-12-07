@@ -1,6 +1,5 @@
 //! Global URI and legacy escape built-ins over realm strings.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

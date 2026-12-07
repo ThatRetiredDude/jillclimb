@@ -1,6 +1,5 @@
 //! Source text exposed by `Function.prototype.toString`.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,7 +1,6 @@
 //! Convert variadic String operands in order. Only completed primitives
 //! enter the VM's register window, which expires with the guest frame.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

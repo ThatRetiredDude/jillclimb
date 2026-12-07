@@ -1,6 +1,5 @@
 //! Resumable ECMAScript `ToPropertyDescriptor`.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

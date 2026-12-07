@@ -1,6 +1,5 @@
 //! Link parked frames to their owners, retained code, scopes and heap values.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,7 +1,6 @@
 //! Object.groupBy and Object.fromEntries. Convert each key after reading
 //! its value and create an own data property, bypassing inherited setters.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

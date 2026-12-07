@@ -1,6 +1,5 @@
 //! Cached Intl format and compare functions reference their owning instance.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};

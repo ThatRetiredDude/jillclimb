@@ -1,7 +1,6 @@
 //! Resumable typed-array map and filter. Only filter needs a work
 //! window to keep the selected primitives until construction.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

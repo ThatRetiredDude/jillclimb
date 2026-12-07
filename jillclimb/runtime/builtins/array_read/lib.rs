@@ -1,7 +1,6 @@
 //! Indexed reads for array methods. A sparse traversal performs `HasProperty`
 //! before Get. Both operations can suspend on an exotic prototype.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,6 +1,5 @@
 //! Available locales shared by Intl constructors and `supportedLocalesOf`.
 #![no_std]
-#![forbid(unsafe_code)]
 
 /// Available names have a language (up to eight letters), an optional
 /// four-letter script and an optional region of up to three characters.

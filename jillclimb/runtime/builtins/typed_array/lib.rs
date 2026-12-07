@@ -2,7 +2,6 @@
 //! Take a fresh buffer witness after any call into guest code, including coercions.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt;
 use core::ops::Range;

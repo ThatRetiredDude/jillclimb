@@ -1,7 +1,6 @@
 //! Ordered reads and conversions in ECMA-402 `CanonicalizeLocaleList`.
 //! Collectors can defer writing and deduplicating full canonical tags until
 //! every observable read has succeeded.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

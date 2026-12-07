@@ -1,6 +1,5 @@
 //! Assemble an Array or Iterator join from retained primitive spellings.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

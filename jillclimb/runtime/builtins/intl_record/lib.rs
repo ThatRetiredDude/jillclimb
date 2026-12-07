@@ -1,7 +1,6 @@
 //! Ordered Intl result objects and arrays of formatted parts. Reserve the
 //! measured capacity first and construct the whole result in one heap batch.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_array_like::{array_from_list, create_index, list_capacity};

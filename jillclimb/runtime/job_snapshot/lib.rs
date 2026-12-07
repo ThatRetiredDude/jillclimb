@@ -2,7 +2,6 @@
 //! preserves capacity for reproducible growth and accounting. Ordered
 //! records contain only guest handles. Private links are rebuilt locally.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_await_pair::Handlers;
 use jillclimb_heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};

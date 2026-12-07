@@ -3,7 +3,6 @@
 //! Each entry point charges once before examining each input unit, including
 //! separators and lookahead. The final rounding step has bounded input.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_binary_round::Magnitude;
 use jillclimb_character::{is_line_terminator, is_white_space};

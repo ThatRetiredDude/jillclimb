@@ -1,6 +1,5 @@
 //! Resolve decoded constant names against the running instance.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

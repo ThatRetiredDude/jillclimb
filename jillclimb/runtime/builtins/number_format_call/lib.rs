@@ -1,6 +1,5 @@
 //! Observable number formatting and plural selection on the guest stack.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

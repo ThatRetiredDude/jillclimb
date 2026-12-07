@@ -1,6 +1,5 @@
 //! Shared buffer witnesses, primitive conversions and staged backing storage.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt;
 use core::pin::pin;

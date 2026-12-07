@@ -1,7 +1,6 @@
 //! Date fields captured before any observable argument coercion.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::ops::Range;
 

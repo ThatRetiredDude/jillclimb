@@ -1,5 +1,4 @@
 //! Checked storage boundaries of the source, literal pool and typed tables.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::ops::Range;

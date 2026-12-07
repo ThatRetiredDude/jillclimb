@@ -1,7 +1,6 @@
 //! Array.prototype.splice and toSpliced share argument conversion but
 //! observe different ranges and use different result constructors.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::pin::pin;

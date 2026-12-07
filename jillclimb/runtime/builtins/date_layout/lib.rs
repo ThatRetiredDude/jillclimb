@@ -1,6 +1,5 @@
 //! Field order and literals for the installed date locales.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt;
 

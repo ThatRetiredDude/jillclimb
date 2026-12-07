@@ -2,7 +2,6 @@
 //! re-read when an operation resumes or a partial update is merged.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
 

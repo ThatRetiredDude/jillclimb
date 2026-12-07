@@ -1,6 +1,5 @@
 //! CLDR cardinal, ordinal and plural range selection on rounded decimals.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt;
 

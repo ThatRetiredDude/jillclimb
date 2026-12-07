@@ -1,6 +1,5 @@
 //! Match a guest suspension to an instruction in retained, verified code.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bytecode::{Instruction, Register, Target};
 use jillclimb_cursor::Cursor;

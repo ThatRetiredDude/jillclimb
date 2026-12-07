@@ -1,7 +1,6 @@
 //! Function headers and formal parameters on the explicit grammar stack.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_parse_core::{
     Action, Context, Error, Form, FunctionKind, Mark, ParseError, Reader, Rule, span,

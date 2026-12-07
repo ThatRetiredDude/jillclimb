@@ -1,5 +1,4 @@
 //! Generator activation, suspension and synchronous requests on the guest stack.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

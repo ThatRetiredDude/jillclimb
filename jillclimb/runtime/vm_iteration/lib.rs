@@ -1,6 +1,5 @@
 //! Heap operations for iteration and explicit resource management.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

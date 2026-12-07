@@ -2,7 +2,6 @@
 //! The first function owns the collection. Links run in reverse input
 //! order, with strictly decreasing heap indices.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};

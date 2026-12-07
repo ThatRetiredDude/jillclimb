@@ -1,5 +1,4 @@
 //! ECMA-402 Locale construction, accessors and likely-subtag operations.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

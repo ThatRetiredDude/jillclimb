@@ -1,6 +1,5 @@
 //! ECMAScript lexical tokens borrowing the original source text.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt;
 use core::str::Chars;

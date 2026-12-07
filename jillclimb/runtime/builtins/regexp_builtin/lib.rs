@@ -1,6 +1,5 @@
 //! Native `RegExp` operations on realm-owned objects and strings.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

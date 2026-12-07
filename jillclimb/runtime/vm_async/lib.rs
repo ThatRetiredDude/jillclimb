@@ -1,5 +1,4 @@
 //! Async function activation, intrinsic promise resolution and resumption.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

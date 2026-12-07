@@ -2,7 +2,6 @@
 //! Only the operation and the primitive continuation cross guest calls.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

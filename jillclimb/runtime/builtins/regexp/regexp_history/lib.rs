@@ -1,6 +1,5 @@
 //! Legacy match history belongs to the executing realm's original constructor.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,6 +1,5 @@
 //! Observable argument conversions for typed array lookup and replacement.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

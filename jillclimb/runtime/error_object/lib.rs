@@ -1,6 +1,5 @@
 //! Atomic creation of ECMAScript error objects after all guest callbacks.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

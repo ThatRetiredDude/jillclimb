@@ -1,6 +1,5 @@
 //! Resolve a concrete typed array's prototype and argument overload.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

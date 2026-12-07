@@ -1,5 +1,4 @@
 //! Declaration instantiation and initialization for blocks and scripts.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{CodeHost, Constant, ConstantId, Declaration, Instruction, Register};

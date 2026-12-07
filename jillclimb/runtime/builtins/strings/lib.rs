@@ -1,6 +1,5 @@
 //! Read-only operations on ECMAScript strings after argument coercion.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::ops::Range;

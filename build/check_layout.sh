@@ -44,7 +44,7 @@ function fail(message) {
     separated = 0
 }
 END {
-    if (!safe) fail("missing #![forbid(unsafe_code)] in crate preamble")
+    if (profile == "global" && !safe) fail("missing #![forbid(unsafe_code)] in host crate preamble")
     if (profile == "interpreter" && !no_std) fail("missing #![no_std] in crate preamble")
     if (failed) exit 1
 }

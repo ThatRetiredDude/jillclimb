@@ -1,6 +1,5 @@
 //! ECMAScript Number digit generation with exact binary64 rounding intervals.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::error::Error;

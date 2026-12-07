@@ -1,7 +1,6 @@
 //! Temporal arithmetic relative to a calendar or time zone.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 

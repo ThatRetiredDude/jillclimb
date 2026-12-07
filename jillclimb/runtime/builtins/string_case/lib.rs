@@ -1,5 +1,4 @@
 //! Unicode case conversion and ECMA-402 `TransformCase`.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

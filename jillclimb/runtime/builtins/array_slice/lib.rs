@@ -1,7 +1,6 @@
 //! ECMA-262 Array.prototype.slice. Bounds are fixed before species creation.
 //! Read each source property at its turn, preserving absent properties.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

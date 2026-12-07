@@ -1,6 +1,5 @@
 //! Compile once and asynchronously execute verified instructions in isolated realms.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::fmt;

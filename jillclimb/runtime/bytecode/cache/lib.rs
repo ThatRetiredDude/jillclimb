@@ -2,7 +2,6 @@
 //! transport and codec, including any buffering or decompression. Structural
 //! verification and exact source matching cannot prove that an instruction
 //! was compiled from that source. The embedder controls cache provenance.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::convert::Infallible;

@@ -1,7 +1,6 @@
 //! Static names and method prefixes shared by object and class grammar.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_lexer::Token;
 use jillclimb_parse_core::{Error, FunctionKind, Reader};

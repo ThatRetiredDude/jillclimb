@@ -1,7 +1,6 @@
 //! Validated options for `Intl.DateTimeFormat` records.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};

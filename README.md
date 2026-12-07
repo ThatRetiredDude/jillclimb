@@ -85,6 +85,8 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
 ## Limits
 
 Bound host allocation overhead, encoded input and codec work separately.
+Use the Bazel toolchain to enforce the core-only boundary and
+`-Funsafe_code`. Standalone Rust compilation does not inherit these checks.
 Measure native stack use with your actual host, executor, compiler and
 target. The 8 KiB lint estimates individual frames. It cannot bound an
 entire call chain or account for every host type.

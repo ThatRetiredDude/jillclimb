@@ -1,6 +1,5 @@
 //! Select one immediate step or an operation requiring host services.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::convert::Infallible;
 use core::pin::pin;

@@ -2,7 +2,6 @@
 //! of Rust's enum representation, including the ordering of variants.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_date_style::{
     Calendar, Digits, Fields, Fraction, HourCycle, Language, Mode, Month, Name, NumberingSystem,

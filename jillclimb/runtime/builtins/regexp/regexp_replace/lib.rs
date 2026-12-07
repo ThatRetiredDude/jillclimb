@@ -1,6 +1,5 @@
 //! RegExp.prototype[Symbol.replace] with intrinsic execution and substitution.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::ops::Range;

@@ -1,5 +1,4 @@
 //! Verify literal operands in compact bytecode without copying their UTF-16.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::convert::Infallible;

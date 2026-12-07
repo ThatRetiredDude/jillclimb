@@ -1,7 +1,6 @@
 //! Replacement references in ECMA-262 §22.1.3.19.1 `GetSubstitution`.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::ops::Range;
 

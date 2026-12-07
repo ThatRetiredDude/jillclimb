@@ -1,6 +1,5 @@
 //! `String.prototype.split` with a primitive separator.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::ops::Range;

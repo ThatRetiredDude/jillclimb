@@ -1,7 +1,6 @@
 //! ECMAScript primitive conversions. `Ok(None)` requests a guest
 //! `TypeError`. A `Fault` always terminates the operation.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::pin::pin;

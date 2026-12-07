@@ -1,7 +1,6 @@
 //! Partition relative times using localized CLDR fields and the shared
 //! default `NumberFormat` and `PluralRules` precision.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 

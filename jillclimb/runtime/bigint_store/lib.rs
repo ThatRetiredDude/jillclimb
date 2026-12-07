@@ -1,6 +1,5 @@
 //! Canonical realm-local integer identities. Index zero is always 0n.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::future::Future;

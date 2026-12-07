@@ -1,6 +1,5 @@
 //! Stable snapshot fields for a relative time formatter.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::Host;
 use jillclimb_relative_style::{Locale, Numeric, Options, Style};

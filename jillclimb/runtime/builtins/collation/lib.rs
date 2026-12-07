@@ -1,6 +1,5 @@
 //! UTS #10 default collation, CLDR root order and locale tailorings.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::cmp::Ordering;

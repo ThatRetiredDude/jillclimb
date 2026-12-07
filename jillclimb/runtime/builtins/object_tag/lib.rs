@@ -1,7 +1,6 @@
 //! The intrinsic Object.prototype.toString operation. A getter can
 //! observe the boxed receiver. Data properties do not retain a box.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

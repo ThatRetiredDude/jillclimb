@@ -2,7 +2,6 @@
 //! native guest frame while exec and property access can call guest code.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

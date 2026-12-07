@@ -1,7 +1,6 @@
 //! Async-from-sync iterators and async iterator disposal (ECMA-262 §27.1).
 //! All guest calls, including accessors, return to the VM's frame stack.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

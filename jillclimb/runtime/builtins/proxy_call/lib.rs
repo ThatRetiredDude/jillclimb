@@ -1,6 +1,5 @@
 //! ECMAScript Proxy [[Call]] and [[Construct]] on explicit guest frames.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

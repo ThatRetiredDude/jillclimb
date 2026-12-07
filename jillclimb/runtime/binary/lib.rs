@@ -1,7 +1,6 @@
 //! Fixed-width ECMAScript numeric conversions and `ArrayBuffer` element access.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt;
 

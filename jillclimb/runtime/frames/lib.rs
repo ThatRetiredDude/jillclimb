@@ -1,6 +1,5 @@
 //! Explicit guest call stack. Suspended callers hold flat, copyable cursors.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::convert::Infallible;

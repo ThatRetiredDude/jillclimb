@@ -1,7 +1,6 @@
 //! Date built-ins. The deterministic local time zone is UTC.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,7 +1,6 @@
 //! ECMA-262 §14.7.5.9–10. Snapshot each object's string keys on its
 //! first visit. Look up descriptors again when consuming the snapshot.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,7 +1,6 @@
 //! ECMA-262 §24 constructor and iterable initialization shared by all four
 //! keyed collections. Every getter, adder and iterator call runs on a VM frame.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

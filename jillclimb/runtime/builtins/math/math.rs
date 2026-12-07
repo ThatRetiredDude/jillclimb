@@ -1,6 +1,5 @@
 //! Deterministic Number operations on already coerced ECMAScript values.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::f64::consts::{FRAC_PI_4, LN_2, LN_10, LOG2_E, PI, SQRT_2};
 

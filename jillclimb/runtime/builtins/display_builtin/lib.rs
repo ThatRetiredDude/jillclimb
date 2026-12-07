@@ -1,7 +1,6 @@
 //! ECMA-402 `Intl.DisplayNames` with deterministic locale selection.
 //! A saved guest frame holds the converted settings up to the current read.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

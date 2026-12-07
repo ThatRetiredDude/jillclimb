@@ -1,6 +1,5 @@
 //! ECMA-262 Symbol constructor, registry and prototype methods.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

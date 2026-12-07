@@ -1,7 +1,6 @@
 //! Guest and native calls share an explicit, metered stack. Every guest
 //! callback returns control to the dispatch loop, including during unwinding.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

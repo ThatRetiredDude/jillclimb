@@ -1,6 +1,5 @@
 //! ECMA-402 Locale accessors and information methods. Every record,
 //! array and extracted string is created in one unpublished heap batch.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

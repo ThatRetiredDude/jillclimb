@@ -1,7 +1,6 @@
 //! Indexed traversal and callback semantics for arrays and typed arrays.
 //! The caller decides which positions are present and obtains their live values.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::ops::Range;
 

@@ -1,6 +1,5 @@
 //! ECMA-402 `IsWellFormedLanguageTag`, using the Unicode BCP 47 locale grammar.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 const HYPHEN: u16 = 0x2d;

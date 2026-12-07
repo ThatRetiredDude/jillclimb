@@ -1,6 +1,5 @@
 //! Typed snapshot records for immutable Temporal values.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};

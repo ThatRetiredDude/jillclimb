@@ -1,6 +1,5 @@
 //! Native String built-ins over inline primitive spellings and immutable strings.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::ops::Range;

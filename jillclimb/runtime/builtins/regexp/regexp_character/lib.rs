@@ -1,7 +1,6 @@
 //! Case folding and single-character predicates for regular expressions.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_case_mapping::CaseFolding;
 use jillclimb_character::{is_line_terminator, is_white_space};

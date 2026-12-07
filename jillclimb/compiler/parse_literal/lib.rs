@@ -1,7 +1,6 @@
 //! Array and object initializers, property names, and destructuring cover grammar.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_parse_core::{Action, Error, Mark, ParseError, Reader, Rule};
 use jillclimb_parse_name::{Method, method_prefix, static_name};

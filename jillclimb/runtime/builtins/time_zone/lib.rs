@@ -1,6 +1,5 @@
 //! Named time zone identities for ECMA-402. No host clock or zone database
 //! access is required. Transition data is independent of name resolution.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::fmt;

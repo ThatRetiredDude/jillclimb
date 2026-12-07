@@ -2,7 +2,6 @@
 //! guest code or allocate a result.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_call::ErrorKind;

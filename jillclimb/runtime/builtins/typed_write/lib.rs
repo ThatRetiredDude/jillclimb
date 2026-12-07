@@ -1,6 +1,5 @@
 //! Bulk updates of a typed array through a staged backing block.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

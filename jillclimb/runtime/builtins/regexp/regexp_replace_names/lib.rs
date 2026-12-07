@@ -1,6 +1,5 @@
 //! Read replacement names in order, including repeated references.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

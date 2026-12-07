@@ -1,5 +1,4 @@
 //! Realm-local frames parked across generator yields or asynchronous jobs.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::future::Future;

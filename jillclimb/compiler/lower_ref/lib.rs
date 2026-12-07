@@ -1,5 +1,4 @@
 //! Assignment and update of ECMAScript references.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{

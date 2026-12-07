@@ -1,7 +1,6 @@
 //! Realm-local Temporal brands, creation and identifier resolution.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt::{self, Write};
 

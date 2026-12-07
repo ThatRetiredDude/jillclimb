@@ -1,6 +1,5 @@
 //! ECMA-402 locale canonicalization and LDML likely subtags.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::cmp::Ordering;

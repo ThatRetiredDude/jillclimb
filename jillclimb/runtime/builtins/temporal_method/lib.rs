@@ -2,7 +2,6 @@
 //! iterative dispatcher before a result is published to the guest heap.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::pin::pin;

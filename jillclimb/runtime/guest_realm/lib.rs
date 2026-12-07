@@ -1,6 +1,5 @@
 //! Create another ECMAScript realm in one host-authorized instance.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

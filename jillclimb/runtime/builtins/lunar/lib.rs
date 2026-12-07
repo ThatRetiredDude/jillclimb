@@ -2,7 +2,6 @@
 //! astronomical ephemeris is consulted during evaluation.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_gregorian::Date;
 

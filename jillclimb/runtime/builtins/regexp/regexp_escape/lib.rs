@@ -1,7 +1,6 @@
 //! UTF-16 output for `RegExp.escape` and the `RegExp.prototype.source` getter.
 //! Each iterator step has bounded work and produces at most six code units.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::iter;
 

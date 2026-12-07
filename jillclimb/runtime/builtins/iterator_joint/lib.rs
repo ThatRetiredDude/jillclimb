@@ -1,6 +1,5 @@
 //! ECMA-262 §27.1.3.2. Capture inputs for Iterator.concat, Iterator.zip
 //! and Iterator.zipKeyed before atomically publishing the helper.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

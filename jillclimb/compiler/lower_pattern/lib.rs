@@ -1,5 +1,4 @@
 //! Declaration, initialization and assignment of destructuring patterns.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{

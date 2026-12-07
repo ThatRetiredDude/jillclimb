@@ -1,5 +1,4 @@
 //! Validate static module declarations before linking can use them.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::convert::Infallible;

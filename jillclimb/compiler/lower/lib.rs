@@ -1,5 +1,4 @@
 //! Nonrecursive lowering from a flat syntax tree to a verified program.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

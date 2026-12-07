@@ -1,6 +1,5 @@
 //! ECMAScript expressions on the explicit grammar stack.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_lexer::{Goal, Kind as TokenKind};
 use jillclimb_parse_core::{

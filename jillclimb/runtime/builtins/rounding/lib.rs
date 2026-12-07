@@ -1,7 +1,6 @@
 //! ECMA-402 and Temporal rounding of a nonzero remainder.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 

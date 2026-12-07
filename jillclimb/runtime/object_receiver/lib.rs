@@ -1,5 +1,4 @@
 //! Successive named property reads after ECMAScript `ToObject`.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

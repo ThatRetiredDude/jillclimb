@@ -2,7 +2,6 @@
 //! frame while the iterator and option getters run on the guest stack.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

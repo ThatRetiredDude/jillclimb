@@ -5,7 +5,6 @@
 //! it. If, loops and switch start with undefined and preserve subsequent
 //! nonempty completions across breaks, continues and case fallthrough.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{

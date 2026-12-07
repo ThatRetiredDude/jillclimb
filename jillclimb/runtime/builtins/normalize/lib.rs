@@ -1,6 +1,5 @@
 //! UAX #15 normalization for ECMAScript strings.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::array;

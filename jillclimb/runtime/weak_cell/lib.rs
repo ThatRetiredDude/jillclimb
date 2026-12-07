@@ -1,7 +1,6 @@
 //! Weak identities and finalization registrations. The heap checks symbol
 //! eligibility and creation order before exposing decoded references.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};

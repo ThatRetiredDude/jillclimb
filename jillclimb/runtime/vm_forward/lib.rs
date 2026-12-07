@@ -1,7 +1,6 @@
 //! Stage forwarded arguments on the metered frame stack. Guest calls and
 //! exceptions always go back through the VM's dispatch loop.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

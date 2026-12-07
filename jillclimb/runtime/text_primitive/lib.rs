@@ -2,7 +2,6 @@
 //! Keep symbols and inline spellings intact so the caller can distinguish
 //! a symbol key or stage a new string together with its destination.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,5 +1,4 @@
 //! Resource records live in guest registers until lexical scope exit.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{BinaryOp, CodeHost, Condition, Constant, Forward, Instruction, Register};

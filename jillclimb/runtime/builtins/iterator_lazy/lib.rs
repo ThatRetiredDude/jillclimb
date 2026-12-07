@@ -1,7 +1,6 @@
 //! Resumable synchronous iterator helpers. Every next method, getter
 //! and callback runs on guest frames, including nested helper chains.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

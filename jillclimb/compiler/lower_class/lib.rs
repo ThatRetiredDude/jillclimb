@@ -1,7 +1,6 @@
 //! Class definition evaluation and the separate regions of class constructors.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bytecode::{
     CodeHost, Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction,

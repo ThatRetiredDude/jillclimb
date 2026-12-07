@@ -2,7 +2,6 @@
 //! observable property reads and coercions before invoking this module.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt::{self, Display, Formatter};
 

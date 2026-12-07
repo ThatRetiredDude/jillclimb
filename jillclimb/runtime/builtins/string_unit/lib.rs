@@ -1,7 +1,6 @@
 //! Immutable single-unit strings for ECMAScript string exotic properties.
 //! Reading an index must produce a canonical string without mutating the heap.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_value::StringId;
 

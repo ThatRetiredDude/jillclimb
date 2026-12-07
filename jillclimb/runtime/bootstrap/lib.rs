@@ -1,6 +1,5 @@
 //! Creation of an isolated ECMAScript realm's initial object graph.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::f64::consts;
 use core::num::NonZeroU32;

@@ -1,6 +1,5 @@
 //! ECMA-262 §27.1.3.2.1 and §27.1.3.4.1. Resume concatenation
 //! and joint iteration on the native guest-frame stack.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

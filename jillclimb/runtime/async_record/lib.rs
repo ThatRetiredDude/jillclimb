@@ -1,6 +1,5 @@
 //! Async heap brands. Requests and handler linkage are rebuilt by
 //! the job reader. No private queue indices enter the guest stream.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_jobs::{Callbacks, Requests};

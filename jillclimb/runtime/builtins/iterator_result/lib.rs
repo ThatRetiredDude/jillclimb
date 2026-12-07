@@ -1,6 +1,5 @@
 //! ECMAScript iterator result construction.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

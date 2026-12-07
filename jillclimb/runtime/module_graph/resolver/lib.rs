@@ -1,7 +1,6 @@
 //! Resolve named imports and re-exports without native or guest recursion.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 

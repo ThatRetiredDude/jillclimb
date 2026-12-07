@@ -1,7 +1,6 @@
 //! Property references, call windows, optional chains and template evaluation.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bytecode::{
     BinaryOp, CallKind, CodeHost, Condition, Constant, Cursor, Forward, Instruction, Register,

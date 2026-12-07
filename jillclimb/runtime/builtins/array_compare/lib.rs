@@ -1,6 +1,5 @@
 //! `CompareArrayElements` for ordinary Array sorting.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::pin::pin;

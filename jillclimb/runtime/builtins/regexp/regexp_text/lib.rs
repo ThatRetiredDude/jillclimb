@@ -1,7 +1,6 @@
 //! Tokens in ECMAScript `RegExp` patterns, including the Annex B BMP grammar.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error;
 use core::fmt;

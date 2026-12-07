@@ -1,7 +1,6 @@
 //! Signed Temporal differences and relative rounding between two endpoints.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_binary::from_int64;
 use jillclimb_calendar_math::DateDuration;

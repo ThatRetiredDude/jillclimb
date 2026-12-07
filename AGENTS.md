@@ -34,8 +34,8 @@
 
 - Require `-Funsafe_code` on interpreter rustc and Clippy invocations,
   including execution-tool and coverage configurations. Keep literal
-  `#![forbid(unsafe_code)]` in every host crate root. Retain interpreter
-  source attributes until independent checks prove uniform build enforcement.
+  `#![forbid(unsafe_code)]` in every host crate root. Interpreter crates
+  use `#![no_std]` and rely on the toolchain and checked Bazel lint flags.
   Standalone compilation does not inherit Bazel flags.
 - Check toolchain selection, effective arguments and response files. Reject
   lint caps and forced warnings. Without a source forbid, prove that safe

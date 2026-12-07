@@ -1,7 +1,6 @@
 //! `FlattenIntoArray`. A suspended traversal retains each parent
 //! source, captured length and next position in the native frame window.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

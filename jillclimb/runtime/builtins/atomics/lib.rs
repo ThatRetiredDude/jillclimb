@@ -1,6 +1,5 @@
 //! Integer atomic operations on the exclusive backing blocks of one agent.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::ops::Range;
 use core::pin::pin;

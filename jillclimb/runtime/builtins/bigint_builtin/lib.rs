@@ -1,6 +1,5 @@
 //! `BigInt` built-ins over instance-local integers and strings.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

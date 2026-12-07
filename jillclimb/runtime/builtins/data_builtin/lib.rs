@@ -1,6 +1,5 @@
 //! `DataView` access and construction across observable guest coercions.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,6 +1,5 @@
 //! Check private slots in a restored, verified guest register window.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::ops::Range;
 

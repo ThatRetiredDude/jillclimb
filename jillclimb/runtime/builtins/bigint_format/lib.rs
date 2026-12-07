@@ -1,6 +1,5 @@
 //! Format `BigInt` text in checked temporary or realm storage.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

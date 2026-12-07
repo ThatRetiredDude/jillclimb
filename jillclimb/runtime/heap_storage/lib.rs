@@ -1,6 +1,5 @@
 //! Charged heap storage. The host supplies and owns each typed buffer.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 

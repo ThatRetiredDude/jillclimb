@@ -2,7 +2,6 @@
 //! date-times use nanoseconds from the Unix epoch, ignoring leap seconds.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_time_zone::Zone;
 

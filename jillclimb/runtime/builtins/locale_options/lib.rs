@@ -1,5 +1,4 @@
 //! Ordered, validated arguments of an Intl.Locale constructor.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_binary::to_uint32;

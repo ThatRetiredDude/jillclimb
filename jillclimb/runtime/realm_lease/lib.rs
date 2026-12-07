@@ -1,6 +1,5 @@
 //! Exclusive ownership during a top-level realm operation.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::{Budget, Fault, Host};
 

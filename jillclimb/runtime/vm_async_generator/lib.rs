@@ -1,5 +1,4 @@
 //! Async generator requests, yield resumptions and post-body queue draining.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

@@ -1,6 +1,5 @@
 //! Asynchronous execution in an isolated realm with persistent resource accounting.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::fmt;

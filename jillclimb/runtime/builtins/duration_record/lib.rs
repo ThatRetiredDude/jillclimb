@@ -2,7 +2,6 @@
 //! as construction and rejects values that would require normalization.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_duration_style::{Builder, Locale, Options, Style, UnitOptions, UnitStyle};
 use jillclimb_policy::Host;

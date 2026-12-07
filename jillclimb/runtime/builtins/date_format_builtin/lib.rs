@@ -1,7 +1,6 @@
 //! `Intl.DateTimeFormat` built-ins for deterministic date patterns.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt::{Display, Write};
 

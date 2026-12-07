@@ -1,7 +1,6 @@
 //! Logical heap records. Restore derives all internal list links. Only
 //! guest object references and slot identities cross the codec boundary.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
 

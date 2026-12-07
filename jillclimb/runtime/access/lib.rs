@@ -1,7 +1,6 @@
 //! Ordinary ECMAScript property access. Defer guest calls to the interpreter.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

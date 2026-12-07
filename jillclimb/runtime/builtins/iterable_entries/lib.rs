@@ -2,7 +2,6 @@
 //! and `GroupBy`. On each item, the caller applies its operation and then
 //! advances or closes the cursor. Guest callbacks never use native recursion.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

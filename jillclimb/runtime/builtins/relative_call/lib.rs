@@ -1,6 +1,5 @@
 //! Observable `RelativeTimeFormat` reads and conversions on the guest stack.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::future::Future;
 use core::pin::pin;

@@ -1,6 +1,5 @@
 //! Invocation of a native built-in from an explicit interpreter frame.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::{fmt, slice};
 

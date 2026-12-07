@@ -1,5 +1,4 @@
 //! Structural constraints local to one script or function body.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_errors::BytecodeError;

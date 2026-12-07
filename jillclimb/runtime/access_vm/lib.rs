@@ -1,6 +1,5 @@
 //! Property references, assignment and object literals for the interpreter.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

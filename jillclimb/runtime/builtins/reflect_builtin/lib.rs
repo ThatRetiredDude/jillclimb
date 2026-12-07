@@ -1,7 +1,6 @@
 //! Reflect passes through internal method results. A rejected mutation
 //! normally returns false, while a failed conversion still throws.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

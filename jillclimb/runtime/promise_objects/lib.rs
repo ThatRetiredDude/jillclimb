@@ -1,7 +1,6 @@
 //! Promise creation and internal reactions shared by native methods and
 //! async guest operations. Build objects in an unpublished heap batch.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

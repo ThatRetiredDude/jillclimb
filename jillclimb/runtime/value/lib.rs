@@ -3,7 +3,6 @@
 //! A handle carries no authority and its constructor does not validate it.
 //! Validate external references before installing them in an instance.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
 

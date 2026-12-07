@@ -1,7 +1,6 @@
 //! Snapshot records can reserve adjacent slots. Derive the owner of
 //! each captured argument or joint iterator input from the checked prefix.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_heap_record::Record;
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};

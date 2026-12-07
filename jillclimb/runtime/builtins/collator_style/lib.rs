@@ -1,6 +1,5 @@
 //! Resolved options for deterministic collation.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::fmt::{self, Write};

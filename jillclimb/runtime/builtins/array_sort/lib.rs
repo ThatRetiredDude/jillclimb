@@ -1,7 +1,6 @@
 //! Array sort and `toSorted`. Source reads, comparisons and ordered writes
 //! are separate phases. Work values live in the invoking native frame.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

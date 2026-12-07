@@ -1,6 +1,5 @@
 //! ECMA-262 native methods of the realm's Object constructor and prototype.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

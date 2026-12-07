@@ -1,6 +1,5 @@
 //! Observe the replacer list and indentation before serializing any value.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,6 +1,5 @@
 //! Host functions granted to individual objects in a running realm.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::future::{Future, ready};
 use core::pin::pin;

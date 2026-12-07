@@ -2,7 +2,6 @@
 //! before observable options. Range checks and normalization follow them.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_call::ErrorKind;
 use jillclimb_temporal::{

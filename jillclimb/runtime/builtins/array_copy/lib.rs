@@ -1,6 +1,5 @@
 //! Resumable, ordered copies of indexed properties from a live source.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

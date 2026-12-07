@@ -2,7 +2,6 @@
 //! unpublished batch of guest values and ordinary own data properties.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroUsize;
 use core::pin::pin;

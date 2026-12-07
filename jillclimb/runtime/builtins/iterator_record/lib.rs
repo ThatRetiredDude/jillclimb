@@ -1,5 +1,4 @@
 //! ECMA-262 §7.4 synchronous iterator protocol for resumable built-ins.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

@@ -1,6 +1,5 @@
 //! Number constructor, predicates, text conversion and prototype methods.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

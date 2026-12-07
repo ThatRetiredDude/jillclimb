@@ -1,6 +1,5 @@
 //! Render regular expression text into one reserved guest string.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,7 +1,6 @@
 //! Emit closure creation in the enclosing region. Compile each deferred body
 //! in its own region, with a fresh register count and no enclosing tasks.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{

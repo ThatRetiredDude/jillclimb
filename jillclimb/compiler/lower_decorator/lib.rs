@@ -1,6 +1,5 @@
 //! Class decorator application and extra initializers using verified guest code.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bytecode::{
     BinaryOp, CodeHost, Condition, Constant, ConstantId, Declaration, Forward, Function,

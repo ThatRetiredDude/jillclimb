@@ -1,6 +1,5 @@
 //! Identities and property definitions of per-realm ECMAScript intrinsics.
 #![no_std]
-#![forbid(unsafe_code)]
 
 // List prototypes before their users so installation needs no recursive traversal.
 macro_rules! intrinsics {

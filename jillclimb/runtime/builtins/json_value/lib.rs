@@ -1,7 +1,6 @@
 //! ECMA-262 `SerializeJSONProperty`. Accessors, `toJSON`, the replacer
 //! and observable wrapper conversions run before container cycle checks.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,6 +1,5 @@
 //! URI processing and Annex B escape functions after ECMAScript `ToString`.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::{fmt, mem, slice, str};

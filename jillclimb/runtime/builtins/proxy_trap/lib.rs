@@ -1,6 +1,5 @@
 //! Proxy handler lookup and internal calls on the guest frame stack.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

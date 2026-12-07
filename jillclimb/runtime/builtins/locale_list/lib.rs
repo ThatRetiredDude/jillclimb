@@ -1,6 +1,5 @@
 //! ECMA-402 locale priority lists and options for deterministic services.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::pin::pin;

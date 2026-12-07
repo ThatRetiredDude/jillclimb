@@ -1,6 +1,5 @@
 //! ECMA-262 §10.4.4 arguments objects and their parameter maps.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

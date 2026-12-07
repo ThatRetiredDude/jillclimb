@@ -1,5 +1,4 @@
 //! Array and object initializers in source order on the compiler task stack.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{CodeHost, Constant, Instruction, MethodKind, Register, UnaryOp};

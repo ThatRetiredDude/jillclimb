@@ -2,7 +2,6 @@
 //! double as the parse stack. No guest objects are needed to check syntax.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::fmt;

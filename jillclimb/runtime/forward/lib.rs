@@ -1,7 +1,6 @@
 //! Function.prototype.call, Function.prototype.apply and the argument
 //! extraction shared with Reflect.apply and Reflect.construct.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

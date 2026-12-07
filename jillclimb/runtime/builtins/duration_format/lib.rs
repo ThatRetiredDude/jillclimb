@@ -2,7 +2,6 @@
 //! same number patterns, including digit substitution and localized signs.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_duration::{Duration, Unit};
 use jillclimb_duration_style::{Options, Style, UnitStyle};

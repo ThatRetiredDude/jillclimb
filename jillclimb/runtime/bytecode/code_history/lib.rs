@@ -1,6 +1,5 @@
 //! Persisted versions of the instruction set and the records it accepts.
 //! The embedder chooses and versions the transport encoding independently.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::error::Error;

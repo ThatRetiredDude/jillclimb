@@ -2,7 +2,6 @@
 //! The most recently inserted string is the root. Rolling back a root
 //! recovers the old index without rewriting earlier records.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
 

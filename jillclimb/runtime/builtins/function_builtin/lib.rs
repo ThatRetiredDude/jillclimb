@@ -1,6 +1,5 @@
 //! Bound function creation and iterative call and construction.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

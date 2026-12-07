@@ -2,7 +2,6 @@
 //! while the VM invokes guest code on its own frame stack.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

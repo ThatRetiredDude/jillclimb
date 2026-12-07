@@ -1,6 +1,5 @@
 //! ECMAScript buffer view constructors and methods.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,6 +1,5 @@
 //! Guest-initiated compilation under the running realm's limits.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::future::Future;
 use core::pin::pin;

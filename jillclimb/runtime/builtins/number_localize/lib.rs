@@ -1,6 +1,5 @@
 //! Intl number patterns, shared by string and parts output.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::convert::Infallible;
 use core::str;

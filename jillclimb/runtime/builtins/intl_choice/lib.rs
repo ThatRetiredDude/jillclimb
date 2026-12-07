@@ -1,6 +1,5 @@
 //! Exact spelling lookup for enumerated Intl options and installed locales.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 /// Compare against each fixed spelling without copying the guest string.

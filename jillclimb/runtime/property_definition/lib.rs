@@ -1,6 +1,5 @@
 //! Define a property across observable descriptor and array-length conversions.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 use core::pin::pin;

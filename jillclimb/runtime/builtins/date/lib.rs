@@ -2,7 +2,6 @@
 //! UTC is also the local zone. No operation here reads a clock.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_binary::{from_int64, to_int32, to_int64};
 use jillclimb_gregorian::Date;

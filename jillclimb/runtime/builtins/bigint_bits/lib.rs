@@ -1,6 +1,5 @@
 //! Infinite two's complement operations on signed integer magnitudes.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bigint::{BigInt, Error};
 

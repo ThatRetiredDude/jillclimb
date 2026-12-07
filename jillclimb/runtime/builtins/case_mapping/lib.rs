@@ -1,5 +1,4 @@
 //! Unicode case conversion for strings and ignore-case `RegExp` canonicalization.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::iter::once;

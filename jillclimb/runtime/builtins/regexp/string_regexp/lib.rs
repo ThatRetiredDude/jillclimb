@@ -2,7 +2,6 @@
 //! finishes and suspend at every guest getter, conversion and invocation.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,6 +1,5 @@
 //! Primitive conversions that need neither guest storage nor guest calls.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_policy::Fault;
 use jillclimb_value::Value;

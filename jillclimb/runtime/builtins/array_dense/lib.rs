@@ -1,7 +1,6 @@
 //! Intrinsic dense Array copies. Read each selected property into the
 //! native frame before publishing the complete Array in one heap batch.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

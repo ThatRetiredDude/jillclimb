@@ -1,7 +1,6 @@
 //! Instantiate source-text module environments before running their code.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

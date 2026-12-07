@@ -1,6 +1,5 @@
 //! Class method definitions and the synthetic method bodies of auto-accessors.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_bytecode::{
     CodeHost, Constant, ConstantId, Function, FunctionId, FunctionKind, Instruction, MethodKind,

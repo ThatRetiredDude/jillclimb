@@ -1,6 +1,5 @@
 //! Statement grammar. Each step emits at most one node on the parser's explicit stack.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_lexer::{Kind as TokenKind, Token, identifier_chars};
 use jillclimb_parse_core::{

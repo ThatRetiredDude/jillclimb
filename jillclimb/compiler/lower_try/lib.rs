@@ -1,5 +1,4 @@
 //! Protected regions and shared cleanup paths for abrupt completions.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_bytecode::{

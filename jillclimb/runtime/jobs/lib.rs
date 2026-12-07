@@ -1,7 +1,6 @@
 //! Promise internal slots and the realm's FIFO of Promise jobs (ECMA-262 §27.5).
 //! All guest calls, including property accessors, run on the VM stack.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::future::Future;
 use core::num::NonZeroU64;

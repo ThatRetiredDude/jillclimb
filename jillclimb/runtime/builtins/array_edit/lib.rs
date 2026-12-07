@@ -1,7 +1,6 @@
 //! In-place Array range edits. Each call resumes at
 //! the next observable property operation, retaining the original length.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

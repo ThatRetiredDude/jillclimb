@@ -1,7 +1,6 @@
 //! ECMA-262 lexical character classes over Unicode scalar values.
 //! An unpaired surrogate belongs to none of these classes.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 static ID_START: &[u8] = include_bytes!("start.bin");

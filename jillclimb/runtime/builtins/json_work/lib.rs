@@ -1,7 +1,6 @@
 //! Typed scratch records shared by JSON parsing and serialization.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::convert::Infallible;
 use core::future::Future;

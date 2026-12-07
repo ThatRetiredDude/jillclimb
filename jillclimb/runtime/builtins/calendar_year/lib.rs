@@ -1,7 +1,6 @@
 //! Continuous years and ordinal months for arithmetic and recorded calendars.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_gregorian::Date;
 

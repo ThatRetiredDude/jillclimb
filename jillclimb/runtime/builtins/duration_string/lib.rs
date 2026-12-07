@@ -1,7 +1,6 @@
 //! Exact ISO 8601 duration parsing and formatting.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::fmt::Write;
 

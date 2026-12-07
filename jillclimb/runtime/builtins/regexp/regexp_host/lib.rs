@@ -1,6 +1,5 @@
 //! Storage used by both pattern literals and the `RegExp` constructor.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::future::Future;

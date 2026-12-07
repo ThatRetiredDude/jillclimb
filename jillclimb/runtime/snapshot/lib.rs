@@ -1,7 +1,6 @@
 //! Typed, format-independent snapshot streams. The checkpoint is trusted
 //! embedder state. It must never be reconstructed from untrusted guest data.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::error::Error;
 use core::fmt;

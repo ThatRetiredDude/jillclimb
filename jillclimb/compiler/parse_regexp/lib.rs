@@ -1,6 +1,5 @@
 //! Static semantics of ECMAScript regular expression literals.
 
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_parse_core::ParseError;

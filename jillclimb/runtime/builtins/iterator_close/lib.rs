@@ -1,6 +1,5 @@
 //! ECMA-262 §7.4.12 `IteratorCloseAll`. Walk the remaining inputs in
 //! reverse order while preserving the first abrupt completion.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use jillclimb_call::{BuiltinStep, CallStep};

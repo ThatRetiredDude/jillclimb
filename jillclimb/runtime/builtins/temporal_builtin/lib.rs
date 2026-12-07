@@ -2,7 +2,6 @@
 //! receiver brands. All observable guest calls return to the VM stack.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

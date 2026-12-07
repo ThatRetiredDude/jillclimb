@@ -1,6 +1,5 @@
 //! ECMAScript lengths and indices after observable argument coercions.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::cmp::Ordering;
 

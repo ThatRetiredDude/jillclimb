@@ -2,7 +2,6 @@
 //! the payload when source provenance matters.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_errors::BytecodeError;
 use jillclimb_policy::{Budget, Fault, Host, Limit, Resource};

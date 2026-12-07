@@ -1,7 +1,6 @@
 //! Snapshot fields for a suspended Array.fromAsync. Restore uses captured
 //! values throughout. Reading properties again would run guest code.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_array_from::{AwaitPoint, Parked};
 use jillclimb_array_from_async::Resume;

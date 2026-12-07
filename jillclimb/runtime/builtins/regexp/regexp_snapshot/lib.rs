@@ -1,7 +1,6 @@
 //! Recheck the pattern of an unpublished `RegExp` object. The parser's
 //! scratch storage belongs to this restore operation and cannot escape.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::pin::pin;
 

@@ -1,5 +1,4 @@
 //! ECMA-402 display names with canonical code fallback.
-#![forbid(unsafe_code)]
 #![no_std]
 
 use core::iter::once;

@@ -1,6 +1,5 @@
 //! Simple decimal digit mappings of ECMA-402 Table 30.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::iter::Copied;
 use core::slice::Iter;

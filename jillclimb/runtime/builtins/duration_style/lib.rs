@@ -2,7 +2,6 @@
 //! unit contributes to the preceding unit and cannot be shown separately.
 
 #![no_std]
-#![forbid(unsafe_code)]
 
 use jillclimb_duration::Unit;
 use jillclimb_numbering_system::System;

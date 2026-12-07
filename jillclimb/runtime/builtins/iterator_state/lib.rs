@@ -1,6 +1,5 @@
 //! Internal state of synchronous iterator helpers at a yield boundary.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
 use core::ops::Range;

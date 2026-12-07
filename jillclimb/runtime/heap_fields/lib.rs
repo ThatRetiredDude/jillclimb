@@ -1,7 +1,6 @@
 //! Typed fields shared by ordinary, private, and internal heap records.
 //! References remain unresolved until the heap validates all links.
 #![no_std]
-#![forbid(unsafe_code)]
 
 use core::num::NonZeroU32;
 
