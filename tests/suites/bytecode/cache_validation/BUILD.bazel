@@ -8,3 +8,12 @@ host_test(
         "//tests/conformance/host",
     ],
 )
+
+host_test(
+    name = "builder_views_test",
+    src = "writes.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
