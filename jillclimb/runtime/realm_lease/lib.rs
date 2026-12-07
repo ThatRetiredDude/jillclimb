@@ -12,6 +12,15 @@ pub trait Lock<T> {
     fn release(&self, value: T);
 }
 
+/// External registrations have a lifetime independent of the slot.
+/// Retire them when discarding guest state or when a terminal failure
+/// makes a retained state unusable. Both checks run outside the host
+/// lock and must never block, allocate or call the guest.
+pub trait Retirement<T>: Sync {
+    fn stopped(&self, state: &T) -> bool;
+    fn retire(&self);
+}
+
 /// A read operation owns the slot but cannot replace, mutate or retire it.
 /// An occupied slot holding `None` represents a retired realm.
 pub struct ReadLease<'a, T, L: Lock<Option<T>>> {
@@ -47,10 +56,12 @@ impl<T, L: Lock<Option<T>>> Drop for ReadLease<'_, T, L> {
 pub struct WriteLease<'a, T, L: Lock<Option<T>>> {
     slot: ReadLease<'a, T, L>,
     changes: Changes,
+    retirement: &'a dyn Retirement<T>,
 }
 
 impl<'a, T, L: Lock<Option<T>>> WriteLease<'a, T, L> {
-    pub fn new(lock: &'a L) -> Option<Self> {
+    /// Install cleanup before granting mutable access, including to the budget.
+    pub fn new(lock: &'a L, retirement: &'a dyn Retirement<T>) -> Option<Self> {
         let mut transfer = lock.acquire();
         Some(Self {
             slot: ReadLease {
@@ -58,6 +69,7 @@ impl<'a, T, L: Lock<Option<T>>> WriteLease<'a, T, L> {
                 lock,
             },
             changes: Changes { pending: false },
+            retirement,
         })
     }
 
@@ -68,6 +80,14 @@ impl<'a, T, L: Lock<Option<T>>> WriteLease<'a, T, L> {
 
 impl<T, L: Lock<Option<T>>> Drop for WriteLease<'_, T, L> {
     fn drop(&mut self) {
+        if self.changes.pending
+            || self
+                .slot
+                .state()
+                .is_some_and(|state| self.retirement.stopped(state))
+        {
+            self.retirement.retire();
+        }
         if self.changes.pending {
             self.slot.owned = None;
         }

@@ -79,7 +79,7 @@ fn call(args: &[Value]) -> Call<'_> {
 }
 
 fn start(v: &mut Views<'_, Local>, method: Method, args: &[Value]) -> CallStep<Resume> {
-    ready(begin(v, method, call(args))).unwrap()
+    ready(begin(v, None, method, call(args))).unwrap()
 }
 
 fn requested(v: &Views<'_, Local>, step: CallStep<Resume>, object: Value) -> Resume {
@@ -117,17 +117,17 @@ fn compare_exchange_order() {
         let args = [array, index, expected, replacement];
         let step = start(v, Method::CompareExchange, &args);
         let next = requested(v, step, index);
-        let step = ready(resume(v, next, Ok(Value::Number(1.0)))).unwrap();
+        let step = ready(resume(v, None, next, Ok(Value::Number(1.0)))).unwrap();
         let next = requested(v, step, expected);
         ready(
             v.buffers
                 .resize(&Local, v.budget, id, shape.resized(1).unwrap()),
         )
         .unwrap();
-        let step = ready(resume(v, next, Ok(Value::Number(0.0)))).unwrap();
+        let step = ready(resume(v, None, next, Ok(Value::Number(0.0)))).unwrap();
         let next = requested(v, step, replacement);
         ready(v.buffers.resize(&Local, v.budget, id, shape)).unwrap();
-        let step = ready(resume(v, next, Ok(Value::Number(33.0)))).unwrap();
+        let step = ready(resume(v, None, next, Ok(Value::Number(33.0)))).unwrap();
         assert_eq!(completed(step), BuiltinStep::Return(Value::Number(0.0)));
         assert_eq!(v.buffers.get(id).unwrap().1, [0, 0, 0, 0, 33, 0, 0, 0]);
 
@@ -138,7 +138,7 @@ fn compare_exchange_order() {
                 .resize(&Local, v.budget, id, shape.resized(16).unwrap()),
         )
         .unwrap();
-        let step = ready(resume(v, next, Ok(Value::Number(2.0)))).unwrap();
+        let step = ready(resume(v, None, next, Ok(Value::Number(2.0)))).unwrap();
         assert_eq!(completed(step), RANGE);
     });
 }
@@ -158,7 +158,7 @@ fn notification_order() {
             let step = start(v, Method::Notify, &[array, Value::Undefined, value]);
             let next = requested(v, step, value);
             v.buffers.detach(&Local, v.budget, id).unwrap();
-            let result = ready(resume(v, next, Ok(Value::Number(42.0)))).unwrap();
+            let result = ready(resume(v, None, next, Ok(Value::Number(42.0)))).unwrap();
             assert_eq!(completed(result), BuiltinStep::Return(Value::Number(0.0)));
         },
     );
@@ -177,7 +177,7 @@ fn immediate_waits() {
             let step = start(v, Method::Wait, &[array, n(0.0), n(1.0), timeout]);
             let next = requested(v, step, timeout);
             assert_eq!(
-                completed(ready(resume(v, next, Err(array))).unwrap()),
+                completed(ready(resume(v, None, next, Err(array))).unwrap()),
                 BuiltinStep::Throw(array)
             );
             for (expected, time, message) in [
@@ -218,6 +218,7 @@ fn immediate_waits() {
             for time in [n(0.25), n(1.0), n(f64::MAX)] {
                 let result = ready(begin(
                     v,
+                    None,
                     Method::WaitAsync,
                     call(&[array, n(0.0), n(0.0), time]),
                 ));
@@ -254,7 +255,7 @@ fn capability_free_methods() {
             ] {
                 let step = start(v, Method::IsLockFree, &[value]);
                 let next = requested(v, step, value);
-                let result = ready(resume(v, next, Ok(Value::Number(size)))).unwrap();
+                let result = ready(resume(v, None, next, Ok(Value::Number(size)))).unwrap();
                 assert_eq!(
                     completed(result),
                     BuiltinStep::Return(Value::Boolean(expected))
@@ -282,7 +283,7 @@ fn suspended_quota() {
                     limit - v.budget.used(Resource::Fuel),
                 )
                 .unwrap();
-            let result = ready(resume(v, next, Ok(Value::Number(2.0))));
+            let result = ready(resume(v, None, next, Ok(Value::Number(2.0))));
             assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
             assert_eq!(v.buffers.get(id).unwrap().1, [0; 4]);
         });

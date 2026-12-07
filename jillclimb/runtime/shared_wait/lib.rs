@@ -125,6 +125,7 @@ pub struct Agent<'a> {
     queue: &'a WaitQueue<'a>,
     owner: NonZeroU64,
     last: AtomicU32,
+    retired: AtomicBool,
 }
 
 impl<'a> Agent<'a> {
@@ -156,6 +157,7 @@ impl<'a> Agent<'a> {
                         queue,
                         owner,
                         last: AtomicU32::new(0),
+                        retired: AtomicBool::new(false),
                     });
                 }
                 Err(actual) => previous = actual,
@@ -411,6 +413,10 @@ impl<'a> Agent<'a> {
         slot.token.store(token.map_or(0, NonZeroU32::get), SeqCst);
         slot.batch.store(0, SeqCst);
         slot.owner.store(self.owner.get(), SeqCst);
+        if self.retired.load(SeqCst) {
+            slot.owner.store(0, SeqCst);
+            return Err(Fault::InvalidState);
+        }
         Ok(Some(slot))
     }
 
@@ -444,23 +450,37 @@ impl<'a> Agent<'a> {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            let result = operation(input);
+            let result = if self.retired.load(SeqCst) {
+                Err(Fault::InvalidState)
+            } else {
+                operation(input)
+            };
             self.queue.locked.store(false, SeqCst);
             Poll::Ready(result)
         })
         .await
     }
+
+    /// Retire pending async waits once. Synchronous leases own their
+    /// slots until drop. Issued owner IDs are never reused.
+    pub fn retire(&self) {
+        if self.retired.swap(true, SeqCst) {
+            return;
+        }
+        for slot in self.queue.slots {
+            if self.owns(slot) && slot.token.load(SeqCst) != 0 {
+                // If cleanup races removal, never clear a replacement slot.
+                let _previous = slot
+                    .owner
+                    .compare_exchange(self.owner.get(), 0, SeqCst, SeqCst);
+            }
+        }
+    }
 }
 
 impl Drop for Agent<'_> {
     fn drop(&mut self) {
-        // Owner IDs are never reused. A racing notify can select a
-        // departing owner, but no replacement may inherit that signal.
-        for slot in self.queue.slots {
-            if self.owns(slot) {
-                slot.owner.store(0, SeqCst);
-            }
-        }
+        self.retire();
     }
 }
 

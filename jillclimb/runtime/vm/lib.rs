@@ -28,8 +28,9 @@ use jillclimb_module_graph::{Evaluation, LinkError, ModuleKey, ModuleLoader, Pla
 use jillclimb_modules::Instance;
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
-use jillclimb_realm_lease::{Changes, ReadLease, WriteLease};
+use jillclimb_realm_lease::{Changes, ReadLease, Retirement, WriteLease};
 use jillclimb_regexp_host::PatternHost;
+use jillclimb_shared_wait::{Agent, Delivery, Reason, WaitQueue};
 use jillclimb_snapshot::{
     Checkpoint, Decoder, Encoder, MigrationError, Reader, Section, SnapshotError, SnapshotOrigin,
     SnapshotRecordError, SnapshotVersion, Writer,
@@ -64,6 +65,7 @@ pub trait Runtime:
 /// One isolated guest instance. Cumulative execution charges survive calls.
 pub struct Realm<'h, H: Runtime> {
     host: &'h H,
+    agent: Option<Agent<'h>>,
     template: Option<&'h Pristine<H>>,
     state: H::Lock<Option<State<H>>>,
 }
@@ -77,6 +79,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         Self {
             host,
             template: None,
+            agent: None,
             state: H::Lock::occupied(Some(state)),
         }
     }
@@ -119,6 +122,14 @@ impl<'h, H: Runtime> Realm<'h, H> {
             SNAPSHOT_VERSION,
             suspensions.len(),
         )?;
+        // An external registration cannot be duplicated by replaying
+        // guest records. Delivery or timeout must complete first.
+        if let Some(agent) = &self.agent {
+            out.work(agent.capacity())?;
+            if agent.occupied() {
+                return Err(SnapshotError::Busy);
+            }
+        }
         out.flag(heap.as_ref().is_some_and(Heap::has_secondary))?;
         programs.write_snapshot(&mut out)?;
         integers.write_snapshot(&mut out)?;
@@ -185,7 +196,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         name: &str,
         binding: HostBinding,
     ) -> Result<ObjectId, ExecutionError<H::Error>> {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
@@ -212,7 +223,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         object: ObjectId,
         service: Option<ExtensionId>,
     ) -> Result<(), ExecutionError<H::Error>> {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
@@ -237,7 +248,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         object: ObjectId,
         key: SharedId,
     ) -> Result<(), BindError<Infallible>> {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(BindError::Busy);
         };
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
@@ -248,6 +259,36 @@ impl<'h, H: Runtime> Realm<'h, H> {
         changes
             .publish_compact(self.host, &mut state.budget)
             .map_err(jillclimb_policy::Stop::fault)?;
+        Ok(())
+    }
+
+    /// Opt this instance into one host cluster. Grants to shared blocks
+    /// are separate. Restore always requires fresh authorization. Enrollment
+    /// polls cancellation but cannot produce a host service error.
+    pub fn join_wait_queue(
+        &mut self,
+        queue: &'h WaitQueue<'h>,
+    ) -> Result<(), BindError<Infallible>> {
+        let agent = {
+            let Some(mut lease) = WriteLease::new(&self.state, self) else {
+                return Err(BindError::Busy);
+            };
+            let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+            state
+                .budget
+                .poll(self.host)
+                .map_err(jillclimb_policy::Stop::fault)?;
+            if self.agent.is_some() {
+                return Err(BindError::AlreadyBound);
+            }
+            let agent = Agent::join(self.host, &mut state.budget, queue)?;
+            state
+                .budget
+                .poll(self.host)
+                .map_err(jillclimb_policy::Stop::fault)?;
+            agent
+        };
+        self.agent = Some(agent);
         Ok(())
     }
 
@@ -275,7 +316,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         object: ObjectId,
         key: &[u16],
     ) -> Result<Option<OrdinaryProperty>, ExecutionError<H::Error>> {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
         let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
@@ -297,7 +338,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// inspected costs one unit of execution fuel. No promise is marked
     /// handled and no rejection reason escapes this observation.
     pub fn has_unhandled_rejection(&self) -> Result<bool, ExecutionError<H::Error>> {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
         let Some((state, _)) = lease.edit() else {
@@ -362,7 +403,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// UTF-8 and invalid JSON both produce guest syntax errors. The input is
     /// data, never JavaScript source or a call to an overridable property.
     pub async fn parse_json(&self, bytes: &[u8]) -> Result<Value, ExecutionError<H::Error>> {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
@@ -417,7 +458,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         B: AsRef<[u8]> + Sync,
     {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
@@ -471,7 +512,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         B: AsRef<[u8]> + Sync,
         L: ModuleLoader<Error = H::Error>,
     {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy.into());
         };
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
@@ -537,7 +578,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         receiver: Value,
         args: &[Value],
     ) -> Result<Value, ExecutionError<H::Error>> {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
@@ -567,25 +608,66 @@ impl<'h, H: Runtime> Realm<'h, H> {
     /// UTC clock. Ties follow registration order. A due wait resolves to
     /// "timed-out" and its reactions enter the usual Promise job queue.
     pub async fn poll_timeout(&self) -> Result<Timeout, ExecutionError<H::Error>> {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
-        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
-        let host = self.host;
-        state.budget.check(host)?;
-        let Some(heap) = state.heap.as_mut() else {
-            return Ok(Timeout::Idle);
+        let Some((state, changes)) = lease.edit() else {
+            return Err(ExecutionError::Fault(Fault::InvalidState));
         };
-        let promise =
-            match pin!(jillclimb_atomics_wait::poll(host, &mut state.budget, heap)).await? {
+        let host = self.host;
+        if let Err(stop) = state.budget.poll(host) {
+            return Err(ExecutionError::Fault(stop.fault()));
+        }
+        loop {
+            let Some(heap) = state.heap.as_ref() else {
+                return Ok(Timeout::Idle);
+            };
+            let next = pin!(jillclimb_atomics_wait::poll(
+                host,
+                &mut state.budget,
+                heap,
+                self.agent.as_ref()
+            ))
+            .await?;
+            let promise = match next {
                 NextTimeout::Idle => return Ok(Timeout::Idle),
                 NextTimeout::PendingAt(at) => return Ok(Timeout::PendingAt(at)),
                 NextTimeout::Due(id) => id,
             };
-        pin!(heap.reserve(host, &mut state.budget, 1, 9)).await?;
+            if pin!(self.deliver(state, changes, promise, Reason::Timeout)).await? {
+                return Ok(Timeout::Fired);
+            }
+            // A remote notification won during suspension. Its timer
+            // is no longer eligible. Look for the next deadline.
+        }
+    }
+
+    async fn deliver(
+        &self,
+        state: &mut State<H>,
+        changes: &mut Changes,
+        promise: ObjectId,
+        reason: Reason,
+    ) -> Result<bool, ExecutionError<H::Error>> {
+        let host = self.host;
+        let Some(heap) = state.heap.as_mut() else {
+            return Err(ExecutionError::Fault(Fault::InvalidState));
+        };
+        let text = jillclimb_atomics_wait::message(reason);
+        pin!(heap.reserve(host, &mut state.budget, 1, text.len())).await?;
+        let mut cx = jillclimb_atomics_wait::Context {
+            host,
+            budget: &mut state.budget,
+            heap,
+            buffers: &state.buffers,
+            agent: self.agent.as_ref(),
+        };
         changes.mark();
-        let message = heap.intern_str(host, &mut state.budget, "timed-out")?;
-        let callee = jillclimb_atomics_wait::wake(host, &mut state.budget, heap, promise)?;
+        let Some(callee) = pin!(cx.wake(promise, reason)).await? else {
+            changes.publish(host, cx.budget)?;
+            return Ok(false);
+        };
+        let message = cx.heap.intern_str(host, cx.budget, text)?;
         let call = Invocation {
             callee,
             receiver: Value::Undefined,
@@ -597,24 +679,37 @@ impl<'h, H: Runtime> Realm<'h, H> {
         if result != Value::Undefined {
             return Err(Fault::InvalidState.into());
         }
-        state.finish(host, changes, Ok(result))?;
-        Ok(Timeout::Fired)
+        state.finish(host, changes, Ok(result)).map(|_| true)
     }
 
-    /// Run the oldest ready Promise job. Returns false for an empty queue.
+    /// Run one ready Promise job or, when none is ready, deliver one
+    /// remote notification. Returns false when neither is available.
     /// The embedder chooses when to advance this realm's job queue.
     pub async fn run_next_job(&self) -> Result<bool, ExecutionError<H::Error>> {
-        let Some(mut lease) = WriteLease::new(&self.state) else {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
             return Err(ExecutionError::Busy);
         };
-        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
-        state.budget.check(self.host)?;
+        let Some((state, changes)) = lease.edit() else {
+            return Err(ExecutionError::Fault(Fault::InvalidState));
+        };
+        if let Err(stop) = state.budget.poll(self.host) {
+            return Err(ExecutionError::Fault(stop.fault()));
+        }
         if state.jobs.ready() == 0 {
-            return Ok(false);
+            let Some(agent) = self.agent.as_ref() else {
+                return Ok(false);
+            };
+            let token = match pin!(agent.next(self.host, &mut state.budget, Delivery::Remote)).await
+            {
+                Ok(Some(token)) => token,
+                Ok(None) => return Ok(false),
+                Err(fault) => return Err(ExecutionError::Fault(fault.widen())),
+            };
+            return pin!(self.deliver(state, changes, ObjectId::new(token.get()), Reason::Notify))
+                .await;
         }
         let result = pin!(self.drive(state, Entry::Job, changes)).await;
-        state.finish(self.host, changes, result)?;
-        Ok(true)
+        state.finish(self.host, changes, result).map(|_| true)
     }
 
     async fn drive(
@@ -640,6 +735,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             jobs: &mut state.jobs,
             integers: &mut state.integers,
             buffers: &mut state.buffers,
+            agent: self.agent.as_ref(),
             collections: &mut state.collections,
             json: work,
         };
@@ -925,6 +1021,18 @@ impl Entry<'_> {
         ))
         .await?;
         Ok(Flow::Run)
+    }
+}
+
+impl<H: Runtime> Retirement<State<H>> for Realm<'_, H> {
+    fn stopped(&self, state: &State<H>) -> bool {
+        self.agent.is_some() && state.budget.status::<Infallible>().is_err()
+    }
+
+    fn retire(&self) {
+        if let Some(agent) = &self.agent {
+            agent.retire();
+        }
     }
 }
 
@@ -1349,6 +1457,7 @@ struct Stores<'a, H: Runtime> {
     jobs: &'a mut Jobs<H>,
     integers: &'a mut BigInts<H>,
     buffers: &'a mut Buffers<H>,
+    agent: Option<&'a Agent<'a>>,
     collections: &'a mut Collections<H>,
     json: &'a mut jillclimb_json_builtin::Work<H>,
 }
@@ -1400,6 +1509,7 @@ impl<H: Runtime> Stores<'_, H> {
             jobs: self.jobs,
             integers: self.integers,
             buffers: self.buffers,
+            agent: self.agent,
             collections: self.collections,
             json: self.json,
         })

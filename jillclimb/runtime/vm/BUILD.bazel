@@ -37,6 +37,7 @@ interpreter_library(
         "//jillclimb/runtime/realm_lease",
         "//jillclimb/runtime/reference_slot",
         "//jillclimb/runtime/shared_object",
+        "//jillclimb/runtime/shared_wait",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/suspension",
         "//jillclimb/runtime/tail_call",

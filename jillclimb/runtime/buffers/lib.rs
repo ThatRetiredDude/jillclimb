@@ -5,6 +5,7 @@
 #![no_std]
 
 use core::convert::Infallible;
+use core::future::ready;
 use core::mem::{size_of_val, swap};
 use core::ops::Range;
 use core::pin::pin;
@@ -13,6 +14,7 @@ use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_shared_lane::Lane;
 use jillclimb_shared_memory::Grant;
+use jillclimb_shared_wait::WaitSignal;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Store, Writer};
 use jillclimb_typed_array::{Buffer, BufferSchema, Transfer};
 
@@ -33,6 +35,29 @@ pub trait BufferHost: Host {
         + AsMut<[BufferSlot<Self::BufferBytes>]>
         + Send
         + Sync;
+
+    /// Permit this agent to execute synchronous `Atomics.wait`.
+    /// The executor thread itself must never block.
+    fn can_suspend(&self) -> bool {
+        false
+    }
+
+    /// Subscribe the task before rechecking the durable notification and
+    /// optional UTC deadline. Reschedule it on notify, cancellation,
+    /// revocation or timeout. Drop must unsubscribe it. A wake only asks
+    /// the interpreter to recheck the signal and clock. None denies service.
+    fn suspend(
+        &self,
+        _signal: WaitSignal<'_>,
+        _deadline: Option<i64>,
+    ) -> impl Future<Output = Result<Option<()>, Self::Error>> + Send {
+        ready(Ok(None))
+    }
+
+    /// Hint the cluster scheduler after selecting remote waiters.
+    /// This must return promptly. The interpreter has released the
+    /// monitor and retains durable signals until each owner acts.
+    fn wake_waiters(&self) {}
 
     /// Resolve an active grant. Returning None revokes future accesses.
     /// Keys are local to this host and must never be retargeted.
@@ -410,11 +435,7 @@ impl<H: BufferHost> Buffers<H> {
         Ok(Self { slots, count })
     }
 
-    pub fn shared<'h>(
-        &self,
-        host: &'h H,
-        id: BufferId,
-    ) -> Result<Option<Block<'h>>, Fault<H::Error>> {
+    pub fn shared<'h, E>(&self, host: &'h H, id: BufferId) -> Result<Option<Block<'h>>, Fault<E>> {
         match self.slot(id)? {
             Slot::Local(_) => Ok(None),
             Slot::Shared(grant) => Ok(Some(grant.resolve(host.shared_memory(grant.key()))?)),

@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "shared_wait_test",
@@ -7,5 +8,37 @@ host_test(
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/shared_wait",
+    ],
+)
+
+host_test(
+    name = "shared_dispatch_test",
+    size = "small",
+    src = "dispatch.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/shared_probe",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "shared_suspend_test",
+    size = "small",
+    src = "suspend.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "shared_wait_clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
     ],
 )

@@ -20,6 +20,7 @@ interpreter_library(
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/shared_wait",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/view_access",
         "//jillclimb/runtime/view_reflect",

@@ -14,9 +14,9 @@ pub fn read<L: Lock<Option<u32>>>(slot: &L) -> Option<u32> {
 ";
 
 const WRITE: &str = r"
-use jillclimb_realm_lease::{Lock, WriteLease};
-pub fn abandon<L: Lock<Option<u32>>>(slot: &L) -> Option<()> {
-    let mut lease = WriteLease::new(slot)?;
+use jillclimb_realm_lease::{Lock, Retirement, WriteLease};
+pub fn abandon<L: Lock<Option<u32>>>(slot: &L, agent: &impl Retirement<u32>, _other: &impl Retirement<i32>) -> Option<()> {
+    let mut lease = WriteLease::new(slot, agent)?;
     let (value, changes) = lease.edit()?;
     changes.mark();
     *value = 7;
@@ -26,10 +26,10 @@ pub fn abandon<L: Lock<Option<u32>>>(slot: &L) -> Option<()> {
 
 const MOVABLE: &str = r"
 use jillclimb_realm_lease::{Lock, ReadLease, WriteLease};
-pub fn transfer<T: Send, L: Lock<Option<T>> + Sync>(slot: &L) {
+pub fn transfer<T: Send, L: Lock<Option<T>> + Sync>(slot: &L, agent: &impl jillclimb_realm_lease::Retirement<T>) {
     fn movable(_: impl Send) {}
     movable(ReadLease::new(slot));
-    movable(WriteLease::new(slot));
+    movable(WriteLease::new(slot, agent));
     let _ = <L as Lock<Option<T>>>::occupied(None);
 }
 ";
@@ -64,4 +64,16 @@ fn synchronized_slot() {
         "<core::cell::Cell<Option<Option<T>>> as Lock<Option<T>>>",
         "E0277",
     );
+}
+
+/// Every mutable transfer needs a cleanup hook for the exact state type.
+#[test]
+fn retirement_is_required_and_typed() {
+    check(
+        WRITE,
+        "WriteLease::new(slot, agent)",
+        "WriteLease::new(slot)",
+        "E0061",
+    );
+    check(WRITE, "new(slot, agent)", "new(slot, _other)", "E0277");
 }

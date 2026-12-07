@@ -4,15 +4,16 @@
 use core::pin::pin;
 
 use jillclimb_atomics::{Access, Address, Array, Mode, Modify};
-use jillclimb_atomics_wait::{Notify, Outcome};
+use jillclimb_atomics_wait::{Context, Notify, Outcome};
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_buffer_builtin::Failure;
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{HeapHost, ObjectKind};
+use jillclimb_heap::HeapHost;
 use jillclimb_intrinsic::AtomicsMethod as Method;
-use jillclimb_policy::{Capability, Fault, Resource};
+use jillclimb_policy::{Fault, Resource};
 use jillclimb_primitive::Hint;
+use jillclimb_shared_wait::Agent;
 use jillclimb_value::Value;
 use jillclimb_view_access::Views;
 
@@ -36,7 +37,7 @@ enum Pending {
     Operand(Method, Access, Value),
     Count(Option<Address>),
     Replacement(Access, u64),
-    Timeout(Access, u64, bool),
+    Timeout(Access, u64, WaitKind),
 }
 
 impl Pending {
@@ -44,6 +45,7 @@ impl Pending {
         mut self,
         state: &mut Views<'_, H>,
         mut step: CallStep<jillclimb_primitive::Resume>,
+        agent: Option<&Agent<'_>>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
@@ -67,13 +69,19 @@ impl Pending {
                 }
                 Ok(Action::Store(access, value)) => pin!(access.store(state, value)).await,
                 Ok(Action::Modify(access, modify)) => pin!(access.modify(state, modify)).await,
-                Ok(Action::Wait(result)) => {
-                    Ok(pin!(result.publish(state.host, state.budget, state.heap)).await?)
+                Ok(Action::Wait(kind, result)) => {
+                    let mut cx = context(state, agent);
+                    let value = match kind {
+                        WaitKind::Sync => pin!(result.sleep(&mut cx)).await,
+                        WaitKind::Async => pin!(result.publish(&mut cx)).await,
+                    };
+                    return value.map(|v| CallStep::Complete(BuiltinStep::Return(v)));
                 }
                 Ok(Action::Notify(None, _)) => Ok(Value::Number(0.0)),
                 Ok(Action::Notify(Some(address), count)) => {
-                    let next = Notify::new(state.heap, address, count)?;
-                    let step = pin!(next.advance(state.host, state.budget, state.heap)).await?;
+                    let mut cx = context(state, agent);
+                    let next = pin!(Notify::select(&mut cx, address, count)).await?;
+                    let step = pin!(next.advance(&mut cx)).await?;
                     return Ok(step.map_resume(|next| Resume(Next::Notify(next))));
                 }
                 Ok(Action::Return(value)) => Ok(value),
@@ -125,7 +133,7 @@ impl Pending {
             }
             Self::Count(key) => {
                 let count = state.inputs().integer(value)?.max(0);
-                // The append-only heap cannot contain more than u32::MAX promises.
+                // The heap and cluster each address at most u32::MAX waiters.
                 Ok(Action::Notify(
                     key,
                     u32::try_from(count).unwrap_or(u32::MAX),
@@ -147,7 +155,12 @@ impl Pending {
                     Method::Sub => Modify::Sub(bits),
                     Method::Xor => Modify::Xor(bits),
                     Method::Wait | Method::WaitAsync => {
-                        let pending = Self::Timeout(access, bits, method == Method::WaitAsync);
+                        let kind = if method == Method::WaitAsync {
+                            WaitKind::Async
+                        } else {
+                            WaitKind::Sync
+                        };
+                        let pending = Self::Timeout(access, bits, kind);
                         return Ok(Action::Convert(pending, extra));
                     }
                     Method::Pause
@@ -168,30 +181,40 @@ impl Pending {
                     },
                 ))
             }
-            Self::Timeout(access, expected, asynchronous) => {
-                let timeout = state.inputs().number(value)?;
-                if !asynchronous {
-                    // AgentCanSuspend is false, even for a zero timeout.
-                    return Err(Failure::Guest(ErrorKind::Type));
-                }
-                if !access.matches(state, expected)? {
-                    return Ok(Action::Wait(Outcome::NotEqual));
-                }
-                if timeout <= 0.0 {
-                    return Ok(Action::Wait(Outcome::TimedOut));
-                }
-                let address = access.address(state)?;
-                let ObjectKind::ArrayBuffer(id) = state.heap.kind(address.buffer)? else {
-                    return Err(Fault::InvalidState.into());
-                };
-                // A realm-local promise cannot observe another agent's
-                // notifications. Require a cluster-wide registration service.
-                if state.buffers.shared(state.host, id)?.is_some() {
-                    return Err(Fault::MissingCapability(Capability::AtomicWait).into());
-                }
-                Ok(Action::Wait(Outcome::Pending(address, timeout)))
-            }
+            Self::Timeout(access, expected, kind) => kind.compare(state, access, expected, value),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WaitKind {
+    Sync,
+    Async,
+}
+
+impl WaitKind {
+    fn compare<H>(
+        self,
+        state: &mut Views<'_, H>,
+        access: Access,
+        expected: u64,
+        value: Value,
+    ) -> Result<Action, Failure<H::Error>>
+    where
+        H: HeapHost + BufferHost + BigIntHost,
+    {
+        let timeout = state.inputs().number(value)?;
+        // AgentCanSuspend is tested after every argument effect,
+        // even if the comparison will fail or the timeout is zero.
+        if matches!(self, Self::Sync) && !state.host.can_suspend() {
+            return Err(Failure::Guest(ErrorKind::Type));
+        }
+        let outcome = if access.matches(state, expected)? {
+            Outcome::equal(access.address(state)?, access.width(), expected, timeout)
+        } else {
+            Outcome::NotEqual
+        };
+        Ok(Action::Wait(self, outcome))
     }
 }
 
@@ -199,13 +222,14 @@ enum Action {
     Convert(Pending, Value),
     Modify(Access, Modify),
     Store(Access, Value),
-    Wait(Outcome),
+    Wait(WaitKind, Outcome),
     Notify(Option<Address>, u32),
     Return(Value),
 }
 
 pub async fn begin<H>(
     state: &mut Views<'_, H>,
+    agent: Option<&Agent<'_>>,
     method: Method,
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -251,11 +275,12 @@ where
         Hint::Number
     ))
     .await?;
-    pin!(pending.advance(state, step)).await
+    pin!(pending.advance(state, step, agent)).await
 }
 
 pub async fn resume<H>(
     state: &mut Views<'_, H>,
+    agent: Option<&Agent<'_>>,
     resume: Resume,
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -269,7 +294,7 @@ where
             if !matches!(result, Ok(Value::Undefined)) {
                 return Err(Fault::InvalidState);
             }
-            let step = pin!(next.advance(state.host, state.budget, state.heap)).await?;
+            let step = pin!(next.advance(&mut context(state, agent))).await?;
             return Ok(step.map_resume(|next| Resume(Next::Notify(next))));
         }
     };
@@ -281,5 +306,18 @@ where
         result
     ))
     .await?;
-    pin!(pending.advance(state, step)).await
+    pin!(pending.advance(state, step, agent)).await
+}
+
+const fn context<'a, H>(state: &'a mut Views<'_, H>, agent: Option<&'a Agent<'a>>) -> Context<'a, H>
+where
+    H: HeapHost + BufferHost + BigIntHost,
+{
+    Context {
+        host: state.host,
+        budget: state.budget,
+        heap: state.heap,
+        buffers: state.buffers,
+        agent,
+    }
 }

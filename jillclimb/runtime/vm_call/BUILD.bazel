@@ -42,6 +42,7 @@ interpreter_library(
         "//jillclimb/runtime/operand",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/shared_wait",
         "//jillclimb/runtime/tail_call",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/view_access",

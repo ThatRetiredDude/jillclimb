@@ -19,6 +19,7 @@ bazel test --nocache_test_results \
   //tests/suites/cache:cache_test //tests/suites/extension/integration:extension_api_test \
   //tests/suites/bytecode:bytecode_test //tests/suites/threads:threads_test \
   //tests/suites/shared_store:shared_store_test //tests/suites/shared_effect:shared_effect_test \
+  //tests/suites/shared_wait:shared_dispatch_test //tests/suites/shared_wait:shared_suspend_test \
   //tests/suites/snapshot_examples:round_trip //tests/suites/snapshot_examples:rebind \
   //tests/suites/snapshot_history/realms:realm_history_test
 ```
@@ -70,7 +71,10 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   with `Realm::bind_shared` or [authorize attachment during a host call](tests/suites/shared_effect/test.rs).
   Attachment replaces the local bytes and preserves aliases. Never redirect a
   granted key to another block. Cancellation cannot undo a committed atomic
-  write. Cross-agent waits and snapshots of bound blocks are still unsupported.
+  write. [Join a wait queue](tests/suites/shared_wait/dispatch.rs) to share
+  notifications. Synchronous waits require
+  [host permission and scheduling](tests/suites/shared_wait/suspend.rs).
+  Bound blocks and pending external waits prevent snapshots.
 - **Budgets.** Start with `Policy::default()` for untrusted inputs. Set each
   [resource](jillclimb/runtime/policy/lib.rs) to `Limit::Finite(n)` or
   `Limit::Unlimited`. Zero permits no usage. Guest code cannot catch

@@ -107,6 +107,10 @@ pub struct Access {
 }
 
 impl Access {
+    pub const fn width(self) -> usize {
+        self.element.size()
+    }
+
     /// Only the low bits of operands matter for read-modify-write and wait.
     pub fn operand<H>(
         self,

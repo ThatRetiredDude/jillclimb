@@ -6,6 +6,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/buffers",
         "//jillclimb/runtime/builtins/atomics",
         "//jillclimb/runtime/builtins/date_builtin",
         "//jillclimb/runtime/builtins/math",
@@ -16,6 +17,7 @@ interpreter_library(
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/promise_objects",
         "//jillclimb/runtime/property",
+        "//jillclimb/runtime/shared_wait",
         "//jillclimb/runtime/value",
     ],
 )

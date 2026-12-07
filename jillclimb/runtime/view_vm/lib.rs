@@ -10,6 +10,7 @@ use jillclimb_call::{Call, CallStep};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::Builtin;
 use jillclimb_policy::Fault;
+use jillclimb_shared_wait::Agent;
 use jillclimb_value::Value;
 use jillclimb_view_access::Views;
 
@@ -50,6 +51,7 @@ where
 }
 
 pub async fn begin<H>(
+    agent: Option<&Agent<'_>>,
     state: &mut Views<'_, H>,
     method: Builtin,
     call: Call<'_>,
@@ -66,7 +68,7 @@ where
         invoke!(
             output,
             Atomics,
-            jillclimb_atomics_builtin::begin(state, m, call)
+            jillclimb_atomics_builtin::begin(state, agent, m, call)
         );
         return output;
     }
@@ -129,6 +131,7 @@ where
 }
 
 pub async fn resume<H>(
+    agent: Option<&Agent<'_>>,
     state: &mut Views<'_, H>,
     next: Resume,
     call: Call<'_>,
@@ -150,7 +153,7 @@ where
         Resume::Atomics(next) => invoke!(
             output,
             Atomics,
-            jillclimb_atomics_builtin::resume(state, next, result)
+            jillclimb_atomics_builtin::resume(state, agent, next, result)
         ),
         Resume::Arguments(next) => invoke!(output, Arguments, next.resume(state, call, result)),
         Resume::Codec(next) => invoke!(

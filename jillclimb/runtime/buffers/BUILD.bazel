@@ -14,6 +14,7 @@ interpreter_library(
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/shared_lane",
         "//jillclimb/runtime/shared_memory",
+        "//jillclimb/runtime/shared_wait",
         "//jillclimb/runtime/snapshot",
     ],
 )

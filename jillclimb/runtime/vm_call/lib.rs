@@ -23,6 +23,7 @@ use jillclimb_intrinsic::{
 use jillclimb_jobs::{Callbacks, JobHost, Jobs, Resumption};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
+use jillclimb_shared_wait::Agent;
 use jillclimb_value::{ObjectId, RealmId, Value};
 use jillclimb_vm_dynamic::{Constructor, DynamicHost, Eval, FunctionCall, Outcome};
 
@@ -545,6 +546,7 @@ where
     pub jobs: &'a mut Jobs<H>,
     pub integers: &'a mut BigInts<H>,
     pub buffers: &'a mut Buffers<H>,
+    pub agent: Option<&'a Agent<'a>>,
     pub collections: &'a mut Collections<H>,
     pub json: &'a mut jillclimb_json_builtin::Work<H>,
 }
@@ -1161,7 +1163,7 @@ where
             invoke!(
                 output,
                 Method::Buffer,
-                jillclimb_view_vm::begin(&mut self.views(view.budget), method, call)
+                jillclimb_view_vm::begin(self.agent, &mut self.views(view.budget), method, call)
             );
         } else if let ObjectKind::Builtin(Builtin::Json(method)) = kind {
             jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
@@ -1437,6 +1439,7 @@ where
                 output,
                 Method::Buffer,
                 jillclimb_view_vm::resume(
+                    self.agent,
                     &mut self.views(view.budget),
                     next,
                     native.call(view.arguments)?,

@@ -403,3 +403,90 @@ fn model_fifo_batches() {
         }
     }
 }
+
+/// Concurrent notifications may divide the FIFO only into whole
+/// prefixes, including when the two agents view different widths.
+#[test]
+fn concurrent_notifications_claim_whole_prefixes() {
+    let runner = Runner::default();
+    let words = [AtomicU64::new(0)];
+    let mut slots: [WaitSlot; 6] = Default::default();
+    let queue = WaitQueue::new(&mut slots);
+    let block = WaitBlock::new(&queue, &words).unwrap();
+    let wide = || Ok(block.at(0..8).unwrap());
+    let narrow = || Ok(block.at(0..4).unwrap());
+    let mut budget = Budget::new(&Policy::default());
+    let a = Agent::join(&runner, &mut budget, &queue).unwrap();
+    let b = Agent::join(&runner, &mut budget, &queue).unwrap();
+    thread::scope(|scope| {
+        let host = &runner;
+        let (start, round) = std::sync::mpsc::sync_channel::<u32>(0);
+        let (finish, count) = std::sync::mpsc::sync_channel(0);
+        scope.spawn(move || {
+            let mut budget = Budget::new(&Policy::default());
+            for i in round {
+                if i % 2 == 0 {
+                    thread::yield_now();
+                }
+                let batch = run(b.notify(host, &mut budget, narrow, 3)).unwrap();
+                assert_eq!(batch.local, 0);
+                finish.send(batch.count).unwrap();
+            }
+        });
+        for i in 0..514 {
+            let first = i * 6 + 1;
+            for j in 0..6 {
+                let place = if j % 2 == 0 { wide() } else { narrow() }.unwrap();
+                assert!(
+                    run(a.register(host, &mut budget, || Ok(place), 0, token(first + j))).unwrap()
+                );
+            }
+            let mut notify_here = || {
+                let batch = run(a.notify(host, &mut budget, wide, 3)).unwrap();
+                assert_eq!((batch.local, batch.count), (3, 3));
+            };
+            // Round zero orders local first and round one orders remote
+            // first. Neither order is required in the 512 racing rounds.
+            if i == 0 {
+                notify_here();
+            }
+            start.send(i).unwrap();
+            if i > 1 {
+                if i % 2 == 1 {
+                    thread::yield_now();
+                }
+                notify_here();
+            }
+            assert_eq!(count.recv().unwrap(), 3);
+            if i == 1 {
+                notify_here();
+            }
+            let mut take = |delivery| {
+                let mut selected = [0; 3];
+                for item in &mut selected {
+                    let current = run(a.next(host, &mut budget, delivery)).unwrap().unwrap();
+                    *item = current.get() - first;
+                    assert!(
+                        run(a.remove(host, &mut budget, narrow, current, Reason::Notify)).unwrap()
+                    );
+                }
+                assert!(run(a.next(host, &mut budget, delivery)).unwrap().is_none());
+                selected
+            };
+            let local = take(Delivery::Local);
+            let remote = take(Delivery::Remote);
+            let local_first = match i {
+                0 => true,
+                1 => false,
+                _ => local[0] == 0,
+            };
+            let ordered = if local_first {
+                [local, remote]
+            } else {
+                [remote, local]
+            };
+            assert_eq!(ordered, [[0, 1, 2], [3, 4, 5]]);
+            assert!(!a.occupied());
+        }
+    });
+}

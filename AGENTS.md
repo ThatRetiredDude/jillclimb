@@ -187,7 +187,10 @@
   Re-entry while occupied by an evaluation returns Busy. Release temporary
   storage and check cancellation before exposing any guest return or throw.
   Retire a realm if an interrupted evaluation may have mutated guest state.
-  Hosts can discard it and resume a previously authorized checkpoint.
+  Acquire each write lease with its typed retirement hook. Clear external
+  waits on retirement or terminal budget failure, even before mutation.
+  Preserve a clean state's original terminal error. Hosts can discard an
+  interrupted instance and resume a previously authorized checkpoint.
 - Replace a strict synchronous caller in tail position on the metered frame
   stack. Preserve its original return destination and move the arguments
   before overwriting its registers. Keep any pending handler, cleanup or
@@ -210,18 +213,32 @@
   queued async generator requests and pending finite atomic timeouts
   against `Resource::Jobs`. Count
   dormant promise reactions against memory until they become ready.
-- Each instance is one agent. By default it cannot block. A permitted
-  `Atomics.wait` suspends guest execution without blocking an executor
-  thread. Match atomic waits by shared backing store and absolute byte
-  offset. Notify in registration order.
-  A matching `Atomics.waitAsync` with a finite positive delay needs the
-  host's UTC clock. Round up to whole milliseconds. Keep the absolute
-  deadline and queued job charge on restore. Only the embedder advances
-  timeouts by calling `Realm::poll_timeout`. Poll the earliest deadline
-  first, breaking ties in registration order. Require the executing host
-  to grant each clock read. Indefinite waits, notifications and immediate
-  results need no clock. Release a timeout's job charge before enqueueing
-  its reactions. Never invoke a guest-supplied callback to wake a waiter.
+- Keep each instance isolated by default. To enable shared waits the
+  host attaches a fixed `WaitQueue` to each granted `SharedMemory` and
+  explicitly joins each realm to that queue. Match by block and absolute
+  byte offset, even across views of different widths. Stage allocations
+  and recheck the grant before acquiring the monitor. Compare and
+  register in one critical section. Select a FIFO prefix atomically. Release
+  the monitor before any host callback, wake, suspension or guest work.
+  Cancellation after selection cannot retract a peer's notification.
+- Resolve same-agent asynchronous notifications inline. After ready
+  Promise jobs, `Realm::run_next_job` delivers one remote notification
+  in selection order. Charge one job per external asynchronous wait,
+  including indefinite waits. External registrations make snapshots busy
+  until delivered or timed out. Never serialize agent or queue grants.
+  Never invoke a guest-supplied callback to wake a waiter.
+- A matching positive finite wait needs a fresh host UTC clock reading.
+  Round up to whole milliseconds. `Realm::poll_timeout` advances async
+  timers by deadline, then registration order. Release the job charge
+  before enqueueing reactions. Preserve an isolated timer's deadline and
+  charge on restore. Indefinite waits and immediate results need no clock.
+- `BufferHost::can_suspend` defaults to false. Synchronous waits require
+  permission after argument conversion. A matching zero timeout can race
+  notification. For longer waits, `suspend` must subscribe before
+  rechecking `WaitSignal` and the deadline. Arrange a wake on notification,
+  timeout, cancellation or revocation. Unsubscribe on drop. Keep
+  `wake_waiters` prompt. Never block an executor thread. A wake is a hint
+  to recheck the signal, clock and grants.
 - Use `Budget::host_call` for async services. Start the request inside
   the callback after admission. Keep clock and randomness disabled unless
   the executing host supplies them. The embedder must wake suspended tasks

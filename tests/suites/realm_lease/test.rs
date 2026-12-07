@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use jillclimb_interpreter::{Budget, Fault, Host, Lock, Policy, Stop};
-use jillclimb_realm_lease::{ReadLease, WriteLease};
+use jillclimb_realm_lease::{ReadLease, Retirement, WriteLease};
 
 struct Slot<T> {
     value: Mutex<Option<T>>,
@@ -34,6 +34,19 @@ impl<T> Lock<T> for Slot<T> {
     }
 }
 
+#[derive(Default)]
+struct Registrations(AtomicUsize);
+
+impl Retirement<(i32, Budget)> for Registrations {
+    fn stopped(&self, state: &(i32, Budget)) -> bool {
+        state.1.status::<Infallible>().is_err()
+    }
+
+    fn retire(&self) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 struct Gate(bool);
 
 impl Host for Gate {
@@ -50,7 +63,8 @@ impl Host for Gate {
 fn transferred_lease_owns_one_release() {
     for policy in [Policy::default(), Policy::permissive()] {
         let slot = Slot::occupied(Some((17, Budget::new(&policy))));
-        let mut write = WriteLease::new(&slot).unwrap();
+        let registrations = Registrations::default();
+        let mut write = WriteLease::new(&slot, &registrations).unwrap();
         thread::scope(|scope| {
             let lock = &slot;
             scope
@@ -66,10 +80,11 @@ fn transferred_lease_owns_one_release() {
         });
         assert_eq!(slot.releases.load(Ordering::Relaxed), 1);
         let read = ReadLease::new(&slot).unwrap();
-        assert!(WriteLease::new(&slot).is_none());
+        assert!(WriteLease::new(&slot, &registrations).is_none());
         assert_eq!(read.state().unwrap().0, 23);
         drop(read);
         assert_eq!(slot.releases.load(Ordering::Relaxed), 2);
+        assert_eq!(registrations.0.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -79,7 +94,8 @@ fn transferred_lease_owns_one_release() {
 fn cancelled_publication_retires_the_slot() {
     for policy in [Policy::default(), Policy::permissive()] {
         let slot = Slot::occupied(Some((17, Budget::new(&policy))));
-        let mut write = WriteLease::new(&slot).unwrap();
+        let registrations = Registrations::default();
+        let mut write = WriteLease::new(&slot, &registrations).unwrap();
         let ((value, budget), changes) = write.edit().unwrap();
         changes.mark();
         *value = 23;
@@ -97,7 +113,13 @@ fn cancelled_publication_retires_the_slot() {
         ));
         drop(write);
         assert!(ReadLease::new(&slot).unwrap().state().is_none());
-        assert!(WriteLease::new(&slot).unwrap().edit().is_none());
+        assert!(
+            WriteLease::new(&slot, &registrations)
+                .unwrap()
+                .edit()
+                .is_none()
+        );
         assert_eq!(slot.releases.load(Ordering::Relaxed), 3);
+        assert_eq!(registrations.0.load(Ordering::Relaxed), 1);
     }
 }
