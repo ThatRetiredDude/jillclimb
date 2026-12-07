@@ -9,6 +9,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jillclimb_interpreter::BindingError;
+use jillclimb_interpreter::CompileError;
 use jillclimb_interpreter::bytecode::BytecodeError;
 use jillclimb_observations::{Outcome, text};
 use jillclimb_subject::{Error, Fault, Observed, Subject};
@@ -222,11 +223,15 @@ fn bound_is_distinct_from_host_failure() {
     ));
 }
 
-/// Verification faults retain their causes and invalidate the observation.
-/// A script expecting a throw or an early error cannot pass on a verifier failure.
+/// Compilation and execution preserve the cause of each bytecode fault.
+/// None can satisfy an expected syntax error or guest exception.
 #[test]
 fn bytecode_faults_are_infrastructure_errors() {
     for cause in [
+        BytecodeError::Layout,
+        BytecodeError::Incomplete,
+        BytecodeError::ForeignPatch,
+        BytecodeError::StalePatch,
         BytecodeError::Encoding,
         BytecodeError::Constant,
         BytecodeError::Function,
@@ -236,9 +241,14 @@ fn bytecode_faults_are_infrastructure_errors() {
         BytecodeError::Pattern,
         BytecodeError::WorkMismatch,
     ] {
-        let error = Error::from(Fault::Bytecode(cause));
-        assert!(matches!(error, Error::Fault(Fault::Bytecode(actual)) if actual == cause));
-        assert!(matches!(Outcome::from(error), Outcome::Infrastructure(_)));
+        let compile_error = CompileError::from(Fault::Bytecode(cause));
+        for error in [
+            Error::from(compile_error),
+            Error::from(Fault::Bytecode(cause)),
+        ] {
+            assert!(matches!(error, Error::Fault(Fault::Bytecode(actual)) if actual == cause));
+            assert!(matches!(Outcome::from(error), Outcome::Infrastructure(_)));
+        }
     }
 }
 
