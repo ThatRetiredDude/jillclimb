@@ -19,6 +19,7 @@ host_test(
         "PEER": "$(rootpath :observation_peer)",
     },
     deps = [
+        "//jillclimb",
         "//tests/conformance/additional/observations",
         "//tests/conformance/additional/subject",
     ],

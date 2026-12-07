@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use jillclimb::bytecode::BytecodeError;
 use observations::{Outcome, text};
 use subject::{Error, Fault, Observed, Subject};
 
@@ -218,4 +219,24 @@ fn bound_is_distinct_from_host_failure() {
         Outcome::from(Error::Unsupported),
         Outcome::Unsupported(_)
     ));
+}
+
+/// Verification faults retain their causes and invalidate the observation.
+/// A script expecting a throw or an early error cannot pass on a verifier failure.
+#[test]
+fn bytecode_faults_are_infrastructure_errors() {
+    for cause in [
+        BytecodeError::Encoding,
+        BytecodeError::Constant,
+        BytecodeError::Function,
+        BytecodeError::Operand,
+        BytecodeError::ControlFlow,
+        BytecodeError::Module,
+        BytecodeError::Pattern,
+        BytecodeError::WorkMismatch,
+    ] {
+        let error = Error::from(Fault::Bytecode(cause));
+        assert!(matches!(error, Error::Fault(Fault::Bytecode(actual)) if actual == cause));
+        assert!(matches!(Outcome::from(error), Outcome::Infrastructure(_)));
+    }
 }
