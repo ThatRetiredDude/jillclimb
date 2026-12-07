@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 
-use jillclimb_call::{BuiltinStep, Call, CallStep};
+use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_collator_builtin::{begin, invoke};
 use jillclimb_collator_style::{CaseFirst, Options};
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_intrinsic::{Builtin, CollatorMethod};
+use jillclimb_intrinsic::{Builtin, CollatorMethod, IntlMethod};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_value::{ObjectId, Value};
 
@@ -290,4 +290,82 @@ fn keywords() {
     let mut locale = String::new();
     options.write_locale(&mut locale).unwrap();
     assert_eq!(locale, "en-u-kf-upper-kn");
+}
+
+/// A bound comparator needs a real collator and cannot be constructed.
+/// Rejection and empty comparisons must not acquire any UTF-16 scratch.
+#[test]
+fn compare_admission() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Probe::default();
+        let (mut budget, mut heap, id) = setup(&host, &policy);
+        ready(heap.reserve(&host, &mut budget, 2, 0)).unwrap();
+        let other = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let empty = Value::String(heap.intern(&host, &mut budget, &[]).unwrap());
+        let slots = heap.slot_count().unwrap();
+        let memory = budget.used(Resource::MemoryBytes);
+        *host.mode.lock().unwrap() = Mode::Refuse;
+        assert!(matches!(
+            ready(invoke(&host, &mut budget, &mut heap, other, PAIR)),
+            Err(Fault::InvalidState)
+        ));
+        let construct = Call {
+            new_target: Some(id),
+            ..PAIR
+        };
+        assert!(matches!(
+            ready(invoke(&host, &mut budget, &mut heap, id, construct)).unwrap(),
+            CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+        ));
+        for method in [CollatorMethod::Compare, CollatorMethod::ResolvedOptions] {
+            let step = ready(begin(
+                &host,
+                &mut budget,
+                &mut heap,
+                Builtin::Collator(method),
+                PAIR,
+            ))
+            .unwrap();
+            assert!(matches!(
+                step,
+                CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+            ));
+        }
+        let call = Call {
+            receiver: Value::Object(other),
+            args: &[empty, empty],
+            ..PAIR
+        };
+        let step = ready(invoke(&host, &mut budget, &mut heap, id, call)).unwrap();
+        let CallStep::Complete(BuiltinStep::Return(Value::Number(zero))) = step else {
+            panic!("empty comparison")
+        };
+        assert_eq!(zero.to_bits(), 0);
+        assert_eq!(host.requests.load(Relaxed), 0);
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert_eq!(heap.slot_count().unwrap(), slots);
+    }
+}
+
+/// The VM owns locale-list dispatch. Neither a foreign builtin nor a
+/// misrouted list operation may silently create a collator.
+#[test]
+fn collator_dispatch_boundary() {
+    let host = Probe::default();
+    let (mut budget, mut heap, _) = setup(&host, &Policy::default());
+    let foreign = Builtin::Intl(IntlMethod::Segmenter);
+    assert!(matches!(
+        ready(begin(&host, &mut budget, &mut heap, foreign, PAIR)),
+        Err(Fault::InvalidState)
+    ));
+    let list = Builtin::Collator(CollatorMethod::SupportedLocalesOf);
+    assert!(matches!(
+        ready(begin(&host, &mut budget, &mut heap, list, PAIR)),
+        Err(Fault::Unsupported)
+    ));
+    assert_eq!(host.requests.load(Relaxed), 0);
+    assert_eq!(heap.slot_count().unwrap(), 1);
 }

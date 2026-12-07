@@ -9,9 +9,11 @@ use std::env;
 use std::fs;
 
 use jillclimb_collation::{capacity, compare};
-use jillclimb_collator_style::{CaseFirst, Collation, Locale, Order, Sensitivity, Settings, Usage};
+use jillclimb_collator_style::{
+    CaseFirst, Collation, Locale, Options, Order, Sensitivity, Settings, Usage,
+};
 use jillclimb_policy::Fault;
-use jillclimb_utf16::CodePoint;
+use jillclimb_utf16::{CodePoint, Writer};
 
 fn units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
@@ -1017,5 +1019,62 @@ fn interrupted(order: Order, data: &str) {
             }),
             Err(Fault::Cancelled)
         );
+    }
+}
+
+/// Snapshot tags distinguish explicit options from retained keywords.
+/// Unknown tags and a known order for the wrong locale are not defaults.
+#[test]
+fn retained_collation_tags() {
+    for (tag, usage) in [
+        (0, Usage::Sort),
+        (1, Usage::Search),
+        (18, Usage::SortBy(Collation::Stroke)),
+        (19, Usage::Locale(Collation::Stroke)),
+        (24, Usage::SortBy(Collation::Jamo)),
+        (25, Usage::Locale(Collation::Jamo)),
+    ] {
+        assert_eq!(Usage::from_tag(tag), Some(usage));
+        assert_eq!(usage.tag(), tag);
+    }
+    assert_eq!(Usage::from_tag(u8::MAX), None);
+    let locale = Usage::Locale(Collation::Stroke);
+    assert_eq!(Order::new(Locale::English, locale), None);
+    assert_eq!(
+        Order::new(Locale::TraditionalChinese, locale)
+            .unwrap()
+            .usage(),
+        locale
+    );
+}
+
+/// Every shorter writer must report failure without touching adjacent storage.
+#[test]
+fn retained_keyword_capacity() {
+    let order = Order::new(Locale::TraditionalChinese, Usage::Locale(Collation::Stroke)).unwrap();
+    let options = Options {
+        settings: Settings {
+            order,
+            case_first: CaseFirst::Upper,
+            ..Settings::default()
+        },
+        retain_case_first: true,
+        retain_numeric: true,
+    };
+    let expected = units("zh-Hant-u-co-stroke-kf-upper-kn-false");
+    assert!(Options::LOCALE_WIDTH >= expected.len());
+    for capacity in 0..=expected.len() {
+        let mut output = [0xffff; Options::LOCALE_WIDTH + 1];
+        let mut writer = Writer::new(&mut output[..capacity]);
+        let result = options.write_locale(&mut writer);
+        let written = capacity - writer.remaining();
+        if capacity == expected.len() {
+            result.unwrap();
+            assert_eq!(written, expected.len());
+        } else {
+            assert_eq!(result, Err(std::fmt::Error));
+        }
+        assert_eq!(&output[..written], &expected[..written]);
+        assert!(output[written..].iter().all(|&u| u == 0xffff));
     }
 }

@@ -650,6 +650,8 @@ fn restored_comparator() {
             var other = Intl.Collator('en', { collation: 'eor' });
             var de = Intl.Collator('de-u-co-phonebk-kf-upper-kn-false');
             var german = de.compare;
+            var search = Intl.Collator('de', {usage: 'search', sensitivity: 'base'});
+            var findWord = search.compare;
             var th = Intl.Collator('th');
             var es = Intl.Collator('es-u-co-trad');
             var sv = Intl.Collator('sv', {collation:'trad', sensitivity:'base'});
@@ -683,6 +685,8 @@ fn restored_comparator() {
                 other.resolvedOptions().locale === 'en' && other.compare('ʔ', '') === 0 &&
                 de.resolvedOptions().locale === 'de-u-co-phonebk-kf-upper-kn-false' &&
                 german === de.compare && german('Ä','AE') > 0 &&
+                search.resolvedOptions().usage === 'search' && search.compare === findWord &&
+                findWord('Müller','Mueller') === 0 && findWord('Müller','Muller') !== 0 &&
                 th.resolvedOptions().locale === 'th' && th.compare('ฯ', '') === 0 &&
                 es.resolvedOptions().locale === 'es-u-co-trad' && es.compare('ch','cz') > 0 &&
                 sv.resolvedOptions().collation === 'trad' && sv.compare('w','v') === 0 &&
