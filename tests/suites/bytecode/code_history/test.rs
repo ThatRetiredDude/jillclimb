@@ -194,3 +194,26 @@ fn retained_code_keeps_the_history_anchor() {
     }
     assert_eq!(collisions, 14);
 }
+
+/// The first module-job snapshot retains v15 code. Its required version
+/// remains fixed even when a newer writer changes the current format.
+#[test]
+fn first_module_snapshot_binds_its_retained_version() {
+    let origin = SnapshotOrigin::at(SnapshotAnchor::Integrated, 1605).unwrap();
+    assert_eq!(origin.version().number(), 13);
+    let epoch = ImageEpoch::retained(15, origin.key()).unwrap();
+    let upgrade = Upgrade::image(15).unwrap();
+    assert!(!upgrade.uncertain_declarations(Some(epoch)));
+    assert_eq!(epoch.admit(CodeRecord::Goal, 1), Ok(()));
+    assert_eq!(epoch.admit(CodeRecord::Instruction, 71), Ok(())); // import.meta
+    assert_eq!(epoch.admit(CodeRecord::Instruction, 85), Ok(())); // import()
+
+    for version in (0..=16).chain([u32::MAX]) {
+        if version != 15 {
+            assert_eq!(
+                ImageEpoch::retained(version, origin.key()),
+                Err(CodeMigrationError::WriterMismatch)
+            );
+        }
+    }
+}

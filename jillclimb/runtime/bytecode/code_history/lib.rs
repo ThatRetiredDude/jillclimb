@@ -151,10 +151,30 @@ impl ImageEpoch {
         version: u32,
         writer: Option<SnapshotRevision>,
     ) -> Result<Self, CodeMigrationError> {
-        let writer = match writer {
-            None => None,
+        let (expected, epoch) = match writer {
+            None => (BYTECODE_VERSION, Additions::Later),
             Some(key) => match key.anchor() {
-                SnapshotAnchor::Original => Some(key.ordinal()),
+                SnapshotAnchor::Original => match key.ordinal() {
+                    314..=361 => (2, Additions::Original),
+                    362..=365 => (2, Additions::Declarations),
+                    366 => (2, Additions::AsyncIteration),
+                    367..=369 => (2, Additions::Fields),
+                    370..=455 => (2, Additions::Eval),
+                    456 => (3, Additions::Later),
+                    457..=619 => (4, Additions::Later),
+                    620 => (5, Additions::Later),
+                    621..=686 => (6, Additions::Later),
+                    687..=879 => (7, Additions::Later),
+                    880..=982 => (8, Additions::Later),
+                    983..=1124 => (9, Additions::Later),
+                    1125..=1141 => (10, Additions::Later),
+                    1142..=1203 => (11, Additions::Later),
+                    1204 => (12, Additions::Later),
+                    1205..=1325 => (13, Additions::Later),
+                    _ => return Err(CodeMigrationError::UnknownWriter),
+                },
+                // The first S13 writer retains v15 even if the current version changes.
+                SnapshotAnchor::Integrated if key.is_module_history() => (15, Additions::Later),
                 // TODO(anp) Admit other histories with their paired schema evidence.
                 SnapshotAnchor::Realms
                 | SnapshotAnchor::Threaded
@@ -163,26 +183,6 @@ impl ImageEpoch {
                     return Err(CodeMigrationError::UnsupportedHistory(key.anchor()));
                 }
             },
-        };
-        let (expected, epoch) = match writer {
-            None => (BYTECODE_VERSION, Additions::Later),
-            Some(314..=361) => (2, Additions::Original),
-            Some(362..=365) => (2, Additions::Declarations),
-            Some(366) => (2, Additions::AsyncIteration),
-            Some(367..=369) => (2, Additions::Fields),
-            Some(370..=455) => (2, Additions::Eval),
-            Some(456) => (3, Additions::Later),
-            Some(457..=619) => (4, Additions::Later),
-            Some(620) => (5, Additions::Later),
-            Some(621..=686) => (6, Additions::Later),
-            Some(687..=879) => (7, Additions::Later),
-            Some(880..=982) => (8, Additions::Later),
-            Some(983..=1124) => (9, Additions::Later),
-            Some(1125..=1141) => (10, Additions::Later),
-            Some(1142..=1203) => (11, Additions::Later),
-            Some(1204) => (12, Additions::Later),
-            Some(1205..=1325) => (13, Additions::Later),
-            Some(_) => return Err(CodeMigrationError::UnknownWriter),
         };
         if version != expected {
             return Err(CodeMigrationError::WriterMismatch);
