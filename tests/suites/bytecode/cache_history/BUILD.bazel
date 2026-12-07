@@ -23,6 +23,7 @@ host_test(
         "parameters/headers.tsv",
         ":parameter_cases",
     ],
+    shard_count = 8,
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/bytecode/records",

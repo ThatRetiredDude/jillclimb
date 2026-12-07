@@ -1,16 +1,23 @@
 //! Replay typed cache records from unchanged historical compilers.
 //! See `SHA256SUMS` for the original producers and the JC1 fixture format.
 //! The replay does not use the compiler to reconstruct historical inputs.
+//! Every Bazel shard checks the complete writer inventories and regressions.
+//! Only the repeated imports and executions are partitioned. Check both
+//! `replay.tsv` files and the test status of every shard for completion.
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, TryReserveError};
 use std::convert::Infallible;
+use std::ffi::OsStr;
 use std::fmt::Write;
+use std::fs::File;
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::slice::Iter;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::bytecode::{
@@ -85,7 +92,7 @@ impl Case {
         panic!("unknown program {name}");
     }
 
-    fn execute(&self, code: &Program<Vec<u8>>, policy: &Policy) {
+    fn execute(&self, code: &Program<Vec<u8>>, policy: &Policy) -> Completion {
         let realm = Realm::new(&Local, policy);
         let first = execute(&realm, code);
         if self.name == "import" {
@@ -96,14 +103,15 @@ impl Case {
                     Capability::ModuleLoader
                 )))
             ));
-            return;
+            return Completion::MissingModuleGrant;
         }
         let expected = if self.options.goal == Goal::Module {
             Value::Undefined
         } else {
             Value::Boolean(true)
         };
-        assert_eq!(first.unwrap(), expected, "{}", self.name);
+        let value = first.unwrap();
+        assert_eq!(value, expected, "{}", self.name);
         if self.name == "host" {
             let granted = Realm::new(&Local, policy);
             run(granted.install(None, "external", HostBinding::Object)).unwrap();
@@ -123,7 +131,19 @@ impl Case {
                 self.name
             );
         }
+        match value {
+            Value::Boolean(true) => Completion::True,
+            Value::Undefined => Completion::Undefined,
+            unexpected => panic!("unexpected completion {unexpected:?}"),
+        }
     }
+}
+
+#[derive(Debug)]
+enum Completion {
+    True,
+    Undefined,
+    MissingModuleGrant,
 }
 
 struct Fixture {
@@ -287,13 +307,19 @@ impl Fixture {
         &self,
         policy: &Policy,
         mut check_step: impl FnMut(CodeStep, &mut [CacheRecord<'static>]),
+        mut record: impl FnMut(&str, u32, &Policy, Completion),
     ) {
         let plan = CodeUpgrade::cache(self.header.version).unwrap();
         let case = self.case;
         let import = import_policy(policy);
         let code = self.load(&self.records, &import);
         assert_eq!(code.byte_len(), self.bytes);
-        case.execute(&code, policy);
+        record(
+            "direct",
+            self.header.version,
+            policy,
+            case.execute(&code, policy),
+        );
         let trusted = Policy::permissive();
         let reused = run(import_cache(
             &Local,
@@ -304,7 +330,12 @@ impl Fixture {
         ))
         .unwrap();
         assert_eq!(code.verify_work(), reused.verify_work());
-        case.execute(&reused, &trusted);
+        record(
+            "reused",
+            BYTECODE_VERSION,
+            &trusted,
+            case.execute(&reused, &trusted),
+        );
         let mut staged = self.records.clone();
         for &step in plan.steps() {
             advance(&mut staged, step);
@@ -319,7 +350,7 @@ impl Fixture {
                 assert_eq!(Some(row), actual.next_record().unwrap());
             }
             assert_eq!(actual.next_record().unwrap(), None);
-            case.execute(&next, policy);
+            record("edge", step.to(), policy, case.execute(&next, policy));
         }
         let mut exported = export_cache(&reused);
         for row in &staged {
@@ -327,6 +358,119 @@ impl Fixture {
         }
         assert_eq!(exported.next_record().unwrap(), None);
         assert!(matches!(staged[0], CacheRecord::Header(h) if h.version == BYTECODE_VERSION));
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Shard {
+    index: usize,
+    total: usize,
+}
+
+impl Shard {
+    fn parse(total: Option<&OsStr>, index: Option<&OsStr>, path: Option<&OsStr>) -> Option<Self> {
+        // A direct, unsharded replay must run every fixture.
+        if total.is_none() && index.is_none() && path.is_none() {
+            return Some(Self { index: 0, total: 1 });
+        }
+        let text = index?.to_str()?;
+        let index: usize = text.parse().ok()?;
+        if total? != "8" || index >= 8 || text != index.to_string() || path?.is_empty() {
+            return None;
+        }
+        Some(Self { index, total: 8 })
+    }
+
+    fn current() -> Self {
+        let total = std::env::var_os("TEST_TOTAL_SHARDS");
+        let index = std::env::var_os("TEST_SHARD_INDEX");
+        let path = std::env::var_os("TEST_SHARD_STATUS_FILE");
+        let shard = Self::parse(total.as_deref(), index.as_deref(), path.as_deref())
+            .expect("invalid cache history shard");
+        if let Some(path) = path {
+            File::options()
+                .append(true)
+                .create(true)
+                .open(path)
+                .unwrap()
+                .set_modified(SystemTime::now())
+                .unwrap();
+        }
+        shard
+    }
+}
+
+/// Assign a stable ordinal to each writer and case. Publish the observations
+/// only after all selected replay assertions and corpus checks have returned.
+struct Replays {
+    shard: Shard,
+    seen: BTreeSet<(&'static str, &'static str)>,
+    completed: usize,
+    rows: String,
+}
+
+impl Replays {
+    fn new() -> Self {
+        Self {
+            shard: Shard::current(),
+            seen: BTreeSet::new(),
+            completed: 0,
+            rows: String::from(
+                "ordinal\tcase\tlabel\tpreset\top\tinput_version\tactive_policy\tresult\n",
+            ),
+        }
+    }
+
+    fn visit(
+        &mut self,
+        writer: &'static str,
+        fixture: &Fixture,
+        policies: &[Policy],
+        mut check_step: impl FnMut(CodeStep, &mut [CacheRecord<'static>]),
+    ) {
+        let case = fixture.case.name;
+        let ordinal = self.seen.len();
+        assert!(self.seen.insert((writer, case)));
+        if ordinal % self.shard.total != self.shard.index {
+            return;
+        }
+        let plan = CodeUpgrade::cache(fixture.header.version).unwrap();
+        for policy in policies {
+            let mut operations = 0;
+            let preset = Self::preset(policy);
+            fixture.replay(policy, &mut check_step, |op, version, active, result| {
+                let active = Self::preset(active);
+                writeln!(
+                    self.rows,
+                    "{ordinal}\t{case}\t{writer}\t{preset}\t{op}\t{version}\t{active}\t{result:?}"
+                )
+                .unwrap();
+                operations += 1;
+            });
+            assert_eq!(operations, plan.steps().len() + 2);
+        }
+        self.completed += 1;
+    }
+
+    fn preset(policy: &Policy) -> &'static str {
+        if *policy == Policy::default() {
+            return "default";
+        }
+        assert_eq!(*policy, Policy::permissive());
+        "permissive"
+    }
+
+    fn finish(self, corpus: &Corpus) {
+        assert_eq!(self.seen.len(), corpus.count);
+        let ordinals = (self.shard.index..corpus.count).step_by(self.shard.total);
+        assert_eq!(self.completed, ordinals.count());
+        let path = PathBuf::from(std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap())
+            .join(corpus.directory)
+            .join("replay.tsv");
+        File::create_new(path)
+            .unwrap()
+            .write_all(self.rows.as_bytes())
+            .unwrap();
     }
 }
 
@@ -701,7 +845,7 @@ fn all_origins_and_edges() {
                 assert_eq!(old, fixture.records);
             }
         }
-        samples.push(fixture);
+        samples.push((writer, fixture));
     });
     assert_eq!(import_writers, ["12", "13", "13L"]);
     assert_eq!(names.len(), PROGRAMS.cases.lines().count());
@@ -709,14 +853,53 @@ fn all_origins_and_edges() {
         controls.keys().copied().collect::<Vec<_>>(),
         (4..=13).collect::<Vec<_>>()
     );
-    for fixture in &samples {
-        fixture.replay(&Policy::default(), |step, staged| {
+    let mut replays = Replays::new();
+    for (writer, fixture) in &samples {
+        replays.visit(writer, fixture, &[Policy::default()], |step, staged| {
             if fixture.case.name == "control" && step.to() <= 13 {
                 assert_eq!(staged, controls[&step.to()].as_slice());
             }
         });
     }
+    replays.finish(&PROGRAMS);
 }
+
+/// Partial descriptors must fail before acknowledging a shard. Only a
+/// completely absent descriptor requests an unpartitioned replay.
+#[test]
+fn shard_descriptors() {
+    let fields = [
+        Some(OsStr::new("8")),
+        Some(OsStr::new("7")),
+        Some(OsStr::new("status")),
+    ];
+    let parse = |[total, index, path]: [Option<&OsStr>; 3]| Shard::parse(total, index, path);
+    assert_eq!(parse([None; 3]), Some(Shard { index: 0, total: 1 }));
+    assert_eq!(parse(fields), Some(Shard { index: 7, total: 8 }));
+    for slot in 0..fields.len() {
+        let mut missing = fields;
+        missing[slot] = None;
+        assert_eq!(parse(missing), None);
+        let mut alone = [None; 3];
+        alone[slot] = fields[slot];
+        assert_eq!(parse(alone), None);
+        missing[slot] = Some(OsStr::new(""));
+        assert_eq!(parse(missing), None);
+    }
+    for (slot, wrong) in [
+        (0, "7"),
+        (0, "08"),
+        (1, "8"),
+        (1, "07"),
+        (1, "+1"),
+        (1, "-1"),
+    ] {
+        let mut bad = fields;
+        bad[slot] = Some(OsStr::new(wrong));
+        assert_eq!(parse(bad), None);
+    }
+}
+
 /// `RegExp` literals from before v11 must pay for validation that their
 /// original verifier omitted, on top of every migration step.
 #[test]
@@ -799,6 +982,7 @@ fn formal_parameters_across_all_writers() {
     let mut changed_cases = 0;
     let mut changed_selectors = 0;
     let mut changed_caches = 0;
+    let mut replays = Replays::new();
     for (name, writers) in programs {
         assert_eq!(writers.contains_key("4"), name != "fields");
         assert_eq!(writers.len(), if name == "fields" { 17 } else { 18 });
@@ -818,12 +1002,15 @@ fn formal_parameters_across_all_writers() {
         ))
         .unwrap();
         case.execute(&fresh, &Policy::default());
-        for fixture in writers.values() {
+        for (writer, fixture) in &writers {
             if fixture.header.version <= 6 && !edits.is_empty() {
                 changed_caches += 1;
             }
-            for policy in [Policy::default(), Policy::permissive()] {
-                fixture.replay(&policy, |step, staged| {
+            replays.visit(
+                writer,
+                fixture,
+                &[Policy::default(), Policy::permissive()],
+                |step, staged| {
                     if step == CodeStep::StrictAssignments {
                         for &i in &edits {
                             assert_eq!(staged[i - 1..=i], old.records[i - 1..=i]);
@@ -833,14 +1020,15 @@ fn formal_parameters_across_all_writers() {
                             assert_eq!(staged, next.records.as_slice());
                         }
                     }
-                });
-            }
+                },
+            );
         }
     }
     assert_eq!(
         (changed_cases, changed_selectors, changed_caches),
         (16, 26, 79)
     );
+    replays.finish(&PARAMETERS);
 }
 
 /// An obsolete strict binding cannot claim to be current. A broken
