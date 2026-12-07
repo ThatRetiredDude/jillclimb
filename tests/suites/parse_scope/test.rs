@@ -153,3 +153,131 @@ fn cycle() {
         Err(ParseError::Fault(Fault::InvalidState))
     ));
 }
+
+/// A broken second declaration discards the first name without refunding work.
+/// Repairing only the broken node suffices for a retry on the same budget.
+#[test]
+fn incomplete_declaration() {
+    let host = CancelAfter(AtomicUsize::new(usize::MAX));
+    let source = r"a \u0069";
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (index, kind, parent) in [
+            (4, Kind::Binding, None),
+            (5, Kind::Let, None),
+            (5, Kind::ExpressionStatement, Id::new(6)),
+        ] {
+            let mut budget = Budget::new(&policy);
+            let mut nodes = pair();
+            nodes[index].kind = kind;
+            nodes[index].parent = parent;
+            let broken = nodes;
+            let result = jillclimb_parse_scope::check(&host, &mut budget, source, &mut nodes);
+            assert_eq!(result, Err(ParseError::Fault(Fault::InvalidState)));
+            assert_eq!(nodes, broken);
+            let spent = budget.used(Resource::ParseWork);
+            assert!(spent > nodes.len());
+            nodes[index] = pair()[index];
+            jillclimb_parse_scope::check(&host, &mut budget, source, &mut nodes).unwrap();
+            assert_eq!(nodes, pair());
+            assert!(budget.used(Resource::ParseWork) > spent);
+        }
+    }
+}
+
+/// Reserve cleanup before writing. Once admitted, a full stale name table
+/// terminates even with unlimited work and leaves all slots reusable.
+#[test]
+fn full_scratch_table() {
+    let host = CancelAfter(AtomicUsize::new(usize::MAX));
+    let source = r"a \u0069";
+    let mut full = pair();
+    for node in &mut full {
+        node.scratch = Id::new(3);
+    }
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut one_short = policy.clone();
+        one_short.set(Resource::ParseWork, Limit::Finite(full.len() - 1));
+        let mut budget = Budget::new(&one_short);
+        let mut nodes = full;
+        let result = jillclimb_parse_scope::check(&host, &mut budget, source, &mut nodes);
+        assert_eq!(
+            result,
+            Err(ParseError::Fault(Fault::Exhausted(Resource::ParseWork)))
+        );
+        assert_eq!(budget.used(Resource::ParseWork), 0);
+        assert_eq!(nodes, full);
+        let mut budget = Budget::new(&policy);
+        let result = jillclimb_parse_scope::check(&host, &mut budget, source, &mut nodes);
+        assert_eq!(result, Err(ParseError::Fault(Fault::InvalidState)));
+        assert_eq!(nodes, pair());
+        jillclimb_parse_scope::check(&host, &mut budget, source, &mut nodes).unwrap();
+        assert_eq!(nodes, pair());
+    }
+}
+
+/// Only a valid, free private name can ask the eval caller for a binding.
+/// A name declared by the class or used as a bare operand skips the lookup.
+#[test]
+fn private_membership_scope() {
+    let host = CancelAfter(AtomicUsize::new(usize::MAX));
+    let free = "(class { #x = #y in o })";
+    let local = "(class { #x = #x in o })";
+    let wrong = "(class { #x = #y == o })";
+    let mut tree = [Node::default(); 8];
+    // Project the field key and its binary initializer in postorder.
+    tree[7].kind = Kind::Script;
+    for (i, (kind, parent)) in [
+        (Kind::PrivateIdentifier, 4),
+        (Kind::PrivateIdentifier, 3),
+        (Kind::Identifier, 3),
+        (Kind::Binary, 4),
+        (Kind::Field, 5),
+        (Kind::ClassBody, 6),
+        (Kind::ClassExpression, 7),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        tree[i].kind = kind;
+        tree[i].parent = Id::new(parent);
+        if tree[parent].first_child.is_none() {
+            tree[parent].first_child = Id::new(i);
+        }
+    }
+    tree[0].next = Id::new(3);
+    tree[1].next = Id::new(2);
+    tree[0].token = Span { start: 9, end: 11 };
+    tree[1].token = Span { start: 14, end: 16 };
+    tree[2].token = Span { start: 20, end: 21 };
+    tree[3].token = Span { start: 17, end: 19 };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut nodes = tree;
+        let invalid = Err(ParseError::Fault(Fault::InvalidState));
+        for (source, owner, grant, expected, calls) in [
+            (free, Kind::Block, true, invalid, 0),
+            (wrong, Kind::ClassBody, true, Err(ParseError::Syntax(14)), 0),
+            (local, Kind::ClassBody, false, Ok(()), 0),
+            (free, Kind::ClassBody, false, Err(ParseError::Syntax(14)), 1),
+            (free, Kind::ClassBody, true, Ok(()), 1),
+        ] {
+            nodes[5].kind = owner;
+            let original = nodes;
+            let seen = AtomicUsize::new(0);
+            let result = jillclimb_parse_scope::check_in(
+                &host,
+                &mut budget,
+                source,
+                &mut nodes,
+                |_, name| {
+                    assert_eq!(name, "#y");
+                    seen.fetch_add(1, Relaxed);
+                    Ok(grant)
+                },
+            );
+            assert_eq!(result, expected);
+            assert_eq!(seen.load(Relaxed), calls);
+            assert_eq!(nodes, original);
+        }
+    }
+}
