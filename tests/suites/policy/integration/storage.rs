@@ -567,6 +567,27 @@ fn execution_storage() {
             &["regexp_pattern", "regexp_match"],
         ),
         (
+            "diagnostics",
+            // The large RHS exercises string storage growth during the
+            // failed assignment. Guest handlers must never absorb a fault.
+            r"const re = /(x|y)+/g, original = re;
+              re.lastIndex = 1;
+              let pattern, binding, rhs;
+              try { re.compile('\\k<missing>', 'v'); } catch (e) { pattern = e; }
+              try { re = rhs = 'x'.repeat(16384); } catch (e) { binding = e; }
+              pattern instanceof SyntaxError && pattern.message === 'invalid backreference' &&
+                binding instanceof TypeError &&
+                binding.message === 'Attempted to assign to readonly property.' &&
+                rhs.length === 16384 && original === re && re.lastIndex === 1 &&
+                re.exec('-xy')[1] === 'y' && re.lastIndex === 3",
+            &[
+                "heap_slots",
+                "string_units",
+                "regexp_pattern",
+                "regexp_match",
+            ],
+        ),
+        (
             "json",
             "JSON.stringify(JSON.parse('[0,1,2]'))==='[0,1,2]'",
             &["json_buffer"],
