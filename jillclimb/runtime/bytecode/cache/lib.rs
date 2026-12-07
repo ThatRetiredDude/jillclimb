@@ -424,7 +424,12 @@ where
     .await?;
     let mut builder = builder;
     stream.body(&mut memory, &header, &mut builder)?;
-    let program = pin!(builder.finish(host, &mut memory)).await?;
+    let program = pin!(builder.finish_cache::<CacheError<H::Error, R::Error>>(
+        host,
+        &mut memory,
+        header.upgrade
+    ))
+    .await?;
     memory.check(host)?;
     memory.keep();
     Ok(program)

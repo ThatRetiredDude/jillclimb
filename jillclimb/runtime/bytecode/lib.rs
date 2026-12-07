@@ -627,11 +627,40 @@ impl<H: CodeHost> Builder<H> {
     }
 
     /// Verify the entire final image, including unreachable instructions.
-    pub async fn finish(
+    pub fn finish(
+        self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> impl Future<Output = Result<Program<H::BytecodeBuffer>, Fault<H::Error>>> {
+        self.finish_with(host, budget, |_, _, _, _| Ok(()))
+    }
+
+    /// Finish a cache stream after admission of every original record.
+    /// Contextual upgrades and verification borrow the same complete view.
+    /// A failure or cancellation drops the entire unpublished builder.
+    pub fn finish_cache<E>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        upgrade: CodeUpgrade,
+    ) -> impl Future<Output = Result<Program<H::BytecodeBuffer>, E>>
+    where
+        E: From<Fault<H::Error>> + From<CodeMigrationError>,
+    {
+        self.finish_with(host, budget, move |budget, image, options, bytes| {
+            jillclimb_context_upgrade::migrate(host, budget, image, options, bytes, upgrade, None)
+        })
+    }
+
+    async fn finish_with<E>(
         mut self,
         host: &H,
         budget: &mut Budget,
-    ) -> Result<Program<H::BytecodeBuffer>, Fault<H::Error>> {
+        prepare: impl FnOnce(&mut Budget, &Image, CompileOptions, &mut [u8]) -> Result<(), E>,
+    ) -> Result<Program<H::BytecodeBuffer>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
         budget.check(host)?;
         let layout = self.image.layout;
         if self.units != self.image.sections.text_units
@@ -641,10 +670,11 @@ impl<H: CodeHost> Builder<H> {
             || self.instructions != layout.instructions
             || self.pending != 0
         {
-            return Err(Fault::Bytecode(BytecodeError::Incomplete));
+            return Err(Fault::Bytecode(BytecodeError::Incomplete).into());
         }
         let mut image = self.image;
         let payload = self.buffer.as_mut();
+        prepare(budget, &image, self.options, payload)?;
         let highest_handler_end = pin!(verify_image(
             host,
             budget,
