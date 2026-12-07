@@ -444,6 +444,56 @@ fn park_and_resume() {
     clean(&host, &budget);
 }
 
+/// Refusing a parked frame after both buffers grow leaves the caller,
+/// frame charge and spent work intact. A retry fits the same peak.
+#[test]
+fn refused_transfer_at_peak() {
+    let peak = 3 * size_of::<Value>() + size_of::<Frame<usize>>();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        policy.set(Resource::Frames, Limit::Finite(2));
+        policy.set(Resource::MemoryBytes, Limit::Finite(peak));
+        let mut budget = Budget::new(&policy);
+        let mut stack = Stack::new(&mut budget);
+        ready(stack.push(&host, 1, 1, NONE)).unwrap();
+        stack.top().unwrap().registers[0] = Value::Number(42.0);
+        let mut saved = Value::Undefined;
+        let parked = ready(stack.park(async |_, _, _, registers| {
+            saved = registers[0];
+            Ok(())
+        }))
+        .unwrap();
+        ready(stack.push(&host, 2, 1, NONE)).unwrap();
+        stack.top().unwrap().registers[0] = Value::Boolean(true);
+        let fuel = stack.budget().used(Resource::Fuel);
+        let failed = ready(stack.resume(&host, parked, 0, 1, |budget, added, refund| {
+            assert_eq!(budget.used(Resource::MemoryBytes), peak);
+            assert_eq!(refund, size_of::<Value>());
+            added[0] = Value::Null;
+            Err(Fault::Host(io::ErrorKind::Interrupted.into()))
+        }));
+        assert!(matches!(failed, Err(Fault::Host(e)) if e.kind() == io::ErrorKind::Interrupted));
+        let view = stack.top().unwrap();
+        assert_eq!(*view.context, 2);
+        assert_eq!(view.registers, [Value::Boolean(true)]);
+        assert_eq!(view.budget.used(Resource::MemoryBytes), size_of::<Value>());
+        assert_eq!(view.budget.used(Resource::Frames), 2);
+        assert_eq!(view.budget.used(Resource::Fuel), fuel + 2);
+        assert_eq!(host.live.load(Relaxed), 1);
+        ready(stack.resume(&host, parked, 0, 1, |budget, added, refund| {
+            assert_eq!(budget.used(Resource::MemoryBytes), peak);
+            added[0] = saved;
+            budget.release(Resource::MemoryBytes, refund)
+        }))
+        .unwrap();
+        assert_eq!(stack.top().unwrap().registers, [Value::Number(42.0)]);
+        assert_eq!(stack.pop().unwrap(), parked);
+        assert_eq!(stack.top().unwrap().registers, [Value::Boolean(true)]);
+        drop(stack);
+        clean(&host, &budget);
+    }
+}
+
 /// Native work windows preserve argument aliases and depth. A reused
 /// window never exposes a previous invocation's values.
 #[test]

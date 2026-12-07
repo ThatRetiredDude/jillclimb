@@ -6,7 +6,7 @@ use core::convert::Infallible;
 use core::future::Future;
 use core::pin::pin;
 
-use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_value::Value;
 
 /// Provide exact, exclusive, stable storage for the VM's cursor type.
@@ -195,27 +195,16 @@ where
         let next = self.active.child(context, registers, window)?;
         let depth = self.depth.checked_add(1).ok_or(Fault::Overflow)?;
         let mut frame = self.budget.reserve(host, Resource::Frames, charge)?;
-        let added = next
-            .end
-            .checked_sub(self.active.end)
-            .ok_or(Fault::InvalidState)?;
-        frame.charge(host, Resource::Fuel, added)?;
-
-        // Choose a caller capacity that leaves room for at least the
-        // required value window when both buffers must grow together.
-        let saved_capacity = if self.depth > self.saved.capacity {
-            let minimum = if next.end > self.values.capacity {
-                next.end
-                    .checked_mul(size_of::<Value>())
-                    .ok_or(Fault::Overflow)?
-            } else {
-                0
-            };
-            let mut pending = frame.reserve(host, Resource::MemoryBytes, minimum)?;
-            pending.growth::<Frame<C>, _>(self.saved.capacity, self.depth, usize::MAX)?
-        } else {
-            self.saved.capacity
-        };
+        let saved_capacity = next
+            .caller_capacity(
+                host,
+                &mut frame,
+                &self.active,
+                self.depth,
+                &self.saved,
+                &self.values,
+            )
+            .map_err(Fault::widen)?;
         let saved_len = self.depth.saturating_sub(1);
         let (mut saved, mut saved_bytes) = pin!(self.saved.prepare(
             host,
@@ -236,22 +225,15 @@ where
         ))
         .await?;
 
-        if self.depth != 0 {
-            let slots = saved.as_mut().unwrap_or(&mut self.saved).slots_mut()?;
-            *slots.get_mut(saved_len).ok_or(Fault::Capacity)? = self.active;
-        }
-
-        let old_saved = if saved.is_some() { self.saved.bytes } else { 0 };
-        let old_values = if values.is_some() {
-            self.values.bytes
-        } else {
-            0
-        };
-        let old_bytes = old_saved.checked_add(old_values).ok_or(Fault::Overflow)?;
-        let buffer = values.as_mut().unwrap_or(&mut self.values).slots_mut()?;
-        let added = buffer
-            .get_mut(self.active.end..next.end)
-            .ok_or(Fault::Capacity)?;
+        let (added, old_bytes) = self
+            .active
+            .stage_child(
+                self.depth,
+                next.end,
+                self.saved.staged(saved.as_mut()),
+                self.values.staged(values.as_mut()),
+            )
+            .map_err(Fault::widen)?;
         value_bytes.check(host)?;
         // Only unused capacity was touched. Commit the transfer before
         // publishing either replacement, with no further host accesses.
@@ -489,6 +471,75 @@ impl<C> Frame<C> {
         })
     }
 
+    /// Charge the new window before choosing a caller capacity. If both
+    /// buffers must grow, leave room for the minimum replacement value
+    /// buffer. Admission polls the host but cannot raise its storage error.
+    fn caller_capacity<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        parent: &Self,
+        callers: usize,
+        saved: &Storage<H::Frames>,
+        values: &Storage<H::Registers>,
+    ) -> Result<usize, Fault<Infallible>>
+    where
+        C: Copy,
+        H: FrameHost<C>,
+    {
+        let added = self
+            .end
+            .checked_sub(parent.end)
+            .ok_or(Fault::InvalidState)?;
+        budget
+            .spend(host, Resource::Fuel, added)
+            .map_err(Stop::fault)?;
+        if callers <= saved.capacity {
+            return Ok(saved.capacity);
+        }
+        let minimum = if self.end > values.capacity {
+            self.end
+                .checked_mul(size_of::<Value>())
+                .ok_or(Fault::Overflow)?
+        } else {
+            0
+        };
+        let mut pending = budget
+            .reserve_live(host, Resource::MemoryBytes, minimum)
+            .map_err(Stop::fault)?;
+        pending.growth::<Self, _>(saved.capacity, callers, usize::MAX)
+    }
+
+    /// Save the caller outside the live range. Lend only the new value
+    /// window to the transfer, with the refund due on success.
+    fn stage_child<'a, S, V>(
+        &self,
+        callers: usize,
+        end: usize,
+        Staged {
+            storage: saved,
+            refund: old_saved,
+        }: Staged<'_, S>,
+        Staged {
+            storage: values,
+            refund: old_values,
+        }: Staged<'a, V>,
+    ) -> Result<(&'a mut [Value], usize), Fault<Infallible>>
+    where
+        C: Copy,
+        S: AsMut<[Self]>,
+        V: AsMut<[Value]>,
+    {
+        if let Some(last) = callers.checked_sub(1) {
+            let slots = saved.slots_mut()?;
+            *slots.get_mut(last).ok_or(Fault::Capacity)? = *self;
+        }
+        let refund = old_saved.checked_add(old_values).ok_or(Fault::Overflow)?;
+        let buffer = values.slots_mut()?;
+        let added = buffer.get_mut(self.end..end).ok_or(Fault::Capacity)?;
+        Ok((added, refund))
+    }
+
     fn window<E>(&self, window: Window<'_>) -> Result<(usize, usize, usize), Fault<E>> {
         match window {
             Window::New(Arguments::Values(values)) => self.inline(values.len()),
@@ -544,6 +595,20 @@ impl<B> Storage<B> {
         }
     }
 
+    const fn staged<'a>(&'a mut self, replacement: Option<&'a mut Self>) -> Staged<'a, B> {
+        if let Some(storage) = replacement {
+            Staged {
+                storage,
+                refund: self.bytes,
+            }
+        } else {
+            Staged {
+                storage: self,
+                refund: 0,
+            }
+        }
+    }
+
     fn slots_mut<T, E>(&mut self) -> Result<&mut [T], Fault<E>>
     where
         B: AsMut<[T]>,
@@ -595,6 +660,11 @@ impl<B> Storage<B> {
         }
         Ok((Some(next), charge))
     }
+}
+
+struct Staged<'a, B> {
+    storage: &'a mut Storage<B>,
+    refund: usize,
 }
 
 #[derive(Clone, Copy)]
