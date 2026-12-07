@@ -3,6 +3,7 @@
 #![no_std]
 
 use core::cmp::Ordering;
+use core::fmt;
 use core::mem;
 
 use jillclimb_bigint::{BigInt, Error};
@@ -71,20 +72,20 @@ impl<'a> StringDigits<'a> {
     fn new<E>(
         mut input: &'a [u16],
         tick: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Option<Self>, Error<E>> {
-        tick().map_err(Error::Interrupted)?;
+    ) -> Result<Option<Self>, ParseError<E>> {
+        tick().map_err(ParseError::Interrupted)?;
         while let Some((&unit, rest)) = input.split_first() {
             if !space(unit) {
                 break;
             }
-            tick().map_err(Error::Interrupted)?;
+            tick().map_err(ParseError::Interrupted)?;
             input = rest;
         }
         while let Some((&unit, rest)) = input.split_last() {
             if !space(unit) {
                 break;
             }
-            tick().map_err(Error::Interrupted)?;
+            tick().map_err(ParseError::Interrupted)?;
             input = rest;
         }
         let Some((&first, rest)) = input.split_first() else {
@@ -97,13 +98,58 @@ impl<'a> StringDigits<'a> {
             unprefixed(input)
         };
         if body.is_empty() {
-            return Err(Error::InvalidSyntax);
+            return Err(ParseError::InvalidSyntax);
         }
         Ok(Some(Self {
             negative,
             radix,
             body,
         }))
+    }
+}
+
+/// A fixed-width `StringToBigInt` conversion needs no limb storage.
+/// Only malformed input and the caller's meter can fail.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum ParseError<E> {
+    InvalidSyntax,
+    Interrupted(E),
+}
+
+impl<E> fmt::Debug for ParseError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidSyntax => f.write_str("InvalidSyntax"),
+            Self::Interrupted(_) => f.write_str("Interrupted(..)"),
+        }
+    }
+}
+
+impl<E> fmt::Display for ParseError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let error = match self {
+            Self::InvalidSyntax => Error::InvalidSyntax,
+            Self::Interrupted(cause) => Error::Interrupted(cause),
+        };
+        error.fmt(f)
+    }
+}
+
+impl<E: core::error::Error + 'static> core::error::Error for ParseError<E> {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::InvalidSyntax => None,
+            Self::Interrupted(cause) => Some(cause),
+        }
+    }
+}
+
+impl<E> From<ParseError<E>> for Error<E> {
+    fn from(error: ParseError<E>) -> Self {
+        match error {
+            ParseError::InvalidSyntax => Self::InvalidSyntax,
+            ParseError::Interrupted(cause) => Self::Interrupted(cause),
+        }
     }
 }
 
@@ -243,7 +289,7 @@ pub fn parse<'a, E>(
 pub fn parse_u64<E>(
     input: &[u16],
     tick: &mut impl FnMut() -> Result<(), E>,
-) -> Result<u64, Error<E>> {
+) -> Result<u64, ParseError<E>> {
     let Some(StringDigits {
         negative,
         radix,
@@ -254,8 +300,8 @@ pub fn parse_u64<E>(
     };
     let mut result = 0_u64;
     for &unit in body {
-        tick().map_err(Error::Interrupted)?;
-        let next = digit(unit, radix).ok_or(Error::InvalidSyntax)?;
+        tick().map_err(ParseError::Interrupted)?;
+        let next = digit(unit, radix).ok_or(ParseError::InvalidSyntax)?;
         result = result
             .wrapping_mul(u64::from(radix.base()))
             .wrapping_add(u64::from(next));
@@ -272,14 +318,14 @@ pub fn parse_u64<E>(
 pub fn parse_i128<E>(
     input: &[u16],
     tick: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Option<i128>, Error<E>> {
+) -> Result<Option<i128>, ParseError<E>> {
     let Some(digits) = StringDigits::new(input, tick)? else {
         return Ok(Some(0));
     };
     let mut result = Some(0i128);
     for &unit in digits.body {
-        tick().map_err(Error::Interrupted)?;
-        let n = i128::from(digit(unit, digits.radix).ok_or(Error::InvalidSyntax)?);
+        tick().map_err(ParseError::Interrupted)?;
+        let n = i128::from(digit(unit, digits.radix).ok_or(ParseError::InvalidSyntax)?);
         if let Some(previous) = result {
             // Accumulate signed prefixes so the minimum also fits.
             let Some(prefix) = previous.checked_mul(i128::from(digits.radix.base())) else {

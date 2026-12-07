@@ -4,6 +4,7 @@
 use core::pin::pin;
 
 use jillclimb_bigint::BigInt;
+use jillclimb_bigint_convert::ParseError;
 use jillclimb_bigint_ops::Integer;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_binary::to_integer_saturating;
@@ -12,7 +13,7 @@ use jillclimb_coerce::to_number;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::BigIntMethod;
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Resource, Stop};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{BigIntId, Value};
 
@@ -237,7 +238,7 @@ where
         |id| Ok(Some(integers.bits64(id)?)),
         |units, budget| {
             let n = jillclimb_bigint_convert::parse_u64(units, &mut || {
-                budget.charge(host, Resource::Fuel, 1)
+                budget.spend(host, Resource::Fuel, 1)
             })?;
             Ok(Some(n))
         },
@@ -265,7 +266,7 @@ where
         |id| Ok(integers.get(id)?.as_i128()),
         |units, budget| {
             jillclimb_bigint_convert::parse_i128(units, &mut || {
-                budget.charge(host, Resource::Fuel, 1)
+                budget.spend(host, Resource::Fuel, 1)
             })
         },
     )
@@ -277,31 +278,34 @@ fn fixed<H, T>(
     heap: &Heap<H>,
     primitive: Value,
     integer: impl FnOnce(BigIntId) -> Result<Option<T>, Fault<H::Error>>,
-    text: impl FnOnce(
-        &[u16],
-        &mut Budget,
-    ) -> Result<Option<T>, jillclimb_bigint::Error<Fault<H::Error>>>,
+    text: impl FnOnce(&[u16], &mut Budget) -> Result<Option<T>, ParseError<Stop>>,
 ) -> Result<Result<T, ErrorKind>, Fault<H::Error>>
 where
     H: HeapHost,
     T: From<bool>,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
-    let n = match primitive {
+    if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+        return Err(stop.fault());
+    }
+    // Return the lookup results directly. Carrying a host-sized fault
+    // through the digit scanner would multiply its stack cost.
+    let bounded = |n: Option<T>| n.ok_or(ErrorKind::Range);
+    match primitive {
         Value::Undefined | Value::Null | Value::Number(_) | Value::Symbol(_) => {
-            return Ok(Err(ErrorKind::Type));
+            Ok(Err(ErrorKind::Type))
         }
-        Value::Boolean(value) => Some(T::from(value)),
-        Value::BigInt(id) => integer(id)?,
-        Value::String(id) => match text(heap.string(id)?, budget) {
-            Ok(n) => n,
-            Err(jillclimb_bigint::Error::InvalidSyntax) => return Ok(Err(ErrorKind::Syntax)),
-            Err(jillclimb_bigint::Error::Interrupted(cause)) => return Err(cause),
-            Err(_) => return Err(Fault::InvalidState),
+        Value::Boolean(value) => Ok(Ok(T::from(value))),
+        Value::BigInt(id) => integer(id).map(bounded),
+        Value::String(id) => match heap.string(id) {
+            Err(cause) => Err(cause),
+            Ok(units) => match text(units, budget) {
+                Ok(n) => Ok(bounded(n)),
+                Err(ParseError::InvalidSyntax) => Ok(Err(ErrorKind::Syntax)),
+                Err(ParseError::Interrupted(cause)) => Err(cause.fault()),
+            },
         },
-        Value::Object(_) => return Err(Fault::Unsupported),
-    };
-    Ok(n.ok_or(ErrorKind::Range))
+        Value::Object(_) => Err(Fault::Unsupported),
+    }
 }
 
 /// The primitive part of `ToBigInt` for integer widths and typed storage.

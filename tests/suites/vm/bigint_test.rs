@@ -223,6 +223,10 @@ fn builtin_calls_and_conversion_hooks() {
     for source in [
         "BigInt('18446744073709551615') === 0xffff_ffff_ffff_ffffn",
         "BigInt.asUintN(64, '-1') === 0xffff_ffff_ffff_ffffn",
+        "const view = new DataView(new ArrayBuffer(8)), wide = '0X100000000000000000000000000000001'; \
+         view.setBigUint64(0, wide); \
+         try { view.setBigInt64(0, wide + '0!'); false } \
+         catch (e) { e instanceof SyntaxError && view.getBigUint64(0) === 1n }",
         "(0xffffn).toString(16) === 'ffff'",
         "(12345678901234567890n).toLocaleString() === '12,345,678,901,234,567,890'",
         "BigInt({valueOf: function () { return 7; }}) === 7n",
@@ -241,6 +245,14 @@ fn builtin_calls_and_conversion_hooks() {
         ("BigInt('1.0')", ErrorKind::Syntax),
         ("BigInt.asIntN(0, 2)", ErrorKind::Type),
         ("new BigInt(1)", ErrorKind::Type),
+        (
+            "new Temporal.Instant('0X100000000000000000000000000000001')",
+            ErrorKind::Range,
+        ),
+        (
+            "new Temporal.Instant('0X100000000000000000000000000000001!')",
+            ErrorKind::Syntax,
+        ),
         (
             "(42n).toString({valueOf: function () { return undefined; }})",
             ErrorKind::Range,

@@ -6,8 +6,8 @@ use std::convert::Infallible;
 
 use jillclimb_bigint::{BigInt, Error};
 use jillclimb_bigint_convert::{
-    compare_number, encode_literal, format, format_capacity, from_number, literal, number_capacity,
-    parse, parse_capacity, parse_u64, to_number,
+    ParseError, compare_number, encode_literal, format, format_capacity, from_number, literal,
+    number_capacity, parse, parse_capacity, parse_u64, to_number,
 };
 
 fn unlimited() -> impl FnMut() -> Result<(), Infallible> {
@@ -288,7 +288,7 @@ fn string_grammar() {
     ] {
         assert_eq!(
             parse_u64(&utf16(input), &mut unlimited()),
-            Err(Error::InvalidSyntax)
+            Err(ParseError::InvalidSyntax)
         );
         assert_eq!(
             parse(&utf16(input), &mut [0; 4], &mut unlimited()).unwrap_err(),
@@ -564,9 +564,78 @@ fn exact_signed_words() {
         bad.push(0xd800);
         assert_eq!(
             jillclimb_bigint_convert::parse_i128(&bad, &mut unlimited()),
-            Err(Error::InvalidSyntax)
+            Err(ParseError::InvalidSyntax)
         );
     }
+}
+
+/// Dropping high bits or exceeding the signed range cannot skip an invalid
+/// trailing digit or the caller's meter, even while trimming whitespace.
+#[test]
+fn bounded_input_is_metered_through_the_last_digit() {
+    for (text, ticks, low, signed) in [
+        (" \t", 3, Ok(0), Ok(Some(0))),
+        (
+            "\u{feff}- ",
+            3,
+            Err(ParseError::InvalidSyntax),
+            Err(ParseError::InvalidSyntax),
+        ),
+        (
+            " 0X100000000000000000000000000000001\n",
+            36,
+            Ok(1),
+            Ok(None),
+        ),
+        (
+            " 0X100000000000000000000000000000001!\n",
+            37,
+            Err(ParseError::InvalidSyntax),
+            Err(ParseError::InvalidSyntax),
+        ),
+    ] {
+        let units = utf16(text);
+        for n in 0..ticks {
+            assert_eq!(
+                parse_u64(&units, &mut stop_after(n)),
+                Err(ParseError::Interrupted(47))
+            );
+            assert_eq!(
+                jillclimb_bigint_convert::parse_i128(&units, &mut stop_after(n)),
+                Err(ParseError::Interrupted(47))
+            );
+        }
+        assert_eq!(parse_u64(&units, &mut stop_after(ticks)), low);
+        assert_eq!(
+            jillclimb_bigint_convert::parse_i128(&units, &mut stop_after(ticks)),
+            signed
+        );
+    }
+}
+
+/// Syntax has no nested cause. Meter errors retain their typed payload
+/// without displaying the caller's private data.
+#[test]
+fn bounded_errors_preserve_only_the_meter_cause() {
+    use std::error::Error as _;
+    let text = utf16("901927!");
+    let syntax = parse_u64(&text, &mut unlimited()).unwrap_err();
+    assert_eq!(syntax, ParseError::InvalidSyntax);
+    assert_eq!(format!("{syntax:?}"), "InvalidSyntax");
+    assert_eq!(syntax.to_string(), "invalid BigInt syntax");
+    assert!(syntax.source().is_none());
+
+    let stopped =
+        jillclimb_bigint_convert::parse_i128(&text, &mut || Err(std::io::Error::other("901927")))
+            .unwrap_err();
+    assert_eq!(stopped.to_string(), "BigInt operation interrupted");
+    assert!(!format!("{stopped:?}").contains("901927"));
+    let cause = stopped
+        .source()
+        .unwrap()
+        .downcast_ref::<std::io::Error>()
+        .unwrap();
+    assert_eq!(cause.to_string(), "901927");
 }
 
 /// Arithmetic and conversion failures retain distinct, operand-free
@@ -599,7 +668,9 @@ fn integer_errors_preserve_causes_without_revealing_digits() {
         ),
         (format_capacity(secret, 1).unwrap_err(), Error::InvalidRadix),
         (
-            parse_u64(&utf16("901927!"), &mut unlimited()).unwrap_err(),
+            parse_u64(&utf16("901927!"), &mut unlimited())
+                .unwrap_err()
+                .into(),
             Error::InvalidSyntax,
         ),
         (number_capacity(901_927.5).unwrap_err(), Error::NonIntegral),
