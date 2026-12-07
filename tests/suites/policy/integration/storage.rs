@@ -540,6 +540,24 @@ fn execution_storage() {
             ],
         ),
         (
+            "compact-percent-range",
+            "try {
+                const nf = new Intl.NumberFormat('en', {style:'percent', notation:'compact'});
+                let order = '';
+                const first = { valueOf() { order += 'L'; return -10n; } };
+                const last = { valueOf() { order += 'R'; return 20n; } };
+                const parts = nf.formatRangeToParts(first, last);
+                order === 'LR' &&
+                    parts.some(p => p.type === 'minusSign' && p.source === 'startRange') &&
+                    parts.some(p => p.type === 'integer' && p.source === 'endRange' && p.value === '2') &&
+                    parts.map(p => p.value).join('') === nf.formatRange(-10n, 20n) &&
+                    nf.format(10n) === '1K%';
+            } catch (e) {
+                false;
+            }",
+            &["bigint_buffer", "string_units", "heap_slots"],
+        ),
+        (
             "buffers",
             "let buf=new ArrayBuffer(16); let view=new DataView(buf);
           view.setBigInt64(0,-123456789123n); view.getBigInt64(0)===-123456789123n",
