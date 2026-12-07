@@ -357,6 +357,38 @@ fn inherited_adder() {
     );
 }
 
+/// Weak constructors validate their argument before reading the prototype.
+/// With a valid argument the prototype trap runs once and its throw escapes.
+#[test]
+fn weak_constructor_order() {
+    check_intercepted(
+        "
+        let seen = 0, marker = {};
+        const ctor = new Proxy(function(){}, {
+            get(t, k) {
+                if (k !== 'prototype') throw 'unexpected';
+                seen++;
+                throw marker;
+            }
+        });
+        function rejected(C, arg) {
+            try { Reflect.construct(C, [arg], ctor); }
+            catch (e) { return e instanceof TypeError; }
+            return false;
+        }
+        function intercepted(C, arg) {
+            try { Reflect.construct(C, [arg], ctor); }
+            catch (e) { return e === marker; }
+            return false;
+        }
+        rejected(FinalizationRegistry, undefined) && rejected(FinalizationRegistry, {}) &&
+            rejected(WeakRef, 100n) && seen === 0 &&
+            intercepted(FinalizationRegistry, () => {}) && seen === 1 &&
+            intercepted(WeakRef, {}) && seen === 2
+    ",
+    );
+}
+
 /// An object prototype survives revocation during the trap. Primitive
 /// results require a live constructor realm, including for weak targets.
 #[test]

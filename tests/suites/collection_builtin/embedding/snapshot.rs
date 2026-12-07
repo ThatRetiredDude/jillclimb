@@ -233,8 +233,8 @@ fn reject_corrupt_weak_captures() {
         "
         let k={}, s=Symbol(), bad=Symbol.for('registered');
         let w=new WeakRef(k), v=new WeakRef(s), f=()=>{};
-        let r=new FinalizationRegistry(f);
-        r.register(k,w,s); r.register(s,100n); r.register(k,5,s); r.unregister(s);
+        let r=new FinalizationRegistry(f), held=100n;
+        r.register(k,w,s); r.register(s,held); r.register(k,5,s); r.unregister(s);
         let later=()=>{};
     ",
     );
@@ -256,21 +256,26 @@ fn reject_corrupt_weak_captures() {
     let registry = id("r");
     let cleanup = id("f");
     let later = id("later");
+    let Value::BigInt(held) = run(realm.execute(&script("held"))).unwrap() else {
+        panic!("expected the live held integer");
+    };
     let mut stream = Stream::default();
     let cp = realm.snapshot(&mut stream).unwrap();
-    let mut mutate = |prefix: &[Atom], replace_at: usize, value: u32| {
-        let index = stream
+    let mut replace = |prefix: &[Atom], offset: usize, atoms: &[Atom]| {
+        let mut matches = stream
             .atoms
             .windows(prefix.len())
-            .position(|wrapper| wrapper == prefix)
-            .unwrap()
-            + replace_at;
-        let saved = stream.atoms[index];
-        assert!(matches!(saved, U32(_)));
-        stream.atoms[index] = U32(value);
+            .enumerate()
+            .filter(|(_, wrapper)| *wrapper == prefix);
+        let start = matches.next().unwrap().0 + offset;
+        assert!(matches.next().is_none());
+        let range = start..start + atoms.len();
+        let saved = stream.atoms[range.clone()].to_vec();
+        assert!(matches!(saved.last(), Some(U32(_))));
+        stream.atoms[range.clone()].copy_from_slice(atoms);
         stream.cursor = 0;
         let result = run(Realm::restore(&Local, &policy, &cp, &mut stream));
-        if value == u32::MAX {
+        if matches!(atoms, [U32(u32::MAX)]) {
             // The held integer must still name a live magnitude.
             assert!(matches!(
                 result,
@@ -279,7 +284,10 @@ fn reject_corrupt_weak_captures() {
         } else {
             assert!(matches!(result, Err(SnapshotError::Invalid)));
         }
-        stream.atoms[index] = saved;
+        stream.atoms[range].copy_from_slice(&saved);
+    };
+    let mut mutate = |prefix: &[Atom], replace_at: usize, value| {
+        replace(prefix, replace_at, &[U32(value)]);
     };
     mutate(&[U8(53), U8(6), U32(object)], 2, wrapper);
     mutate(&[U8(53), U8(7), U32(symbol)], 2, bad);
@@ -306,7 +314,16 @@ fn reject_corrupt_weak_captures() {
         6,
         u32::MAX,
     );
-    mutate(&[U8(25), U32(registry), U8(0), U8(7), U32(symbol)], 4, bad);
+    let removed = [U8(25), U32(registry), U8(0), U8(7), U32(symbol)];
+    mutate(&removed, 4, bad);
+
+    // A live integer is valid as a held value. It has the same encoded
+    // width as an object or symbol but cannot be a weak target or token.
+    let integer = [U8(8), U32(held.index())];
+    replace(&[U8(53), U8(6), U32(object)], 1, &integer);
+    replace(&first, 3, &integer);
+    replace(&first, 8, &integer);
+    replace(&removed, 3, &integer);
     stream.cursor = 0;
     let replay = run(Realm::restore(&Local, &policy, &cp, &mut stream)).unwrap();
     assert_eq!(
