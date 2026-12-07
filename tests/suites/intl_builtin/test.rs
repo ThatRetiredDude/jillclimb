@@ -12,7 +12,7 @@ use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{IntlMethod, Intrinsic, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
 use jillclimb_property::Descriptor;
-use jillclimb_value::{ObjectId, PropertyKey, Value};
+use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const RANGE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
@@ -136,6 +136,20 @@ impl Fixture {
             &name.encode_utf16().collect::<Vec<_>>(),
         )
         .unwrap()
+    }
+
+    fn inspect(
+        &mut self,
+        request: Option<StringId>,
+        inspect: impl FnOnce(&Storage, &[u16]) -> Result<(), Fault<io::Error>>,
+    ) -> Result<Option<()>, Fault<io::Error>> {
+        ready(jillclimb_locale_list::with_selected(
+            &self.host,
+            &mut self.budget,
+            &mut self.heap,
+            request,
+            |_, tag| inspect(&self.host, tag),
+        ))
     }
 
     fn construct(&mut self, args: &[Value]) -> BuiltinStep {
@@ -754,4 +768,113 @@ fn inherited_primitive() {
         RANGE_ERROR
     );
     assert!(matches!(js.heap.kind(expected), Err(Fault::InvalidState)));
+}
+
+/// Canonicalization skips holes but rejects a present undefined value,
+/// including an inherited one. A later error prevents partial publication.
+#[test]
+fn sparse_request_publication() {
+    let method = IntlMethod::GetCanonicalLocales;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut js = Fixture::new(&policy);
+        let first = js.text("EN-us");
+        let malformed = js.text("en--gb");
+        let length = ("length", Value::Number(4.0));
+        let holes = js.object(&[length]);
+        let valid = js.object(&[length, ("3", first)]);
+        let invalid = js.object(&[length, ("0", first), ("3", malformed)]);
+        let inherited = js.object(&[length, ("0", first)]);
+        let own = js.object(&[("3", Value::Undefined), length]);
+        assert!(
+            js.heap
+                .set_prototype(&js.host, &mut js.budget, id(inherited), Some(id(own)))
+                .unwrap()
+        );
+        let memory = js.budget.used(Resource::MemoryBytes);
+        js.host.refuse.store(true, Relaxed);
+        for (request, expected) in [
+            (invalid, RANGE_ERROR),
+            (inherited, TYPE_ERROR),
+            (own, TYPE_ERROR),
+            (Value::Null, TYPE_ERROR),
+        ] {
+            assert_eq!(
+                js.method(method, Value::Null, &[request]).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
+        assert!(
+            js.heap
+                .find(&js.host, &mut js.budget, &b"en-US".map(u16::from))
+                .unwrap()
+                .is_none()
+        );
+        js.host.refuse.store(false, Relaxed);
+        let empty = js.invoke(method, Value::Null, &[holes]);
+        assert_eq!(js.get(empty, "length"), Value::Number(0.0));
+        let selected = js.invoke(method, Value::Null, &[valid]);
+        assert_eq!(js.get(selected, "length"), Value::Number(1.0));
+        assert_eq!(js.get(selected, "0"), js.text("en-US"));
+    }
+}
+
+/// Borrowed inspection publishes no canonical spelling. Refusal permits
+/// retry and cancellation inside the callback discards even a valid result.
+#[test]
+fn selected_locale_inspection() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut js = Fixture::new(&policy);
+        let Value::String(request) = js.text("EN-Us-X-ABCDEFG1-ABCDEFG2-ABCDEFG3-ABCDEFG4") else {
+            panic!("expected a string")
+        };
+        let expected = b"en-US-x-abcdefg1-abcdefg2-abcdefg3-abcdefg4".map(u16::from);
+        let memory = js.budget.used(Resource::MemoryBytes);
+        js.host.refuse.store(true, Relaxed);
+        let absent = js.inspect(None, |_, _| panic!("inspected an absent request"));
+        assert_eq!(absent.unwrap(), None);
+        let refused = js.inspect(Some(request), |_, _| {
+            panic!("inspected a refused reservation")
+        });
+        assert!(matches!(refused, Err(Fault::Host(e)) if e.kind() == io::ErrorKind::OutOfMemory));
+        assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
+        js.host.refuse.store(false, Relaxed);
+        let result = js.inspect(Some(request), |_, tag| {
+            assert_eq!(tag, expected);
+            Ok(())
+        });
+        assert_eq!(result.unwrap(), Some(()));
+        let unpublished = js
+            .heap
+            .batch()
+            .intern(&js.host, &mut js.budget, &expected)
+            .unwrap();
+        assert!(matches!(
+            js.heap.string(unpublished),
+            Err(Fault::InvalidState)
+        ));
+        let denied = js.inspect(Some(request), |_, tag| {
+            assert_eq!(tag, expected);
+            Err(Fault::Host(io::ErrorKind::PermissionDenied.into()))
+        });
+        assert!(
+            matches!(denied, Err(Fault::Host(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert!(matches!(
+            js.heap.string(unpublished),
+            Err(Fault::InvalidState)
+        ));
+        let cancelled = js.inspect(Some(request), |host, tag| {
+            assert_eq!(tag, expected);
+            host.cancel.store(true, Relaxed);
+            Ok(())
+        });
+        assert!(matches!(cancelled, Err(Fault::Cancelled)));
+        assert!(matches!(
+            js.heap.string(unpublished),
+            Err(Fault::InvalidState)
+        ));
+        js.host.cancel.store(false, Relaxed);
+        assert!(matches!(js.budget.check(&js.host), Err(Fault::Cancelled)));
+    }
 }
