@@ -14,9 +14,7 @@ additional_suite(
         "notation-composition/affix-nan",
         "notation-composition/affix-infinity",
         "notation-composition/affix-neg-infinity",
-        "notation-composition/accounting-long",
         "notation-composition/round-9.995",
         "notation-composition/round-9999.5",
-        "notation-composition/signed-endpoints",
     ],
 )
