@@ -53,6 +53,28 @@ fn observable_deque() {
     }
 }
 
+/// A getter-only inherited destination makes shift throw even in a sloppy
+/// caller. A later attempt with a setter receives the original array.
+#[test]
+fn shift_through_inherited_accessor() {
+    check(
+        "let a = new Array(2), trace = '';
+         let p = { get 0() { trace += 'first'; return 8; } };
+         Object.setPrototypeOf(a, p);
+         Object.defineProperty(a, 1, {
+             configurable: true, get() { trace += 'next'; return 9; }
+         });
+         let shift = Array.prototype.shift, rejected = false;
+         try { shift.call(a); } catch (e) { rejected = e instanceof TypeError; }
+         let intact = a.length === 2 && Object.hasOwn(a, 1) && !Object.hasOwn(a, 0);
+         Object.defineProperty(p, 0, {
+             set(v) { if (this !== a) throw 1; trace += 'set' + v; }
+         });
+         rejected && intact && trace === 'firstnext' && shift.call(a) === 8 &&
+             trace === 'firstnextfirstnextset9' && !Object.hasOwn(a, 1) && a.length === 1",
+    );
+}
+
 /// Writes beyond a primitive String's own indices can reach a setter.
 /// Earlier writes to its box remain observable after the eventual error.
 #[test]
