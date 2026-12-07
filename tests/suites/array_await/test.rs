@@ -5,9 +5,9 @@
 use std::collections::{TryReserveError, VecDeque};
 use std::convert::Infallible;
 
-use jillclimb_array_from::{AwaitPoint, Parked};
+use jillclimb_array_from::{AwaitPoint, Factory, Operation, Parked};
 use jillclimb_array_from_async::Resume;
-use jillclimb_call::{BuiltinStep, ErrorKind};
+use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_host::{Local, run};
 use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic};
@@ -17,8 +17,9 @@ use jillclimb_object_receiver::Receiver;
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_programs::Programs;
 use jillclimb_promise_objects::Capability;
+use jillclimb_property::{Descriptor, Kind};
 use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_value::{ObjectId, Value};
+use jillclimb_value::{ObjectId, PropertyKey, Value};
 use jillclimb_vm_call::Native;
 
 const VERSION: u32 = 1;
@@ -94,11 +95,14 @@ impl Case {
     }
 
     fn native(&self, point: AwaitPoint) -> Native {
-        let parked = Parked {
+        self.awaiting(Parked {
             target: self.target,
             index: Length::new(0).unwrap(),
             point,
-        };
+        })
+    }
+
+    fn awaiting(&self, parked: Parked) -> Native {
         let state = Resume::restore(self.cap, parked).unwrap();
         Native::awaiting_array(
             jillclimb_value::RealmId::PRIMARY,
@@ -139,6 +143,77 @@ impl Case {
         assert_eq!(callbacks, self.cap.callbacks);
         input.finish()?;
         Ok(native)
+    }
+
+    /// Decode the last legal position in this phase, rejecting one past it.
+    fn restore_limit(&self, parked: Parked) -> jillclimb_array_from::Resume {
+        let (cp, fields) = self.write(&self.awaiting(parked));
+        let mut past = fields.clone();
+        let index = u64::try_from(parked.index.get()).unwrap();
+        assert_eq!(past.0[8], Atom::U64(index));
+        past.0[8] = Atom::U64(index + 1);
+        let args = [Value::Object(self.items), Value::Object(self.mapper)];
+        let policy = self.budget.policy();
+        assert!(matches!(
+            self.read(&cp, past, policy, &args),
+            Err(SnapshotError::Invalid)
+        ));
+        let restored = self.read(&cp, fields, policy, &args).unwrap();
+        let (_, _, state) = restored.parked_array().unwrap();
+        state.parked().unwrap().resume().unwrap()
+    }
+
+    /// Model a constructor returning the source and a mapper resolving to
+    /// that same object. Start one element below the safe-integer ceiling.
+    fn last_element(&mut self, point: AwaitPoint) -> Operation {
+        self.receiver = self.mapper;
+        self.target = self.items;
+        let next = self.restore_limit(Parked {
+            target: self.target,
+            index: Length::new((1 << 53) - 2).unwrap(),
+            point,
+        });
+        let items = Value::Object(self.items);
+        let step = self.proceed(next, Ok(items));
+        assert_eq!(
+            self.property(&b"9007199254740990".map(u16::from)),
+            Some(items)
+        );
+        assert_eq!(self.property(&b"9007199254740991".map(u16::from)), None);
+        step
+    }
+
+    fn proceed(
+        &mut self,
+        next: jillclimb_array_from::Resume,
+        result: Result<Value, Value>,
+    ) -> Operation {
+        let call = Call {
+            receiver: Value::Object(self.receiver),
+            new_target: None,
+            args: &[Value::Object(self.items), Value::Object(self.mapper)],
+        };
+        let mut factory =
+            Factory::new(&Local, &mut self.budget, &mut self.heap, call, |_, _, _| {
+                panic!("restored copy cannot repeat construction")
+            });
+        run(factory.proceed(next, result)).unwrap()
+    }
+
+    fn property(&mut self, name: &[u16]) -> Option<Value> {
+        let descriptor = self
+            .heap
+            .own_units(&Local, &mut self.budget, self.target, name)
+            .unwrap()?;
+        let Kind::Data {
+            value,
+            writable: true,
+        } = descriptor.kind
+        else {
+            panic!("expected writable data property")
+        };
+        assert!(descriptor.enumerable && descriptor.configurable);
+        Some(value)
     }
 }
 
@@ -323,6 +398,77 @@ fn retained_wrapper() {
         assert!(matches!(
             case.read(&cp, early, &policy, &[Value::Number(-0.0)]),
             Err(SnapshotError::Fault(Fault::InvalidState))
+        ));
+    }
+}
+
+/// At the safe-integer ceiling an array-like copy sets the exact
+/// captured length and completes without reading another element.
+#[test]
+fn indexed_ceiling() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut case = Case::new(&policy);
+        let items = Value::Object(case.items);
+        let step = case.last_element(AwaitPoint::Indexed {
+            source: Receiver::new(items).unwrap(),
+            length: Length::MAX,
+            mapped: true,
+        });
+        assert!(
+            matches!(step, Operation::Run(CallStep::Complete(BuiltinStep::Return(value))) if value == items)
+        );
+        assert_eq!(
+            case.property(&b"length".map(u16::from)),
+            Some(Value::Number(9_007_199_254_740_991.0))
+        );
+    }
+}
+
+/// At the same ceiling an iterator closes without another next.
+/// Rejection during close cannot replace the original `TypeError`,
+/// even after saving and restoring the pending return.
+#[test]
+fn iterator_ceiling() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut case = Case::new(&policy);
+        let close = case.heap.intrinsic(Intrinsic::Object).unwrap();
+        let key = case
+            .heap
+            .intern_str(&Local, &mut case.budget, "return")
+            .unwrap();
+        let method = Descriptor::data(Value::Object(close)).into();
+        let key = PropertyKey::String(key);
+        assert!(
+            case.heap
+                .define(&Local, &mut case.budget, case.items, key, method)
+                .unwrap()
+        );
+
+        let record = Record::captured(case.items, Some(case.mapper));
+        let step = case.last_element(AwaitPoint::Mapped(record));
+        assert_eq!(case.property(&b"length".map(u16::from)), None);
+        let Operation::Run(CallStep::Call {
+            callee,
+            receiver,
+            args: Arguments::None,
+            resume,
+        }) = step
+        else {
+            panic!("expected iterator return")
+        };
+        let items = Value::Object(case.items);
+        assert_eq!((callee, receiver), (close, items));
+        assert!(resume.parked().is_none());
+        let Operation::Await(value, next) = case.proceed(resume, Ok(items)) else {
+            panic!("expected to await return")
+        };
+        assert_eq!(value, items);
+        let parked = next.parked().unwrap();
+        assert_eq!(parked.index, Length::MAX);
+        let next = case.restore_limit(parked);
+        assert!(matches!(
+            case.proceed(next, Err(Value::Null)),
+            Operation::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)))
         ));
     }
 }
