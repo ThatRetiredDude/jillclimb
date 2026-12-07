@@ -88,8 +88,11 @@ impl Checkpoint {
         match key.anchor() {
             SnapshotAnchor::Original => {}
             // TODO(anp) Admit additional writers only once all section readers
-            // use its qualified history and check the corresponding layouts.
-            SnapshotAnchor::Realms | SnapshotAnchor::Threaded | SnapshotAnchor::Stack => {
+            // use the qualified history and check the corresponding layouts.
+            SnapshotAnchor::Realms
+            | SnapshotAnchor::Threaded
+            | SnapshotAnchor::Stack
+            | SnapshotAnchor::Integrated => {
                 return Err(MigrationError::Incompatible {
                     section: Section::Realm,
                     from: key.version(),

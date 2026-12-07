@@ -40,12 +40,12 @@ impl SnapshotOrigin {
             (SnapshotAnchor::Original, 796..=799) => SnapshotVersion::V5,
             (SnapshotAnchor::Original, 800..=1100) => SnapshotVersion::V8,
             (SnapshotAnchor::Original, 1101..=1305) => SnapshotVersion::V9,
-            (SnapshotAnchor::Original, 1306..=1325) | (SnapshotAnchor::Realms, 1316..=1390) => {
-                SnapshotVersion::V11
-            }
-            (SnapshotAnchor::Realms, 1391..=1465) | (SnapshotAnchor::Threaded, 1326..=1377) => {
-                SnapshotVersion::V12
-            }
+            (SnapshotAnchor::Original, 1306..=1325)
+            | (SnapshotAnchor::Realms, 1316..=1390)
+            | (SnapshotAnchor::Integrated, 1326..=1417) => SnapshotVersion::V11,
+            (SnapshotAnchor::Realms, 1391..=1465)
+            | (SnapshotAnchor::Threaded, 1326..=1377)
+            | (SnapshotAnchor::Integrated, 1418..=1429) => SnapshotVersion::V12,
             _ => return Err(MigrationError::UnknownWriter),
         };
         Ok(Self {
@@ -122,6 +122,8 @@ pub enum SnapshotAnchor {
     Threaded,
     /// 609d80e910302d82d7c5e97ed00380bc870d59f1
     Stack,
+    /// 3ab8de89077e8d790056a0341a5f25b18ae000f1
+    Integrated,
 }
 
 /// Ordered by the first realm writer. A section may impose additional

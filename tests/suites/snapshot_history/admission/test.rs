@@ -210,8 +210,12 @@ fn writer_collisions() {
     );
     let realms = SnapshotOrigin::at(SnapshotAnchor::Realms, 1342).unwrap();
     let threaded = SnapshotOrigin::at(SnapshotAnchor::Threaded, 1342).unwrap();
+    let integrated = SnapshotOrigin::at(SnapshotAnchor::Integrated, 1342).unwrap();
     assert_eq!(realms.version(), SnapshotVersion::V11);
     assert_eq!(threaded.version(), SnapshotVersion::V12);
+    assert_eq!(integrated.version(), realms.version());
+    assert_ne!(integrated.key(), realms.key());
+    assert_ne!(integrated.key(), threaded.key());
     assert_ne!(realms, threaded);
     assert_ne!(threaded, SnapshotOrigin::CURRENT);
     assert_eq!(
@@ -222,7 +226,7 @@ fn writer_collisions() {
     );
 }
 
-/// Recognize each qualified side history's exact domain. Recognition alone
+/// Recognize each additional history's exact domain. Recognition alone
 /// must not publish a restore checkpoint under either resource preset.
 #[test]
 fn bounded_writer_domains() {
@@ -230,15 +234,17 @@ fn bounded_writer_domains() {
         SnapshotAnchor::Stack,
         SnapshotAnchor::Realms,
         SnapshotAnchor::Threaded,
+        SnapshotAnchor::Integrated,
     ] {
         for ordinal in 0..=u16::MAX {
             let origin = SnapshotOrigin::at(anchor, ordinal);
             let version = match (anchor, ordinal) {
                 (SnapshotAnchor::Stack, 743..=746) => SnapshotVersion::V4,
-                (SnapshotAnchor::Realms, 1316..=1390) => SnapshotVersion::V11,
-                (SnapshotAnchor::Realms, 1391..=1465) | (SnapshotAnchor::Threaded, 1326..=1377) => {
-                    SnapshotVersion::V12
-                }
+                (SnapshotAnchor::Realms, 1316..=1390)
+                | (SnapshotAnchor::Integrated, 1326..=1417) => SnapshotVersion::V11,
+                (SnapshotAnchor::Realms, 1391..=1465)
+                | (SnapshotAnchor::Threaded, 1326..=1377)
+                | (SnapshotAnchor::Integrated, 1418..=1429) => SnapshotVersion::V12,
                 _ => {
                     assert_eq!(origin, Err(SnapshotMigrationError::UnknownWriter));
                     continue;
