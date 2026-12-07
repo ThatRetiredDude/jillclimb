@@ -909,47 +909,55 @@ where
     H: Host,
     R: Reader,
 {
-    let kind = match input.u8()? {
-        0 => ObjectKind::Ordinary,
-        1 => ObjectKind::Error,
-        11 => ObjectKind::HostFunction(None),
-        48 => ObjectKind::HtmlDda(None),
-        2 => ObjectKind::Builtin(Builtin::from_id(input.u32()?).ok_or(SnapshotError::Invalid)?),
-        3 => ObjectKind::Array {
-            length: input.u32()?,
-            writable: input.flag()?,
-        },
-        13 => ObjectKind::BoundFunction {
-            target: ObjectId::new(input.u32()?),
-            count: input.u32()?,
-        },
-        82 => return read_proxy(input),
-        83 => ObjectKind::ProxyRevoker(read_index(input)?.map(ObjectId::new)),
-        4 => ObjectKind::Boolean(input.flag()?),
-        5 => ObjectKind::Number(f64::from_bits(input.u64()?)),
-        6 => {
-            let bits = input.u64()?;
-            let n = f64::from_bits(bits);
-            if !n.is_nan() && Time::clip(n).is_none_or(|t| t.number().to_bits() != bits) {
-                return Err(SnapshotError::Invalid);
+    let tag = input.u8()?;
+    match tag {
+        0 => Ok(ObjectKind::Ordinary),
+        1 => Ok(ObjectKind::Error),
+        11 => Ok(ObjectKind::HostFunction(None)),
+        48 => Ok(ObjectKind::HtmlDda(None)),
+        2 => read_builtin(input),
+        3 => read_pair(input, Decoder::flag, |length, writable| ObjectKind::Array {
+            length,
+            writable,
+        }),
+        13 => read_pair(input, Decoder::u32, |target, count| {
+            ObjectKind::BoundFunction {
+                target: ObjectId::new(target),
+                count,
             }
-            ObjectKind::Date(n)
-        }
-        46 => return Stack::read(input).map(ObjectKind::DisposableStack),
-        80 => return jillclimb_temporal_record::read(input).map(ObjectKind::Temporal),
-        77 => return jillclimb_duration_record::read(input).map(ObjectKind::DurationFormat),
-        81 => return duration_fields(input).map(ObjectKind::Duration),
-        7 => ObjectKind::String(StringId::new(input.u32()?)),
-        73 => ObjectKind::DisplayNames(
+        }),
+        82 => read_proxy(input),
+        83 => read_as(input, read_index, |proxy| {
+            ObjectKind::ProxyRevoker(proxy.map(ObjectId::new))
+        }),
+        4 => read_as(input, Decoder::flag, ObjectKind::Boolean),
+        5 => read_as(input, Decoder::u64, |bits| {
+            ObjectKind::Number(f64::from_bits(bits))
+        }),
+        6 => read_date(input),
+        46 => read_as(input, Stack::read, ObjectKind::DisposableStack),
+        80 => read_as(input, jillclimb_temporal_record::read, ObjectKind::Temporal),
+        77 => read_as(
+            input,
+            jillclimb_duration_record::read,
+            ObjectKind::DurationFormat,
+        ),
+        81 => read_as(input, duration_fields, ObjectKind::Duration),
+        7 => read_as(input, Decoder::u32, |id| {
+            ObjectKind::String(StringId::new(id))
+        }),
+        73 => Ok(ObjectKind::DisplayNames(
             jillclimb_display_style::Settings::from_token(input.u8()?)
                 .ok_or(SnapshotError::Invalid)?,
-        ),
-        84 => ObjectKind::Intl {
-            fallback: SymbolId::new(input.u32()?),
-        },
-        23 => ObjectKind::Locale(StringId::new(input.u32()?)),
-        24 => return read_formatter(input, Formatter::Date),
-        52 => return read_collator(input),
+        )),
+        84 => read_as(input, Decoder::u32, |id| ObjectKind::Intl {
+            fallback: SymbolId::new(id),
+        }),
+        23 => read_as(input, Decoder::u32, |id| {
+            ObjectKind::Locale(StringId::new(id))
+        }),
+        24 => read_formatter(input, Formatter::Date),
+        52 => read_collator(input),
         78 => {
             let tag = input.u8()?;
             let kind = jillclimb_list_style::Type::from_tag(tag & !NAMED_LIST)
@@ -965,91 +973,140 @@ where
             };
             let style =
                 jillclimb_list_style::Style::from_tag(input.u8()?).ok_or(SnapshotError::Invalid)?;
-            ObjectKind::ListFormat(
+            Ok(ObjectKind::ListFormat(
                 jillclimb_list_style::Format::new(kind, style).with_locale(locale),
-            )
+            ))
         }
-        79 => return jillclimb_relative_record::read(input).map(ObjectKind::RelativeTimeFormat),
-        25 => ObjectKind::FormatFunction(ObjectId::new(input.u32()?)),
-        26 => return read_formatter(input, Formatter::Number),
-        74 => return jillclimb_number_record::read_plural(input).map(ObjectKind::PluralRules),
-        8 => ObjectKind::Symbol(SymbolId::new(input.u32()?)),
-        9 => ObjectKind::StringIterator {
-            string: StringId::new(input.u32()?),
-            index: input.size()?,
-        },
-        tag @ (61 | 70) => {
-            let iterator = ObjectId::new(input.u32()?);
-            let next = read_index(input)?.map(ObjectId::new);
+        79 => read_as(
+            input,
+            jillclimb_relative_record::read,
+            ObjectKind::RelativeTimeFormat,
+        ),
+        25 => read_as(input, Decoder::u32, |id| {
+            ObjectKind::FormatFunction(ObjectId::new(id))
+        }),
+        26 => read_formatter(input, Formatter::Number),
+        74 => read_as(
+            input,
+            jillclimb_number_record::read_plural,
+            ObjectKind::PluralRules,
+        ),
+        8 => read_as(input, Decoder::u32, |id| {
+            ObjectKind::Symbol(SymbolId::new(id))
+        }),
+        9 => read_pair(input, Decoder::size, |string, index| {
+            ObjectKind::StringIterator {
+                string: StringId::new(string),
+                index,
+            }
+        }),
+        61 | 70 => read_pair(input, read_index, |iterator, next| {
+            let iterator = ObjectId::new(iterator);
+            let next = next.map(ObjectId::new);
             if tag == 61 {
                 ObjectKind::AsyncFromSync { iterator, next }
             } else {
                 ObjectKind::WrappedIterator { iterator, next }
             }
-        }
-        71 => return jillclimb_iterator_state::State::read(input).map(ObjectKind::IteratorHelper),
-        62 => ObjectKind::IteratorUnwrap(input.flag()?),
-        63 => ObjectKind::IteratorReject(ObjectId::new(input.u32()?)),
-        72 => return read_joint(input).map(ObjectKind::JointIterator),
-        10 => return read_array_iterator(input),
-        tag @ (12 | 45) => return read_function(input, tag == 45),
-        14 => return jillclimb_jobs::Promise::read_snapshot(input).map(ObjectKind::Promise),
-        15 => {
-            return jillclimb_jobs::Function::read_snapshot(input).map(ObjectKind::PromiseFunction);
-        }
-        16 => ObjectKind::BigInt(BigIntId::new(input.u32()?)),
-        tag @ (17 | 104) => ObjectKind::RegExp {
+        }),
+        71 => read_as(
+            input,
+            jillclimb_iterator_state::State::read,
+            ObjectKind::IteratorHelper,
+        ),
+        62 => read_as(input, Decoder::flag, ObjectKind::IteratorUnwrap),
+        63 => read_as(input, Decoder::u32, |id| {
+            ObjectKind::IteratorReject(ObjectId::new(id))
+        }),
+        72 => read_as(input, read_joint, ObjectKind::JointIterator),
+        10 => read_array_iterator(input),
+        12 | 45 => read_function(input, tag == 45),
+        14 => read_as(
+            input,
+            jillclimb_jobs::Promise::read_snapshot,
+            ObjectKind::Promise,
+        ),
+        15 => read_as(
+            input,
+            jillclimb_jobs::Function::read_snapshot,
+            ObjectKind::PromiseFunction,
+        ),
+        16 => read_as(input, Decoder::u32, |id| {
+            ObjectKind::BigInt(BigIntId::new(id))
+        }),
+        17 | 104 => read_pair(input, Decoder::u32, |source, flags| ObjectKind::RegExp {
             legacy: tag == 17,
-            source: StringId::new(input.u32()?),
-            flags: StringId::new(input.u32()?),
-        },
-        35 => return read_regexp_iterator(input),
-        18 => ObjectKind::Segmenter {
-            granularity: StringId::new(input.u32()?),
-            locale: StringId::new(input.u32()?),
-        },
-        19 => ObjectKind::Segments {
-            segmenter: ObjectId::new(input.u32()?),
-            input: StringId::new(input.u32()?),
-        },
-        20 => ObjectKind::SegmentIterator {
-            segments: ObjectId::new(input.u32()?),
-            index: input.size()?,
-        },
-        21 => ObjectKind::RawJson,
-        22 => ObjectKind::Arguments {
-            mapped: input.flag()?,
-        },
+            source: StringId::new(source),
+            flags: StringId::new(flags),
+        }),
+        35 => read_regexp_iterator(input),
+        18 => read_pair(input, Decoder::u32, |granularity, locale| {
+            ObjectKind::Segmenter {
+                granularity: StringId::new(granularity),
+                locale: StringId::new(locale),
+            }
+        }),
+        19 => read_pair(input, Decoder::u32, |segmenter, input| {
+            ObjectKind::Segments {
+                segmenter: ObjectId::new(segmenter),
+                input: StringId::new(input),
+            }
+        }),
+        20 => read_pair(input, Decoder::size, |segments, index| {
+            ObjectKind::SegmentIterator {
+                segments: ObjectId::new(segments),
+                index,
+            }
+        }),
+        21 => Ok(ObjectKind::RawJson),
+        22 => read_as(input, Decoder::flag, |mapped| ObjectKind::Arguments {
+            mapped,
+        }),
         55 => {
             input
                 .origin()
                 .require_since(Section::Heap, SnapshotVersion::V13)?;
-            ObjectKind::ModuleNamespace {
-                program: input.u32()?,
+            read_as(input, Decoder::u32, |program| ObjectKind::ModuleNamespace {
+                program,
                 exports: None,
-            }
+            })
         }
-        31 => ObjectKind::ArrayBuffer(BufferId::new(input.u32()?)),
-        32 => ObjectKind::TypedArray {
-            buffer: ObjectId::new(input.u32()?),
-            view: TypedArray::read_snapshot(input)?,
-        },
-        33 => ObjectKind::DataView {
-            buffer: ObjectId::new(input.u32()?),
-            view: DataView::read_snapshot(input)?,
-        },
-        53 => return jillclimb_weak_cell::Target::read(input).map(ObjectKind::WeakRef),
-        54 => ObjectKind::FinalizationRegistry {
-            cleanup: ObjectId::new(input.u32()?),
+        31 => read_as(input, Decoder::u32, |id| {
+            ObjectKind::ArrayBuffer(BufferId::new(id))
+        }),
+        32 => read_pair(input, TypedArray::read_snapshot, |buffer, view| {
+            ObjectKind::TypedArray {
+                buffer: ObjectId::new(buffer),
+                view,
+            }
+        }),
+        33 => read_pair(input, DataView::read_snapshot, |buffer, view| {
+            ObjectKind::DataView {
+                buffer: ObjectId::new(buffer),
+                view,
+            }
+        }),
+        53 => read_as(
+            input,
+            jillclimb_weak_cell::Target::read,
+            ObjectKind::WeakRef,
+        ),
+        54 => read_as(input, Decoder::u32, |id| ObjectKind::FinalizationRegistry {
+            cleanup: ObjectId::new(id),
             last: None,
-        },
-        36 => return CollectionId::read_snapshot(input).map(ObjectKind::Collection),
-        37 => return CollectionIterator::read_snapshot(input).map(ObjectKind::CollectionIterator),
-        tag @ (41 | 42) => return jillclimb_async_record::read(input, tag),
-        40 => ObjectKind::Generator(generator_state(input.u8()?).ok_or(SnapshotError::Invalid)?),
-        _ => return Err(SnapshotError::Invalid),
-    };
-    Ok(kind)
+        }),
+        36 => read_as(input, CollectionId::read_snapshot, ObjectKind::Collection),
+        37 => read_as(
+            input,
+            CollectionIterator::read_snapshot,
+            ObjectKind::CollectionIterator,
+        ),
+        41 | 42 => jillclimb_async_record::read(input, tag),
+        40 => generator_state(input.u8()?)
+            .map(ObjectKind::Generator)
+            .ok_or(SnapshotError::Invalid),
+        _ => Err(SnapshotError::Invalid),
+    }
 }
 
 // Apply the constructor inside a single fallible decode. A separate
@@ -1084,6 +1141,33 @@ where
     let first = input.u32()?;
     let second = decode(input)?;
     Ok(make(first, second))
+}
+
+fn read_builtin<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let id = input.u32()?;
+    let builtin = Builtin::from_id(id).ok_or(SnapshotError::Invalid)?;
+    Ok(ObjectKind::Builtin(builtin))
+}
+
+fn read_date<H, R>(
+    input: &mut Decoder<'_, H, R>,
+) -> Result<ObjectKind, SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let bits = input.u64()?;
+    let n = f64::from_bits(bits);
+    if !n.is_nan() && Time::clip(n).is_none_or(|t| t.number().to_bits() != bits) {
+        return Err(SnapshotError::Invalid);
+    }
+    Ok(ObjectKind::Date(n))
 }
 
 fn read_proxy<H, R>(
