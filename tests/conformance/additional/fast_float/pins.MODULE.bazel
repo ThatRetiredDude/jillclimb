@@ -1,0 +1,11 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_fast_float",
+    files = {
+        "LICENSE-MIT": "e562f3f974ced7e69dd1db77b820b36bcf8f30377f1aa105723fba449c53c4e6",
+        "tests/javascript_fmt.cpp": "911ac9c021f002e11036387542b3e193677ce32fc33cb3d81f0c1a3cca5d64b4",
+    },
+    project = "fastfloat/fast_float",
+    revision = "7b546290044a3ad1f44ca7a36f42356048cc4f57",
+)

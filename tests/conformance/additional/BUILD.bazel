@@ -8,6 +8,7 @@ _PROFILES = [
     "boa",
     "double_conversion",
     "ryu",
+    "fast_float",
 ]
 
 test_suite(
