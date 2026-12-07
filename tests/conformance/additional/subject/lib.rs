@@ -462,7 +462,7 @@ pub enum Error {
 impl From<CompileError<TryReserveError>> for Error {
     fn from(error: CompileError<TryReserveError>) -> Self {
         match error {
-            CompileError::Syntax { offset } => Self::Syntax(offset),
+            CompileError::Syntax { offset, .. } => Self::Syntax(offset),
             CompileError::Fault(fault) => fault.into(),
         }
     }
