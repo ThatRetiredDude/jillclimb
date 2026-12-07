@@ -507,6 +507,32 @@ fn reentry() {
     );
 }
 
+/// Borrowed helper methods act on their receiver across both codecs.
+/// A strict mismatch completes just that iterator and cannot throw again.
+#[test]
+fn borrowed_methods_follow_the_receiver() {
+    replay(
+        r"
+        const empty = Iterator.zip([]), indexed = Iterator.zip([[3, 5]]);
+        let closes = 0;
+        const source = {next() { return {value: 4} }, return() { closes++; return {} }};
+        const keyed = Iterator.zipKeyed({v: source});
+        const next = empty.next, close = indexed.return;
+        const failed = Iterator.zip([[], [42]], {mode: 'strict'});
+        let error;
+        try { next.call(failed) } catch (e) { error = e }
+        error instanceof TypeError && indexed.next === next && keyed.next === next &&
+            next.call(indexed).value[0] === 3 && indexed.next.call(keyed).value.v === 4;
+        ",
+        r"
+        failed.next().done && next.call(failed).done && closes === 0 &&
+            close.call(keyed).done && close.call(keyed).done && closes === 1 &&
+            keyed.next.call(indexed).value[0] === 5 &&
+            keyed.next().done && indexed.next().done && empty.next().done;
+        ",
+    );
+}
+
 /// Both encodings retain suspended concat and longest zip state, aliases,
 /// live methods and padding, including symbol keys and large integers.
 #[test]
