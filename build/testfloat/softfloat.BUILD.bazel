@@ -1,0 +1,51 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# testfloat_gen always links the f32 operations, even with only FLOAT64 enabled.
+cc_library(
+    name = "softfloat",
+    testonly = True,
+    srcs = glob(
+        [
+            "source/8086-SSE/*F32*.c",
+            "source/8086-SSE/*F64*.c",
+            "source/f32_*.c",
+            "source/f64_*.c",
+            "source/*i*_to_f32.c",
+            "source/*i*_to_f64.c",
+            "source/s_*F32*.c",
+            "source/s_*F64*.c",
+            "source/s_approx*.c",
+            "source/s_roundTo*.c",
+        ],
+        exclude = [
+            "source/*_to_bf16.c",
+            "source/*_to_extF80*.c",
+            "source/*_to_f128*.c",
+            "source/*_to_f16.c",
+        ],
+    ) + [
+        "source/8086-SSE/s_f32UIToCommonNaN.c",
+        "source/8086-SSE/s_f64UIToCommonNaN.c",
+        "source/8086-SSE/softfloat_raiseFlags.c",
+        "source/s_shiftRightJam128.c",
+        "source/softfloat_state.c",
+    ],
+    hdrs = glob(["source/include/*.h"]) + [
+        "build/Linux-x86_64-GCC/platform.h",
+        "source/8086-SSE/specialize.h",
+    ],
+    copts = ["-O2"],
+    includes = [
+        "build/Linux-x86_64-GCC",
+        "source/8086-SSE",
+        "source/include",
+    ],
+    local_defines = [
+        "INLINE_LEVEL=5",
+        "SOFTFLOAT_FAST_DIV32TO16",
+        "SOFTFLOAT_FAST_DIV64TO32",
+        "SOFTFLOAT_FAST_INT64",
+        "SOFTFLOAT_ROUND_ODD",
+    ],
+    visibility = ["@berkeley_testfloat//:__pkg__"],
+)

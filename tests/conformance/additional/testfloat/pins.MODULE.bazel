@@ -1,0 +1,22 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_testfloat",
+    files = {
+        "COPYING.txt": "862c7f1238c07addea5e7af00ae4a9b6e59150029091c4261c896bcdce02a059",
+        "doc/testfloat_gen.html": "887ab46d397acc42d255e9741cea762031bf29e7dfc195969092e025421e1d54",
+    },
+    project = "ucb-bar/berkeley-testfloat-3",
+    revision = "a9c849f1b0eb0264b626d9686ffae167d996e3be",
+)
+
+upstream_files(
+    name = "additional_testfloat_extra",
+    files = {
+        "COPYING.txt": "145ea96b4a4a04a1a7738d2a2bf9e830f861971e69606187b018d9e8fc0b95c7",
+    },
+    project = "ucb-bar/berkeley-softfloat-3",
+    revision = "7ba7965422693f5f45b41378481f25916673d3b1",
+)
+
+include("//build/testfloat:berkeley.MODULE.bazel")

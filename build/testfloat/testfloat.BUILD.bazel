@@ -1,0 +1,28 @@
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+cc_binary(
+    name = "testfloat_gen",
+    testonly = True,
+    srcs = glob(["source/*.h"]) + [
+        "build/Linux-x86_64-GCC/platform.h",
+        "source/fail.c",
+        "source/functionInfos.c",
+        "source/functions_common.c",
+        "source/genCases_common.c",
+        "source/genCases_f32.c",
+        "source/genCases_f64.c",
+        "source/genCases_i32.c",
+        "source/genCases_i64.c",
+        "source/genCases_ui32.c",
+        "source/genCases_ui64.c",
+        "source/genLoops.c",
+        "source/random.c",
+        "source/testfloat_gen.c",
+        "source/writeHex.c",
+    ],
+    copts = ["-O2"],
+    includes = ["build/Linux-x86_64-GCC"],
+    local_defines = ["FLOAT64"],
+    visibility = ["@//build/testfloat:__pkg__"],
+    deps = ["@berkeley_softfloat//:softfloat"],
+)
