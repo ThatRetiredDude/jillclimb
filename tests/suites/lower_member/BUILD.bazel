@@ -6,6 +6,7 @@ host_test(
     src = "test.rs",
     deps = [
         "//jillclimb",
+        "//jillclimb/compiler/lower",
         "//jillclimb/runtime/bytecode",
         "//tests/conformance/host",
     ],

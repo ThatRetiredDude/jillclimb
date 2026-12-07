@@ -5,7 +5,10 @@
 
 use jillclimb_bytecode::{CallKind, Constant, ConstantId, Cursor, Instruction, Register, Target};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb_interpreter::{
+    Budget, CompileOptions, Fault, Kind, Limit, Policy, Realm, Resource, Value, compile, parse,
+};
+use jillclimb_lower::lower;
 
 /// Parentheses preserve a method reference. Calling the computed key
 /// must leave both the base and the saved receiver intact.
@@ -425,4 +428,106 @@ fn member_execution() {
             assert!(matches!(got, Ok(Value::Boolean(true))), "{src}: {got:?}");
         }
     }
+}
+
+/// A well-linked tree can still contain an invalid reference, callee or
+/// template. Reject it before publication and retry with the original tree.
+#[test]
+fn malformed_member_operands() {
+    let options = CompileOptions::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (source, kind, replacement) in [
+            ("delete missing", Kind::Unary, None),
+            (
+                "delete ({})[1]",
+                Kind::Number,
+                Some(Kind::PrivateIdentifier),
+            ),
+            (
+                "new Object() instanceof Object",
+                Kind::Identifier,
+                Some(Kind::Super),
+            ),
+            ("(Boolean)(true)", Kind::Identifier, Some(Kind::Super)),
+            ("String.raw`x` === 'x'", Kind::Template, Some(Kind::String)),
+            (
+                "String.raw`x` === 'x'",
+                Kind::TemplatePart,
+                Some(Kind::String),
+            ),
+        ] {
+            let tree = run(parse(&Local, source, options, &policy)).unwrap();
+            let nodes = tree.nodes().unwrap();
+            let mut changed = nodes.to_vec();
+            let node = changed.iter_mut().find(|node| node.kind == kind).unwrap();
+            if let Some(kind) = replacement {
+                node.kind = kind;
+            } else {
+                node.strict = true;
+            }
+            let mut budget = Budget::new(&policy);
+            let live = tree.storage_bytes();
+            budget.charge(&Local, Resource::MemoryBytes, live).unwrap();
+            assert_eq!(
+                run(lower(&Local, &mut budget, source, options, &changed)).err(),
+                Some(Fault::InvalidState),
+                "{source}: {kind:?}"
+            );
+            assert_eq!(budget.used(Resource::MemoryBytes), live);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            let spent = budget.used(Resource::CompileWork);
+            assert!(spent > 0);
+            let code = run(lower(&Local, &mut budget, source, options, nodes)).unwrap();
+            assert!(budget.used(Resource::CompileWork) > spent);
+            assert_eq!(budget.used(Resource::MemoryBytes), live + code.byte_len());
+            assert_eq!(
+                run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
+                Value::Boolean(true),
+                "{source}"
+            );
+        }
+    }
+}
+
+/// Every insufficient work limit must unwind sizing or emission of a
+/// grouped optional receiver, spread arguments and nested template calls.
+#[test]
+fn interrupted_call_lowering() {
+    let source = r#"("x"?.padStart)(...[2, String.raw`${"π"}`]) === "πx""#;
+    let options = CompileOptions::default();
+    let mut policy = Policy::permissive();
+    let tree = run(parse(&Local, source, options, &policy)).unwrap();
+    let nodes = tree.nodes().unwrap();
+    let mut budget = Budget::new(&policy);
+    let code = run(lower(&Local, &mut budget, source, options, nodes)).unwrap();
+    let work = budget.used(Resource::CompileWork);
+    assert!(work > 0);
+    assert_eq!(
+        run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
+        Value::Boolean(true)
+    );
+
+    for limit in 0..work {
+        policy.set(Resource::CompileWork, Limit::Finite(limit));
+        let mut budget = Budget::new(&policy);
+        assert_eq!(
+            run(lower(&Local, &mut budget, source, options, nodes)).err(),
+            Some(Fault::Exhausted(Resource::CompileWork)),
+            "limit {limit}"
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert!(budget.used(Resource::CompileWork) <= limit);
+        assert_eq!(
+            budget.check(&Local),
+            Err(Fault::Exhausted(Resource::CompileWork))
+        );
+    }
+    policy.set(Resource::CompileWork, Limit::Finite(work));
+    let exact = run(compile(&Local, source, options, &policy)).unwrap();
+    assert_eq!(code.layout(), exact.layout());
+    assert_eq!(
+        run(Realm::new(&Local, &policy).execute(&exact)).unwrap(),
+        Value::Boolean(true)
+    );
 }
