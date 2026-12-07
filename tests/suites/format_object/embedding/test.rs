@@ -123,6 +123,64 @@ fn restored_bound_function() {
     }
 }
 
+/// A restored formatter pays for both units of each supplementary digit.
+/// Exhausting fuel during a guest try block bypasses its catch handler.
+#[test]
+fn supplementary_digits_cost_fuel() {
+    let policy = Policy::permissive();
+    let script =
+        |source: &str| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(
+        r"
+        var options = {minimumFractionDigits: 100};
+        var show = [new Intl.NumberFormat('en', options).format,
+                    new Intl.NumberFormat('en-u-nu-mathbold', options).format];
+    ",
+    );
+    let ascii = script("try { show[0](1); } catch (e) { 'caught'; }");
+    let wide = script("try { show[1](1); } catch (e) { 'caught'; }");
+    let expected = format!("𝟏.{}", "𝟎".repeat(100));
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        run(realm.execute(&setup)).unwrap();
+        let mut saved = Output::new(encoding);
+        let start = realm.snapshot(&mut saved).unwrap();
+        let restore = |limit| {
+            let mut limits = Policy::permissive();
+            limits.set(Resource::Fuel, limit);
+            run(Realm::restore(&Local, &limits, &start, &mut saved.input())).unwrap()
+        };
+        let measure = |realm: &Realm<'_, Local>, program, text: &str| {
+            let Value::String(id) = run(realm.execute(program)).unwrap() else {
+                panic!("expected a localized string")
+            };
+            realm
+                .with_string(id, |units| {
+                    assert!(units.iter().copied().eq(text.encode_utf16()));
+                })
+                .unwrap();
+            realm
+                .snapshot(&mut Output::new(encoding))
+                .unwrap()
+                .budget()
+                .used(Resource::Fuel)
+        };
+        let narrow = measure(&realm, &ascii, &format!("1.{}", "0".repeat(100)));
+        let total = measure(&restore(Limit::Unlimited), &wide, &expected);
+        assert!(total >= narrow + 101);
+        assert_eq!(
+            measure(&restore(Limit::Finite(total)), &wide, &expected),
+            total
+        );
+        for cap in [narrow, total - 1] {
+            assert!(matches!(
+                run(restore(Limit::Finite(cap)).execute(&wide)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+        }
+    }
+}
+
 /// Brand and input checks raise typed guest errors, in the order the
 /// locale, option and range algorithms require.
 #[test]

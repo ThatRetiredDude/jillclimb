@@ -1,12 +1,15 @@
 //! Size and stage localized parts without publishing partial results.
+//! Sizing and copying text poll the budget and can fail structural checks.
+//! Only the surrounding heap operations need to carry a host error payload.
 #![no_std]
 
+use core::convert::Infallible;
 use core::pin::pin;
 
 use jillclimb_heap::{Batch, Heap, HeapHost};
 use jillclimb_intl_part::Part;
 use jillclimb_intl_record::{Data, PartField, Parts, Size};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
 use jillclimb_value::Value;
 
 /// Both visits must emit the same sequence. Text labels are bounded;
@@ -55,7 +58,7 @@ pub async fn stage<'a, H>(
 where
     H: HeapHost,
 {
-    let size = measure(host, budget, pattern, output)?;
+    let size = measure(host, budget, pattern, output).map_err(Fault::widen)?;
     pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
     let mut batch = heap.batch();
     let value = render(host, budget, &mut batch, pattern, output, size)?;
@@ -69,21 +72,18 @@ const fn data(part: Part<'_>) -> Data<'_> {
     }
 }
 
-fn measure<H>(
-    host: &H,
+fn measure(
+    host: &impl Host,
     budget: &mut Budget,
     pattern: &impl Pattern,
     output: Output,
-) -> Result<Size, Fault<H::Error>>
-where
-    H: HeapHost,
-{
+) -> Result<Size, Fault<Infallible>> {
     let mut size = match output {
         Output::Text => Size { slots: 1, units: 0 },
         Output::Parts => Size::array(),
     };
     pattern.visit(|kind, part, field| {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
         if matches!(output, Output::Parts) {
             return size.part(kind, data(part), field);
         }
@@ -116,9 +116,9 @@ where
     }
     let id = heap.create_string(host, budget, size.units, |_, dest, budget| {
         let mut units = dest.iter_mut();
-        pattern.visit(|_, part, _| {
+        let result = pattern.visit(|_, part, _| {
             let mut write = |code| {
-                budget.charge(host, Resource::Fuel, 1)?;
+                budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
                 *units.next().ok_or(Fault::Capacity)? = code;
                 Ok(())
             };
@@ -135,7 +135,8 @@ where
                 }
             }
             Ok(())
-        })?;
+        });
+        result.map_err(Fault::widen)?;
         if units.len() != 0 {
             return Err(Fault::InvalidState);
         }
