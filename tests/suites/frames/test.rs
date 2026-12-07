@@ -770,6 +770,46 @@ fn replace_live_frame() {
     clean(&host, &budget);
 }
 
+/// A tail can receive an external list, forward an overlapping suffix,
+/// then forward nothing. Overflow before admission leaves the source intact.
+#[test]
+fn replace_argument_sources() {
+    let host = TestHost::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::Frames, Limit::Finite(1));
+    policy.set(Resource::MemoryBytes, Limit::Finite(6 * size_of::<Value>()));
+    let mut budget = Budget::new(&policy);
+    let mut stack = Stack::new(&mut budget);
+    ready(stack.push(&host, 1, 2, NONE)).unwrap();
+    let input = [Value::Null, Value::Number(-0.0), Value::Number(f64::NAN)];
+    ready(stack.replace(&host, 2, 1, Arguments::Values(&input))).unwrap();
+    let fuel = stack.budget().used(Resource::Fuel);
+    let requests = host.requests.load(Relaxed);
+    let suffix = Arguments::Forward { skip: 1 };
+    assert!(matches!(
+        ready(stack.replace(&host, 3, usize::MAX, suffix)),
+        Err(Fault::Overflow)
+    ));
+    assert_eq!(stack.budget().used(Resource::Fuel), fuel);
+    assert_eq!(*stack.top().unwrap().context, 2);
+    ready(stack.replace(&host, 3, 2, suffix)).unwrap();
+    let view = stack.top().unwrap();
+    let [Value::Number(zero), Value::Number(nan)] = view.arguments else {
+        panic!("lost forwarded numbers")
+    };
+    assert_eq!(zero.to_bits(), (-0.0_f64).to_bits());
+    assert!(nan.is_nan());
+    assert_eq!(view.registers, [Value::Undefined; 2]);
+    ready(stack.replace(&host, 4, 4, Arguments::Forward { skip: usize::MAX })).unwrap();
+    let view = stack.top().unwrap();
+    assert!(view.arguments.is_empty());
+    assert_eq!(view.registers, [Value::Undefined; 4]);
+    assert_eq!(host.requests.load(Relaxed), requests);
+    assert_eq!(stack.pop().unwrap(), 4);
+    drop(stack);
+    clean(&host, &budget);
+}
+
 /// Refused, invalid and cancelled growth must preserve the original
 /// activation. A dropped request can be retried without reclaiming fuel.
 #[test]

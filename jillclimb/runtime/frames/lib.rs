@@ -4,6 +4,7 @@
 
 use core::convert::Infallible;
 use core::future::Future;
+use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource, Stop};
@@ -125,26 +126,19 @@ where
                     .prepare(host, self.budget, live, capacity, |n| host.registers(n))
             )
             .await?;
-        let slots = values.as_mut().unwrap_or(&mut self.values).slots_mut()?;
-        let output = slots
-            .get_mut(next.args_start..next.end)
-            .ok_or(Fault::Capacity)?;
-        let (inputs, locals) = output.split_at_mut_checked(count).ok_or(Fault::Capacity)?;
-        charge.check(host)?;
-        if let Arguments::Values(source) = args {
-            // The window length above came from this exact slice.
-            inputs.copy_from_slice(source);
-            locals.fill(Value::Undefined);
-        } else {
-            // The old registers and new argument window can overlap.
-            // Both have the checked length `count` in the same view.
-            slots.get(first..last).ok_or(Fault::Capacity)?;
-            slots.copy_within(first..last, next.args_start);
-            slots
-                .get_mut(next.start..next.end)
-                .ok_or(Fault::Capacity)?
-                .fill(Value::Undefined);
-        }
+        let source = match args {
+            Arguments::Values(source) => TailSource::Values(source),
+            Arguments::Registers { .. } | Arguments::Forward { .. } => {
+                TailSource::Slots(first..last)
+            }
+        };
+        next.stage_tail(
+            host,
+            &mut charge,
+            values.as_mut().unwrap_or(&mut self.values),
+            source,
+        )
+        .map_err(Fault::widen)?;
         if let Some(values) = values {
             charge.release(Resource::MemoryBytes, self.values.bytes)?;
             self.values = values;
@@ -540,6 +534,46 @@ impl<C> Frame<C> {
         Ok((added, refund))
     }
 
+    /// Recheck both windows in the same mutable view. Size the destination
+    /// from the actual source so each move fits, including overlapping tails.
+    fn stage_tail<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        values: &mut Storage<H::Registers>,
+        source: TailSource<'_>,
+    ) -> Result<(), Fault<Infallible>>
+    where
+        C: Copy,
+        H: FrameHost<C>,
+    {
+        let slots = values.slots_mut()?;
+        let output = slots
+            .get_mut(self.args_start..self.end)
+            .ok_or(Fault::Capacity)?;
+        let count = match &source {
+            TailSource::Values(args) => args.len(),
+            TailSource::Slots(range) => range.len(),
+        };
+        let (inputs, locals) = output.split_at_mut_checked(count).ok_or(Fault::Capacity)?;
+        budget.poll(host).map_err(Stop::fault)?;
+        match source {
+            TailSource::Values(args) => {
+                inputs.copy_from_slice(args);
+                locals.fill(Value::Undefined);
+            }
+            TailSource::Slots(range) => {
+                slots.get(range.clone()).ok_or(Fault::Capacity)?;
+                slots.copy_within(range, self.args_start);
+                slots
+                    .get_mut(self.start..self.end)
+                    .ok_or(Fault::Capacity)?
+                    .fill(Value::Undefined);
+            }
+        }
+        Ok(())
+    }
+
     fn window<E>(&self, window: Window<'_>) -> Result<(usize, usize, usize), Fault<E>> {
         match window {
             Window::New(Arguments::Values(values)) => self.inline(values.len()),
@@ -671,6 +705,11 @@ struct Staged<'a, B> {
 enum Window<'a> {
     New(Arguments<'a>),
     Resumed(usize),
+}
+
+enum TailSource<'a> {
+    Values(&'a [Value]),
+    Slots(Range<usize>),
 }
 
 enum Expansion {
