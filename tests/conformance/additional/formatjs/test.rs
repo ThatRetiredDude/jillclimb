@@ -213,7 +213,7 @@ where
 }
 
 // Equality alone would credit two empty results, two ignored sign options or
-// fallback to an unrelated locale. Keep the relation and these guards distinct.
+// fallback to a locale with different defaults. Keep these guards distinct.
 fn affixes(
     session: &Session<'_>,
     value: &str,
@@ -256,18 +256,14 @@ fn affixes(
     }
     for name in ["compact", "standard"] {
         let resolved = |script: &str| text(session, script).map_err(|e| e.with_detail(&detail));
-        let language = resolved(&format!("var opts={name}.resolvedOptions(); opts.locale"))?;
+        let resolved_locale = resolved(&format!("var opts={name}.resolvedOptions(); opts.locale"))?;
         let style = resolved("opts.style")?;
         let notation = resolved("opts.notation")?;
         let sign = resolved("opts.signDisplay")?;
         detail.push_str(&format!(
-            " {name}({language:?},{style:?},{notation:?},{sign:?})"
+            " {name}({resolved_locale:?},{style:?},{notation:?},{sign:?})"
         ));
-        if language.split('-').next() != locale.split('-').next()
-            || style != "percent"
-            || notation != name
-            || sign != mode
-        {
+        if resolved_locale != locale || style != "percent" || notation != name || sign != mode {
             return Err(Outcome::Unsupported(format!(
                 "unsupported equal affixes {detail}"
             )));
@@ -698,4 +694,31 @@ fn malformed_guest_parts() {
         Ok(())
     });
     run.result.unwrap();
+}
+
+/// The percent parts can match after only one formatter drops the requested
+/// region. Neither the standard nor the compact result may conceal fallback.
+#[test]
+fn check_region_on_both_formatters() {
+    let subject = Subject::new().unwrap();
+    for (compact, standard) in [("en", "en-US"), ("en-US", "en")] {
+        let run = subject.run(Grants::default(), |session| {
+            session.script(&format!(
+                "var compact=new Intl.NumberFormat('{compact}',{{{PERCENT}}});
+                 var standard=new Intl.NumberFormat('{standard}',{{style:'percent'}})"
+            ))?;
+            assert_eq!(
+                text(session, "compact.resolvedOptions().locale").unwrap(),
+                compact
+            );
+            assert_eq!(
+                text(session, "standard.resolvedOptions().locale").unwrap(),
+                standard
+            );
+            let result = affixes(session, "0", "auto", "en-US");
+            assert!(matches!(result, Err(Outcome::Unsupported(_))), "{result:?}");
+            Ok(())
+        });
+        run.result.unwrap();
+    }
 }

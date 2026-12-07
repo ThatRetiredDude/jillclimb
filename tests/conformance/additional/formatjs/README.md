@@ -23,7 +23,7 @@ One result in `results.tsv` corresponds to one expanded Vitest title. All 163 co
 
 The host reads the expected strings from the fixture, including nonbreaking spaces. It creates the formatters in source order and reuses each for the assertions that share it. Each independent formatter group gets a fresh realm. Percent rounding takes **strings**. An explicitly undefined grouping option stays present. The host checks the exact own enumerable keys of each selected part and compares fields in order, including range sources. The report retains each observation or the setup failure that prevented it.
 
-Each affix comparison constructs both standard and compact formatters. Each result needs a nonempty integer, NaN or infinity part according to the input, exactly one nonempty percent part and appropriate sign parts under [GetNumberFormatPattern](https://tc39.es/ecma402/#sec-getnumberformatpattern). Both formatters must report the requested language, percent style, notation and sign option. This guards against empty matches, ignored options and locale fallback. A matching pair that fails a support check earns no credit.
+Each affix comparison constructs both standard and compact formatters. Each result needs a nonempty integer, NaN or infinity part according to the input, exactly one nonempty percent part and appropriate sign parts under [GetNumberFormatPattern](https://tc39.es/ecma402/#sec-getnumberformatpattern). Both formatters must report the requested locale, percent style, notation and sign option. If either resolves `ar-SS` to `ar`, the profile records even a matching pair as unsupported because the regional defaults can differ.
 
 ## Compact rounding conflicts
 
