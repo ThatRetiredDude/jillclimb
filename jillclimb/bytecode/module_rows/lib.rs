@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::convert::Infallible;
+
 use errors::BytecodeError;
-use policy::{Budget, Fault, Host, Resource};
+use policy::{Budget, Fault, Host, Resource, Stop};
 use records::{
     Constant, ConstantId, Declaration, Encoding, Function, FunctionKind, ModuleEntry, ModuleEntryId,
 };
@@ -19,10 +21,10 @@ struct ModuleVerifier<'a, H> {
 }
 
 impl<'a, H: Host> ModuleVerifier<'a, H> {
-    fn verify(&mut self) -> Result<(), Fault<H::Error>> {
+    fn verify(&mut self) -> Result<(), Fault<Infallible>> {
         let mut group = Group::Closed;
         for index in 0..self.image.sections.module_entries {
-            self.budget.check(self.host)?;
+            self.budget.poll(self.host).map_err(Stop::fault)?;
             let entry = self.entry(index)?;
             group = self.validate(entry, group)?;
             if let Some((domain, key)) = key_of(entry)? {
@@ -52,7 +54,7 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
         Ok(())
     }
 
-    fn validate(&mut self, entry: ModuleEntry, group: Group) -> Result<Group, Fault<H::Error>> {
+    fn validate(&mut self, entry: ModuleEntry, group: Group) -> Result<Group, Fault<Infallible>> {
         match entry {
             ModuleEntry::Request { specifier } => {
                 self.text(specifier)?;
@@ -133,7 +135,7 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
         }
     }
 
-    fn entry(&self, index: u32) -> Result<ModuleEntry, Fault<H::Error>> {
+    fn entry(&self, index: u32) -> Result<ModuleEntry, Fault<Infallible>> {
         let range = self
             .image
             .module_entry(ModuleEntryId(index))
@@ -144,11 +146,13 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
             .ok_or(Fault::Bytecode(BytecodeError::Encoding))
     }
 
-    fn work(&mut self, amount: usize) -> Result<(), Fault<H::Error>> {
-        self.budget.charge(self.host, Resource::VerifyWork, amount)
+    fn work(&mut self, amount: usize) -> Result<(), Fault<Infallible>> {
+        self.budget
+            .spend(self.host, Resource::VerifyWork, amount)
+            .map_err(Stop::fault)
     }
 
-    fn text(&self, id: ConstantId) -> Result<&'a [u8], Fault<H::Error>> {
+    fn text(&self, id: ConstantId) -> Result<&'a [u8], Fault<Infallible>> {
         let slot = self
             .image
             .constant(id)
@@ -165,14 +169,14 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
 
     /// Export names are well-formed Unicode. Specifiers and attribute keys
     /// and values need only be strings.
-    fn name(&mut self, id: ConstantId) -> Result<(), Fault<H::Error>> {
+    fn name(&mut self, id: ConstantId) -> Result<(), Fault<Infallible>> {
         let text = self.text(id)?;
         let (units, []) = text.as_chunks::<2>() else {
             return Err(Fault::Bytecode(BytecodeError::Module));
         };
         self.work(units.len())?;
         for ch in char::decode_utf16(units.iter().copied().map(u16::from_le_bytes)) {
-            self.budget.check(self.host)?;
+            self.budget.poll(self.host).map_err(Stop::fault)?;
             if ch.is_err() {
                 return Err(Fault::Bytecode(BytecodeError::Module));
             }
@@ -180,7 +184,7 @@ impl<'a, H: Host> ModuleVerifier<'a, H> {
         Ok(())
     }
 
-    fn equal(&mut self, left: ConstantId, right: ConstantId) -> Result<bool, Fault<H::Error>> {
+    fn equal(&mut self, left: ConstantId, right: ConstantId) -> Result<bool, Fault<Infallible>> {
         if left == right {
             return Ok(true);
         }
@@ -219,7 +223,7 @@ pub fn verify<H>(
     budget: &mut Budget,
     image: &Image,
     bytes: &[u8],
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: Host,
 {
@@ -242,7 +246,7 @@ const fn is_var(entry: ModuleEntry) -> bool {
     )
 }
 
-const fn key_of<E>(entry: ModuleEntry) -> Result<Option<(Domain, ConstantId)>, Fault<E>> {
+const fn key_of(entry: ModuleEntry) -> Result<Option<(Domain, ConstantId)>, Fault<Infallible>> {
     Ok(match entry {
         ModuleEntry::Request { .. } | ModuleEntry::ExportStar => None,
         ModuleEntry::Attribute { key, .. } => Some((Domain::Attribute, key)),

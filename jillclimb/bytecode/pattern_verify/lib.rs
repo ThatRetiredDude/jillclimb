@@ -2,10 +2,11 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::convert::Infallible;
 use core::pin::pin;
 
 use errors::BytecodeError;
-use policy::{Budget, Fault, Host, Resource};
+use policy::{Budget, Fault, Host, Resource, Stop};
 use records::{Constant, ConstantId, Encoding, INSTRUCTION_BYTES, Instruction};
 use regexp::{Error, capacity, parse_encoded};
 use regexp_host::{PatternHost, PatternSlot};
@@ -23,14 +24,23 @@ pub async fn check<H>(
 where
     H: PatternHost,
 {
-    let units = usize::try_from(maximum).map_err(|_| Fault::Overflow)?;
-    let count = capacity(units).ok_or(Fault::Overflow)?;
-    let code = bytes.get(image.instructions()).ok_or(Fault::Capacity)?;
+    let Ok(units) = usize::try_from(maximum) else {
+        return Err(Fault::Overflow);
+    };
+    let Some(count) = capacity(units) else {
+        return Err(Fault::Overflow);
+    };
+    let Some(code) = bytes.get(image.instructions()) else {
+        return Err(Fault::Capacity);
+    };
     let (code, []) = code.as_chunks::<INSTRUCTION_BYTES>() else {
         return Err(Fault::Bytecode(BytecodeError::Encoding));
     };
-    budget.charge(host, Resource::VerifyWork, code.len())?;
-    budget.charge(host, Resource::VerifyWork, count)?;
+    for work in [code.len(), count] {
+        if let Err(stop) = budget.spend(host, Resource::VerifyWork, work) {
+            return Err(stop.fault());
+        }
+    }
     let (mut storage, mut scratch) =
         pin!(budget.storage(host, count, || host.regexp_pattern(count))).await?;
     let slots = storage.as_mut();
@@ -40,8 +50,10 @@ where
         Err(Fault::Capacity)
     };
     drop(storage);
-    scratch.check(host)?;
-    result
+    if let Err(stop) = scratch.poll(host) {
+        return Err(stop.fault());
+    }
+    result.map_err(Fault::widen)
 }
 
 fn literals<H>(
@@ -51,12 +63,12 @@ fn literals<H>(
     bytes: &[u8],
     code: &[[u8; INSTRUCTION_BYTES]],
     slots: &mut [PatternSlot],
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: Host,
 {
     for raw in code {
-        budget.check(host)?;
+        budget.poll(host).map_err(Stop::fault)?;
         let instruction =
             Instruction::decode(raw).ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
         let Instruction::RegExp { pattern, flags, .. } = instruction else {
@@ -72,7 +84,9 @@ where
             };
             // Overlapping pool ranges pay for every use.
             let units = usize::try_from(text.len).map_err(|_| Fault::Overflow)?;
-            budget.charge(host, Resource::VerifyWork, units)?;
+            budget
+                .spend(host, Resource::VerifyWork, units)
+                .map_err(Stop::fault)?;
             bytes
                 .get(
                     image
@@ -84,13 +98,13 @@ where
         let pattern = read(pattern)?;
         let flags = read(flags)?;
         let result = parse_encoded(pattern, flags, slots, || {
-            budget.charge(host, Resource::VerifyWork, 1)
+            budget.spend(host, Resource::VerifyWork, 1)
         });
         if let Err(error) = result {
             return Err(match error {
                 Error::Syntax => Fault::Bytecode(BytecodeError::Pattern),
                 Error::InvalidState => Fault::InvalidState,
-                Error::Work(fault) => fault,
+                Error::Work(stop) => stop.fault(),
                 Error::Capacity => Fault::Capacity,
                 Error::Overflow => Fault::Overflow,
                 Error::Unsupported => Fault::Unsupported,

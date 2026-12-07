@@ -2,8 +2,10 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::convert::Infallible;
+
 use errors::BytecodeError;
-use policy::{Budget, Fault, Host, Resource};
+use policy::{Budget, Fault, Host, Resource, Stop};
 use records::{BinaryOp, Encoding, Function, FunctionId, INSTRUCTION_BYTES, Instruction};
 use sections::Image;
 
@@ -186,16 +188,17 @@ pub fn verify<H>(
     image: &Image,
     bytes: &[u8],
     slots: &mut [VerificationSlot],
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
     H: Host,
 {
     walk(image, bytes, slots, |units| {
         if units == 0 {
-            budget.check(host)
+            budget.poll(host)
         } else {
-            budget.charge(host, Resource::VerifyWork, units)
+            budget.spend(host, Resource::VerifyWork, units)
         }
+        .map_err(Stop::fault)
     })
 }
 

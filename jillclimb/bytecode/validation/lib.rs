@@ -2,9 +2,11 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use core::convert::Infallible;
+
 use errors::BytecodeError;
 use module_rows::verify as verify_module;
-use policy::{Budget, Fault, Host, Resource};
+use policy::{Budget, Fault, Host, Resource, Stop};
 use records::{
     CONSTANT_BYTES, CallKind, Constant, ConstantId, Cursor, Declaration, Encoding, FUNCTION_BYTES,
     Function, FunctionId, FunctionKind, INSTRUCTION_BYTES, Instruction, MethodKind, Register,
@@ -40,7 +42,7 @@ impl Verifier<'_> {
         budget: &mut Budget,
         end: u32,
         body: Option<Function>,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: Host,
     {
@@ -53,7 +55,7 @@ impl Verifier<'_> {
             ordinary_end: 0,
         };
         for index in region.first()..end {
-            budget.check(host)?;
+            budget.poll(host).map_err(Stop::fault)?;
             let instruction = region.instruction(index).map_err(Fault::Bytecode)?;
             self.analysis.depths |= flow::needs_depth(instruction);
             if let Instruction::Template { first, count, .. } = instruction {
@@ -84,7 +86,7 @@ impl Verifier<'_> {
         budget: &mut Budget,
         first: ConstantId,
         count: u32,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
         H: Host,
     {
@@ -101,9 +103,11 @@ impl Verifier<'_> {
             .constants
             .get(start..end)
             .ok_or(Fault::Bytecode(BytecodeError::Operand))?;
-        budget.charge(host, Resource::VerifyWork, slots.len())?;
+        budget
+            .spend(host, Resource::VerifyWork, slots.len())
+            .map_err(Stop::fault)?;
         for [cooked, raw] in slots.as_chunks::<2>().0 {
-            budget.check(host)?;
+            budget.poll(host).map_err(Stop::fault)?;
             if !matches!(
                 Constant::decode(cooked),
                 Some(Constant::String(_) | Constant::Undefined)
@@ -493,14 +497,15 @@ impl RegisterUse {
 }
 
 /// Verify one borrowed image, charging variable work in addition to the
-/// fixed table traversal charged before allocating the image.
+/// fixed table traversal charged before allocating the image. The scan
+/// polls the host for cancellation but cannot produce a host error.
 pub fn verify<H>(
     image: &Image,
     host: &H,
     budget: &mut Budget,
     bytes: &[u8],
     options: CompileOptions,
-) -> Result<Analysis, Fault<H::Error>>
+) -> Result<Analysis, Fault<Infallible>>
 where
     H: Host,
 {
@@ -509,7 +514,7 @@ where
         return Err(Fault::Bytecode(BytecodeError::Encoding));
     };
     for slot in constants {
-        budget.check(host)?;
+        budget.poll(host).map_err(Stop::fault)?;
         match Constant::decode(slot).ok_or(Fault::Bytecode(BytecodeError::Encoding))? {
             Constant::String(text) => {
                 image
@@ -550,7 +555,7 @@ where
     };
     let mut preceding = None;
     for slot in functions {
-        budget.check(host)?;
+        budget.poll(host).map_err(Stop::fault)?;
         let function = Function::decode(slot).ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
         if !valid_span(function, source)
             || (function.kind.is_class() && !function.strict)
@@ -563,7 +568,9 @@ where
             return Err(Fault::Bytecode(BytecodeError::Function));
         }
         let work = usize::try_from(function.registers).map_err(|_| Fault::Overflow)?;
-        budget.charge(host, Resource::VerifyWork, work)?;
+        budget
+            .spend(host, Resource::VerifyWork, work)
+            .map_err(Stop::fault)?;
         // Reject an empty or out-of-bounds body before interpreting its
         // instructions as part of the preceding region.
         if function.entry.0 >= image.layout.instructions {
@@ -576,7 +583,7 @@ where
     if image.sections.module_entries != 0 {
         verify_module(host, budget, image, bytes)?;
     }
-    budget.check(host)?;
+    budget.poll(host).map_err(Stop::fault)?;
     Ok(verifier.analysis)
 }
 

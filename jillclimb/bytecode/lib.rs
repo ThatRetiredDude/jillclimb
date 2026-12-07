@@ -647,27 +647,42 @@ where
     H: CodeHost,
 {
     let before = budget.used(Resource::VerifyWork);
-    let bytes = image.view(bytes).ok_or(Fault::Capacity)?;
-    let analysis = verify(image, host, budget, bytes, options)?;
+    let Some(bytes) = image.view(bytes) else {
+        return Err(Fault::Capacity);
+    };
+    let analysis = match verify(image, host, budget, bytes, options) {
+        Ok(analysis) => analysis,
+        Err(error) => return Err(error.widen()),
+    };
     if analysis.depths {
-        let count = usize::try_from(image.layout.instructions).map_err(|_| Fault::Overflow)?;
-        budget.charge(host, Resource::VerifyWork, count)?;
+        let Ok(count) = usize::try_from(image.layout.instructions) else {
+            return Err(Fault::Overflow);
+        };
+        if let Err(stop) = budget.spend(host, Resource::VerifyWork, count) {
+            return Err(stop.fault());
+        }
         let (mut slots, mut scratch) = budget
             .storage(host, count, || host.verification_slots(count))
             .await?;
         let result = flow::verify(host, &mut scratch, image, bytes, slots.as_mut());
         drop(slots);
-        scratch.check(host)?;
-        result?;
+        if let Err(stop) = scratch.poll(host) {
+            return Err(stop.fault());
+        }
+        if let Err(error) = result {
+            return Err(error.widen());
+        }
     }
     if let Some(maximum) = analysis.pattern_units {
         pin!(pattern_verify::check(host, budget, image, bytes, maximum)).await?;
     }
-    let extra = budget
-        .used(Resource::VerifyWork)
-        .checked_sub(before)
-        .ok_or(Fault::Bytecode(BytecodeError::WorkMismatch))?;
-    image.work = image.work.checked_add(extra).ok_or(Fault::Overflow)?;
+    let Some(extra) = budget.used(Resource::VerifyWork).checked_sub(before) else {
+        return Err(Fault::Bytecode(BytecodeError::WorkMismatch));
+    };
+    let Some(work) = image.work.checked_add(extra) else {
+        return Err(Fault::Overflow);
+    };
+    image.work = work;
     Ok(Target(analysis.highest_handler_end))
 }
 
