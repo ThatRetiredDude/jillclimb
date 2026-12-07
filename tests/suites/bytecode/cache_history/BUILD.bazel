@@ -28,5 +28,6 @@ host_test(
         "//jillclimb/runtime/bytecode/records",
         "//tests/conformance/additional/sha256",
         "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
     ],
 )

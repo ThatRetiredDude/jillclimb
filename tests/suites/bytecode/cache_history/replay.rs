@@ -4,27 +4,31 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, TryReserveError};
 use std::convert::Infallible;
 use std::fmt::Write;
 use std::path::PathBuf;
+use std::pin::pin;
 use std::slice::Iter;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::bytecode::{
-    BYTECODE_VERSION, BytecodeError, CodeRecord, CodeStep, CodeUpgrade, Instruction, Layout,
-    Sections,
+    BYTECODE_VERSION, BytecodeError, CodeRecord, CodeStep, CodeUpgrade, ImportPhase, Instruction,
+    Layout, Sections,
 };
 use jillclimb_interpreter::{
-    CacheError, CacheHeader, CacheReader, CacheRecord, Capability, CompileOptions, ExecutionError,
-    Fault, Goal, HostBinding, Limit, Policy, Program, Realm, Resource, Value, compile,
-    export_cache, import_cache,
+    CacheError, CacheHeader, CacheReader, CacheRecord, Capability, CompileOptions, DynamicRequest,
+    ErrorKind, ExecutionError, ExtensionHost, Fault, Goal, Host, HostBinding, Limit, ModuleKey,
+    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource,
+    Runtime, Value, compile, export_cache, import_cache,
 };
 use jillclimb_records::{
     CONSTANT_BYTES, ConstantId, Declaration, Encoding, FUNCTION_BYTES, INSTRUCTION_BYTES,
     MODULE_ENTRY_BYTES,
 };
 use jillclimb_sha256::Sha256;
+use jillclimb_snapshot_examples::{Encoding as SnapshotEncoding, Output};
 
 const PROGRAMS: Corpus = Corpus {
     directory: "",
@@ -83,7 +87,7 @@ impl Case {
 
     fn execute(&self, code: &Program<Vec<u8>>, policy: &Policy) {
         let realm = Realm::new(&Local, policy);
-        let first = run(realm.execute(code));
+        let first = execute(&realm, code);
         if self.name == "import" {
             // An embedder must grant module loading independently of any cache.
             assert!(matches!(
@@ -103,17 +107,17 @@ impl Case {
         if self.name == "host" {
             let granted = Realm::new(&Local, policy);
             run(granted.install(None, "external", HostBinding::Object)).unwrap();
-            assert_eq!(run(granted.execute(code)).unwrap(), Value::Boolean(false));
-            assert_eq!(run(realm.execute(code)).unwrap(), Value::Boolean(true));
+            assert_eq!(execute(&granted, code).unwrap(), Value::Boolean(false));
+            assert_eq!(execute(&realm, code).unwrap(), Value::Boolean(true));
         }
         if matches!(self.name, "async" | "promise") {
-            assert!(run(realm.run_next_job()).unwrap());
+            assert!(next_job(&realm));
         }
-        assert!(!run(realm.run_next_job()).unwrap());
+        assert!(!next_job(&realm));
         if let Some(source) = self.follow {
             let check = run(compile(&Local, source, CompileOptions::default(), policy)).unwrap();
             assert_eq!(
-                run(realm.execute(&check)).unwrap(),
+                execute(&realm, &check).unwrap(),
                 Value::Boolean(true),
                 "{}",
                 self.name
@@ -202,6 +206,40 @@ impl Fixture {
             &mut Tape(records.iter()),
         ))
         .unwrap_or_else(|error| panic!("v{} {}: {error:?}", self.header.version, self.case.name))
+    }
+
+    /// Old import records had no selector. Only the evaluation phase
+    /// can cross the first upgrade from either of those schemas.
+    fn check_import_phases(&self) {
+        let step = match self.header.version {
+            12 => CodeStep::AssignmentTargets,
+            13 => CodeStep::ScriptScopes,
+            _ => panic!("unexpected import fixture"),
+        };
+        let expected = step.incompatible(CodeRecord::Instruction);
+        for phase in [ImportPhase::Source, ImportPhase::Deferred] {
+            let mut forged = self.records.clone();
+            let mut changed = 0;
+            for record in &mut forged {
+                if let CacheRecord::Instruction(Instruction::ImportCall { phase: tag, .. }) = record
+                {
+                    assert_eq!(*tag, ImportPhase::Evaluation);
+                    *tag = phase;
+                    changed += 1;
+                }
+            }
+            assert_eq!(changed, 1);
+            for policy in [Policy::default(), Policy::permissive()] {
+                let result = run(pin!(import_cache(
+                    &Local,
+                    self.case.source,
+                    self.case.options,
+                    &import_policy(&policy),
+                    &mut Tape(forged.iter()),
+                )));
+                assert!(matches!(result, Err(CacheError::Migration(cause)) if cause == expected));
+            }
+        }
     }
 
     /// Identify the changed records from the actual writers bracketing v7.
@@ -300,6 +338,156 @@ impl CacheReader for Tape<'_> {
     fn next_record(&mut self) -> Result<Option<CacheRecord<'_>>, Infallible> {
         Ok(self.0.next().copied())
     }
+}
+
+struct ImportHost {
+    enabled: AtomicBool,
+    called: AtomicBool,
+    reply: ModuleResolution,
+}
+
+impl ImportHost {
+    fn new(enabled: bool, reply: ModuleResolution) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            called: AtomicBool::new(false),
+            reply,
+        }
+    }
+
+    fn restore(
+        &self,
+        live: &Realm<'_, Self>,
+        policy: &Policy,
+        encoding: SnapshotEncoding,
+    ) -> Realm<'_, Self> {
+        let mut out = Output::new(encoding);
+        let saved = live.snapshot(&mut out).unwrap();
+        run(pin!(Realm::restore(self, policy, &saved, &mut out.input()))).unwrap()
+    }
+
+    fn load_module(&self, realm: &Realm<'_, Self>, registry: &[Program<Vec<u8>>]) {
+        assert!(!self.called.load(Ordering::Relaxed));
+        assert!(run(pin!(realm.run_next_module_job(registry, self))).unwrap());
+        assert!(self.called.load(Ordering::Relaxed));
+    }
+
+    fn compare_restore(
+        &self,
+        policy: &Policy,
+        encoding: SnapshotEncoding,
+        code: Program<Vec<u8>>,
+        registry: &[Program<Vec<u8>>],
+        check: &Program<Vec<u8>>,
+    ) {
+        let live = Realm::new(self, policy);
+        assert_eq!(execute(&live, &code).unwrap(), Value::Boolean(true));
+        drop(code);
+        let other = Self::new(false, self.reply);
+        let restored = other.restore(&live, policy, encoding);
+        assert!(matches!(
+            restored.pending_module(|_| panic!("missing grant")),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::ModuleLoader
+            )))
+        ));
+        other.enabled.store(true, Ordering::Relaxed);
+        let pending = run(compile(
+            &Local,
+            "rejected",
+            CompileOptions::default(),
+            policy,
+        ))
+        .unwrap();
+        for (realm, services) in [(&live, self), (&restored, &other)] {
+            services.load_module(realm, registry);
+            // The delivery settles the import. Its reaction runs next.
+            assert!(next_job(realm));
+            assert_eq!(execute(realm, &pending).unwrap(), Value::Boolean(false));
+            assert!(next_job(realm));
+            assert!(!next_job(realm));
+            assert_eq!(execute(realm, check).unwrap(), Value::Boolean(true));
+        }
+        let mut left = Output::new(encoding);
+        let mut right = Output::new(encoding);
+        let a = live.snapshot(&mut left).unwrap();
+        let b = restored.snapshot(&mut right).unwrap();
+        assert_eq!(left.bytes(), right.bytes());
+        for &resource in Resource::ALL {
+            assert_eq!(a.budget().used(resource), b.budget().used(resource));
+        }
+    }
+}
+
+impl Host for ImportHost {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    fn allow_dynamic_import(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+}
+
+impl ExtensionHost for ImportHost {}
+jillclimb_host::implement_storage!(ImportHost);
+
+impl ModuleLoader for ImportHost {
+    type Error = TryReserveError;
+    type ModuleBuffer = Vec<ModuleSlot>;
+
+    async fn module_buffer(&self, slots: usize) -> Result<Self::ModuleBuffer, Self::Error> {
+        jillclimb_host::storage(slots)
+    }
+
+    async fn resolve(
+        &self,
+        _: ModuleKey,
+        _: ModuleRequest<'_>,
+    ) -> Result<ModuleResolution, Self::Error> {
+        panic!("no static dependencies")
+    }
+
+    async fn resolve_dynamic(
+        &self,
+        request: DynamicRequest<'_>,
+    ) -> Result<ModuleResolution, Self::Error> {
+        assert!(self.allow_dynamic_import());
+        assert!(!self.called.swap(true, Ordering::Relaxed));
+        assert!(
+            request
+                .specifier()
+                .iter()
+                .copied()
+                .eq("missing".encode_utf16())
+        );
+        assert_eq!(
+            request.referrer().source(),
+            Some(Case::find(&PROGRAMS, "import").source)
+        );
+        Ok(self.reply)
+    }
+}
+
+// Construct and pin one execution future at a time. In debug builds,
+// the host otherwise reserves a separate native stack slot per call.
+fn execute<H>(
+    realm: &Realm<'_, H>,
+    code: &Program<Vec<u8>>,
+) -> Result<Value, ExecutionError<H::Error>>
+where
+    H: Runtime,
+{
+    run(pin!(realm.execute(code)))
+}
+
+fn next_job<H>(realm: &Realm<'_, H>) -> bool
+where
+    H: Runtime<Error = TryReserveError>,
+{
+    run(pin!(realm.run_next_job())).unwrap()
 }
 
 fn import_policy(policy: &Policy) -> Policy {
@@ -493,8 +681,13 @@ fn all_origins_and_edges() {
     let mut samples = Vec::new();
     let mut controls = BTreeMap::new();
     let mut names = BTreeSet::new();
-    fixtures(&PROGRAMS, |_, fixture| {
+    let mut import_writers = Vec::new();
+    fixtures(&PROGRAMS, |writer, fixture| {
         let case = fixture.case;
+        if case.name == "import" {
+            import_writers.push(writer);
+            fixture.check_import_phases();
+        }
         if names.insert(case.name) {
             let policy = Policy::default();
             let source = case.source.to_owned();
@@ -510,6 +703,7 @@ fn all_origins_and_edges() {
         }
         samples.push(fixture);
     });
+    assert_eq!(import_writers, ["12", "13", "13L"]);
     assert_eq!(names.len(), PROGRAMS.cases.lines().count());
     assert_eq!(
         controls.keys().copied().collect::<Vec<_>>(),
@@ -772,5 +966,53 @@ fn scope_recovery_cost_and_roles() {
         image
             .case
             .execute(&image.load(&image.records, &preset), &preset);
+    }
+}
+
+/// An import from v12 can link a v4 module or receive a guest rejection.
+/// Both idle encodings retain the queued request without transferring authority.
+#[test]
+fn migrated_import_requires_a_fresh_grant() {
+    let entry = first(&PROGRAMS, "import");
+    let module = first(&PROGRAMS, "module");
+    assert_eq!((entry.header.version, module.header.version), (12, 4));
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (reply, expected) in [
+            (
+                ModuleResolution::Module(ModuleKey(0)),
+                "rejected === false && globalThis.result === 9",
+            ),
+            (
+                ModuleResolution::Rejected(ErrorKind::Syntax),
+                "rejected === true && !('result' in globalThis)",
+            ),
+        ] {
+            let check = run(compile(
+                &Local,
+                expected,
+                CompileOptions::default(),
+                &policy,
+            ))
+            .unwrap();
+            for historical in [false, true] {
+                let program = |f: &Fixture| {
+                    if historical {
+                        f.load(&f.records, &import_policy(&policy))
+                    } else {
+                        run(compile(&Local, f.case.source, f.case.options, &policy)).unwrap()
+                    }
+                };
+                let registry = [program(&module)];
+                for encoding in [SnapshotEncoding::Fixed, SnapshotEncoding::Varint] {
+                    ImportHost::new(true, reply).compare_restore(
+                        &policy,
+                        encoding,
+                        program(&entry),
+                        &registry,
+                        &check,
+                    );
+                }
+            }
+        }
     }
 }
