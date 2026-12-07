@@ -61,6 +61,11 @@ impl Realm {
             .unwrap();
         heap.install_intrinsic(Intrinsic::ArrayPrototype, array)
             .unwrap();
+        let error = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::TypeErrorPrototype, error)
+            .unwrap();
         let matcher = heap.create_symbol(&host, &mut budget, None).unwrap();
         heap.install_symbol(WellKnownSymbol::Match, matcher)
             .unwrap();
@@ -154,6 +159,24 @@ impl Realm {
             panic!("{result:?}")
         };
         String::from_utf16(self.heap.string(id).unwrap()).unwrap()
+    }
+
+    fn check_type_error(&mut self, result: BuiltinStep, message: &str) {
+        let BuiltinStep::Throw(Value::Object(id)) = result else {
+            panic!("{result:?}")
+        };
+        assert_eq!(self.heap.kind(id).unwrap(), ObjectKind::Error);
+        assert_eq!(
+            self.heap.prototype(id).unwrap(),
+            Some(self.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+        );
+        let Value::String(text) = self.field(id, "message") else {
+            panic!("missing message")
+        };
+        assert_eq!(
+            self.heap.string(text).unwrap(),
+            message.encode_utf16().collect::<Vec<_>>()
+        );
     }
 }
 
@@ -331,10 +354,10 @@ fn escape_type_check() {
     let input = realm.string("a-b");
     let boxed = realm.object(ObjectKind::String(input));
     for value in [boxed, Value::Undefined, Value::Null, Value::Number(1.0)] {
-        assert_eq!(
-            realm.invoke(RegExpMethod::Escape, Value::Null, &[value]),
-            Ok(BuiltinStep::Error(ErrorKind::Type))
-        );
+        let step = realm
+            .invoke(RegExpMethod::Escape, Value::Null, &[value])
+            .unwrap();
+        realm.check_type_error(step, "RegExp.escape requires a string argument");
     }
     let result = realm
         .invoke(RegExpMethod::Escape, boxed, &[Value::String(input)])
@@ -344,6 +367,48 @@ fn escape_type_check() {
         realm.invoke(RegExpMethod::Species, boxed, &[]),
         Ok(BuiltinStep::Return(boxed))
     );
+}
+
+/// A failed diagnostic must not publish a partial error or consult a matcher.
+/// The exact fuel limit admits the entire intrinsic error.
+#[test]
+fn diagnostic_boundaries() {
+    for (method, message) in [
+        (
+            RegExpMethod::Escape,
+            "RegExp.escape requires a string argument",
+        ),
+        (
+            RegExpMethod::Search,
+            "RegExp.prototype[Symbol.search] method called on incompatible value",
+        ),
+        (
+            RegExpMethod::MatchAll,
+            "RegExp.prototype[Symbol.matchAll] method called on incompatible value",
+        ),
+    ] {
+        let mut policy = Policy::permissive();
+        let mut realm = Realm::new(&policy);
+        let start = realm.budget.used(Resource::Fuel);
+        let before = realm.heap.slot_count().unwrap();
+        let step = realm.invoke(method, Value::Null, &[]).unwrap();
+        let end = realm.budget.used(Resource::Fuel);
+        assert!(end > start);
+        realm.check_type_error(step, message);
+        for fuel in start..=end {
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut limited = Realm::new(&policy);
+            let result = limited.invoke(method, Value::Null, &[]);
+            if fuel == end {
+                assert_eq!(result.unwrap(), step);
+            } else {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+                assert_eq!(limited.heap.slot_count().unwrap(), before);
+            }
+            assert_eq!(limited.host.match_requests.load(Relaxed), 0);
+            assert_eq!(limited.host.pattern_requests.load(Relaxed), 0);
+        }
+    }
 }
 
 /// Individual accessors require internal slots, except on the original prototype.

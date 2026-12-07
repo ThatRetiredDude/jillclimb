@@ -98,6 +98,51 @@ fn method_getter_returns_foreign_exec() {
     );
 }
 
+/// A borrowed symbol method rejects primitive receivers before reading its
+/// subject. Escape rejects objects without unboxing. Each error uses the
+/// executing intrinsic even when both globals hide their constructors.
+#[test]
+fn early_argument_errors() {
+    check(
+        r#"
+        const F = create(), local = TypeError.prototype, foreign = F.TypeError.prototype;
+        const sentinel = {};
+        let reads = 0;
+        function poison() { ++reads; throw sentinel; }
+        Object.defineProperty(globalThis, 'TypeError', {get: poison});
+        Object.defineProperty(F, 'TypeError', {get: poison});
+        const subject = new Proxy(new String('private'), {get: poison});
+        function rejects(action, proto, message) {
+            try { action(); }
+            catch(e) {
+                const own = Object.getOwnPropertyDescriptor(e, 'message');
+                if (Object.getPrototypeOf(e) !== proto || !own || own.enumerable ||
+                    !own.writable || !own.configurable || own.value !== message) throw 1;
+                return;
+            }
+            throw 2;
+        }
+        for (const C of [RegExp, F.RegExp]) {
+            const proto = C === RegExp ? local : foreign;
+            const search = C.prototype[Symbol.search], all = C.prototype[Symbol.matchAll];
+            rejects(() => C.escape(subject), proto, 'RegExp.escape requires a string argument');
+            if (C.escape.call(subject, 'a') !== '\\x61') throw 3;
+            for (const receiver of [null, undefined, false, 0, '', 1n, Symbol()]) {
+                rejects(() => search.call(receiver, subject), proto,
+                        'RegExp.prototype[Symbol.search] method called on incompatible value');
+                rejects(() => all.call(receiver, subject), proto,
+                        'RegExp.prototype[Symbol.matchAll] method called on incompatible value');
+            }
+        }
+        if (reads !== 0) throw 4;
+        const generic = {lastIndex: -0, exec() { return {index: 17} }};
+        const search = F.RegExp.prototype[Symbol.search];
+        try { search.call(generic, subject); throw 5; } catch(e) { if (e !== sentinel) throw 6; }
+        reads === 1 && search.call(generic, 'x') === 17 && Object.is(generic.lastIndex, -0)
+    "#,
+    );
+}
+
 /// Flags and source accessors recognize their own prototype even when
 /// read during a foreign `toString` or flags operation.
 #[test]

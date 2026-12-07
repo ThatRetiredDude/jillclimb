@@ -13,6 +13,7 @@ use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_regexp_exec::MatchHost;
 use jillclimb_regexp_index::Modes;
 use jillclimb_regexp_steps::Op;
+use jillclimb_regexp_symbols::TextProtocol;
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -34,7 +35,7 @@ enum After {
 /// The native path needs no loop frame, even after a suspended conversion.
 #[derive(Clone, Copy, Debug)]
 struct Input {
-    method: RegExpMethod,
+    protocol: TextProtocol,
     receiver: ObjectId,
 }
 
@@ -74,7 +75,7 @@ impl Input {
             return Ok(step.map_resume(|r| Resume(After::Input(self, r))));
         };
         budget.check(host)?;
-        let Self { method, receiver } = self;
+        let Self { protocol, receiver } = self;
         // Native search on a branded object keeps the original index intact.
         // Native matchAll stages all work in a batch. Neither has issued a
         // guest call or published an effect when it reports Unsupported.
@@ -86,7 +87,11 @@ impl Input {
                 args: &args,
             };
             let outcome = pin!(jillclimb_regexp_symbols::call(
-                host, budget, heap, method, call
+                host,
+                budget,
+                heap,
+                protocol.method(),
+                call
             ))
             .await;
             match outcome {
@@ -95,15 +100,18 @@ impl Input {
             }
         }
         let subject = Subject { receiver, input };
-        if method == RegExpMethod::Search {
-            let action = Action::Get(Op::LastIndex(receiver), Then::Previous(subject));
-            pin!(drive(host, budget, heap, action)).await
-        } else {
-            let step = pin!(jillclimb_regexp_species::begin_with(
-                host, budget, heap, receiver, check
-            ))
-            .await?;
-            Ok(selected(subject, step))
+        match protocol {
+            TextProtocol::Search => {
+                let action = Action::Get(Op::LastIndex(receiver), Then::Previous(subject));
+                pin!(drive(host, budget, heap, action)).await
+            }
+            TextProtocol::MatchAll => {
+                let step = pin!(jillclimb_regexp_species::begin_with(
+                    host, budget, heap, receiver, check
+                ))
+                .await?;
+                Ok(selected(subject, step))
+            }
         }
     }
 }
@@ -274,7 +282,11 @@ where
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
     let Value::Object(receiver) = call.receiver else {
-        return Ok(CallStep::Complete(TYPE_ERROR));
+        let error = pin!(jillclimb_regexp_symbols::primitive_receiver(
+            host, budget, heap, method
+        ))
+        .await?;
+        return Ok(CallStep::Complete(error));
     };
     let action = if method == RegExpMethod::Next {
         let outcome = pin!(jillclimb_regexp_iterator::next(
@@ -293,8 +305,8 @@ where
             input: Value::String(input),
         };
         Action::Exec(subject, Then::Matched(receiver))
-    } else if matches!(method, RegExpMethod::Search | RegExpMethod::MatchAll) {
-        let input = Input { method, receiver };
+    } else if let Some(protocol) = TextProtocol::from_method(method) {
+        let input = Input { protocol, receiver };
         return pin!(input.start(host, budget, heap, call.arg(0), None, check)).await;
     } else {
         return Err(Fault::InvalidState);

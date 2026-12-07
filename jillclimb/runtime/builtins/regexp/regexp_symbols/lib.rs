@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::RegExpMethod;
 use jillclimb_policy::{Budget, Fault, Reservation, Resource};
@@ -18,6 +19,32 @@ use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const ZERO: Value = Value::Number(0.0);
+
+/// The two protocols that share the subject conversion continuation.
+#[derive(Clone, Copy, Debug)]
+pub enum TextProtocol {
+    Search,
+    MatchAll,
+}
+
+impl TextProtocol {
+    pub const fn from_method(method: RegExpMethod) -> Option<Self> {
+        if matches!(method, RegExpMethod::Search) {
+            Some(Self::Search)
+        } else if matches!(method, RegExpMethod::MatchAll) {
+            Some(Self::MatchAll)
+        } else {
+            None
+        }
+    }
+
+    pub const fn method(self) -> RegExpMethod {
+        match self {
+            Self::Search => RegExpMethod::Search,
+            Self::MatchAll => RegExpMethod::MatchAll,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Operation {
@@ -258,6 +285,29 @@ where
     pin!(operation.run(host, budget, heap, receiver, input, subject)).await
 }
 
+/// Reject before converting the subject or consulting any guest property.
+pub async fn primitive_receiver<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: RegExpMethod,
+) -> Result<BuiltinStep, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let detail = match TextProtocol::from_method(method) {
+        Some(TextProtocol::Search) => {
+            "RegExp.prototype[Symbol.search] method called on incompatible value"
+        }
+        Some(TextProtocol::MatchAll) => {
+            "RegExp.prototype[Symbol.matchAll] method called on incompatible value"
+        }
+        None => return Ok(TYPE_ERROR),
+    };
+    let error = pin!(Diagnostic::Type(detail).create(host, budget, heap)).await?;
+    Ok(BuiltinStep::Throw(Value::Object(error)))
+}
+
 pub async fn call<H>(
     host: &H,
     budget: &mut Budget,
@@ -270,7 +320,7 @@ where
 {
     budget.charge(host, Resource::Fuel, 1)?;
     let Value::Object(id) = call.receiver else {
-        return Ok(TYPE_ERROR);
+        return pin!(primitive_receiver(host, budget, heap, method)).await;
     };
     if method == RegExpMethod::Next {
         return pin!(jillclimb_regexp_iterator::next(host, budget, heap, id)).await;

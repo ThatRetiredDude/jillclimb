@@ -5,6 +5,7 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_coerce::Text;
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, Strings};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
@@ -64,7 +65,9 @@ where
     H: HeapHost,
 {
     let Value::String(id) = input else {
-        return Ok(TYPE_ERROR);
+        let detail = Diagnostic::Type("RegExp.escape requires a string argument");
+        let error = pin!(detail.create(host, budget, heap)).await?;
+        return Ok(BuiltinStep::Throw(Value::Object(error)));
     };
     pin!(create(host, budget, heap, &[Part::Escape(id)])).await
 }

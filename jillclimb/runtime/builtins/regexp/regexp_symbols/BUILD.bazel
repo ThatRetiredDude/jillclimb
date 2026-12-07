@@ -17,6 +17,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/regexp/regexp_iterator",
         "//jillclimb/runtime/builtins/regexp/regexp_result",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
