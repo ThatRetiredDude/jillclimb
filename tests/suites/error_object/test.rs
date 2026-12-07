@@ -203,31 +203,32 @@ fn diagnostic_boundaries() {
         (Diagnostic::Type(detail), Intrinsic::TypeErrorPrototype),
         (Diagnostic::Range(detail), Intrinsic::RangeErrorPrototype),
     ] {
-        let mut policy = Policy::permissive();
-        let (mut heap, mut budget, proto) = with_root(&policy, root);
-        let before = heap.slot_count().unwrap();
-        let start = budget.used(Resource::Fuel);
-        let id = ready(issue.create(&Local, &mut budget, &mut heap)).unwrap();
-        let end = budget.used(Resource::Fuel);
-        assert!(end > start);
-        assert_eq!(heap.kind(id).unwrap(), ObjectKind::Error);
-        assert_eq!(heap.prototype(id).unwrap(), Some(proto));
-        let Some(Value::String(text)) = field(&heap, &mut budget, id, "message") else {
-            panic!("missing diagnostic");
-        };
-        let units: Vec<_> = detail.encode_utf16().collect();
-        assert_eq!(heap.string(text).unwrap(), units);
-        for fuel in start..=end {
-            policy.set(Resource::Fuel, Limit::Finite(fuel));
-            let (mut heap, mut budget, _) = with_root(&policy, root);
-            let result = ready(issue.create(&Local, &mut budget, &mut heap));
-            if fuel == end {
-                assert_eq!(result.unwrap(), id);
-            } else {
-                assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
-                assert_eq!(heap.slot_count().unwrap(), before);
-                let mut inspect = Budget::new(&Policy::permissive());
-                assert!(heap.find(&Local, &mut inspect, &units).unwrap().is_none());
+        for mut policy in [Policy::default(), Policy::permissive()] {
+            let (mut heap, mut budget, proto) = with_root(&policy, root);
+            let before = heap.slot_count().unwrap();
+            let start = budget.used(Resource::Fuel);
+            let id = ready(issue.create(&Local, &mut budget, &mut heap)).unwrap();
+            let end = budget.used(Resource::Fuel);
+            assert!(end > start);
+            assert_eq!(heap.kind(id).unwrap(), ObjectKind::Error);
+            assert_eq!(heap.prototype(id).unwrap(), Some(proto));
+            let Some(Value::String(text)) = field(&heap, &mut budget, id, "message") else {
+                panic!("missing diagnostic");
+            };
+            let units: Vec<_> = detail.encode_utf16().collect();
+            assert_eq!(heap.string(text).unwrap(), units);
+            for fuel in start..=end {
+                policy.set(Resource::Fuel, Limit::Finite(fuel));
+                let (mut heap, mut budget, _) = with_root(&policy, root);
+                let result = ready(issue.create(&Local, &mut budget, &mut heap));
+                if fuel == end {
+                    assert_eq!(result.unwrap(), id);
+                } else {
+                    assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+                    assert_eq!(heap.slot_count().unwrap(), before);
+                    let mut inspect = Budget::new(&Policy::permissive());
+                    assert!(heap.find(&Local, &mut inspect, &units).unwrap().is_none());
+                }
             }
         }
     }

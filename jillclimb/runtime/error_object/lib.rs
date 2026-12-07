@@ -55,20 +55,21 @@ impl Details {
         H: HeapHost,
     {
         let plan = Plan::new(host, budget, heap, prototype, message, self, errors)?;
-        pin!(heap.reserve(host, budget, plan.slots, plan.units)).await?;
+        let (slots, units) = plan.capacity(host, budget, heap)?;
+        pin!(heap.reserve(host, budget, slots, units)).await?;
         plan.commit(host, budget, heap)
     }
 }
 
-/// Sizes and the corresponding properties stay together across reservation.
-/// The plan retains handles, never borrowed views into the heap.
+/// Keep the prepared object and message sizes with their properties.
+/// Only handles and private spellings survive a heap reservation.
 struct Plan<'a> {
     prototype: ObjectId,
     text: Option<Message<Text>>,
     fields: [Option<(&'static str, Value)>; 2],
     errors: Option<&'a [Value]>,
-    slots: usize,
-    units: usize,
+    base_slots: usize,
+    base_units: usize,
 }
 
 impl<'a> Plan<'a> {
@@ -117,12 +118,35 @@ impl<'a> Plan<'a> {
                 [Some(("error", error)), Some(("suppressed", suppressed))]
             }
         };
-        for (key, value) in fields.into_iter().flatten() {
+        Ok(Self {
+            prototype,
+            text,
+            fields,
+            errors,
+            base_slots: slots,
+            base_units: units,
+        })
+    }
+
+    /// Count the remaining properties after message conversion returns.
+    /// The two phases can reuse native stack space for typed host errors.
+    fn capacity<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+    ) -> Result<(usize, usize), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let mut slots = self.base_slots;
+        let mut units = self.base_units;
+        for (key, value) in self.fields.into_iter().flatten() {
             heap.check_value(value)?;
             slots = slots.checked_add(2).ok_or(Fault::Overflow)?;
             units = units.checked_add(key.len()).ok_or(Fault::Overflow)?;
         }
-        if let Some(errors) = errors {
+        if let Some(errors) = self.errors {
             let (items, digits) =
                 jillclimb_array_like::list_capacity(errors.len()).ok_or(Fault::Overflow)?;
             slots = slots
@@ -138,14 +162,7 @@ impl<'a> Plan<'a> {
                 heap.check_value(error)?;
             }
         }
-        Ok(Self {
-            prototype,
-            text,
-            fields,
-            errors,
-            slots,
-            units,
-        })
+        Ok((slots, units))
     }
 
     fn commit<H>(
