@@ -89,7 +89,7 @@ where
         DisposableMethod::AsyncMove => (Mode::Async, Operation::Move),
         DisposableMethod::Use => (Mode::Sync, Operation::Use),
         DisposableMethod::AsyncUse => (Mode::Async, Operation::Use),
-        // TODO(anp) Route disposeAsync through the VM with access to the job queue.
+        // The VM enters disposeAsync directly to park awaiting guest frames.
         DisposableMethod::DisposeAsync => return Err(Fault::Unsupported),
     };
     let Value::Object(receiver) = call.receiver else {

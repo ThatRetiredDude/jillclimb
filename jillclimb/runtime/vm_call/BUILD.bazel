@@ -8,11 +8,13 @@ interpreter_library(
         "//tests/suites/array_await:__pkg__",
     ],
     deps = [
+        "//jillclimb/runtime/async_step",
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/buffers",
         "//jillclimb/runtime/builtin",
         "//jillclimb/runtime/builtin_work",
         "//jillclimb/runtime/builtins/array_from_async",
+        "//jillclimb/runtime/builtins/async_dispose",
         "//jillclimb/runtime/builtins/async_iterator",
         "//jillclimb/runtime/builtins/collection_builtin",
         "//jillclimb/runtime/builtins/json_builtin",

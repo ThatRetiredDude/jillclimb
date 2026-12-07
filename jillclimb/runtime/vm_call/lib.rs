@@ -4,6 +4,7 @@
 
 use core::pin::pin;
 
+use jillclimb_async_step::AsyncStep;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_builtin::BuiltinHost;
@@ -20,7 +21,8 @@ use jillclimb_frames::{Arguments, FrameHost, Stack};
 use jillclimb_functions::{Closure, Construction, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{
-    ArrayMethod, AsyncFunctionMethod, Builtin, FunctionMethod, GeneratorMethod, Intrinsic,
+    ArrayMethod, AsyncFunctionMethod, Builtin, DisposableMethod, FunctionMethod, GeneratorMethod,
+    Intrinsic,
 };
 use jillclimb_jobs::{Callbacks, JobHost, Jobs, Resumption};
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -58,6 +60,9 @@ impl Activation {
             Self::Native(native) => {
                 if let Some(Resume::Method(Method::ArrayAsync(state))) = &native.resume {
                     return Some(state.capability().callbacks);
+                }
+                if let Some(Resume::Method(Method::DisposeAsync(state))) = &native.resume {
+                    return Some(state.callbacks());
                 }
             }
         }
@@ -134,6 +139,10 @@ impl Native {
         )
     }
 
+    pub const fn disposing(&self) -> bool {
+        matches!(self.resume, Some(Resume::Method(Method::DisposeAsync(_))))
+    }
+
     /// A parked Array factory has no parent register or new target.
     pub const fn parked_array(
         &self,
@@ -205,12 +214,19 @@ impl Native {
     /// A native builtin that returns a promise may take its destination
     /// and expose the promise only at its first successful suspension.
     pub const fn park_output<E>(&mut self) -> Result<(Option<Register>, Value), Fault<E>> {
-        if let Some(Resume::Method(Method::ArrayAsync(state))) = self.resume.as_mut() {
+        if let Some(Resume::Method(method)) = self.resume.as_mut() {
             let Some(target) = self.target.as_mut() else {
                 return Err(Fault::InvalidState);
             };
+            let output = if let Method::ArrayAsync(state) = method {
+                state.take_output()
+            } else if let Method::DisposeAsync(state) = method {
+                state.take_output()
+            } else {
+                return Err(Fault::InvalidState);
+            };
             self.tail = None;
-            return Ok((target.destination.take(), state.take_output()));
+            return Ok((target.destination.take(), output));
         }
         if self.draining().is_none() {
             return Err(Fault::InvalidState);
@@ -267,6 +283,7 @@ pub enum Method {
     Temporal(jillclimb_temporal_builtin::Resume),
     Buffer(jillclimb_view_vm::Resume),
     ArrayAsync(jillclimb_array_from_async::Resume),
+    DisposeAsync(jillclimb_async_dispose::Resume),
     Promise(jillclimb_promise_builtin::Resume),
     ProxyCall(jillclimb_proxy_call::Resume),
     AsyncIterator(jillclimb_async_iterator::Resume),
@@ -274,6 +291,13 @@ pub enum Method {
     Json(jillclimb_json_builtin::Resume),
     Numeric(jillclimb_numeric_call::Resume),
     Collection(jillclimb_collection_builtin::Resume),
+}
+
+/// Borrow larger continuations in the shared dispatch frame. Only the
+/// selected async handler needs an owned copy.
+enum Awaiting<'a> {
+    Array(Option<(&'a jillclimb_array_from_async::Resume, Result<Value, Value>)>),
+    Dispose(Option<(&'a jillclimb_async_dispose::Resume, Result<Value, Value>)>),
 }
 
 /// Call operands from a guest window, a private list or native continuation.
@@ -1123,7 +1147,10 @@ where
             return Self::resume_await(stack, target.callee);
         }
         if let ObjectKind::Builtin(Builtin::Array(ArrayMethod::FromAsync)) = kind {
-            return pin!(self.async_array(stack, None)).await;
+            return pin!(self.async_method(stack, Awaiting::Array(None))).await;
+        }
+        if let ObjectKind::Builtin(Builtin::Disposable(DisposableMethod::DisposeAsync)) = kind {
+            return pin!(self.async_method(stack, Awaiting::Dispose(None))).await;
         }
         // Proxy creation and revocation never invoke guest code.
         if matches!(kind, ObjectKind::ProxyRevoker(_)) {
@@ -1490,10 +1517,10 @@ where
         }
     }
 
-    async fn async_array(
+    async fn async_method(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        next: Option<(jillclimb_array_from_async::Resume, Result<Value, Value>)>,
+        method: Awaiting<'_>,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
         let view = stack.top()?;
@@ -1501,25 +1528,37 @@ where
             return Err(Fault::InvalidState);
         };
         let call = native.call(view.arguments)?;
-        if next.is_none() {
+        if matches!(method, Awaiting::Array(None) | Awaiting::Dispose(None)) {
             jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
         }
-        let check = constructor_check(host, self.programs);
-        let step = pin!(jillclimb_array_from_async::invoke(
-            host,
-            view.budget,
-            self.heap,
-            call,
-            check,
-            next
-        ))
-        .await?;
+        let step = match method {
+            Awaiting::Array(next) => {
+                let check = constructor_check(host, self.programs);
+                pin!(jillclimb_array_from_async::invoke(
+                    host,
+                    view.budget,
+                    self.heap,
+                    call,
+                    check,
+                    next.map(|(state, value)| (*state, value))
+                ))
+                .await?
+                .map_resume(Method::ArrayAsync)
+            }
+            Awaiting::Dispose(next) => pin!(jillclimb_async_dispose::invoke(
+                host,
+                view.budget,
+                self.heap,
+                call,
+                next.map(|(state, value)| (*state, value))
+            ))
+            .await?
+            .map_resume(Method::DisposeAsync),
+        };
         match step {
-            jillclimb_array_from_async::Step::Run(step) => advance(host, stack, &step, |next| {
-                Resume::Method(Method::ArrayAsync(next))
-            }),
-            jillclimb_array_from_async::Step::Await(value, resume) => {
-                native.resume = Some(Resume::Method(Method::ArrayAsync(resume)));
+            AsyncStep::Run(ref step) => advance(host, stack, step, Resume::Method),
+            AsyncStep::Await(value, resume) => {
+                native.resume = Some(Resume::Method(resume));
                 Ok(Flow::Async(Async::Value(value)))
             }
         }
@@ -1567,8 +1606,12 @@ where
                     result
                 )
             ),
-            Method::ArrayAsync(next) => {
-                return pin!(self.async_array(stack, Some((next, result)))).await;
+            Method::ArrayAsync(ref next) => {
+                return pin!(self.async_method(stack, Awaiting::Array(Some((next, result))))).await;
+            }
+            Method::DisposeAsync(ref next) => {
+                return pin!(self.async_method(stack, Awaiting::Dispose(Some((next, result)))))
+                    .await;
             }
             Method::Builtin(next) => {
                 let call = native.call(view.arguments)?;
