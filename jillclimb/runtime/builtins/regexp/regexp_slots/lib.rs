@@ -5,10 +5,11 @@ use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_coerce::Text;
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp::{Error, Flags, Pattern};
 use jillclimb_regexp_host::{PatternHost, PatternSlot};
@@ -82,6 +83,18 @@ impl<'a> PatternSource<'a> {
     where
         H: Host,
     {
+        Ok(self.check(host, budget, slots)?.ok())
+    }
+
+    fn check<'n, H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        slots: &'n mut [PatternSlot],
+    ) -> Result<Result<Pattern<'n>, Syntax>, Fault<H::Error>>
+    where
+        H: Host,
+    {
         budget.check(host)?;
         // The host supplied a new mutable view after reserve checked the
         // buffer. The pattern borrows this exact view for its whole lifetime.
@@ -90,13 +103,20 @@ impl<'a> PatternSource<'a> {
             return Err(Fault::Capacity);
         }
         match jillclimb_regexp::parse(self.units, self.flags, slots, || {
-            budget.charge(host, Resource::Fuel, 1)
+            budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
         }) {
-            Ok(pattern) => Ok(Some(pattern)),
-            Err(Error::Syntax) => Ok(None),
-            Err(error) => Err(fault(error)),
+            Ok(pattern) => Ok(Ok(pattern)),
+            Err(Error::Syntax) => Ok(Err(Syntax::Pattern)),
+            Err(Error::InvalidBackreference) => Ok(Err(Syntax::Backreference)),
+            Err(error) => Err(fault(error).widen()),
         }
     }
+}
+
+/// Only guest syntax failures may become a catchable exception.
+enum Syntax {
+    Pattern,
+    Backreference,
 }
 
 /// A non-configurable, non-enumerable own data property. Its value may
@@ -202,18 +222,38 @@ impl Target {
         let Some(flags) = Argument::new(flags)? else {
             return Ok(TYPE_ERROR);
         };
-        let valid = if let Some(text) = PatternSource::new(source.units(heap)?, flags.units(heap)?)
+        let syntax = if let Some(text) = PatternSource::new(source.units(heap)?, flags.units(heap)?)
         {
             let (mut storage, mut guard) = pin!(text.reserve(host, budget)).await?;
-            text.parse(host, &mut guard, storage.as_mut())?.is_some()
+            text.check(host, &mut guard, storage.as_mut())?.err()
         } else {
-            false
+            Some(Syntax::Pattern)
         };
         // Releasing the host's scratch storage can make cancellation visible.
         budget.check(host)?;
-        if !valid {
-            return Ok(SYNTAX_ERROR);
+        match syntax {
+            Some(Syntax::Pattern) => return Ok(SYNTAX_ERROR),
+            Some(Syntax::Backreference) => {
+                let issue = Diagnostic::Syntax("invalid backreference");
+                let id = pin!(issue.create(host, budget, heap)).await?;
+                return Ok(BuiltinStep::Throw(Value::Object(id)));
+            }
+            None => {}
         }
+        let (slots, units) = self.capacity(heap, &source, &flags)?;
+        pin!(heap.reserve(host, budget, slots, units)).await?;
+        self.commit(host, budget, heap, &source, &flags)
+    }
+
+    fn capacity<H>(
+        self,
+        heap: &Heap<H>,
+        source: &Argument,
+        flags: &Argument,
+    ) -> Result<(usize, usize), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         let mut slots: usize = 0;
         let mut units: usize = 0;
         if let Self::Fresh { .. } = self {
@@ -221,15 +261,31 @@ impl Target {
             slots = 3;
             units = LAST_INDEX.len();
         }
-        for value in [&source, &flags] {
-            if !matches!(value, Argument::Existing(_)) {
-                slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
-                units = units
-                    .checked_add(value.units(heap)?.len())
-                    .ok_or(Fault::Overflow)?;
+        for value in [source, flags] {
+            if let Argument::Converted(text) = value
+                && text.inline().is_none()
+            {
+                continue;
             }
+            slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+            units = units
+                .checked_add(value.units(heap)?.len())
+                .ok_or(Fault::Overflow)?;
         }
-        pin!(heap.reserve(host, budget, slots, units)).await?;
+        Ok((slots, units))
+    }
+
+    fn commit<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        source: &Argument,
+        flags: &Argument,
+    ) -> Result<BuiltinStep, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         let mut batch = heap.batch();
         let source = source.intern(host, budget, &mut batch)?;
         let flags = flags.intern(host, budget, &mut batch)?;
@@ -285,7 +341,6 @@ impl Target {
 
 /// Keep conversions private until syntax, storage and quota checks succeed.
 enum Argument {
-    Existing(StringId),
     Empty,
     Converted(Text),
 }
@@ -295,9 +350,6 @@ impl Argument {
         let Some(value) = value else {
             return Ok(Some(Self::Empty));
         };
-        if let Value::String(id) = value {
-            return Ok(Some(Self::Existing(id)));
-        }
         Ok(Text::new(value)?.map(Self::Converted))
     }
 
@@ -307,13 +359,12 @@ impl Argument {
     {
         match self {
             Self::Empty => Ok(&[]),
-            Self::Existing(id) => heap.string(*id),
             Self::Converted(text) => text.units(heap.strings()?),
         }
     }
 
     fn intern<H>(
-        self,
+        &self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
@@ -323,7 +374,6 @@ impl Argument {
     {
         match self {
             Self::Empty => heap.intern(host, budget, &[]),
-            Self::Existing(id) => Ok(id),
             Self::Converted(text) => text.intern(host, budget, heap),
         }
     }
@@ -362,7 +412,7 @@ where
 pub fn fault<E>(error: Error<Fault<E>>) -> Fault<E> {
     match error {
         Error::Work(fault) => fault,
-        Error::Syntax | Error::InvalidState => Fault::InvalidState,
+        Error::Syntax | Error::InvalidBackreference | Error::InvalidState => Fault::InvalidState,
         Error::Capacity => Fault::Capacity,
         Error::Overflow => Fault::Overflow,
         Error::Unsupported => Fault::Unsupported,

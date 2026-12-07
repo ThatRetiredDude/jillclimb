@@ -11,6 +11,5 @@ additional_suite(
         "JSTests/stress/destructuring-assignment-syntax.js",
         "JSTests/stress/destructuring-iterator-close-not-called-if-iterator-step-throws.js",
         "JSTests/stress/destructuring-pattern-deep-recursion.js",
-        "JSTests/stress/regexp-noncapturing-group-backreference-count.js",
     ],
 )

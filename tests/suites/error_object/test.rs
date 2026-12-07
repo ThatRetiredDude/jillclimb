@@ -202,6 +202,7 @@ fn diagnostic_boundaries() {
     for (issue, root) in [
         (Diagnostic::Type(detail), Intrinsic::TypeErrorPrototype),
         (Diagnostic::Range(detail), Intrinsic::RangeErrorPrototype),
+        (Diagnostic::Syntax(detail), Intrinsic::SyntaxErrorPrototype),
     ] {
         for mut policy in [Policy::default(), Policy::permissive()] {
             let (mut heap, mut budget, proto) = with_root(&policy, root);

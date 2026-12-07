@@ -561,7 +561,7 @@ impl<'p, 'n, E, F: FnMut() -> Result<(), E>> Parser<'p, 'n, F> {
             self.tick()?;
             let name = self.read_name(id)?;
             if name.last_capture == 0 {
-                return Err(Error::Syntax);
+                return Err(Error::InvalidBackreference);
             }
             names = name.previous;
         }

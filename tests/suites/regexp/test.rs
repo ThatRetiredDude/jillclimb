@@ -65,7 +65,6 @@ fn names_and_disjunctions() {
     for invalid in [
         r"/(?<x>)|((?<x>)|y)(?<\u0078>)/",
         "/(?<x>(?:(?<x>)|y))/",
-        r"/\k<missing>(?<other>)/",
         r"/(?<\u{d800}>)/",
         "/(?<1st>)/",
         "/(?<１２３>)/",
@@ -125,9 +124,6 @@ fn string_classes() {
 fn grammar_modes() {
     for pattern in [
         r"[\d-a]",
-        r"\8",
-        r"\1",
-        r"\k<x>",
         r"\u{110000}",
         r"\c1",
         r"\a",
@@ -170,6 +166,32 @@ fn grammar_modes() {
     assert!(scoped.dot_all() && !scoped.ignore_case());
     assert_eq!(p.node(a), Some(Node::Literal(97, p.flags())));
     assert!(!p.flags().dot_all() && p.flags().ignore_case());
+}
+
+/// Only a reference to a nonexistent capture gets the specific error.
+/// Legacy escapes, forward references and invalid class escapes stay distinct.
+#[test]
+fn unknown_captures() {
+    for body in [r"\8", r"\1", r"\k<x>", r"(?i:a)(b)\2", r"()\4294967296"] {
+        assert_eq!(syntax(&format!("/{body}/")), Ok(()), "{body}");
+        for flag in ['u', 'v'] {
+            assert_eq!(
+                syntax(&format!("/{body}/{flag}")),
+                Err(Error::InvalidBackreference),
+                "{body}"
+            );
+        }
+    }
+    for flag in ["", "u", "v"] {
+        assert_eq!(syntax(&format!(r"/\1\k<x>(?<x>a)/{flag}")), Ok(()));
+        assert_eq!(
+            syntax(&format!(r"/\k<missing>(?<other>)/{flag}")),
+            Err(Error::InvalidBackreference)
+        );
+    }
+    for bad in [r"/[\1]/u", r"/[\8]/v", r"/\k<1bad>/u", r"/\01/u"] {
+        assert_eq!(syntax(bad), Err(Error::Syntax), "{bad}");
+    }
 }
 
 /// A compiled constructor pattern survives the loss of its UTF-16 source,
@@ -266,6 +288,10 @@ fn context_sensitive_punctuation() {
 #[test]
 fn bytecode_operands() {
     let mut slots = [Slot::default(); 12];
+    assert!(matches!(
+        jillclimb_regexp::parse_encoded(&[b'\\', 0, b'1', 0], &[b'u', 0], &mut slots, STEP),
+        Err(Error::InvalidBackreference)
+    ));
     let bytes = [0, 0, 216, 0, 220];
     let p = jillclimb_regexp::parse_encoded(&bytes[1..], &[b'u', 0], &mut slots, STEP).unwrap();
     assert_eq!(p.node(p.root()), Some(Node::Literal(0x10000, p.flags())));

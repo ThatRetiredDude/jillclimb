@@ -195,6 +195,7 @@ fn saturated_bounds_preserve_order_and_work_errors() {
 fn local_errors_have_no_host_cause() {
     for (fault, message) in [
         (Error::<Infallible>::Syntax, "invalid regular expression"),
+        (Error::InvalidBackreference, "invalid backreference"),
         (Error::Capacity, "insufficient regular expression storage"),
         (
             Error::Overflow,

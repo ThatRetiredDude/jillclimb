@@ -147,6 +147,8 @@ fn validate_patterns() {
             ("(", "u"),
             ("[", ""),
             ("a{5,3}", "u"),
+            (r"(?i:a)\1", "u"),
+            (r"\k<missing>(?<x>a)", "v"),
             ("a", "ii"),
             ("", "uv"),
             ("x", "q"),
@@ -189,7 +191,7 @@ fn scratch_is_fallible() {
             matches!(verify(&host,&policy,"x",""),Err(SnapshotError::Fault(Fault::Host(e))) if e.kind()==ErrorKind::OutOfMemory)
         );
         *host.mode.lock().unwrap() = Request::CancelOnDrop;
-        for text in ["x", "("] {
+        for text in ["x", "(", r"\k<missing>(?<x>a)"] {
             host.cancel.store(false, Relaxed);
             assert!(matches!(
                 verify(&host, &policy, text, ""),

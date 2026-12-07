@@ -256,6 +256,7 @@ impl Aggregate {
 pub enum Diagnostic {
     Type(&'static str),
     Range(&'static str),
+    Syntax(&'static str),
 }
 
 impl Diagnostic {
@@ -273,6 +274,7 @@ impl Diagnostic {
         let (intrinsic, detail) = match self {
             Self::Type(detail) => (Intrinsic::TypeErrorPrototype, detail),
             Self::Range(detail) => (Intrinsic::RangeErrorPrototype, detail),
+            Self::Syntax(detail) => (Intrinsic::SyntaxErrorPrototype, detail),
         };
         let prototype = heap.intrinsic(intrinsic)?;
         pin!(Details::Cause(None).publish(

@@ -344,7 +344,7 @@ impl<'a> Cursor<'a> {
                 return Ok(Escape::Backref(n));
             }
             if unicode {
-                return Err(Error::Syntax);
+                return Err(Error::InvalidBackreference);
             }
         }
         if ch == b'c' {
@@ -603,6 +603,8 @@ impl Digits<'_> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error<E> {
     Syntax,
+    /// A reference has no corresponding capture in the complete pattern.
+    InvalidBackreference,
     Capacity,
     Overflow,
     Work(E),
@@ -614,6 +616,7 @@ impl<E> fmt::Display for Error<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Syntax => f.write_str("invalid regular expression"),
+            Self::InvalidBackreference => f.write_str("invalid backreference"),
             Self::Capacity => f.write_str("insufficient regular expression storage"),
             Self::Overflow => f.write_str("regular expression representation overflow"),
             Self::Work(_) => f.write_str("regular expression processing interrupted"),
@@ -628,6 +631,7 @@ impl<E: error::Error + 'static> error::Error for Error<E> {
         match self {
             Self::Work(error) => Some(error),
             Self::Syntax
+            | Self::InvalidBackreference
             | Self::Capacity
             | Self::Overflow
             | Self::Unsupported

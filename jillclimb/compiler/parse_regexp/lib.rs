@@ -53,7 +53,7 @@ where
             });
             if let Err(error) = parsed {
                 let fault = match error {
-                    Error::Syntax => {
+                    Error::Syntax | Error::InvalidBackreference => {
                         syntax = Some(offset);
                         break;
                     }

@@ -33,7 +33,9 @@ where
     }
     let result = match jillclimb_regexp::parse(source, flags, slots, || input.work(1)) {
         Ok(_) => Ok(()),
-        Err(Error::Syntax | Error::InvalidState) => Err(SnapshotError::Invalid),
+        Err(Error::Syntax | Error::InvalidBackreference | Error::InvalidState) => {
+            Err(SnapshotError::Invalid)
+        }
         Err(Error::Work(e)) => Err(e),
         Err(Error::Capacity) => Err(Fault::Capacity.into()),
         Err(Error::Overflow) => Err(Fault::Overflow.into()),

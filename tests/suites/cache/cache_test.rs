@@ -604,6 +604,9 @@ fn unreachable_patterns() {
     for (pattern, flags, valid) in [
         ("🪁", "ug", true),
         (r"\/", "", true),
+        (r"\1(x)", "u", true),
+        (r"(?i:x)\1", "u", false),
+        (r"\k<missing>(?<x>a)", "v", false),
         ("[/]", "u", true),
         ("", "", false),
         ("a/b", "", false),
