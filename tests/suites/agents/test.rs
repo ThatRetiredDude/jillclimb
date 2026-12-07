@@ -504,3 +504,65 @@ fn worker_signals_stay_local() {
         assert!(matches!(result, Err(AgentError::Rejected)), "{result:?}");
     }
 }
+
+/// Overlapping requests can register waiters at the same offset. A notification
+/// and detached failure in one must leave the other's waiter and bytes intact.
+#[test]
+fn overlapping_requests_keep_waiters_and_faults_separate() {
+    let policy = Policy::default();
+    let script =
+        |source: &str| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let begin = script(
+        r"
+        const a = $262.agent;
+        const block = new SharedArrayBuffer(8);
+        const words = new Int32Array(block);
+        function read() {
+            let message;
+            while ((message = a.getReport()) === null) a.sleep(1);
+            return message;
+        }
+        a.start(`$262.agent.receiveBroadcast(async block => {
+            const view = new Int32Array(block);
+            const pending = Atomics.waitAsync(view, 0, 0);
+            $262.agent.report(pending.async);
+            if (await pending.value !== 'ok') throw 1;
+            const mark = Atomics.add(view, 1, 1);
+            $262.agent.report(mark);
+            $262.agent.leaving();
+            if (mark === 72) Promise.resolve().then(() => { throw 2; });
+        });`);
+        a.broadcast(block);
+        read() === 'true';
+        ",
+    );
+    let fail = script("Atomics.store(words, 1, 72); Atomics.notify(words, 0);");
+    let finish = script(
+        "a.getReport() === null && Atomics.load(words, 1) === 0 &&
+         Atomics.notify(words, 0) === 1 && read() === '0' && Atomics.load(words, 1) === 1;",
+    );
+    let ready = Value::Boolean(true);
+    let timeout = Duration::from_secs(5);
+    let (failed, answer) = with_agents(&policy, AGENTS, timeout, |services, realm, _| {
+        assert_eq!(services.execute(realm, &begin).unwrap(), ready);
+        // Both workers have registered before either can receive a notification.
+        let failed = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    with_agents(&policy, AGENTS, timeout, |other, second, _| {
+                        assert_eq!(other.execute(second, &begin).unwrap(), ready);
+                        other.execute(second, &fail)
+                    })
+                })
+                .join()
+                .unwrap()
+        });
+        (failed, services.execute(realm, &finish))
+    })
+    .unwrap();
+    assert!(
+        matches!(failed, Err(AgentError::UnhandledRejection)),
+        "{failed:?}"
+    );
+    assert_eq!(answer.unwrap(), ready);
+}
