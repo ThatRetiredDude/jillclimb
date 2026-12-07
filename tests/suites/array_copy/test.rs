@@ -177,3 +177,39 @@ fn invalid_ranges_and_fuel() {
         Err(Fault::Exhausted(Resource::Fuel))
     ));
 }
+
+/// A key just outside the input range must remain uncopied. The work to
+/// prove a long gap is charged, even if no destination property is touched.
+#[test]
+fn sparse_gap_fuel_boundary() {
+    let (mut heap, mut setup, mut range) = fixture(Mode::Sparse);
+    range.count = 1_000_000;
+    put(&mut heap, &mut setup, range.source, 1_000_001, 9.0);
+    put(&mut heap, &mut setup, range.target, 10, 7.0);
+    let mut measure = Budget::new(&Policy::default());
+    assert!(
+        ready(range.begin(&Local, &mut measure, &mut heap))
+            .unwrap()
+            .is_none()
+    );
+    let fuel = measure.used(Resource::Fuel);
+    assert!(fuel > 0 && fuel < range.count);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Fuel, Limit::Finite(fuel - 1));
+        assert!(matches!(
+            ready(range.begin(&Local, &mut Budget::new(&policy), &mut heap)),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        assert!(
+            ready(range.begin(&Local, &mut Budget::new(&policy), &mut heap))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            at(&heap, &mut setup, range.target, 10),
+            Some(Value::Number(7.0))
+        );
+        assert_eq!(at(&heap, &mut setup, range.target, 1_000_002), None);
+    }
+}

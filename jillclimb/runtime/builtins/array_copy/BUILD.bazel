@@ -9,6 +9,7 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/builtins/array_read",
+        "//jillclimb/runtime/builtins/array_visit",
         "//jillclimb/runtime/builtins/array_write",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",

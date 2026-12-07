@@ -3,6 +3,7 @@
 
 use core::pin::pin;
 
+use jillclimb_array_visit::Holes;
 use jillclimb_array_write::Action;
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
@@ -69,6 +70,7 @@ impl Range {
     where
         H: HeapHost,
     {
+        let mut holes = Holes::default();
         while index < self.count {
             budget.charge(host, Resource::Fuel, 1)?;
             let (from, to) = self.indices(index).ok_or(Fault::Overflow)?;
@@ -106,12 +108,24 @@ impl Range {
             let action = match (self.mode, value) {
                 (Mode::MoveForward | Mode::MoveBackward, Some(value)) => Action::Set(value),
                 (Mode::MoveForward | Mode::MoveBackward, None) => Action::Delete,
-                (Mode::Sparse, None) => continue,
+                (Mode::Sparse, None) => {
+                    // Only a sparse copy leaves its destination untouched
+                    // for a missing key. Discard the gap at the next effect.
+                    let start = from.checked_add(1).ok_or(Fault::Overflow)?;
+                    let end = self.from.checked_add(self.count).ok_or(Fault::Overflow)?;
+                    let live = holes.skip(host, budget, heap, self.source, start..end, false)?;
+                    index = live
+                        .start
+                        .checked_sub(self.from)
+                        .ok_or(Fault::InvalidState)?;
+                    continue;
+                }
                 (Mode::Sparse | Mode::Dense | Mode::DenseReverse, Some(value)) => {
                     Action::Define(value)
                 }
                 (Mode::Dense | Mode::DenseReverse, None) => return Err(Fault::InvalidState),
             };
+            holes = Holes::default();
             if let Some(step) = pin!(jillclimb_array_write::begin(
                 host,
                 budget,

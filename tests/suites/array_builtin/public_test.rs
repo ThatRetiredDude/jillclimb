@@ -284,3 +284,70 @@ fn copied_sort_of_inherited_string() {
          Object.hasOwn(obj, 12) && !(12 in parent) && !(13 in obj)",
     );
 }
+
+/// Slice offsets apply through the last legal array index. A getter may
+/// replace a later own key with a non-enumerable inherited one.
+#[test]
+fn sparse_slice_with_live_prototype() {
+    check(
+        r#"
+        const last = 4294967294, first = last / 2;
+        const a = new Array(last + 1), parent = Object.create(Array.prototype);
+        a[last] = 8;
+        Object.defineProperty(a, first, {get() {
+            delete this[last];
+            Object.setPrototypeOf(this, parent);
+            Object.defineProperty(parent, last, {value: 9});
+            parent[12] = 1;
+            return this === a ? 7 : 0;
+        }});
+        const result = a.slice(11);
+        result.length === last - 10 && !Object.hasOwn(result, 1) &&
+            result[first - 11] === 7 && result[last - 11] === 9 &&
+            Object.hasOwn(result, last - 11) && !Object.hasOwn(a, last)
+        "#,
+    );
+}
+
+/// Concat may write into the argument it is still reading. Earlier
+/// definitions can replace a later value, and holes preserve old keys.
+#[test]
+fn sparse_concat_into_aliased_input() {
+    check(
+        r#"
+        const n = 3000000000, a = new Array(4), b = new Array(n);
+        a.constructor = {[Symbol.species]: function() { return b }};
+        b[n - 5] = 7;
+        b[n - 1] = 9;
+        a.concat(b) === b && b.length === n + 4 &&
+            b[n - 5] === 7 && b[n - 1] === 7 && b[n + 3] === 7 &&
+            !(0 in b) && !(n in b)
+        "#,
+    );
+}
+
+/// A splice result definition can install a proxy on the source chain.
+/// Subsequent holes run `HasProperty` in order and preserve a thrown marker.
+#[test]
+fn sparse_splice_observes_new_proxy() {
+    check(
+        r#"
+        const n = 1000000000, a = new Array(n + 4), marker = {}, data = {};
+        let next = n + 1, caught = false;
+        const parent = new Proxy({}, {has(t, k) {
+            if (+k !== next++) throw 1;
+            if (+k === n + 2) throw marker;
+            return false;
+        }});
+        const result = new Proxy(data, {defineProperty(t, k, d) {
+            Object.setPrototypeOf(a, parent);
+            return Reflect.defineProperty(t, k, d);
+        }});
+        a.constructor = {[Symbol.species]: function() { return result }};
+        a[n] = 7;
+        try { a.splice(3) } catch (e) { caught = e === marker }
+        caught && next === n + 3 && data[n - 3] === 7 && !("length" in data) &&
+            a[n] === 7 && a.length === n + 4
+        "#,
+    );
+}
