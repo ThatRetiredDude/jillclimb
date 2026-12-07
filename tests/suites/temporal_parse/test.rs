@@ -4,11 +4,15 @@
 #![forbid(unsafe_code)]
 
 use std::convert::Infallible;
+use std::fmt::Debug;
 
 use jillclimb_gregorian::Date;
-use jillclimb_temporal_parse::{Goal, Offset, calendar, offset, parse, time_zone};
+use jillclimb_temporal_parse::{Goal, Offset, Parsed, calendar, offset, parse, time_zone};
 
 const UNLIMITED: fn(usize) -> Result<(), Infallible> = |_| Ok(());
+
+#[derive(Debug, Eq, PartialEq)]
+struct Interrupted(usize);
 
 fn units(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
@@ -26,6 +30,38 @@ fn check(goal: Goal, accepted: &[&str], rejected: &[&str]) {
             parse(&units(text), goal, UNLIMITED).unwrap().is_none(),
             "{text:?}"
         );
+    }
+}
+
+fn interrupt_each<T>(
+    length: usize,
+    min_checks: usize,
+    expected: Option<T>,
+    read: impl Fn(&mut dyn FnMut(usize) -> Result<(), Interrupted>) -> Result<Option<T>, Interrupted>,
+) where
+    T: Debug + PartialEq,
+{
+    let attempt = |stop| {
+        let mut checks = 0;
+        let result = read(&mut |charge| {
+            assert_eq!(charge, if checks == 0 { length } else { 0 });
+            checks += 1;
+            if checks == stop {
+                return Err(Interrupted(checks));
+            }
+            Ok(())
+        });
+        (checks, result)
+    };
+
+    let (checks, result) = attempt(0);
+    assert!(checks >= min_checks);
+    assert_eq!(result.unwrap(), expected);
+    for stop in 1..=checks {
+        assert_eq!(attempt(stop), (stop, Err(Interrupted(stop))));
+        let (retried, result) = attempt(0);
+        assert_eq!(retried, checks);
+        assert_eq!(result.unwrap(), expected);
     }
 }
 
@@ -292,4 +328,47 @@ fn metering_and_invalid_units() {
         }
         input[position] = saved;
     }
+}
+
+/// An interrupted zone, annotation key or value stops all three parsers.
+/// Retry must return the explicit calendar and zone after one length charge.
+#[test]
+fn interrupted_annotation() {
+    let utc = units("UTC");
+    let gregory = units("gregory");
+    let expected = Parsed {
+        date: Date::new(2000, 1, 1).unwrap(),
+        time: None,
+        offset: Offset::Absent,
+        zone: Some(&utc),
+        calendar: Some(&gregory),
+    };
+    // At length 202, polls fall on the zone, key and value. At 192,
+    // time_zone first polls while trying the bare identifier grammar.
+    for (key_len, checks) in [(85, 7), (75, 6)] {
+        let key = "a".repeat(key_len);
+        let value = "v".repeat(87);
+        let input = units(&format!("20000101[UTC][{key}={value}][u-ca=gregory]"));
+        interrupt_each(input.len(), checks, Some(expected), |poll| {
+            parse(&input, Goal::Zoned, poll)
+        });
+        interrupt_each(input.len(), checks, Some(gregory.as_slice()), |poll| {
+            calendar(&input, poll)
+        });
+        interrupt_each(input.len(), 7, Some(utc.as_slice()), |poll| {
+            time_zone(&input, poll)
+        });
+    }
+}
+
+/// A bare calendar token propagates refusal. An unknown critical annotation
+/// invalidates even the implicit UTC zone and fails distinctly on interruption.
+#[test]
+fn interrupted_alternatives() {
+    let name = units(&"x".repeat(64));
+    interrupt_each(name.len(), 2, Some(name.as_slice()), |poll| {
+        calendar(&name, poll)
+    });
+    let invalid = units("20000101T12Z[UTC][!x=y]");
+    interrupt_each(invalid.len(), 3, None, |poll| time_zone(&invalid, poll));
 }
