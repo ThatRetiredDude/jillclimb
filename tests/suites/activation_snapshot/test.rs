@@ -245,6 +245,56 @@ fn delegation_and_private_cursors() {
     );
 }
 
+/// A suspended constructor and its enclosing method keep distinct argument
+/// lists. Capture both callees early and read the constructor prototype late.
+#[test]
+fn nested_spread_across_construction() {
+    replay(
+        "
+        let trace = '';
+        const a = {}, b = {}, outer = [a], inner = [b];
+        const receiver = {
+            get method() {
+                trace += 'G';
+                return function(x, y, z) {
+                    trace += 'M';
+                    return [this, x, y, z];
+                };
+            }
+        };
+        function Original(x, y) {
+            trace += 'C';
+            this.args = [new.target, x, y];
+        }
+        let obj = receiver, C = Original;
+        function* invoke() {
+            try {
+                return obj.method(...outer, new C(...inner, yield 1), yield 2);
+            } finally { trace += 'F' }
+        }
+        const keep = invoke(), stop = invoke();
+        keep.next().value === 1 && stop.next().value === 1 && trace === 'GG'",
+        &[
+            "obj = C = null;
+             outer[0] = b;
+             inner[0] = a;
+             const proto = {};
+             Original.prototype = proto;
+             const end = stop.return(9);
+             end.done && end.value === 9 && trace === 'GGF'",
+            "const pause = keep.next(3);
+             !pause.done && pause.value === 2 && trace === 'GGFC'",
+            "Original.prototype = null;
+             const done = keep.next(4), record = done.value;
+             done.done && trace === 'GGFCMF' &&
+             record[0] === receiver && record[1] === a && record[3] === 4 &&
+             Object.getPrototypeOf(record[2]) === proto &&
+             record[2].args[0] === Original &&
+             record[2].args[1] === b && record[2].args[2] === 3",
+        ],
+    );
+}
+
 /// A parked delegation and the guest share collection cursors. Captured
 /// next, late return and edits after a clear survive both snapshot codecs.
 #[test]
