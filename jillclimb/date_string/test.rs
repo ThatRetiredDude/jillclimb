@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::error::Error;
+
 use date::Time;
 use date_string::{Format, FormatError, MAX_UNITS, parse};
 
@@ -86,6 +88,11 @@ fn invalid_input() {
         "1970T00:00Z\0",
         "１９７０",
         "Thu Jan 00 1970 00:00:00 GMT+0000",
+        "Sat, 01 Jan 000 00:00:00 GMT",
+        "Thu, 01 Jan 01970 00:00:00 GMT",
+        "Sat, 01 Jan 0010000 00:00:00 GMT",
+        "Sat, 13 Sep 275760 00:00:01 GMT",
+        "Mon Apr 19 -271821 23:59:59 GMT+0000",
         "Fri, 01 Jan 1970 00:00:00 GMT",
         "Thu, 01 Jan 1970 00:00:00 GMT+0000",
         "Invalid Date",
@@ -145,9 +152,13 @@ fn renders_dates() {
 #[test]
 fn invalid_time() {
     let mut scratch = [0xffff; MAX_UNITS];
-    assert_eq!(
-        Format::Iso.write(None, &mut scratch),
-        Err(FormatError::InvalidTime)
+    let error = Format::Iso.write(None, &mut scratch).unwrap_err();
+    assert_eq!(error, FormatError::InvalidTime);
+    assert_eq!(error.to_string(), "invalid time value");
+    assert!(error.source().is_none());
+    assert_ne!(
+        error.to_string(),
+        FormatError::InvalidRepresentation.to_string()
     );
     assert_eq!(scratch, [0xffff; MAX_UNITS]);
     for format in [Format::Local, Format::Utc, Format::Date, Format::Time] {

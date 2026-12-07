@@ -104,6 +104,9 @@ fn identifiers() {
     let parse = |s: &str| Zone::parse(&s.encode_utf16().collect::<Vec<_>>());
     assert_eq!(parse("utc"), Some(Zone::UTC));
     assert_ne!(parse("UTC"), parse("+00"));
+    assert_eq!(parse("+00").unwrap().token(), None);
+    let token = Zone::UTC.token().unwrap();
+    assert_eq!(Zone::from_token(Zone::VERSION, token), Some(Zone::UTC));
     assert_eq!(parse("-00:00"), parse("+0000"));
     assert_eq!(parse("+23:59"), Zone::offset(1439));
     assert_eq!(parse("-0150"), Zone::offset(-110));
@@ -129,6 +132,20 @@ fn identifiers() {
         Some(Calendar::Gregory)
     );
     assert!(Calendar::parse(&[0xd800]).is_none());
+}
+
+/// An explicit nanosecond offset must be strictly less than a day in
+/// magnitude, even at signed extremes where negation could overflow.
+#[test]
+fn explicit_offset_bounds() {
+    let local = Zone::UTC.local(Instant::new(0).unwrap()).unwrap();
+    let resolve = |ns| Zone::UTC.resolve(local, Disambiguation::Reject, Offset::Use(ns));
+    for valid in [-NS_PER_DAY + 1, NS_PER_DAY - 1] {
+        assert_eq!(resolve(valid).unwrap().nanoseconds(), -i128::from(valid));
+    }
+    for invalid in [i64::MIN, -NS_PER_DAY, NS_PER_DAY, i64::MAX] {
+        assert_eq!(resolve(invalid), None);
+    }
 }
 
 /// Requested aliases are preserved. A fold accepts either matching
