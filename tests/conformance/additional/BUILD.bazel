@@ -23,6 +23,7 @@ _PROFILES = [
     "icu4x",
     "formatjs",
     "instant_addition",
+    "moment",
 ]
 
 test_suite(
