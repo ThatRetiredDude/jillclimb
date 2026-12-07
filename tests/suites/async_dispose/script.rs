@@ -2,12 +2,13 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::pin::pin;
 use std::thread;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError, Value,
-    compile,
+    CompileOptions, ExecutionError, Fault, Goal, Limit, Policy, Realm, Resource, SnapshotError,
+    Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -278,5 +279,97 @@ fn thenable_after_throw() {
             ),
             Value::Boolean(true)
         );
+    }
+}
+
+/// A live module retains the stack method selected by await using.
+/// Its body error survives both stack failures and suspension.
+#[test]
+fn module_closes_captured_stack() {
+    let source = r"
+        const x = globalThis.x = {body:{}, early:{}, late:{}, trace:'', ok:false};
+        try {
+            await using stack = new AsyncDisposableStack();
+            x.stack = stack;
+            stack.defer(() => { x.trace+='F'; throw x.early; });
+            stack.adopt(x.late, reason => { x.trace+='L'; return Promise.reject(reason); });
+            Object.defineProperty(stack, Symbol.asyncDispose, { value(){ x.trace+='?'; } });
+            await 0;
+            x.trace += 'B';
+            throw x.body;
+        } catch (e) {
+            x.ok = e instanceof SuppressedError && e.suppressed === x.body &&
+                e.error instanceof SuppressedError &&
+                e.error.error === x.early && e.error.suppressed === x.late;
+            x.trace += 'C';
+        }
+        export { x }
+    ";
+    let options = CompileOptions {
+        goal: Goal::Module,
+        ..CompileOptions::default()
+    };
+    let program = run(pin!(compile(&Local, source, options, &Policy::default()))).unwrap();
+    let next_job = |realm: &Realm<'_, Local>| run(pin!(realm.run_next_job())).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for codec in [Encoding::Fixed, Encoding::Varint] {
+            // Save before calling the captured method or after the stack
+            // settles, when the module's rejection handler is queued.
+            for prefix in [0, 2] {
+                let realm = Realm::new(&Local, &policy);
+                let Value::Object(result) = run(pin!(realm.execute(&program))).unwrap() else {
+                    panic!("expected a module promise");
+                };
+                assert_eq!(
+                    eval(&realm, "x.trace==='' && !x.stack.disposed"),
+                    Value::Boolean(true)
+                );
+                for _ in 0..prefix {
+                    assert!(next_job(&realm));
+                }
+                let mut image = Output::new(codec);
+                let checkpoint = realm.snapshot(&mut image).unwrap();
+                let restored = run(pin!(Realm::restore(
+                    &Local,
+                    &Policy::permissive(),
+                    &checkpoint,
+                    &mut image.input()
+                )))
+                .unwrap();
+                for current in [&realm, &restored] {
+                    for check in [
+                        "x.stack.disposed && x.trace==='BL'",
+                        "!x.ok && x.trace==='BLF'",
+                        "x.ok && x.trace==='BLFC'",
+                    ]
+                    .into_iter()
+                    .skip(prefix)
+                    {
+                        assert!(next_job(current));
+                        assert_eq!(eval(current, check), Value::Boolean(true), "{check}");
+                        assert_eq!(current.promise_result(result).unwrap(), None);
+                    }
+                    assert!(next_job(current));
+                    assert_eq!(
+                        current.promise_result(result).unwrap(),
+                        Some(Value::Undefined)
+                    );
+                    assert!(!next_job(current));
+                    assert!(!current.has_unhandled_rejection().unwrap());
+                }
+                let mut original = Output::new(codec);
+                let mut recovered = Output::new(codec);
+                let left = realm.snapshot(&mut original).unwrap();
+                let right = restored.snapshot(&mut recovered).unwrap();
+                assert!(
+                    original.bytes() == recovered.bytes(),
+                    "disposal snapshots differ"
+                );
+                assert_eq!(left.budget().policy(), right.budget().policy());
+                for &resource in Resource::ALL {
+                    assert_eq!(left.budget().used(resource), right.budget().used(resource));
+                }
+            }
+        }
     }
 }
