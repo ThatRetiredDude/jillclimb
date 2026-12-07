@@ -227,6 +227,9 @@ impl BufferSchema {
         };
         // Ordinals belong to the authenticated first-parent history.
         // Recognizing this section does not authorize a realm checkpoint.
+        if key.is_module_history() {
+            return Ok(Self::Immutable);
+        }
         let at = key.ordinal();
         match (key.anchor(), at) {
             (SnapshotAnchor::Original, 543..=1157) | (SnapshotAnchor::Stack, 743..=746) => {

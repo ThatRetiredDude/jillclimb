@@ -10,7 +10,7 @@ use jillclimb_buffers::{BufferId, Buffers};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, Budget, BufferSlot, Checkpoint, Fault, Limit, Policy, Resource, SnapshotError,
-    SnapshotOrigin, SnapshotWriter, Store, WriterLayout,
+    SnapshotOrigin, SnapshotReader, SnapshotWriter, Store, WriterLayout,
 };
 use jillclimb_snapshot::{
     Decoder, Encoder, LayoutError, MigrationError, MigrationIssue, Section, SnapshotAnchor,
@@ -115,6 +115,12 @@ fn buffer_generations_follow_authenticated_histories() {
             SnapshotAnchor::Integrated,
             1326,
             1463,
+            BufferSchema::Immutable,
+        ),
+        (
+            SnapshotAnchor::Integrated,
+            1605,
+            1605,
             BufferSchema::Immutable,
         ),
     ] {
@@ -288,4 +294,50 @@ fn historical_children_use_current_layout_checks() {
     assert!(tracking.valid_for(backing));
     assert!(!tracking.valid_for(Buffer::shared(16, Some(32)).unwrap()));
     input.finish().unwrap();
+}
+
+/// The first module writer retained the immutable buffer layout. The
+/// first writer of that layout must reject an alias before the flag and
+/// release storage for the local record already read.
+#[test]
+fn immutable_layout_rejects_external_aliases() {
+    let module = SnapshotOrigin::at(SnapshotAnchor::Integrated, 1605).unwrap();
+    let original = SnapshotOrigin::historical(1158).unwrap();
+    assert_eq!(BufferSchema::at(module), BufferSchema::at(original));
+    let fields = [
+        Atom::U64(2),
+        Atom::U8(3),
+        Atom::U64(1),
+        Atom::U8(0),
+        Atom::U8(255),
+        Atom::U8(4),
+        Atom::U8(1),
+        Atom::U64(0),
+    ];
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let data = SectionData::new(1158, encoding, SLOT, 2 * SLOT + 1, &fields);
+        for policy in [Policy::default(), Policy::permissive()] {
+            let mut reader = data.output.input();
+            let (mut input, mut budget) =
+                Decoder::realm(&Local, &mut reader, &data.saved, &policy).unwrap();
+            let result = run(pin!(Buffers::read_snapshot(
+                &Local,
+                &mut budget,
+                &mut input
+            )));
+            assert!(matches!(
+                result,
+                Err(SnapshotError::Migration(MigrationError::Record {
+                    section: Section::Buffers,
+                    at: 1158,
+                    issue: MigrationIssue::WriterMismatch,
+                }))
+            ));
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::Fuel), 123);
+            assert_eq!(reader.read().unwrap(), Some(Atom::U8(1)));
+            assert_eq!(reader.read().unwrap(), Some(Atom::U64(0)));
+            assert_eq!(reader.read().unwrap(), None);
+        }
+    }
 }
