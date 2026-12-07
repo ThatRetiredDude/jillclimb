@@ -51,12 +51,7 @@ impl Resume {
                     return Err(Fault::InvalidState);
                 }
                 helper.enter(host, budget, heap, false)?;
-                let row = Row {
-                    index: 0,
-                    mode,
-                    probe: false,
-                    any: false,
-                };
+                let row = Row::new(mode);
                 helper.advance(host, budget, heap, registers, Phase::Zip(row), None)?
             }
             Next::Record(phase, pending) => {
@@ -196,18 +191,18 @@ impl Helper {
                     }
                     Phase::Zip(row) => {
                         if row.index == joint.count {
-                            return Ok(if row.any { Flow::Row } else { Flow::done() });
+                            return Ok(row.finish());
                         }
                         let item = heap.joint_item(self.id, row.index)?;
                         if item.done {
-                            if row.mode != ZipMode::Longest {
+                            if !matches!(row.mode, RowMode::Longest { .. }) {
                                 return Err(Fault::InvalidState);
                             }
                             phase = row.push(registers, item.padding)?;
                             continue;
                         }
                         let record = Record::captured(item.object, item.method);
-                        if row.probe {
+                        if matches!(row.mode, RowMode::StrictEnd) {
                             record.step_result(host, budget, heap)?
                         } else {
                             record.step(host, budget, heap)?
@@ -242,10 +237,13 @@ impl Helper {
                     Phase::Open(_) => return Err(Fault::InvalidState),
                     Phase::Concat(active) => return Ok(Flow::Value(active, value)),
                     Phase::Zip(mut row) => {
-                        if row.probe {
-                            return self.close(host, budget, heap, TYPE_ERROR);
+                        match &mut row.mode {
+                            RowMode::StrictEnd => {
+                                return self.close(host, budget, heap, TYPE_ERROR);
+                            }
+                            RowMode::Longest { yielded } => *yielded = true,
+                            RowMode::Strict | RowMode::Shortest => {}
                         }
-                        row.any = true;
                         phase = row.push(registers, value)?;
                     }
                 },
@@ -257,17 +255,15 @@ impl Helper {
                     Phase::Zip(mut row) => {
                         heap.finish_joint_item(host, budget, self.id, row.index)?;
                         match row.mode {
-                            ZipMode::Shortest => return self.close(host, budget, heap, DONE),
-                            ZipMode::Strict if row.any => {
+                            RowMode::Shortest => return self.close(host, budget, heap, DONE),
+                            RowMode::Strict if row.index != 0 => {
                                 return self.close(host, budget, heap, TYPE_ERROR);
                             }
-                            ZipMode::Strict => {
-                                // A first exhausted input requests IteratorStep, not
-                                // IteratorStepValue, on the remaining inputs.
-                                row.probe = true;
+                            RowMode::Strict | RowMode::StrictEnd => {
+                                row.mode = RowMode::StrictEnd;
                                 phase = row.push(registers, Value::Undefined)?;
                             }
-                            ZipMode::Longest => {
+                            RowMode::Longest { .. } => {
                                 let item = heap.joint_item(self.id, row.index)?;
                                 phase = row.push(registers, item.padding)?;
                             }
@@ -376,12 +372,30 @@ enum Phase {
 #[derive(Clone, Copy, Debug)]
 struct Row {
     index: u32,
-    mode: ZipMode,
-    probe: bool,
-    any: bool,
+    mode: RowMode,
 }
 
 impl Row {
+    const fn new(mode: ZipMode) -> Self {
+        Self {
+            index: 0,
+            mode: match mode {
+                ZipMode::Shortest => RowMode::Shortest,
+                ZipMode::Strict => RowMode::Strict,
+                ZipMode::Longest => RowMode::Longest { yielded: false },
+            },
+        }
+    }
+
+    const fn finish(self) -> Flow {
+        let yielded = match self.mode {
+            RowMode::Shortest | RowMode::Strict => self.index != 0,
+            RowMode::Longest { yielded } => yielded,
+            RowMode::StrictEnd => false,
+        };
+        if yielded { Flow::Row } else { Flow::done() }
+    }
+
     fn push<E>(mut self, registers: &mut [Value], value: Value) -> Result<Phase, Fault<E>> {
         let slot = registers
             .get_mut(size(self.index)?)
@@ -390,6 +404,18 @@ impl Row {
         *slot = value;
         Ok(Phase::Zip(self))
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RowMode {
+    Shortest,
+    Strict,
+    /// The first input ended. Probe the others with `IteratorStep`, skipping value.
+    StrictEnd,
+    /// Padding can precede the first actual yield, even when both are undefined.
+    Longest {
+        yielded: bool,
+    },
 }
 
 enum Flow {
