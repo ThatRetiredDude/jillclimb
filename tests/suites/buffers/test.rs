@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_binary::ElementType;
+use jillclimb_binary::{ElementType, Numeric};
+use jillclimb_buffer_span::{Overlap, Span};
 use jillclimb_buffers::{BufferHost, BufferId, BufferSlot, Buffers, Prepared, SharedMemory};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
@@ -828,6 +829,139 @@ fn staged_writes() {
             host.check(&budget, SLOT + 4);
             assert_eq!(store.get(id).unwrap(), (shape, &expected[..]));
         }
+    }
+}
+
+/// A saved span cannot read or write a partial element after shrinkage.
+/// Retrying after growth uses the surviving low byte and a zeroed high byte.
+#[test]
+fn saved_spans_follow_the_current_extent() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut store = Buffers::new();
+        let shape = Buffer::new(9, Some(12)).unwrap();
+        let id = finish(store.prepare(&host, &mut budget, shape))
+            .unwrap()
+            .commit()
+            .unwrap();
+        let bytes = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        store.get_mut(id).unwrap().1.copy_from_slice(&bytes);
+        let view = TypedArray::new(ElementType::Uint16, shape, 2, None).unwrap();
+        let span = |i| Span::elements::<Refused>(id, view, shape, i, 1);
+        let head = span(0).unwrap();
+        let tail = span(2).unwrap();
+        assert!(matches!(span(3), Err(Fault::InvalidState)));
+        assert!(matches!(span(usize::MAX), Err(Fault::Overflow)));
+
+        finish(store.resize(&host, &mut budget, id, shape.resized(7).unwrap())).unwrap();
+        *host.action.lock().unwrap() = Some((Service::Bytes, Action::Reject));
+        for (dest, source) in [(head, tail), (tail, head)] {
+            assert_eq!(
+                finish(dest.copy_from(&host, &mut budget, &mut store, source, Overlap::Within)),
+                Err(Fault::InvalidState)
+            );
+            assert_eq!(store.get(id).unwrap().1, &bytes[..7]);
+            host.check(&budget, SLOT + 7);
+        }
+        *host.action.lock().unwrap() = None;
+        finish(store.resize(&host, &mut budget, id, shape)).unwrap();
+        finish(head.copy_from(&host, &mut budget, &mut store, tail, Overlap::Within)).unwrap();
+        assert_eq!(store.get(id).unwrap().1, [1, 2, 7, 0, 5, 6, 7, 0, 0]);
+        host.check(&budget, SLOT + 9);
+        store.detach(&host, &mut budget, id).unwrap();
+        assert_eq!(
+            finish(tail.copy_from(&host, &mut budget, &mut store, head, Overlap::Within)),
+            Err(Fault::InvalidState)
+        );
+        host.check(&budget, SLOT);
+    }
+}
+
+/// copyWithin requires the same backing block and element kind. Other
+/// transfers may convert while preserving element count and numeric domain.
+#[test]
+fn span_copy_rejects_incompatible_views() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut store = Buffers::new();
+        let shape = Buffer::new(8, None).unwrap();
+        let mut block = || {
+            finish(store.prepare(&host, &mut budget, shape))
+                .unwrap()
+                .commit()
+                .unwrap()
+        };
+        let a = block();
+        let b = block();
+        let bytes = [255, 2, 3, 4, 5, 6, 7, 8];
+        store.get_mut(a).unwrap().1.copy_from_slice(&bytes);
+        let single = |id, element| {
+            let view = TypedArray::new(element, shape, 0, None).unwrap();
+            Span::elements::<Refused>(id, view, shape, 0, 1).unwrap()
+        };
+        let target = single(a, ElementType::Uint16);
+        let signed = single(a, ElementType::Int8);
+        *host.action.lock().unwrap() = Some((Service::Bytes, Action::Reject));
+        for (source, overlap) in [
+            (single(b, ElementType::Uint16), Overlap::Within),
+            (signed, Overlap::Within),
+            (single(a, ElementType::BigInt64), Overlap::Clone),
+            (Span::bytes::<Refused>(a, 0, 2).unwrap(), Overlap::Forward),
+        ] {
+            assert_eq!(
+                finish(target.copy_from(&host, &mut budget, &mut store, source, overlap)),
+                Err(Fault::InvalidState)
+            );
+            assert_eq!(store.get(a).unwrap().1, bytes);
+            assert_eq!(store.get(b).unwrap().1, [0; 8]);
+            host.check(&budget, 2 * SLOT + 16);
+        }
+        *host.action.lock().unwrap() = None;
+        finish(target.copy_from(&host, &mut budget, &mut store, signed, Overlap::Clone)).unwrap();
+        assert_eq!(store.get(a).unwrap().1, [255, 255, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(store.get(b).unwrap().1, [0; 8]);
+        host.check(&budget, 2 * SLOT + 16);
+    }
+}
+
+/// Writing just beyond an isolated subview must discard earlier staged
+/// edits, even when the rejected index is inside the backing buffer.
+#[test]
+fn span_edit_is_limited_to_its_subview() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut store = Buffers::new();
+        let shape = Buffer::new(4, None).unwrap();
+        let id = finish(store.prepare(&host, &mut budget, shape))
+            .unwrap()
+            .commit()
+            .unwrap();
+        store.get_mut(id).unwrap().1.copy_from_slice(&[1, 2, 3, 4]);
+        let span = Span::bytes::<Refused>(id, 1, 2).unwrap();
+        for (last, fault) in [(2, Fault::InvalidState), (usize::MAX, Fault::Overflow)] {
+            let result = finish(span.edit(&host, &mut budget, &mut store, |writes, meter| {
+                host.check(meter, SLOT + 8);
+                writes.set(meter, 0, Numeric::Number(42.0))?;
+                writes.set(meter, last, Numeric::Number(43.0))
+            }));
+            assert_eq!(result, Err(fault));
+            assert_eq!(store.get(id).unwrap().1, [1, 2, 3, 4]);
+            host.check(&budget, SLOT + 4);
+        }
+        finish(
+            span.replace(&host, &mut budget, &mut store, |old, bytes, _| {
+                assert_eq!(bytes, [2, 3]);
+                bytes.reverse();
+                assert_eq!(old.get(id)?.1, [1, 2, 3, 4]);
+                Ok(())
+            }),
+        )
+        .unwrap();
+        assert_eq!(store.get(id).unwrap().1, [1, 3, 2, 4]);
+        host.check(&budget, SLOT + 4);
     }
 }
 
