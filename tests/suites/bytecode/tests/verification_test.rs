@@ -169,6 +169,17 @@ const fn layout(registers: u32, constants: u32, instructions: u32) -> Layout {
     }
 }
 
+/// Only a bytecode error with its original typed cause counts as a rejection.
+#[track_caller]
+fn rejection(result: Result<Program<Buffer>, Fault<io::Error>>) -> Option<BytecodeError> {
+    let fault = result.err()?;
+    let Fault::Bytecode(cause) = fault else {
+        panic!("unexpected verification failure: {fault:?}");
+    };
+    assert_eq!(fault.source().unwrap().downcast_ref(), Some(&cause));
+    Some(cause)
+}
+
 /// Every operand is checked, even for unreachable instructions and the largest index.
 #[test]
 fn operand_bounds() {
@@ -242,10 +253,10 @@ fn incomplete_programs() {
         op: UnaryOp::Void,
         src: Register(0),
     };
-    for (layout, instruction) in [
-        (layout(1, 1, 1), RETURN),
-        (layout(1, 0, 2), RETURN),
-        (TINY, fallthrough),
+    for (layout, instruction, expected) in [
+        (layout(1, 1, 1), RETURN, BytecodeError::Incomplete),
+        (layout(1, 0, 2), RETURN, BytecodeError::Incomplete),
+        (TINY, fallthrough, BytecodeError::ControlFlow),
         (
             TINY,
             Instruction::Branch {
@@ -253,12 +264,16 @@ fn incomplete_programs() {
                 when: Condition::Falsy,
                 target: Target(0),
             },
+            BytecodeError::ControlFlow,
         ),
     ] {
         let mut budget = Budget::new(&Policy::permissive());
         let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
         code.emit(instruction).unwrap();
-        assert!(ready(code.finish(&host, &mut guard)).is_err());
+        assert_eq!(
+            rejection(ready(code.finish(&host, &mut guard))),
+            Some(expected)
+        );
         drop(guard);
         host.assert_released(&budget);
     }
@@ -394,18 +409,35 @@ fn cancelled_after_patch() {
     }
 }
 
-/// Impossible and over-budget layouts must fail before requesting backing storage.
+/// Malformed layouts and quota exhaustion must fail before requesting
+/// storage or charging work. Only exhaustion stops the budget.
 #[test]
 fn layout_preflight() {
     let host = Storage::default();
-    for layout in [
-        layout(0, 0, 1),
-        layout(1, 0, 0),
-        layout(1, u32::MAX, 1),
-        layout(1, 0, u32::MAX),
-    ] {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        for layout in [layout(0, 0, 1), layout(1, 0, 0)] {
+            assert!(matches!(
+                ready(host.builder(&mut budget, layout)),
+                Err(Fault::Bytecode(BytecodeError::Layout))
+            ));
+            budget.check(&host).unwrap();
+            assert_eq!(budget.used(Resource::BytecodeBytes), 0);
+            assert_eq!(budget.used(Resource::VerifyWork), 0);
+            host.assert_released(&budget);
+        }
+    }
+    for layout in [layout(1, u32::MAX, 1), layout(1, 0, u32::MAX)] {
         let mut budget = Budget::new(&Policy::default());
-        assert!(ready(host.builder(&mut budget, layout)).is_err());
+        for request in [layout, TINY] {
+            assert!(matches!(
+                ready(host.builder(&mut budget, request)),
+                Err(Fault::Exhausted(Resource::BytecodeBytes))
+            ));
+            assert_eq!(budget.used(Resource::BytecodeBytes), 0);
+            assert_eq!(budget.used(Resource::VerifyWork), 0);
+            host.assert_released(&budget);
+        }
     }
     assert_eq!(host.requests.load(Relaxed), 0);
 }
@@ -561,11 +593,17 @@ fn private_body(
     for &op in script.iter().chain(body) {
         code.emit(op).unwrap();
     }
-    ready(code.finish(&host, &mut memory))
+    let result = ready(code.finish(&host, &mut memory));
+    drop(memory);
+    if result.is_err() {
+        host.assert_released(&budget);
+    }
+    result
 }
 
 /// Function kinds, argument prologues and strictness cannot carry into
-/// the adjacent body. Valid pairs have identical structural charges.
+/// the adjacent body. The first invalid body determines the error.
+/// Valid pairs have identical structural charges.
 #[test]
 fn adjacent_region_roles() {
     use jillclimb_bytecode::FunctionKind as K;
@@ -576,35 +614,37 @@ fn adjacent_region_roles() {
     let ctor = Instruction::SuperConstructor { dst };
     let generator = Instruction::GeneratorStart;
     let fields = Instruction::RunField { index: 0 };
+    let operand = Some(BytecodeError::Operand);
+    let flow = Some(BytecodeError::ControlFlow);
     let cases = [
-        (K::Normal, false, arguments, true),
-        (K::Normal, true, arguments, false),
-        (K::Arrow, false, arguments, false),
+        (K::Normal, false, arguments, None),
+        (K::Normal, true, arguments, operand),
+        (K::Arrow, false, arguments, operand),
         (
             K::Normal,
             false,
             Instruction::EnterBody {
                 parameter_expressions: false,
             },
-            true,
+            None,
         ),
-        (K::Async, true, ready_async, true),
-        (K::Normal, true, ready_async, false),
-        (K::Method, true, base, true),
-        (K::Method, true, ctor, false),
-        (K::Arrow, true, ctor, true),
-        (K::Initializer, true, base, true),
-        (K::Normal, true, base, false),
-        (K::Generator, false, generator, true),
-        (K::Generator, true, RETURN, false),
-        (K::Normal, true, generator, false),
-        (K::Class, true, fields, true),
-        (K::DerivedClass, true, fields, false),
+        (K::Async, true, ready_async, None),
+        (K::Normal, true, ready_async, operand),
+        (K::Method, true, base, None),
+        (K::Method, true, ctor, operand),
+        (K::Arrow, true, ctor, None),
+        (K::Initializer, true, base, None),
+        (K::Normal, true, base, operand),
+        (K::Generator, false, generator, None),
+        (K::Generator, true, RETURN, flow),
+        (K::Normal, true, generator, flow),
+        (K::Class, true, fields, None),
+        (K::DerivedClass, true, fields, flow),
         (
             K::DerivedClass,
             true,
             Instruction::DerivedStart { fields: 0 },
-            true,
+            None,
         ),
     ];
     let sections = Sections {
@@ -625,9 +665,7 @@ fn adjacent_region_roles() {
             ))
             .unwrap();
             code.emit(RETURN).unwrap();
-            let mut valid = true;
-            for (at, (kind, strict, op, allowed)) in [(1, a), (3, b)] {
-                valid &= allowed;
+            for (at, (kind, strict, op, _)) in [(1, a), (3, b)] {
                 code.function(Function {
                     entry: Target(at),
                     strict,
@@ -638,22 +676,16 @@ fn adjacent_region_roles() {
                 code.emit(RETURN).unwrap();
             }
             let result = ready(code.finish(&host, &mut memory));
-            if valid {
+            if let Some(error) = a.3.or(b.3) {
+                assert_eq!(rejection(result), Some(error), "{a:?} then {b:?}");
+            } else {
                 let program = result.unwrap();
                 // Five registers, five instructions and two function headers.
                 assert_eq!(program.verify_work(), 12);
                 assert_eq!(memory.used(Resource::VerifyWork), 12);
-            } else {
-                assert!(
-                    matches!(
-                        result,
-                        Err(Fault::Bytecode(
-                            BytecodeError::Operand | BytecodeError::ControlFlow
-                        ))
-                    ),
-                    "{a:?} then {b:?}"
-                );
             }
+            drop(memory);
+            host.assert_released(&budget);
         }
     }
 }
@@ -672,7 +704,10 @@ fn static_initializers() {
         let program = private_program(&[op, RETURN], kind, &[RETURN]).unwrap();
         assert_eq!(program.instruction(Target(0)), Some(op));
         for bad in [make(2, 0, 0), make(1, 2, 0), make(1, 0, 1)] {
-            assert!(private_program(&[bad, RETURN], kind, &[RETURN]).is_err());
+            assert_eq!(
+                rejection(private_program(&[bad, RETURN], kind, &[RETURN])),
+                Some(BytecodeError::Operand)
+            );
         }
         let header = private_header(kind);
         for bad in [
@@ -697,7 +732,17 @@ fn static_initializers() {
                 ..header
             },
         ] {
-            assert!(private_body(&[op, RETURN], bad, &[RETURN]).is_err());
+            // Without the use site, only malformed initializer headers fail.
+            let malformed =
+                (bad.kind == FunctionKind::Initializer).then_some(BytecodeError::Function);
+            assert_eq!(
+                rejection(private_body(&[RETURN], bad, &[RETURN])),
+                malformed
+            );
+            assert_eq!(
+                rejection(private_body(&[op, RETURN], bad, &[RETURN])),
+                Some(malformed.unwrap_or(BytecodeError::Operand))
+            );
         }
     }
 }
@@ -759,7 +804,10 @@ fn private_methods() {
             make(0, 3, 0),
             make(0, 0, 1),
         ] {
-            assert!(private_body(&[op, RETURN], header, &[RETURN]).is_err());
+            assert_eq!(
+                rejection(private_body(&[op, RETURN], header, &[RETURN])),
+                Some(BytecodeError::Operand)
+            );
         }
         for bad in [
             Function {
@@ -773,25 +821,38 @@ fn private_methods() {
             private_header(FunctionKind::Class),
             private_header(FunctionKind::Initializer),
         ] {
-            assert!(private_body(&script, bad, &[RETURN]).is_err());
+            assert_eq!(
+                rejection(private_body(&script, bad, &[RETURN])),
+                Some(BytecodeError::Operand)
+            );
         }
         for length in [1, 2] {
             let expected =
                 role == MethodKind::ClassMethod || (role == MethodKind::ClassSetter && length == 1);
             let metadata = Function { length, ..header };
-            assert_eq!(private_body(&script, metadata, &[RETURN]).is_ok(), expected);
+            assert_eq!(
+                rejection(private_body(&script, metadata, &[RETURN])),
+                (!expected).then_some(BytecodeError::Operand)
+            );
         }
-        let method = role == MethodKind::ClassMethod;
+        let invalid_accessor = (role != MethodKind::ClassMethod).then_some(BytecodeError::Operand);
         assert_eq!(
-            private_program(&script, FunctionKind::AsyncMethod, &[RETURN]).is_ok(),
-            method
+            rejection(private_program(
+                &script,
+                FunctionKind::AsyncMethod,
+                &[RETURN]
+            )),
+            invalid_accessor
         );
         for k in [
             FunctionKind::GeneratorMethod,
             FunctionKind::AsyncGeneratorMethod,
         ] {
             let body = [Instruction::GeneratorStart, RETURN];
-            assert_eq!(private_program(&script, k, &body).is_ok(), method);
+            assert_eq!(
+                rejection(private_program(&script, k, &body)),
+                invalid_accessor
+            );
         }
     }
 }
@@ -804,10 +865,14 @@ fn classes_cannot_alias_a_list() {
 
     let list = Instruction::StartList { list: Cursor(0) };
     let function = FunctionId(0);
-    let check = |op, valid| {
+    let check = |op, valid: bool| {
         for script in [[list, op, RETURN], [op, list, RETURN]] {
             let built = private_program(&script, FunctionKind::Method, &[RETURN]);
-            assert_eq!(built.is_ok(), valid, "{script:?}");
+            assert_eq!(
+                rejection(built),
+                (!valid).then_some(BytecodeError::Operand),
+                "{script:?}"
+            );
         }
     };
     for i in [0, 1, 2, u32::MAX] {
@@ -876,14 +941,23 @@ fn private_declarations_and_initialization() {
             value: Register(1),
         })
     ));
-    assert!(private_program(&[add, RETURN], kind, &[RETURN]).is_err());
-    assert!(private_program(&[declare, RETURN], kind, &[RETURN]).is_err());
+    assert_eq!(
+        rejection(private_program(&[add, RETURN], kind, &[RETURN])),
+        Some(BytecodeError::Operand)
+    );
+    assert_eq!(
+        rejection(private_program(&[declare, RETURN], kind, &[RETURN])),
+        Some(BytecodeError::ControlFlow)
+    );
     for other in [
         FunctionKind::Normal,
         FunctionKind::Class,
         FunctionKind::Method,
     ] {
-        assert!(private_program(&script, other, &[add, RETURN]).is_err());
+        assert_eq!(
+            rejection(private_program(&script, other, &[add, RETURN])),
+            Some(BytecodeError::Operand)
+        );
     }
     for parameter_expressions in [false, true] {
         let body = [
@@ -893,7 +967,10 @@ fn private_declarations_and_initialization() {
             declare,
             RETURN,
         ];
-        assert!(private_program(&[RETURN], FunctionKind::Normal, &body).is_err());
+        assert_eq!(
+            rejection(private_program(&[RETURN], FunctionKind::Normal, &body)),
+            Some(BytecodeError::ControlFlow)
+        );
     }
 }
 
@@ -910,8 +987,8 @@ fn private_operands() {
         };
         let script = [Instruction::EnterScope, declare, RETURN];
         assert_eq!(
-            private_program(&script, kind, &[RETURN]).is_ok(),
-            index == 0
+            rejection(private_program(&script, kind, &[RETURN])),
+            (index != 0).then_some(BytecodeError::Operand)
         );
         for (object, dst) in [(0, 1), (2, 1), (0, 2)] {
             let object = Register(object);
@@ -934,11 +1011,15 @@ fn private_operands() {
             assert_ne!(ops[2], ops[3]);
             for op in ops {
                 let program = private_program(&[RETURN], kind, &[RETURN, op, RETURN]);
-                assert_eq!(program.is_ok(), index == 0 && object.0 < 2 && dst.0 < 2);
-                if let Ok(program) = program {
-                    assert_eq!(program.instruction(Target(2)), Some(op));
+                if index == 0 && object.0 < 2 && dst.0 < 2 {
+                    assert_eq!(program.unwrap().instruction(Target(2)), Some(op));
                     let list = Instruction::StartList { list: Cursor(0) };
-                    assert!(private_program(&[RETURN], kind, &[op, list, RETURN]).is_err());
+                    assert_eq!(
+                        rejection(private_program(&[RETURN], kind, &[op, list, RETURN])),
+                        Some(BytecodeError::Operand)
+                    );
+                } else {
+                    assert_eq!(rejection(program), Some(BytecodeError::Operand));
                 }
             }
         }
@@ -971,7 +1052,10 @@ fn private_declaration_edges() {
                 Instruction::LeaveScope,
                 RETURN,
             ];
-            assert_eq!(private_program(&script, kind, &[RETURN]).is_ok(), dest == 1);
+            assert_eq!(
+                rejection(private_program(&script, kind, &[RETURN])),
+                (dest != 1).then_some(BytecodeError::ControlFlow)
+            );
         }
     }
     for dest in [2, 3] {
@@ -987,7 +1071,10 @@ fn private_declaration_edges() {
             Instruction::LeaveScope,
             RETURN,
         ];
-        assert_eq!(private_program(&script, kind, &[RETURN]).is_ok(), dest == 2);
+        assert_eq!(
+            rejection(private_program(&script, kind, &[RETURN])),
+            (dest != 2).then_some(BytecodeError::ControlFlow)
+        );
     }
     let script = [
         Instruction::EnterWith {
@@ -996,7 +1083,10 @@ fn private_declaration_edges() {
         declare,
         RETURN,
     ];
-    assert!(private_program(&script, kind, &[RETURN]).is_err());
+    assert_eq!(
+        rejection(private_program(&script, kind, &[RETURN])),
+        Some(BytecodeError::ControlFlow)
+    );
 }
 
 /// A visible prefix never authorizes emission, verification or reuse
