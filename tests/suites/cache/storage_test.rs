@@ -26,6 +26,7 @@ const SOURCE: &str = "{ let x = '🪁'; /abc/; /(🪁)+/du; x; }";
 struct Storage {
     action: Mutex<Option<(Request, Action)>>,
     cancelled: AtomicBool,
+    shift_code: Arc<AtomicBool>,
     live: Arc<AtomicUsize>,
     calls: AtomicUsize,
     pattern_slots: AtomicUsize,
@@ -44,10 +45,15 @@ impl Storage {
             Some((_, Action::Long)) => count + 1,
             None | Some((_, Action::Pending)) => count,
         };
-        let slots = jillclimb_host::storage(count).map_err(|_| Injected::Host(kind))?;
+        let code = kind == Request::Code;
+        let slots =
+            jillclimb_host::storage(count + usize::from(code)).map_err(|_| Injected::Host(kind))?;
         self.live.fetch_add(1, Ordering::Relaxed);
         let buffer = Buffer {
             slots,
+            count,
+            shift: code.then(|| Arc::clone(&self.shift_code)),
+            written: false,
             live: Arc::clone(&self.live),
         };
         // A partially fulfilled request must release its allocation even
@@ -107,18 +113,28 @@ impl CodeHost for Storage {
 
 struct Buffer<T> {
     slots: Vec<T>,
+    count: usize,
+    shift: Option<Arc<AtomicBool>>,
+    written: bool,
     live: Arc<AtomicUsize>,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
     fn as_ref(&self) -> &[T] {
-        &self.slots
+        if self.written
+            && let Some(shift) = &self.shift
+            && shift.load(Ordering::Relaxed)
+        {
+            return &self.slots[1..];
+        }
+        &self.slots[..self.count]
     }
 }
 
 impl<T> AsMut<[T]> for Buffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
-        &mut self.slots
+        self.written = true;
+        &mut self.slots[..self.count]
     }
 }
 
@@ -336,6 +352,68 @@ fn suspension() {
                 }
             }
         }
+    }
+}
+
+/// A same-length change of backing bytes during either verifier must fail
+/// before the importer transfers ownership or the live memory charge.
+#[test]
+fn shifted_view_after_verification() {
+    let original = program();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for kind in [Request::Verifier, Request::Pattern] {
+            let host = Storage::default();
+            *host.action.lock().unwrap() = Some((kind, Action::Pending));
+            let mut budget = Budget::new(&policy);
+            {
+                let mut reader = export_cache(&original);
+                let mut pending = pin!(import_with_budget(
+                    &host,
+                    &mut budget,
+                    SOURCE,
+                    original.options(),
+                    &mut reader
+                ));
+                let mut ctx = Context::from_waker(Waker::noop());
+                assert!(pending.as_mut().poll(&mut ctx).is_pending());
+                assert_eq!(host.live.load(Ordering::Relaxed), 2);
+                host.shift_code.store(true, Ordering::Relaxed);
+                *host.action.lock().unwrap() = None;
+                assert!(matches!(
+                    pending.poll(&mut ctx),
+                    Poll::Ready(Err(CacheError::Fault(Fault::Capacity)))
+                ));
+            }
+            host.check_cleanup(&budget);
+            host.shift_code.store(false, Ordering::Relaxed);
+            retry(&host, &mut budget, &original);
+        }
+    }
+}
+
+/// Retained code must expose exactly the bytes copied into its reservation.
+/// Refusal releases live memory without refunding fuel or changing the source.
+#[test]
+fn shifted_retained_view() {
+    let original = program();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        host.shift_code.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            run(original.duplicate(&host, &mut budget)),
+            Err(Fault::Capacity)
+        ));
+        host.check_cleanup(&budget);
+        assert_eq!(budget.used(Resource::Fuel), original.byte_len());
+        host.shift_code.store(false, Ordering::Relaxed);
+        let (copy, guard) = run(original.duplicate(&host, &mut budget)).unwrap();
+        assert_eq!(copy.source(), Some(SOURCE));
+        assert_eq!(copy.verify_work(), original.verify_work());
+        drop(copy);
+        drop(guard);
+        host.check_cleanup(&budget);
+        assert_eq!(budget.used(Resource::Fuel), 2 * original.byte_len());
     }
 }
 

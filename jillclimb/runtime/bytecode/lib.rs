@@ -210,7 +210,14 @@ impl<B: AsRef<[u8]>> Program<B> {
             .storage(host, bytes, || host.bytecode_buffer(bytes))
             .await?;
         let original = self.bytes().ok_or(Fault::Capacity)?;
-        copy_bytes(host, &mut guard, buffer.as_mut(), original)?;
+        let payload = buffer.as_mut();
+        copy_bytes(host, &mut guard, payload, original)?;
+        confirm_view(
+            host,
+            &mut guard,
+            core::ptr::from_ref(payload),
+            buffer.as_ref(),
+        )?;
         let program = Program {
             buffer,
             image: self.image,
@@ -553,7 +560,7 @@ impl<H: CodeHost> Builder<H> {
 
     /// Verify the entire final image, including unreachable instructions.
     pub async fn finish(
-        self,
+        mut self,
         host: &H,
         budget: &mut Budget,
     ) -> Result<Program<H::BytecodeBuffer>, Fault<H::Error>> {
@@ -569,8 +576,21 @@ impl<H: CodeHost> Builder<H> {
             return Err(Fault::Bytecode(BytecodeError::Incomplete));
         }
         let mut image = self.image;
-        let highest_handler_end =
-            verify_image(host, budget, &mut image, self.buffer.as_ref(), self.options).await?;
+        let payload = self.buffer.as_mut();
+        let highest_handler_end = pin!(verify_image(
+            host,
+            budget,
+            &mut image,
+            payload,
+            self.options
+        ))
+        .await?;
+        confirm_view(
+            host,
+            budget,
+            core::ptr::from_ref(payload),
+            self.buffer.as_ref(),
+        )?;
         Ok(Program {
             image,
             buffer: self.buffer,
@@ -750,6 +770,24 @@ where
         {
             return Err(Fault::Exhausted(resource));
         }
+    }
+    Ok(())
+}
+
+/// Compare both address and length before transferring verified bytes.
+/// The pointer is used only for identity within this unmoved buffer.
+fn confirm_view<H>(
+    host: &H,
+    budget: &mut Budget,
+    checked: *const [u8],
+    readable: &[u8],
+) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+{
+    budget.check(host)?;
+    if !core::ptr::eq(checked, readable) {
+        return Err(Fault::Capacity);
     }
     Ok(())
 }
