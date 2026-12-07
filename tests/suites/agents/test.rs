@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{CompileOptions, ExecutionError, Policy, Value, compile};
-use jillclimb_services::{AgentError, AgentGrant, with_agents};
+use jillclimb_services::{AgentError, AgentGrant, Signal, with_agents};
 
 const AGENTS: AgentGrant = AgentGrant::Concurrent { can_block: true };
 
@@ -467,4 +467,40 @@ fn detached_after_report() {
         ",
     );
     assert!(matches!(result, Err(AgentError::UnhandledRejection)));
+}
+
+/// A worker's successful completion signal cannot complete the parent.
+/// Leaving before a failed signal or duplicate cannot hide either error.
+#[test]
+fn worker_signals_stay_local() {
+    let policy = Policy::default();
+    let source = r"
+        $262.agent.start(
+            `print('Test262:AsyncTestComplete'); $262.agent.report(7); $262.agent.leaving();`
+        );
+        let msg;
+        while ((msg = $262.agent.getReport()) === null) $262.agent.sleep(1);
+        msg === '7';
+    ";
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let signal = with_agents(&policy, AGENTS, Duration::from_secs(5), |host, realm, _| {
+        assert_eq!(host.execute(realm, &program).unwrap(), Value::Boolean(true));
+        host.drain(realm).unwrap();
+        host.signal()
+    })
+    .unwrap();
+    assert!(matches!(signal, Signal::Pending));
+
+    for final_signal in ["Test262:AsyncTestComplete", "Test262:AsyncTestFailure:late"] {
+        let source = format!(
+            "$262.agent.start(`
+                 print('Test262:AsyncTestComplete');
+                 $262.agent.leaving();
+                 Promise.resolve().then(() => print('{final_signal}'));
+             `);
+             print('Test262:AsyncTestComplete');"
+        );
+        let result = test(&source);
+        assert!(matches!(result, Err(AgentError::Rejected)), "{result:?}");
+    }
 }
