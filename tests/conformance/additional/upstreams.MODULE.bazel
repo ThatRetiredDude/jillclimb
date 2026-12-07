@@ -1,3 +1,4 @@
 # Pinned supplemental data, kept separate from the original six suites.
 include("//tests/conformance/additional/mjsunit:pins.MODULE.bazel")
 include("//tests/conformance/additional/chakra:pins.MODULE.bazel")
+include("//tests/conformance/additional/boa:pins.MODULE.bazel")

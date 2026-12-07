@@ -5,6 +5,7 @@ upstream_files_test(name = "upstream_files_test")
 _PROFILES = [
     "mjsunit",
     "chakra",
+    "boa",
 ]
 
 test_suite(

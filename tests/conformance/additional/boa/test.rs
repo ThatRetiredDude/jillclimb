@@ -1,0 +1,525 @@
+//! Boa's `Map` and `RegExp` language actions. One case is one ordered sequence of
+//! separate Script evaluations in a fresh context, as in `core/engine/src/lib.rs`.
+//! The pinned Rust files are input data only. Discard no JavaScript assertions.
+//! Native diagnostic text is Boa-specific and is still required for credit.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::fmt::Write;
+use std::fs;
+
+use observations::{Outcome, Result, Sha256};
+use subject::{Error, ErrorKind, Grants, Observed, Session, Subject};
+
+// Independently expanded language actions, in upstream order.
+const ACTION_DIGEST: &str = "2f6f3fabbc3182fa6e409b4d726d6091fc67ad68fbf0b9a5c599284bffe532a5";
+
+#[derive(Debug)]
+struct Action {
+    ordinal: usize,
+    source: String,
+    expected: Expected,
+}
+
+impl Action {
+    // A missing intrinsic can also raise TypeError. Require a successful
+    // operation on a compatible input before crediting a negative assertion.
+    fn prerequisite(&self) -> Option<&'static str> {
+        if self.source.contains("getOrInsertComputed") {
+            Some("Map.prototype.getOrInsertComputed.call(new Map(), 'x', () => 1) === 1")
+        } else if self.source == "let map = Map()" {
+            Some("new Map().size === 0")
+        } else if self.source.starts_with("RegExp.escape(") {
+            Some(r"RegExp.escape('a') === '\\x61'")
+        } else if self.source.starts_with("search.value.call(") {
+            Some("search.value.call(/x/, 'ax') === 1")
+        } else {
+            None
+        }
+    }
+
+    fn evaluate(
+        &self,
+        session: &Session<'_>,
+        trace: &mut String,
+    ) -> std::result::Result<Step, Error> {
+        let observed = session.script(&self.source);
+        write!(trace, " #{}={observed:?}", self.ordinal).unwrap();
+        let matched = match (&self.expected, observed) {
+            (_, Ok(value)) => self.expected.matches(&value),
+            (Expected::Native(ErrorKind::Syntax, _), Err(Error::Syntax(_))) => {
+                // The public compile error carries an offset but no native
+                // diagnostic. A phase/kind match cannot satisfy this action.
+                return Ok(Step::Diagnostic(Outcome::Unsupported(format!(
+                    "no diagnostic for {:?}",
+                    self.expected
+                ))));
+            }
+            (
+                Expected::Native(ErrorKind::Type, text),
+                Err(Error::Throw(Some(ErrorKind::Type), Observed::Object(error))),
+            ) => {
+                let Some(probe) = self.prerequisite() else {
+                    return Ok(Step::Stop(Outcome::Infrastructure(
+                        "unknown native-error prerequisite".into(),
+                    )));
+                };
+                let support = session.script(probe);
+                write!(trace, " prerequisite={support:?}").unwrap();
+                match support {
+                    Ok(Observed::Boolean(true)) => {}
+                    Ok(_) | Err(Error::Throw(..)) => {
+                        return Ok(Step::Stop(Outcome::Unsupported(
+                            "native-error prerequisite failed".into(),
+                        )));
+                    }
+                    Err(e) => return Err(e),
+                }
+                // Use the original branded throw. Do not wrap or reevaluate
+                // the tested script, or accept an ordinary object's name.
+                let Observed::Object(getter) = session.script("(e => e.message)")? else {
+                    return Ok(Step::Stop(Outcome::Unsupported(
+                        "missing diagnostic reader".into(),
+                    )));
+                };
+                let diagnostic = session.call_object(&getter, &error)?;
+                write!(trace, " message={diagnostic:?}").unwrap();
+                if !matches!(diagnostic, Observed::String(units) if units.iter().copied().eq(text.encode_utf16()))
+                {
+                    return Ok(Step::Diagnostic(Outcome::Mismatch(format!(
+                        "expected {:?}",
+                        self.expected
+                    ))));
+                }
+                true
+            }
+            (_, Err(error)) => return Err(error),
+        };
+        if matched {
+            Ok(Step::Matched)
+        } else {
+            Ok(Step::Stop(Outcome::Mismatch(format!(
+                "expected {:?}",
+                self.expected
+            ))))
+        }
+    }
+}
+
+enum Step {
+    Matched,
+    Diagnostic(Outcome),
+    Stop(Outcome),
+}
+
+#[derive(Debug)]
+enum Expected {
+    Run,
+    True,
+    Undefined,
+    Null,
+    Number(i32),
+    Text(String),
+    Native(ErrorKind, String),
+}
+
+impl Expected {
+    // JsValue::PartialEq uses SameValueZero (core/engine/src/value/hash.rs).
+    fn matches(&self, value: &Observed) -> bool {
+        match (self, value) {
+            (Self::Run, _)
+            | (Self::True, Observed::Boolean(true))
+            | (Self::Undefined, Observed::Undefined)
+            | (Self::Null, Observed::Null) => true,
+            (Self::Number(n), Observed::Number(v)) => f64::from(*n) == *v,
+            (Self::Text(s), Observed::String(v)) => s.encode_utf16().eq(v.iter().copied()),
+            _ => false,
+        }
+    }
+}
+
+/// Reads only the action and literal forms present at the pin.
+struct Reader<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Reader<'a> {
+    fn new(rest: &'a str) -> Self {
+        Self { rest }
+    }
+
+    fn token(&mut self, prefix: &str) -> bool {
+        self.rest = self.rest.trim_start();
+        while self.rest.starts_with("//") {
+            self.rest = self
+                .rest
+                .split_once('\n')
+                .map_or("", |(_, s)| s.trim_start());
+        }
+        let Some(rest) = self.rest.strip_prefix(prefix) else {
+            return false;
+        };
+        self.rest = rest;
+        true
+    }
+
+    fn require(&mut self, token: &str) -> Result<()> {
+        if !self.token(token) {
+            return Err(format!("expected {token:?}, got {:.60}", self.rest).into());
+        }
+        Ok(())
+    }
+
+    fn through(&mut self, end: &str) -> Result<&'a str> {
+        let (head, tail) = self.rest.split_once(end).ok_or("missing delimiter")?;
+        self.rest = tail;
+        Ok(head)
+    }
+
+    fn literal(&mut self) -> Result<String> {
+        if self.token("r#\"") {
+            return Ok(self.through("\"#")?.to_owned());
+        }
+        if self.token("r\"") {
+            return Ok(self.through("\"")?.to_owned());
+        }
+        self.require("\"")?;
+        let mut value = String::new();
+        let mut chars = self.rest.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    self.rest = chars.as_str();
+                    return Ok(value);
+                }
+                '\\' => match chars.next() {
+                    Some(escaped @ ('\\' | '"')) => value.push(escaped),
+                    _ => return Err("unknown Rust escape".into()),
+                },
+                _ => value.push(c),
+            }
+        }
+        Err("unterminated Rust string".into())
+    }
+
+    fn script(&mut self, regex: Option<&str>) -> Result<String> {
+        if self.token("regex") {
+            return Ok(regex.ok_or("unbound regex")?.to_owned());
+        }
+        if !self.token("indoc!") {
+            return self.literal();
+        }
+        self.require("{")?;
+        let raw = self.literal()?;
+        self.require("}")?;
+        // Each indoc at this pin starts on a new line, uses spaces for
+        // indentation, and ends with a newline before the closing delimiter.
+        let lines = raw.strip_prefix('\n').ok_or("unexpected indoc opening")?;
+        let (body, tail) = lines.rsplit_once('\n').ok_or("missing indoc line")?;
+        if !tail.trim_matches(' ').is_empty() || body.contains('\t') {
+            return Err("unknown indoc indentation".into());
+        }
+        let indent = body
+            .lines()
+            .map(|s| s.len() - s.trim_start_matches(' ').len())
+            .min()
+            .ok_or("empty indoc")?;
+        let mut code = String::new();
+        for line in body.lines() {
+            code.push_str(line.get(indent..).ok_or("invalid indentation")?);
+            code.push('\n');
+        }
+        Ok(code)
+    }
+
+    fn expected_value(&mut self) -> Result<Expected> {
+        if self.token("JsValue::undefined()") {
+            return Ok(Expected::Undefined);
+        }
+        if self.token("JsValue::null()") {
+            return Ok(Expected::Null);
+        }
+        if self.token("js_str!(") || self.token("js_string!(") {
+            let value = self.literal()?;
+            self.require(")")?;
+            return Ok(Expected::Text(value));
+        }
+        let end = self.rest.find([',', ')']).ok_or("missing number")?;
+        let (number, tail) = self.rest.split_at(end);
+        self.rest = tail;
+        Ok(Expected::Number(number.trim().parse()?))
+    }
+
+    fn native_error(&mut self, message: Option<&str>) -> Result<Expected> {
+        self.require(",")?;
+        let kind = if self.token("JsNativeErrorKind::Type") {
+            ErrorKind::Type
+        } else {
+            self.require("JsNativeErrorKind::Syntax")?;
+            ErrorKind::Syntax
+        };
+        self.require(",")?;
+        let text = if self.token("ERROR") {
+            message.ok_or("unbound ERROR")?.to_owned()
+        } else {
+            self.literal()?
+        };
+        Ok(Expected::Native(kind, text))
+    }
+
+    fn binding(&mut self, header: &str) -> Result<Option<String>> {
+        if !self.token(header) {
+            return Ok(None);
+        }
+        let value = self.literal()?;
+        self.require(";")?;
+        Ok(Some(value))
+    }
+
+    fn sequence(&mut self, id: &str, harness: &str) -> Result<Vec<Action>> {
+        let regex = self.binding("let regex =")?;
+        let message = self.binding("const ERROR: &str =")?;
+        self.require("run_test_actions([")?;
+        let mut ordinal = 0;
+        let mut actions = Vec::new();
+        while !self.token("]") {
+            ordinal += 1;
+            self.require("TestAction::")?;
+            let kind = self.through("(")?;
+            // Only this Rust implementation-type check is excluded from
+            // species. Retain the other 13 actions at their original ordinals.
+            if kind == "assert_with_op" && id == "boa/regexp/species" && ordinal == 12 {
+                self.require("\"accessor\", |v, _| {")?;
+                self.require("v.as_object()")?;
+                self.require(".is_some_and(|o| o.is::<NativeFunctionObject>())")?;
+                self.require("}),")?;
+                continue;
+            }
+            let source = if kind == "run_harness" {
+                harness.to_owned()
+            } else {
+                self.script(regex.as_deref())?
+            };
+            let expected = match kind {
+                "run_harness" | "run" => Expected::Run,
+                "assert" => Expected::True,
+                "assert_eq" => {
+                    self.require(",")?;
+                    self.expected_value()?
+                }
+                "assert_native_error" => self.native_error(message.as_deref())?,
+                _ => return Err(format!("unhandled Boa action {kind}").into()),
+            };
+            self.token(",");
+            self.require(")")?;
+            actions.push(Action {
+                ordinal,
+                source,
+                expected,
+            });
+            if !self.token(",") {
+                self.require("]")?;
+                break;
+            }
+        }
+        self.require(");")?;
+        self.require("}")?;
+        if actions.is_empty() {
+            return Err("empty sequence".into());
+        }
+        Ok(actions)
+    }
+
+    fn cases(&mut self, family: &str, harness: &str) -> Result<Vec<(String, Vec<Action>)>> {
+        while self.token("use ") {
+            self.through(";")?;
+        }
+        let mut cases = Vec::new();
+        while self.token("#[test]") {
+            self.require("fn ")?;
+            let name = self.through("() {")?;
+            let id = format!("boa/{family}/{name}");
+            if id == "boa/map/recursive_display" {
+                // Both assertions check Boa's Rust pretty printer for cyclic
+                // values. No language-level expectation in this sequence.
+                self.through("\n}")?;
+                continue;
+            }
+            let actions = self.sequence(&id, harness)?;
+            cases.push((id, actions));
+        }
+        if !self.rest.is_empty() {
+            return Err("unconsumed Boa fixtures".into());
+        }
+        Ok(cases)
+    }
+}
+
+fn sequence(subject: &Subject, actions: &[Action]) -> Outcome {
+    let mut trace = String::new();
+    let run = subject.run(Grants::default(), |session| {
+        // Continue after a diagnostic-only failure to observe the remaining
+        // scripts. The expected exception occurred. No later action can
+        // restore credit, and a subsequent host failure still invalidates.
+        let mut diagnostic = None;
+        for action in actions {
+            if diagnostic.is_some() {
+                trace.push_str(" post-failure");
+            }
+            match action.evaluate(session, &mut trace)? {
+                Step::Matched => {}
+                Step::Diagnostic(failure) => {
+                    write!(trace, " diagnostic={failure:?}").unwrap();
+                    diagnostic.get_or_insert(failure);
+                }
+                Step::Stop(failure) => return Ok(failure),
+            }
+        }
+        Ok(diagnostic.unwrap_or_else(|| Outcome::Pass("complete".into())))
+    });
+    run.result.unwrap_or_else(Outcome::from).with_detail(&trace)
+}
+
+// One LF-terminated TSV row per action. Script and payload are lowercase
+// UTF-8 hex so delimiters, escape sequences and whitespace stay unambiguous.
+fn digest(cases: &[(String, Vec<Action>)]) -> Result<String> {
+    let mut hash = Sha256::new();
+    for (id, actions) in cases {
+        for action in actions {
+            let (token, payload) = match &action.expected {
+                Expected::Run => ("run", String::new()),
+                Expected::True => ("assert", String::new()),
+                Expected::Undefined => ("undefined", String::new()),
+                Expected::Null => ("null", String::new()),
+                Expected::Number(n) => ("number", n.to_string()),
+                Expected::Text(s) => ("string", s.clone()),
+                Expected::Native(ErrorKind::Type, s) => ("Type", s.clone()),
+                Expected::Native(ErrorKind::Syntax, s) => ("Syntax", s.clone()),
+                Expected::Native(_, _) => return Err("unhandled native error kind".into()),
+            };
+            let mut line = format!("{id}\t{}\t", action.ordinal);
+            for byte in action.source.bytes() {
+                write!(line, "{byte:02x}")?;
+            }
+            write!(line, "\t{token}\t")?;
+            for byte in payload.bytes() {
+                write!(line, "{byte:02x}")?;
+            }
+            line.push('\n');
+            hash.update(line.as_bytes());
+        }
+    }
+    Ok(hash.finish())
+}
+
+fn inventory() -> Result<Vec<(String, Vec<Action>)>> {
+    let root = observations::upstream()?.join("core/engine/src");
+    let engine = fs::read_to_string(root.join("lib.rs"))?;
+    let mut reader = Reader::new(&engine);
+    reader.through("Inner::RunHarness => {")?;
+    reader.through("r#\"")?;
+    let harness = reader.through("\"#")?;
+    let mut cases = Vec::new();
+    for family in ["map", "regexp"] {
+        let fixture = fs::read_to_string(root.join("builtins").join(family).join("tests.rs"))?;
+        cases.extend(Reader::new(&fixture).cases(family, harness)?);
+    }
+    Ok(cases)
+}
+
+/// Every original language action must complete in order in its own test's
+/// context. Any failed assertion fails the sequence, as in Boa.
+#[test]
+fn map_and_regexp() -> Result<()> {
+    let cases = inventory()?;
+    assert_eq!(digest(&cases)?, ACTION_DIGEST);
+    let subject = Subject::new()?;
+    observations::run(cases, |actions| sequence(&subject, &actions))
+}
+
+/// Unknown macros, implementation callbacks and missing actions fail closed.
+#[test]
+fn reject_unmodeled_actions() {
+    for action in [
+        "",
+        "TestAction::run(unknown!(\"1\"))",
+        "TestAction::assert_eq(\"1\", other!(\"1\"))",
+        "TestAction::assert_with_op(\"1\", |v, _| true)",
+        "TestAction::assert_context(|_| true)",
+        "TestAction::run(regex)",
+        "TestAction::assert_native_error(\"1\", JsNativeErrorKind::Type, ERROR)",
+    ] {
+        let body = format!("run_test_actions([{action}]); }}");
+        assert!(
+            Reader::new(&body).sequence("control", "").is_err(),
+            "{body}"
+        );
+    }
+}
+
+/// A truthy value cannot satisfy assert. Equality preserves type, UTF-16
+/// code units, and Boa's treatment of signed zero.
+#[test]
+fn typed_comparisons() {
+    assert!(!Expected::True.matches(&Observed::Number(1.0)));
+    assert!(!Expected::Number(1).matches(&Observed::Boolean(true)));
+    assert!(Expected::Number(0).matches(&Observed::Number(-0.0)));
+    assert!(!Expected::Undefined.matches(&Observed::Null));
+    assert!(!Expected::Text("�".into()).matches(&Observed::String(vec![0xd800])));
+    assert!(Expected::Text("😊".into()).matches(&Observed::String(vec![0xd83d, 0xde0a])));
+}
+
+/// A correctly branded throw still needs its exact message and evidence that
+/// the operation works on a compatible receiver. Lookalike objects lose.
+#[test]
+fn native_error_controls() -> Result<()> {
+    let subject = Subject::new()?;
+    for (body, expected) in [
+        (
+            "if (s === 'ax') return 1; throw new TypeError('proof');",
+            "pass",
+        ),
+        (
+            "if (s === 'ax') return 1; throw new TypeError('other');",
+            "mismatch",
+        ),
+        ("throw new TypeError('proof');", "unsupported"),
+        ("throw new Error('proof');", "mismatch"),
+        ("throw {name:'TypeError',message:'proof'};", "mismatch"),
+        ("return 1;", "mismatch"),
+    ] {
+        let actions = [
+            Action {
+                ordinal: 1,
+                source: format!("var search = {{value: function(s) {{ {body} }}}};"),
+                expected: Expected::Run,
+            },
+            Action {
+                ordinal: 2,
+                source: "search.value.call(null)".into(),
+                expected: Expected::Native(ErrorKind::Type, "proof".into()),
+            },
+            Action {
+                ordinal: 3,
+                source: "search.value('ax')".into(),
+                expected: Expected::Number(1),
+            },
+        ];
+        let actual = sequence(&subject, &actions);
+        if body.contains("'other'") {
+            assert!(
+                matches!(&actual, Outcome::Mismatch(trace) if trace.contains("post-failure #3=Ok(Number(1.0))"))
+            );
+        }
+        assert!(
+            matches!(
+                (&actual, expected),
+                (Outcome::Pass(_), "pass")
+                    | (Outcome::Mismatch(_), "mismatch")
+                    | (Outcome::Unsupported(_), "unsupported")
+            ),
+            "{body}: {actual:?}"
+        );
+    }
+    Ok(())
+}
