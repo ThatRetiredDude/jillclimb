@@ -896,3 +896,82 @@ fn cancelled_retirement() {
         assert_eq!(tables.size(id).unwrap(), 1);
     }
 }
+
+/// A weak table rejects strong operations and ineligible primitives even
+/// with spare capacity. Eligible objects and symbols remain usable.
+#[test]
+fn weak_tables_reject_strong_operations() {
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for kind in [Kind::WeakMap, Kind::WeakSet] {
+            let mut budget = Budget::new(&policy);
+            let mut tables = Collections::default();
+            let weak = create(&mut tables, &host, &mut budget, kind, 1);
+            let key = Value::Object(ObjectId::new(2));
+            ready(tables.set(&host, &mut budget, weak, key, Value::Null)).unwrap();
+            ready(tables.reserve(&host, &mut budget, 2)).unwrap();
+            let memory = budget.used(Resource::MemoryBytes);
+
+            let start = CollectionIterator::new(weak, Mode::Entries);
+            let mut cursor = start;
+            assert!(matches!(
+                tables.next(&host, &mut budget, &mut cursor),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(cursor, start);
+            assert!(matches!(
+                tables.clear(&host, &mut budget, weak),
+                Err(Fault::InvalidState)
+            ));
+            assert!(matches!(
+                tables.set_reserved(&host, &mut budget, weak, key, Value::Undefined),
+                Err(Fault::InvalidState)
+            ));
+            let mut called = false;
+            let copied = tables.copy_set(&host, &mut budget, weak, |_, _| {
+                called = true;
+                Ok(ObjectId::new(3))
+            });
+            assert!(matches!(copied, Err(Fault::InvalidState)));
+            assert!(!called);
+            for invalid in [
+                Value::Undefined,
+                Value::Null,
+                Value::Boolean(false),
+                Value::Number(0.0),
+                Value::BigInt(BigIntId::new(0)),
+                Value::String(StringId::new(0)),
+            ] {
+                assert!(matches!(
+                    ready(tables.set(&host, &mut budget, weak, invalid, key)),
+                    Err(Fault::InvalidState)
+                ));
+                assert_eq!(tables.get(&host, &mut budget, weak, invalid).unwrap(), None);
+            }
+
+            assert_eq!(tables.kind(weak).unwrap(), kind);
+            assert_eq!(tables.owner(weak).unwrap(), ObjectId::new(1));
+            assert_eq!(tables.size(weak).unwrap(), 1);
+            let expected = if kind == Kind::WeakSet {
+                key
+            } else {
+                Value::Null
+            };
+            assert_eq!(
+                tables.get(&host, &mut budget, weak, key).unwrap(),
+                Some(expected)
+            );
+            let symbol = Value::Symbol(SymbolId::new(2));
+            ready(tables.set(&host, &mut budget, weak, symbol, key)).unwrap();
+            assert_eq!(tables.size(weak).unwrap(), 2);
+            assert!(tables.delete(&host, &mut budget, weak, key).unwrap());
+            let expected = if kind == Kind::WeakSet { symbol } else { key };
+            assert_eq!(
+                tables.get(&host, &mut budget, weak, symbol).unwrap(),
+                Some(expected)
+            );
+            assert_eq!(budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+    }
+}
