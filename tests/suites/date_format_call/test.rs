@@ -6,8 +6,8 @@ use std::thread;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Capability, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value,
-    compile,
+    Atom, Capability, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource,
+    SnapshotError, SnapshotReader, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -366,10 +366,81 @@ fn restore_calendars() {
                 let mut input = jillclimb_snapshot_examples::Input::new(encoding, &bytes);
                 assert!(matches!(
                     run(Realm::restore(&Local, &policy, &saved, &mut input)),
-                    Err(jillclimb_interpreter::SnapshotError::Invalid)
+                    Err(SnapshotError::Invalid)
                 ));
             }
         }
+    }
+}
+
+/// Even an in-bounds locale reference must agree with the formatter's
+/// internal slots. A rejected restore leaves the original checkpoint usable.
+#[test]
+fn restored_locale_reference() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let program = |source: &str| {
+            run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap()
+        };
+        let string = |source: &str| {
+            let Value::String(id) = run(realm.execute(&program(source))).unwrap() else {
+                panic!("expected a locale string");
+            };
+            Atom::U32(id.index())
+        };
+        let locale = string(
+            "var f = Intl.DateTimeFormat('de-AT-u-hc-h23', {timeZone:'UTC', hour:'numeric'});
+             var display = f.format;
+             f.resolvedOptions().locale;",
+        );
+        let mismatches = [
+            "'de'",
+            "'de-AT-u'",
+            "'de-AT-u-hc-h2'",
+            "'de-AT-u-hc-h11'",
+            "'de-AT-u-hc-h23-hc-h23'",
+            "'de-AT-u-nu-latn-hc-h23'",
+        ]
+        .map(string);
+        let check = program(
+            "f.resolvedOptions().locale === 'de-AT-u-hc-h23' &&
+             display === f.format && display(0) === '00 Uhr'",
+        );
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut output = Output::new(encoding);
+            let saved = realm.snapshot(&mut output).unwrap();
+            for replacement in mismatches {
+                let mut input = output.input();
+                let mut changed = Output::new(encoding);
+                let mut previous = None;
+                let mut count = 0;
+                while let Some(atom) = input.read().unwrap() {
+                    // The DateTimeFormat object tag precedes its locale index.
+                    if previous == Some(Atom::U8(24)) && atom == locale {
+                        changed.write(replacement).unwrap();
+                        count += 1;
+                    } else {
+                        changed.write(atom).unwrap();
+                    }
+                    previous = Some(atom);
+                }
+                assert_eq!(count, 1);
+                let result = run(Realm::restore(
+                    &Local,
+                    &policy,
+                    &saved,
+                    &mut changed.input(),
+                ));
+                assert!(
+                    matches!(result, Err(SnapshotError::Invalid)),
+                    "{replacement:?}"
+                );
+            }
+            let restored =
+                run(Realm::restore(&Local, &policy, &saved, &mut output.input())).unwrap();
+            assert_eq!(run(restored.execute(&check)).unwrap(), Value::Boolean(true));
+        }
+        assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
     }
 }
 
