@@ -411,6 +411,68 @@ fn regional_selection() {
     );
 }
 
+/// A standalone hour can have a locale-specific suffix. Long date and short
+/// time styles use a connector without merging the year and hour parts.
+#[test]
+fn regional_clock_literals() {
+    exercise(
+        r"
+        const time = Date.UTC(2025, 0, 5, 3, 4);
+        function matches(locale, options, types, text) {
+            options.timeZone = 'UTC';
+            options.hourCycle = 'h23';
+            const f = Intl.DateTimeFormat(locale, options);
+            const p = f.formatToParts(time);
+            return p.map(x => x.type).join() === types &&
+                p.map(x => x.value).join('') === text && f.format(time) === text;
+        }
+        const hour = {hour:'numeric'};
+        const style = {dateStyle:'long', timeStyle:'short', numberingSystem:'latn'};
+        const fields = 'day,literal,month,literal,year,literal,hour,literal,minute';
+        matches('de', hour, 'hour,literal', '03 Uhr') &&
+            matches('fr', hour, 'hour,literal', '03 h') &&
+            matches('ja', hour, 'hour,literal', '3時') &&
+            matches('zh', hour, 'hour,literal', '3时') &&
+            matches('ar-EG', hour, 'hour', '٠٣') &&
+            matches('de-AT', style, fields, '5. Jänner 2025 um 03:04') &&
+            matches('fr', style, fields, '5 janvier 2025 à 03:04') &&
+            matches('ar', style, fields, '5 يناير 2025 في 03:04');
+        ",
+    );
+}
+
+/// A Japanese short weekday is enclosed only alongside other date fields.
+/// The late-night period spans midnight, while noon matches an exact time.
+#[test]
+fn japanese_weekday_and_day_period() {
+    exercise(
+        r"
+        const D = Intl.DateTimeFormat;
+        const sunday = Date.UTC(2025, 0, 5);
+        const day = D('ja', {timeZone:'UTC', weekday:'short'});
+        const date = D('ja', {timeZone:'UTC', weekday:'short', year:'numeric',
+                              month:'long', day:'numeric'});
+        const clock = D('ja', {timeZone:'UTC', hour:'numeric', minute:'numeric',
+                               hourCycle:'h11', dayPeriod:'long'});
+        function at(minute, period, text) {
+            const time = minute * 60000;
+            const p = clock.formatToParts(time);
+            return p.map(x => x.type).join() === 'dayPeriod,hour,literal,minute' &&
+                p[0].value === period && p.map(x => x.value).join('') === period + text &&
+                clock.format(time) === period + text;
+        }
+        const p = date.formatToParts(sunday);
+        day.format(sunday) === '日' && date.format(sunday) === '2025年1月5日(日)' &&
+            p.map(x => x.type).join() === 'year,literal,month,literal,day,literal,weekday,literal' &&
+            p.map(x => x.value).join('') === date.format(sunday) &&
+            at(-61, '夜', '10:59') && at(-60, '夜中', '11:00') &&
+            at(0, '夜中', '0:00') && at(1, '夜中', '0:01') &&
+            at(239, '夜中', '3:59') && at(240, '朝', '4:00') &&
+            at(720, '正午', '0:00') && at(721, '昼', '0:01');
+        ",
+    );
+}
+
 /// The formatter, Date and Temporal share localized date patterns.
 /// Parts retain month and cyclic-year boundaries, including literal units.
 #[test]
