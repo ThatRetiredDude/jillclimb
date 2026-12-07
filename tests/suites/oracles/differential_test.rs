@@ -1083,3 +1083,49 @@ fn seeded_for_in_restores() {
     check_suspensions(seed, &sources, "for_in.tsv");
     check_restores(seed, &sources, 1, "for_in_restores.tsv");
 }
+
+/// Two parked name assignments share a generator frame with two enumeration
+/// cursors. Only a normal resume uses the pre-yield values for both writes.
+#[test]
+fn parked_assignments_in_for_in() {
+    let mut sources = Vec::new();
+    for resume in ["next", "return", "throw"] {
+        let writes = resume == "next";
+        let thrown = resume == "throw";
+        sources.push(format!(
+            "let x=1,y=2,read,closed=0; const o={{a:1,b:2}}; \
+             function* walk() {{ \
+                 outer: for(const k in o) {{ \
+                     if(k==='b') return 9; \
+                     for(const j in o) {{ \
+                         read=()=>k+j; \
+                         try {{ x += y += yield read(); }} \
+                         finally {{ ++closed; probe(read()); probe(x); probe(y); }} \
+                         continue outer; \
+                     }} \
+                 }} \
+             }} \
+             const it=walk(),r=it.next(),alias=read; \
+             if(r.done || r.value!=='aa') throw 11; \
+             Promise.resolve().then(()=>{{ \
+                 x=41;y=42; let ok=false; \
+                 try {{ const s=it.{resume}(4); \
+                       ok=!{thrown} && s.done && s.value===({writes}?9:4); }} \
+                 catch(e) {{ ok={thrown} && e===4; }} \
+                 probe(ok && closed===1 && alias===read && alias()==='aa' \
+                       && x===({writes}?7:41) && y===({writes}?6:42)); \
+             }}); probe(r.value)"
+        ));
+    }
+    let seed = seed();
+    check_suspensions(seed, &sources, "parked-assignments.tsv");
+    for strict in [false, true] {
+        for source in &sources {
+            assert!(
+                observe(source, strict, true).ends_with(" call:true"),
+                "{source}"
+            );
+        }
+    }
+    check_restores(seed, &sources, 1, "parked-assignments-restored.tsv");
+}
