@@ -58,27 +58,16 @@ impl<H: CollectionHost> Collections<H> {
         reserve_object: impl AsyncFnOnce(&mut Budget) -> Result<(), Fault<H::Error>>,
     ) -> Result<(), Fault<H::Error>> {
         budget.check(host)?;
-        let needed = self.used.checked_add(additional).ok_or(Fault::Overflow)?;
-        let old = self.buffer.capacity();
-        if needed <= old {
+        let Some(Growth { count, old_bytes }) =
+            self.growth(budget, additional).map_err(Fault::widen)?
+        else {
             pin!(reserve_object(budget)).await?;
             return budget.check(host);
-        }
-        let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
-        let count = budget.growth::<CollectionSlot, _>(old, needed, bound)?;
-        let old_bytes = old
-            .checked_mul(size_of::<CollectionSlot>())
-            .ok_or(Fault::Overflow)?;
+        };
         let (buffer, mut guard) =
             pin!(budget.storage(host, count, || host.collection_buffer(count))).await?;
         let mut slots = Storage::accepted(buffer, count);
-        let source = self
-            .buffer
-            .read()?
-            .get(..self.used)
-            .ok_or(Fault::Capacity)?;
-        jillclimb_heap_storage::copy(host, &mut guard, source, slots.write()?)?;
-        guard.check(host)?;
+        self.copy_entries(host, &mut guard, &mut slots)?;
         pin!(reserve_object(&mut guard)).await?;
         guard.check(host)?;
         // Retiring the old host buffer can itself trigger cancellation.
@@ -87,6 +76,39 @@ impl<H: CollectionHost> Collections<H> {
         let retired = guard.release(Resource::MemoryBytes, old_bytes);
         guard.keep();
         retired?;
+        budget.check(host)
+    }
+
+    fn growth(
+        &self,
+        budget: &mut Budget,
+        additional: usize,
+    ) -> Result<Option<Growth>, Fault<Infallible>> {
+        let needed = self.used.checked_add(additional).ok_or(Fault::Overflow)?;
+        let old = self.buffer.capacity();
+        if needed <= old {
+            return Ok(None);
+        }
+        let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
+        let count = budget.growth::<CollectionSlot, _>(old, needed, bound)?;
+        let old_bytes = old
+            .checked_mul(size_of::<CollectionSlot>())
+            .ok_or(Fault::Overflow)?;
+        Ok(Some(Growth { count, old_bytes }))
+    }
+
+    fn copy_entries(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        slots: &mut Storage<H::CollectionBuffer>,
+    ) -> Result<(), Fault<H::Error>> {
+        let source = self
+            .buffer
+            .read()?
+            .get(..self.used)
+            .ok_or(Fault::Capacity)?;
+        jillclimb_heap_storage::copy(host, budget, source, slots.write()?)?;
         budget.check(host)
     }
 
@@ -332,7 +354,7 @@ impl<H: CollectionHost> Collections<H> {
         out.size(capacity)?;
         for position in 0..self.used {
             let index = u32::try_from(position).map_err(|_| Fault::Overflow)?;
-            match self.slot(index)? {
+            let cleared = match self.slot(index)? {
                 Slot::Table(table) => {
                     out.u8(match table.kind {
                         Kind::Map => 0,
@@ -341,30 +363,21 @@ impl<H: CollectionHost> Collections<H> {
                         Kind::WeakSet => 3,
                     })?;
                     out.u32(table.owner.index())?;
+                    continue;
                 }
-                Slot::Cleared(owner) => {
-                    out.u8(4)?;
-                    owner.write_snapshot(out)?;
-                }
+                Slot::Cleared(owner) => owner,
                 Slot::Item(item) => {
                     let table = self.table(item.owner)?;
-                    if table.first.is_none_or(|first| index < first.get()) {
-                        out.u8(4)?;
-                        item.owner.write_snapshot(out)?;
+                    if table.first.is_some_and(|first| index >= first.get()) {
+                        item.write_snapshot(out, table.kind)?;
                         continue;
                     }
-                    out.u8(5)?;
-                    item.owner.write_snapshot(out)?;
-                    out.value(item.key)?;
-                    out.flag(item.value.is_some())?;
-                    if let Some(value) = item.value
-                        && !table.kind.is_set()
-                    {
-                        out.value(value)?;
-                    }
+                    item.owner
                 }
                 Slot::Empty => return Err(SnapshotError::Invalid),
-            }
+            };
+            out.u8(4)?;
+            cleared.write_snapshot(out)?;
         }
         Ok(())
     }
@@ -867,6 +880,11 @@ impl CollectionSlot {
     }
 }
 
+struct Growth {
+    count: usize,
+    old_bytes: usize,
+}
+
 #[derive(Clone, Copy, Default)]
 enum Slot {
     #[default]
@@ -906,6 +924,29 @@ struct Item {
     value: Option<Value>,
     branches: Branches,
     next: Option<NonZeroU32>,
+}
+
+impl Item {
+    fn write_snapshot<H, W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+        kind: Kind,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        out.u8(5)?;
+        self.owner.write_snapshot(out)?;
+        out.value(self.key)?;
+        out.flag(self.value.is_some())?;
+        if let Some(value) = self.value
+            && !kind.is_set()
+        {
+            out.value(value)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Default)]
