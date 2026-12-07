@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::pin::pin;
+
 use jillclimb_bytecode::{Instruction, Target};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{CompileOptions, Goal, Policy, Program, Realm, Value, compile};
@@ -21,6 +23,42 @@ fn check(source: &str) {
     let realm = Realm::new(&Local, &Policy::default());
     assert_eq!(run(realm.execute(&module)).unwrap(), Value::Undefined);
     assert_eq!(run(realm.execute(&read)).unwrap(), Value::Boolean(true));
+}
+
+fn disposal_order(body: &str, initial: &str, final_order: &str) {
+    let start = program(
+        &format!(
+            "let events = '', calls = 0, result;
+             async function cleanup() {{ {body} }}
+             cleanup().then(value => {{ result = value; ++calls; }});
+             events += '|';
+             calls === 0 ? events : null"
+        ),
+        Goal::Script,
+    );
+    let finish = program(
+        "calls === 1 && result === true ? events : null",
+        Goal::Script,
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let trace = |code: &Program<Vec<u8>>| {
+            let Value::String(id) = run(pin!(realm.execute(code))).unwrap() else {
+                panic!("unexpected cleanup completion");
+            };
+            realm
+                .with_string(id, |text| String::from_utf16(text).unwrap())
+                .unwrap()
+        };
+        assert_eq!(trace(&start), initial);
+        let mut jobs = 0;
+        while run(pin!(realm.run_next_job())).unwrap() {
+            jobs += 1;
+            assert!(jobs <= 8);
+        }
+        assert!(!realm.has_unhandled_rejection().unwrap());
+        assert_eq!(trace(&finish), final_order);
+    }
 }
 
 /// A synchronous throw from an async method combines with the pending
@@ -68,6 +106,75 @@ fn failed_lookup() {
          } catch(e) {
              globalThis.result=n===1 && e.name==='TypeError';
          }",
+    );
+}
+
+/// A throwing sync fallback rejects a promise. Both subsequent suppression
+/// records preserve the original thrown identities and descriptor flags.
+#[test]
+fn throwing_fallback_defers_remaining_disposal() {
+    disposal_order(
+        "const body = {}, fallback = {}, first = {};
+         function stored(object, key, value) {
+             const d = Object.getOwnPropertyDescriptor(object, key);
+             return d.value === value && d.writable && !d.enumerable && d.configurable;
+         }
+         try {
+             using a = { [Symbol.dispose]() { events += 'A'; throw first; } };
+             await using b = { [Symbol.dispose]() { events += 'B'; throw fallback; } };
+             throw body;
+         } catch (outer) {
+             events += 'C';
+             const inner = outer.suppressed;
+             return outer instanceof SuppressedError && inner instanceof SuppressedError &&
+                    stored(outer, 'error', first) && stored(outer, 'suppressed', inner) &&
+                    stored(inner, 'error', fallback) && stored(inner, 'suppressed', body);
+         }",
+        "B|",
+        "B|AC",
+    );
+}
+
+/// An empty async resource defers the next synchronous disposer. An async
+/// disposer in the same position is invoked before the first suspension.
+#[test]
+fn empty_resource_selects_the_await_boundary() {
+    disposal_order(
+        "{
+             using a = { [Symbol.dispose]() { events += 'S'; } };
+             await using b = null;
+         }
+         events += 'D';
+         return true;",
+        "|",
+        "|SD",
+    );
+    disposal_order(
+        "{
+             await using a = { [Symbol.asyncDispose]() { events += 'A'; } };
+             await using b = null;
+         }
+         events += 'D';
+         return true;",
+        "A|",
+        "A|D",
+    );
+}
+
+/// Synchronous disposers discard a returned thenable even in an async
+/// scope or when invoked as a fallback for an absent async method.
+#[test]
+fn synchronous_returns_do_not_inspect_then() {
+    disposal_order(
+        "const value = { get then() { events += 'T'; throw 0; } };
+         {
+             await using a = { [Symbol.dispose]() { events += 'F'; return value; } };
+             using b = { [Symbol.dispose]() { events += 'S'; return value; } };
+         }
+         events += 'D';
+         return true;",
+        "SF|",
+        "SF|D",
     );
 }
 
