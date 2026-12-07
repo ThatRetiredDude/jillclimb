@@ -233,6 +233,8 @@ pub enum Section {
     Collator,
     Locale,
     Segmenter,
+    Temporal,
+    IteratorHelper,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

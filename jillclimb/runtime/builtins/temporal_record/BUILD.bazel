@@ -3,7 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "temporal_record",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/snapshot_history/nested:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/builtins/temporal",
         "//jillclimb/runtime/policy",

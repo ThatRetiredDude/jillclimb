@@ -5,8 +5,13 @@ use core::num::NonZeroU32;
 use core::ops::Range;
 
 use jillclimb_policy::Host;
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_snapshot::{
+    Decoder, Encoder, MigrationIssue, Reader, RecordStep, Section, SnapshotError, Writer,
+};
 use jillclimb_value::ObjectId;
+
+const CURSOR: RecordStep = RecordStep::new(Section::IteratorHelper, 994);
+const BUFFERED: RecordStep = RecordStep::new(Section::IteratorHelper, 1189);
 
 const LAST_COUNTER: f64 = 9_007_199_254_740_992.0;
 
@@ -134,12 +139,28 @@ impl State {
         H: Host,
         R: Reader,
     {
-        let yielded = match input.u8()? {
+        let writer = CURSOR.admit(input.origin())?;
+        let tag = input.u8()?;
+        let schema = match writer {
+            Some(at) if at < BUFFERED.first() => {
+                // The sole edge admits buffered histories. Completion and the
+                // before/after-yield discriminants keep their original fields.
+                match tag {
+                    0..=2 => input.work(1)?,
+                    3 => return Err(CURSOR.error(MigrationIssue::WriterMismatch).into()),
+                    _ => return Err(CURSOR.error(MigrationIssue::Malformed).into()),
+                }
+                Some(CURSOR)
+            }
+            Some(_) => Some(BUFFERED),
+            None => None,
+        };
+        let yielded = match tag {
             0 => return Ok(Self::Completed),
             1 => false,
             2 => true,
-            3 => return Ok(Self::Buffered(Buffered::read(input)?)),
-            _ => return Err(SnapshotError::Invalid),
+            3 => return Buffered::read(input, schema).map(Self::Buffered),
+            _ => return Err(SnapshotError::malformed(schema)),
         };
         let iterator = ObjectId::new(input.u32()?);
         let next = if input.flag()? {
@@ -159,7 +180,7 @@ impl State {
                 iterator: ObjectId::new(input.u32()?),
                 next: ObjectId::new(input.u32()?),
             },
-            _ => return Err(SnapshotError::Invalid),
+            _ => return Err(SnapshotError::malformed(schema)),
         };
         let cursor = Cursor {
             iterator,
@@ -169,7 +190,7 @@ impl State {
             yielded,
         };
         if !cursor.valid() {
-            return Err(SnapshotError::Invalid);
+            return Err(SnapshotError::malformed(schema));
         }
         Ok(Self::Suspended(cursor))
     }
@@ -309,7 +330,10 @@ impl Buffered {
         }
     }
 
-    fn read<H, R>(input: &mut Decoder<'_, H, R>) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    fn read<H, R>(
+        input: &mut Decoder<'_, H, R>,
+        schema: Option<RecordStep>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         H: Host,
         R: Reader,
@@ -320,7 +344,8 @@ impl Buffered {
         } else {
             None
         };
-        let width = NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
+        let width =
+            NonZeroU32::new(input.u32()?).ok_or_else(|| SnapshotError::malformed(schema))?;
         let kind = match input.u8()? {
             0 => BufferKind::Chunks {
                 yielded: input.flag()?,
@@ -337,7 +362,7 @@ impl Buffered {
                 };
                 BufferKind::Sliding { full, tail }
             }
-            _ => return Err(SnapshotError::Invalid),
+            _ => return Err(SnapshotError::malformed(schema)),
         };
         Ok(Self {
             iterator,
