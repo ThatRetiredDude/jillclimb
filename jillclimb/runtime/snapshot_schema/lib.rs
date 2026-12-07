@@ -12,60 +12,112 @@ use jillclimb_snapshot_layout::LayoutError;
 /// single realm version. A known origin does not imply every record migrates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotOrigin {
-    writer: Option<NonZeroU16>,
-    version: SnapshotVersion,
+    writer: Option<SnapshotRevision>,
 }
 
 impl SnapshotOrigin {
-    pub const CURRENT: Self = Self {
-        writer: None,
-        version: SnapshotVersion::V12,
-    };
+    pub const CURRENT: Self = Self { writer: None };
 
     /// The embedder must authenticate the exact writer, the snapshot and its
     /// checkpoint together. The ordinal is the one-based first-parent index
     /// after c6f0a69 on the ancestry of 1dd79579. Counts on other branches
     /// and identifiers supplied by a guest stream cannot establish identity.
     pub fn historical(writer: u16) -> Result<Self, MigrationError> {
-        let writer = NonZeroU16::new(writer).ok_or(MigrationError::UnknownWriter)?;
-        let version = match writer.get() {
-            250..=313 => SnapshotVersion::V1,
-            314..=450 => SnapshotVersion::V2,
-            451..=542 => SnapshotVersion::V3,
-            543..=795 => SnapshotVersion::V4,
-            796..=799 => SnapshotVersion::V5,
-            800..=1100 => SnapshotVersion::V8,
-            1101..=1305 => SnapshotVersion::V9,
-            1306..=1325 => SnapshotVersion::V11,
+        Self::at(SnapshotAnchor::Original, writer)
+    }
+
+    /// The trusted host identifies the exact first-parent commit on the
+    /// selected history. Recognizing a writer does not authorize its records.
+    pub fn at(anchor: SnapshotAnchor, ordinal: u16) -> Result<Self, MigrationError> {
+        let ordinal = NonZeroU16::new(ordinal).ok_or(MigrationError::UnknownWriter)?;
+        let version = match (anchor, ordinal.get()) {
+            (SnapshotAnchor::Original, 250..=313) => SnapshotVersion::V1,
+            (SnapshotAnchor::Original, 314..=450) => SnapshotVersion::V2,
+            (SnapshotAnchor::Original, 451..=542) => SnapshotVersion::V3,
+            (SnapshotAnchor::Original, 543..=795) => SnapshotVersion::V4,
+            (SnapshotAnchor::Original, 796..=799) => SnapshotVersion::V5,
+            (SnapshotAnchor::Original, 800..=1100) => SnapshotVersion::V8,
+            (SnapshotAnchor::Original, 1101..=1305) => SnapshotVersion::V9,
+            (SnapshotAnchor::Original, 1306..=1325) | (SnapshotAnchor::Realms, 1316..=1390) => {
+                SnapshotVersion::V11
+            }
+            (SnapshotAnchor::Realms, 1391..=1465) | (SnapshotAnchor::Threaded, 1326..=1377) => {
+                SnapshotVersion::V12
+            }
             _ => return Err(MigrationError::UnknownWriter),
         };
         Ok(Self {
-            writer: Some(writer),
-            version,
+            writer: Some(SnapshotRevision {
+                anchor,
+                ordinal,
+                version,
+            }),
         })
     }
 
+    pub const fn key(self) -> Option<SnapshotRevision> {
+        self.writer
+    }
+
+    /// Ordinal local to the authenticated anchor. Use the entire key to
+    /// distinguish writers on histories that diverged before this index.
     pub const fn writer(self) -> Option<u16> {
         match self.writer {
-            Some(writer) => Some(writer.get()),
+            Some(writer) => Some(writer.ordinal()),
             None => None,
         }
     }
 
     pub const fn version(self) -> SnapshotVersion {
-        self.version
+        match self.writer {
+            Some(writer) => writer.version(),
+            None => SnapshotVersion::V12,
+        }
     }
 
     /// Check the stream before interpreting any section layout.
     pub const fn check_header(self, header: u32) -> Result<(), MigrationError> {
-        if header == self.version.number() {
+        let expected = self.version();
+        if header == expected.number() {
             Ok(())
         } else {
-            Err(MigrationError::HeaderMismatch {
-                expected: self.version,
-            })
+            Err(MigrationError::HeaderMismatch { expected })
         }
     }
+}
+
+/// A checked index and the immutable history that gives it meaning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotRevision {
+    ordinal: NonZeroU16,
+    anchor: SnapshotAnchor,
+    version: SnapshotVersion,
+}
+
+impl SnapshotRevision {
+    pub const fn ordinal(self) -> u16 {
+        self.ordinal.get()
+    }
+
+    pub const fn anchor(self) -> SnapshotAnchor {
+        self.anchor
+    }
+
+    pub const fn version(self) -> SnapshotVersion {
+        self.version
+    }
+}
+
+/// Each anchor ends one first-parent history after c6f0a69. Shared prefixes
+/// belong to their original anchor. The codec cannot select a history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotAnchor {
+    /// 1dd79579bc17772adb3db37d49ca1a6e68c29527
+    Original,
+    /// bbee48faf9e501eab268909b8355bd640bd8c3b2
+    Realms,
+    /// e8e644d9b655f8aa59b5a245945e549ac9613c69
+    Threaded,
 }
 
 /// Ordered by the first realm writer. A section may impose additional

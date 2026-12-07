@@ -42,8 +42,8 @@ pub use jillclimb_shared_wait::{WaitQueue, WaitSignal, WaitSlot};
 pub use jillclimb_snapshot::{
     Atom, Checkpoint, LayoutError as SnapshotLayoutError, MigrationError as SnapshotMigrationError,
     MigrationIssue as SnapshotMigrationIssue, Reader as SnapshotReader, Section as SnapshotSection,
-    SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotVersion, Store,
-    Writer as SnapshotWriter, WriterLayout,
+    SnapshotAnchor, SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotRevision,
+    SnapshotVersion, Store, Writer as SnapshotWriter, WriterLayout,
 };
 pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionHost};
 pub use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};

@@ -12,7 +12,8 @@ use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 pub use jillclimb_snapshot_layout::{LayoutError, Store, WriterLayout};
 pub use jillclimb_snapshot_schema::{
-    MigrationError, MigrationIssue, Section, SnapshotOrigin, SnapshotVersion,
+    MigrationError, MigrationIssue, Section, SnapshotAnchor, SnapshotOrigin, SnapshotRevision,
+    SnapshotVersion,
 };
 
 /// A codec must bound its own encoded size and work. Discard partial output
@@ -83,8 +84,18 @@ impl Checkpoint {
     where
         H: Host,
     {
-        if origin.writer().is_none() {
-            return Err(MigrationError::UnknownWriter.into());
+        let key = origin.key().ok_or(MigrationError::UnknownWriter)?;
+        match key.anchor() {
+            SnapshotAnchor::Original => {}
+            // TODO(anp) Admit each later writer only once all section readers
+            // use its qualified history and check the corresponding layouts.
+            SnapshotAnchor::Realms | SnapshotAnchor::Threaded => {
+                return Err(MigrationError::Incompatible {
+                    section: Section::Realm,
+                    from: key.version(),
+                }
+                .into());
+            }
         }
         let mut saved = Self::from_trusted_parts(host, budget, bytes)?;
         saved.origin = origin;

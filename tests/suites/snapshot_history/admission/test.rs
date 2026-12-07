@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, Budget, Checkpoint, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit,
-    Policy, Realm, Resource, SnapshotError, SnapshotMigrationError, SnapshotOrigin, SnapshotReader,
-    SnapshotSection, SnapshotWriter, Value, WriterLayout, compile,
+    Policy, Realm, Resource, SnapshotAnchor, SnapshotError, SnapshotMigrationError, SnapshotOrigin,
+    SnapshotReader, SnapshotSection, SnapshotVersion, SnapshotWriter, Value, WriterLayout, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
 
@@ -175,6 +175,75 @@ fn cancel_then_upgrade() {
                 run(full.execute(&program)),
                 Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
             ));
+        }
+    }
+}
+
+/// The same ordinal can describe different writers even if the stream
+/// version also agrees. Unqualified ordinals stay on the original history.
+#[test]
+fn writer_collisions() {
+    let prior = SnapshotOrigin::historical(1325).unwrap();
+    let fork = SnapshotOrigin::at(SnapshotAnchor::Realms, 1325).unwrap();
+    assert_eq!(prior.version(), fork.version());
+    assert_eq!(prior.writer(), fork.writer());
+    assert_eq!(prior.key().unwrap().anchor(), SnapshotAnchor::Original);
+    assert_ne!(prior, fork);
+    assert_ne!(prior.key(), fork.key());
+    assert!(SnapshotOrigin::CURRENT.key().is_none());
+    assert_eq!(
+        SnapshotOrigin::historical(1342),
+        Err(SnapshotMigrationError::UnknownWriter)
+    );
+    let realms = SnapshotOrigin::at(SnapshotAnchor::Realms, 1342).unwrap();
+    let threaded = SnapshotOrigin::at(SnapshotAnchor::Threaded, 1342).unwrap();
+    assert_eq!(realms.version(), SnapshotVersion::V11);
+    assert_eq!(threaded.version(), SnapshotVersion::V12);
+    assert_ne!(realms, threaded);
+    assert_ne!(threaded, SnapshotOrigin::CURRENT);
+    assert_eq!(
+        threaded.check_header(realms.version().number()),
+        Err(SnapshotMigrationError::HeaderMismatch {
+            expected: SnapshotVersion::V12
+        })
+    );
+}
+
+/// Recognize each qualified side history's exact domain. Recognition alone
+/// must not publish a restore checkpoint under either resource preset.
+#[test]
+fn bounded_writer_domains() {
+    for (anchor, start, first_v12, end) in [
+        (SnapshotAnchor::Realms, 1316, 1391, 1465),
+        (SnapshotAnchor::Threaded, 1326, 1326, 1377),
+    ] {
+        for ordinal in 0..=u16::MAX {
+            let origin = SnapshotOrigin::at(anchor, ordinal);
+            if !(start..=end).contains(&ordinal) {
+                assert_eq!(origin, Err(SnapshotMigrationError::UnknownWriter));
+                continue;
+            }
+            let origin = origin.unwrap();
+            let version = if ordinal < first_v12 {
+                SnapshotVersion::V11
+            } else {
+                SnapshotVersion::V12
+            };
+            let revision = origin.key().unwrap();
+            assert_eq!(revision.anchor(), anchor);
+            assert_eq!(revision.ordinal(), ordinal);
+            assert_eq!(revision.version(), version);
+            assert_eq!(origin.check_header(version.number()), Ok(()));
+            for policy in [Policy::default(), Policy::permissive()] {
+                assert!(matches!(
+                    Checkpoint::from_historical_parts(
+                        &Local, &Budget::new(&policy), 0, origin, WriterLayout::empty()
+                    ),
+                    Err(SnapshotError::Migration(SnapshotMigrationError::Incompatible {
+                        section: SnapshotSection::Realm, from
+                    })) if from == version
+                ));
+            }
         }
     }
 }
