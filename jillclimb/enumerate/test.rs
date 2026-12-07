@@ -74,6 +74,7 @@ struct Intercept {
     keys: Value,
     first: Value,
     second: Value,
+    last: Value,
     hidden: Value,
     visible: Value,
 }
@@ -151,6 +152,7 @@ impl Intercept {
             keys,
             first,
             second,
+            last,
             hidden,
             visible,
         }
@@ -189,13 +191,17 @@ impl Intercept {
         ))
     }
 
-    fn pending(&mut self) -> Result<Resume, Fault<TryReserveError>> {
-        let step = ready(enumerate::begin(
+    fn begin(&mut self) -> Result<CallStep<Resume>, Fault<TryReserveError>> {
+        ready(enumerate::begin(
             &Local,
             &mut self.r.budget,
             &mut self.r.heap,
             Value::Object(ObjectId::new(self.iterator.0)),
-        ))?;
+        ))
+    }
+
+    fn pending(&mut self) -> Result<Resume, Fault<TryReserveError>> {
+        let step = self.begin()?;
         let request = self.request(step, ReflectMethod::OwnKeys, &[self.proxy]);
         let step = self.read(request, self.keys)?;
         let method = ReflectMethod::GetOwnPropertyDescriptor;
@@ -404,6 +410,117 @@ fn dropped_shadows() {
     }
 }
 
+/// Declining guest dispatch and rejecting a malformed prototype reply
+/// both release the key list and let the original cursor retry.
+#[test]
+fn rejected_proxy_steps() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut p = Intercept::new(&policy);
+        let iterator = Value::Object(ObjectId::new(p.iterator.0));
+        let initial = p.r.heap.for_in(p.iterator).unwrap();
+        let before = p.r.budget.used(Resource::MemoryBytes);
+        assert_eq!(
+            ready(next(&Local, &mut p.r.budget, &mut p.r.heap, iterator)),
+            Err(Fault::Unsupported)
+        );
+        assert!(!p.r.heap.has_work());
+        assert_eq!(p.r.heap.for_in(p.iterator).unwrap(), initial);
+
+        let second = p.pending().unwrap();
+        let step = p.read(second, Value::Undefined).unwrap();
+        let last = p.request(
+            step,
+            ReflectMethod::GetOwnPropertyDescriptor,
+            &[p.proxy, p.last],
+        );
+        let step = p.read(last, Value::Undefined).unwrap();
+        let parent = p.request(step, ReflectMethod::GetPrototypeOf, &[p.proxy]);
+        assert!(p.r.budget.used(Resource::MemoryBytes) > before);
+        assert!(matches!(p.read(parent, p.first), Err(Fault::InvalidState)));
+        assert!(!p.r.heap.has_work());
+        assert_eq!(p.r.budget.used(Resource::MemoryBytes), before);
+        assert_eq!(p.r.heap.for_in(p.iterator).unwrap(), initial);
+        assert!(
+            matches!(p.step().unwrap(), CallStep::Complete(BuiltinStep::Return(v)) if v == p.second)
+        );
+    }
+}
+
+/// Two outstanding steps can observe the same cursor. After the inner
+/// step publishes, the outer reply cannot overwrite the remaining queue.
+#[test]
+fn stale_reply_after_nested_step() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut p = Intercept::new(&policy);
+        let outer = p.pending().unwrap();
+        let inner = p.pending().unwrap();
+        let initial = p.r.heap.for_in(p.iterator).unwrap();
+        let reserved = p.r.budget.used(Resource::MemoryBytes);
+        assert!(matches!(p.read(outer, p.visible), Err(Fault::InvalidState)));
+        assert_eq!(p.r.heap.for_in(p.iterator).unwrap(), initial);
+        assert_eq!(p.r.budget.used(Resource::MemoryBytes), reserved);
+        assert!(
+            matches!(p.read(inner, p.visible).unwrap(), CallStep::Complete(BuiltinStep::Return(v)) if v == p.second)
+        );
+        let published = p.r.heap.for_in(p.iterator).unwrap();
+        let before = p.r.budget.used(Resource::MemoryBytes);
+        assert!(matches!(p.read(outer, p.visible), Err(Fault::InvalidState)));
+        assert!(!p.r.heap.has_work());
+        assert!(p.r.budget.used(Resource::MemoryBytes) < before);
+        assert_eq!(p.r.heap.for_in(p.iterator).unwrap(), published);
+        let step = p.begin().unwrap();
+        let last = p.request(
+            step,
+            ReflectMethod::GetOwnPropertyDescriptor,
+            &[p.proxy, p.last],
+        );
+        assert!(
+            matches!(p.read(last, p.visible).unwrap(), CallStep::Complete(BuiltinStep::Return(v)) if v == p.last)
+        );
+    }
+}
+
+/// Live keys need both a current object and a previous visit. An
+/// inconsistent cursor cannot silently finish or restart enumeration.
+#[test]
+fn inconsistent_saved_keys() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut r = Realm::new(&policy);
+        let target = r.object(None);
+        let a = r.define(target, "a", true);
+        let b = r.define(target, "b", true);
+        let iterator = r.start(Value::Object(target));
+        let Value::Object(id) = iterator else {
+            panic!()
+        };
+        let id = ForInId(id.index());
+        assert_eq!(r.next(iterator), Value::String(a));
+        let saved = r.heap.for_in(id).unwrap();
+        let mut no_object = saved;
+        no_object.object = None;
+        let mut no_visit = saved;
+        no_visit.visited = None;
+        for broken in [no_object, no_visit] {
+            r.heap
+                .batch()
+                .commit_for_in(&Local, &mut r.budget, id, broken)
+                .unwrap();
+            assert_eq!(
+                ready(next(&Local, &mut r.budget, &mut r.heap, iterator)),
+                Err(Fault::InvalidState)
+            );
+            assert_eq!(r.heap.for_in(id).unwrap(), broken);
+            assert!(!r.heap.has_work());
+        }
+        r.heap
+            .batch()
+            .commit_for_in(&Local, &mut r.budget, id, saved)
+            .unwrap();
+        assert_eq!(r.next(iterator), Value::String(b));
+        assert_eq!(r.next(iterator), Value::Undefined);
+    }
+}
+
 /// A shadow, a yielded key and the remaining fresh queue must all
 /// survive a snapshot. The next step uses the saved queue directly.
 #[test]
@@ -449,13 +566,7 @@ fn pending_proxy_keys() {
                     .unwrap()
                     .unwrap(),
             );
-            let step = ready(enumerate::begin(
-                &Local,
-                &mut p.r.budget,
-                &mut p.r.heap,
-                Value::Object(ObjectId::new(p.iterator.0)),
-            ))
-            .unwrap();
+            let step = p.begin().unwrap();
             let request = p.request(
                 step,
                 ReflectMethod::GetOwnPropertyDescriptor,
