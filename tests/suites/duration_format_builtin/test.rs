@@ -6,7 +6,7 @@ use std::thread;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, compile,
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 use jillclimb_temporal_test::check;
@@ -349,4 +349,111 @@ fn nested_reads() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// A subsecond smaller than the chosen precision still exposes seconds.
+/// Text hours stay outside the clock, so they cannot force a zero minute.
+#[test]
+fn partial_clock_before_truncation() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(
+        &realm,
+        "
+        const f = new Intl.DurationFormat('en', {
+            minutes:'numeric', minutesDisplay:'auto', secondsDisplay:'auto', fractionalDigits:2
+        });
+        const d = {hours:-1, nanoseconds:-1};
+        const parts = f.formatToParts(d);
+        f.format(d) === '-1 hr, 00.00' && parts.map(p => p.value).join('') === f.format(d) &&
+            parts.filter(p => !('unit' in p)).map(p => p.value).join('') === ', ' &&
+            !parts.some(p => p.unit === 'minute') && f.format({hours:-1}) === '-1 hr'
+    ",
+    );
+}
+
+/// A supported numbering system override is canonicalized. An unknown
+/// well-formed system preserves the locale extension and fractional defaults.
+#[test]
+fn numbering_system_override() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(
+        &realm,
+        "
+        const f = new Intl.DurationFormat('en-u-nu-latn', {numberingSystem:'tHaI'});
+        const r = f.resolvedOptions();
+        const g = new Intl.DurationFormat('en-u-nu-thai', {
+            numberingSystem:'foobar', microseconds:'numeric'
+        });
+        const s = g.resolvedOptions();
+        r.locale === 'en' && r.numberingSystem === 'thai' && f.format({seconds:1}) === '๑ sec' &&
+            s.locale === 'en-u-nu-thai' && s.numberingSystem === 'thai' &&
+            s.microsecondsDisplay === 'auto' && g.format({microseconds:1}) === '๐.๐๐๑ ms'
+    ",
+    );
+}
+
+/// Invalid receivers and locale options reject before any later getter
+/// can replace the required error with an unrelated guest exception.
+#[test]
+fn reject_before_later_reads() {
+    let realm = Realm::new(&Local, &Policy::default());
+    check(
+        &realm,
+        "
+        let reads = 0;
+        const bad = new Proxy({}, {get() { ++reads; throw 1 }});
+        function rejects(C, f) {
+            try { f(); } catch (e) { return e instanceof C; }
+            return false;
+        }
+        rejects(TypeError, () => Intl.DurationFormat.prototype.format.call(null, bad)) &&
+        rejects(TypeError, () => Temporal.Duration.prototype.toLocaleString.call({}, bad)) &&
+        rejects(RangeError, () => new Intl.DurationFormat('en', {
+            localeMatcher:'invalid', get numberingSystem() { return bad.x }
+        })) &&
+        rejects(RangeError, () => new Intl.DurationFormat('en', {
+            numberingSystem:'ab', get style() { return bad.x }
+        })) && reads === 0
+    ",
+    );
+}
+
+/// A primitive prototype from a proxy requires a metered walk to the
+/// target realm. Exhaustion after the getter returns bypasses guest catch.
+#[test]
+fn prototype_fallback_fuel() {
+    let policy = Policy::default();
+    let [direct, fallback] = [0, 1].map(|i| {
+        let source = format!(
+            "let t = function(){{}};
+             for (let k=0; k<48; ++k) t = t.bind(null);
+             const proto = [{{}}, 0][{i}];
+             const target = new Proxy(t, {{get() {{return proto}}}});
+             try {{ Reflect.construct(Intl.DurationFormat, [], target) }} catch(e) {{ false }}"
+        );
+        run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap()
+    });
+    for mut policy in [policy, Policy::permissive()] {
+        let [direct_cost, fallback_cost] = [&direct, &fallback].map(|program| {
+            let realm = Realm::new(&Local, &policy);
+            assert!(matches!(run(realm.execute(program)), Ok(Value::Object(_))));
+            let checkpoint = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+            checkpoint.budget().used(Resource::Fuel)
+        });
+        assert!(fallback_cost > direct_cost);
+        policy.set(Resource::Fuel, Limit::Finite(direct_cost));
+        assert!(matches!(
+            run(Realm::new(&Local, &policy).execute(&direct)),
+            Ok(Value::Object(_))
+        ));
+        let realm = Realm::new(&Local, &policy);
+        assert!(matches!(
+            run(realm.execute(&fallback)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+        ));
+        assert!(matches!(
+            run(realm.execute(&direct)),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+    }
 }
