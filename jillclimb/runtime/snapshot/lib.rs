@@ -7,7 +7,7 @@ use core::error::Error;
 use core::fmt;
 
 use jillclimb_code_history::CodeMigrationError;
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource, Stop};
 use jillclimb_snapshot_layout::Ledger;
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
@@ -484,6 +484,14 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         self.meter
             .charge(self.host, Resource::SnapshotWork, units)?;
         Ok(())
+    }
+
+    /// Poll the storage reservation after releasing scratch, then pass its
+    /// result here. Both meters keep their stops. A terminal decoder error
+    /// during traversal precedes a cancellation observed during cleanup.
+    pub fn after_cleanup(&self, cleanup: Result<(), Stop>) -> Result<(), Fault<H::Error>> {
+        self.meter.status()?;
+        cleanup.map_err(Stop::fault)
     }
 
     /// Borrow the remaining traversal allowance for a verifier with its

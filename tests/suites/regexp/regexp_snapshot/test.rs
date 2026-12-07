@@ -300,3 +300,30 @@ fn restore_rechecks_the_mutable_view() {
         }
     }
 }
+
+/// Exhausting the decoder inside the parser precedes cancellation when
+/// pattern storage is dropped. With enough work, cleanup still cancels.
+#[test]
+fn pattern_exhaustion_precedes_cleanup_cancellation() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        *host.mode.lock().unwrap() = Request::CancelOnDrop;
+        let mut limited = policy.clone();
+        let header_and_scratch = 1 + PatternExtent::for_units(1).unwrap().slots();
+        limited.set(Resource::SnapshotWork, Limit::Finite(header_and_scratch));
+        assert!(matches!(
+            verify(&host, &limited, "x", ""),
+            Err(SnapshotError::Fault(Fault::Exhausted(
+                Resource::SnapshotWork
+            )))
+        ));
+        assert!(host.cancel.swap(false, Relaxed));
+        assert!(matches!(
+            verify(&host, &policy, "x", ""),
+            Err(SnapshotError::Fault(Fault::Cancelled))
+        ));
+        assert!(host.cancel.swap(false, Relaxed));
+        *host.mode.lock().unwrap() = Request::Ready;
+        verify(&host, &policy, "x", "").unwrap();
+    }
+}

@@ -41,6 +41,6 @@ where
         Err(Error::Unsupported) => Err(Fault::Unsupported.into()),
     };
     drop(buffer);
-    guard.check(host)?;
+    input.after_cleanup(guard.poll(host))?;
     result
 }

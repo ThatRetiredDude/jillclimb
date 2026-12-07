@@ -844,6 +844,66 @@ fn metered_resume_depths() {
     }
 }
 
+/// A parked-frame check uses separate snapshot and storage budgets. A
+/// cancellation in scratch cleanup must leave the first terminal cause intact.
+#[test]
+fn resume_depth_exhaustion_precedes_cancellation_on_drop() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut original = Budget::new(&policy);
+        let program = ready(host.assemble(&mut original, &BLOCK, None)).unwrap();
+        let mut stream = Stream(Vec::new());
+        let checkpoint = Encoder::new(&host, &mut stream, &original, 1)
+            .unwrap()
+            .finish()
+            .unwrap();
+        let units = 1 + 2 * BLOCK.len();
+        for (mode, limit) in [
+            (Mode::CancelOnDrop, units - 1),
+            (Mode::CancelOnDrop, units),
+            (Mode::Normal, units),
+        ] {
+            *host.mode.lock().unwrap() = mode;
+            let mut ceiling = policy.clone();
+            ceiling.set(Resource::SnapshotWork, Limit::Finite(limit));
+            let mut reader = Input(stream.0.iter());
+            let (mut input, mut budget) =
+                Decoder::new(&host, &mut reader, &checkpoint, &ceiling, 1).unwrap();
+            let result = ready(program.snapshot_depth(&host, &mut budget, &mut input, Target(1)));
+            host.released(&budget);
+            if mode == Mode::CancelOnDrop {
+                assert!(host.cancelled.swap(false, Relaxed));
+                assert_eq!(budget.status::<Infallible>(), Err(Fault::Cancelled));
+                if limit < units {
+                    assert!(matches!(
+                        input.work(0),
+                        Err(SnapshotError::Fault(Fault::Exhausted(
+                            Resource::SnapshotWork
+                        )))
+                    ));
+                    assert!(
+                        matches!(
+                            result,
+                            Err(SnapshotError::Fault(Fault::Exhausted(
+                                Resource::SnapshotWork
+                            )))
+                        ),
+                        "{result:?}"
+                    );
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(SnapshotError::Fault(Fault::Cancelled))
+                    ));
+                }
+            } else {
+                assert_eq!(result.unwrap(), 1);
+                input.finish().unwrap();
+            }
+        }
+    }
+}
+
 /// An incorrect recorded cost is corrupt bytecode. A genuine host limit
 /// remains exhaustion. Neither failure publishes code or retains scratch.
 #[test]

@@ -238,7 +238,7 @@ impl<B: AsRef<[u8]>> Program<B> {
             |units| input.work(units),
         );
         drop(slots);
-        scratch.check(host)?;
+        input.after_cleanup(scratch.poll(host))?;
         depth?.ok_or(SnapshotError::Invalid)
     }
 
