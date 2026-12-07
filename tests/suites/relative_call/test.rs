@@ -426,3 +426,81 @@ fn regional_locales() {
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
     }
 }
+
+/// A throwing prototype getter skips locale reads. A primitive result must
+/// pay for following bound targets even when a restored constructor is used.
+#[test]
+fn metered_constructor_realm() {
+    let policy = Policy::permissive();
+    let script = |s: &str| run(compile(&Local, s, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(
+        r"
+        var F = Intl.RelativeTimeFormat, target = F;
+        for (let i = 0; i < 96; ++i) target = target.bind(null);
+        var saved = new F('en'), prototype = Object.getPrototypeOf(saved);
+        var result, trace = 1, choices = [prototype, null, false];
+        Object.defineProperty(target, 'prototype', {get() {
+            trace *= 2;
+            if (result === false) throw trace;
+            return result;
+        }});
+        var locales = {0: 'en', get length() { ++trace; return 1; }};
+        function make(index) {
+            result = choices[index];
+            try {
+                const f = Reflect.construct(F, [locales], target);
+                const earlier = saved.format(-0, 'days');
+                return trace === 3 && Object.getPrototypeOf(f) === prototype &&
+                    saved.resolvedOptions().numeric === 'always' &&
+                    earlier === f.format(-0, 'day') &&
+                    earlier !== f.format(0, 'day');
+            } catch (e) { return e; }
+        }
+    ",
+    );
+    let direct = script("make(0)");
+    let fallback = script("make(1)");
+    let abrupt = script("make(2)");
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        run(realm.execute(&setup)).unwrap();
+        let mut saved = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut saved).unwrap();
+        let restore = |limit| {
+            let mut limits = policy.clone();
+            limits.set(Resource::Fuel, limit);
+            run(Realm::restore(
+                &Local,
+                &limits,
+                &checkpoint,
+                &mut saved.input(),
+            ))
+            .unwrap()
+        };
+        let measure = |realm: &Realm<'_, Local>, program, expected| {
+            assert_eq!(run(realm.execute(program)).unwrap(), expected);
+            let end = realm.snapshot(&mut Output::new(encoding)).unwrap();
+            end.budget().used(Resource::Fuel)
+        };
+        let early = measure(&realm, &abrupt, Value::Number(2.0));
+        let supplied = measure(&restore(Limit::Unlimited), &direct, Value::Boolean(true));
+        let walked = measure(&restore(Limit::Unlimited), &fallback, Value::Boolean(true));
+        assert!(early < supplied && supplied < walked);
+        for (program, cap, expected) in [
+            (&abrupt, early, Value::Number(2.0)),
+            (&direct, supplied, Value::Boolean(true)),
+            (&fallback, walked, Value::Boolean(true)),
+        ] {
+            assert_eq!(
+                measure(&restore(Limit::Finite(cap)), program, expected),
+                cap
+            );
+        }
+        for cap in [early, supplied, walked - 1] {
+            assert!(matches!(
+                run(restore(Limit::Finite(cap)).execute(&fallback)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+        }
+    }
+}
