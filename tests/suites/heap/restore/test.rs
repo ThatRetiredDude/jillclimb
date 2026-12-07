@@ -154,6 +154,45 @@ fn localized_cursor(setup: &str, check: &str) {
     }
 }
 
+/// Restore preserves the cursor alias captured by a coercion method.
+/// Nested lookups advance it once and leave previously returned records independent.
+#[test]
+fn nested_segment_cursor() {
+    localized_cursor(
+        r"
+        const cluster = '\ud83d\ude00\ufe0f';
+        const input = '\r\n' + cluster + '\ud800';
+        const parts = new Intl.Segmenter('en').segment(input);
+        const cursor = parts[Symbol.iterator](), alias = cursor;
+        const first = cursor.next().value;
+        first.index = 99;
+        let log = '';
+        const index = {
+            [Symbol.toPrimitive](hint) {
+                log += hint;
+                const inner = parts.containing({valueOf() {
+                    log += alias.next().value.index;
+                    return 3;
+                }});
+                return inner.segment === cluster && inner.index === 2 ? -0 : 3;
+            }
+        };
+        first.segment === '\r\n' && first.input === input;
+    ",
+        r"
+        const match = parts.containing(index);
+        const tail = cursor.next(), done = alias.next();
+        done.value = 2;
+        const again = cursor.next();
+        cursor === alias && log === 'number2' &&
+            first.index === 99 && match !== first && match.index === 0 &&
+            match.segment === first.segment && match.input === input &&
+            !tail.done && tail.value.index === 5 && tail.value.segment === '\ud800' &&
+            done.done && again.done && again !== done && again.value === undefined;
+    ",
+    );
+}
+
 /// Greek sentence boundaries apply to lookahead, containing and the
 /// reconstruction of a saved iterator at a locale-specific break.
 #[test]
