@@ -365,3 +365,81 @@ fn iterate_past_a_resumed_match() {
         }
     }
 }
+
+fn check_segmentation(source: &str) {
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Hebrew letter pairs join across a double quote and ignored marks (WB7b/c).
+/// CRLF stays together. A following Latin letter must not join the same way.
+#[test]
+fn hebrew_word_lookahead() {
+    let source = r"
+        const input = 'א\u0022\u0301ב\r\nא\u0022\u0301z';
+        const words = new Intl.Segmenter('en', {granularity: 'word'}).segment(input);
+        const it = words[Symbol.iterator]();
+        function part(start, text, word) {
+            const row = it.next();
+            const end = words.containing(start + text.length - 1);
+            return !row.done && row.value.input === input && row.value.index === start &&
+                row.value.segment === text && row.value.isWordLike === word &&
+                end.index === start && end.segment === text && end.isWordLike === word;
+        }
+        part(0, 'א\u0022\u0301ב', true) && part(4, '\r\n', false) &&
+            part(6, 'א', true) && part(7, '\u0022\u0301', false) &&
+            part(9, 'z', true) && it.next().done;
+    ";
+    check_segmentation(source);
+}
+
+/// Both CLDR Greek question marks terminate SB8 lookahead before a later
+/// lowercase letter. End of input must also stop the search.
+#[test]
+fn greek_sentence_lookahead() {
+    let source = r"
+        const options = {granularity: 'sentence'};
+        const el = new Intl.Segmenter('el', options);
+        const en = new Intl.Segmenter('en', options);
+        function check(mark) {
+            const middle = '0' + mark + ' ';
+            const text = 'A. ' + middle + 'b';
+            const s = el.segment(text);
+            const first = s.containing(0), second = s.containing(4), last = s.containing(6);
+            return en.segment(text).containing(3).segment === text &&
+                first.segment === 'A. ' && second.segment === middle && second.index === 3 &&
+                last.segment === 'b' && last.index === 6 && !('isWordLike' in second);
+        }
+        check(';') && check('\u037e') &&
+            en.segment('A. 0').containing(3).segment === '0' &&
+            en.segment('A. 0b').containing(3).segment === 'A. 0b';
+    ";
+    check_segmentation(source);
+}
+
+/// Wrong object brands fail before coercing arguments. Successful segmentation
+/// of a number retains the converted string as the input.
+#[test]
+fn segmenter_brands_before_coercion() {
+    let source = r"
+        const s = new Intl.Segmenter('en');
+        const parts = s.segment(123), it = parts[Symbol.iterator]();
+        const second = parts.containing(1);
+        let calls = 0;
+        const probe = {
+            toString() { calls++; return 'x'; },
+            valueOf() { calls++; return 1; }
+        };
+        function rejected(method, receiver) {
+            try { method.call(receiver, probe); return false; }
+            catch (error) { return error instanceof TypeError; }
+        }
+        second.input === '123' && second.index === 1 && second.segment === '2' &&
+            rejected(s.segment, parts) && rejected(parts.containing, s) &&
+            rejected(s.resolvedOptions, it) && rejected(parts[Symbol.iterator], it) &&
+            rejected(it.next, parts) && calls === 0 && it.next().value.index === 0;
+    ";
+    check_segmentation(source);
+}
