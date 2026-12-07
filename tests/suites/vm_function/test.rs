@@ -414,6 +414,38 @@ fn default_forwarding_bypasses_iterator() {
     );
 }
 
+/// A derived arrow captures an initially absent receiver and a live
+/// new.target. Super initializes the receiver without retargeting either arrow.
+#[test]
+fn derived_lexical_receiver_and_target() {
+    expect(
+        r#"
+        class Base {
+            constructor() { this.fromBase = () => new.target; }
+        }
+        class Child extends Base {
+            constructor() {
+                const self = () => this, target = () => new.target;
+                let denied = false;
+                try { self(); }
+                catch (e) { denied = e instanceof ReferenceError; }
+                if (!denied || target() !== Child) throw 1;
+                super();
+                this.self = self;
+                this.target = target;
+            }
+        }
+        function ordinary() {
+            'use strict';
+            return this === undefined && new.target === undefined;
+        }
+        const v = new Child();
+        this === globalThis && ordinary() && v.self.call(null) === v &&
+            v.target() === Child && v.fromBase() === Child;
+        "#,
+    );
+}
+
 /// A derived constructor can return an object before binding this.
 /// Missing super and primitive returns have distinct completion errors.
 #[test]

@@ -775,8 +775,19 @@ impl HeapAction<'_> {
                     pin!(literal.value(host, budget, heap, integers, program, context)).await?;
                 Step::Write(dst, value)
             }
-            Self::This(dst) => {
-                if let Some(binding) = bindings.env.this(host, budget, bindings.scope)? {
+            Self::This(dst) | Self::NewTarget(dst) => {
+                let binding = bindings.env.this(host, budget, bindings.scope)?;
+                if matches!(self, Self::NewTarget(_)) {
+                    let Some(binding) = binding else {
+                        return Err(Fault::InvalidState);
+                    };
+                    let value = if let Some(id) = binding.new_target {
+                        Value::Object(id)
+                    } else {
+                        Value::Undefined
+                    };
+                    Step::Write(dst, value)
+                } else if let Some(binding) = binding {
                     if let Some(receiver) = binding.receiver() {
                         Step::Write(dst, receiver)
                     } else {
@@ -785,18 +796,6 @@ impl HeapAction<'_> {
                 } else {
                     Step::Write(dst, Value::Object(heap.intrinsic(Intrinsic::Global)?))
                 }
-            }
-            Self::NewTarget(dst) => {
-                let binding = bindings
-                    .env
-                    .this(host, budget, bindings.scope)?
-                    .ok_or(Fault::InvalidState)?;
-                let value = if let Some(id) = binding.new_target {
-                    Value::Object(id)
-                } else {
-                    Value::Undefined
-                };
-                Step::Write(dst, value)
             }
             Self::Function(op) => {
                 // Match the wide step directly to avoid a second copy
