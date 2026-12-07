@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use bytecode::{
-    BinaryOp, CallKind, CodeHost, Condition, Constant, Cursor, Instruction, Register, Target,
+    BinaryOp, CallKind, CodeHost, Condition, Constant, Cursor, Forward, Instruction, Register,
+    Target,
 };
 use lower_core::{Pass, Slot, Task};
 use policy::Fault;
@@ -171,6 +172,39 @@ where
         return pass.push(dst, Task::Node(id));
     }
     suffix(pass, dst, node, Role::Value, None)
+}
+
+/// Capture a callable and its receiver at the point the reference is
+/// evaluated. Class decorators invoke the pair only after element definition.
+pub fn capture<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    id: Id,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step>,
+{
+    let id = pass.ungroup(id)?;
+    let node = pass.node(id)?;
+    let receiver = pass.after(dst)?;
+    if node.kind == Kind::Identifier {
+        return named_reference(pass, dst, receiver, id);
+    }
+    if property(pass, node)? {
+        return pass.push(dst, Step(Operation::Suffix(id, Role::Receiver, None)));
+    }
+    // Value expressions may clobber the entire suffix, including the
+    // receiver register. Clear it after the expression has finished.
+    let constant = pass.constant(Constant::Undefined)?;
+    pass.push(
+        dst,
+        Task::Emit(Instruction::LoadConstant {
+            dst: receiver,
+            constant,
+        }),
+    )?;
+    pass.push(dst, Task::Node(id))
 }
 
 pub fn resume<H, F>(
@@ -352,10 +386,7 @@ where
     if node.kind == Kind::Chain {
         // One exit for the entire chain. A nullish guard skips all remaining
         // property keys and arguments without allocating a branch fixup list.
-        let jump = Instruction::Jump {
-            target: Target(u32::MAX),
-        };
-        let enter = pass.emit(jump)?;
+        let enter = pass.forward(Forward::Jump)?;
         let exit = pass.current();
         let skipped = match role {
             Role::Value | Role::Receiver => Constant::Undefined,
@@ -369,7 +400,7 @@ where
                 src: dst,
             })?;
         }
-        let end = pass.emit(jump)?;
+        let end = pass.forward(Forward::Jump)?;
         pass.patch(enter, pass.current())?;
         pass.push(dst, Task::Patch(end))?;
         return pass.push(dst, Step(Operation::Suffix(first, role, Some(exit))));
@@ -455,19 +486,32 @@ where
     }
     pass.push(dst, Step(Operation::Arguments(args)))?;
     if named {
-        // Resolve once. A getter or @@unscopables hook can change the
-        // property or its visibility without changing this call's base.
-        pass.take(callee)?;
-        let name = pass.name(reference)?;
-        let reference = pass.resolve(name)?;
-        pass.emit(Instruction::GetResolved { dst, reference })?;
-        pass.emit(Instruction::WithBase {
-            dst: last,
-            reference,
-        })?;
-        return pass.end_reference(reference);
+        return named_reference(pass, dst, last, callee);
     }
     pass.push(dst, Step(Operation::Suffix(callee, role, short)))
+}
+
+/// Resolve once. A getter or @@unscopables hook can change the property
+/// or its visibility without changing this call's base.
+fn named_reference<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    dst: Register,
+    receiver: Register,
+    id: Id,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task>,
+{
+    let node = pass.take(id)?;
+    let name = pass.name(node)?;
+    let reference = pass.resolve(name)?;
+    pass.emit(Instruction::GetResolved { dst, reference })?;
+    pass.emit(Instruction::WithBase {
+        dst: receiver,
+        reference,
+    })?;
+    pass.end_reference(reference)
 }
 
 fn property<H, F>(pass: &Pass<'_, H, F>, mut node: Node) -> Result<bool, Fault<H::Error>>

@@ -3,9 +3,10 @@
 #![no_std]
 
 use bytecode::{
-    Builder, CodeHost, Constant, ConstantId, Cursor, Function, FunctionId, Instruction, Layout,
-    Limbs, Register, Sections, Target, Text,
+    Builder, BytecodeError, CodeHost, Constant, ConstantId, Cursor, Forward, Function, FunctionId,
+    Instruction, Layout, Limbs, Register, Sections, Target, Text,
 };
+use patches::{PendingWrites, Site};
 use policy::{Budget, Fault, Resource};
 use syntax::{Id, Kind, Node};
 
@@ -109,6 +110,33 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         node.token.text(self.source).ok_or(Fault::InvalidState)
     }
 
+    pub fn definition_head(&self, node: Node) -> Result<Id, Fault<H::Error>> {
+        node.definition_head(self.nodes).ok_or(Fault::InvalidState)
+    }
+
+    /// A class prefix can belong to the class itself or to its enclosing
+    /// export. Only the latter lies outside the constructor's source text.
+    pub fn class_prefix(&self, node: Node) -> Result<Option<Id>, Fault<H::Error>> {
+        let first = node.first_child.ok_or(Fault::InvalidState)?;
+        if self.node(first)?.kind == Kind::Decorators {
+            return Ok(Some(first));
+        }
+        if node.kind == Kind::ClassDeclaration
+            && let Some(id) = node.parent
+            // The script or module root is outside this slice.
+            && id.index() != self.nodes.len()
+        {
+            let outer = self.node(id)?;
+            if matches!(outer.kind, Kind::ExportDeclaration | Kind::ExportDefault) {
+                let first = outer.first_child.ok_or(Fault::InvalidState)?;
+                if self.node(first)?.kind == Kind::Decorators {
+                    return Ok(Some(first));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Consume a node. The node count bounds traversal even with unlimited quotas.
     pub fn take(&mut self, id: Id) -> Result<Node, Fault<H::Error>> {
         self.remaining = self.remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
@@ -172,7 +200,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 
     /// Enqueue function bodies from the opposite end of the stack. Draining
     /// them in ID order after the current region keeps instruction ranges
-    /// disjoint even for nested functions. Each entry owns a distinct node.
+    /// disjoint even for nested functions.
     pub fn defer<T>(&mut self, dst: Register, step: T) -> Result<FunctionId, Fault<H::Error>>
     where
         F: Slot<T>,
@@ -350,12 +378,44 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(target)
     }
 
-    /// Patch a branch to an already known instruction boundary.
-    pub fn patch(&mut self, from: Target, to: Target) -> Result<(), Fault<H::Error>> {
-        if let Some(builder) = &mut self.builder {
-            builder.patch(from, to)?;
+    /// Sizing reserves the same ordinal but has no image to write.
+    fn reserve(&mut self, edge: Forward) -> Result<Option<Site>, Fault<H::Error>> {
+        let next = self
+            .layout
+            .instructions
+            .checked_add(1)
+            .ok_or(Fault::Overflow)?;
+        let site = match &mut self.builder {
+            Some(builder) => Some(Site::open(*builder, edge)?),
+            None => None,
+        };
+        self.layout.instructions = next;
+        Ok(site)
+    }
+
+    pub fn forward(&mut self, edge: Forward) -> Result<Pending, Fault<H::Error>> {
+        let site = self.reserve(edge)?;
+        Ok(Pending { site, edge })
+    }
+
+    pub fn jump(&mut self) -> Result<Jump, Fault<H::Error>> {
+        let target = self.current();
+        let site = self.reserve(Forward::Jump)?;
+        Ok(Jump { target, site })
+    }
+
+    pub fn handler(&mut self, dst: Register, scopes: u32) -> Result<Handler, Fault<H::Error>> {
+        let site = self.reserve(Forward::Handler { dst, scopes })?;
+        Ok(Handler { site, dst, scopes })
+    }
+
+    pub fn patch(&mut self, from: impl Into<Pending>, to: Target) -> Result<(), Fault<H::Error>> {
+        let Pending { site, edge } = from.into();
+        match (&mut self.builder, site) {
+            (Some(builder), Some(site)) => builder.resolve(site, edge, to),
+            (None, None) => Ok(()),
+            (Some(_), None) | (None, Some(_)) => Err(Fault::Bytecode(BytecodeError::ForeignPatch)),
         }
-        Ok(())
     }
 
     pub fn constant(&mut self, value: Constant) -> Result<ConstantId, Fault<H::Error>> {
@@ -444,6 +504,62 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
     }
 }
 
+/// A site on the private lowering stack. Each pass starts at depth zero
+/// and owns a single exclusive view of the stack until all steps complete.
+#[derive(Clone, Copy, Debug)]
+pub struct Pending {
+    site: Option<Site>,
+    edge: Forward,
+}
+
+/// A loop or finalizer uses its jump as a known destination in both passes.
+#[derive(Clone, Copy, Debug)]
+pub struct Jump {
+    target: Target,
+    site: Option<Site>,
+}
+
+impl Jump {
+    pub const fn target(self) -> Target {
+        self.target
+    }
+}
+
+impl From<Jump> for Pending {
+    fn from(jump: Jump) -> Self {
+        Self {
+            site: jump.site,
+            edge: Forward::Jump,
+        }
+    }
+}
+
+/// Destructuring also uses the handler's destination as a scratch register.
+#[derive(Clone, Copy, Debug)]
+pub struct Handler {
+    site: Option<Site>,
+    dst: Register,
+    scopes: u32,
+}
+
+impl Handler {
+    pub const fn dst(self) -> Register {
+        self.dst
+    }
+}
+
+impl From<Handler> for Pending {
+    fn from(handler: Handler) -> Self {
+        Self {
+            site: handler.site,
+            edge: Forward::Handler {
+                dst: handler.dst,
+                scopes: handler.scopes,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum Task {
     Finish,
@@ -451,13 +567,16 @@ pub enum Task {
     FunctionBody(Id, bool),
     Named(Id, ConstantId),
     Computed(Id, Register),
+    /// Evaluate a callable reference, saving its receiver for a delayed call.
+    Callee(Id),
     Pattern(Id, PatternMode),
     Abrupt(Exit),
     /// Cleanup marker consumed by the for-of compiler after its body.
     Iteration(Cleanup),
-    Statements(Id),
+    /// Current item and the first resource declaration still to be reached.
+    Statements(Id, Option<Id>),
     Emit(Instruction),
-    Patch(Target),
+    Patch(Pending),
 }
 
 /// Destructuring either initializes a lexical binding or writes a reference.
@@ -477,7 +596,7 @@ pub enum Exit {
 /// stores its path, enters cleanup, then resumes through a static branch.
 #[derive(Clone, Copy)]
 pub struct Cleanup {
-    pub entry: Target,
+    pub entry: Jump,
     pub dispatch: Option<Target>,
     pub path: Register,
 }

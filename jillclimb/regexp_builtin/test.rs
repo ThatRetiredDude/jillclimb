@@ -1,11 +1,11 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::fmt;
 use std::future::pending;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use call::{BuiltinStep, Call, ErrorKind};
@@ -159,19 +159,19 @@ impl Realm {
 
 #[derive(Default)]
 struct Provider {
-    cancelled: Rc<Cell<bool>>,
-    cancel_on_release: Cell<bool>,
-    match_requests: Cell<usize>,
-    views: Rc<Views>,
-    failure: Cell<Option<(usize, Mode)>>,
-    pattern_requests: Cell<usize>,
-    refuse_pattern: Cell<bool>,
+    cancelled: Arc<AtomicBool>,
+    cancel_on_release: AtomicBool,
+    match_requests: AtomicUsize,
+    views: Arc<Views>,
+    failure: Mutex<Option<(usize, Mode)>>,
+    pattern_requests: AtomicUsize,
+    refuse_pattern: AtomicBool,
 }
 
 impl Host for Provider {
     type Error = fmt::Error;
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -189,16 +189,16 @@ impl HeapHost for Provider {
 impl PatternHost for Provider {
     type PatternBuffer = Scratch;
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
-        self.pattern_requests.set(self.pattern_requests.get() + 1);
-        if self.refuse_pattern.get() {
+        self.pattern_requests.fetch_add(1, Relaxed);
+        if self.refuse_pattern.load(Relaxed) {
             return Err(fmt::Error);
         }
         Ok(Scratch {
             units: vec![PatternSlot::default(); count],
             cancel: self
                 .cancel_on_release
-                .get()
-                .then(|| Rc::clone(&self.cancelled)),
+                .load(Relaxed)
+                .then(|| Arc::clone(&self.cancelled)),
         })
     }
 }
@@ -207,9 +207,9 @@ impl MatchHost for Provider {
     type MatchBuffer = Frames;
 
     async fn regexp_match(&self, mut count: usize) -> Result<Self::MatchBuffer, Self::Error> {
-        let request = self.match_requests.get() + 1;
-        self.match_requests.set(request);
-        if let Some((at, mode)) = self.failure.get()
+        let request = self.match_requests.fetch_add(1, Relaxed) + 1;
+        let failure = *self.failure.lock().unwrap();
+        if let Some((at, mode)) = failure
             && at == request
         {
             match mode {
@@ -218,20 +218,20 @@ impl MatchHost for Provider {
                 Mode::Suspend => pending::<()>().await,
             }
         }
-        self.views.live.set(self.views.live.get() + 1);
+        self.views.live.fetch_add(1, Relaxed);
         Ok(Frames {
             data: vec![MatchFrame::default(); count + 1],
-            views: Rc::clone(&self.views),
-            cancelled: Rc::clone(&self.cancelled),
+            views: Arc::clone(&self.views),
+            cancelled: Arc::clone(&self.cancelled),
         })
     }
 }
 
 #[derive(Default)]
 struct Views {
-    live: Cell<usize>,
-    count: Cell<usize>,
-    target: Cell<Option<(usize, Change)>>,
+    live: AtomicUsize,
+    count: AtomicUsize,
+    target: Mutex<Option<(usize, Change)>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -244,24 +244,23 @@ enum Change {
 
 struct Frames {
     data: Vec<MatchFrame>,
-    views: Rc<Views>,
-    cancelled: Rc<Cell<bool>>,
+    views: Arc<Views>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Frames {
     fn length(&self) -> usize {
         let length = self.data.len() - 1;
-        let number = self.views.count.get() + 1;
-        self.views.count.set(number);
-        if let Some((at, change)) = self.views.target.get()
+        let number = self.views.count.fetch_add(1, Relaxed) + 1;
+        if let Some((at, change)) = *self.views.target.lock().unwrap()
             && at == number
         {
             match change {
                 Change::Short => return length - 1,
                 Change::Long => return length + 1,
-                Change::Cancel => self.cancelled.set(true),
+                Change::Cancel => self.cancelled.store(true, Relaxed),
                 Change::LongCancel => {
-                    self.cancelled.set(true);
+                    self.cancelled.store(true, Relaxed);
                     return length + 1;
                 }
             }
@@ -285,13 +284,13 @@ impl AsMut<[MatchFrame]> for Frames {
 
 impl Drop for Frames {
     fn drop(&mut self) {
-        self.views.live.set(self.views.live.get() - 1);
+        self.views.live.fetch_sub(1, Relaxed);
     }
 }
 
 struct Scratch {
     units: Vec<PatternSlot>,
-    cancel: Option<Rc<Cell<bool>>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 impl AsRef<[PatternSlot]> for Scratch {
     fn as_ref(&self) -> &[PatternSlot] {
@@ -306,7 +305,7 @@ impl AsMut<[PatternSlot]> for Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         if let Some(cancel) = &self.cancel {
-            cancel.set(true);
+            cancel.store(true, Relaxed);
         }
     }
 }
@@ -408,7 +407,7 @@ fn meter_text_generation() {
     assert_eq!(realm.budget.used(Resource::MemoryBytes), used);
     let mut realm = Realm::new(&Policy::permissive());
     let input = Value::String(realm.string("x"));
-    realm.host.cancelled.set(true);
+    realm.host.cancelled.store(true, Relaxed);
     assert_eq!(
         realm.invoke(RegExpMethod::Escape, Value::Null, &[input]),
         Err(Fault::Cancelled)
@@ -507,9 +506,9 @@ fn constructor_failures() {
             );
             assert_eq!(realm.budget.used(Resource::MemoryBytes), used);
         }
-        assert_eq!(realm.host.pattern_requests.get(), 2);
+        assert_eq!(realm.host.pattern_requests.load(Relaxed), 2);
         let used = realm.budget.used(Resource::MemoryBytes);
-        realm.host.refuse_pattern.set(true);
+        realm.host.refuse_pattern.store(true, Relaxed);
         assert_eq!(
             realm.invoke(
                 RegExpMethod::Constructor,
@@ -519,7 +518,7 @@ fn constructor_failures() {
             Err(Fault::Host(fmt::Error))
         );
         assert_eq!(realm.budget.used(Resource::MemoryBytes), used);
-        realm.host.refuse_pattern.set(false);
+        realm.host.refuse_pattern.store(false, Relaxed);
         let result = realm
             .invoke(
                 RegExpMethod::Constructor,
@@ -768,7 +767,7 @@ fn cancel_on_scratch_release() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut realm = Realm::new(&policy);
         let invalid = [Value::String(realm.string("("))];
-        realm.host.cancel_on_release.set(true);
+        realm.host.cancel_on_release.store(true, Relaxed);
         assert_eq!(
             realm.invoke(RegExpMethod::Constructor, Value::Undefined, &invalid),
             Err(Fault::Cancelled)
@@ -790,13 +789,13 @@ fn cancel_on_scratch_release() {
             let key = realm.last_index(id).key;
             realm.define(id, key, Partial::value(Value::Number(-0.0)));
             let history = realm.heap.regexp_history().unwrap();
-            realm.host.cancel_on_release.set(true);
+            realm.host.cancel_on_release.store(true, Relaxed);
             assert_eq!(
                 realm.invoke(method, Value::Object(id), &arg),
                 Err(Fault::Cancelled)
             );
             assert_eq!(realm.budget.used(Resource::HostOperations), 0);
-            realm.host.cancelled.set(false);
+            realm.host.cancelled.store(false, Relaxed);
             assert_eq!(realm.budget.check(&realm.host), Err(Fault::Cancelled));
             let mut inspect = Budget::new(&policy);
             let last = LastIndex::get(&realm.host, &mut inspect, &realm.heap, id).unwrap();
@@ -878,7 +877,7 @@ fn fault_at_every_growth() {
         let ok = Ok(BuiltinStep::Return(Value::Boolean(true)));
         let memory = realm.budget.used(Resource::MemoryBytes);
         assert_eq!(realm.invoke(RegExpMethod::Test, receiver, &args), ok);
-        let requests = realm.host.match_requests.get();
+        let requests = realm.host.match_requests.load(Relaxed);
         assert!(requests > 1);
         let key = realm.last_index(id).key;
         assert!(
@@ -895,8 +894,8 @@ fn fault_at_every_growth() {
         );
         for step in 1..=requests {
             for mode in [Mode::Refuse, Mode::Short, Mode::Suspend] {
-                realm.host.match_requests.set(0);
-                realm.host.failure.set(Some((step, mode)));
+                realm.host.match_requests.store(0, Relaxed);
+                *realm.host.failure.lock().unwrap() = Some((step, mode));
                 let before = realm.budget.used(Resource::Fuel);
                 {
                     let call = Call {
@@ -927,7 +926,7 @@ fn fault_at_every_growth() {
                 assert!(realm.last_index(id).value.same_value(Value::Number(-0.0)));
             }
         }
-        realm.host.failure.set(None);
+        *realm.host.failure.lock().unwrap() = None;
         assert_eq!(realm.invoke(RegExpMethod::Test, receiver, &args), ok);
         assert_eq!(realm.last_index(id).value, Value::Number(5.0));
     }
@@ -997,9 +996,9 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
     let memory = realm.budget.used(Resource::MemoryBytes);
     let slots = realm.heap.slot_count().unwrap();
     let history = realm.heap.regexp_history().unwrap();
-    realm.host.views.target.set(target);
+    *realm.host.views.target.lock().unwrap() = target;
     let result = realm.invoke(method, receiver, &args);
-    assert_eq!(realm.host.views.live.get(), 0);
+    assert_eq!(realm.host.views.live.load(Relaxed), 0);
     assert_eq!(realm.budget.used(Resource::HostOperations), 0);
     assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
     let Some((at, change)) = target else {
@@ -1008,7 +1007,7 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
             "{method:?} {result:?}"
         );
         assert_ne!(realm.heap.regexp_history().unwrap(), history);
-        return realm.host.views.count.get();
+        return realm.host.views.count.load(Relaxed);
     };
     let expected = match change {
         Change::Short | Change::Long => Fault::Capacity,
@@ -1017,14 +1016,14 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
     assert_eq!(result, Err(expected), "{method:?} {at} {change:?}");
     assert_eq!(realm.heap.regexp_history().unwrap(), history);
     assert_eq!(realm.heap.slot_count().unwrap(), slots);
-    realm.host.cancelled.set(false);
+    realm.host.cancelled.store(false, Relaxed);
     let mut inspect = Budget::new(policy);
     let last = LastIndex::get(&realm.host, &mut inspect, &realm.heap, id).unwrap();
     assert!(last.value.same_value(Value::Number(-0.0)));
     if matches!(change, Change::Cancel | Change::LongCancel) {
         assert_eq!(realm.budget.check(&realm.host), Err(Fault::Cancelled));
     } else {
-        realm.host.views.target.set(None);
+        *realm.host.views.target.lock().unwrap() = None;
         assert!(matches!(
             realm.invoke(method, receiver, &args),
             Ok(BuiltinStep::Return(_))

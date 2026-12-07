@@ -10,14 +10,14 @@ use core::pin::pin;
 use disposal::{Action, List, Mode, ResourceId, Stack};
 use duration::Duration;
 use for_in::Replay;
-use heap_record::{KeyRole, Record};
+use heap_record::{KeyRole, Parameter, Record};
 use heap_storage::Storage;
 use intrinsic::{Builtin, Intrinsic, IteratorField, WellKnownSymbol};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use private_element::{Link, Member};
 use property::{Change, Descriptor, Kind, Partial, array_index};
 use property_index::Links;
-use segment::{Granularity, Segments};
+use segment::Segments;
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use string_index::{Index, Placement};
 use value::{
@@ -35,22 +35,24 @@ pub use object_kind::{
 };
 pub use private_element::{PrivateBinding, PrivateElement, PrivateSet};
 
+pub const INTL_FALLBACK: &str = "IntlLegacyConstructedSymbol";
+
 const LENGTH: &[u16] = &[108, 101, 110, 103, 116, 104];
 
 /// Both views must expose the same stable, initialized storage. Only the
 /// caller's requested number of slots may be exposed.
 pub trait HeapHost: Host {
-    type HeapSlots: AsRef<[HeapSlot]> + AsMut<[HeapSlot]>;
-    type StringUnits: AsRef<[u16]> + AsMut<[u16]>;
+    type HeapSlots: AsRef<[HeapSlot]> + AsMut<[HeapSlot]> + Send + Sync;
+    type StringUnits: AsRef<[u16]> + AsMut<[u16]> + Send + Sync;
 
     fn heap_slots(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::HeapSlots, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::HeapSlots, Self::Error>> + Send;
     fn string_units(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::StringUnits, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::StringUnits, Self::Error>> + Send;
 }
 
 pub struct Heap<H: HeapHost> {
@@ -93,8 +95,10 @@ impl<H: HeapHost> Heap<H> {
             work: Work::new(),
             cursor: Cursor {
                 realm: RealmId::PRIMARY,
+                last_global: None,
                 slots: 0,
                 replacements: 0,
+                parameters: 0,
                 units: 0,
                 last_string: None,
                 last_template: None,
@@ -385,6 +389,19 @@ impl<H: HeapHost> Heap<H> {
         Ok(scope.get())
     }
 
+    pub const fn has_secondary(&self) -> bool {
+        self.cursor.last_global.is_some()
+    }
+
+    /// Link every restored intrinsic table back to its global scope.
+    pub fn global_at(&self, index: u32) -> Result<Option<(RealmId, u32)>, Fault<H::Error>> {
+        if let Entry::Realm(scope) = self.slot(index)? {
+            let realm = RealmId::new(index.checked_add(1).ok_or(Fault::Overflow)?);
+            return Ok(Some((realm, scope.get())));
+        }
+        Ok(None)
+    }
+
     pub fn enter_realm(&mut self, realm: RealmId) -> Result<(), Fault<H::Error>> {
         self.global_scope(realm)?;
         self.cursor.realm = realm;
@@ -416,33 +433,28 @@ impl<H: HeapHost> Heap<H> {
     }
 
     pub fn symbol(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
-        match self.slot(id.index())? {
-            Entry::Symbol(description) => Ok(description),
-            Entry::RegisteredSymbol(key) => Ok(Some(key)),
-            Entry::Empty
-            | Entry::Argument { .. }
-            | Entry::RegExpHead(_)
-            | Entry::RegExpTail(_)
-            | Entry::DurationTail(_)
-            | Entry::FinalizationCell { .. }
-            | Entry::BoundArgument(_)
-            | Entry::JointItem(_)
-            | Entry::Pending(..)
-            | Entry::Root(_)
-            | Entry::Realm(_)
-            | Entry::Template { .. }
-            | Entry::String { .. }
-            | Entry::Resource { .. }
-            | Entry::Object(_)
-            | Entry::Parameter(_)
-            | Entry::ClassField(_)
-            | Entry::Private(_)
-            | Entry::Export { .. }
-            | Entry::Namespace(_)
-            | Entry::ForIn(_)
-            | Entry::ForInKey(_)
-            | Entry::Property(_) => Err(Fault::InvalidState),
+        Ok(match self.read_symbol(id)? {
+            Symbol::Unique(description) => description,
+            Symbol::Registered(key) => Some(key),
+        })
+    }
+
+    pub fn symbol_key(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
+        Ok(match self.read_symbol(id)? {
+            Symbol::Unique(_) => None,
+            Symbol::Registered(key) => Some(key),
+        })
+    }
+
+    fn read_symbol(&self, id: SymbolId) -> Result<Symbol, Fault<H::Error>> {
+        let slot = self.slot(id.index())?;
+        if let Entry::Symbol(description) = slot {
+            return Ok(Symbol::Unique(description));
         }
+        if let Entry::RegisteredSymbol(key) = slot {
+            return Ok(Symbol::Registered(key));
+        }
+        Err(Fault::InvalidState)
     }
 
     /// The global symbol registry is private to this running instance.
@@ -469,11 +481,34 @@ impl<H: HeapHost> Heap<H> {
         key: StringId,
     ) -> Result<Option<SymbolId>, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
+        self.lookup_registered(key, || budget.charge(host, Resource::Fuel, 1))
+    }
+
+    /// Live queries and snapshot admission search the same interned keys.
+    /// Each caller charges its own quota for every slot visited.
+    fn lookup_registered<E>(
+        &self,
+        key: StringId,
+        mut work: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<SymbolId>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
         self.string(key)?;
-        for (index, slot) in self.slots()?.iter().enumerate() {
-            budget.charge(host, Resource::Fuel, 1)?;
-            if matches!(slot.0,Entry::RegisteredSymbol(name) if name==key) {
-                return Ok(Some(SymbolId::new(encode(index)?)));
+        // A registration can only name an already interned string. Restore
+        // validates in that same order and rollback discards a whole suffix.
+        // Implicit single-unit strings have no heap slot to start from.
+        let start = if key.index() < string_unit::BASE {
+            offset::<H::Error>(key.index())?
+        } else {
+            0
+        };
+        let slots = self.slots()?;
+        let candidates = slots.get(start..).ok_or(Fault::<H::Error>::InvalidState)?;
+        for (index, slot) in (start..slots.len()).zip(candidates) {
+            work()?;
+            if matches!(slot.0, Entry::RegisteredSymbol(name) if name == key) {
+                return Ok(Some(SymbolId::new(encode::<H::Error>(index)?)));
             }
         }
         Ok(None)
@@ -580,36 +615,6 @@ impl<H: HeapHost> Heap<H> {
         Ok(false)
     }
 
-    pub fn symbol_key(&self, id: SymbolId) -> Result<Option<StringId>, Fault<H::Error>> {
-        match self.slot(id.index())? {
-            Entry::Symbol(_) => Ok(None),
-            Entry::RegisteredSymbol(key) => Ok(Some(key)),
-            Entry::Empty
-            | Entry::Argument { .. }
-            | Entry::RegExpHead(_)
-            | Entry::RegExpTail(_)
-            | Entry::DurationTail(_)
-            | Entry::FinalizationCell { .. }
-            | Entry::BoundArgument(_)
-            | Entry::JointItem(_)
-            | Entry::Pending(..)
-            | Entry::Root(_)
-            | Entry::Realm(_)
-            | Entry::Template { .. }
-            | Entry::String { .. }
-            | Entry::Resource { .. }
-            | Entry::Object(_)
-            | Entry::Parameter(_)
-            | Entry::ClassField(_)
-            | Entry::Private(_)
-            | Entry::Export { .. }
-            | Entry::Namespace(_)
-            | Entry::ForIn(_)
-            | Entry::ForInKey(_)
-            | Entry::Property(_) => Err(Fault::InvalidState),
-        }
-    }
-
     pub fn strings(&self) -> Result<Strings<'_>, Fault<H::Error>> {
         Ok(Strings {
             slots: self.slots()?,
@@ -640,6 +645,19 @@ impl<H: HeapHost> Heap<H> {
         capacity: usize,
         write: impl FnOnce(Strings<'_>, &mut [u16], &mut Budget) -> Result<usize, Fault<H::Error>>,
     ) -> Result<StringId, Fault<H::Error>> {
+        self.write_string(host, budget, None, capacity, write)
+    }
+
+    /// Optionally share the last stored string as an immutable prefix. The
+    /// reservation and writer cover only the unpublished suffix.
+    pub fn write_string(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        prefix: Option<StringId>,
+        capacity: usize,
+        write: impl FnOnce(Strings<'_>, &mut [u16], &mut Budget) -> Result<usize, Fault<H::Error>>,
+    ) -> Result<StringId, Fault<H::Error>> {
         budget.charge(host, Resource::Fuel, 1)?;
         let slots: &[HeapSlot] = self.slots.read()?;
         let slots = slots.get(..self.cursor.slots).ok_or(Fault::Capacity)?;
@@ -657,10 +675,15 @@ impl<H: HeapHost> Heap<H> {
             units,
             last: self.cursor.last_string,
         };
+        let head = if let Some(id) = prefix {
+            Some(strings.prefix(id).ok_or(Fault::InvalidState)?)
+        } else {
+            None
+        };
         let len = write(strings, tail, budget)?;
         let text = tail.get(..len).ok_or(Fault::Capacity)?;
-        let placement =
-            strings.find_by::<H::Error, _>(text, |n| budget.charge(host, Resource::Fuel, n))?;
+        let placement = strings
+            .find_by::<H::Error, _>(head, text, |n| budget.charge(host, Resource::Fuel, n))?;
         budget.check(host)?;
         let index = match placement {
             Placement::Existing(id) => return Ok(id),
@@ -668,7 +691,7 @@ impl<H: HeapHost> Heap<H> {
         };
         let end = self.cursor.units.checked_add(len).ok_or(Fault::Overflow)?;
         let entry = Entry::String {
-            start: encode(self.cursor.units)?,
+            start: encode(head.map_or(self.cursor.units, |h| h.start))?,
             end: encode(end)?,
             index,
         };
@@ -1352,10 +1375,7 @@ impl<H: HeapHost> Heap<H> {
             return Err(Fault::InvalidState.into());
         }
         if let Some(key) = item.key {
-            self.check_value(match key {
-                PropertyKey::String(s) => Value::String(s),
-                PropertyKey::Symbol(s) => Value::Symbol(s),
-            })?;
+            self.check_value(key.value())?;
             let start = offset(id.index())?.checked_add(1).ok_or(Fault::Overflow)?;
             for earlier in self.slots()?.get(start..).ok_or(Fault::InvalidState)? {
                 work()?;
@@ -1368,6 +1388,16 @@ impl<H: HeapHost> Heap<H> {
     }
 
     fn object(&self, id: ObjectId) -> Result<Object, Fault<H::Error>> {
+        let object = self.raw_object(id)?;
+        // Await handlers belong to one internal Promise reaction. Even
+        // typed guest edges such as a bound target cannot refer to them.
+        if matches!(object.kind, ObjectKind::Await { .. }) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(object)
+    }
+
+    fn raw_object(&self, id: ObjectId) -> Result<Object, Fault<H::Error>> {
         let Entry::Object(object) = self.slot(id.index())? else {
             return Err(Fault::InvalidState);
         };
@@ -1573,6 +1603,56 @@ impl<H: HeapHost> Heap<H> {
 
     pub fn kind(&self, id: ObjectId) -> Result<ObjectKind, Fault<H::Error>> {
         Ok(self.object(id)?.kind)
+    }
+
+    /// Internal await identities never pass the ordinary object checks.
+    /// Their creating realm can differ from that of the source promise.
+    pub fn await_realm(&self, handler: ObjectId) -> Result<RealmId, Fault<H::Error>> {
+        let object = self.raw_object(handler)?;
+        if !matches!(object.kind, ObjectKind::Await { .. }) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(object.realm)
+    }
+
+    /// Identify an original intrinsic capability issued in heap order.
+    /// Later thenable adoption pairs cannot own a suspended operation.
+    pub fn original_pair(
+        &self,
+        callbacks: jobs::Callbacks,
+    ) -> Result<jobs::Resolver, Fault<H::Error>> {
+        let resolve = self.object(callbacks.resolve)?;
+        let ObjectKind::PromiseFunction(jobs::Function::Resolve(pair)) = resolve.kind else {
+            return Err(Fault::InvalidState);
+        };
+        if pair.promise().index() >= callbacks.resolve.index()
+            || callbacks.resolve.index() >= callbacks.reject.index()
+            || jobs::Promise::new(pair.promise()).1 != pair
+            || self.kind(callbacks.reject)?
+                != ObjectKind::PromiseFunction(jobs::Function::Reject(pair))
+            || self.realm_of(callbacks.reject)? != resolve.realm
+            || self.realm_of(pair.promise())? != resolve.realm
+        {
+            return Err(Fault::InvalidState);
+        }
+        Ok(pair)
+    }
+
+    /// Use the result itself to reject duplicate owners during restore.
+    /// Distinct callback identities alone do not guarantee exclusivity.
+    pub fn reserve_result(
+        &mut self,
+        callbacks: jobs::Callbacks,
+    ) -> Result<ObjectId, Fault<H::Error>> {
+        let pair = self.original_pair(callbacks)?;
+        let id = pair.promise();
+        let ObjectKind::Promise(promise) = &mut self.object_mut(id)?.kind else {
+            return Err(Fault::InvalidState);
+        };
+        if !promise.reserve_result(pair) {
+            return Err(Fault::InvalidState);
+        }
+        Ok(id)
     }
 
     /// All transfers refer directly to the original list, including a
@@ -2505,10 +2585,12 @@ impl<H: HeapHost> Heap<H> {
         budget: &mut Budget,
         owner: ObjectId,
         key: StringId,
+        scope: u32,
     ) -> Result<ParameterId, Fault<H::Error>> {
         self.writable(offset(owner.index())?)?;
         let object = self.object(owner)?;
-        if !matches!(object.kind, ObjectKind::Arguments { mapped: true })
+        if scope == 0
+            || !matches!(object.kind, ObjectKind::Arguments { mapped: true })
             || array_index(self.string(key)?).is_none()
         {
             return Err(Fault::InvalidState);
@@ -2531,6 +2613,11 @@ impl<H: HeapHost> Heap<H> {
         self.writable(pos)?;
         let end = self.cursor.slots;
         let id = ParameterId::new(encode(end)?).ok_or(Fault::InvalidState)?;
+        let count = self
+            .cursor
+            .parameters
+            .checked_add(1)
+            .ok_or(Fault::Overflow)?;
         let next = end.checked_add(1).ok_or(Fault::Overflow)?;
         let slots = self.available_slots()?;
         let [slot, cell] = slots
@@ -2543,8 +2630,13 @@ impl<H: HeapHost> Heap<H> {
             return Err(Fault::InvalidState);
         }
         budget.check(host)?;
-        cell.0 = Entry::Parameter(value);
+        cell.0 = Entry::Parameter(Parameter {
+            property: index,
+            scope,
+            value,
+        });
         property.parameter = Some(id);
+        self.cursor.parameters = count;
         self.cursor.slots = next;
         Ok(id)
     }
@@ -2691,6 +2783,29 @@ impl<H: HeapHost> Heap<H> {
         Ok(())
     }
 
+    /// Every cell, including detached ones, must have a unique binding.
+    pub const fn parameter_count(&self) -> u32 {
+        self.cursor.parameters
+    }
+
+    /// Check permanent provenance independently of the mutable descriptor.
+    pub fn parameter_site(&self, id: ParameterId) -> Result<ParameterSite, Fault<H::Error>> {
+        let Entry::Parameter(cell) = self.slot(id.index())? else {
+            return Err(Fault::InvalidState);
+        };
+        let Entry::Property(p) = self.slot(cell.property)? else {
+            return Err(Fault::InvalidState);
+        };
+        let index = p
+            .array_index(self.slots()?, self.units()?)?
+            .ok_or(Fault::InvalidState)?;
+        Ok(ParameterSite {
+            scope: cell.scope,
+            owner: p.owner,
+            index,
+        })
+    }
+
     pub fn parameter(&self, id: ParameterId) -> Result<Value, Fault<H::Error>> {
         parameter(self.slots()?, id)
     }
@@ -2708,7 +2823,7 @@ impl<H: HeapHost> Heap<H> {
             return Err(Fault::InvalidState);
         };
         budget.check(host)?;
-        *current = value;
+        current.value = value;
         Ok(())
     }
 
@@ -2741,7 +2856,7 @@ impl<H: HeapHost> Heap<H> {
         budget.check(host)?;
         match descriptor.kind {
             Kind::Data { value, writable } => {
-                *current = value;
+                current.value = value;
                 if !writable {
                     property.parameter = None;
                 }
@@ -2788,7 +2903,9 @@ impl<H: HeapHost> Heap<H> {
         for &unit in self.units()? {
             out.u16(unit)?;
         }
-        for (index, slot) in self.slots()?.iter().enumerate() {
+        let mut last_end = 0;
+        let slots = self.slots()?;
+        for (index, slot) in slots.iter().enumerate() {
             let record = match slot.0 {
                 Entry::Empty | Entry::Pending(..) => {
                     return Err(Fault::InvalidState.into());
@@ -2815,39 +2932,56 @@ impl<H: HeapHost> Heap<H> {
                     member: link.member,
                 },
                 // TODO(anp) Encode live bindings once restore can verify environment owners.
-                Entry::Export { .. }
-                // TODO(anp) Encode secondary realms with their validated global links.
-                | Entry::Realm(_)
-                | Entry::Namespace(_)
-                | Entry::Parameter(_)
-                | Entry::Property(Property {
-                    parameter: Some(_), ..
-                }) => return Err(Fault::Unsupported.into()),
+                Entry::Export { .. } | Entry::Namespace(_) => return Err(Fault::Unsupported.into()),
+                Entry::Parameter(cell) => {
+                    let Some(HeapSlot(Entry::Property(p))) = slots.get(offset(cell.property)?)
+                    else {
+                        return Err(Fault::InvalidState.into());
+                    };
+                    let id = encode(index)?;
+                    Record::Parameter {
+                        cell,
+                        attached: p.parameter.is_some_and(|link| link.index() == id),
+                    }
+                }
                 Entry::Template { site, value, .. } => Record::Template {
                     program: site.program,
                     target: site.target,
                     cooked: value,
                 },
                 Entry::Root(root) => Record::Root(root),
+                Entry::Realm(scope) => Record::Realm(scope),
                 Entry::BoundArgument(value) => Record::BoundArgument(value),
                 Entry::RegExpHead(head) => Record::RegExpHead(head),
                 Entry::RegExpTail(tail) => Record::RegExpTail(tail),
                 Entry::DurationTail(fields) => Record::DurationTail(fields),
                 Entry::JointItem(item) => Record::JointItem(item),
-                Entry::String { end, .. } => Record::String { end },
+                Entry::String { start, end, .. } => {
+                    let append = start < last_end;
+                    last_end = end;
+                    if append {
+                        Record::StringAppend { end }
+                    } else {
+                        Record::String { end }
+                    }
+                }
                 Entry::Symbol(id) => Record::Symbol(id),
                 Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
                 Entry::Resource { root, action, .. } => Record::Resource { root, action },
                 Entry::Object(obj) => Record::Object {
+                    realm: obj.realm,
                     kind: obj.kind,
                     prototype: obj.prototype,
                     extensible: obj.extensible,
                 },
-                Entry::Property(p) => Record::Property {
-                    owner: p.owner,
-                    key: p.key,
-                    descriptor: p.descriptor,
-                },
+                Entry::Property(mut p) => {
+                    p.materialize(slots)?;
+                    Record::Property {
+                        owner: p.owner,
+                        key: p.key,
+                        descriptor: p.descriptor,
+                    }
+                }
             };
             record.write(out)?;
         }
@@ -2968,67 +3102,8 @@ impl<H: HeapHost> Heap<H> {
             Some(check) => check(kind).map_err(SnapshotError::link),
             None => Ok(false),
         };
-        let roots = Intrinsic::ALL
-            .len()
-            .checked_add(WellKnownSymbol::ALL.len())
-            .ok_or(Fault::Overflow)?;
-        let mut rooted = false;
-        let mut binding = 0..0;
-        let mut duration_tail = false;
-        let mut joint_inputs = 0..0;
-        for index in 0..slot_count {
-            let record = Record::read(input)?;
-            if matches!(record, Record::DurationTail(_)) != duration_tail {
-                return Err(SnapshotError::Invalid);
-            }
-            duration_tail = matches!(
-                record,
-                Record::Object {
-                    kind: ObjectKind::Duration(_),
-                    ..
-                }
-            );
-            if index == 0 && matches!(record, Record::Root(_)) {
-                if slot_count < roots {
-                    return Err(SnapshotError::Invalid);
-                }
-                rooted = true;
-            }
-            if matches!(record, Record::Root(_)) != (rooted && index < roots) {
-                return Err(SnapshotError::Invalid);
-            }
-            // Bound receiver and arguments immediately follow their owner.
-            // Reject missing, overlapping or stray records in one pass.
-            if matches!(record, Record::BoundArgument(_)) != binding.contains(&index) {
-                return Err(SnapshotError::Invalid);
-            }
-            if let Record::Object {
-                kind: ObjectKind::BoundFunction { count, .. },
-                ..
-            } = record
-            {
-                let end = index
-                    .checked_add(offset(count)?)
-                    .and_then(|n| n.checked_add(2))
-                    .filter(|&n| n <= slot_count)
-                    .ok_or(SnapshotError::Invalid)?;
-                binding = index..end;
-            }
-            if matches!(record, Record::JointItem(_)) != joint_inputs.contains(&index) {
-                return Err(SnapshotError::Invalid);
-            }
-            if let Record::Object {
-                kind: ObjectKind::JointIterator(joint),
-                ..
-            } = record
-            {
-                let end = index
-                    .checked_add(offset(joint.count)?)
-                    .and_then(|n| n.checked_add(1))
-                    .filter(|&n| n <= slot_count)
-                    .ok_or(SnapshotError::Invalid)?;
-                joint_inputs = index..end;
-            }
+        let mut parameter_group = None;
+        heap_sequence::read(input, slot_count, |input, record, slot, capture| {
             let entry = match record {
                 Record::Argument(item) => {
                     input.work(1)?;
@@ -3047,12 +3122,13 @@ impl<H: HeapHost> Heap<H> {
                     {
                         return Err(SnapshotError::Invalid);
                     }
-                    let owner = ObjectId::new(encode(joint_inputs.start)?);
+                    let owner = capture.ok_or(SnapshotError::Invalid)?;
                     self.check_joint_item(owner, item, || input.work(1))?;
                     Entry::JointItem(item)
                 }
                 Record::BoundArgument(value) => {
-                    if matches!(value, Value::Object(id) if offset(id.index())? >= binding.start)
+                    let owner = capture.ok_or(SnapshotError::Invalid)?;
+                    if matches!(value, Value::Object(id) if id.index() >= owner.index())
                         || matches!(value, Value::BigInt(id) if !external(ObjectKind::BigInt(id))?)
                     {
                         return Err(SnapshotError::Invalid);
@@ -3063,7 +3139,7 @@ impl<H: HeapHost> Heap<H> {
                 }
                 Record::ClassField(field) => {
                     let link = self.prepare_field(field, || input.work(1))?;
-                    self.cursor.last_field = Some(encode(index)?);
+                    self.cursor.last_field = Some(slot);
                     Entry::ClassField(link)
                 }
                 Record::Private {
@@ -3080,31 +3156,26 @@ impl<H: HeapHost> Heap<H> {
                 Record::ForInKey { owner, name, role } => {
                     self.read_for_in_key(input, ForInId(owner), name, role)?
                 }
+                Record::Parameter { cell, attached } => {
+                    if !linked {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    self.read_parameter(cell, attached, &mut parameter_group)?
+                }
                 Record::Root(id) => Entry::Root(id),
+                Record::Realm(scope) => {
+                    if !linked || self.cursor.last_global.is_some_and(|prior| prior >= scope) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    self.cursor.last_global = Some(scope);
+                    Entry::Realm(scope)
+                }
                 Record::RegExpHead(head) => Entry::RegExpHead(head),
                 Record::RegExpTail(tail) => Entry::RegExpTail(tail),
                 Record::DurationTail(fields) => Entry::DurationTail(fields),
-                Record::String { end } => {
-                    let start = self.cursor.units;
-                    let limit = offset(end)?;
-                    if limit > unit_count {
-                        return Err(SnapshotError::Invalid);
-                    }
-                    let storage: &[u16] = self.units.read()?;
-                    let text = storage.get(start..limit).ok_or(SnapshotError::Invalid)?;
-                    let Placement::Vacant(links) = self
-                        .strings()?
-                        .find_by::<H::Error, _>(text, |n| input.work(n))?
-                    else {
-                        return Err(SnapshotError::Invalid);
-                    };
-                    self.cursor.last_string = Some(StringId::new(encode(index)?));
-                    self.cursor.units = limit;
-                    Entry::String {
-                        start: encode(start)?,
-                        end,
-                        index: links,
-                    }
+                Record::String { end } | Record::StringAppend { end } => {
+                    let append = matches!(record, Record::StringAppend { .. });
+                    self.read_string(input, slot, end, unit_count, append)?
                 }
                 Record::Template {
                     program,
@@ -3112,10 +3183,9 @@ impl<H: HeapHost> Heap<H> {
                     cooked,
                 } => {
                     let site = TemplateSite { program, target };
-                    let index = encode(index)?;
                     // Every pair is created by its own batch before registration.
                     if !linked
-                        || cooked.index() >= index
+                        || cooked.index() >= slot
                         || self
                             .cursor
                             .last_template
@@ -3126,7 +3196,7 @@ impl<H: HeapHost> Heap<H> {
                     {
                         return Err(SnapshotError::Invalid);
                     }
-                    let previous = self.cursor.last_template.replace(index);
+                    let previous = self.cursor.last_template.replace(slot);
                     Entry::Template {
                         site,
                         value: cooked,
@@ -3140,12 +3210,8 @@ impl<H: HeapHost> Heap<H> {
                     Entry::Symbol(id)
                 }
                 Record::RegisteredSymbol(id) => {
-                    self.string(id)?;
-                    for slot in self.slots()? {
-                        input.work(1)?;
-                        if matches!(slot.0,Entry::RegisteredSymbol(key) if key==id) {
-                            return Err(SnapshotError::Invalid);
-                        }
+                    if self.lookup_registered(id, || input.work(1))?.is_some() {
+                        return Err(SnapshotError::Invalid);
                     }
                     Entry::RegisteredSymbol(id)
                 }
@@ -3163,11 +3229,17 @@ impl<H: HeapHost> Heap<H> {
                     entry
                 }
                 Record::Object {
+                    realm,
                     kind,
                     prototype,
                     extensible,
                 } => Entry::Object(Object {
-                    realm: RealmId::PRIMARY,
+                    // Owners must already exist; prototypes and guest property
+                    // values may refer forward or across realm boundaries.
+                    realm: {
+                        self.global_scope(realm).map_err(SnapshotError::link)?;
+                        realm
+                    },
                     kind,
                     prototype,
                     extensible,
@@ -3179,10 +3251,12 @@ impl<H: HeapHost> Heap<H> {
                     key,
                     descriptor,
                 } => {
-                    let object = self.object(owner)?;
+                    // Private functions have length and name records too.
+                    // Their descriptors undergo the same guest edge checks.
+                    let object = self.raw_object(owner)?;
                     let links =
                         self.check_property(input, owner, object, key, descriptor.is_some())?;
-                    let previous = self.object_mut(owner)?.last.replace(encode(index)?);
+                    let previous = self.object_mut(owner)?.last.replace(slot);
                     Entry::Property(Property {
                         owner,
                         key,
@@ -3194,21 +3268,77 @@ impl<H: HeapHost> Heap<H> {
                 }
             };
             if let Entry::Object(Object {
+                kind:
+                    ObjectKind::Await {
+                        output: Some(callbacks),
+                        ..
+                    },
+                ..
+            }) = entry
+            {
+                // Only earlier slots are visible. Job restore reopens the
+                // result after checking every possible request owner.
+                self.reserve_result(callbacks)
+                    .map_err(SnapshotError::link)?;
+            }
+            if let Entry::Object(Object {
                 kind: ObjectKind::DisposableStack(Stack::Moved(root)),
                 ..
             }) = entry
             {
-                let list = self
-                    .disposable_list(root)?
-                    .transferred(ObjectId::new(encode(index)?));
+                let list = self.disposable_list(root)?.transferred(ObjectId::new(slot));
                 self.set_kind(root, ObjectKind::DisposableStack(Stack::Original(list)))?;
             }
             self.push(host, budget, entry)?;
-        }
-        if duration_tail || self.cursor.units != unit_count {
+            Ok(())
+        })?;
+        if self.cursor.units != unit_count {
             return Err(SnapshotError::Invalid);
         }
         self.check_slots(input, &external)
+    }
+
+    fn read_string<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        slot: u32,
+        end: u32,
+        unit_count: usize,
+        append: bool,
+    ) -> Result<Entry, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let boundary = self.cursor.units;
+        let limit = offset(end)?;
+        if limit > unit_count {
+            return Err(SnapshotError::Invalid);
+        }
+        let storage: &[u16] = self.units.read()?;
+        let text = storage.get(boundary..limit).ok_or(SnapshotError::Invalid)?;
+        let strings = self.strings()?;
+        let prefix = if append {
+            if text.is_empty() {
+                return Err(SnapshotError::Invalid);
+            }
+            let id = strings.last.ok_or(SnapshotError::Invalid)?;
+            Some(strings.prefix(id).ok_or(SnapshotError::Invalid)?)
+        } else {
+            None
+        };
+        let Placement::Vacant(links) =
+            strings.find_by::<H::Error, _>(prefix, text, |n| input.work(n))?
+        else {
+            return Err(SnapshotError::Invalid);
+        };
+        let start = prefix.map_or(boundary, |p| p.start);
+        self.cursor.last_string = Some(StringId::new(slot));
+        self.cursor.units = limit;
+        Ok(Entry::String {
+            start: encode(start)?,
+            end,
+            index: links,
+        })
     }
 
     /// Values and mutable prototypes can point forward. Resolve them after
@@ -3222,10 +3352,15 @@ impl<H: HeapHost> Heap<H> {
         R: Reader,
     {
         let mut installed_end = 0;
+        let mut realm = RealmId::PRIMARY;
         for (index, slot) in self.slots()?.iter().enumerate() {
             input.work(1)?;
             match slot.0 {
-                Entry::Root(Some(id)) => self.check_root(input, index, id)?,
+                Entry::Realm(_) => {
+                    realm = RealmId::new(encode(index.checked_add(1).ok_or(Fault::Overflow)?)?);
+                    self.check_intrinsics(input, realm)?;
+                }
+                Entry::Root(Some(id)) => self.check_root(input, realm, index, id)?,
                 Entry::RegExpHead(_) => {
                     let owner = index.checked_sub(1).ok_or(SnapshotError::Invalid)?;
                     let ctor = ObjectId::new(encode(owner)?);
@@ -3301,12 +3436,14 @@ impl<H: HeapHost> Heap<H> {
                         }
                     }
                 },
-                Entry::Empty
-                | Entry::Realm(_)
-                | Entry::Pending(..)
-                | Entry::Parameter(_)
-                | Entry::Export { .. }
-                | Entry::Namespace(_) => {
+                Entry::Parameter(cell) => {
+                    if matches!(cell.value, Value::BigInt(id) if !external(ObjectKind::BigInt(id))?)
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    self.check_value(cell.value)?;
+                }
+                Entry::Empty | Entry::Pending(..) | Entry::Export { .. } | Entry::Namespace(_) => {
                     return Err(SnapshotError::Invalid);
                 }
                 Entry::Root(None)
@@ -3325,6 +3462,66 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         Ok(())
+    }
+
+    /// Creation publishes each arguments object and all its cells together.
+    /// Only the earlier property link can be checked here. The mutable value
+    /// may name a later object, and the binding lives in a different store.
+    fn read_parameter(
+        &mut self,
+        cell: Parameter,
+        attached: bool,
+        group: &mut Option<ParameterGroup>,
+    ) -> Result<Entry, Fault<H::Error>> {
+        let index = encode(self.cursor.slots)?;
+        let Entry::Property(p) = self.slot(cell.property)? else {
+            return Err(Fault::InvalidState);
+        };
+        if cell.scope == 0
+            || p.parameter.is_some()
+            || !matches!(self.kind(p.owner)?, ObjectKind::Arguments { mapped: true })
+            || p.array_index(self.slots()?, self.units()?)?.is_none()
+        {
+            return Err(Fault::InvalidState);
+        }
+        if let Some(previous) = group {
+            if p.owner == previous.owner {
+                if cell.scope != previous.scope || index.checked_sub(1) != Some(previous.last) {
+                    return Err(Fault::InvalidState);
+                }
+            } else if p.owner.index() <= previous.last {
+                return Err(Fault::InvalidState);
+            }
+        }
+        if attached {
+            let Some(Descriptor {
+                kind:
+                    Kind::Data {
+                        writable: true,
+                        value,
+                    },
+                ..
+            }) = p.descriptor
+            else {
+                return Err(Fault::InvalidState);
+            };
+            if !value.same_value(cell.value) {
+                return Err(Fault::InvalidState);
+            }
+            let id = ParameterId::new(index).ok_or(Fault::InvalidState)?;
+            self.property_mut(p.owner, cell.property)?.parameter = Some(id);
+        }
+        *group = Some(ParameterGroup {
+            owner: p.owner,
+            scope: cell.scope,
+            last: index,
+        });
+        self.cursor.parameters = self
+            .cursor
+            .parameters
+            .checked_add(1)
+            .ok_or(Fault::Overflow)?;
+        Ok(Entry::Parameter(cell))
     }
 
     /// Registrations capture only already-created guest values. Rebuild
@@ -3652,7 +3849,8 @@ impl<H: HeapHost> Heap<H> {
             .into_iter()
             .chain(IteratorField::RESULTS)
         {
-            let placement = strings.find_by::<H::Error, _>(field.units(), |n| input.work(n))?;
+            let placement =
+                strings.find_by::<H::Error, _>(None, field.units(), |n| input.work(n))?;
             if !matches!(placement, Placement::Existing(_)) {
                 return Err(SnapshotError::Invalid);
             }
@@ -3661,9 +3859,22 @@ impl<H: HeapHost> Heap<H> {
             input.work(1)?;
             self.well_known(symbol).map_err(SnapshotError::link)?;
         }
+        self.check_intrinsics(input, RealmId::PRIMARY)
+    }
+
+    fn check_intrinsics<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        realm: RealmId,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
         for &name in Intrinsic::ALL {
             input.work(1)?;
-            let id = self.intrinsic(name).map_err(SnapshotError::link)?;
+            let id = self
+                .intrinsic_in(realm, name)
+                .map_err(SnapshotError::link)?;
             let kind = self.kind(id)?;
             let valid = if name == Intrinsic::ArrayPrototype {
                 matches!(kind, ObjectKind::Array { .. })
@@ -3673,6 +3884,8 @@ impl<H: HeapHost> Heap<H> {
                 matches!(kind, ObjectKind::Boolean(false))
             } else if name == Intrinsic::NumberPrototype {
                 matches!(kind,ObjectKind::Number(n) if n.to_bits()==0)
+            } else if name == Intrinsic::Intl {
+                matches!(kind, ObjectKind::Intl { .. })
             } else if let ObjectKind::Builtin(b) = kind {
                 b.original() == Some(name)
                     && (name != Intrinsic::ThrowTypeError || !self.extensible(id)?)
@@ -3688,7 +3901,7 @@ impl<H: HeapHost> Heap<H> {
             let Some(name) = builtin.original() else {
                 continue;
             };
-            if self.kind(self.intrinsic(name)?)? != ObjectKind::Builtin(builtin) {
+            if self.kind(self.intrinsic_in(realm, name)?)? != ObjectKind::Builtin(builtin) {
                 return Err(SnapshotError::Invalid);
             }
         }
@@ -3698,20 +3911,32 @@ impl<H: HeapHost> Heap<H> {
     fn check_root<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
+        realm: RealmId,
         index: usize,
         id: u32,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
-        for slot in self.slots()?.get(..index).ok_or(SnapshotError::Invalid)? {
+        let first = offset(realm.index())?;
+        // Owner equality separates different tables. Within this fixed-size
+        // table every original object and well-known symbol must be distinct.
+        for slot in self
+            .slots()?
+            .get(first..index)
+            .ok_or(SnapshotError::Invalid)?
+        {
             input.work(1)?;
             if matches!(slot.0,Entry::Root(Some(prior)) if prior==id) {
                 return Err(SnapshotError::Invalid);
             }
         }
+        let index = index.checked_sub(first).ok_or(SnapshotError::Invalid)?;
         if let Some(name) = Intrinsic::ALL.get(index) {
             let object = self.object(ObjectId::new(id))?;
+            if object.realm != realm {
+                return Err(SnapshotError::Invalid);
+            }
             if *name == Intrinsic::RegExp {
                 if object.kind
                     != ObjectKind::Builtin(Builtin::RegExp(intrinsic::RegExpMethod::Constructor))
@@ -3768,6 +3993,7 @@ impl<H: HeapHost> Heap<H> {
         match object.kind {
             ObjectKind::Ordinary
             | ObjectKind::Array { .. }
+            | ObjectKind::Arguments { mapped: true }
             | ObjectKind::Error
             | ObjectKind::Builtin(_)
             | ObjectKind::HostFunction(None)
@@ -3875,6 +4101,9 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::String(id) => {
                 self.string(id)?;
             }
+            ObjectKind::Intl { fallback } => {
+                return self.check_intl_fallback(input, index, object.realm, fallback);
+            }
             ObjectKind::Locale(id) => return self.check_locale(input, id),
             ObjectKind::DateTimeFormat {
                 locale,
@@ -3914,16 +4143,14 @@ impl<H: HeapHost> Heap<H> {
             ObjectKind::Duration(_) => {
                 self.duration(ObjectId::new(index))?;
             }
-            ObjectKind::RawJson => self.check_raw_json(input, object)?,
+            ObjectKind::Arguments { mapped: false } => return self.check_unmapped(input, object),
+            ObjectKind::RawJson => return self.check_raw_json(input, object),
             ObjectKind::Segmenter {
                 granularity,
                 locale,
             } => {
-                if self.string(locale)? != b"en".map(u16::from)
-                    || Granularity::parse(self.string(granularity)?).is_none()
-                {
-                    return Err(SnapshotError::Invalid);
-                }
+                Segments::from_slots(self.string(locale)?, self.string(granularity)?)
+                    .ok_or(SnapshotError::Invalid)?;
             }
             ObjectKind::Segments {
                 segmenter,
@@ -3943,7 +4170,7 @@ impl<H: HeapHost> Heap<H> {
                 if !external(object.kind)? {
                     return Err(SnapshotError::Invalid);
                 }
-                self.check_home(input, index, object, home)?;
+                return self.check_home(input, index, object, home);
             }
             ObjectKind::BigInt(_)
             | ObjectKind::Function { home: None, .. }
@@ -3951,6 +4178,8 @@ impl<H: HeapHost> Heap<H> {
             | ObjectKind::Collection(_)
             | ObjectKind::CollectionIterator(_)
             | ObjectKind::Generator(_)
+            | ObjectKind::AsyncGenerator(_)
+            | ObjectKind::Await { .. }
             | ObjectKind::PromiseFunction(_)
             | ObjectKind::ArrayBuffer(_)
             | ObjectKind::TypedArray { .. }
@@ -3965,7 +4194,10 @@ impl<H: HeapHost> Heap<H> {
                 }
                 self.string(source)?;
                 self.string(flags)?;
-                self.check_last_index(input, object)?;
+                // The value and writability of lastIndex can both change.
+                return self.check_permanent(input, object, &b"lastIndex".map(u16::from), |kind| {
+                    matches!(kind, Kind::Data { .. })
+                });
             }
             ObjectKind::RegExpStringIterator {
                 regexp,
@@ -3985,10 +4217,7 @@ impl<H: HeapHost> Heap<H> {
             }
             ObjectKind::HostFunction(Some(_))
             | ObjectKind::HtmlDda(Some(_))
-            | ObjectKind::ModuleNamespace { .. }
-            | ObjectKind::AsyncGenerator(_)
-            | ObjectKind::Await { .. }
-            | ObjectKind::Arguments { .. } => {
+            | ObjectKind::ModuleNamespace { .. } => {
                 return Err(SnapshotError::Invalid);
             }
         }
@@ -4077,11 +4306,17 @@ impl<H: HeapHost> Heap<H> {
         else {
             return Err(SnapshotError::Invalid);
         };
-        let ObjectKind::Segmenter { granularity, .. } = self.kind(segmenter)? else {
+        let ObjectKind::Segmenter {
+            locale,
+            granularity,
+        } = self.kind(segmenter)?
+        else {
             return Err(SnapshotError::Invalid);
         };
-        let kind = Granularity::parse(self.string(granularity)?).ok_or(SnapshotError::Invalid)?;
-        Segments::at_boundary(kind, self.string(text)?, index, || input.work(1))?
+        let cursor = Segments::from_slots(self.string(locale)?, self.string(granularity)?)
+            .ok_or(SnapshotError::Invalid)?;
+        cursor
+            .at_boundary(self.string(text)?, index, || input.work(1))?
             .ok_or(SnapshotError::Invalid)?;
 
         Ok(())
@@ -4155,12 +4390,27 @@ impl<H: HeapHost> Heap<H> {
         Err(SnapshotError::Invalid)
     }
 
-    // RegExp instances have an own lastIndex data property. Its value is
-    // arbitrary and a guest can make it non-writable.
-    fn check_last_index<R>(
+    fn check_unmapped<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
         object: Object,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let thrower = self.intrinsic_in(object.realm, Intrinsic::ThrowTypeError)?;
+        self.check_permanent(input, object, &b"callee".map(u16::from), |kind| {
+            matches!(kind, Kind::Accessor { get, set } if get == Some(thrower) && get == set)
+        })
+    }
+
+    /// Require a non-enumerable, non-configurable own property of this brand.
+    fn check_permanent<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        object: Object,
+        name: &[u16],
+        valid: impl Fn(Kind) -> bool,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -4172,21 +4422,51 @@ impl<H: HeapHost> Heap<H> {
                 return Err(SnapshotError::Invalid);
             };
             if let PropertyKey::String(key) = property.key
-                && self.string(key)? == b"lastIndex".map(u16::from)
-                && matches!(
-                    property.descriptor,
-                    Some(Descriptor {
-                        configurable: false,
-                        enumerable: false,
-                        kind: Kind::Data { .. },
-                    })
-                )
+                && self.string(key)? == name
+                && let Some(Descriptor {
+                    configurable: false,
+                    enumerable: false,
+                    kind,
+                }) = property.descriptor
+                && valid(kind)
             {
                 return Ok(());
             }
             next = property.previous;
         }
         Err(SnapshotError::Invalid)
+    }
+
+    fn check_intl_fallback<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        index: u32,
+        realm: RealmId,
+        fallback: SymbolId,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        // Bootstrap creates one fresh symbol immediately before
+        // this realm's Intl object. A second root cannot reuse it.
+        if self.intrinsic_in(realm, Intrinsic::Intl)? != ObjectId::new(index)
+            || fallback.index().checked_add(1) != Some(index)
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        let Entry::Symbol(Some(description)) = self.slot(fallback.index())? else {
+            return Err(SnapshotError::Invalid);
+        };
+        input.work(INTL_FALLBACK.len())?;
+        if !self
+            .string(description)?
+            .iter()
+            .copied()
+            .eq(INTL_FALLBACK.encode_utf16())
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(())
     }
 
     // Cache entries must be mutual and unique. Function properties and
@@ -4307,6 +4587,19 @@ impl<H: HeapHost> Default for Heap<H> {
 /// Opaque typed storage for one heap record.
 #[derive(Clone, Copy, Default)]
 pub struct HeapSlot(Entry);
+
+/// Original argument index and function scope for a parameter binding.
+pub struct ParameterSite {
+    pub scope: u32,
+    pub owner: ObjectId,
+    pub index: u32,
+}
+
+struct ParameterGroup {
+    scope: u32,
+    owner: ObjectId,
+    last: u32,
+}
 
 /// Function table coordinates for an instance field. Its constructor and
 /// initializer always have the same program and lexical capture.
@@ -4458,11 +4751,7 @@ impl KeyBuilder {
         if heap.floor.is_some() || self.0.next != heap.work.used {
             return Err(Fault::InvalidState);
         }
-        let value = match key {
-            PropertyKey::String(id) => Value::String(id),
-            PropertyKey::Symbol(id) => Value::Symbol(id),
-        };
-        heap.check_value(value)?;
+        heap.check_value(key.value())?;
         let used = self.0.next.checked_add(1).ok_or(Fault::Overflow)?;
         let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
         let mut replacement = pin!(heap.work.grow(host, &mut guard, used)).await?;
@@ -4646,6 +4935,56 @@ impl OwnKeys {
             self.unit = next;
             return Ok(Some(PropertyKey::String(id)));
         }
+        let best = self.stored(host, budget, heap, None)?;
+        // Array and String length was created before any user property.
+        if self.virtual_length && !matches!(best, Some((Rank::Index(_), _))) {
+            let id = if let Some(id) = heap.find(host, budget, LENGTH)? {
+                id
+            } else {
+                heap.intern(host, budget, LENGTH)?
+            };
+            self.virtual_length = false;
+            return Ok(Some(PropertyKey::String(id)));
+        }
+        if let Some((rank, key)) = best {
+            self.after = Some(rank);
+            Ok(Some(key))
+        } else {
+            self.head = None;
+            Ok(None)
+        }
+    }
+
+    /// The nearest live *stored* array index in the requested direction.
+    /// Virtual string units, typed indices and exports are excluded.
+    pub fn stored_index<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        bound: IndexBound,
+    ) -> Result<Option<u32>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.check(host)?;
+        if let Some((Rank::Index(index), _)) = self.stored(host, budget, heap, Some(bound))? {
+            Ok(Some(index))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn stored<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        bound: Option<IndexBound>,
+    ) -> Result<Option<(Rank, PropertyKey)>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         let mut best: Option<(Rank, PropertyKey)> = None;
         let mut next = self.head;
         while let Some(index) = next {
@@ -4667,30 +5006,30 @@ impl OwnKeys {
                 }
                 PropertyKey::Symbol(_) => Rank::Symbol(index),
             };
-            if self.after.is_none_or(|after| rank > after)
-                && best.is_none_or(|(candidate, _)| rank < candidate)
+            let eligible = match bound {
+                None => self.after.is_none_or(|after| rank > after),
+                Some(IndexBound::From(start)) => matches!(rank, Rank::Index(n) if n >= start),
+                Some(IndexBound::Before(end)) => matches!(rank, Rank::Index(n) if n < end),
+            };
+            if eligible
+                && best.is_none_or(|(prior, _)| match bound {
+                    Some(IndexBound::Before(_)) => rank > prior,
+                    None | Some(IndexBound::From(_)) => rank < prior,
+                })
             {
                 best = Some((rank, p.key));
             }
         }
-        // Array and String length was created before any user property.
-        if self.virtual_length && !matches!(best, Some((Rank::Index(_), _))) {
-            let id = if let Some(id) = heap.find(host, budget, LENGTH)? {
-                id
-            } else {
-                heap.intern(host, budget, LENGTH)?
-            };
-            self.virtual_length = false;
-            return Ok(Some(PropertyKey::String(id)));
-        }
-        if let Some((rank, key)) = best {
-            self.after = Some(rank);
-            Ok(Some(key))
-        } else {
-            self.head = None;
-            Ok(None)
-        }
+        Ok(best)
     }
+}
+
+/// Forward traversal includes the lower bound. Reverse traversal
+/// excludes the upper bound, which may be the maximum Array length.
+#[derive(Clone, Copy)]
+pub enum IndexBound {
+    From(u32),
+    Before(u32),
 }
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
@@ -4721,6 +5060,31 @@ impl<'a> Strings<'a> {
             .get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
     }
 
+    /// Only the latest nonempty physical string ends at the storage cursor.
+    pub fn can_extend(self, id: StringId) -> bool {
+        self.prefix(id).is_some()
+    }
+
+    fn prefix(self, id: StringId) -> Option<Prefix<'a>> {
+        if self.last != Some(id) {
+            return None;
+        }
+        let slot = self.slots.get(usize::try_from(id.index()).ok()?)?;
+        let Entry::String { start, end, index } = &slot.0 else {
+            return None;
+        };
+        let start = usize::try_from(*start).ok()?;
+        let end = usize::try_from(*end).ok()?;
+        if start >= end || end != self.units.len() {
+            return None;
+        }
+        Some(Prefix {
+            start,
+            index,
+            units: self.units.get(start..end)?,
+        })
+    }
+
     fn find<H>(
         self,
         host: &H,
@@ -4731,7 +5095,9 @@ impl<'a> Strings<'a> {
         H: Host,
     {
         budget.check(host)?;
-        match self.find_by::<H::Error, _>(units, |n| budget.charge(host, Resource::Fuel, n))? {
+        match self
+            .find_by::<H::Error, _>(None, units, |n| budget.charge(host, Resource::Fuel, n))?
+        {
             Placement::Existing(id) => Ok(Some(id)),
             Placement::Vacant(_) => Ok(None),
         }
@@ -4739,16 +5105,20 @@ impl<'a> Strings<'a> {
 
     fn find_by<E, F>(
         self,
+        prefix: Option<Prefix<'_>>,
         units: &[u16],
         work: impl FnMut(usize) -> Result<(), F>,
     ) -> Result<Placement, F>
     where
         F: From<Fault<E>>,
     {
-        if let [unit] = units {
+        if prefix.is_none()
+            && let [unit] = units
+        {
             return Ok(Placement::Existing(string_unit::id(*unit)));
         }
         Index::search(
+            prefix.map(|p| (p.index, p.units)),
             units,
             self.last,
             |id| {
@@ -4761,6 +5131,13 @@ impl<'a> Strings<'a> {
             work,
         )
     }
+}
+
+#[derive(Clone, Copy)]
+struct Prefix<'a> {
+    start: usize,
+    index: &'a Index,
+    units: &'a [u16],
 }
 
 #[must_use]
@@ -4804,6 +5181,14 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         scope: NonZeroU32,
     ) -> Result<RealmId, Fault<H::Error>> {
         self.intrinsic(Intrinsic::Global)?;
+        if self
+            .heap
+            .cursor
+            .last_global
+            .is_some_and(|prior| prior >= scope)
+        {
+            return Err(Fault::InvalidState);
+        }
         let index = self.heap.cursor.slots;
         let start = index.checked_add(1).ok_or(Fault::Overflow)?;
         let end = start
@@ -4821,6 +5206,7 @@ impl<'a, H: HeapHost> Batch<'a, H> {
         roots.fill(HeapSlot(Entry::Root(None)));
         self.heap.cursor.slots = end;
         self.heap.cursor.realm = realm;
+        self.heap.cursor.last_global = Some(scope);
         Ok(realm)
     }
 
@@ -5522,8 +5908,10 @@ impl<H: HeapHost> DerefMut for GlobalBatch<'_, H> {
 #[derive(Clone, Copy)]
 struct Cursor {
     realm: RealmId,
+    last_global: Option<NonZeroU32>,
     slots: usize,
     replacements: usize,
+    parameters: u32,
     units: usize,
     last_string: Option<StringId>,
     last_template: Option<u32>,
@@ -5542,6 +5930,11 @@ impl ArgumentList {
     pub const fn token(self) -> Value {
         Value::Object(ObjectId::new(self.0))
     }
+}
+
+enum Symbol {
+    Unique(Option<StringId>),
+    Registered(StringId),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -5586,7 +5979,7 @@ enum Entry {
     Object(Object),
     Property(Property),
     Namespace(namespace::Export),
-    Parameter(Value),
+    Parameter(Parameter),
     ClassField(FieldLink),
     Private(Link),
     Export {
@@ -6022,10 +6415,10 @@ impl Property {
 }
 
 fn parameter<E>(slots: &[HeapSlot], id: ParameterId) -> Result<Value, Fault<E>> {
-    let Some(HeapSlot(Entry::Parameter(value))) = slots.get(offset(id.index())?) else {
+    let Some(HeapSlot(Entry::Parameter(cell))) = slots.get(offset(id.index())?) else {
         return Err(Fault::InvalidState);
     };
-    Ok(*value)
+    Ok(cell.value)
 }
 
 fn length_descriptor(length: u32, writable: bool) -> Descriptor {
@@ -6114,10 +6507,7 @@ where
     let mut batch = heap.batch();
     let mut used = start;
     while let Some(key) = cursor.next(host, &mut guard, &mut batch)? {
-        let value = match key {
-            PropertyKey::String(id) => Value::String(id),
-            PropertyKey::Symbol(id) => Value::Symbol(id),
-        };
+        let value = key.value();
         let mut skip = false;
         for &other in excluded {
             guard.charge(host, Resource::Fuel, 1)?;
@@ -6188,5 +6578,21 @@ pub fn index_units(mut index: usize, units: &mut [u16; 20]) -> Option<&[u16]> {
         if index == 0 {
             return units.get(start..);
         }
+    }
+}
+
+/// Chronology of an already validated guest value in the append-only heap.
+/// Immediate string units and references to the separate integer store do
+/// not carry a heap allocation index.
+pub fn predates(value: Value, owner: ObjectId) -> bool {
+    match value {
+        Value::Object(id) => id.index() < owner.index(),
+        Value::Symbol(id) => id.index() < owner.index(),
+        Value::String(id) => id.index() < owner.index() || string_unit::get(id).is_some(),
+        Value::Undefined
+        | Value::Null
+        | Value::Boolean(_)
+        | Value::Number(_)
+        | Value::BigInt(_) => true,
     }
 }

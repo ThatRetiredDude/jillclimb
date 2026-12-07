@@ -101,6 +101,33 @@ fn iterator_throw() {
     );
 }
 
+/// Abrupt iterator calls and result getters bypass even the lookup of
+/// a close method and preserve the original thrown object.
+#[test]
+fn failed_steps_do_not_read_return() {
+    check(
+        r#"
+        const marker = {};
+        let caught = 0, reads = 0;
+        function fail() { throw marker; }
+        for (const next of [
+            fail,
+            () => ({ get done() { throw marker; } }),
+            () => ({ get value() { throw marker; } })
+        ]) {
+            const iterator = {
+                [Symbol.iterator]() { return this; },
+                next,
+                get return() { reads++; return fail; }
+            };
+            try { AggregateError(iterator); }
+            catch (e) { if (e === marker) caught++; }
+        }
+        caught === 3 && reads === 0
+    "#,
+    );
+}
+
 /// Invalid inputs and a throwing inherited cause prevent iteration.
 /// Missing and present-but-undefined causes remain distinguishable.
 #[test]

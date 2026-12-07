@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::fmt;
 use std::future::pending;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use bigint_builtin::{Resume, begin};
@@ -160,14 +160,14 @@ impl Realm {
 
 #[derive(Default)]
 struct Provider {
-    delay: Cell<usize>,
-    cancelled: Cell<bool>,
+    delay: AtomicUsize,
+    cancelled: AtomicBool,
 }
 
 impl Host for Provider {
     type Error = fmt::Error;
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -189,12 +189,12 @@ impl BigIntHost for Provider {
         if words > 128 {
             return Err(fmt::Error);
         }
-        let delay = self.delay.get();
-        if delay != 0 {
-            self.delay.set(delay - 1);
-            if delay == 1 {
-                pending::<()>().await;
-            }
+        if self
+            .delay
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            == Ok(1)
+        {
+            pending::<()>().await;
         }
         Ok(vec![0; words])
     }
@@ -426,7 +426,7 @@ fn staged_width() {
                         Value::Boolean(true)
                     };
                     let before = realm.budget.used(Resource::MemoryBytes);
-                    realm.host.delay.set(at);
+                    realm.host.delay.store(at, Relaxed);
                     let frame = Call {
                         receiver: Value::Undefined,
                         new_target: None,
@@ -444,7 +444,7 @@ fn staged_width() {
                         let mut cx = Context::from_waker(Waker::noop());
                         assert!(future.as_mut().poll(&mut cx).is_pending());
                         if cancel {
-                            realm.host.cancelled.set(true);
+                            realm.host.cancelled.store(true, Relaxed);
                             assert!(matches!(
                                 future.as_mut().poll(&mut cx),
                                 Poll::Ready(Err(Fault::Cancelled))
@@ -480,7 +480,7 @@ fn typed_bits() {
     let negative_text = realm.text("-18446744073709551617");
     let invalid = realm.text("z0000000000000000000000000000000000000000");
     let memory = realm.budget.used(Resource::MemoryBytes);
-    realm.host.delay.set(1);
+    realm.host.delay.store(1, Relaxed);
     for (primitive, expected) in [
         (Value::Boolean(false), Ok(0)),
         (Value::Boolean(true), Ok(1)),
@@ -504,7 +504,7 @@ fn typed_bits() {
         );
     }
     assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
-    assert_eq!(realm.host.delay.get(), 1);
+    assert_eq!(realm.host.delay.load(Relaxed), 1);
     assert!(!realm.integers.contains(BigIntId::new(2)));
 
     let mut policy = Policy::permissive();
@@ -613,7 +613,7 @@ fn suspended_resume() {
                 let state = r.requested(step, args[1]);
                 let before = r.budget.used(Resource::MemoryBytes);
                 let fuel = r.budget.used(Resource::Fuel);
-                r.host.delay.set(at);
+                r.host.delay.store(at, Relaxed);
                 {
                     let mut task = pin!(bigint_builtin::resume(
                         &r.host,
@@ -626,7 +626,7 @@ fn suspended_resume() {
                     let mut cx = Context::from_waker(Waker::noop());
                     assert!(task.as_mut().poll(&mut cx).is_pending());
                     if cancel {
-                        r.host.cancelled.set(true);
+                        r.host.cancelled.store(true, Relaxed);
                         assert!(matches!(
                             task.as_mut().poll(&mut cx),
                             Poll::Ready(Err(Fault::Cancelled))
@@ -690,7 +690,7 @@ fn bounded_integers() {
         let integer = r.integer(wider);
         let bad = r.text("9999999999999999999999999999999999999999999.");
         let zero = r.text(" -000 ");
-        r.host.delay.set(1);
+        r.host.delay.store(1, Relaxed);
         let before = r.budget.used(Resource::MemoryBytes);
         for (input, want) in [
             (Value::BigInt(min), Ok(i128::MIN)),
@@ -708,7 +708,7 @@ fn bounded_integers() {
                 Ok(want)
             );
         }
-        assert_eq!(r.host.delay.get(), 1);
+        assert_eq!(r.host.delay.load(Relaxed), 1);
         assert_eq!(r.budget.used(Resource::MemoryBytes), before);
         assert!(!r.integers.contains(BigIntId::new(3)));
     }

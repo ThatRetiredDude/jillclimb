@@ -11,7 +11,6 @@ use coerce::PropertyName;
 use descriptor_value::{Definition, Exposure, requires_dispatch};
 use heap::{Heap, HeapHost};
 use intrinsic::{ObjectMethod, ReflectMethod};
-use key_list::as_value;
 use policy::{Budget, Fault, Resource};
 use property::{Change, Descriptor, Kind, Partial};
 use proxy_trap::reflect;
@@ -152,7 +151,7 @@ impl Query {
                 return reflect(
                     heap,
                     ReflectMethod::GetOwnPropertyDescriptor,
-                    Arguments::Two([Value::Object(id), as_value(key)]),
+                    Arguments::Two([Value::Object(id), key.value()]),
                     Resume(Phase::Descriptor(self, id, key)),
                 );
             }

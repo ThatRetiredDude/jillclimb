@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "heap_fields",
+    src = "lib.rs",
+    visibility = ["//jillclimb/heap_record:__pkg__"],
+    deps = [
+        "//jillclimb/policy",
+        "//jillclimb/private_element",
+        "//jillclimb/property",
+        "//jillclimb/snapshot",
+        "//jillclimb/value",
+    ],
+)

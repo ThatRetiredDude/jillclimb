@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use errors::BytecodeError;
 use records::{
     CallKind, Declaration, Encoding, Function, FunctionKind, INSTRUCTION_BYTES, Instruction,
     Register, Target,
@@ -61,12 +62,21 @@ impl<'a> Region<'a> {
         self.kind
     }
 
-    pub fn instruction(&self, index: u32) -> Option<Instruction> {
-        let offset = usize::try_from(index.checked_sub(self.first)?).ok()?;
-        Instruction::decode(self.code.get(offset)?)
+    pub fn instruction(&self, index: u32) -> Result<Instruction, BytecodeError> {
+        let offset = index
+            .checked_sub(self.first)
+            .ok_or(BytecodeError::ControlFlow)?;
+        let offset = usize::try_from(offset).map_err(|_| BytecodeError::ControlFlow)?;
+        let bytes = self.code.get(offset).ok_or(BytecodeError::ControlFlow)?;
+        Instruction::decode(bytes).ok_or(BytecodeError::Encoding)
     }
 
-    pub fn advance(&mut self, instruction: Instruction, index: u32, last: bool) -> bool {
+    pub fn advance(
+        &mut self,
+        instruction: Instruction,
+        index: u32,
+        last: bool,
+    ) -> Result<(), BytecodeError> {
         if last
             && !matches!(
                 instruction,
@@ -77,11 +87,15 @@ impl<'a> Region<'a> {
                     | Instruction::Jump { .. }
             )
         {
-            return false;
+            return Err(BytecodeError::ControlFlow);
         }
-        (!self.strict || !sloppy_only(instruction))
-            && self.advance_prologue(instruction, index)
-            && self.phases.bind(instruction)
+        if self.strict && sloppy_only(instruction) {
+            return Err(BytecodeError::Operand);
+        }
+        if !self.advance_prologue(instruction, index) || !self.phases.bind(instruction) {
+            return Err(BytecodeError::ControlFlow);
+        }
+        Ok(())
     }
 
     pub const fn enter_body(&mut self, index: u32) -> bool {
@@ -96,8 +110,11 @@ impl<'a> Region<'a> {
         true
     }
 
-    pub fn resume_at(&mut self, returned: Target) -> bool {
-        self.phases.resumable && self.branch(returned)
+    pub fn resume_at(&mut self, returned: Target) -> Result<(), BytecodeError> {
+        if !self.phases.resumable {
+            return Err(BytecodeError::ControlFlow);
+        }
+        self.branch(returned)
     }
 
     pub const fn arguments(&mut self, mapped: bool) -> bool {
@@ -110,8 +127,9 @@ impl<'a> Region<'a> {
     pub fn forward_super(&mut self, index: u32, callee: Register) -> bool {
         self.kind == Some(FunctionKind::DerivedClass)
             && index.checked_sub(self.first) == Some(2)
-            && index.checked_sub(1).and_then(|i| self.instruction(i))
-                == Some(Instruction::SuperConstructor { dst: callee })
+            && index.checked_sub(1).is_some_and(|i| {
+                self.instruction(i) == Ok(Instruction::SuperConstructor { dst: callee })
+            })
             && self.phases.enter(index)
     }
 
@@ -156,10 +174,7 @@ impl<'a> Region<'a> {
                 && index.checked_sub(self.first) == Some(field)
                 && (field == 0
                     || index.checked_sub(1).is_some_and(|previous| {
-                        matches!(
-                            self.instruction(previous),
-                            Some(Instruction::RunField { .. })
-                        )
+                        matches!(self.instruction(previous), Ok(Instruction::RunField { .. }))
                     }));
         }
         if let Instruction::Declare { kind, .. } = instruction {
@@ -199,21 +214,20 @@ impl<'a> Region<'a> {
         true
     }
 
-    pub fn branch(&mut self, target: Target) -> bool {
-        if !self.phases.branch(target) {
-            return false;
-        }
+    pub fn branch(&mut self, target: Target) -> Result<(), BytecodeError> {
+        self.phases.branch(target)?;
         // Prologues and a super call's binding step cannot be entered independently.
-        !matches!(
-            self.instruction(target.0),
-            None | Some(
-                Instruction::Declare { .. }
-                    | Instruction::RunField { .. }
-                    | Instruction::DerivedStart { .. }
-                    | Instruction::BindThis { .. }
-                    | Instruction::ForwardSuper { .. }
-            )
-        )
+        if matches!(
+            self.instruction(target.0)?,
+            Instruction::Declare { .. }
+                | Instruction::RunField { .. }
+                | Instruction::DerivedStart { .. }
+                | Instruction::BindThis { .. }
+                | Instruction::ForwardSuper { .. }
+        ) {
+            return Err(BytecodeError::ControlFlow);
+        }
+        Ok(())
     }
 }
 
@@ -267,9 +281,12 @@ impl Phases {
         true
     }
 
-    fn branch(&mut self, target: Target) -> bool {
+    fn branch(&mut self, target: Target) -> Result<(), BytecodeError> {
         self.furthest = self.furthest.max(target.0);
-        self.marker.is_none_or(|marker| target.0 > marker)
+        if self.marker.is_some_and(|marker| target.0 <= marker) {
+            return Err(BytecodeError::ControlFlow);
+        }
+        Ok(())
     }
 }
 

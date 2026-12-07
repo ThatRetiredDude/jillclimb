@@ -9,7 +9,7 @@ use bigint_store::{BigIntHost, BigInts};
 use binary::{ByteOrder, ElementType, Numeric};
 use buffer_builtin::{Backing, Failure, Inputs};
 use buffers::{BufferHost, Buffers};
-use call::ErrorKind;
+use call::{Call, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use length::Length;
 use policy::{Budget, Fault, Resource};
@@ -37,6 +37,27 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
             heap: self.heap,
             buffers: self.buffers,
         }
+    }
+
+    /// Validate a typed array method receiver before any guest effects.
+    /// Capture only its initial length. Later element reads need fresh bounds.
+    pub fn receiver(
+        &mut self,
+        call: Call<'_>,
+    ) -> Result<Option<(ObjectId, Length)>, Fault<H::Error>> {
+        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        let Value::Object(object) = call.receiver else {
+            return Ok(None);
+        };
+        if call.new_target.is_some()
+            || !matches!(self.heap.kind(object)?, ObjectKind::TypedArray { .. })
+        {
+            return Ok(None);
+        }
+        let Some(length) = self.length(object)? else {
+            return Ok(None);
+        };
+        Ok(Some((object, length)))
     }
 
     /// Resolve a previously checked internal slot and take a fresh witness.
@@ -76,14 +97,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
             let key = keys
                 .next(host, self.budget, &mut batch)?
                 .ok_or(Fault::InvalidState)?;
-            array_like::create_index(
-                host,
-                self.budget,
-                &mut batch,
-                result,
-                index,
-                key_list::as_value(key),
-            )?;
+            array_like::create_index(host, self.budget, &mut batch, result, index, key.value())?;
         }
         self.budget.check(host)?;
         batch.commit();

@@ -4,7 +4,7 @@
 #![no_std]
 
 use bytecode::{CodeHost, Condition, Constant, Declaration, Instruction, Register, Target};
-use lower_core::{Cleanup, Pass, PatternMode, Slot, Task};
+use lower_core::{Cleanup, Handler, Jump, Pass, PatternMode, Pending, Slot, Task};
 use lower_iterator::{IteratorKind, Protocol};
 use lower_try::Resources;
 use policy::Fault;
@@ -127,14 +127,11 @@ impl Head {
         H: CodeHost,
         F: Slot<Task>,
     {
-        let jump = Instruction::Jump {
-            target: pass.current(),
-        };
-        let entry = pass.emit(jump)?;
-        let exit = pass.emit(jump)?;
+        let entry = pass.jump()?;
+        let exit = pass.jump()?;
         let call = matches!(self.binding, Binding::Call);
         let protected = if call || self.iterator.is_some() {
-            Some(pass.emit(jump)?)
+            Some(pass.jump()?)
         } else {
             None
         };
@@ -159,7 +156,7 @@ impl Head {
             let done = Instruction::Branch {
                 test: value,
                 when: Condition::Nullish,
-                target: exit,
+                target: exit.target(),
             };
             pass.emit(done)?;
             pass.emit(Instruction::ForInStart {
@@ -184,11 +181,7 @@ impl Head {
         // A throwing next, done or value precedes any treatment of the
         // target. Only failures after retrieving a value enter this region.
         let scopes = pass.scopes()?;
-        let handler = pass.emit(Instruction::Handler {
-            target: pass.current(),
-            dst,
-            scopes,
-        })?;
+        let handler = pass.handler(dst, scopes)?;
         pass.push(
             dst,
             Task::Iteration(Cleanup {
@@ -261,8 +254,8 @@ impl Head {
             // §14.7.5.7 replaces every guest completion of the call with
             // ReferenceError before IteratorClose, even a generator return.
             pass.push(value, Task::Emit(Instruction::InvalidAssignmentTarget))?;
-            pass.push(value, Task::Patch(error))?;
-            pass.push(value, Task::Patch(handler))?;
+            pass.push(value, Task::Patch(error.into()))?;
+            pass.push(value, Task::Patch(handler.into()))?;
             return pass.push(value, Task::Node(self.target));
         }
         pass.push(value, Task::Pattern(self.target, mode))
@@ -273,7 +266,7 @@ impl Head {
 #[derive(Clone, Copy, Debug)]
 pub struct Tail {
     repeat: Target,
-    exit: Target,
+    exit: Jump,
     region: Option<Region>,
 }
 
@@ -281,7 +274,7 @@ impl Tail {
     pub const fn repeat(self) -> Target {
         self.repeat
     }
-    pub const fn exit(self) -> Target {
+    pub const fn exit(self) -> Jump {
         self.exit
     }
 
@@ -360,13 +353,13 @@ impl Tail {
 enum Region {
     Iterate {
         kind: IteratorKind,
-        done: Target,
-        handler: Target,
+        done: Pending,
+        handler: Handler,
     },
     Call {
-        done: Option<Target>,
-        error: Target,
-        handler: Target,
+        done: Option<Pending>,
+        error: Jump,
+        handler: Handler,
     },
 }
 

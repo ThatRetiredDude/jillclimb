@@ -45,6 +45,12 @@ impl<H> BuiltinHost for H where H: JsonHost + MatchHost {}
 pub struct Resume(Next);
 
 impl Resume {
+    /// Function.prototype.call, apply and Reflect.apply require tail calls.
+    pub const fn forwards(&self) -> bool {
+        matches!(self.0, Next::Forward)
+            || matches!(&self.0, Next::Reflect(phase) if phase.forwards())
+    }
+
     /// Release a pending property list when its caller cannot run a guest step.
     pub fn abandon<H>(self, budget: &mut Budget, heap: &mut Heap<H>) -> Result<(), Fault<H::Error>>
     where

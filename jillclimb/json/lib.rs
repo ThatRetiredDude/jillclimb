@@ -8,6 +8,8 @@ use core::error::Error;
 use core::fmt;
 use core::ops::Range;
 
+use utf16::Hex;
+
 /// An initialized parse record may share its slot type with other JSON work.
 pub trait Slot<T>: From<Record<T>> {
     fn parsed_mut(&mut self) -> Option<&mut Record<T>>;
@@ -467,10 +469,8 @@ pub fn quote<E>(input: &[u16], mut write: impl FnMut(u16) -> Result<(), E>) -> R
         write(u16::from(b'\\'))?;
         write(u16::from(escape))?;
         if escape == b'u' {
-            for shift in [12, 8, 4, 0] {
-                let digit = (unit >> shift) & 0xf;
-                let base = if digit < 10 { b'0' } else { b'a' - 10 };
-                write(u16::from(base).saturating_add(digit))?;
+            for digit in Hex::Lower.unit(unit) {
+                write(digit)?;
             }
         }
     }

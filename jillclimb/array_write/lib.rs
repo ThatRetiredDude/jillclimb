@@ -50,20 +50,14 @@ impl Resume {
 
 /// Strict Set. Invoke a requested setter on the original receiver with
 /// the assigned value as its only argument. Ignore its normal return.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Set {
+enum Set {
     Written,
     Error(ErrorKind),
     Setter(ObjectId),
 }
 
 impl Set {
-    /// Resume after a setter's normal return. A rejection is always
-    /// an abrupt completion, even for callers in non-strict code.
-    pub const fn step<R>(self, receiver: ObjectId, value: Value, resume: R) -> Option<CallStep<R>>
-    where
-        R: Copy,
-    {
+    const fn step(self, receiver: ObjectId, value: Value) -> Option<CallStep<Resume>> {
         match self {
             Self::Written => None,
             Self::Error(kind) => Some(CallStep::Complete(BuiltinStep::Error(kind))),
@@ -71,7 +65,7 @@ impl Set {
                 callee,
                 receiver: Value::Object(receiver),
                 args: Arguments::One(value),
-                resume,
+                resume: Resume::SETTER,
             }),
         }
     }
@@ -88,15 +82,6 @@ impl Set {
 enum Assignment {
     Ordinary(Set),
     Intercept(ObjectId),
-}
-
-impl Assignment {
-    const fn ordinary<E>(self) -> Result<Set, Fault<E>> {
-        match self {
-            Self::Ordinary(result) => Ok(result),
-            Self::Intercept(_) => Err(Fault::Unsupported),
-        }
-    }
 }
 
 /// Perform one strict indexed write. A returned step is either abrupt or
@@ -128,7 +113,7 @@ where
             let units = index_units(index.get(), &mut digits).ok_or(Fault::InvalidState)?;
             let assignment = pin!(assign(host, budget, heap, object, units, value)).await?;
             return match assignment {
-                Assignment::Ordinary(set) => Ok(set.step(object, value, Resume::SETTER)),
+                Assignment::Ordinary(set) => Ok(set.step(object, value)),
                 Assignment::Intercept(owner) => {
                     reflect_set(heap, owner, Value::Number(index.number()), value, object)
                 }
@@ -181,7 +166,7 @@ where
     let value = Value::Number(length.number());
     let assignment = pin!(assign_length(host, budget, heap, object, length)).await?;
     match assignment {
-        Assignment::Ordinary(set) => Ok(set.step(object, value, Resume::SETTER)),
+        Assignment::Ordinary(set) => Ok(set.step(object, value)),
         Assignment::Intercept(owner) => {
             // The original Reflect methods themselves have an own length.
             let key = heap
@@ -288,41 +273,6 @@ where
     pin!(create(host, budget, heap, object, units, name, value)).await
 }
 
-pub async fn set<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    object: ObjectId,
-    index: usize,
-    value: Value,
-) -> Result<Set, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let mut digits = [0; 20];
-    let units = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
-    pin!(assign(host, budget, heap, object, units, value))
-        .await?
-        .ordinary()
-}
-
-/// Set a length already derived by the caller. Real Arrays have a
-/// 32-bit virtual length. Other receivers retain the full safe integer.
-pub async fn set_length<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    object: ObjectId,
-    length: Length,
-) -> Result<Set, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    pin!(assign_length(host, budget, heap, object, length))
-        .await?
-        .ordinary()
-}
-
 async fn assign_length<H>(
     host: &H,
     budget: &mut Budget,
@@ -359,7 +309,7 @@ where
 }
 
 /// Only an own property can prevent deletion. An absent key is never interned.
-pub fn delete<H>(
+fn delete<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,

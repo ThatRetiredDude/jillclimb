@@ -5,9 +5,12 @@
 
 use bytecode::{
     CodeHost, Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction,
-    MethodKind, PrivateMethodKind, Register, Target,
+    Register, Target,
 };
+use lower_class_method::{Home, backing_name};
 use lower_core::{Pass, Slot, Task};
+use lower_decorator::Window;
+use lower_function::{InferredName, Name};
 use policy::Fault;
 use syntax::{Id, Kind, Node, Span};
 
@@ -16,10 +19,11 @@ pub struct Step(Operation);
 
 #[derive(Clone, Copy)]
 enum Operation {
+    Decorators(Option<Id>, Id, Position, Window),
     Heritage(Id, Definition),
     Element(Elements),
     Define(Elements),
-    Static(Id, Register),
+    Finish(Completion, Register),
     Initializer(Id),
     EndInitializer(FunctionKind, Target),
     DefaultConstructor(Definition, u32),
@@ -29,10 +33,49 @@ enum Operation {
 struct Elements {
     current: Id,
     key: Register,
-    binding: Option<ConstantId>,
-    statics: Option<Id>,
+    completion: Completion,
     methods: Option<Id>,
     private_scope: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Completion {
+    binding: Option<ConstantId>,
+    statics: Option<Id>,
+    decorators: Option<Window>,
+}
+
+impl Completion {
+    fn start<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        class: Register,
+        scratch: Register,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task> + Slot<Step>,
+    {
+        if self.decorators.is_some() || self.statics.is_some() {
+            return pass.push(class, Step(Operation::Finish(self, scratch)));
+        }
+        self.initialize(pass, class)
+    }
+
+    fn initialize<H, F>(
+        self,
+        pass: &mut Pass<'_, H, F>,
+        class: Register,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: CodeHost,
+        F: Slot<Task>,
+    {
+        if let Some(name) = self.binding {
+            pass.emit(Instruction::Initialize { name, src: class })?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -40,24 +83,13 @@ struct Definition {
     source: Span,
     name: Name,
     derived: bool,
+    decorators: Option<Window>,
 }
 
 #[derive(Clone, Copy)]
-enum Name {
-    Anonymous,
-    Binding(ConstantId),
-    Fixed(ConstantId),
-    Computed(Register),
-}
-
-impl Name {
-    const fn fixed(self) -> Option<ConstantId> {
-        if let Self::Binding(id) | Self::Fixed(id) = self {
-            Some(id)
-        } else {
-            None
-        }
-    }
+enum Position {
+    Declaration,
+    Value(InferredName),
 }
 
 /// Only opposite accessor halves can share a private name. Skip the
@@ -114,46 +146,6 @@ impl Accessors {
     }
 }
 
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    node: Node,
-) -> Result<(), Fault<H::Error>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
-{
-    create(pass, dst, node, Name::Anonymous)
-}
-
-pub fn named<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    node: Node,
-    name: ConstantId,
-) -> Result<(), Fault<H::Error>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
-{
-    create(pass, dst, node, Name::Fixed(name))
-}
-
-/// Infer a class constructor name from the evaluated key unless the
-/// expression has an explicit class binding.
-pub fn computed<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    node: Node,
-    key: Register,
-) -> Result<(), Fault<H::Error>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
-{
-    create(pass, dst, node, Name::Computed(key))
-}
-
 pub fn resume<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
@@ -161,16 +153,46 @@ pub fn resume<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
+    F: Slot<Task>
+        + Slot<Step>
+        + Slot<lower_class_method::Step>
+        + Slot<lower_decorator::Step>
+        + Slot<lower_function::Step>,
 {
     let (kind, entry, span, name) = match step.0 {
+        Operation::Decorators(next, id, position, window) => {
+            if let Some(expression) = next {
+                let next = pass.node(expression)?.next;
+                let receiver = pass.after(dst)?;
+                let following = pass.after(receiver)?;
+                pass.push(
+                    following,
+                    Step(Operation::Decorators(next, id, position, window)),
+                )?;
+                return pass.push(dst, Task::Callee(expression));
+            }
+            let node = pass.node(id)?;
+            return begin(pass, dst, node, position, Some(window));
+        }
         Operation::Heritage(id, definition) => {
             let body = pass.take(id)?;
             return instantiate(pass, dst, body, definition);
         }
         Operation::Element(cursor) => return element(pass, dst, cursor),
         Operation::Define(cursor) => return define(pass, dst, cursor),
-        Operation::Static(id, scratch) => return statics(pass, dst, id, scratch),
+        Operation::Finish(completion, scratch) => {
+            if let Some(window) = completion.decorators {
+                window.apply(pass, dst, scratch)?;
+            }
+            completion.initialize(pass, dst)?;
+            if let Some(id) = completion.statics {
+                statics(pass, dst, id, scratch)?;
+            }
+            if let Some(window) = completion.decorators {
+                window.finish(pass, dst, scratch)?;
+            }
+            return Ok(());
+        }
         Operation::Initializer(id) => return initializer(pass, dst, id),
         // ClassFieldDefinitionEvaluation and ClassStaticBlockDefinitionEvaluation
         // give their synthetic functions empty source text.
@@ -209,20 +231,58 @@ where
     })
 }
 
-fn create<H, F>(
+pub fn start<H, F>(
     pass: &mut Pass<'_, H, F>,
     dst: Register,
     node: Node,
-    inferred: Name,
+    inferred: InferredName,
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
     F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
 {
-    let declaration = node.kind == Kind::ClassDeclaration && matches!(inferred, Name::Anonymous);
-    // A declaration's empty completion preserves the preceding statement value.
-    let class = if declaration { pass.after(dst)? } else { dst };
-    let mut body = pass.take(node.first_child.ok_or(Fault::InvalidState)?)?;
+    // A standalone declaration preserves the preceding completion. An
+    // anonymous default export instead produces a value named "default".
+    let (class, position) =
+        if node.kind == Kind::ClassDeclaration && !matches!(inferred, InferredName::Fixed(_)) {
+            (pass.after(dst)?, Position::Declaration)
+        } else {
+            (dst, Position::Value(inferred))
+        };
+    if let Some(first) = pass.class_prefix(node)? {
+        // Evaluate references in the enclosing environment before the inner
+        // class binding, private names or heritage are established.
+        let prefix = pass.take(first)?;
+        let head = pass.node(pass.definition_head(node)?)?;
+        let id = head.parent.ok_or(Fault::InvalidState)?;
+        let expression = prefix.first_child.ok_or(Fault::InvalidState)?;
+        let window = Window::new(class);
+        let callee = window.first(pass)?;
+        return pass.push(
+            callee,
+            Step(Operation::Decorators(
+                Some(expression),
+                id,
+                position,
+                window,
+            )),
+        );
+    }
+    begin(pass, class, node, position, None)
+}
+
+fn begin<H, F>(
+    pass: &mut Pass<'_, H, F>,
+    class: Register,
+    node: Node,
+    position: Position,
+    decorators: Option<Window>,
+) -> Result<(), Fault<H::Error>>
+where
+    H: CodeHost,
+    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
+{
+    let mut body = pass.take(pass.definition_head(node)?)?;
     let binding = if body.kind == Kind::BindingIdentifier {
         let name = pass.name(body)?;
         body = pass.take(body.next.ok_or(Fault::InvalidState)?)?;
@@ -230,6 +290,30 @@ where
     } else {
         None
     };
+    let definition = Definition {
+        source: node.span,
+        name: match (binding, position) {
+            (Some(id), _) => Name::Binding(id),
+            (None, Position::Value(name)) => Name::Inferred(name),
+            (None, Position::Declaration) => Name::Inferred(InferredName::Anonymous),
+        },
+        derived: body.kind == Kind::Extends,
+        decorators,
+    };
+    if let Some(window) = decorators {
+        // The context name is the original key, even if a static element
+        // or an earlier decorator replaces the constructor's name property.
+        let dst = window.name(pass)?;
+        if let Some(src) = definition.name.key() {
+            pass.emit(Instruction::Move { dst, src })?;
+        } else {
+            let constant = match definition.name.fixed() {
+                Some(id) => id,
+                None => pass.string("".encode_utf16())?,
+            };
+            pass.emit(Instruction::LoadConstant { dst, constant })?;
+        }
+    }
     if let Some(name) = binding {
         // Computed names run with the class binding uninitialized. Methods
         // retain this immutable inner binding even if the outer one changes.
@@ -239,20 +323,11 @@ where
             kind: Declaration::Const,
         })?;
         let initialize = Instruction::Initialize { name, src: class };
-        if declaration {
+        if matches!(position, Position::Declaration) {
             pass.push(class, Task::Emit(initialize))?;
         }
         pass.push(class, Task::Emit(Instruction::LeaveScope))?;
     }
-    let definition = Definition {
-        source: node.span,
-        name: if let Some(id) = binding {
-            Name::Binding(id)
-        } else {
-            inferred
-        },
-        derived: body.kind == Kind::Extends,
-    };
     if definition.derived {
         let id = body.next.ok_or(Fault::InvalidState)?;
         let expression = body.first_child.ok_or(Fault::InvalidState)?;
@@ -293,7 +368,7 @@ where
     let (function, private_scope) = prepare(pass, body, definition)?;
     let closure = if definition.derived {
         let heritage = pass.after(class)?;
-        let named = if let Name::Computed(key) = name {
+        let named = if let Some(key) = name.key() {
             let prototype = pass.after(heritage)?;
             let dst = pass.after(prototype)?;
             pass.emit(Instruction::Move { dst, src: key })?;
@@ -307,7 +382,7 @@ where
             heritage,
             named,
         }
-    } else if let Name::Computed(key) = name {
+    } else if let Some(key) = name.key() {
         Instruction::NamedClosure {
             dst: class,
             function,
@@ -320,6 +395,11 @@ where
         }
     };
     pass.emit(closure)?;
+    let completion = Completion {
+        binding,
+        decorators: definition.decorators,
+        statics: None,
+    };
     if let Some(first) = body.first_child {
         let prototype = pass.after(class)?;
         let key = pass.after(prototype)?;
@@ -333,14 +413,18 @@ where
         let cursor = Elements {
             current: first,
             key,
-            binding,
-            statics: None,
+            completion,
             methods: None,
             private_scope,
         };
         pass.push(class, Step(Operation::Element(cursor)))?;
-    } else if let Some(name) = binding {
-        pass.emit(Instruction::Initialize { name, src: class })?;
+    } else {
+        let scratch = if definition.decorators.is_some() {
+            pass.after(class)?
+        } else {
+            class
+        };
+        completion.start(pass, class, scratch)?;
     }
     Ok(())
 }
@@ -368,27 +452,31 @@ where
         pass.charge(1)?;
         let outer = pass.node(id)?;
         let member = member(pass, outer)?;
-        // TODO(anp) Synthesize the private slot and its paired accessors
-        // before enabling auto-accessor execution.
-        if member.kind == Kind::AutoAccessor {
-            return Err(Fault::Unsupported);
-        }
         if member.kind == Kind::Constructor {
             let key = pass.take(member.first_child.ok_or(Fault::InvalidState)?)?;
             explicit = Some(key.next.ok_or(Fault::InvalidState)?);
         } else if member.kind != Kind::StaticBlock {
-            if member.kind == Kind::Field && outer.kind != Kind::Static {
+            if matches!(member.kind, Kind::Field | Kind::AutoAccessor) && outer.kind != Kind::Static
+            {
                 count = count.checked_add(1).ok_or(Fault::Overflow)?;
             }
             let key = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
+            let auto = member.kind == Kind::AutoAccessor;
+            if !shared && !private_scope && (auto || key.kind == Kind::PrivateIdentifier) {
+                pass.emit(Instruction::EnterScope)?;
+                private_scope = true;
+            }
             if key.kind == Kind::PrivateIdentifier
                 && !accessors.paired(pass, id, member.kind, key)?
             {
-                if !shared && !private_scope {
-                    pass.emit(Instruction::EnterScope)?;
-                    private_scope = true;
-                }
                 let name = pass.name(key)?;
+                pass.emit(Instruction::Declare {
+                    name,
+                    kind: Declaration::PrivateName,
+                })?;
+            }
+            if auto {
+                let name = backing_name(pass, member.span.start)?;
                 pass.emit(Instruction::Declare {
                     name,
                     kind: Declaration::PrivateName,
@@ -436,7 +524,7 @@ where
         let property = member.first_child.ok_or(Fault::InvalidState)?;
         if pass.node(property)?.kind == Kind::PrivateIdentifier {
             let name = pass.take(property)?;
-            if member.kind != Kind::Field {
+            if !matches!(member.kind, Kind::Field | Kind::AutoAccessor) {
                 return Ok(());
             }
             // Only the spelling is needed for NamedEvaluation. AddPrivate
@@ -460,14 +548,14 @@ fn define<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<lower_function::Step>,
+    F: Slot<Task> + Slot<Step> + Slot<lower_class_method::Step> + Slot<lower_function::Step>,
 {
     let outer = pass.node(cursor.current)?;
     let is_static = outer.kind == Kind::Static;
     let member = member(pass, outer)?;
     let key = cursor.key;
     if member.kind == Kind::StaticBlock {
-        cursor.statics.get_or_insert(cursor.current);
+        cursor.completion.statics.get_or_insert(cursor.current);
         cursor.key = capture_static(pass, class, key, cursor.current)?;
     } else if member.kind != Kind::Constructor {
         let name = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
@@ -477,13 +565,21 @@ where
         ) {
             pass.emit(Instruction::ToPropertyKey { dst: key, src: key })?;
         }
-        if member.kind == Kind::Field {
+        if member.kind != Kind::Field {
+            if name.kind == Kind::PrivateIdentifier {
+                cursor.methods.get_or_insert(cursor.current);
+            } else {
+                let object = if is_static { class } else { pass.after(class)? };
+                Home::Public { object, key }.define(pass, member, name)?;
+            }
+        }
+        if matches!(member.kind, Kind::Field | Kind::AutoAccessor) {
             if is_static {
                 // Keep the key below any scratch registers used by later
                 // elements until static initialization starts.
-                cursor.statics.get_or_insert(cursor.current);
+                cursor.completion.statics.get_or_insert(cursor.current);
                 cursor.key = pass.after(key)?;
-                if name.next.is_some() || name.kind == Kind::PrivateIdentifier {
+                if needs_initializer(member, name) {
                     let field = outer.first_child.ok_or(Fault::InvalidState)?;
                     cursor.key = capture_static(pass, class, cursor.key, field)?;
                 }
@@ -496,27 +592,6 @@ where
                     function,
                 })?;
             }
-        } else if name.kind == Kind::PrivateIdentifier {
-            cursor.methods.get_or_insert(cursor.current);
-        } else {
-            let object = if is_static { class } else { pass.after(class)? };
-            let kind = if member.kind == Kind::Method {
-                MethodKind::ClassMethod
-            } else if member.kind == Kind::Getter {
-                MethodKind::ClassGetter
-            } else if member.kind == Kind::Setter {
-                MethodKind::ClassSetter
-            } else {
-                return Err(Fault::InvalidState);
-            };
-            let function =
-                lower_function::method(pass, name.next.ok_or(Fault::InvalidState)?, None)?;
-            pass.emit(Instruction::DefineMethod {
-                object,
-                key,
-                function,
-                kind,
-            })?;
         }
     }
     if let Some(next) = outer.next {
@@ -529,12 +604,7 @@ where
         if cursor.private_scope {
             pass.emit(Instruction::LeaveScope)?;
         }
-        if let Some(name) = cursor.binding {
-            pass.emit(Instruction::Initialize { name, src: class })?;
-        }
-        if let Some(first) = cursor.statics {
-            pass.push(class, Step(Operation::Static(first, cursor.key)))?;
-        }
+        cursor.completion.start(pass, class, cursor.key)?;
     }
     Ok(())
 }
@@ -548,7 +618,7 @@ fn private_methods<H, F>(
 ) -> Result<(), Fault<H::Error>>
 where
     H: CodeHost,
-    F: Slot<Task> + Slot<lower_function::Step>,
+    F: Slot<Task> + Slot<lower_class_method::Step> + Slot<lower_function::Step>,
 {
     let mut next = Some(first);
     while let Some(id) = next {
@@ -557,26 +627,21 @@ where
         next = outer.next;
         let is_static = outer.kind == Kind::Static;
         let member = member(pass, outer)?;
-        let kind = match (member.kind, is_static) {
-            (Kind::Method, false) => PrivateMethodKind::InstanceMethod,
-            (Kind::Method, true) => PrivateMethodKind::StaticMethod,
-            (Kind::Getter, false) => PrivateMethodKind::InstanceGetter,
-            (Kind::Getter, true) => PrivateMethodKind::StaticGetter,
-            (Kind::Setter, false) => PrivateMethodKind::InstanceSetter,
-            (Kind::Setter, true) => PrivateMethodKind::StaticSetter,
-            _ => continue,
-        };
+        if !matches!(
+            member.kind,
+            Kind::Method | Kind::Getter | Kind::Setter | Kind::AutoAccessor
+        ) {
+            continue;
+        }
         let key = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
         if key.kind == Kind::PrivateIdentifier {
             let name = pass.name(key)?;
-            let function =
-                lower_function::method(pass, key.next.ok_or(Fault::InvalidState)?, None)?;
-            pass.emit(Instruction::DefinePrivateMethod {
+            Home::Private {
                 class,
                 name,
-                function,
-                kind,
-            })?;
+                is_static,
+            }
+            .define(pass, member, key)?;
         }
     }
     Ok(())
@@ -624,13 +689,13 @@ where
         next = outer.next;
         let field = if outer.kind == Kind::Static {
             let node = pass.node(outer.first_child.ok_or(Fault::InvalidState)?)?;
-            if node.kind != Kind::Field {
+            if !matches!(node.kind, Kind::Field | Kind::AutoAccessor) {
                 continue;
             }
             let key = saved;
             saved = pass.after(saved)?;
             let name = pass.node(node.first_child.ok_or(Fault::InvalidState)?)?;
-            if name.next.is_none() && name.kind != Kind::PrivateIdentifier {
+            if !needs_initializer(node, name) {
                 pass.load(scratch, Constant::Undefined)?;
                 pass.emit(Instruction::DefineProperty {
                     object: class,
@@ -704,8 +769,12 @@ where
     pass.emit(Instruction::This { dst })?;
     pass.emit(Instruction::Argument { dst: key, index: 0 })?;
     let property = pass.node(child)?;
-    let add = if property.kind == Kind::PrivateIdentifier {
-        let name = pass.name(property)?;
+    let add = if property.kind == Kind::PrivateIdentifier || node.kind == Kind::AutoAccessor {
+        let name = if node.kind == Kind::AutoAccessor {
+            backing_name(pass, node.span.start)?
+        } else {
+            pass.name(property)?
+        };
         Instruction::AddPrivate {
             object: dst,
             name,
@@ -736,4 +805,9 @@ where
     } else {
         Ok(outer)
     }
+}
+
+/// Only an ordinary, uninitialized public static field needs no closure.
+fn needs_initializer(field: Node, key: Node) -> bool {
+    key.next.is_some() || key.kind == Kind::PrivateIdentifier || field.kind == Kind::AutoAccessor
 }

@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::fmt::Write;
 use std::future::{Future, pending};
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use parser::{
@@ -17,11 +17,11 @@ use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 
 #[derive(Default)]
 struct Storage {
-    requests: Cell<usize>,
+    requests: AtomicUsize,
     fail_at: usize,
     mode: Mode,
-    cancelled: Cell<bool>,
-    resize: Option<(usize, Rc<Cell<isize>>)>,
+    cancelled: AtomicBool,
+    resize: Option<(usize, Arc<AtomicIsize>)>,
 }
 
 impl Storage {
@@ -33,10 +33,10 @@ impl Storage {
         let count = data.len();
         let mut delta = None;
         if let Some((request, change)) = &self.resize
-            && *request == self.requests.get()
+            && *request == self.requests.load(Relaxed)
         {
             data.push(T::default());
-            delta = Some(Rc::clone(change));
+            delta = Some(Arc::clone(change));
         }
         Ok(Views {
             data,
@@ -50,8 +50,7 @@ impl Storage {
     where
         T: Default + Clone,
     {
-        let index = self.requests.get() + 1;
-        self.requests.set(index);
+        let index = self.requests.fetch_add(1, Relaxed) + 1;
         if self.fail_at == index {
             match self.mode {
                 Mode::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
@@ -67,7 +66,7 @@ impl Host for Storage {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -92,7 +91,7 @@ impl ParseHost for Storage {
 struct Views<T> {
     data: Vec<T>,
     count: usize,
-    delta: Option<Rc<Cell<isize>>>,
+    delta: Option<Arc<AtomicIsize>>,
     checked: bool,
 }
 
@@ -101,7 +100,7 @@ impl<T> Views<T> {
         if self.checked
             && let Some(delta) = &self.delta
         {
-            return self.count.checked_add_signed(delta.get()).unwrap();
+            return self.count.checked_add_signed(delta.load(Relaxed)).unwrap();
         }
         self.count
     }
@@ -645,8 +644,8 @@ fn storage_failures() {
             false,
         ))
         .unwrap();
-        assert!(count.requests.get() >= 5);
-        for fail_at in 1..=count.requests.get() {
+        assert!(count.requests.load(Relaxed) >= 5);
+        for fail_at in 1..=count.requests.load(Relaxed) {
             for mode in [Mode::Refuse, Mode::Short, Mode::Suspend] {
                 let host = Storage {
                     fail_at,
@@ -669,7 +668,7 @@ fn storage_failures() {
                         )),
                         Mode::Suspend => {
                             assert!(result.is_pending());
-                            host.cancelled.set(true);
+                            host.cancelled.store(true, Relaxed);
                             assert!(matches!(
                                 future.poll(&mut cx),
                                 Poll::Ready(Err(ParseError::Fault(Fault::Cancelled)))
@@ -679,7 +678,7 @@ fn storage_failures() {
                 }
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
-                host.cancelled.set(false);
+                host.cancelled.store(false, Relaxed);
                 run(parse(
                     &host,
                     &mut Budget::new(&policy),
@@ -721,11 +720,11 @@ fn changed_views() {
             false,
         ))
         .unwrap();
-        assert!(count.requests.get() >= 4);
-        for request in 1..=count.requests.get() {
+        assert!(count.requests.load(Relaxed) >= 4);
+        for request in 1..=count.requests.load(Relaxed) {
             for delta in [-1, 1] {
                 let host = Storage {
-                    resize: Some((request, Rc::new(Cell::new(delta)))),
+                    resize: Some((request, Arc::new(AtomicIsize::new(delta)))),
                     ..Storage::default()
                 };
                 let mut budget = Budget::new(&policy);
@@ -745,9 +744,9 @@ fn changed_views() {
 #[test]
 fn tree_charge() {
     for policy in [Policy::default(), Policy::permissive()] {
-        let change = Rc::new(Cell::new(0));
+        let change = Arc::new(AtomicIsize::new(0));
         let host = Storage {
-            resize: Some((1, Rc::clone(&change))),
+            resize: Some((1, Arc::clone(&change))),
             ..Storage::default()
         };
         let mut budget = Budget::new(&policy);
@@ -756,7 +755,7 @@ fn tree_charge() {
         assert_eq!(charged, 8 * size_of::<Node>());
         assert_eq!(tree.nodes().unwrap().len(), 3);
         for delta in [-1, 1] {
-            change.set(delta);
+            change.store(delta, Relaxed);
             assert!(tree.nodes().is_none());
             assert_eq!(tree.storage_bytes(), charged);
         }
@@ -1239,7 +1238,7 @@ fn check_module_work(source: &str) {
     }
     policy.set(Resource::ParseWork, Limit::Finite(work));
     run(parse(&host, &mut Budget::new(&policy), source, true, false)).unwrap();
-    host.cancelled.set(true);
+    host.cancelled.store(true, Relaxed);
     assert!(matches!(
         run(parse(
             &host,

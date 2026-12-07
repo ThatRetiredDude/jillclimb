@@ -81,6 +81,34 @@ fn reused_object() {
     );
 }
 
+/// A replacer's return conversion can enlarge a later row. Reusing
+/// the argument window preserves holes and passes raw groups untouched.
+#[test]
+fn replacement_window_after_coercion() {
+    check(
+        r#"
+        const replace = RegExp.prototype[Symbol.replace];
+        const raw = new Proxy({}, {get() {throw 1;}});
+        const a = {0: 'a', index: 0, length: 1, groups: null};
+        const b = {0: 'b', index: 1, length: 1, groups: raw};
+        const list = [a,b,null];
+        let calls = 0;
+        const rx = {flags: 'g', exec() {return list[calls++];}};
+        const out = replace.call(rx, 'ab', function(...args) {
+            if (calls !== 3) throw 2;
+            if (args[0] === 'a') {
+                if (args.length !== 4 || args[3] !== null) throw 3;
+                return {toString() { b.length = 10; b[9] = 42; return 'A'; }};
+            }
+            if (args.length !== 13 || args[8] !== undefined || args[9] !== '42' ||
+                args[10] !== 1 || args[11] !== 'ab' || args[12] !== raw) throw 4;
+            return 'B';
+        });
+        out === 'AB'
+        "#,
+    );
+}
+
 /// Numbered and repeated named references convert each observed value
 /// exactly once, even when a name's property changes between reads.
 #[test]
@@ -95,6 +123,30 @@ fn effectful_template() {
         };
         const out = "x".replace(re,"$1:$2:$<name>:$<name>:$'");
         hits === 2 && out === "undefined::1:2:"
+    "#,
+    );
+}
+
+/// A backwards result still consumes each named read. Repeated numbered
+/// captures, missing values and a conversion to 'undefined' stay distinct.
+#[test]
+fn overlapping_template_rows() {
+    check(
+        r#"
+        let next = 0, reads = '';
+        const re = { flags: 'g', global: true, exec() {
+            if (next === 3) return null;
+            const row = ++next;
+            let first = true;
+            const groups = { get x() {
+                reads += row;
+                if (first) { first = false; return undefined; }
+                return {toString() { reads += 'u'; return undefined; }};
+            }};
+            return {0: 'X', 1: row, length: 3, index: [1, 0, 2][row - 1], groups};
+        }};
+        const text = RegExp.prototype[Symbol.replace].call(re, 'abc', '$1[$<x>-$<x>-$2]$1');
+        text === 'a1[-undefined-]13[-undefined-]3' && reads === '11u22u33u'
     "#,
     );
 }
@@ -157,6 +209,34 @@ fn unicode_sets_advance() {
     );
 }
 
+/// Convert a subject once before exec or replacement. A Symbol causes
+/// a guest error while a `BigInt` supplies the same string to all callbacks.
+#[test]
+fn converted_subjects() {
+    check(
+        r#"
+        const re = /2/g;
+        let value = Symbol(), log = "";
+        const input = { [Symbol.toPrimitive](hint) {
+            if (hint !== "string") throw 1;
+            log += "S";
+            return value;
+        }};
+        function replace(match, index, subject) {
+            if (subject !== "232" || match !== "2") throw 2;
+            log += index;
+            return "X";
+        }
+        try { re.exec(input); } catch(e) { if (e instanceof TypeError) log += "E"; }
+        try { re[Symbol.replace](input, replace); }
+        catch(e) { if (e instanceof TypeError) log += "R"; }
+        value = 232n;
+        re.exec(input).input === "232" && re[Symbol.replace](input, replace) === "X3X" &&
+            log === "SESRSS02"
+    "#,
+    );
+}
+
 /// Aliasing the intrinsic source getter as flags must preserve the raw
 /// string. `BigInt` conversions bypass overrides, and groups can be a string.
 #[test]
@@ -196,6 +276,32 @@ fn source_escapes() {
         source === "\\/\\u2028\\u2029" &&
             original.toString() === "/" + source + "/v" &&
             text.replace(restored, "ok") === "ok"
+    "#,
+    );
+}
+
+/// Both replacement entry points collect all matches before the first
+/// callback. Later callbacks preserve history written during conversion.
+#[test]
+fn history_during_callable_replacement() {
+    check(
+        r#"
+        function test(direct) {
+            const re = /(.)/g;
+            let log = '';
+            function replace(match, capture, index) {
+                log += RegExp.$1;
+                if (index === 0) return {toString() {
+                    /(q)/.exec('q');
+                    re.lastIndex = 9;
+                    return capture;
+                }};
+                return capture;
+            }
+            const value = direct ? re[Symbol.replace]('aB', replace) : 'aB'.replace(re, replace);
+            return value === 'aB' && log === 'Bq' && RegExp.$1 === 'q' && re.lastIndex === 9;
+        }
+        test(true) && test(false)
     "#,
     );
 }

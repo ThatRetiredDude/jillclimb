@@ -20,6 +20,33 @@ fn cases(programs: &[&str]) {
     }
 }
 
+/// Brand and bounds failures precede callbacks, proxy traps, species reads
+/// and argument coercion. A tracking view at the buffer end is still valid.
+#[test]
+fn receiver_checks_precede_guest_effects() {
+    cases(&["const b = new ArrayBuffer(4, {maxByteLength: 4});
+         const fixed = new Uint16Array(b, 2, 1), tracking = new Uint16Array(b, 2);
+         function fail() { throw 17; }
+         fail.valueOf = fail;
+         function rejected(receiver) {
+             for (const method of [fixed.every, fixed.map, fixed.at, fixed.with, fixed.keys]) {
+                 try { method.call(receiver, fail); return false; }
+                 catch (e) { if (!(e instanceof TypeError)) return false; }
+             }
+             return true;
+         }
+         Object.defineProperty(fixed, 'constructor', {get: fail});
+         const unbranded = rejected(new Proxy(fixed, {get: fail}));
+         b.resize(2);
+         const shrunk = rejected(fixed) && tracking.every(fail)
+             && tracking.map(fail).length === 0 && tracking.indexOf(0, fail) === -1
+             && tracking.keys().next().done;
+         b.resize(4);
+         const recovered = fixed.at({valueOf() { return 0; }}) === 0;
+         b.transfer();
+         unbranded && shrunk && recovered && rejected(fixed) && rejected(tracking)"]);
+}
+
 /// Searches preserve the original length. After coercion removes an
 /// element, includes compares undefined and the index methods skip it.
 #[test]
@@ -54,6 +81,21 @@ fn replacement() {
         "var b=new ArrayBuffer(1,{ maxByteLength: 2 });var a=new Uint8Array(b); \
          var r=a.with(1,{ valueOf:function(){b.resize(2);return 9;} }); \
          r.length===1 && r[0]===0 && a[1]===0",
+        "var b=new ArrayBuffer(0,{ maxByteLength: 2 }), a=new Uint8Array(b), err; \
+         var v={valueOf(){b.resize(2);return 9}}; \
+         var r=a.with(-0.5,v); b.resize(0); \
+         try { a.with(-1,v); } catch(e) {err=e} \
+         r.length===0 && err instanceof RangeError && a.length===2",
+        "var b=new ArrayBuffer(8,{ maxByteLength: 16 }), a=new BigInt64Array(b); a[0]=7n; \
+         var r=a.with(1,{valueOf(){b.resize(16);return 9n}}); \
+         r.length===1 && r[0]===7n && a[0]===7n && a[1]===0n",
+        "const b = new ArrayBuffer(16, {maxByteLength: 24}), a = new BigInt64Array(b); \
+         a[0] = 11n; a[1] = 12n; \
+         const r = a.with(-2.9, {valueOf(){ b.resize(24); return 42n; }}); \
+         r.length === 2 && r[0] === 42n && r[1] === 12n && a.length === 3 && a[0] === 11n",
+        "var b=new ArrayBuffer(1,{ maxByteLength: 2 }), a=new Uint8Array(b,0,1), err; \
+         try { a.with(0,{valueOf(){b.resize(0);return 9}}); } catch(e) {err=e} \
+         err instanceof RangeError",
         "var b=new ArrayBuffer(16,{ maxByteLength: 16 }); var a=new Float64Array(b); \
          var r=a.with(0,{valueOf:function(){b.resize(8);return 1;}}); \
          r.length===2 && r[0]===1 && Number.isNaN(r[1])",

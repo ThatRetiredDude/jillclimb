@@ -5,6 +5,7 @@ use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ReflectMethod, StringMethod, WellKnownSymbol};
+use locale_list::Available;
 use locale_request::{Goal, ListResume, ListStep, Step};
 use numbering_system::System;
 use policy::{Budget, Fault, Limit, Policy, Resource};
@@ -163,17 +164,17 @@ fn abrupt(step: Step) -> BuiltinStep {
     error
 }
 
-/// A locale internal slot bypasses ordinary conversion. English matching
+/// A locale internal slot bypasses ordinary conversion. Service matching
 /// considers aliases, and every goal still rejects a later invalid tag.
 #[test]
 fn selection_and_validation() {
     let mut r = Realm::new(&Policy::default());
-    let french = r.text("fr");
-    let locale = r.object(ObjectKind::Locale(french));
+    let private = r.text("qaa");
+    let locale = r.object(ObjectKind::Locale(private));
     r.property(locale, "toString", None);
     assert_eq!(
         selected(r.begin(Value::Object(locale), Goal::First)),
-        Some(french)
+        Some(private)
     );
     assert_eq!(selected(r.begin(Value::Undefined, Goal::First)), None);
     let english = r.text("ENG-u-nu-latn");
@@ -182,8 +183,9 @@ fn selection_and_validation() {
     r.property(list, "1", Some(Value::Object(locale)));
     r.property(list, "2", Some(Value::String(english)));
     let locales = Value::Object(list);
-    assert_eq!(selected(r.begin(locales, Goal::First)), Some(french));
-    assert_eq!(selected(r.begin(locales, Goal::English)), Some(english));
+    let number = Goal::Available(Available::Number);
+    assert_eq!(selected(r.begin(locales, Goal::First)), Some(private));
+    assert_eq!(selected(r.begin(locales, number)), Some(english));
     assert_eq!(selected(r.begin(locales, Goal::Validate)), None);
     let invalid = r.text("en-US-US");
     for (value, err) in [
@@ -192,7 +194,7 @@ fn selection_and_validation() {
     ] {
         r.property(list, "4", Some(value));
         let slots = r.heap.slot_count().unwrap();
-        for goal in [Goal::First, Goal::English, Goal::Validate] {
+        for goal in [Goal::First, number, Goal::Validate] {
             assert_eq!(abrupt(r.begin(locales, goal)), BuiltinStep::Error(err));
             assert_eq!(r.heap.slot_count().unwrap(), slots);
         }
@@ -435,7 +437,8 @@ fn sparse_length_is_metered() {
     let mut r = Realm::new(&policy);
     let object = r.object(ObjectKind::Ordinary);
     r.property(object, "length", None);
-    let Step::Invoke(CallStep::Call { resume, .. }) = r.begin(Value::Object(object), Goal::English)
+    let Step::Invoke(CallStep::Call { resume, .. }) =
+        r.begin(Value::Object(object), Goal::Available(Available::Number))
     else {
         panic!()
     };
@@ -457,22 +460,24 @@ fn numbering_system_extension() {
     for (spelling, expected) in [
         ("EN-us-u-NU-arab", Some(System::Arab)),
         ("en-u-nu-mathbold", Some(System::Mathbold)),
-        ("fr-u-nu-latn", None),
+        ("de-u-nu-latn", Some(System::Latn)),
+        ("qaa-u-nu-latn", None),
         ("en-x-u-nu-latn", None),
         ("en-u-nu-unknown", None),
     ] {
         let id = r.text(spelling);
-        let Step::Ready(selection) = r.begin(Value::String(id), Goal::English) else {
+        let Step::Ready(selection) = r.begin(Value::String(id), Goal::Available(Available::Number))
+        else {
             panic!()
         };
-        let system = ready(locale_list::numbering_system(
+        let number = ready(locale_list::number(
             &Local,
             &mut r.budget,
             &mut r.heap,
             selection,
         ))
         .unwrap();
-        assert_eq!(system, expected);
+        assert_eq!(number.and_then(|number| number.extension), expected);
         assert!(
             spelling
                 .encode_utf16()

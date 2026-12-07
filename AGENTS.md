@@ -21,6 +21,12 @@
 - Prefer imperative control flow, nominal types, small interfaces and minimal
   visibility. Give related behavior to the type that owns it. Review for
   duplication, unnecessary abstractions and invalid representable states.
+- Use a small exhaustive error enum where a library owns distinct failures.
+  Forward existing errors through layers that add no failure modes. Match
+  variants explicitly and preserve typed causes through the embedding API.
+  Implement `Display` and `core::error::Error` where appropriate. Keep
+  diagnostics allocation-free and omit guest data. Expose underlying errors
+  through `source` without formatting untrusted payloads.
 
 ## Interpreter
 
@@ -36,6 +42,19 @@
   source, compilation options, script or module goal and bytecode version.
   Structural verification cannot prove that instructions implement a source.
   The embedder must control cache provenance.
+- Separate untrusted records and mutable builders from verified values.
+  Restrict construction of verified values to the code that proves their
+  invariants. Issue compact handles only for the operations they permit.
+  Distinguish branch destinations from patch sites. Tie each handle
+  or lease to its owner and valid lifetime, or reject stale and foreign use
+  before mutation. Recheck every changing host view. A typed handle grants
+  no exemption from metering, verification, cancellation or authority checks.
+- Distinguish invalid patch sites, operands and control flow, incompatible
+  images, malformed records, changing storage, refusal and exhausted limits.
+  Test the precise error, cleanup and publication of state at public entry
+  points. Pair compile-fail clients for prohibited operations with valid
+  integration tests. Measure type sizes and native stack use with different
+  concrete host errors before accepting an API change.
 - Stream caches through typed `CacheReader` records and require exact end
   of input. Preflight section sizes and quotas before decoding the body.
   Charge `ImportBytes` for 38 header bytes and the packed program size,
@@ -63,6 +82,13 @@
   buffers during replacement. Keep guards until storage is dropped, or
   transfer the charge with `keep` and release it when storage is freed.
   Never replace a budget through a guard.
+- Reserve `BufferHost::ADDRESSABLE_BYTES` for a permanent representation
+  bound on one contiguous byte block. It defaults to `usize::MAX`. Check
+  the requested maximum after constructor prototype lookup and recheck
+  live blocks against the destination host when restoring. Impossible
+  lengths raise a guest `RangeError` at construction and a terminal
+  `Fault::Overflow` on restore. Use `Resource::MemoryBytes` for quotas.
+  Exhaustion and fallible storage errors remain terminal.
 - Add each new runtime storage purpose to the test host inventory and
   exercise it through the public API in `//jillclimb/policy/integration:storage`.
   Each observed request, including growth, must support interruption and safe
@@ -71,6 +97,14 @@
   associated types for locks and other host services. Top-level evaluation
   and host extension points must support async/await. Suspend without blocking
   an OS thread or holding a lock or mutable borrow across an await.
+- Keep every interpreter and host service future `Send`, including compilation,
+  module linking, jobs, cache import and snapshot restore. Use `Send` for
+  owned state and exclusively borrowed readers, and `Sync` for shared
+  references that cross a suspension. Keep the generic client checks in
+  `//tests/suites/send_futures` current. Poll and drop suspended operations
+  on different threads in tests. A thread switch preserves the exclusive
+  realm lease, cancellation and budget. Hold the host's realm lock only
+  while transferring state, never while calling a service or polling a future.
 - Isolate untrusted scripts in-process. Keep execution deterministic by
   default. All I/O, clocks, entropy, module access, scheduling and other
   external or nondeterministic effects require explicit capabilities from
@@ -99,17 +133,38 @@
   storage and check cancellation before exposing any guest return or throw.
   Retire a realm if an interrupted evaluation may have mutated guest state.
   Hosts can discard it and resume a previously authorized checkpoint.
+- Replace a strict synchronous caller in tail position on the metered frame
+  stack. Preserve its original return destination and move the arguments
+  before overwriting its registers. Keep any pending handler, cleanup or
+  constructor work live. Meter the search for a tail position and derive
+  handler bounds from verified instructions on import and restore.
+- Reuse a departing caller's scope only after successful frame transfer
+  and proof that its records are private. Restrict that proof to a fresh
+  call, instructions that cannot expose its scope and unshared bindings
+  owned by that scope. A new instruction must invalidate the proof by
+  default. Keep the full buffer charged and never import the proof.
 - Store suspended callers and resumable built-ins on the metered frame stack.
-  Keep each caller at its pending instruction until a normal return. Unwind
+  Keep each pending instruction until its call returns normally. Unwind
   guest exceptions across frames, never host faults. Retain verified code in
   the realm when closures escape the original evaluation. A continuation
   that owns temporary storage must release it even when its future is dropped
   before the first poll. Transfer ownership only after validating the incoming
   guest result. Host calls use
   realm-local handles. Promise executors run synchronously and reactions run
-  FIFO when the embedder calls `Realm::run_next_job`. Charge ready jobs
-  and queued async generator requests against `Resource::Jobs`. Count
+  FIFO when the embedder calls `Realm::run_next_job`. Charge ready jobs,
+  queued async generator requests and pending finite atomic timeouts
+  against `Resource::Jobs`. Count
   dormant promise reactions against memory until they become ready.
+- Treat each instance as one nonblocking agent. Match atomic waits by shared
+  backing object and absolute byte offset. Notify in registration order.
+  A matching `Atomics.waitAsync` with a finite positive delay needs the
+  host's UTC clock. Round up to whole milliseconds. Keep the absolute
+  deadline and queued job charge on restore. Only the embedder advances
+  timeouts by calling `Realm::poll_timeout`. Poll the earliest deadline
+  first, breaking ties in registration order. Require the executing host
+  to grant each clock read. Indefinite waits, notifications and immediate
+  results need no clock. Release a timeout's job charge before enqueueing
+  its reactions. Never invoke a guest-supplied callback to wake a waiter.
 - Use `Budget::host_call` for async services. Start the request inside
   the callback after admission. Keep clock and randomness disabled unless
   the executing host supplies them. The embedder must wake suspended tasks
@@ -126,13 +181,28 @@
   snapshot payloads. Restore host functions unbound. Bind or revoke them
   by trusted object identity so all aliases reflect the same authority.
   Keep authorized identities outside the guest snapshot. A restored object
-  may have new aliases anywhere in the realm. Regrant a service only if the
-  entire restored realm may use it. Check callback inputs and outputs in
+  may have new aliases anywhere in the instance. Regrant a service only if
+  the entire restored instance may use it. Check callback inputs and outputs in
   the originating heap and integer store. A handle's numeric index alone
   cannot prove its provenance. Keep host failures outside guest handlers.
   Apply explicit host requests after the host operation finishes. A requested
   global script also needs the running host's string-compilation grant.
   Dispatch it on the existing guest stack under the same realm budget.
+- Use separate running instances for security isolation. Child ECMAScript
+  realms share the same heap, budget, jobs and instance-wide services such
+  as clocks and string compilation. Require `Host::allow_secondary_realms`
+  for each new realm and for restore. Revoking creation permission leaves
+  existing globals and aliases intact. Install only explicit
+  `RealmSetup` bindings in the same unpublished batch as the new intrinsics.
+  Never inherit host functions or retain their grants in snapshots. Use
+  the active function's realm for global declarations, intrinsics and
+  errors. On return restore the caller's context before resuming it.
+- Before restoring additional globals, require fresh permission both before
+  storage requests and after the final read. Verify reciprocal links between
+  intrinsic tables and global scopes, distinct original roots with valid
+  brands and owners, and agreement between closures and captured scopes.
+  Shared symbols and cross-realm guest references retain their identities.
+  A snapshot never authorizes a new service or restores extension grants.
 - Make every resource quota configurable. Use finite defaults and offer a
   permissive preset that disables all optional quotas. Each limit has explicit
   units and scope. Zero is a real limit and unlimited is a separate choice.
@@ -161,10 +231,8 @@
 - Use bounded explicit stacks. Eliminate recursion throughout the interpreter,
   including mutual calls, traversal and destruction.
 - Design for panic freedom. Allocate fallibly and reserve wrapping arithmetic
-  for specified modular behavior. Handle every failure mode explicitly with
-  granular error types. Implement `Display` and `core::error::Error`, preserve
-  error sources and distinguish guest exceptions, invalid input or state,
-  host failures and terminal resource exhaustion.
+  for specified modular behavior. Distinguish guest exceptions from invalid
+  input or state, host failures, cancellation and terminal exhaustion.
 - Support snapshots only between top-level evaluations. Preserve all guest
   state, including heap identity, closures, modules, pending jobs and remaining
   budgets. Let embedders choose the format. Validate restored state and
@@ -182,6 +250,17 @@
   reconstruct job links before exposing a restored realm. Structural
   verification does not prove a guest snapshot came from the recorded
   program. Authenticate the whole payload when provenance matters.
+- Version persisted schemas and semantics independently of host codecs.
+  Declare old representations, supported forward steps and fallible upgrades
+  beside the types that own them. Compose those steps iteratively for caches
+  and idle snapshots, including retained code. Reject unknown versions,
+  missing steps and incompatible data. Identify the schema and failing step.
+  Never interpret a missing field as a current record, recompile source as an
+  upgrade, grant a capability or trust a historical verification result.
+- Charge migration work and temporary storage under the active policy.
+  Preserve identity, linkage, pending jobs and spent budgets. Release all
+  reservations on refusal, cancellation or drop. Apply current validation to
+  the entire migrated program or realm before publishing it.
 
 ## Testing
 
@@ -216,3 +295,17 @@
 - Compare trusted probes with the pinned test-only engines. Use seeded
   simulations to reproduce inputs, host responses and scheduling. Minimize
   disagreements, consult the specification and add regression tests.
+- Maintain a schema history with real first-writer commits, changes, support
+  gaps and reproducible hashed fixtures. Exercise each adjacent upgrade and
+  every origin to current. Start each feature at its earliest supported
+  revision. Restore, execute, export and advance under both test codecs.
+  Compare fresh execution and include malformed and mixed-version inputs.
+- Run Bazel coverage separately from the ordinary checks at the same commit.
+  Use pinned Rust and matching LLVM tools. Link the profiler in test hosts,
+  preserve the core-only transition and lints, and collect separate profiles
+  for all binaries, subprocesses and shards. Audit the merge against every
+  first-party `no_std` interpreter library. Report unmapped and unexecuted
+  code, missed spans, exact line counts by library and in aggregate, and
+  region, function and branch counts where supported. Require
+  `covered * 100 > total * 99` over all executable lines. Use tests with
+  behavioral assertions. Never omit code or round a percentage to meet a goal.

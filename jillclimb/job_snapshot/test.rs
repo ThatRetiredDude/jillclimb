@@ -1,24 +1,28 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::pending;
 use std::io;
+use std::num::NonZeroU32;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
-use intrinsic::{Builtin, PromiseMethod};
+use intrinsic::{Builtin, Intrinsic, PromiseMethod, WellKnownSymbol};
 use job_snapshot::{read_snapshot, write_snapshot};
-use jobs::{Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
+use jobs::{
+    Callback, Callbacks, Function, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request,
+    Requests, Resumption, Settlement,
+};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use promise_elements::{Element, Group, Kind, Link};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ObjectId, Value};
+use value::{ObjectId, RealmId, Value};
 
 const A: ObjectId = ObjectId::new(0);
 const B: ObjectId = ObjectId::new(1);
@@ -29,15 +33,15 @@ const CTOR: ObjectId = ObjectId::new(5);
 
 #[derive(Default)]
 struct Store {
-    mode: Rc<Cell<Mode>>,
-    cancel: Cell<bool>,
+    mode: Arc<Mutex<Mode>>,
+    cancel: AtomicBool,
 }
 
 impl Host for Store {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancel.get() || matches!(self.mode.get(), Mode::Cancelled)
+        self.cancel.load(Relaxed) || matches!(*self.mode.lock().unwrap(), Mode::Cancelled)
     }
 }
 
@@ -58,7 +62,8 @@ impl JobHost for Store {
     type JobBuffer = Buffer;
 
     async fn job_buffer(&self, n: usize) -> io::Result<Buffer> {
-        let slots = match self.mode.get() {
+        let mode = *self.mode.lock().unwrap();
+        let slots = match mode {
             Mode::Short => n - 1,
             Mode::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
             Mode::Pending => pending().await,
@@ -69,7 +74,7 @@ impl JobHost for Store {
                 .job_buffer(slots + 1)
                 .await
                 .map_err(io::Error::other)?,
-            mode: Rc::clone(&self.mode),
+            mode: Arc::clone(&self.mode),
             checked: false,
         })
     }
@@ -90,14 +95,14 @@ enum Mode {
 
 struct Buffer {
     slots: Vec<JobSlot>,
-    mode: Rc<Cell<Mode>>,
+    mode: Arc<Mutex<Mode>>,
     checked: bool,
 }
 
 impl AsRef<[JobSlot]> for Buffer {
     fn as_ref(&self) -> &[JobSlot] {
         let mut len = self.slots.len() - 1;
-        if self.checked && matches!(self.mode.get(), Mode::ShortRead) {
+        if self.checked && matches!(*self.mode.lock().unwrap(), Mode::ShortRead) {
             len -= 1;
         }
         &self.slots[..len]
@@ -107,7 +112,7 @@ impl AsRef<[JobSlot]> for Buffer {
 impl AsMut<[JobSlot]> for Buffer {
     fn as_mut(&mut self) -> &mut [JobSlot] {
         let mut len = self.slots.len() - 1;
-        if self.checked && matches!(self.mode.get(), Mode::LongWrite) {
+        if self.checked && matches!(*self.mode.lock().unwrap(), Mode::LongWrite) {
             len += 1;
         }
         self.checked = true;
@@ -117,8 +122,9 @@ impl AsMut<[JobSlot]> for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        if matches!(self.mode.get(), Mode::CancelOnDrop) {
-            self.mode.set(Mode::Cancelled);
+        let mut mode = self.mode.lock().unwrap();
+        if matches!(*mode, Mode::CancelOnDrop) {
+            *mode = Mode::Cancelled;
         }
     }
 }
@@ -209,23 +215,35 @@ impl Instance {
             };
             ready(this.jobs.reserve(host, &mut this.budget)).unwrap();
             this.jobs
-                .then(host, &mut this.budget, source, reactions)
+                .then(host, &mut this.budget, source, reactions, RealmId::PRIMARY)
                 .unwrap();
         }
         assert!(b.claim(second));
-        this.jobs
-            .settle(
-                host,
-                &mut this.budget,
-                &mut b,
+        b = this
+            .jobs
+            .prepare_settlement(
+                b,
                 second,
                 Settlement::Rejected(Value::Object(THENABLE)),
+                |_| Ok(RealmId::PRIMARY),
             )
+            .unwrap()
+            .commit(host, &mut this.budget)
             .unwrap();
         assert!(a.claim(first));
         ready(this.jobs.reserve(host, &mut this.budget)).unwrap();
         this.jobs
-            .adopt(host, &mut this.budget, &mut a, first, THENABLE, REJECT)
+            .adopt(
+                host,
+                &mut this.budget,
+                &mut a,
+                first,
+                THENABLE,
+                Callback {
+                    function: REJECT,
+                    realm: RealmId::PRIMARY,
+                },
+            )
             .unwrap();
         this.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
         this.heap.set_kind(B, ObjectKind::Promise(b)).unwrap();
@@ -274,6 +292,7 @@ impl Instance {
                 &mut instance.budget,
                 &mut input,
                 &mut instance.heap,
+                0,
                 |_| false,
                 |input, heap, id| {
                     input.work(1)?;
@@ -284,7 +303,7 @@ impl Instance {
             match request.as_mut().poll(&mut cx) {
                 Poll::Ready(value) => value,
                 Poll::Pending => {
-                    host.cancel.set(true);
+                    host.cancel.store(true, Relaxed);
                     let Poll::Ready(result) = request.as_mut().poll(&mut cx) else {
                         panic!("cancelled restore did not complete")
                     };
@@ -323,14 +342,16 @@ impl Instance {
                 assert!(a.start_thenable(resolver));
                 assert!(!a.claim(stale));
                 assert!(a.claim(resolver));
-                self.jobs
-                    .settle(
-                        host,
-                        &mut self.budget,
-                        &mut a,
+                a = self
+                    .jobs
+                    .prepare_settlement(
+                        a,
                         resolver,
                         Settlement::Fulfilled(Value::Number(-0.0)),
+                        |_| Ok(RealmId::PRIMARY),
                     )
+                    .unwrap()
+                    .commit(host, &mut self.budget)
                     .unwrap();
                 self.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
             }
@@ -453,7 +474,7 @@ fn failed_and_cancelled_restore() {
         let host = Store::default();
         let (checkpoint, tape) = Instance::example(&host, &policy).write(&host);
         for mode in [Mode::Refuse, Mode::Short, Mode::LongWrite, Mode::Pending] {
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             let result = Instance::restore(&host, tape.clone(), &checkpoint, &policy);
             match mode {
                 Mode::Short | Mode::LongWrite => {
@@ -468,9 +489,9 @@ fn failed_and_cancelled_restore() {
                 )),
                 _ => unreachable!(),
             }
-            host.cancel.set(false);
+            host.cancel.store(false, Relaxed);
         }
-        host.mode.set(Mode::Exact);
+        *host.mode.lock().unwrap() = Mode::Exact;
         Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
     }
 }
@@ -486,14 +507,14 @@ fn changed_views_preserve_queue_and_charges() {
         let mut control = Instance::restore(&host, tape, &checkpoint, &policy).unwrap();
         let capacity = instance.jobs.capacity();
         for mode in [Mode::ShortRead, Mode::LongWrite] {
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             assert_eq!(instance.jobs.capacity(), capacity);
-            let job = if matches!(mode, Mode::ShortRead) {
-                instance.jobs.peek()
+            let error = if matches!(mode, Mode::ShortRead) {
+                instance.jobs.peek().unwrap_err()
             } else {
-                instance.jobs.pop(&host, &mut instance.budget)
+                instance.jobs.pop(&host, &mut instance.budget).unwrap_err()
             };
-            assert!(matches!(job, Err(Fault::Capacity)));
+            assert!(matches!(error, Fault::Capacity));
             assert!(matches!(
                 ready(instance.jobs.reserve(&host, &mut instance.budget)),
                 Err(Fault::Capacity)
@@ -509,7 +530,7 @@ fn changed_views_preserve_queue_and_charges() {
                 );
             }
         }
-        host.mode.set(Mode::Exact);
+        *host.mode.lock().unwrap() = Mode::Exact;
         ready(instance.jobs.reserve(&host, &mut instance.budget)).unwrap();
         assert_eq!(instance.settle(&host), control.settle(&host));
     }
@@ -524,7 +545,7 @@ fn cancellation_during_job_buffer_retirement() {
         let mut instance = Instance::example(&host, &policy);
         let previous = instance.jobs.capacity();
         let memory = instance.budget.used(Resource::MemoryBytes);
-        host.mode.set(Mode::CancelOnDrop);
+        *host.mode.lock().unwrap() = Mode::CancelOnDrop;
         assert!(matches!(
             ready(instance.jobs.reserve(&host, &mut instance.budget)),
             Err(Fault::Cancelled)
@@ -537,7 +558,7 @@ fn cancellation_during_job_buffer_retirement() {
             instance.budget.used(Resource::MemoryBytes),
             memory + added * size_of::<JobSlot>()
         );
-        host.mode.set(Mode::Exact);
+        *host.mode.lock().unwrap() = Mode::Exact;
         assert!(matches!(
             instance.jobs.pop(&host, &mut instance.budget),
             Err(Fault::Cancelled)
@@ -666,6 +687,7 @@ fn check_elements(
         &mut budget,
         &mut input,
         &mut instance.heap,
+        0,
         |_| false,
         |_, _, _| Ok(false),
     ))?;
@@ -800,5 +822,249 @@ fn ordered_result_links() {
                 }
             }
         }
+    }
+}
+
+/// Both preparation and commit must check the entire admitted extent.
+/// Drift after successful selection leaves the queue and charges untouched.
+#[test]
+fn changed_views_during_realm_capture() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let (mut promise, pair) = Promise::new(A);
+        ready(jobs.reserve(&host, &mut budget)).unwrap();
+        jobs.then(
+            &host,
+            &mut budget,
+            &mut promise,
+            Reactions::default(),
+            RealmId::PRIMARY,
+        )
+        .unwrap();
+        assert!(promise.claim(pair));
+        let outcome = Settlement::Fulfilled(Value::Null);
+        *host.mode.lock().unwrap() = Mode::LongWrite;
+        assert!(matches!(
+            jobs.prepare_settlement(promise, pair, outcome, |_| unreachable!()),
+            Err(Fault::Capacity)
+        ));
+        *host.mode.lock().unwrap() = Mode::Exact;
+        let plan = jobs
+            .prepare_settlement(promise, pair, outcome, |_| Ok(RealmId::new(2)))
+            .unwrap();
+        *host.mode.lock().unwrap() = Mode::LongWrite;
+        assert!(matches!(
+            plan.commit(&host, &mut budget),
+            Err(Fault::Capacity)
+        ));
+        assert_eq!(budget.used(Resource::Jobs), 0);
+        assert_eq!(jobs.ready(), 0);
+        *host.mode.lock().unwrap() = Mode::Exact;
+        let plan = jobs
+            .prepare_settlement(promise, pair, outcome, |_| Ok(RealmId::PRIMARY))
+            .unwrap();
+        promise = plan.commit(&host, &mut budget).unwrap();
+        assert_eq!(promise.result(), Some(outcome));
+        assert_eq!(jobs.peek().unwrap().unwrap().realm, RealmId::PRIMARY);
+        assert_eq!(budget.used(Resource::Jobs), 1);
+    }
+}
+
+/// A ready rejection carries the realm of its rejection handler. The
+/// fulfillment handler can belong to a different global. Reject absent,
+/// unrelated and noncanonical links without leaking the queue reservation.
+#[test]
+fn captured_reaction_realm() {
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        let slots = 2 * Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 5;
+        ready(heap.reserve(&host, &mut budget, slots, 0)).unwrap();
+        heap.initialize_roots(&host, &mut budget).unwrap();
+        let global = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        heap.install_intrinsic(Intrinsic::Global, global).unwrap();
+        let id = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let func = ObjectKind::Builtin(Builtin::Promise(PromiseMethod::Constructor));
+        let local = heap.create_object(&host, &mut budget, func, None).unwrap();
+        let mut batch = heap.batch();
+        let realm = batch
+            .append_roots(&host, &mut budget, NonZeroU32::MIN)
+            .unwrap();
+        let foreign = batch.create_object(&host, &mut budget, func, None).unwrap();
+        batch.commit();
+        let mut promise = Promise::completed(id, Err(Value::Undefined));
+        let reactions = Reactions {
+            fulfilled: Some(local),
+            rejected: Some(foreign),
+            capability: Some(Callbacks {
+                resolve: local,
+                reject: local,
+            }),
+        };
+        let mut jobs = Jobs::new();
+        ready(jobs.reserve(&host, &mut budget)).unwrap();
+        jobs.then(&host, &mut budget, &mut promise, reactions, realm)
+            .unwrap();
+        heap.set_kind(id, ObjectKind::Promise(promise)).unwrap();
+
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        write_snapshot(&mut out, &heap, &jobs).unwrap();
+        let checkpoint = out.finish().unwrap();
+        assert_eq!(tape.0[3], Atom::U8(255));
+        assert_eq!(tape.0[4], Atom::U32(realm.index()));
+        assert_eq!(tape.0[10], Atom::U32(foreign.index()));
+        let mut restore = |mut tape: Tape| {
+            let (mut input, mut budget) = Decoder::new(&host, &mut tape, &checkpoint, &policy, 1)?;
+            let jobs = ready(read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                &mut heap,
+                0,
+                |_| false,
+                |_, _, _| Ok(false),
+            ));
+            if jobs.is_err() {
+                assert_eq!(budget.used(Resource::Jobs), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            }
+            let jobs = jobs?;
+            input.finish()?;
+            Ok(jobs)
+        };
+        for (index, value) in [
+            (4, Atom::U32(0)),
+            (4, Atom::U32(local.index())),
+            (4, Atom::U32(u32::MAX)),
+            (5, Atom::U8(255)),
+            (10, Atom::U32(local.index())),
+        ] {
+            let mut broken = tape.clone();
+            broken.0[index] = value;
+            assert!(matches!(restore(broken), Err(SnapshotError::Invalid)));
+        }
+        let mut omitted = tape.clone();
+        omitted.0.drain(3..=4);
+        assert!(matches!(restore(omitted), Err(SnapshotError::Invalid)));
+        assert_eq!(restore(tape).unwrap().peek().unwrap(), jobs.peek().unwrap());
+    }
+}
+
+/// Restore reserves the original total regardless of how many jobs are ready.
+/// Ordered requests rebuild separate queues and reject a changed count or tag.
+#[test]
+fn request_reservations_and_fifo() {
+    let callbacks = Callbacks {
+        resolve: RESOLVE,
+        reject: REJECT,
+    };
+    let records = [
+        Request {
+            completion: Resumption::Next(Value::Undefined),
+            callbacks,
+        },
+        Request {
+            completion: Resumption::Return(Value::Null),
+            callbacks,
+        },
+        Request {
+            completion: Resumption::Throw(Value::Boolean(false)),
+            callbacks,
+        },
+    ];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut live = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let mut queue = Requests::EMPTY;
+        for record in records {
+            ready(jobs.reserve(&host, &mut live)).unwrap();
+            jobs.push_request(&host, &mut live, A, &mut queue, record)
+                .unwrap();
+        }
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &live, 1).unwrap();
+        out.size(jobs.capacity()).unwrap();
+        out.u32(jobs.ready()).unwrap();
+        queue.write_snapshot(&mut out, &jobs, A).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let restore = |mut tape: Tape, policy: &Policy| {
+            let (mut input, mut budget) = Decoder::new(&host, &mut tape, &checkpoint, policy, 1)?;
+            let mut queue = Requests::EMPTY;
+            let result = ready(Jobs::read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                0,
+                |input, ready, staged| {
+                    if ready != 0 {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    let (mut result, original) = Promise::new(B);
+                    assert!(result.reserve_result(original));
+                    assert!(!result.reserve_result(original));
+                    assert!(!result.claim(original));
+                    assert!(staged.open_result(&mut result));
+                    assert!(!staged.open_result(&mut result));
+                    assert!(result.claim(original));
+                    assert!(!result.reserve_result(original));
+                    queue = staged.read_requests(input, A, |_, ids| {
+                        if ids == callbacks {
+                            Ok(())
+                        } else {
+                            Err(Fault::InvalidState)
+                        }
+                    })?;
+                    Ok(())
+                },
+            ));
+            if result.is_err() {
+                assert_eq!(budget.used(Resource::Jobs), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                assert_eq!(budget.used(Resource::HostOperations), 0);
+            }
+            let mut restored = result?;
+            input.finish()?;
+            assert_eq!(budget.used(Resource::Jobs), 3);
+            for request in records {
+                assert_eq!(
+                    restored
+                        .pop_request(&host, &mut budget, A, &mut queue)
+                        .unwrap(),
+                    request
+                );
+            }
+            assert_eq!(budget.used(Resource::Jobs), 0);
+            Ok::<_, SnapshotError<io::Error, Infallible>>(())
+        };
+        for (index, atom) in [
+            (3, Atom::U32(0)),
+            (3, Atom::U32(2)),
+            (3, Atom::U32(4)),
+            (8, Atom::U8(3)),
+            (15, Atom::U32(99)),
+        ] {
+            let mut bad = tape.clone();
+            bad.0[index] = atom;
+            assert!(matches!(restore(bad, &policy), Err(SnapshotError::Invalid)));
+        }
+        let mut limits = policy;
+        for cap in [0, 2] {
+            limits.set(Resource::Jobs, Limit::Finite(cap));
+            assert!(matches!(
+                restore(tape.clone(), &limits),
+                Err(SnapshotError::Fault(Fault::Exhausted(Resource::Jobs)))
+            ));
+        }
+        limits.set(Resource::Jobs, Limit::Finite(3));
+        restore(tape, &limits).unwrap();
     }
 }

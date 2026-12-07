@@ -3,10 +3,15 @@ load("//build:rust.bzl", "host_test", "interpreter_library")
 interpreter_library(
     name = "bytecode",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/bytecode/clients:__pkg__",
+    ],
     deps = [
+        "//jillclimb/bytecode/errors",
         "//jillclimb/bytecode/flow",
         "//jillclimb/bytecode/image_snapshot",
+        "//jillclimb/bytecode/patches",
         "//jillclimb/bytecode/pattern_verify",
         "//jillclimb/bytecode/records",
         "//jillclimb/bytecode/sections",

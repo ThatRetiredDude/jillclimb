@@ -1,21 +1,21 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::cmp::Ordering;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use stable_sort::{Step, slots, start};
 use value::{ObjectId, Value};
 
 #[derive(Default)]
-struct Local(Cell<bool>);
+struct Local(AtomicBool);
 
 impl Host for Local {
     type Error = Infallible;
     fn cancelled(&self) -> bool {
-        self.0.get()
+        self.0.load(Relaxed)
     }
 }
 
@@ -110,7 +110,7 @@ fn stop_on_resume() {
     let Step::Compare { resume, .. } = start(&host, &mut budget, &mut values, 2).unwrap() else {
         panic!("missing comparison")
     };
-    host.0.set(true);
+    host.0.store(true, Relaxed);
     assert!(matches!(
         resume.accept(&host, &mut budget, &mut values, Ordering::Equal),
         Err(Fault::Cancelled)

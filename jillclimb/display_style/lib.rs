@@ -13,10 +13,7 @@ macro_rules! choices {
             }
 
             pub fn parse(input: &[u16]) -> Option<Self> {
-                $(if input.iter().copied().eq($name.encode_utf16()) {
-                    return Some(Self::$variant);
-                })+
-                None
+                intl_choice::exact(input, &[$(Self::$variant,)+], Self::name)
             }
         }
     };
@@ -121,7 +118,7 @@ impl Kind {
     }
 
     pub fn parse(input: &[u16]) -> Option<Self> {
-        let choices = [
+        let choices = &[
             Self::Language(LanguageDisplay::Dialect),
             Self::Region,
             Self::Script,
@@ -129,9 +126,7 @@ impl Kind {
             Self::Calendar,
             Self::DateTimeField,
         ];
-        choices
-            .into_iter()
-            .find(|kind| input.iter().copied().eq(kind.name().encode_utf16()))
+        intl_choice::exact(input, choices, Self::name)
     }
 }
 

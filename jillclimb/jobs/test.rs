@@ -1,32 +1,32 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::future::{Future, pending};
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jobs::{
-    Callbacks, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request, Requests, Resumption,
-    Settlement,
+    Callback, Callbacks, Deadline, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Request,
+    Requests, Resumption, Settlement, Waiter,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use value::{ObjectId, Value};
+use value::{ObjectId, RealmId, Value};
 
 #[derive(Default)]
 struct Store {
-    mode: Cell<Mode>,
-    shorten: Rc<Cell<bool>>,
-    cancel: Cell<bool>,
+    mode: Mutex<Mode>,
+    shorten: Arc<AtomicBool>,
+    cancel: AtomicBool,
 }
 
 impl Host for Store {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancel.get()
+        self.cancel.load(Relaxed)
     }
 }
 
@@ -34,39 +34,40 @@ impl JobHost for Store {
     type JobBuffer = Slots;
 
     async fn job_buffer(&self, slots: usize) -> io::Result<Slots> {
-        let count = match self.mode.get() {
+        let mode = *self.mode.lock().unwrap();
+        let count = match mode {
             Mode::Exact => slots,
             Mode::Short => slots - 1,
             Mode::Long => slots + 1,
             Mode::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
             Mode::Suspend => pending().await,
             Mode::Cancel => {
-                self.cancel.set(true);
+                self.cancel.store(true, Relaxed);
                 slots
             }
         };
         Ok(Slots {
             data: vec![JobSlot::default(); count],
-            shorten: Rc::clone(&self.shorten),
+            shorten: Arc::clone(&self.shorten),
         })
     }
 }
 
 struct Slots {
     data: Vec<JobSlot>,
-    shorten: Rc<Cell<bool>>,
+    shorten: Arc<AtomicBool>,
 }
 
 impl AsRef<[JobSlot]> for Slots {
     fn as_ref(&self) -> &[JobSlot] {
-        let length = self.data.len() - usize::from(self.shorten.get());
+        let length = self.data.len() - usize::from(self.shorten.load(Relaxed));
         &self.data[..length]
     }
 }
 
 impl AsMut<[JobSlot]> for Slots {
     fn as_mut(&mut self) -> &mut [JobSlot] {
-        let length = self.data.len() - usize::from(self.shorten.get());
+        let length = self.data.len() - usize::from(self.shorten.load(Relaxed));
         &mut self.data[..length]
     }
 }
@@ -131,26 +132,26 @@ fn reactions_keep_order_through_growth_and_reuse() {
     for i in 0..8 {
         reserve(&mut jobs, &host, &mut budget).unwrap();
         let target = if i % 2 == 0 { &mut a } else { &mut b };
-        jobs.then(&host, &mut budget, target, handlers(i)).unwrap();
+        jobs.then(&host, &mut budget, target, handlers(i), RealmId::PRIMARY)
+            .unwrap();
     }
     assert_eq!(budget.used(Resource::Jobs), 0);
     assert_eq!(jobs.ready(), 0);
     assert!(a.handled() && b.handled());
     for (target, pair) in [(&mut b, second), (&mut a, first)] {
         assert!(target.claim(pair));
-        jobs.settle(
-            &host,
-            &mut budget,
-            target,
-            pair,
-            Settlement::Fulfilled(Value::Null),
-        )
-        .unwrap();
+        *target = jobs
+            .prepare_settlement(*target, pair, Settlement::Fulfilled(Value::Null), |_| {
+                Ok(RealmId::PRIMARY)
+            })
+            .unwrap()
+            .commit(&host, &mut budget)
+            .unwrap();
         assert_eq!(target.result(), Some(Settlement::Fulfilled(Value::Null)));
         assert!(!target.claim(pair));
     }
     assert_eq!(budget.used(Resource::Jobs), 8);
-    host.mode.set(Mode::Refuse);
+    *host.mode.lock().unwrap() = Mode::Refuse;
     for i in [1, 3, 5, 7, 0, 2, 4, 6, 8] {
         let promise = if i % 2 == 0 {
             first.promise()
@@ -166,7 +167,8 @@ fn reactions_keep_order_through_growth_and_reuse() {
         );
         if i == 1 {
             reserve(&mut jobs, &host, &mut budget).unwrap();
-            jobs.then(&host, &mut budget, &mut a, handlers(8)).unwrap();
+            jobs.then(&host, &mut budget, &mut a, handlers(8), RealmId::PRIMARY)
+                .unwrap();
         }
     }
     assert_eq!(jobs.pop(&host, &mut budget).unwrap(), None);
@@ -190,8 +192,18 @@ fn one_shot_through_nested_adoption() {
         reserve(&mut jobs, &host, &mut budget).unwrap();
         let thenable = ObjectId::new(id);
         let then = ObjectId::new(1002);
-        jobs.adopt(&host, &mut budget, &mut p, current, thenable, then)
-            .unwrap();
+        jobs.adopt(
+            &host,
+            &mut budget,
+            &mut p,
+            current,
+            thenable,
+            Callback {
+                function: then,
+                realm: RealmId::PRIMARY,
+            },
+        )
+        .unwrap();
         assert!(!p.claim(current));
         assert!(p.result().is_none());
         let job = jobs.pop(&host, &mut budget).unwrap().unwrap();
@@ -214,7 +226,10 @@ fn one_shot_through_nested_adoption() {
     }
     assert!(p.claim(current));
     let reason = Settlement::Rejected(Value::Number(42.0));
-    jobs.settle(&host, &mut budget, &mut p, current, reason)
+    p = jobs
+        .prepare_settlement(p, current, reason, |_| Ok(RealmId::PRIMARY))
+        .unwrap()
+        .commit(&host, &mut budget)
         .unwrap();
     assert_eq!(p.result(), Some(reason));
     assert!(!p.claim(current));
@@ -235,17 +250,17 @@ fn quota_precedes_settlement() {
         let (mut p, pair) = Promise::new(ObjectId::new(1));
         for i in 0..2 {
             reserve(&mut jobs, &host, &mut budget).unwrap();
-            jobs.then(&host, &mut budget, &mut p, handlers(i)).unwrap();
+            jobs.then(&host, &mut budget, &mut p, handlers(i), RealmId::PRIMARY)
+                .unwrap();
         }
         assert!(p.claim(pair));
         let before = p;
-        let result = jobs.settle(
-            &host,
-            &mut budget,
-            &mut p,
-            pair,
-            Settlement::Fulfilled(Value::Null),
-        );
+        let plan = jobs
+            .prepare_settlement(p, pair, Settlement::Fulfilled(Value::Null), |_| {
+                Ok(RealmId::PRIMARY)
+            })
+            .unwrap();
+        let result = plan.commit(&host, &mut budget);
         if limit == 2 {
             result.unwrap();
             assert_eq!(budget.used(Resource::Jobs), 2);
@@ -268,14 +283,15 @@ fn failed_growth_retains_old_queue() {
         let mut jobs = Jobs::new();
         let (mut p, pair) = Promise::new(ObjectId::new(1));
         reserve(&mut jobs, &host, &mut budget).unwrap();
-        jobs.then(&host, &mut budget, &mut p, handlers(2)).unwrap();
+        jobs.then(&host, &mut budget, &mut p, handlers(2), RealmId::PRIMARY)
+            .unwrap();
         let owner = ObjectId::new(9);
         let mut requests = Requests::EMPTY;
         reserve(&mut jobs, &host, &mut budget).unwrap();
         jobs.push_request(&host, &mut budget, owner, &mut requests, request(1))
             .unwrap();
         for mode in [Mode::Short, Mode::Long, Mode::Refuse, Mode::Suspend] {
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             let result = poll(jobs.reserve(&host, &mut budget));
             match mode {
                 Mode::Short | Mode::Long => {
@@ -295,7 +311,7 @@ fn failed_growth_retains_old_queue() {
                 Some(request(1))
             );
         }
-        host.mode.set(Mode::Exact);
+        *host.mode.lock().unwrap() = Mode::Exact;
         reserve(&mut jobs, &host, &mut budget).unwrap();
         assert_eq!(
             jobs.pop_request(&host, &mut budget, owner, &mut requests)
@@ -303,14 +319,14 @@ fn failed_growth_retains_old_queue() {
             request(1)
         );
         assert!(p.claim(pair));
-        jobs.settle(
-            &host,
-            &mut budget,
-            &mut p,
-            pair,
-            Settlement::Fulfilled(Value::Null),
-        )
-        .unwrap();
+        let settled = jobs
+            .prepare_settlement(p, pair, Settlement::Fulfilled(Value::Null), |_| {
+                Ok(RealmId::PRIMARY)
+            })
+            .unwrap()
+            .commit(&host, &mut budget)
+            .unwrap();
+        assert_eq!(settled.result(), Some(Settlement::Fulfilled(Value::Null)));
         assert_eq!(
             jobs.pop(&host, &mut budget).unwrap(),
             Some(Job::Reaction {
@@ -327,7 +343,7 @@ fn failed_growth_retains_old_queue() {
 fn cancellation_after_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Store::default();
-        host.mode.set(Mode::Cancel);
+        *host.mode.lock().unwrap() = Mode::Cancel;
         let mut budget = Budget::new(&policy);
         let mut jobs = Jobs::new();
         assert!(matches!(
@@ -345,14 +361,14 @@ fn cancellation_after_storage() {
 fn cancel_while_suspended() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Store::default();
-        host.mode.set(Mode::Suspend);
+        *host.mode.lock().unwrap() = Mode::Suspend;
         let mut budget = Budget::new(&policy);
         let mut jobs = Jobs::new();
         {
             let mut request = pin!(jobs.reserve(&host, &mut budget));
             let mut context = Context::from_waker(Waker::noop());
             assert!(request.as_mut().poll(&mut context).is_pending());
-            host.cancel.set(true);
+            host.cancel.store(true, Relaxed);
             assert!(matches!(
                 request.as_mut().poll(&mut context),
                 Poll::Ready(Err(Fault::Cancelled))
@@ -379,7 +395,8 @@ fn exact_capacity_at_peak_memory_boundary() {
         let (mut p, _) = Promise::new(ObjectId::new(0));
         for i in 0..count {
             reserve(&mut jobs, &host, &mut budget).unwrap();
-            jobs.then(&host, &mut budget, &mut p, handlers(i)).unwrap();
+            jobs.then(&host, &mut budget, &mut p, handlers(i), RealmId::PRIMARY)
+                .unwrap();
         }
         assert_eq!(
             budget.used(Resource::MemoryBytes),
@@ -417,8 +434,14 @@ fn completed_promises() {
         assert_eq!(promise.dormant().count(), 0);
         reserve(&mut jobs, &host, &mut budget).unwrap();
         let reactions = Reactions::default();
-        jobs.then(&host, &mut budget, &mut promise, reactions)
-            .unwrap();
+        jobs.then(
+            &host,
+            &mut budget,
+            &mut promise,
+            reactions,
+            RealmId::PRIMARY,
+        )
+        .unwrap();
         assert!(promise.handled());
         assert_eq!(promise.result(), Some(expected));
         assert_eq!(
@@ -451,8 +474,14 @@ fn independent_requests() {
             jobs.push_request(&host, &mut budget, b, &mut two, request(11 - i))
                 .unwrap();
             reserve(&mut jobs, &host, &mut budget).unwrap();
-            jobs.then(&host, &mut budget, &mut settled, handlers(i))
-                .unwrap();
+            jobs.then(
+                &host,
+                &mut budget,
+                &mut settled,
+                handlers(i),
+                RealmId::PRIMARY,
+            )
+            .unwrap();
         }
         assert_eq!(jobs.ready(), 12);
         assert!(matches!(
@@ -468,7 +497,7 @@ fn independent_requests() {
             Err(Fault::InvalidState)
         ));
         assert_eq!(budget.used(Resource::Jobs), 36);
-        host.mode.set(Mode::Refuse);
+        *host.mode.lock().unwrap() = Mode::Refuse;
         for i in 0..12 {
             assert_eq!(one.count(), 12 - i);
             assert_eq!(
@@ -550,7 +579,7 @@ fn later_queue_capacity() {
         }
         let before = requests;
         let capacity = jobs.capacity();
-        host.shorten.set(true);
+        host.shorten.store(true, Relaxed);
         assert_eq!(jobs.capacity(), capacity);
         assert!(matches!(
             jobs.first_request(owner, requests),
@@ -566,7 +595,7 @@ fn later_queue_capacity() {
             budget.used(Resource::MemoryBytes),
             capacity * size_of::<JobSlot>()
         );
-        host.shorten.set(false);
+        host.shorten.store(false, Relaxed);
         for i in 0..2 {
             assert_eq!(
                 jobs.pop_request(&host, &mut budget, owner, &mut requests)
@@ -575,5 +604,151 @@ fn later_queue_capacity() {
             );
         }
         assert_eq!(budget.used(Resource::Jobs), 0);
+    }
+}
+
+/// Failed, cancelled and abandoned captures leave the pending list intact.
+/// A retry selects every handler again and publishes the realms atomically.
+#[test]
+fn interrupted_realm_selection() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::new();
+        let (mut promise, pair) = Promise::new(ObjectId::new(8));
+        for id in 1..=3 {
+            reserve(&mut jobs, &host, &mut budget).unwrap();
+            jobs.then(
+                &host,
+                &mut budget,
+                &mut promise,
+                handlers(id),
+                RealmId::PRIMARY,
+            )
+            .unwrap();
+        }
+        assert!(promise.claim(pair));
+        let fulfilled = Settlement::Fulfilled(Value::Null);
+        let failed = jobs.prepare_settlement(promise, pair, fulfilled, |handler| {
+            if handler == Some(ObjectId::new(2)) {
+                return Err(Fault::Capacity);
+            }
+            Ok(RealmId::new(77))
+        });
+        assert!(matches!(failed, Err(Fault::Capacity)));
+        let abandoned = jobs.prepare_settlement(promise, pair, fulfilled, |_| Ok(RealmId::new(88)));
+        abandoned.unwrap();
+        assert!(jobs.peek().unwrap().is_none());
+        assert_eq!(budget.used(Resource::Jobs), 0);
+        let mut dormant = promise.dormant();
+        for id in 1..=3 {
+            assert_eq!(
+                dormant.next(&jobs).unwrap(),
+                Some(Job::Reaction {
+                    promise: pair.promise(),
+                    reactions: handlers(id)
+                })
+            );
+        }
+        assert_eq!(dormant.next(&jobs).unwrap(), None);
+        let result = Settlement::Rejected(Value::Null);
+        let captured = jobs
+            .prepare_settlement(promise, pair, result, |handler| {
+                assert_eq!(handler, None);
+                Ok(RealmId::new(44))
+            })
+            .unwrap();
+        promise = captured.commit(&host, &mut budget).unwrap();
+        assert_eq!(promise.result(), Some(result));
+        for _ in 1..=3 {
+            assert_eq!(jobs.peek().unwrap().unwrap().realm, RealmId::new(44));
+            assert!(jobs.pop(&host, &mut budget).unwrap().is_some());
+        }
+        assert_eq!(budget.used(Resource::Jobs), 0);
+
+        let (mut promise, pair) = Promise::new(ObjectId::new(9));
+        jobs.then(
+            &host,
+            &mut budget,
+            &mut promise,
+            handlers(4),
+            RealmId::PRIMARY,
+        )
+        .unwrap();
+        assert!(promise.claim(pair));
+        let captured = jobs
+            .prepare_settlement(promise, pair, fulfilled, |_| Ok(RealmId::new(99)))
+            .unwrap();
+        host.cancel.store(true, Relaxed);
+        assert!(matches!(
+            captured.commit(&host, &mut budget),
+            Err(Fault::Cancelled)
+        ));
+        host.cancel.store(false, Relaxed);
+        assert!(jobs.peek().unwrap().is_none());
+        assert_eq!(budget.used(Resource::Jobs), 0);
+        assert_eq!(promise.dormant().count(), 1);
+        assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+    }
+}
+
+/// Aliased resolving pairs stay inert until a checked wake. Only a
+/// finite wait releases a job charge, exactly once and before claiming.
+#[test]
+fn atomic_resolver_requires_wake() {
+    let id = ObjectId::new(5);
+    let pair = Promise::new(id).1;
+    let wrong = Promise::new(ObjectId::new(4)).1;
+    let host = Store::default();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Jobs, Limit::Finite(1));
+        for deadline in [None, Deadline::from_millis(1)] {
+            let mut budget = Budget::new(&policy);
+            let jobs = usize::from(deadline.is_some());
+            budget.charge(&host, Resource::Jobs, jobs).unwrap();
+            let wait = Waiter {
+                buffer: ObjectId::new(2),
+                byte_offset: 0,
+                resolve: ObjectId::new(6),
+                deadline,
+            };
+            let mut promise = Promise::waiting(id, wait).unwrap();
+            assert!(!promise.claim(pair));
+            assert!(matches!(
+                promise.wake::<io::Error>(&mut budget, wrong),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(promise.waiter(), Some(wait));
+            assert_eq!(budget.used(Resource::Jobs), jobs);
+            promise.wake::<io::Error>(&mut budget, pair).unwrap();
+            assert_eq!(budget.used(Resource::Jobs), 0);
+            assert!(matches!(
+                promise.wake::<io::Error>(&mut budget, pair),
+                Err(Fault::InvalidState)
+            ));
+            assert!(promise.claim(pair));
+            assert!(!promise.claim(pair));
+            budget.check(&host).unwrap();
+        }
+    }
+}
+
+/// Inline wait metadata must fit the existing object payload. Deadlines
+/// include the Unix epoch and retain signed order up to the overflow marker.
+#[test]
+fn ordered_deadlines_fit_the_heap_slot() {
+    assert!(size_of::<Promise>() <= 48);
+    assert_eq!(size_of::<Option<Deadline>>(), size_of::<i64>());
+    let edge = 8_640_000_000_000_000;
+    let mut previous = None;
+    for millis in [-edge + 1, -1, 0, 1, edge, i64::MAX] {
+        let at = Deadline::from_millis(millis).unwrap();
+        assert_eq!(at.as_millis(), millis);
+        assert!(previous.is_none_or(|prev| prev < at));
+        previous = Some(at);
+    }
+    assert_eq!(previous, Some(Deadline::BEYOND_CLOCK));
+    for millis in [i64::MIN, -edge, edge + 1, i64::MAX - 1] {
+        assert!(Deadline::from_millis(millis).is_none());
     }
 }

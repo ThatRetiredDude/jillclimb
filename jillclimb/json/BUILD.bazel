@@ -4,6 +4,7 @@ interpreter_library(
     name = "json",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/utf16"],
 )
 
 host_test(

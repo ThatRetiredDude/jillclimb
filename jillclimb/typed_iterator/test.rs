@@ -2,10 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
 use std::future::pending;
 use std::pin::pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Waker};
 
 use bigint_store::{BigIntHost, BigInts};
@@ -23,18 +24,17 @@ use view_access::Views;
 
 #[derive(Default)]
 struct Controller {
-    checks: Cell<usize>,
-    cancel_at: Cell<Option<usize>>,
-    suspend: Cell<bool>,
+    checks: AtomicUsize,
+    cancel_at: Mutex<Option<usize>>,
+    suspend: AtomicBool,
 }
 
 impl Host for Controller {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        let check = self.checks.get() + 1;
-        self.checks.set(check);
-        self.cancel_at.get().is_some_and(|at| check >= at)
+        let check = self.checks.fetch_add(1, Relaxed) + 1;
+        self.cancel_at.lock().unwrap().is_some_and(|at| check >= at)
     }
 }
 
@@ -66,7 +66,7 @@ impl BigIntHost for Controller {
     type BigIntBuffer = <Local as BigIntHost>::BigIntBuffer;
 
     async fn bigint_buffer(&self, count: usize) -> Result<Self::BigIntBuffer, Self::Error> {
-        if self.suspend.get() {
+        if self.suspend.load(Relaxed) {
             pending::<()>().await;
         }
         Local.bigint_buffer(count).await
@@ -327,13 +327,13 @@ fn atomic_integer() {
         let slots = r.heap.slot_count().unwrap();
         let memory = r.budget.used(Resource::MemoryBytes);
         let first = r.budget.used(Resource::Fuel);
-        let start = r.host.checks.get();
+        let start = r.host.checks.load(Relaxed);
         let expected = object(r.step(iter).unwrap());
         let end = r.budget.used(Resource::Fuel);
-        let checks = r.host.checks.get();
+        let checks = r.host.checks.load(Relaxed);
         for at in start + 1..=checks {
             let (mut r, iter) = prepare(&policy);
-            r.host.cancel_at.set(Some(at));
+            *r.host.cancel_at.lock().unwrap() = Some(at);
             assert!(matches!(r.step(iter), Err(Fault::Cancelled)));
             r.unchanged(iter, slots, memory);
         }
@@ -359,7 +359,7 @@ fn suspended_integer() {
     let iter = object(r.create(TypedArrayMethod::Values));
     let slots = r.heap.slot_count().unwrap();
     let memory = r.budget.used(Resource::MemoryBytes);
-    r.host.suspend.set(true);
+    r.host.suspend.store(true, Relaxed);
     {
         let mut views = r.views();
         let mut step = pin!(typed_iterator::next(&mut views, call(iter)));
@@ -370,7 +370,7 @@ fn suspended_integer() {
         );
     }
     r.unchanged(iter, slots, memory);
-    r.host.suspend.set(false);
+    r.host.suspend.store(false, Relaxed);
     let Some(Value::BigInt(id)) = r.next(iter) else {
         panic!()
     };

@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
 use std::future::pending;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{CodeHost, CompileOptions, Constant, ConstantId};
@@ -16,14 +16,14 @@ use syntax::{Id, Kind, Node, Span};
 struct Storage {
     pause: Option<Request>,
     later_frame_count: Option<usize>,
-    cancelled: Cell<bool>,
+    cancelled: AtomicBool,
 }
 
 impl Host for Storage {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -219,7 +219,7 @@ fn pending_allocations() {
                     let mut cx = Context::from_waker(Waker::noop());
                     assert!(future.as_mut().poll(&mut cx).is_pending());
                     if cancel {
-                        host.cancelled.set(true);
+                        host.cancelled.store(true, Relaxed);
                         assert!(matches!(
                             future.as_mut().poll(&mut cx),
                             Poll::Ready(Err(Fault::Cancelled))

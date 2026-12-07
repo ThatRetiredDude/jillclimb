@@ -10,7 +10,9 @@ use plural_rules::Locale;
 #[test]
 fn matching() {
     for service in [
-        Available::English,
+        Available::Segmenter,
+        Available::Collator,
+        Available::DateTime,
         Available::Number,
         Available::Plural,
         Available::Display,

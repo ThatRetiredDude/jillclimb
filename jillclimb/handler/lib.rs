@@ -36,6 +36,9 @@ impl Handler {
         if at.0 < start || at.0 >= end || end > program.layout().instructions {
             return Err(Fault::InvalidState);
         }
+        if !program.may_have_handler(at) {
+            return Ok(None);
+        }
         for index in (start..at.0).rev() {
             budget.charge(host, Resource::Fuel, 1)?;
             let instruction = program

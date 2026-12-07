@@ -26,6 +26,29 @@ pub enum Site {
 }
 
 impl Site {
+    /// An executing async generator can await in its body, or at a
+    /// yield while unwrapping the first queued return request.
+    pub const fn generator_await(self, returning: bool) -> Option<(Register, Option<Target>)> {
+        if let Self::Await {
+            generator: true,
+            dst,
+        } = self
+        {
+            Some((dst, None))
+        } else if let Self::Yield {
+            asynchronous: true,
+            dst,
+            returned,
+            ..
+        } = self
+            && returning
+        {
+            Some((dst, Some(returned)))
+        } else {
+            None
+        }
+    }
+
     pub const fn sync_state(self) -> Option<GeneratorState> {
         match self {
             Self::Start {

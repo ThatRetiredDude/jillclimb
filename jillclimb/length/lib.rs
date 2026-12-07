@@ -33,6 +33,13 @@ impl Length {
         Self::new(usize::try_from(to_integer_saturating(value)).ok()?)
     }
 
+    /// Decode a saved length or offset. Only the exact Number emitted by
+    /// `number` is valid, including positive zero for an empty length.
+    pub fn from_exact(value: f64) -> Option<Self> {
+        let length = Self::from_number(value);
+        (length.number().to_bits() == value.to_bits()).then_some(length)
+    }
+
     pub const fn get(self) -> usize {
         self.0
     }
@@ -45,29 +52,36 @@ impl Length {
     /// An element position for `at` and `with`. Supply the result of
     /// `ToIntegerOrInfinity` saturated to i64, including for infinite inputs.
     pub fn relative_index(self, index: i64) -> Option<usize> {
-        let index = self.absolute(index)?;
+        let index = absolute_index(index, self.0)?;
         (index < self.0).then_some(index)
     }
 
     /// `ToClampedIndex` on a saturated integer, allowing the end position.
     pub fn clamped_index(self, index: i64) -> usize {
-        self.absolute(index).unwrap_or(0).min(self.0)
+        clamped_index(index, self.0)
     }
 
     /// Starting element for `lastIndexOf`. Negative indices preceding the
     /// first element and empty receivers yield no elements.
     pub fn last_index(self, index: i64) -> Option<usize> {
-        Some(self.absolute(index)?.min(self.0.checked_sub(1)?))
+        Some(absolute_index(index, self.0)?.min(self.0.checked_sub(1)?))
     }
+}
 
-    fn absolute(self, index: i64) -> Option<usize> {
-        let magnitude = usize::try_from(index.unsigned_abs()).ok()?;
-        if index < 0 {
-            self.0.checked_sub(magnitude)
-        } else {
-            Some(magnitude)
-        }
+/// `ToAbsoluteIndex` after integer saturation. Positions before the start
+/// yield `None`. The caller decides how to handle positions at or past the end.
+pub fn absolute_index(index: i64, length: usize) -> Option<usize> {
+    let magnitude = usize::try_from(index.unsigned_abs()).ok()?;
+    if index < 0 {
+        length.checked_sub(magnitude)
+    } else {
+        Some(magnitude)
     }
+}
+
+/// `ToClampedIndex` for both array-like lengths and UTF-16 slice lengths.
+pub fn clamped_index(index: i64, length: usize) -> usize {
+    absolute_index(index, length).unwrap_or(0).min(length)
 }
 
 /// An Array length must equal its unsigned 32-bit conversion under

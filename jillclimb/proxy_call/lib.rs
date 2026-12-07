@@ -18,6 +18,14 @@ const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(Error
 #[derive(Clone, Copy, Debug)]
 pub struct Resume(Option<ProxySlots>);
 
+impl Resume {
+    /// Once the trap is resolved, [[Call]] returns its completion unchanged.
+    /// [[Construct]] must still check the returned object.
+    pub const fn forwards(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 /// The VM checks callability and constructor eligibility before dispatch.
 pub async fn begin<H>(
     host: &H,

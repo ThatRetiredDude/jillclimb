@@ -2,10 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::future::pending;
 use std::io;
 use std::pin::pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
@@ -18,15 +19,15 @@ use value::{ObjectId, Value};
 
 #[derive(Default)]
 struct Store {
-    mode: Cell<Mode>,
-    cancelled: Cell<bool>,
+    mode: Mutex<Mode>,
+    cancelled: AtomicBool,
 }
 
 impl Host for Store {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -35,7 +36,8 @@ impl HeapHost for Store {
     type StringUnits = Vec<u16>;
 
     async fn heap_slots(&self, count: usize) -> io::Result<Self::HeapSlots> {
-        let count = match self.mode.get() {
+        let mode = *self.mode.lock().unwrap();
+        let count = match mode {
             Mode::Exact => count,
             Mode::Short => count - 1,
             Mode::Long => count + 1,
@@ -122,7 +124,7 @@ fn growth() {
             let mut heap = full_heap(&host, &mut budget);
             let before = heap.slot_count().unwrap();
             let memory = budget.used(Resource::MemoryBytes);
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             {
                 let mut task = pin!(completed(&host, &mut budget, &mut heap, Ok(())));
                 let mut cx = Context::from_waker(Waker::noop());
@@ -138,12 +140,12 @@ fn growth() {
                     Mode::Suspend => assert!(result.is_pending()),
                     Mode::Cancel => {
                         assert!(result.is_pending());
-                        host.cancelled.set(true);
+                        host.cancelled.store(true, Relaxed);
                         assert!(matches!(
                             task.as_mut().poll(&mut cx),
                             Poll::Ready(Err(Fault::Cancelled))
                         ));
-                        host.cancelled.set(false);
+                        host.cancelled.store(false, Relaxed);
                     }
                     Mode::Exact => unreachable!(),
                 }
@@ -151,7 +153,7 @@ fn growth() {
             assert_eq!(heap.slot_count().unwrap(), before);
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
             assert_eq!(budget.used(Resource::HostOperations), 0);
-            host.mode.set(Mode::Exact);
+            *host.mode.lock().unwrap() = Mode::Exact;
             let result = ready(completed(&host, &mut budget, &mut heap, Ok(())));
             if matches!(mode, Mode::Cancel) {
                 assert!(matches!(result, Err(Fault::Cancelled)));

@@ -397,9 +397,9 @@ where
         Allocation::Result(..) => (iterator_result::SLOTS, iterator_result::UNITS),
     };
     pin!(heap.reserve(host, budget, slots, units)).await?;
-    let mut batch = heap.batch();
-    let (object, cursor, item) = match plan {
+    match plan {
         Allocation::Iterator(iter, prototype) => {
+            let mut batch = heap.batch();
             let object = batch.create_object(
                 host,
                 budget,
@@ -408,26 +408,23 @@ where
             )?;
             budget.check(host)?;
             batch.commit();
-            return Ok(object);
+            Ok(object)
         }
-        Allocation::Result(object, cursor, item) => (object, cursor, item),
-    };
-    let value = match item {
-        None => Value::Undefined,
-        Some((key, value)) => match cursor.mode() {
-            Mode::Keys => key,
-            Mode::Values => value,
-            Mode::Entries => Value::Object(array_like::array_from_list(
-                host,
-                budget,
-                &mut batch,
-                &[key, value],
-            )?),
-        },
-    };
-    let result = iterator_result::create(host, budget, &mut batch, value, item.is_none())?;
-    batch.commit_kind(host, budget, object, ObjectKind::CollectionIterator(cursor))?;
-    Ok(result)
+        Allocation::Result(object, cursor, item) => iterator_result::advance(
+            host,
+            budget,
+            heap,
+            object,
+            ObjectKind::CollectionIterator(cursor),
+            item,
+            |host, budget, heap, (key, value)| match cursor.mode() {
+                Mode::Keys => Ok(key),
+                Mode::Values => Ok(value),
+                Mode::Entries => array_like::array_from_list(host, budget, heap, &[key, value])
+                    .map(Value::Object),
+            },
+        ),
+    }
 }
 
 fn callable<H>(heap: &Heap<H>, value: Value) -> Result<Option<ObjectId>, Fault<H::Error>>

@@ -13,7 +13,6 @@ interpreter_library(
         "//jillclimb/duration_style",
         "//jillclimb/heap",
         "//jillclimb/intl_record",
-        "//jillclimb/language_tag",
         "//jillclimb/locale_list",
         "//jillclimb/numbering_system",
         "//jillclimb/policy",

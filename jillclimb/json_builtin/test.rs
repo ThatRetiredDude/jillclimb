@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::fmt;
 use std::future::{Future, pending};
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bigint_store::BigInts;
@@ -20,17 +20,17 @@ use value::{ObjectId, PropertyKey, StringId, Value};
 
 #[derive(Default)]
 struct TestHost {
-    request: Cell<Request>,
-    skip: Cell<usize>,
-    cancelled: Rc<Cell<bool>>,
-    cancel_drop: Rc<Cell<bool>>,
+    request: Mutex<Request>,
+    skip: AtomicUsize,
+    cancelled: Arc<AtomicBool>,
+    cancel_drop: Arc<AtomicBool>,
 }
 
 impl Host for TestHost {
     type Error = Refusal;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -51,11 +51,14 @@ impl JsonHost for TestHost {
     type JsonBuffer = Scratch;
 
     async fn json_buffer(&self, count: usize) -> Result<Self::JsonBuffer, Refusal> {
-        let mode = if self.skip.get() > 0 {
-            self.skip.set(self.skip.get() - 1);
+        let mode = if self
+            .skip
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
             Request::Exact
         } else {
-            self.request.get()
+            *self.request.lock().unwrap()
         };
         let count = match mode {
             Request::Exact => count,
@@ -64,22 +67,22 @@ impl JsonHost for TestHost {
             Request::Long => count + 1,
             Request::Suspend => pending().await,
             Request::Cancel => {
-                self.cancelled.set(true);
+                self.cancelled.store(true, Relaxed);
                 count
             }
         };
         Ok(Scratch {
             records: vec![JsonRecord::default(); count],
-            cancelled: Rc::clone(&self.cancelled),
-            cancel_drop: Rc::clone(&self.cancel_drop),
+            cancelled: Arc::clone(&self.cancelled),
+            cancel_drop: Arc::clone(&self.cancel_drop),
         })
     }
 }
 
 struct Scratch {
     records: Vec<JsonRecord>,
-    cancelled: Rc<Cell<bool>>,
-    cancel_drop: Rc<Cell<bool>>,
+    cancelled: Arc<AtomicBool>,
+    cancel_drop: Arc<AtomicBool>,
 }
 impl AsRef<[JsonRecord]> for Scratch {
     fn as_ref(&self) -> &[JsonRecord] {
@@ -93,8 +96,8 @@ impl AsMut<[JsonRecord]> for Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if self.cancel_drop.replace(false) {
-            self.cancelled.set(true);
+        if self.cancel_drop.swap(false, Relaxed) {
+            self.cancelled.store(true, Relaxed);
         }
     }
 }
@@ -363,12 +366,12 @@ fn reservations_survive_suspension_and_release_on_failure() {
             (Request::Short, Fault::Capacity),
             (Request::Long, Fault::Capacity),
         ] {
-            test.host.request.set(mode);
+            *test.host.request.lock().unwrap() = mode;
             assert_eq!(test.invoke(JsonMethod::Parse, &args), Err(expected));
             assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
             assert_eq!(test.budget.used(Resource::HostOperations), 0);
         }
-        test.host.request.set(Request::Suspend);
+        *test.host.request.lock().unwrap() = Request::Suspend;
         {
             let future = call(
                 &test.host,
@@ -386,12 +389,12 @@ fn reservations_survive_suspension_and_release_on_failure() {
         assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
         assert_eq!(test.budget.used(Resource::HostOperations), 0);
         assert!(test.budget.used(Resource::Fuel) > fuel);
-        test.host.request.set(Request::Exact);
+        *test.host.request.lock().unwrap() = Request::Exact;
         assert_eq!(
             test.invoke(JsonMethod::Parse, &args),
             Ok(BuiltinStep::Return(Value::Number(42.0)))
         );
-        test.host.request.set(Request::Cancel);
+        *test.host.request.lock().unwrap() = Request::Cancel;
         assert_eq!(test.invoke(JsonMethod::Parse, &args), Err(Fault::Cancelled));
         assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
         assert_eq!(test.budget.used(Resource::HostOperations), 0);
@@ -635,14 +638,14 @@ fn scratch_growth_is_fallible() {
             (Request::Short, Fault::Capacity),
             (Request::Long, Fault::Capacity),
         ] {
-            test.host.skip.set(2);
-            test.host.request.set(mode);
+            test.host.skip.store(2, Relaxed);
+            *test.host.request.lock().unwrap() = mode;
             assert_eq!(test.invoke(JsonMethod::Stringify, &args), Err(error));
             assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
             assert_eq!(test.budget.used(Resource::HostOperations), 0);
         }
-        test.host.skip.set(2);
-        test.host.request.set(Request::Suspend);
+        test.host.skip.store(2, Relaxed);
+        *test.host.request.lock().unwrap() = Request::Suspend;
         {
             let future = call(
                 &test.host,
@@ -658,7 +661,7 @@ fn scratch_growth_is_fallible() {
             );
         }
         assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
-        test.host.request.set(Request::Exact);
+        *test.host.request.lock().unwrap() = Request::Exact;
         assert_eq!(
             stringify(&mut test, &args),
             "[0,[1],2]".encode_utf16().collect::<Vec<_>>()
@@ -700,8 +703,8 @@ fn interrupted_sparse_walk() {
             .unwrap()
             .is_none()
     );
-    test.host.skip.set(5);
-    test.host.request.set(Request::Refuse);
+    test.host.skip.store(5, Relaxed);
+    *test.host.request.lock().unwrap() = Request::Refuse;
     assert_eq!(
         test.invoke(JsonMethod::Stringify, &[root]),
         Err(Fault::Host(Refusal))
@@ -726,7 +729,7 @@ fn interrupted_numeric_replacer() {
             .unwrap()
             .is_none()
     );
-    test.host.request.set(Request::Refuse);
+    *test.host.request.lock().unwrap() = Request::Refuse;
     assert_eq!(
         test.invoke(JsonMethod::Stringify, &[Value::Null, list]),
         Err(Fault::Host(Refusal))
@@ -778,7 +781,7 @@ fn inherited_virtual_index() {
 fn input_spelling_is_temporary() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut test = Fixture::new(&policy);
-        test.host.request.set(Request::Refuse);
+        *test.host.request.lock().unwrap() = Request::Refuse;
         assert_eq!(
             test.invoke(JsonMethod::Parse, &[Value::Number(123.0)]),
             Err(Fault::Host(Refusal))
@@ -799,7 +802,7 @@ fn input_spelling_is_temporary() {
                 .unwrap()
                 .is_none()
         );
-        test.host.request.set(Request::Exact);
+        *test.host.request.lock().unwrap() = Request::Exact;
         let BuiltinStep::Return(raw) = test
             .invoke(JsonMethod::RawJson, &[Value::Number(123.0)])
             .unwrap()
@@ -833,8 +836,8 @@ fn integer_input_publication() {
                 Request::Long,
                 Request::Suspend,
             ] {
-                test.host.skip.set(skip);
-                test.host.request.set(request);
+                test.host.skip.store(skip, Relaxed);
+                *test.host.request.lock().unwrap() = request;
                 {
                     let future = json_builtin::begin(
                         context(),
@@ -864,7 +867,7 @@ fn integer_input_publication() {
                 );
             }
         }
-        test.host.request.set(Request::Exact);
+        *test.host.request.lock().unwrap() = Request::Exact;
         let result = ready(json_builtin::begin(
             context(),
             budget,
@@ -1008,7 +1011,7 @@ fn scoped_work() {
             let mut scope = json_builtin::WorkScope::new(&mut test.budget);
             let (budget, work) = scope.split();
             let outer = ready(work.extend(&test.host, budget, 2)).unwrap();
-            test.host.request.set(Request::Suspend);
+            *test.host.request.lock().unwrap() = Request::Suspend;
             {
                 let future = json_builtin::begin(
                     &test.host,
@@ -1026,7 +1029,7 @@ fn scoped_work() {
             }
             assert_eq!(work.end(), outer.end);
             assert_eq!(budget.used(Resource::HostOperations), 0);
-            test.host.request.set(Request::Exact);
+            *test.host.request.lock().unwrap() = Request::Exact;
             let step = ready(json_builtin::begin(
                 &test.host,
                 budget,
@@ -1072,8 +1075,8 @@ fn first_reviver_stays_transactional() {
                 Request::Long,
                 Request::Suspend,
             ] {
-                test.host.skip.set(skip);
-                test.host.request.set(request);
+                test.host.skip.store(skip, Relaxed);
+                *test.host.request.lock().unwrap() = request;
                 {
                     let future = json_builtin::begin(
                         &test.host,
@@ -1103,7 +1106,7 @@ fn first_reviver_stays_transactional() {
                 );
             }
         }
-        test.host.request.set(Request::Exact);
+        *test.host.request.lock().unwrap() = Request::Exact;
         let step = ready(json_builtin::begin(
             &test.host,
             budget,
@@ -1257,7 +1260,7 @@ fn cancellation_during_final_reviver_cleanup() {
             let CallStep::Call { resume, .. } = step else {
                 panic!()
             };
-            t.host.cancel_drop.set(true);
+            t.host.cancel_drop.store(true, Relaxed);
             let result = ready(json_builtin::resume(
                 &t.host,
                 budget,
@@ -1269,7 +1272,7 @@ fn cancellation_during_final_reviver_cleanup() {
             ));
             assert_eq!(work.end(), 0);
             assert_eq!(budget.used(Resource::MemoryBytes), before);
-            assert!(t.host.cancelled.replace(false));
+            assert!(t.host.cancelled.swap(false, Relaxed));
             if !matches!(result, Err(Fault::Cancelled))
                 || !matches!(budget.status::<Refusal>(), Err(Fault::Cancelled))
             {
@@ -1294,10 +1297,10 @@ fn cleanup_precedes_publication() {
             };
             ready(test.heap.reserve(&test.host, &mut test.budget, 32, 64)).unwrap();
             let before = test.budget.used(Resource::MemoryBytes);
-            test.host.cancel_drop.set(true);
+            test.host.cancel_drop.store(true, Relaxed);
             assert_eq!(test.invoke(method, &[value]), Err(Fault::Cancelled));
             assert_eq!(test.budget.used(Resource::MemoryBytes), before);
-            assert!(test.host.cancelled.replace(false));
+            assert!(test.host.cancelled.swap(false, Relaxed));
             assert!(matches!(
                 test.budget.status::<Refusal>(),
                 Err(Fault::Cancelled)
@@ -1336,7 +1339,7 @@ fn callable_replacer_storage_and_cleanup() {
             Request::Long,
             Request::Suspend,
         ] {
-            t.host.request.set(request);
+            *t.host.request.lock().unwrap() = request;
             {
                 let future = json_builtin::begin(
                     &t.host,
@@ -1360,7 +1363,7 @@ fn callable_replacer_storage_and_cleanup() {
             assert_eq!(budget.used(Resource::MemoryBytes), before);
             assert_eq!(budget.used(Resource::HostOperations), 0);
         }
-        t.host.request.set(Request::Exact);
+        *t.host.request.lock().unwrap() = Request::Exact;
         let step = ready(json_builtin::begin(
             &t.host,
             budget,
@@ -1377,7 +1380,7 @@ fn callable_replacer_storage_and_cleanup() {
             panic!("{step:?}")
         };
         assert_eq!(receiver, Value::Object(expected));
-        t.host.cancel_drop.set(true);
+        t.host.cancel_drop.store(true, Relaxed);
         let step = ready(json_builtin::resume(
             &t.host,
             budget,
@@ -1390,7 +1393,7 @@ fn callable_replacer_storage_and_cleanup() {
         assert!(matches!(step, Err(Fault::Cancelled)));
         assert_eq!(work.end(), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), before);
-        assert!(t.host.cancelled.replace(false));
+        assert!(t.host.cancelled.swap(false, Relaxed));
         let mut inspection = Budget::new(&policy);
         assert!(
             t.heap

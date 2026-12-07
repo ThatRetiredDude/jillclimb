@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/bigint",
         "//jillclimb/bigint_convert",
         "//jillclimb/bytecode",
+        "//jillclimb/bytecode/patches",
         "//jillclimb/lexer",
         "//jillclimb/literal",
         "//jillclimb/policy",

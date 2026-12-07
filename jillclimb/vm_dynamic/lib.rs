@@ -26,9 +26,7 @@ pub use dynamic::{Constructor, DynamicHost, check};
 pub struct Eval {
     argument: Argument,
     destination: Option<Register>,
-    lexical: EnvironmentId,
-    variables: EnvironmentId,
-    strict: bool,
+    caller: Option<Caller>,
 }
 
 impl Eval {
@@ -41,9 +39,11 @@ impl Eval {
         Self {
             argument: Argument::Eval(argument),
             destination,
-            lexical: caller.current,
-            variables: caller.variable_scope,
-            strict,
+            caller: Some(Caller {
+                lexical: caller.current,
+                variables: caller.variable_scope,
+                strict,
+            }),
         }
     }
 
@@ -51,9 +51,7 @@ impl Eval {
         Self {
             argument: Argument::Eval(argument),
             destination,
-            lexical: EnvironmentId::GLOBAL,
-            variables: EnvironmentId::GLOBAL,
-            strict: false,
+            caller: None,
         }
     }
 
@@ -80,6 +78,16 @@ impl Eval {
         H: DynamicHost + HeapHost + EnvironmentHost + ProgramHost,
     {
         budget.check(host)?;
+        let caller = if let Some(caller) = self.caller {
+            caller
+        } else {
+            let global = env.environment(heap.global_scope(heap.realm())?)?;
+            Caller {
+                lexical: global,
+                variables: global,
+                strict: false,
+            }
+        };
         let source = match self.argument {
             Argument::Script(id) => {
                 check(host, budget)?;
@@ -89,13 +97,14 @@ impl Eval {
                 check(host, budget)?;
                 Source::Eval {
                     units: heap.string(id)?,
-                    strict: self.strict,
-                    scope: self.scope(host, budget, heap, env, programs)?,
+                    strict: caller.strict,
+                    scope: caller.scope(host, budget, heap, env, programs)?,
                 }
             }
             Argument::Eval(value) => return Ok(Outcome::Value(self.destination, value)),
         };
-        let private = |budget: &mut Budget, name: &str| self.private(host, budget, heap, env, name);
+        let private =
+            |budget: &mut Budget, name: &str| caller.private(host, budget, heap, env, name);
         let Compiled {
             code,
             mut memory,
@@ -110,6 +119,9 @@ impl Eval {
             check(host, budget)?;
             let cursor = Cursor {
                 code: Some(id),
+                base: caller.lexical,
+                current: caller.lexical,
+                variable_scope: caller.variables,
                 destination: self.destination,
                 ..Cursor::script()
             };
@@ -119,11 +131,11 @@ impl Eval {
             return Err(Fault::InvalidState);
         }
         pin!(env.reserve(host, &mut memory, 1)).await?;
-        let base = env.nest_checked(host, &mut memory, self.lexical)?;
+        let base = env.nest_checked(host, &mut memory, caller.lexical)?;
         let variables = if code.options().strict {
             base
         } else {
-            self.variables
+            caller.variables
         };
         let mut bindings = Bindings {
             host,
@@ -157,7 +169,15 @@ impl Eval {
         };
         Ok(Outcome::Enter(cursor, registers))
     }
+}
 
+struct Caller {
+    lexical: EnvironmentId,
+    variables: EnvironmentId,
+    strict: bool,
+}
+
+impl Caller {
     /// `EvalDeclarationInstantiation` checks free names against captured
     /// classes before executing any guest instruction. Indirect eval has
     /// a global scope and cannot inherit a private name.
@@ -172,7 +192,7 @@ impl Eval {
     where
         H: HeapHost + EnvironmentHost,
     {
-        if self.lexical == EnvironmentId::GLOBAL {
+        if env.is_global(self.lexical)? {
             return Ok(false);
         }
         let key = env.resolve_private_by(host, budget, self.lexical, |budget, id| {
@@ -252,6 +272,7 @@ impl FunctionCall {
         heap: &mut Heap<H>,
         programs: &mut Programs<H>,
         staged: &mut Pending<H>,
+        scope: EnvironmentId,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: DynamicHost + HeapHost + ProgramHost,
@@ -269,7 +290,10 @@ impl FunctionCall {
             Self::Start(kind, target) => (kind, target, 0, None),
             Self::Resume(Resume(Stage::Prototype(next)), result) => {
                 let request = Request::Prototype(next, result);
-                return pin!(construct(host, budget, heap, programs, staged, request)).await;
+                return pin!(construct(
+                    host, budget, heap, programs, staged, request, scope
+                ))
+                .await;
             }
             Self::Resume(
                 Resume(Stage::Argument {
@@ -313,7 +337,10 @@ impl FunctionCall {
         // HostEnsureCanCompileStrings follows all observable conversions.
         // Only then may the compiler request source or bytecode storage.
         let request = Request::Compile(kind, target, primitives);
-        pin!(construct(host, budget, heap, programs, staged, request)).await
+        pin!(construct(
+            host, budget, heap, programs, staged, request, scope
+        ))
+        .await
     }
 }
 
@@ -352,6 +379,7 @@ async fn construct<H>(
     programs: &mut Programs<H>,
     staged: &mut Pending<H>,
     request: Request<'_>,
+    scope: EnvironmentId,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
     H: DynamicHost + HeapHost + ProgramHost,
@@ -425,7 +453,7 @@ where
     let closure = Closure {
         code,
         function,
-        environment: EnvironmentId::GLOBAL,
+        environment: scope,
     };
     let mut batch = heap.batch();
     let name = batch.intern_str(host, budget, "anonymous")?;

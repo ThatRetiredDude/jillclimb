@@ -458,3 +458,81 @@ fn revive_typed_elements() {
         Value::Boolean(true)
     );
 }
+
+/// Catching a nested serializer's throw preserves the outer reviver's records.
+/// Duplicates keep the last spelling. A new ancestor or zero sign drops the source.
+#[test]
+fn reviver_source_after_inner_throw() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const sentinel = {};
+            let seen = '';
+            JSON.parse('{"a":5,"\\u0062":1e0,"b":1.00,"c":{"v":1},"z":-0}',
+                function(k,v,ctx) {
+                    if (k === 'a') {
+                        try {
+                            JSON.stringify([{toJSON() { throw sentinel; }}]);
+                            throw 1;
+                        } catch (e) {
+                            if (e !== sentinel) throw e;
+                        }
+                        this.c = {v:1};
+                        this.z = 0;
+                    }
+                    seen += k + '=' + (Object.hasOwn(ctx,'source') ? ctx.source : '?') + ',';
+                    return v;
+                });
+            seen === 'a=5,b=1.00,v=?,c=?,z=?,=?,';
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// Equal duplicate values retain the last source token. A reviver writing
+/// through a proxy propagates a typed element's conversion error.
+#[test]
+fn reviver_typed_proxy() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const bytes = new Uint8Array([5]);
+            let trace = "";
+            const proxy = new Proxy(bytes, {defineProperty(t,k,d) {
+                trace += k;
+                return Reflect.defineProperty(t,k,d);
+            }});
+            function replace(value) {
+                return JSON.parse('{"a":1,"b":0,"a":1e0}', function(k,v,c) {
+                    if (k === "a") {
+                        if (c.source !== "1e0") throw 1;
+                        this.b = proxy;
+                    }
+                    return this === proxy ? value : v;
+                });
+            }
+            try { replace(Symbol()); throw 2; }
+            catch (e) { if (!(e instanceof TypeError)) throw e; }
+            bytes[0] === 5 && replace(257).b === proxy && bytes[0] === 1 && trace === "00";
+        "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
+/// The last spelling of a duplicate survives even when both decimals round
+/// to the same Number. The reviver can recover its exact integer from source.
+#[test]
+fn duplicate_after_rounding() {
+    assert_eq!(
+        evaluate(
+            r#"
+            const obj = JSON.parse('{"n":9007199254740992,"\\u006e":9007199254740993}',
+                (k, v, c) => k === 'n' ? BigInt(c.source) : v);
+            obj.n === 9007199254740993n;
+            "#
+        ),
+        Value::Boolean(true)
+    );
+}

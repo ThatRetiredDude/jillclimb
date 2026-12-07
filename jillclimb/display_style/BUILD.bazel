@@ -4,4 +4,5 @@ interpreter_library(
     name = "display_style",
     src = "lib.rs",
     visibility = ["//jillclimb:__subpackages__"],
+    deps = ["//jillclimb/intl_choice"],
 )

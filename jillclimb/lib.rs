@@ -14,7 +14,9 @@ pub use buffers::{BufferHost, BufferSlot};
 pub use builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
 pub use bytecode;
 pub use bytecode::{CodeHost, CompileOptions, Goal, Program, VerificationSlot};
-pub use cache::{CacheError, CacheHeader, CacheReader, CacheRecord, export_cache, import_cache};
+pub use cache::{
+    CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, export_cache, import_cache,
+};
 pub use call::ErrorKind;
 pub use collection::{CollectionHost, CollectionSlot};
 pub use cursor::Cursor;
@@ -22,7 +24,7 @@ pub use dynamic::DynamicHost;
 pub use environment::{EnvironmentHost, EnvironmentSlot};
 pub use extension::{
     BigInt, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, OrdinaryProperty,
-    OwnValue,
+    OwnValue, RealmSetup,
 };
 pub use frames::{Frame, FrameHost};
 pub use heap::{HeapHost, HeapSlot};
@@ -39,7 +41,7 @@ pub use snapshot::{
 };
 pub use suspension::{Slot as SuspensionSlot, SuspensionHost};
 pub use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
-pub use vm::{ExecutionError, Lock, ModuleError, Realm, Runtime};
+pub use vm::{ExecutionError, Lock, ModuleError, Realm, Runtime, Timeout};
 pub use vm_call::Activation;
 
 #[derive(Debug)]

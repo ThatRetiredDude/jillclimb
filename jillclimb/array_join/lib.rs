@@ -6,7 +6,7 @@
 
 use core::pin::pin;
 
-use access::Get;
+use array_read::{Mode, Step as Read};
 use bigint_store::BigIntHost;
 use buffers::BufferHost;
 use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
@@ -103,18 +103,16 @@ impl Join {
             budget.charge(host, Resource::Fuel, 1)?;
             input = match input {
                 Input::Read => {
-                    let get = pin!(self.read(views)).await?;
-                    match get {
-                        Some(Get::Getter(callee)) => {
-                            return Ok(invoke(
-                                callee,
-                                self.receiver.value(),
-                                Arguments::None,
-                                Phase::Collect(self, Next::Element),
+                    let step = pin!(self.read(views)).await?;
+                    match step {
+                        Read::Absent => return Err(Fault::InvalidState),
+                        Read::Value(value) => Input::Element(value),
+                        Read::Invoke(step) => {
+                            // Dense reads can suspend only for Get.
+                            return Ok(Step::Run(
+                                step.map_resume(|_| Resume(Phase::Collect(self, Next::Element))),
                             ));
                         }
-                        Some(Get::Value(value)) => Input::Element(value),
-                        None => Input::Element(Value::Undefined),
                     }
                 }
                 // Nullish elements contribute no text. A locale method or
@@ -122,18 +120,14 @@ impl Join {
                 Input::Element(Value::Null | Value::Undefined) => Input::Text(empty(heap)?),
                 Input::Element(element) if self.locale => {
                     let name = b"toLocaleString".map(u16::from);
-                    match pin!(access::named_v(host, budget, heap, element, &name)).await? {
-                        Some(Get::Getter(callee)) => {
-                            return Ok(invoke(
-                                callee,
-                                element,
-                                Arguments::None,
-                                Phase::Collect(self, Next::LocaleGetter(element)),
-                            ));
-                        }
-                        Some(Get::Value(method)) => Input::Locale(element, method),
-                        None => return Ok(TYPE_ERROR),
-                    }
+                    let step =
+                        pin!(proxy_trap::read_named_v(host, budget, heap, element, &name)).await?;
+                    let CallStep::Complete(BuiltinStep::Return(method)) = step else {
+                        return Ok(Step::Run(step.map_resume(|()| {
+                            Resume(Phase::Collect(self, Next::LocaleGetter(element)))
+                        })));
+                    };
+                    Input::Locale(element, method)
                 }
                 Input::Locale(element, method) => {
                     let Value::Object(callee) = method else {
@@ -182,7 +176,7 @@ impl Join {
         Ok(returned(value))
     }
 
-    async fn read<H>(&mut self, views: &mut Views<'_, H>) -> Result<Option<Get>, Fault<H::Error>>
+    async fn read<H>(&mut self, views: &mut Views<'_, H>) -> Result<Read, Fault<H::Error>>
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
@@ -192,14 +186,16 @@ impl Join {
             && matches!(views.heap.kind(object)?, ObjectKind::TypedArray { .. })
         {
             let value = pin!(views.get(object, Index::At(self.index))).await?;
-            return Ok(value.map(Get::Value));
+            return Ok(Read::Value(value.unwrap_or(Value::Undefined)));
         }
-        let mut digits = [0; 20];
-        let key = heap::index_units(self.index, &mut digits).ok_or(Fault::Overflow)?;
-        pin!(
-            self.receiver
-                .lookup(views.host, views.budget, views.heap, key)
-        )
+        pin!(array_read::of(
+            views.host,
+            views.budget,
+            views.heap,
+            &mut self.receiver,
+            self.index,
+            Mode::Dense
+        ))
         .await
     }
 
@@ -301,17 +297,14 @@ where
     };
     if method == ArrayMethod::ToString {
         let name = b"join".map(u16::from);
-        let property = pin!(receiver.lookup(host, budget, heap, &name)).await?;
+        let step = pin!(receiver.get(host, budget, heap, &name)).await?;
         let value = receiver.value();
-        return match property.unwrap_or(Get::Value(Value::Undefined)) {
-            Get::Getter(callee) => Ok(invoke(
-                callee,
-                value,
-                Arguments::None,
-                Phase::JoinGetter(value),
-            )),
-            Get::Value(method) => pin!(string(host, budget, heap, value, method)).await,
+        let CallStep::Complete(BuiltinStep::Return(method)) = step else {
+            return Ok(Step::Run(
+                step.map_resume(|()| Resume(Phase::JoinGetter(value))),
+            ));
         };
+        return pin!(string(host, budget, heap, value, method)).await;
     }
     let locale = method == ArrayMethod::ToLocaleString;
     let step = pin!(array_length::of(host, budget, heap, &mut receiver)).await?;

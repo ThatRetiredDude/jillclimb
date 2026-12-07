@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use activation_site::{Site, site};
+use await_pair::Handlers;
 use bytecode::{Register, Target};
 use call::{Arguments, CallStep};
 use cursor::{AsyncBody, Cursor};
@@ -58,7 +59,14 @@ where
                     args: Arguments::One(value),
                     resume: Resume::Async(AfterAsync::Await),
                 };
-                pin!(vm_call::suspend(self.host, stack, None, step)).await
+                pin!(vm_call::suspend(
+                    self.host,
+                    stack,
+                    self.heap.realm(),
+                    None,
+                    step
+                ))
+                .await
             }
             Async::Park(source) => pin!(self.park(stack, source)).await,
             Async::Resume(handler, sent) => pin!(self.resume(stack, handler, sent)).await,
@@ -68,7 +76,14 @@ where
                 };
                 let body = cursor.async_body.ok_or(Fault::InvalidState)?;
                 let step = AfterAsync::Return(body.promise).settle(body.callbacks, result);
-                pin!(vm_call::suspend(self.host, stack, cursor.destination, step)).await
+                pin!(vm_call::suspend(
+                    self.host,
+                    stack,
+                    self.heap.realm(),
+                    cursor.destination,
+                    step
+                ))
+                .await
             }
         }
     }
@@ -169,36 +184,14 @@ where
         handler: ObjectId,
         sent: Value,
     ) -> Result<Flow, Fault<H::Error>> {
-        let ObjectKind::Await { peer, rejected, .. } = self.heap.kind(handler)? else {
-            return Err(Fault::InvalidState);
-        };
-        let (owner, reject) = if rejected {
-            (peer, handler)
-        } else {
-            (handler, peer)
-        };
-        let ObjectKind::Await {
+        let Handlers {
+            realm,
             source,
-            peer: other,
-            rejected: false,
-            linked: true,
+            owner,
+            reject,
             output,
-        } = self.heap.kind(owner)?
-        else {
-            return Err(Fault::InvalidState);
-        };
-        if reject != other
-            || self.heap.kind(reject)?
-                != (ObjectKind::Await {
-                    source,
-                    peer: owner,
-                    rejected: true,
-                    linked: true,
-                    output: None,
-                })
-        {
-            return Err(Fault::InvalidState);
-        }
+        } = Handlers::active(self.heap, handler)?;
+        let rejected = handler == reject;
         let ObjectKind::Promise(promise) = self.heap.kind(source)? else {
             return Err(Fault::InvalidState);
         };
@@ -207,7 +200,7 @@ where
             Some(Settlement::Rejected(value)) => rejected && sent.same_value(value),
             None => false,
         };
-        if !matches {
+        if !matches || realm != self.heap.realm() {
             return Err(Fault::InvalidState);
         }
         pin!(self.suspensions.resume(self.host, stack, owner)).await?;
@@ -215,7 +208,7 @@ where
         if view.context.callbacks() != output {
             return Err(Fault::InvalidState);
         }
-        for id in [handler, peer] {
+        for id in [owner, reject] {
             self.heap
                 .transition(self.host, view.budget, id, |_| Ok(ObjectKind::Ordinary))?;
         }
@@ -269,23 +262,8 @@ where
             .jobs
             .first_request(owner, queue)?
             .ok_or(Fault::InvalidState)?;
-        if let Site::Await {
-            generator: true,
-            dst,
-        } = instruction
-        {
-            Ok((dst, None))
-        } else if let Site::Yield {
-            asynchronous: true,
-            dst,
-            returned,
-            ..
-        } = instruction
-            && matches!(request.completion, Resumption::Return(_))
-        {
-            Ok((dst, Some(returned)))
-        } else {
-            Err(Fault::InvalidState)
-        }
+        instruction
+            .generator_await(matches!(request.completion, Resumption::Return(_)))
+            .ok_or(Fault::InvalidState)
     }
 }

@@ -574,3 +574,30 @@ fn nested_proxy_entries() {
         .join()
         .unwrap();
 }
+
+/// A computed insertion updates a callback-created entry in place.
+/// Deleting it before return instead appends a new entry after its neighbor.
+#[test]
+fn computed_insertion_order() {
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(
+        eval(
+            &realm,
+            "
+            function first(remove) {
+                const map = new Map();
+                const values = map.values();
+                map.getOrInsertComputed(1, key => {
+                    map.set(key, 1);
+                    map.set(2, 2);
+                    if (remove) map.delete(key);
+                    return 3;
+                });
+                return values.next().value;
+            }
+            first(false) === 3 && first(true) === 2
+            "
+        ),
+        Value::Boolean(true)
+    );
+}

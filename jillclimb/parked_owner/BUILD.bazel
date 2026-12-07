@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "parked_owner",
+    src = "lib.rs",
+    visibility = ["//jillclimb/activation_snapshot:__pkg__"],
+    deps = [
+        "//jillclimb/activation_site",
+        "//jillclimb/heap",
+        "//jillclimb/jobs",
+        "//jillclimb/policy",
+        "//jillclimb/programs",
+        "//jillclimb/value",
+        "//jillclimb/vm_call",
+    ],
+)

@@ -19,12 +19,12 @@ pub use parser::EvalScope;
 /// Temporary source storage for eval and the function constructors.
 /// `Host::allow_string_compilation` controls access to this operation.
 pub trait DynamicHost: ParseHost + LowerHost {
-    type SourceBuffer: AsRef<[u8]> + AsMut<[u8]>;
+    type SourceBuffer: AsRef<[u8]> + AsMut<[u8]> + Send;
 
     fn source_buffer(
         &self,
         bytes: usize,
-    ) -> impl Future<Output = Result<Self::SourceBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::SourceBuffer, Self::Error>> + Send;
 }
 
 /// A host-requested Script, eval or `CreateDynamicFunction`. The last

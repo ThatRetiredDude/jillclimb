@@ -361,6 +361,7 @@ impl From<Fault<TryReserveError>> for Error {
             Fault::MissingCapability(capability) => Self::Denied(capability),
             Fault::Exhausted(resource) => Self::Quota(resource),
             Fault::Host(_)
+            | Fault::Bytecode(_)
             | Fault::Cancelled
             | Fault::Capacity
             | Fault::Overflow

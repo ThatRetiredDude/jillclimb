@@ -3,16 +3,20 @@
 #![forbid(unsafe_code)]
 
 use core::future::Future;
+use core::num::NonZeroU32;
 use core::ops::Range;
 use core::pin::pin;
 
+use patches::{PendingWrites, Site};
 use policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use records::Encoding;
 use sections::Image;
-use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use snapshot::{Decoder, Encoder, Reader, SnapshotError};
 use validation::verify;
 
+pub use errors::BytecodeError;
 pub use flow::VerificationSlot;
+pub use patches::Forward;
 pub use records::{
     BinaryOp, CallKind, Condition, Constant, ConstantId, Cursor, Declaration, Function, FunctionId,
     FunctionKind, Instruction, Limbs, MethodKind, ModuleEntry, ModuleEntryId, PrivateMethodKind,
@@ -29,20 +33,20 @@ pub const BYTECODE_VERSION: u32 = 13;
 /// The two slice views must refer to the same exclusively owned, stable bytes.
 /// Dropping the buffer or a pending allocation must release its reservation.
 pub trait CodeHost: PatternHost {
-    type BytecodeBuffer: AsRef<[u8]> + AsMut<[u8]>;
-    type VerificationSlots: AsRef<[VerificationSlot]> + AsMut<[VerificationSlot]>;
+    type BytecodeBuffer: AsRef<[u8]> + AsMut<[u8]> + Send + Sync;
+    type VerificationSlots: AsRef<[VerificationSlot]> + AsMut<[VerificationSlot]> + Send;
 
     fn bytecode_buffer(
         &self,
         bytes: usize,
-    ) -> impl Future<Output = Result<Self::BytecodeBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::BytecodeBuffer, Self::Error>> + Send;
 
     /// Temporary worklist for scope and reachability checks. Compilation
     /// can omit this allocation when every instruction preserves depth zero.
     fn verification_slots(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::VerificationSlots, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::VerificationSlots, Self::Error>> + Send;
 }
 
 /// An immutable, structurally verified program. Only the verifier can create one.
@@ -50,6 +54,7 @@ pub struct Program<B> {
     buffer: B,
     image: Image,
     options: CompileOptions,
+    highest_handler_end: Target,
 }
 
 impl<B: AsRef<[u8]>> Program<B> {
@@ -69,7 +74,7 @@ impl<B: AsRef<[u8]>> Program<B> {
     ) -> Result<(), SnapshotError<H::Error, W::Error>>
     where
         H: Host,
-        W: Writer,
+        W: snapshot::Writer,
     {
         image_snapshot::write(
             encoder,
@@ -107,7 +112,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         let mut verification = header.read_payload(host, &mut memory, decoder, buffer.as_mut())?;
         let options = header.options;
         let mut image = header.image;
-        match verify_image(
+        let highest_handler_end = match verify_image(
             host,
             &mut verification,
             &mut image,
@@ -116,13 +121,16 @@ impl<B: AsRef<[u8]>> Program<B> {
         )
         .await
         {
-            Err(Fault::InvalidState | Fault::Exhausted(Resource::VerifyWork)) => {
-                return Err(SnapshotError::Invalid);
+            // Admission already checked the host ceiling. This temporary
+            // verifier is capped by the payload's declared work alone.
+            Err(Fault::Exhausted(Resource::VerifyWork)) => {
+                return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
             }
-            result => result?,
-        }
+            Err(error) => return Err(error.into()),
+            Ok(end) => end,
+        };
         if image.work != header.work {
-            return Err(SnapshotError::Invalid);
+            return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
         }
         memory.check(host)?;
         Ok((
@@ -130,6 +138,7 @@ impl<B: AsRef<[u8]>> Program<B> {
                 buffer,
                 image,
                 options,
+                highest_handler_end,
             },
             memory,
         ))
@@ -146,6 +155,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         pc: Target,
     ) -> Result<u32, SnapshotError<H::Error, R::Error>>
     where
+        B: Sync,
         H: CodeHost,
         R: Reader,
     {
@@ -177,6 +187,7 @@ impl<B: AsRef<[u8]>> Program<B> {
             buffer: self.bytes()?,
             image: self.image,
             options: self.options,
+            highest_handler_end: self.highest_handler_end,
         })
     }
 
@@ -188,6 +199,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         budget: &'a mut Budget,
     ) -> Result<(Program<H::BytecodeBuffer>, Reservation<'a>), Fault<H::Error>>
     where
+        B: Sync,
         H: CodeHost,
     {
         self.admit(host, budget)?;
@@ -202,6 +214,7 @@ impl<B: AsRef<[u8]>> Program<B> {
             buffer,
             image: self.image,
             options: self.options,
+            highest_handler_end: self.highest_handler_end,
         };
         Ok((program, guard))
     }
@@ -228,6 +241,12 @@ impl<B: AsRef<[u8]>> Program<B> {
 
     pub const fn verify_work(&self) -> usize {
         self.image.work
+    }
+
+    /// No handler covers its own target or a later instruction. A positive
+    /// answer still requires a search within the current function's bounds.
+    pub const fn may_have_handler(&self, at: Target) -> bool {
+        at.0 < self.highest_handler_end.0
     }
 
     fn bytes(&self) -> Option<&[u8]> {
@@ -314,6 +333,7 @@ pub struct Builder<H: CodeHost> {
     units: u32,
     constants: u32,
     instructions: u32,
+    pending: u32,
 }
 
 impl<H: CodeHost> Builder<H> {
@@ -355,7 +375,7 @@ impl<H: CodeHost> Builder<H> {
         budget.check(host)?;
         let image = Image::new(source.len(), layout, sections).ok_or(Fault::Overflow)?;
         if !image.valid_for(options.goal) {
-            return Err(Fault::InvalidState);
+            return Err(Fault::Bytecode(BytecodeError::Layout));
         }
         budget.charge(host, Resource::BytecodeBytes, image.bytes)?;
         budget.charge(host, Resource::VerifyWork, image.work)?;
@@ -366,7 +386,7 @@ impl<H: CodeHost> Builder<H> {
             .view_mut(buffer.as_mut())
             .ok_or(Fault::Capacity)?
             .get_mut(..image.source)
-            .ok_or(Fault::InvalidState)?;
+            .ok_or(Fault::Bytecode(BytecodeError::Layout))?;
         copy_bytes(host, &mut budget, dest, source.as_bytes())?;
         let builder = Self {
             image,
@@ -377,6 +397,7 @@ impl<H: CodeHost> Builder<H> {
             units: 0,
             constants: 0,
             instructions: 0,
+            pending: 0,
         };
         Ok((builder, budget))
     }
@@ -386,7 +407,7 @@ impl<H: CodeHost> Builder<H> {
             .view_mut(self.buffer.as_mut())
             .ok_or(Fault::Capacity)?
             .get_mut(range)
-            .ok_or(Fault::InvalidState)
+            .ok_or(Fault::Bytecode(BytecodeError::Layout))
     }
 
     fn store(
@@ -394,8 +415,10 @@ impl<H: CodeHost> Builder<H> {
         range: Option<Range<usize>>,
         record: impl Encoding,
     ) -> Result<(), Fault<H::Error>> {
-        let bytes = self.slot(range.ok_or(Fault::InvalidState)?)?;
-        record.encode(bytes).ok_or(Fault::InvalidState)
+        let bytes = self.slot(range.ok_or(Fault::Bytecode(BytecodeError::Layout))?)?;
+        record
+            .encode(bytes)
+            .ok_or(Fault::Bytecode(BytecodeError::Encoding))
     }
 
     pub fn unit(&mut self, unit: u16) -> Result<(), Fault<H::Error>> {
@@ -403,8 +426,9 @@ impl<H: CodeHost> Builder<H> {
             start: self.units,
             len: 1,
         });
-        let out = self.slot(range.ok_or(Fault::InvalidState)?)?;
-        *out.first_chunk_mut().ok_or(Fault::InvalidState)? = unit.to_le_bytes();
+        let out = self.slot(range.ok_or(Fault::Bytecode(BytecodeError::Layout))?)?;
+        *out.first_chunk_mut()
+            .ok_or(Fault::Bytecode(BytecodeError::Layout))? = unit.to_le_bytes();
         self.units = self.units.checked_add(1).ok_or(Fault::Overflow)?;
         Ok(())
     }
@@ -424,7 +448,7 @@ impl<H: CodeHost> Builder<H> {
         let slot = self
             .image
             .text(Text { start, len: units })
-            .ok_or(Fault::InvalidState)?;
+            .ok_or(Fault::Bytecode(BytecodeError::Layout))?;
         budget.charge(
             host,
             Resource::CompileWork,
@@ -438,7 +462,7 @@ impl<H: CodeHost> Builder<H> {
         let len = u32::try_from(write(bytes, budget)?).map_err(|_| Fault::Overflow)?;
         budget.check(host)?;
         if len > capacity {
-            return Err(Fault::InvalidState);
+            return Err(Fault::Bytecode(BytecodeError::Constant));
         }
         self.units = end;
         Ok(Limbs { start, len })
@@ -476,28 +500,13 @@ impl<H: CodeHost> Builder<H> {
         Ok(target)
     }
 
-    /// Resolve a forward branch. The final verifier checks even unpatched targets.
-    pub fn patch(&mut self, from: Target, to: Target) -> Result<(), Fault<H::Error>> {
-        if from.0 >= self.instructions {
-            return Err(Fault::InvalidState);
+    /// Exclusively borrow both the builder and a distinct identity for this
+    /// session. A live patch prevents reusing its identity for another writer.
+    pub const fn writer<'a>(&'a mut self, owner: &'a mut PatchOwner) -> Writer<'a, H> {
+        Writer {
+            builder: self,
+            owner,
         }
-        let slot = self.image.instruction(from).ok_or(Fault::InvalidState)?;
-        let bytes = self.slot(slot)?;
-        let mut instruction = Instruction::decode(bytes).ok_or(Fault::InvalidState)?;
-        let (Instruction::Jump { target }
-        | Instruction::Branch { target, .. }
-        | Instruction::Yield {
-            returned: target, ..
-        }
-        | Instruction::YieldResult {
-            returned: target, ..
-        }
-        | Instruction::Handler { target, .. }) = &mut instruction
-        else {
-            return Err(Fault::InvalidState);
-        };
-        *target = to;
-        instruction.encode(bytes).ok_or(Fault::InvalidState)
     }
 
     /// Verify the entire final image, including unreachable instructions.
@@ -513,16 +522,117 @@ impl<H: CodeHost> Builder<H> {
             || self.module_entries != self.image.sections.module_entries
             || self.constants != layout.constants
             || self.instructions != layout.instructions
+            || self.pending != 0
         {
-            return Err(Fault::InvalidState);
+            return Err(Fault::Bytecode(BytecodeError::Incomplete));
         }
         let mut image = self.image;
-        verify_image(host, budget, &mut image, self.buffer.as_ref(), self.options).await?;
+        let highest_handler_end =
+            verify_image(host, budget, &mut image, self.buffer.as_ref(), self.options).await?;
         Ok(Program {
             image,
             buffer: self.buffer,
             options: self.options,
+            highest_handler_end,
         })
+    }
+}
+
+impl<H: CodeHost> PendingWrites for Builder<H> {
+    type Error = Fault<H::Error>;
+
+    fn reserve(&mut self, forward: Forward) -> Result<NonZeroU32, Self::Error> {
+        let pending = self.pending.checked_add(1).ok_or(Fault::Overflow)?;
+        self.emit(forward.to(Target(u32::MAX)))?;
+        self.pending = pending;
+        NonZeroU32::new(self.instructions).ok_or(Fault::Overflow)
+    }
+
+    fn resolve(&mut self, site: Site, forward: Forward, to: Target) -> Result<(), Self::Error> {
+        if to.0 >= self.image.layout.instructions {
+            return Err(Fault::Bytecode(BytecodeError::ControlFlow));
+        }
+        let stale = || Fault::Bytecode(BytecodeError::StalePatch);
+        let pending = self.pending.checked_sub(1).ok_or_else(stale)?;
+        if site.target().0 >= self.instructions {
+            return Err(stale());
+        }
+        let range = self.image.instruction(site.target()).ok_or_else(stale)?;
+        let bytes = self.slot(range)?;
+        // Compare and overwrite within one checked mutable view. This also
+        // detects changed opcodes, operands and padding without decoding.
+        let mut expected = [0; records::INSTRUCTION_BYTES];
+        forward
+            .to(Target(u32::MAX))
+            .encode(&mut expected)
+            .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
+        if bytes != expected {
+            return Err(stale());
+        }
+        forward
+            .to(to)
+            .encode(bytes)
+            .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
+        self.pending = pending;
+        Ok(())
+    }
+}
+
+/// A session identity. The byte ensures distinct live owners have distinct
+/// addresses. Its address is never stored in program data.
+#[derive(Default)]
+pub struct PatchOwner {
+    _identity: u8,
+}
+
+pub struct Writer<'a, H: CodeHost> {
+    builder: &'a mut Builder<H>,
+    owner: &'a PatchOwner,
+}
+
+impl<'a, H: CodeHost> Writer<'a, H> {
+    pub const fn current(&self) -> Target {
+        self.builder.current()
+    }
+
+    pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::Error>> {
+        self.builder.emit(instruction)
+    }
+
+    pub fn forward(&mut self, instruction: Forward) -> Result<Patch<'a>, Fault<H::Error>> {
+        let site = Site::open(self.builder, instruction)?;
+        Ok(Patch {
+            owner: self.owner,
+            site,
+            instruction,
+        })
+    }
+
+    /// A failed write leaves the instruction pending and prevents publication.
+    pub fn patch(&mut self, patch: Patch<'_>, to: Target) -> Result<(), Fault<H::Error>> {
+        let (site, edge) = patch.take(self.owner).map_err(Fault::Bytecode)?;
+        self.builder.resolve(site, edge, to)
+    }
+}
+
+/// Only a forward instruction issues a patch. Resolving one consumes it.
+#[must_use]
+pub struct Patch<'a> {
+    owner: &'a PatchOwner,
+    site: Site,
+    instruction: Forward,
+}
+
+impl Patch<'_> {
+    pub const fn target(&self) -> Target {
+        self.site.target()
+    }
+
+    fn take(self, owner: &PatchOwner) -> Result<(Site, Forward), BytecodeError> {
+        if !core::ptr::eq(self.owner, owner) {
+            return Err(BytecodeError::ForeignPatch);
+        }
+        Ok((self.site, self.instruction))
     }
 }
 
@@ -532,14 +642,14 @@ async fn verify_image<H>(
     image: &mut Image,
     bytes: &[u8],
     options: CompileOptions,
-) -> Result<(), Fault<H::Error>>
+) -> Result<Target, Fault<H::Error>>
 where
     H: CodeHost,
 {
     let before = budget.used(Resource::VerifyWork);
     let bytes = image.view(bytes).ok_or(Fault::Capacity)?;
-    let needs = verify(image, host, budget, bytes, options)?;
-    if needs.depths {
+    let analysis = verify(image, host, budget, bytes, options)?;
+    if analysis.depths {
         let count = usize::try_from(image.layout.instructions).map_err(|_| Fault::Overflow)?;
         budget.charge(host, Resource::VerifyWork, count)?;
         let (mut slots, mut scratch) = budget
@@ -550,15 +660,15 @@ where
         scratch.check(host)?;
         result?;
     }
-    if let Some(maximum) = needs.pattern_units {
+    if let Some(maximum) = analysis.pattern_units {
         pin!(pattern_verify::check(host, budget, image, bytes, maximum)).await?;
     }
     let extra = budget
         .used(Resource::VerifyWork)
         .checked_sub(before)
-        .ok_or(Fault::InvalidState)?;
+        .ok_or(Fault::Bytecode(BytecodeError::WorkMismatch))?;
     image.work = image.work.checked_add(extra).ok_or(Fault::Overflow)?;
-    Ok(())
+    Ok(Target(analysis.highest_handler_end))
 }
 
 fn admit<H>(

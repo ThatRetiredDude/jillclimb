@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
@@ -19,15 +19,15 @@ const RANGE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Range);
 
 #[derive(Default)]
 struct Storage {
-    refuse: Cell<bool>,
-    cancel: Cell<bool>,
+    refuse: AtomicBool,
+    cancel: AtomicBool,
 }
 
 impl Host for Storage {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancel.get()
+        self.cancel.load(Relaxed)
     }
 }
 
@@ -40,7 +40,7 @@ impl HeapHost for Storage {
     }
 
     async fn string_units(&self, count: usize) -> io::Result<Self::StringUnits> {
-        if self.refuse.get() {
+        if self.refuse.load(Relaxed) {
             return Err(io::ErrorKind::OutOfMemory.into());
         }
         Local.string_units(count).await.map_err(io::Error::other)
@@ -238,19 +238,19 @@ fn refused_normalization() {
         let input = js.units(&[0xfdfa; 64]);
         let memory = js.budget.used(Resource::MemoryBytes);
         let fuel = js.budget.used(Resource::Fuel);
-        js.host.refuse.set(true);
+        js.host.refuse.store(true, Relaxed);
         let Fault::Host(error) = js.normalize(input, form).unwrap_err() else {
             panic!("host refusal")
         };
         assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
         assert_eq!(memory, js.budget.used(Resource::MemoryBytes));
         assert!(js.budget.used(Resource::Fuel) > fuel);
-        js.host.refuse.set(false);
+        js.host.refuse.store(false, Relaxed);
         let Value::String(out) = result(js.normalize(input, form).unwrap()) else {
             panic!("string")
         };
         assert_eq!(js.heap.string(out).unwrap().len(), 64 * 18);
-        js.host.cancel.set(true);
+        js.host.cancel.store(true, Relaxed);
         assert!(matches!(js.normalize(input, form), Err(Fault::Cancelled)));
     }
 }
@@ -346,13 +346,13 @@ fn refused_next() {
         let segments = js.invoke(IntlMethod::Segment, s, &[text]);
         let it = js.invoke(IntlMethod::Iterator, segments, &[]);
         let memory = js.budget.used(Resource::MemoryBytes);
-        js.host.refuse.set(true);
+        js.host.refuse.store(true, Relaxed);
         assert!(matches!(
             js.method(IntlMethod::Next, it, &[]),
             Err(Fault::Host(_))
         ));
         assert_eq!(memory, js.budget.used(Resource::MemoryBytes));
-        js.host.refuse.set(false);
+        js.host.refuse.store(false, Relaxed);
         for (index, word) in [(0.0, true), (512.0, false)] {
             let next = js.invoke(IntlMethod::Next, it, &[]);
             let value = js.get(next, "value");
@@ -409,18 +409,11 @@ fn limited_result() {
 #[test]
 fn sparse_locales() {
     let mut js = Fixture::new(&Policy::default());
-    let en = js.text("en");
-    let list = js.object(&[("length", Value::Number(4096.0)), ("4000", en)]);
-    let first = ready(locale_list::first(
-        &js.host,
-        &mut js.budget,
-        &mut js.heap,
-        list,
-    ))
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    assert_eq!(Value::String(first), en);
+    let ja = js.text("ja");
+    let list = js.object(&[("length", Value::Number(4096.0)), ("4000", ja)]);
+    let segmenter = result(js.construct(&[list]));
+    let resolved = js.invoke(IntlMethod::ResolvedOptions, segmenter, &[]);
+    assert_eq!(js.get(resolved, "locale"), ja);
     assert!(
         js.heap
             .find(&js.host, &mut js.budget, &b"3999".map(u16::from))
@@ -470,7 +463,7 @@ fn inherited_options_without_allocation() {
             .set_prototype(&js.host, &mut js.budget, id(options), Some(id(inherited)))
             .unwrap()
     );
-    js.host.refuse.set(true);
+    js.host.refuse.store(true, Relaxed);
     let memory = js.budget.used(Resource::MemoryBytes);
     let matcher = locale_list::matcher(&js.host, &mut js.budget, &js.heap, id(options));
     assert_eq!(matcher.unwrap().unwrap(), locale_list::Matcher::Lookup);
@@ -493,7 +486,7 @@ fn inherited_options_without_allocation() {
             .is_none()
     );
     assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
-    js.host.cancel.set(true);
+    js.host.cancel.store(true, Relaxed);
     assert!(matches!(
         locale_list::matcher(&js.host, &mut js.budget, &js.heap, id(options)),
         Err(Fault::Cancelled)
@@ -570,26 +563,11 @@ fn locale_lists() {
         assert_eq!(js.get(supported, "0"), first);
         assert_eq!(js.get(supported, "1"), en);
     }
-    let original = ready(locale_list::first(
-        &js.host,
-        &mut js.budget,
-        &mut js.heap,
-        list,
-    ))
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    let matched = ready(locale_list::first_english(
-        &js.host,
-        &mut js.budget,
-        &mut js.heap,
-        list,
-    ))
-    .unwrap()
-    .unwrap()
-    .unwrap();
-    assert_eq!(Value::String(original), hebrew);
-    assert_eq!(Value::String(matched), first);
+    let segmenter = result(js.construct(&[list]));
+    let resolved = js.invoke(IntlMethod::ResolvedOptions, segmenter, &[]);
+    assert_eq!(js.get(resolved, "locale"), en);
+    assert_eq!(js.get(list, "1"), old);
+    assert_eq!(js.get(list, "3"), legacy);
 }
 
 /// Locale errors win over invalid matcher options. An absent request
@@ -606,16 +584,7 @@ fn locale_filter_order() {
             .unwrap(),
         RANGE_ERROR
     );
-    assert_eq!(
-        ready(locale_list::first_english(
-            &js.host,
-            &mut js.budget,
-            &mut js.heap,
-            invalid
-        ))
-        .unwrap(),
-        Err(ErrorKind::Range)
-    );
+    assert_eq!(js.construct(&[invalid]), RANGE_ERROR);
     assert_eq!(
         js.method(method, Value::Null, &[Value::Undefined, Value::Null])
             .unwrap(),
@@ -635,12 +604,12 @@ fn locale_filter_order() {
     let second = js.invoke(method, Value::Null, &[]);
     assert_ne!(first, second);
     assert_eq!(js.get(first, "length"), Value::Number(0.0));
-    let unsupported = js.text("SH");
+    let unsupported = js.text("IW-IL");
     let empty = js.invoke(method, Value::Null, &[unsupported]);
     assert_eq!(js.get(empty, "length"), Value::Number(0.0));
     assert!(
         js.heap
-            .find(&js.host, &mut js.budget, &b"sr-Latn".map(u16::from))
+            .find(&js.host, &mut js.budget, &b"he-IL".map(u16::from))
             .unwrap()
             .is_none()
     );
@@ -655,13 +624,13 @@ fn failed_locale_publication() {
         let mut js = Fixture::new(&policy);
         let input = js.text("SH-X-abcdef01-abcdef02-abcdef03-abcdef04");
         let memory = js.budget.used(Resource::MemoryBytes);
-        js.host.refuse.set(true);
+        js.host.refuse.store(true, Relaxed);
         assert!(matches!(
             js.method(method, Value::Null, &[input]),
             Err(Fault::Host(_))
         ));
         assert_eq!(memory, js.budget.used(Resource::MemoryBytes));
-        js.host.refuse.set(false);
+        js.host.refuse.store(false, Relaxed);
         let array = js.invoke(method, Value::Null, &[input]);
         assert_eq!(
             js.get(array, "0"),
@@ -696,13 +665,13 @@ fn supported_values() {
         let mut js = Fixture::new(&policy);
         let currency = js.text("currency");
         let memory = js.budget.used(Resource::MemoryBytes);
-        js.host.refuse.set(true);
+        js.host.refuse.store(true, Relaxed);
         assert!(matches!(
             js.method(method, Value::Null, &[currency]),
             Err(Fault::Host(_))
         ));
         assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
-        js.host.refuse.set(false);
+        js.host.refuse.store(false, Relaxed);
         let codes = js.invoke(method, Value::Null, &[currency]);
         assert_eq!(js.get(codes, "length"), Value::Number(153.0));
         assert_eq!(js.get(codes, "0"), js.text("AED"));

@@ -107,28 +107,6 @@ impl Receiver {
         pin!(proxy_trap::has_named(host, budget, heap, target, name)).await
     }
 
-    /// For ordinary properties, distinguish absence from undefined.
-    pub async fn lookup<H>(
-        &mut self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        name: &[u16],
-    ) -> Result<Option<Get>, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        match pin!(self.select(host, budget, heap, name)).await? {
-            Selection::Absent | Selection::Namespace(PropertyRead::Absent) => Ok(None),
-            Selection::Own(property) | Selection::Namespace(PropertyRead::Present(property)) => {
-                Ok(Some(Get::from_descriptor(property)))
-            }
-            Selection::Namespace(PropertyRead::Uninitialized)
-            | Selection::Proxy(_)
-            | Selection::Indexed(..) => Err(Fault::Unsupported),
-        }
-    }
-
     async fn select<H>(
         &mut self,
         host: &H,

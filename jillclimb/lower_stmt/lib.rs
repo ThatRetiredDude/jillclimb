@@ -8,9 +8,9 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{BinaryOp, CodeHost, Condition, Constant, Instruction, Register, Target};
+use bytecode::{BinaryOp, CodeHost, Condition, Constant, Forward, Instruction, Register, Target};
 use lexer::identifier_chars;
-use lower_core::{Exit, Pass, Slot, Task};
+use lower_core::{Exit, Jump, Pass, Pending, Slot, Task};
 use lower_iteration::{Head, Tail};
 use lower_try::Resources;
 use policy::Fault;
@@ -23,10 +23,10 @@ pub struct Step(Action);
 #[derive(Clone, Copy, Debug)]
 enum Action {
     If(Id),
-    Else(Id, Target),
+    Else(Id, Pending),
     LabelEnd {
         name: Id,
-        exit: Target,
+        exit: Jump,
     },
     For {
         per_iteration: bool,
@@ -37,12 +37,12 @@ enum Action {
     Updated {
         test: Id,
         body: Id,
-        entry: Target,
+        entry: Jump,
         paths: Loop,
     },
     Tested {
         body: Id,
-        entry: Option<Target>,
+        entry: Option<Jump>,
         paths: Loop,
     },
     LoopEnd(Loop),
@@ -51,25 +51,25 @@ enum Action {
     Switch(Id),
     CaseTest {
         clause: Id,
-        fallthrough: Option<Target>,
+        fallthrough: Option<Jump>,
         paths: Switch,
     },
     CaseEnd {
         next: Option<Id>,
-        miss: Target,
+        miss: Pending,
         paths: Switch,
     },
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Loop {
-    exit: Target,
+    exit: Jump,
     repeat: Target,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Switch {
-    exit: Target,
+    exit: Jump,
     default: Option<Target>,
 }
 
@@ -152,10 +152,9 @@ where
         match action {
             Action::If(then) => {
                 let test = self.pass.after(self.dst)?;
-                let miss = self.pass.emit(Instruction::Branch {
+                let miss = self.pass.forward(Forward::Branch {
                     test,
                     when: Condition::Falsy,
-                    target: self.pass.current(),
                 })?;
                 if let Some(alternate) = self.pass.node(then)?.next {
                     self.push(Action::Else(alternate, miss))?;
@@ -165,9 +164,9 @@ where
                 self.pass.push(self.dst, Task::Node(then))
             }
             Action::Else(alternate, miss) => {
-                let end = self.jump()?;
+                let end = self.pass.jump()?;
                 self.pass.patch(miss, self.pass.current())?;
-                self.pass.push(self.dst, Task::Patch(end))?;
+                self.pass.push(self.dst, Task::Patch(end.into()))?;
                 self.pass.push(self.dst, Task::Node(alternate))
             }
             Action::LabelEnd { exit, .. } => self.pass.patch(exit, self.pass.current()),
@@ -219,7 +218,7 @@ where
                 self.pass.emit(Instruction::Branch {
                     test,
                     when: Condition::Falsy,
-                    target: paths.exit,
+                    target: paths.exit.target(),
                 })?;
                 if let Some(entry) = entry {
                     self.pass.patch(entry, self.pass.current())?;
@@ -264,10 +263,9 @@ where
                     left,
                     right,
                 })?;
-                let miss = self.pass.emit(Instruction::Branch {
+                let miss = self.pass.forward(Forward::Branch {
                     test: right,
                     when: Condition::Falsy,
-                    target: self.pass.current(),
                 })?;
                 let node = self.pass.node(clause)?;
                 let test = node.first_child.ok_or(Fault::InvalidState)?;
@@ -276,7 +274,7 @@ where
             }
             Action::CaseEnd { next, miss, paths } => {
                 if let Some(next) = next {
-                    let fallthrough = self.jump()?;
+                    let fallthrough = self.pass.jump()?;
                     self.pass.patch(miss, self.pass.current())?;
                     self.clause(next, Some(fallthrough), paths)
                 } else {
@@ -292,7 +290,7 @@ where
         &mut self,
         test: Id,
         body: Id,
-        entry: Option<Target>,
+        entry: Option<Jump>,
         paths: Loop,
     ) -> Result<(), Fault<H::Error>> {
         self.push(Action::Tested { body, entry, paths })?;
@@ -317,7 +315,7 @@ where
     fn clause(
         &mut self,
         clause: Id,
-        fallthrough: Option<Target>,
+        fallthrough: Option<Jump>,
         mut paths: Switch,
     ) -> Result<(), Fault<H::Error>> {
         let node = self.pass.take(clause)?;
@@ -333,7 +331,7 @@ where
             return self.pass.push(arg, Task::Node(test));
         }
         if node.kind == Kind::Default && paths.default.is_none() {
-            let miss = self.jump()?;
+            let miss = self.pass.forward(Forward::Jump)?;
             paths.default = Some(self.pass.current());
             return self.case_body(node.next, node.first_child, miss, fallthrough, paths);
         }
@@ -344,8 +342,8 @@ where
         &mut self,
         next: Option<Id>,
         first: Option<Id>,
-        miss: Target,
-        fallthrough: Option<Target>,
+        miss: Pending,
+        fallthrough: Option<Jump>,
         paths: Switch,
     ) -> Result<(), Fault<H::Error>> {
         if let Some(from) = fallthrough {
@@ -353,7 +351,7 @@ where
         }
         self.push(Action::CaseEnd { next, miss, paths })?;
         if let Some(first) = first {
-            self.pass.push(self.dst, Task::Statements(first))?;
+            self.pass.push(self.dst, Task::Statements(first, None))?;
         }
         Ok(())
     }
@@ -391,7 +389,11 @@ where
             };
             if let Some(paths) = paths {
                 if label.is_none() {
-                    let target = if continuing { paths.repeat } else { paths.exit };
+                    let target = if continuing {
+                        paths.repeat
+                    } else {
+                        paths.exit.target()
+                    };
                     return self.unwind(index, target);
                 }
                 // A valid continue label directly wraps an iteration
@@ -401,7 +403,7 @@ where
                 && label.is_none()
                 && !continuing
             {
-                return self.unwind(index, paths.exit);
+                return self.unwind(index, paths.exit.target());
             } else if let Action::LabelEnd { name, exit } = action
                 && let Some(label) = label
             {
@@ -413,7 +415,7 @@ where
                         let (index, target) = repeat.ok_or(Fault::InvalidState)?;
                         return self.unwind(index, target);
                     }
-                    return self.unwind(index, exit);
+                    return self.unwind(index, exit.target());
                 }
             }
         }
@@ -432,16 +434,10 @@ where
 
     // One forward exit jump serves any number of breaks without a
     // variable-sized list of pending instruction patches.
-    fn trampoline(&mut self) -> Result<(Target, Target), Fault<H::Error>> {
-        let entry = self.jump()?;
-        let exit = self.jump()?;
+    fn trampoline(&mut self) -> Result<(Jump, Jump), Fault<H::Error>> {
+        let entry = self.pass.jump()?;
+        let exit = self.pass.jump()?;
         Ok((entry, exit))
-    }
-
-    fn jump(&mut self) -> Result<Target, Fault<H::Error>> {
-        self.pass.emit(Instruction::Jump {
-            target: self.pass.current(),
-        })
     }
 
     fn push(&mut self, action: Action) -> Result<(), Fault<H::Error>> {

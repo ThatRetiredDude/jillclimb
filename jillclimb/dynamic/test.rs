@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::future::{Future, pending};
 use std::io;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{CallKind, CodeHost, Cursor, FunctionId, Instruction, Register, Target};
@@ -20,11 +20,11 @@ use value::Value;
 
 #[derive(Default)]
 struct Storage {
-    requests: Cell<usize>,
+    requests: AtomicUsize,
     fail_at: usize,
     mode: Mode,
-    cancelled: Cell<bool>,
-    denied: Cell<bool>,
+    cancelled: AtomicBool,
+    denied: AtomicBool,
 }
 
 impl Storage {
@@ -32,14 +32,13 @@ impl Storage {
     where
         T: Default,
     {
-        let request = self.requests.get() + 1;
-        self.requests.set(request);
+        let request = self.requests.fetch_add(1, Relaxed) + 1;
         if request == self.fail_at {
             match self.mode {
                 Mode::Refuse => return Err(io::ErrorKind::OutOfMemory.into()),
                 Mode::Short => n -= 1,
                 Mode::Long => n += 1,
-                Mode::Revoke => self.denied.set(true),
+                Mode::Revoke => self.denied.store(true, Relaxed),
                 Mode::Suspend => pending::<()>().await,
             }
         }
@@ -53,10 +52,10 @@ impl Storage {
 impl Host for Storage {
     type Error = io::Error;
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
     fn allow_string_compilation(&self) -> bool {
-        !self.denied.get()
+        !self.denied.load(Relaxed)
     }
 }
 
@@ -269,13 +268,13 @@ fn permission_and_source() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
-        host.denied.set(true);
+        host.denied.store(true, Relaxed);
         assert!(matches!(
             ready(script(&[]).compile(&host, &mut budget)),
             Err(Fault::MissingCapability(Capability::StringCompilation))
         ));
-        assert_eq!(host.requests.get(), 0);
-        host.denied.set(false);
+        assert_eq!(host.requests.load(Relaxed), 0);
+        host.denied.store(false, Relaxed);
         assert!(matches!(
             ready(script(&[0xd800]).compile(&host, &mut budget)),
             Err(Fault::Unsupported)
@@ -359,14 +358,14 @@ fn cumulative_quotas() {
             if limit == used {
                 drop(ready(source.compile(&host, &mut budget)).unwrap().unwrap());
             }
-            let requests = host.requests.get();
+            let requests = host.requests.load(Relaxed);
             assert!(
                 matches!(ready(source.compile(&host,&mut budget)),Err(Fault::Exhausted(r)) if r == resource),
                 "{resource:?} {limit}"
             );
             assert!(matches!(budget.check(&host), Err(Fault::Exhausted(r)) if r == resource));
             if resource == Resource::SourceBytes {
-                assert_eq!(host.requests.get(), requests);
+                assert_eq!(host.requests.load(Relaxed), requests);
             }
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
             assert_eq!(budget.used(Resource::HostOperations), 0);
@@ -384,8 +383,8 @@ fn all_storage_failures() {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
         drop(ready(source.compile(&host, &mut budget)).unwrap().unwrap());
-        assert!(host.requests.get() >= 6);
-        for fail_at in 1..=host.requests.get() {
+        assert!(host.requests.load(Relaxed) >= 6);
+        for fail_at in 1..=host.requests.load(Relaxed) {
             for mode in [
                 Mode::Refuse,
                 Mode::Short,
@@ -423,18 +422,18 @@ fn all_storage_failures() {
                 assert_eq!(budget.used(Resource::MemoryBytes), 41);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
                 if matches!(mode, Mode::Suspend) {
-                    host.requests.set(0);
+                    host.requests.store(0, Relaxed);
                     {
                         let mut request = pin!(source.compile(&host, &mut budget));
                         assert!(request.as_mut().poll(&mut cx).is_pending());
-                        host.cancelled.set(true);
+                        host.cancelled.store(true, Relaxed);
                         assert!(matches!(
                             request.as_mut().poll(&mut cx),
                             Poll::Ready(Err(Fault::Cancelled))
                         ));
                     }
                 } else {
-                    host.denied.set(false);
+                    host.denied.store(false, Relaxed);
                     drop(ready(source.compile(&host, &mut budget)).unwrap().unwrap());
                 }
                 assert_eq!(budget.used(Resource::MemoryBytes), 41);
@@ -470,14 +469,14 @@ fn host_script_goal() {
         drop(compiled);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(budget.used(Resource::SourceBytes), source.len());
-        let requests = host.requests.get();
-        host.denied.set(true);
+        let requests = host.requests.load(Relaxed);
+        host.denied.store(true, Relaxed);
         assert!(matches!(
             ready(script.compile(&host, &mut budget)),
             Err(Fault::MissingCapability(Capability::StringCompilation))
         ));
-        assert_eq!(host.requests.get(), requests);
-        host.denied.set(false);
+        assert_eq!(host.requests.load(Relaxed), requests);
+        host.denied.store(false, Relaxed);
         let invalid = "new.target".encode_utf16().collect::<Vec<_>>();
         assert!(matches!(
             ready(Source::Script(&invalid).compile(&host, &mut budget)),

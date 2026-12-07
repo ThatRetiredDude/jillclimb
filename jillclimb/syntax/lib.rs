@@ -24,6 +24,27 @@ pub struct Node {
     pub scratch: Option<Id>,
 }
 
+impl Node {
+    /// The head of a declaration or class expression follows its optional
+    /// prefix. The children themselves always stay in source order.
+    pub fn definition_head(self, nodes: &[Self]) -> Option<Id> {
+        let first = self.first_child?;
+        if matches!(
+            self.kind,
+            Kind::ClassDeclaration
+                | Kind::ClassExpression
+                | Kind::ExportDeclaration
+                | Kind::ExportDefault
+        ) {
+            let prefix = nodes.get(first.index())?;
+            if prefix.kind == Kind::Decorators {
+                return prefix.next;
+            }
+        }
+        Some(first)
+    }
+}
+
 /// Strict token restrictions and function declaration semantics.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Legacy {
@@ -193,6 +214,7 @@ pub enum Kind {
     SourceImportCall,
     DeferredImportCall,
     AutoAccessor,
+    Decorators,
 }
 
 impl Kind {

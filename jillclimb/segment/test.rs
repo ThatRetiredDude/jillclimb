@@ -159,7 +159,9 @@ fn restore() {
         let kind = Granularity::parse(&name).unwrap();
         let mut cursor = Segments::new(kind);
         for offset in 0..=input.len() {
-            let restored = Segments::at_boundary(kind, &input, offset, step).unwrap();
+            let restored = Segments::new(kind)
+                .at_boundary(&input, offset, step)
+                .unwrap();
             if cursor.position() == offset {
                 assert_eq!(restored, Some(cursor));
                 cursor.next_segment(&input, step).unwrap();
@@ -168,23 +170,59 @@ fn restore() {
             }
         }
         assert_eq!(
-            Segments::at_boundary(kind, &[], 0, step).unwrap(),
+            Segments::new(kind).at_boundary(&[], 0, step).unwrap(),
             Some(Segments::new(kind))
         );
         assert_eq!(
-            Segments::at_boundary(kind, &input, usize::MAX, step).unwrap(),
+            Segments::new(kind)
+                .at_boundary(&input, usize::MAX, step)
+                .unwrap(),
             None
         );
         let mut remaining = 3;
-        let error = Segments::at_boundary(kind, &input, input.len(), || {
-            if remaining == 0 {
-                return Err("stop");
-            }
-            remaining -= 1;
-            Ok(())
-        })
-        .unwrap_err();
+        let error = Segments::new(kind)
+            .at_boundary(&input, input.len(), || {
+                if remaining == 0 {
+                    return Err("stop");
+                }
+                remaining -= 1;
+                Ok(())
+            })
+            .unwrap_err();
         assert_eq!(error, "stop");
     }
     assert_eq!(Granularity::parse(&b"Word".map(u16::from)), None);
+}
+
+/// Japanese word boundaries retain WB4 lookbehind and emoji joining.
+/// A saved offset must be a boundary under the selected locale.
+#[test]
+fn japanese_boundaries() {
+    let words = [
+        "\u{16fe4}日\u{2060}々'b",
+        "\n",
+        "\u{16fe4}字",
+        "ひ\u{16fe4}ら",
+        "\n",
+        "\u{301}",
+        "ひ\u{200d}ら\u{200d}💡",
+    ];
+    let input: Vec<_> = words.concat().encode_utf16().collect();
+    let step = || Ok::<_, ()>(());
+    let ja = Segments::from_slots(&b"ja".map(u16::from), &b"word".map(u16::from)).unwrap();
+    let mut cursor = ja;
+    for word in words {
+        let start = cursor.position();
+        assert_eq!(ja.at_boundary(&input, start, step).unwrap(), Some(cursor));
+        let end = start + word.encode_utf16().count();
+        assert_eq!(
+            cursor.next_segment(&input, step).unwrap().unwrap().end(),
+            end
+        );
+        for index in start + 1..end {
+            assert!(ja.at_boundary(&input, index, step).unwrap().is_none());
+        }
+    }
+    assert_eq!(cursor.position(), input.len());
+    assert_eq!(cursor.next_segment(&input, step).unwrap(), None);
 }

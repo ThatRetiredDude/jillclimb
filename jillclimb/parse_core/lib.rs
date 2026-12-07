@@ -305,6 +305,8 @@ pub enum Form {
     Declaration,
     Expression,
     Default,
+    /// A class prefix at the top level of a module may precede export.
+    ModuleClass,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

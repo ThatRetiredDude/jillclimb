@@ -16,12 +16,17 @@ pub trait FrameHost<C>: Host
 where
     C: Copy,
 {
-    type Frames: AsRef<[Frame<C>]> + AsMut<[Frame<C>]>;
-    type Registers: AsRef<[Value]> + AsMut<[Value]>;
+    type Frames: AsRef<[Frame<C>]> + AsMut<[Frame<C>]> + Send;
+    type Registers: AsRef<[Value]> + AsMut<[Value]> + Send;
 
-    fn frames(&self, slots: usize) -> impl Future<Output = Result<Self::Frames, Self::Error>>;
-    fn registers(&self, slots: usize)
-    -> impl Future<Output = Result<Self::Registers, Self::Error>>;
+    fn frames(
+        &self,
+        slots: usize,
+    ) -> impl Future<Output = Result<Self::Frames, Self::Error>> + Send;
+    fn registers(
+        &self,
+        slots: usize,
+    ) -> impl Future<Output = Result<Self::Registers, Self::Error>> + Send;
 }
 
 /// Stack of one evaluation. The active frame is inline. Deeper calls use
@@ -93,6 +98,61 @@ where
                 budget.release(Resource::MemoryBytes, refund)
             },
         )
+    }
+
+    /// Transfer the current frame's charge and storage to a tail call.
+    /// Keep every suspended caller intact, including any borrowed arguments.
+    pub async fn replace(
+        &mut self,
+        host: &H,
+        context: C,
+        registers: usize,
+        args: Arguments<'_>,
+    ) -> Result<(), Fault<H::Error>> {
+        self.budget.check(host)?;
+        let (_, parent) = self.parent()?;
+        let (first, last, _) = self.active.window(Window::New(args))?;
+        let count = last.checked_sub(first).ok_or(Fault::InvalidState)?;
+        let next = parent.child(context, registers, Window::Resumed(count))?;
+        let work = count.checked_add(registers).ok_or(Fault::Overflow)?;
+        self.budget.charge(host, Resource::Fuel, work)?;
+        let capacity =
+            self.budget
+                .growth::<Value, _>(self.values.capacity, next.end, usize::MAX)?;
+        let live = self.active.end;
+        let (mut values, mut charge) =
+            pin!(
+                self.values
+                    .prepare(host, self.budget, live, capacity, |n| host.registers(n))
+            )
+            .await?;
+        let slots = values.as_mut().unwrap_or(&mut self.values).slots_mut()?;
+        let output = slots
+            .get_mut(next.args_start..next.end)
+            .ok_or(Fault::Capacity)?;
+        let (inputs, locals) = output.split_at_mut_checked(count).ok_or(Fault::Capacity)?;
+        charge.check(host)?;
+        if let Arguments::Values(source) = args {
+            // The window length above came from this exact slice.
+            inputs.copy_from_slice(source);
+            locals.fill(Value::Undefined);
+        } else {
+            // The old registers and new argument window can overlap.
+            // Both have the checked length `count` in the same view.
+            slots.get(first..last).ok_or(Fault::Capacity)?;
+            slots.copy_within(first..last, next.args_start);
+            slots
+                .get_mut(next.start..next.end)
+                .ok_or(Fault::Capacity)?
+                .fill(Value::Undefined);
+        }
+        if let Some(values) = values {
+            charge.release(Resource::MemoryBytes, self.values.bytes)?;
+            self.values = values;
+        }
+        charge.keep();
+        self.active = next;
+        self.budget.check(host)
     }
 
     /// Transfer one already charged frame from the realm's suspension table.
@@ -208,7 +268,7 @@ where
         frame.keep();
         self.active = next;
         self.depth = depth;
-        Ok(())
+        self.budget.check(host)
     }
 
     /// Prepare a native operation's work window once its size is known.
@@ -267,7 +327,7 @@ where
         }
         charge.keep();
         self.active.end = end;
-        Ok(())
+        self.budget.check(host)
     }
 
     fn initialize(
@@ -393,25 +453,7 @@ pub struct Frame<C> {
 
 impl<C> Frame<C> {
     fn child<E>(&self, context: C, registers: usize, window: Window<'_>) -> Result<Self, Fault<E>> {
-        let (args_start, args_end, start) = match window {
-            Window::New(Arguments::Values(values)) => self.inline(values.len())?,
-            Window::Resumed(count) => self.inline(count)?,
-            Window::New(Arguments::Registers { first, count }) => {
-                let begin = self.start.checked_add(first).ok_or(Fault::Overflow)?;
-                let end = begin.checked_add(count).ok_or(Fault::Overflow)?;
-                if self.context.is_none() || end > self.end {
-                    return Err(Fault::InvalidState);
-                }
-                (begin, end, self.end)
-            }
-            Window::New(Arguments::Forward { skip }) => {
-                if self.context.is_none() {
-                    return Err(Fault::InvalidState);
-                }
-                let start = self.args_start.saturating_add(skip).min(self.args_end);
-                (start, self.args_end, self.end)
-            }
-        };
+        let (args_start, args_end, start) = self.window(window)?;
         let end = start.checked_add(registers).ok_or(Fault::Overflow)?;
         Ok(Self {
             context: Some(context),
@@ -421,6 +463,29 @@ impl<C> Frame<C> {
             end,
         })
     }
+
+    fn window<E>(&self, window: Window<'_>) -> Result<(usize, usize, usize), Fault<E>> {
+        match window {
+            Window::New(Arguments::Values(values)) => self.inline(values.len()),
+            Window::Resumed(count) => self.inline(count),
+            Window::New(Arguments::Registers { first, count }) => {
+                let begin = self.start.checked_add(first).ok_or(Fault::Overflow)?;
+                let end = begin.checked_add(count).ok_or(Fault::Overflow)?;
+                if self.context.is_none() || end > self.end {
+                    return Err(Fault::InvalidState);
+                }
+                Ok((begin, end, self.end))
+            }
+            Window::New(Arguments::Forward { skip }) => {
+                if self.context.is_none() {
+                    return Err(Fault::InvalidState);
+                }
+                let start = self.args_start.saturating_add(skip).min(self.args_end);
+                Ok((start, self.args_end, self.end))
+            }
+        }
+    }
+
     fn inline<E>(&self, count: usize) -> Result<(usize, usize, usize), Fault<E>> {
         let end = self.end.checked_add(count).ok_or(Fault::Overflow)?;
         Ok((self.end, end, end))
@@ -475,13 +540,13 @@ impl<B> Storage<B> {
         budget: &'a mut Budget,
         live: usize,
         capacity: usize,
-        request: impl FnOnce(usize) -> F,
+        request: impl FnOnce(usize) -> F + Send,
     ) -> Result<(Option<Self>, Reservation<'a>), Fault<H::Error>>
     where
         H: Host,
         T: Copy,
         B: AsRef<[T]> + AsMut<[T]>,
-        F: Future<Output = Result<B, H::Error>>,
+        F: Future<Output = Result<B, H::Error>> + Send,
     {
         if capacity == self.capacity {
             return Ok((None, budget.reserve(host, Resource::MemoryBytes, 0)?));

@@ -75,14 +75,18 @@ fn custom_new_target() {
     );
 }
 
-/// Both suppressed values retain aliases and the third argument becomes
-/// the optional message regardless of an unrelated fourth argument.
+/// Both suppressed values retain aliases. The third argument supplies
+/// the message and the fourth is ignored without probing for a cause.
 #[test]
 fn suppressed_values() {
     check(
         r#"
         const current = {};
-        const e = SuppressedError(current, current, true, { cause: null });
+        const unused = new Proxy({ cause: null }, {
+            has() { throw 1; },
+            get() { throw 2; }
+        });
+        const e = SuppressedError(current, current, true, unused);
         e.error === current && e.suppressed === current &&
           e.toString() === "SuppressedError: true" &&
           Error.isError(e) && !Object.hasOwn(e, "cause")

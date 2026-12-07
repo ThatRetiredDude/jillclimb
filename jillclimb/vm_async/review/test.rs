@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::{Cell, RefCell};
 use std::future::pending;
 use std::io::{self, Write};
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
@@ -38,11 +38,11 @@ const SCRIPT: &str = r#"
 "#;
 
 struct Probe {
-    seen: RefCell<Vec<&'static str>>,
+    seen: Mutex<Vec<&'static str>>,
     mode: Mode,
     position: usize,
-    live: Rc<Cell<usize>>,
-    cancel: Cell<bool>,
+    live: Arc<AtomicUsize>,
+    cancel: AtomicBool,
 }
 
 impl Probe {
@@ -50,17 +50,21 @@ impl Probe {
         Self {
             mode,
             position,
-            seen: RefCell::new(Vec::new()),
-            live: Rc::new(Cell::new(0)),
-            cancel: Cell::new(false),
+            seen: Mutex::new(Vec::new()),
+            live: Arc::new(AtomicUsize::new(0)),
+            cancel: AtomicBool::new(false),
         }
     }
     async fn storage<T>(&self, kind: &'static str, mut count: usize) -> io::Result<Storage<T>>
     where
         T: Default,
     {
-        let position = self.seen.borrow().len();
-        self.seen.borrow_mut().push(kind);
+        let position = {
+            let mut seen = self.seen.lock().unwrap();
+            let position = seen.len();
+            seen.push(kind);
+            position
+        };
         if position == self.position {
             match self.mode {
                 Mode::Normal => {}
@@ -71,10 +75,10 @@ impl Probe {
             }
         }
         let data = host::storage(count).map_err(io::Error::other)?;
-        self.live.set(self.live.get() + 1);
+        self.live.fetch_add(1, Relaxed);
         Ok(Storage {
             data,
-            live: Rc::clone(&self.live),
+            live: Arc::clone(&self.live),
         })
     }
 }
@@ -82,7 +86,7 @@ impl Probe {
 impl Host for Probe {
     type Error = io::Error;
     fn cancelled(&self) -> bool {
-        self.cancel.get()
+        self.cancel.load(Relaxed)
     }
 }
 impl jillclimb::ExtensionHost for Probe {}
@@ -100,7 +104,7 @@ enum Mode {
 
 struct Storage<T> {
     data: Vec<T>,
-    live: Rc<Cell<usize>>,
+    live: Arc<AtomicUsize>,
 }
 impl<T> AsRef<[T]> for Storage<T> {
     fn as_ref(&self) -> &[T] {
@@ -114,7 +118,7 @@ impl<T> AsMut<[T]> for Storage<T> {
 }
 impl<T> Drop for Storage<T> {
     fn drop(&mut self) {
-        self.live.set(self.live.get() - 1);
+        self.live.fetch_sub(1, Relaxed);
     }
 }
 
@@ -155,7 +159,7 @@ fn replay(template: &Pristine<Probe>, source: &Program<Vec<u8>>, policy: &Policy
                     Err(ExecutionError::Busy)
                 ));
                 if matches!(probe.mode, Mode::Cancel) {
-                    probe.cancel.set(true);
+                    probe.cancel.store(true, Relaxed);
                     assert!(matches!(
                         request.as_mut().poll(&mut cx),
                         Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
@@ -166,18 +170,18 @@ fn replay(template: &Pristine<Probe>, source: &Program<Vec<u8>>, policy: &Policy
     }
     if matches!(probe.mode, Mode::Normal) {
         let query = run(compile(&Local, "trace", CompileOptions::default(), policy)).unwrap();
-        let size = probe.seen.borrow().len();
+        let size = probe.seen.lock().unwrap().len();
         assert_eq!(run(realm.execute(&query)).unwrap(), Value::Number(46.0));
-        probe.seen.borrow_mut().truncate(size);
-    } else if probe.seen.borrow()[probe.position] == "suspensions" {
-        probe.cancel.set(false);
+        probe.seen.lock().unwrap().truncate(size);
+    } else if probe.seen.lock().unwrap()[probe.position] == "suspensions" {
+        probe.cancel.store(false, Relaxed);
         assert!(matches!(
             run(realm.run_next_job()),
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
     }
     drop(realm);
-    assert_eq!(probe.live.get(), 0);
+    assert_eq!(probe.live.load(Relaxed), 0);
 }
 
 /// Every storage request made while two guest calls park and resume is
@@ -196,7 +200,7 @@ fn await_storage_failures() {
     for policy in [Policy::default(), Policy::permissive()] {
         let reference = Probe::new(Mode::Normal, usize::MAX);
         replay(&template, &source, &policy, &reference);
-        let seen = reference.seen.into_inner();
+        let seen = reference.seen.into_inner().unwrap();
         assert!(seen.contains(&"suspensions"));
         assert!(seen.contains(&"job_buffer"));
         writeln!(std::io::stdout(), "{} requests {seen:?}", seen.len()).unwrap();
@@ -210,7 +214,7 @@ fn await_storage_failures() {
             ] {
                 let probe = Probe::new(mode, position);
                 replay(&template, &source, &policy, &probe);
-                assert_eq!(probe.seen.into_inner(), seen[..=position]);
+                assert_eq!(probe.seen.into_inner().unwrap(), seen[..=position]);
             }
         }
     }

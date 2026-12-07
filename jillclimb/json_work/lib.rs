@@ -12,6 +12,7 @@ use core::pin::pin;
 use bigint::BigInt;
 use bigint_store::View;
 use heap::{Heap, HeapHost, ObjectKind};
+use heap_storage::Storage;
 use json::{Record, Slot};
 use json_output::{Part, Walk};
 use policy::{Budget, Fault, Resource};
@@ -21,12 +22,12 @@ pub use json_output::{Children, Key};
 
 /// Storage for JSON parse and serialization records, live only for the duration of the call.
 pub trait JsonHost: HeapHost {
-    type JsonBuffer: AsRef<[JsonRecord]> + AsMut<[JsonRecord]>;
+    type JsonBuffer: AsRef<[JsonRecord]> + AsMut<[JsonRecord]> + Send + Sync;
 
     fn json_buffer(
         &self,
         count: usize,
-    ) -> impl Future<Output = Result<Self::JsonBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::JsonBuffer, Self::Error>> + Send;
 }
 
 /// Host and optional read-only integer table for the current step. A
@@ -98,8 +99,7 @@ impl<'a, H: JsonHost> WorkScope<'a, H> {
         Self {
             budget,
             work: Work {
-                buffer: None,
-                capacity: 0,
+                buffer: Storage::empty(),
                 used: 0,
                 callbacks: true,
             },
@@ -128,8 +128,7 @@ impl<H: JsonHost> Drop for WorkScope<'_, H> {
 /// JSON calls share a flat buffer. Each suspended call retains a disjoint
 /// prefix. Nested invocations start at the end of the active prefix.
 pub struct Work<H: JsonHost> {
-    buffer: Option<H::JsonBuffer>,
-    capacity: usize,
+    buffer: Storage<H::JsonBuffer>,
     used: usize,
     callbacks: bool,
 }
@@ -159,13 +158,11 @@ impl<H: JsonHost> Work<H> {
     }
 
     pub fn records(&self, range: Range<usize>) -> Result<&[JsonRecord], Fault<H::Error>> {
-        let records: &[JsonRecord] = self.buffer.as_ref().map_or(&[], AsRef::as_ref);
-        if records.len() != self.capacity || self.used > self.capacity {
-            return Err(Fault::Capacity);
-        }
-        if range.end > self.used {
-            return Err(Fault::InvalidState);
-        }
+        let records = self
+            .buffer
+            .read()?
+            .get(..self.used)
+            .ok_or(Fault::Capacity)?;
         records.get(range).ok_or(Fault::InvalidState)
     }
 
@@ -175,15 +172,24 @@ impl<H: JsonHost> Work<H> {
         budget: &mut Budget,
         range: Range<usize>,
     ) -> Result<&mut [JsonRecord], Fault<H::Error>> {
-        let records = self.buffer.as_mut().ok_or(Fault::Capacity)?.as_mut();
-        budget.check(host)?;
-        if records.len() != self.capacity || self.used > self.capacity {
+        let records = Self::write(host, budget, &mut self.buffer)?
+            .get_mut(..self.used)
+            .ok_or(Fault::Capacity)?;
+        records.get_mut(range).ok_or(Fault::InvalidState)
+    }
+
+    fn write<'a>(
+        host: &H,
+        budget: &mut Budget,
+        buffer: &'a mut Storage<H::JsonBuffer>,
+    ) -> Result<&'a mut [JsonRecord], Fault<H::Error>> {
+        if buffer.capacity() == 0 {
             return Err(Fault::Capacity);
         }
-        if range.end > self.used {
-            return Err(Fault::InvalidState);
-        }
-        records.get_mut(range).ok_or(Fault::InvalidState)
+        // Cancellation during AsMut takes precedence over a changed extent.
+        let records = buffer.write();
+        budget.check(host)?;
+        records
     }
 
     pub fn read(&self, position: usize) -> Result<Entry, Fault<H::Error>> {
@@ -217,20 +223,17 @@ impl<H: JsonHost> Work<H> {
         budget.charge(host, Resource::Fuel, 1)?;
         let base = self.used;
         let end = base.checked_add(count).ok_or(Fault::Overflow)?;
-        if end > self.capacity {
-            let capacity = budget.growth::<JsonRecord, _>(self.capacity, end, usize::MAX)?;
-            let old_bytes = self
-                .capacity
+        let previous = self.buffer.capacity();
+        if end > previous {
+            let capacity = budget.growth::<JsonRecord, _>(previous, end, usize::MAX)?;
+            let old_bytes = previous
                 .checked_mul(size_of::<JsonRecord>())
                 .ok_or(Fault::Overflow)?;
-            let (mut buffer, mut memory) =
+            let (buffer, mut memory) =
                 pin!(budget.storage(host, capacity, || host.json_buffer(capacity))).await?;
+            let mut buffer = Storage::accepted(buffer, capacity);
             let old = self.records(0..base)?;
-            let view = buffer.as_mut();
-            memory.check(host)?;
-            if view.len() != capacity {
-                return Err(Fault::Capacity);
-            }
+            let view = Self::write(host, &mut memory, &mut buffer)?;
             let prefix = view.get_mut(..old.len()).ok_or(Fault::Capacity)?;
             for (dst, src) in prefix.iter_mut().zip(old) {
                 memory.charge(host, Resource::Fuel, 1)?;
@@ -239,8 +242,7 @@ impl<H: JsonHost> Work<H> {
             memory.check(host)?;
             memory.release(Resource::MemoryBytes, old_bytes)?;
             memory.keep();
-            self.buffer = Some(buffer);
-            self.capacity = capacity;
+            self.buffer = buffer;
         }
         budget.check(host)?;
         self.used = end;
@@ -334,11 +336,11 @@ impl<H: JsonHost> Work<H> {
         self.used = end;
         if end == 0 {
             let bytes = self
-                .capacity
+                .buffer
+                .capacity()
                 .checked_mul(size_of::<JsonRecord>())
                 .ok_or(Fault::Overflow)?;
-            self.buffer = None;
-            self.capacity = 0;
+            self.buffer = Storage::empty();
             budget.release(Resource::MemoryBytes, bytes)?;
         }
         Ok(())

@@ -1,17 +1,18 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::{Future, pending};
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use environment::{
-    Assignment, BindingKind, EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments,
+    Assignment, BindingId, BindingKind, EnvironmentHost, EnvironmentId, EnvironmentSlot,
+    Environments,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -23,17 +24,17 @@ const Y: StringId = StringId::new(1);
 
 #[derive(Default)]
 struct TestHost {
-    cancelled: Cell<bool>,
-    response: Cell<Response>,
-    views: Rc<Cell<Option<usize>>>,
-    exposed: Rc<Cell<Option<usize>>>,
+    cancelled: AtomicBool,
+    response: Mutex<Response>,
+    views: Arc<Mutex<Option<usize>>>,
+    exposed: Arc<Mutex<Option<usize>>>,
 }
 
 impl Host for TestHost {
     type Error = fmt::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get() || self.views.get() == Some(0)
+        self.cancelled.load(Relaxed) || *self.views.lock().unwrap() == Some(0)
     }
 }
 
@@ -44,7 +45,8 @@ impl EnvironmentHost for TestHost {
         &self,
         slots: usize,
     ) -> Result<Self::EnvironmentBuffer, Self::Error> {
-        let count = match self.response.get() {
+        let response = *self.response.lock().unwrap();
+        let count = match response {
             Response::Ready => slots,
             Response::Short => slots - 1,
             Response::Long => slots + 1,
@@ -58,31 +60,31 @@ impl EnvironmentHost for TestHost {
         buffer.resize(count + 1, EnvironmentSlot::default());
         Ok(Buffer {
             data: buffer,
-            views: Rc::clone(&self.views),
-            exposed: Rc::clone(&self.exposed),
+            views: Arc::clone(&self.views),
+            exposed: Arc::clone(&self.exposed),
         })
     }
 }
 
 struct Buffer {
     data: Vec<EnvironmentSlot>,
-    views: Rc<Cell<Option<usize>>>,
-    exposed: Rc<Cell<Option<usize>>>,
+    views: Arc<Mutex<Option<usize>>>,
+    exposed: Arc<Mutex<Option<usize>>>,
 }
 
 impl AsRef<[EnvironmentSlot]> for Buffer {
     fn as_ref(&self) -> &[EnvironmentSlot] {
-        let len = self.exposed.get().unwrap_or(self.data.len() - 1);
+        let len = self.exposed.lock().unwrap().unwrap_or(self.data.len() - 1);
         &self.data[..len]
     }
 }
 
 impl AsMut<[EnvironmentSlot]> for Buffer {
     fn as_mut(&mut self) -> &mut [EnvironmentSlot] {
-        if let Some(n) = self.views.get() {
-            self.views.set(Some(n.saturating_sub(1)));
+        if let Some(n) = self.views.lock().unwrap().as_mut() {
+            *n = n.saturating_sub(1);
         }
-        let len = self.exposed.get().unwrap_or(self.data.len() - 1);
+        let len = self.exposed.lock().unwrap().unwrap_or(self.data.len() - 1);
         &mut self.data[..len]
     }
 }
@@ -239,7 +241,7 @@ fn restore_rejects_malformed_and_releases_partial_storage() {
             let mut data = tape.clone();
             let (mut input, mut staged) =
                 Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
-            host.response.set(response);
+            *host.response.lock().unwrap() = response;
             {
                 let mut task = pin!(Environments::read_snapshot(
                     &host,
@@ -262,18 +264,18 @@ fn restore_rejects_malformed_and_releases_partial_storage() {
                     Response::Pending => {
                         assert!(result.is_pending());
                         if cancel {
-                            host.cancelled.set(true);
+                            host.cancelled.store(true, Relaxed);
                             assert!(matches!(
                                 task.poll(&mut cx),
                                 Poll::Ready(Err(SnapshotError::Fault(Fault::Cancelled)))
                             ));
-                            host.cancelled.set(false);
+                            host.cancelled.store(false, Relaxed);
                         }
                     }
                     Response::Ready => unreachable!(),
                 }
             }
-            host.response.set(Response::Ready);
+            *host.response.lock().unwrap() = Response::Ready;
             assert_eq!(staged.used(Resource::MemoryBytes), 0);
             assert_eq!(staged.used(Resource::HostOperations), 0);
         }
@@ -547,7 +549,7 @@ fn growth_is_atomic() {
             (Response::Long, Fault::Capacity),
             (Response::Refused, Fault::Host(fmt::Error)),
         ] {
-            host.response.set(response);
+            *host.response.lock().unwrap() = response;
             assert_eq!(done(env.reserve(&host, &mut budget, 1)), Err(failure));
             assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(
@@ -556,7 +558,7 @@ fn growth_is_atomic() {
             );
             assert_eq!(env.get(binding), Ok(Some(Value::Null)));
         }
-        host.response.set(Response::Pending);
+        *host.response.lock().unwrap() = Response::Pending;
         {
             let future = pin!(env.reserve(&host, &mut budget, 1));
             assert!(
@@ -570,7 +572,7 @@ fn growth_is_atomic() {
             budget.used(Resource::MemoryBytes),
             size_of::<EnvironmentSlot>()
         );
-        host.response.set(Response::Ready);
+        *host.response.lock().unwrap() = Response::Ready;
         done(env.reserve(&host, &mut budget, 1)).unwrap();
         assert_eq!(
             budget.used(Resource::MemoryBytes),
@@ -588,12 +590,12 @@ fn cancel_pending_growth() {
         let host = TestHost::default();
         let mut budget = Budget::new(&policy);
         let mut env = Environments::new();
-        host.response.set(Response::Pending);
+        *host.response.lock().unwrap() = Response::Pending;
         let mut cx = Context::from_waker(Waker::noop());
         {
             let mut future = pin!(env.reserve(&host, &mut budget, 1));
             assert!(future.as_mut().poll(&mut cx).is_pending());
-            host.cancelled.set(true);
+            host.cancelled.store(true, Relaxed);
             assert_eq!(
                 future.as_mut().poll(&mut cx),
                 Poll::Ready(Err(Fault::Cancelled))
@@ -601,7 +603,7 @@ fn cancel_pending_growth() {
         }
         assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        host.cancelled.set(false);
+        host.cancelled.store(false, Relaxed);
         assert_eq!(
             done(env.reserve(&host, &mut budget, 1)),
             Err(Fault::Cancelled)
@@ -631,6 +633,111 @@ fn growth_counts_peak_bytes() {
             assert_eq!(budget.used(Resource::MemoryBytes), 2 * width);
         }
         assert_eq!(env.outer(child), Ok(Some(GLOBAL)));
+    }
+}
+
+fn private_scope(
+    host: &TestHost,
+    budget: &mut Budget,
+) -> (Environments<TestHost>, EnvironmentId, BindingId) {
+    let mut env = Environments::new();
+    done(env.reserve(host, budget, 4)).unwrap();
+    let base = env.nest_checked(host, budget, GLOBAL).unwrap();
+    env.enter_private_call(host, budget, base, None, 5).unwrap();
+    let cell = env
+        .create(host, budget, base, X, BindingKind::Mutable)
+        .unwrap();
+    env.initialize(host, budget, cell, Value::Null).unwrap();
+    (env, base, cell)
+}
+
+/// An older scope's reference into the proposed suffix keeps every
+/// record live. A later heap allocation or a younger parent does too.
+#[test]
+fn retain_exposed_records() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let (mut env, base, cell) = private_scope(&host, &mut budget);
+    let alias = env
+        .create(&host, &mut budget, GLOBAL, Y, BindingKind::Import(cell))
+        .unwrap();
+    let next = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    assert_eq!(
+        env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+        Ok(next)
+    );
+    assert_eq!(env.get(alias), Ok(Some(Value::Null)));
+    for capture in [false, true] {
+        let mut budget = Budget::new(&Policy::default());
+        let (mut env, base, cell) = private_scope(&host, &mut budget);
+        let outer = if capture { GLOBAL } else { base };
+        let next = env.nest_checked(&host, &mut budget, outer).unwrap();
+        let count = if capture { 6 } else { 5 };
+        assert_eq!(
+            env.enter_private_call(&host, &mut budget, next, Some(base), count),
+            Ok(next)
+        );
+        assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+    }
+}
+
+/// Revoked views and cancellation cannot partially retire a scope or
+/// refund memory for a buffer that the realm still owns.
+#[test]
+fn interrupted_retirement() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let (mut env, base, cell) = private_scope(&host, &mut budget);
+        let next = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let reserved = budget.used(Resource::MemoryBytes);
+        let capacity = reserved / size_of::<EnvironmentSlot>();
+        for wrong in [capacity - 1, capacity + 1] {
+            *host.exposed.lock().unwrap() = Some(wrong);
+            assert_eq!(
+                env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+                Err(Fault::Capacity)
+            );
+            *host.exposed.lock().unwrap() = None;
+            assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+            assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
+        }
+        *host.views.lock().unwrap() = Some(1);
+        assert_eq!(
+            env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+            Err(Fault::Cancelled)
+        );
+        assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+        assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
+        assert_eq!(budget.used(Resource::MemoryBytes), reserved);
+    }
+}
+
+/// Each examined record costs fuel. Only a complete check can commit
+/// the incoming scope to the retiring base.
+#[test]
+fn retirement_fuel() {
+    for fuel in [0, 1, 2] {
+        let host = TestHost::default();
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(16));
+        let mut budget = Budget::new(&policy);
+        let (mut env, base, cell) = private_scope(&host, &mut budget);
+        let next = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let reserved = budget.used(Resource::MemoryBytes);
+        let charge = 16 - budget.used(Resource::Fuel) - fuel;
+        budget.charge(&host, Resource::Fuel, charge).unwrap();
+        let result = env.enter_private_call(&host, &mut budget, next, Some(base), 5);
+        if fuel == 2 {
+            assert_eq!(result, Ok(base));
+            assert_eq!(env.get(cell), Err(Fault::InvalidState));
+            assert_eq!(env.outer(next), Err(Fault::InvalidState));
+        } else {
+            assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+            assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+            assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
+        }
+        assert_eq!(budget.used(Resource::MemoryBytes), reserved);
     }
 }
 
@@ -767,13 +874,13 @@ fn derived_receiver() {
                 Err(Fault::InvalidState)
             );
         }
-        host.views.set(Some(1));
+        *host.views.lock().unwrap() = Some(1);
         let mut cancelled = Budget::new(&policy);
         assert_eq!(
             env.bind_receiver(&host, &mut cancelled, arrow, callee, object),
             Err(Fault::Cancelled)
         );
-        host.views.set(None);
+        *host.views.lock().unwrap() = None;
         assert_eq!(cancelled.check(&host), Err(Fault::Cancelled));
         assert_eq!(env.this(&host, &mut budget, arrow), Ok(Some(before)));
         assert_eq!(
@@ -873,7 +980,7 @@ fn accepted_extent() {
         for size in [capacity - 1, capacity + 1] {
             let mut group = env.declarations(scope).unwrap();
             group.private(&host, &mut budget, Y).unwrap().unwrap();
-            host.exposed.set(Some(size));
+            *host.exposed.lock().unwrap() = Some(size);
             assert_eq!(group.commit(&host, &mut budget), Err(Fault::Capacity));
             assert_eq!(env.get(key), Err(Fault::Capacity));
             assert_eq!(
@@ -881,7 +988,7 @@ fn accepted_extent() {
                 Err(Fault::Capacity)
             );
             assert_eq!(env.nest_module(&host, &mut budget), Err(Fault::Capacity));
-            host.exposed.set(None);
+            *host.exposed.lock().unwrap() = None;
             assert_eq!(env.get(key), Ok(Some(Value::Null)));
             assert_eq!(env.resolve_private(&host, &mut budget, scope, Y), Ok(None));
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
@@ -1154,7 +1261,7 @@ fn interrupted_parameter_mapping() {
         let result = env.map_arguments(&host, &mut budget, base, |meter, name| {
             if name == Y {
                 if cancel {
-                    host.cancelled.set(true);
+                    host.cancelled.store(true, Relaxed);
                 } else {
                     meter.charge(&host, Resource::Fuel, 10_000_000)?;
                 }
@@ -1191,7 +1298,7 @@ fn cancellation_at_publication() {
                 .create(&host, &mut budget, block, X, BindingKind::Mutable)
                 .unwrap();
             if step == 0 {
-                host.views.set(Some(1));
+                *host.views.lock().unwrap() = Some(1);
                 assert_eq!(
                     env.initialize(&host, &mut budget, id, Value::Null),
                     Err(Fault::Cancelled)
@@ -1200,7 +1307,7 @@ fn cancellation_at_publication() {
                 continue;
             }
             env.initialize(&host, &mut budget, id, Value::Null).unwrap();
-            host.views.set(Some(step));
+            *host.views.lock().unwrap() = Some(step);
             match step {
                 1 => assert_eq!(
                     env.set(&host, &mut budget, id, Value::Undefined, false),
@@ -1275,9 +1382,9 @@ fn grouped_eval_scopes() {
                 .unwrap()
                 .unwrap();
             if cancel {
-                host.views.set(Some(1));
+                *host.views.lock().unwrap() = Some(1);
                 assert_eq!(group.commit(&host, &mut budget), Err(Fault::Cancelled));
-                host.views.set(None);
+                *host.views.lock().unwrap() = None;
             } else {
                 group.commit(&host, &mut budget).unwrap();
             }
@@ -1534,7 +1641,7 @@ fn cancelled_scope_creation() {
             let mut budget = Budget::new(&policy);
             let mut env = Environments::new();
             done(env.reserve(&host, &mut budget, 1)).unwrap();
-            host.views.set(Some(1));
+            *host.views.lock().unwrap() = Some(1);
             let result = match kind {
                 0 => env.nest_checked(&host, &mut budget, GLOBAL),
                 1 => env.nest_callee(&host, &mut budget, GLOBAL, callee, Value::Null, None),
@@ -1614,12 +1721,12 @@ fn link_module_export() {
             .unwrap();
         env.initialize(&host, &mut budget, id, Value::Null).unwrap();
         let mut stopped = Budget::new(&policy);
-        host.views.set(Some(1));
+        *host.views.lock().unwrap() = Some(1);
         assert_eq!(
             env.link_export(&host, &mut stopped, id, cell),
             Err(Fault::Cancelled)
         );
-        host.views.set(None);
+        *host.views.lock().unwrap() = None;
         assert_eq!(stopped.check(&host), Err(Fault::Cancelled));
         assert_eq!(env.export(id), Ok(None));
         assert_eq!(env.get(id), Ok(Some(Value::Null)));
@@ -1776,7 +1883,7 @@ fn lexical_private_identity() {
     );
     let mut batch = env.declarations(body).unwrap();
     let provisional = batch.private(&host, &mut budget, Y).unwrap().unwrap();
-    host.views.set(Some(1));
+    *host.views.lock().unwrap() = Some(1);
     assert_eq!(batch.commit(&host, &mut budget), Err(Fault::Cancelled));
     assert_eq!(env.check_private(provisional), Err(Fault::InvalidState));
     assert_eq!(env.check_private(second), Ok((body, X)));
@@ -1811,7 +1918,7 @@ fn private_scope_restore() {
         let checkpoint = out.finish().unwrap();
         let valid = |link| match link {
             SnapshotLink::PrivateName(id) => [X, Y].contains(&id),
-            SnapshotLink::Parameter { .. } => false,
+            SnapshotLink::Global { .. } | SnapshotLink::Parameter { .. } => false,
         };
         // A failed read of any external link drops provisional bindings
         // and retains its storage error in both policies.

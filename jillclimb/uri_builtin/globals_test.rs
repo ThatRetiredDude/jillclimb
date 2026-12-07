@@ -78,3 +78,25 @@ fn metered_formatter() {
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
 }
+
+/// Hexadecimal escapes retain each API's letter case and malformed-input
+/// behavior, including the valid prefix written before a typed array throws.
+#[test]
+fn hexadecimal_code_units() {
+    let source = r#"
+        const unit = '\uDAeF';
+        const invalid = 'a\u0146'; // Low byte looks like an ASCII F.
+        const a = Uint8Array.fromHex('aB00');
+        let caught = 0;
+        try { a.setFromHex('fC' + invalid); } catch (e) { if (e instanceof SyntaxError) caught++; }
+        try { decodeURI('%' + invalid); } catch (e) { if (e instanceof URIError) caught++; }
+        caught === 2 && a.toHex() === 'fc00' && unescape('%' + invalid) === '%' + invalid &&
+            escape(unit) === '%uDAEF' && unescape('%udAeF') === unit &&
+            RegExp.escape(unit) === '\\udaef' && JSON.stringify(unit) === '"\\udaef"' &&
+            encodeURIComponent('\u00FF') === '%C3%BF' && decodeURIComponent('%c3%bF') === '\u00FF'
+    "#;
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}

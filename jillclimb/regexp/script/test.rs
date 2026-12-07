@@ -63,6 +63,40 @@ fn guest_exec_split() {
     ));
 }
 
+/// A getter can nest replace, flattening and another split while captures are
+/// pending. Their sign of zero and object identity survive without coercion.
+#[test]
+fn nested_raw_captures() {
+    check(String::from(
+        r#"
+        let log = "";
+        const raw = { toString() { log += "!"; return "converted" } };
+        const row = [0];
+        Object.defineProperty(row, 0, {
+            get() { log += "F"; return "a:b".split(/:/)[1] }
+        });
+        const captures = {
+            length: 4,
+            1: -0,
+            get 2() {
+                log += "G";
+                return "z".replace(/z/, () => [row].flat()[0]);
+            },
+            3: raw
+        };
+        const rx = /x/;
+        rx.constructor = {
+            [Symbol.species]: function () {
+                return { exec() { this.lastIndex = 1; return captures } };
+            }
+        };
+        const out = "x".split(rx, 4);
+        log === "GF" && out.length === 4 && out[0] === "" &&
+            Object.is(out[1], -0) && out[2] === "b" && out[3] === raw
+    "#,
+    ));
+}
+
 /// Nested guest splitters preserve each suspended capture window on a
 /// small native stack. A stricter frame limit cannot be caught by JS.
 #[test]
@@ -377,5 +411,86 @@ fn numeric_named_substitution() {
         const re = { flags: "", exec() { return { 0:"a", groups }; } };
         RegExp.prototype[Symbol.replace].call(re, "a", "$<0>") === "X" && hits === 1
     "#,
+    ));
+}
+
+/// A split can resume after a nested replacement. The saved counts and
+/// offsets reflect guest coercions of Infinity, a fraction and negative zero.
+#[test]
+fn split_and_replace_positions() {
+    check(String::from(
+        r#"
+        const inner = {
+            flags: "",
+            exec() { return { length: 2.5, index: -0, 0: "x", 1: "ok" }; }
+        };
+        RegExp.prototype.exec = function() {
+            this.lastIndex = Infinity;
+            return {
+                length: Infinity,
+                get 1() { return RegExp.prototype[Symbol.replace].call(inner, "xy", "$1"); },
+                get 2() { throw "past limit"; }
+            };
+        };
+        const parts = /x/[Symbol.split]("x", 2);
+        parts.length === 2 && parts[0] === "" && parts[1] === "oky"
+    "#,
+    ));
+}
+
+/// Primitive groups expose one wrapper to inherited proxy traps.
+/// The template supplies an unstored name containing a lone surrogate.
+#[test]
+fn intercepted_primitive_groups() {
+    check(String::from(
+        r#"
+        let wrapper, reads = 0;
+        Object.setPrototypeOf(Number.prototype, new Proxy(Object.prototype, {
+            get(target, key, receiver) {
+                if (key.length !== 3 || key.charCodeAt(1) !== 0xd800) throw 1;
+                if (wrapper && receiver !== wrapper) throw 2;
+                wrapper = receiver;
+                return { toString() {
+                    Object.defineProperty(wrapper, 'later', { value: 'Y' });
+                    return ++reads;
+                }};
+            }
+        }));
+        Reflect.get = function() { throw 3; };
+        const re = { flags: '', exec() { return {0: 'x', groups: 42}; } };
+        const text = RegExp.prototype[Symbol.replace].call(re, 'x', '$<a\ud800b>-$<later>-$<a\ud800b>');
+        text === '1-Y-2' && reads === 2 && wrapper.valueOf() === 42
+        "#,
+    ));
+}
+
+/// Each named substitution performs a fresh protected read. A revoked
+/// proxy fails on the next reference, and typed indices follow exotic Get.
+#[test]
+fn exotic_named_groups() {
+    check(String::from(
+        r#"
+        let groups, reads = 0;
+        const pair = Proxy.revocable({}, { get(target, key, receiver) {
+            if (receiver !== groups || key !== 'v') throw 1;
+            reads++;
+            pair.revoke();
+            return 'a';
+        }});
+        const rx = { flags: '', exec() { return {0: 'x', groups}; } };
+        const replace = RegExp.prototype[Symbol.replace];
+        groups = Object.create(pair.proxy);
+        try { replace.call(rx, 'x', '$<v>$<v>'); throw 2; }
+        catch(e) { if (!(e instanceof TypeError)) throw e; }
+        groups = new Uint8Array([73]);
+        const direct = replace.call(rx, 'x', '$<0>/$<-0>/$<01>');
+        let keys = '';
+        groups = new Proxy(groups, { get(target, key, receiver) {
+            keys += key + ',';
+            return Reflect.get(target, key, receiver);
+        }});
+        reads === 1 && direct === '73//' &&
+            replace.call(rx, 'x', '$<0>/$<1>') === '73/' && keys === '0,1,'
+        "#,
     ));
 }

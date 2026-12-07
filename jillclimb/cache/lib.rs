@@ -12,9 +12,9 @@ use core::ops::Range;
 use core::pin::pin;
 
 use bytecode::{
-    BYTECODE_VERSION, Builder, CodeHost, CompileOptions, Constant, ConstantId, Function,
-    FunctionId, Goal, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Sections, Target,
-    Text,
+    BYTECODE_VERSION, Builder, BytecodeError, CodeHost, CompileOptions, Constant, ConstantId,
+    Function, FunctionId, Goal, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Sections,
+    Target, Text,
 };
 use policy::{Budget, Fault, Policy, Resource};
 
@@ -23,7 +23,9 @@ const HEADER_BYTES: usize = 38;
 
 /// Decode one record at a time. Reject unknown tags, truncation, out-of-range
 /// fields and invalid encodings in the codec. Return `None` only at EOF.
-pub trait CacheReader {
+/// Import owns the mutable borrow across storage requests and can resume on
+/// another thread. The reader need not support concurrent access.
+pub trait CacheReader: Send {
     type Error;
 
     fn next_record(&mut self) -> Result<Option<CacheRecord<'_>>, Self::Error>;
@@ -66,7 +68,7 @@ pub enum CacheError<H, R> {
     Version,
     Options,
     Source,
-    Malformed,
+    Record(CacheRecordError),
     Fault(Fault<H>),
     Codec(R),
 }
@@ -77,15 +79,15 @@ impl<H, R> From<Fault<H>> for CacheError<H, R> {
     }
 }
 
-impl<H: fmt::Display, R: fmt::Display> fmt::Display for CacheError<H, R> {
+impl<H, R> fmt::Display for CacheError<H, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Version => f.write_str("incompatible bytecode version"),
             Self::Options => f.write_str("incompatible compilation options"),
             Self::Source => f.write_str("cache source does not match"),
-            Self::Malformed => f.write_str("malformed bytecode cache"),
+            Self::Record(error) => error.fmt(f),
             Self::Fault(error) => error.fmt(f),
-            Self::Codec(error) => write!(f, "cache codec failed: {error}"),
+            Self::Codec(_) => f.write_str("cache codec failed"),
         }
     }
 }
@@ -93,12 +95,37 @@ impl<H: fmt::Display, R: fmt::Display> fmt::Display for CacheError<H, R> {
 impl<H: Error + 'static, R: Error + 'static> Error for CacheError<H, R> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Record(error) => Some(error),
             Self::Fault(error) => Some(error),
             Self::Codec(error) => Some(error),
-            Self::Version | Self::Options | Self::Source | Self::Malformed => None,
+            Self::Version | Self::Options | Self::Source => None,
         }
     }
 }
+
+/// Invalid framing of the logical record stream, independent of its codec.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CacheRecordError {
+    Layout,
+    Truncated,
+    Order,
+    EmptySource,
+    Trailing,
+}
+
+impl fmt::Display for CacheRecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Layout => "invalid cache section layout",
+            Self::Truncated => "missing cache record",
+            Self::Order => "unexpected cache record type",
+            Self::EmptySource => "empty cache source chunk",
+            Self::Trailing => "trailing cache records",
+        })
+    }
+}
+
+impl Error for CacheRecordError {}
 
 struct Export<'a> {
     program: Option<Program<&'a [u8]>>,
@@ -130,22 +157,26 @@ impl CacheReader for Export<'_> {
             CacheRecord::Constant(
                 program
                     .constant(ConstantId(id))
-                    .ok_or(Fault::InvalidState)?,
+                    .ok_or(Fault::Bytecode(BytecodeError::Encoding))?,
             )
         } else if let Some(id) = self.functions.next() {
             CacheRecord::Function(
                 program
                     .function(FunctionId(id))
-                    .ok_or(Fault::InvalidState)?,
+                    .ok_or(Fault::Bytecode(BytecodeError::Encoding))?,
             )
         } else if let Some(id) = self.entries.next() {
             CacheRecord::ModuleEntry(
                 program
                     .module_entry(ModuleEntryId(id))
-                    .ok_or(Fault::InvalidState)?,
+                    .ok_or(Fault::Bytecode(BytecodeError::Encoding))?,
             )
         } else if let Some(id) = self.instructions.next() {
-            CacheRecord::Instruction(program.instruction(Target(id)).ok_or(Fault::InvalidState)?)
+            CacheRecord::Instruction(
+                program
+                    .instruction(Target(id))
+                    .ok_or(Fault::Bytecode(BytecodeError::Encoding))?,
+            )
         } else {
             return Ok(None);
         };
@@ -169,6 +200,14 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         result.map_err(CacheError::Codec)
     }
 
+    fn record(
+        &mut self,
+        budget: &mut Budget,
+    ) -> Result<CacheRecord<'_>, CacheError<H::Error, R::Error>> {
+        self.next(budget)?
+            .ok_or(CacheError::Record(CacheRecordError::Truncated))
+    }
+
     fn header(
         &mut self,
         budget: &mut Budget,
@@ -183,8 +222,8 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         budget.charge(self.host, Resource::VerifyWork, 1)?;
         budget.charge(self.host, Resource::VerifyWork, source.len())?;
         budget.charge(self.host, Resource::ImportBytes, HEADER_BYTES)?;
-        let Some(CacheRecord::Header(header)) = self.next(budget)? else {
-            return Err(CacheError::Malformed);
+        let CacheRecord::Header(header) = self.record(budget)? else {
+            return Err(CacheError::Record(CacheRecordError::Order));
         };
         if header.version != BYTECODE_VERSION {
             return Err(CacheError::Version);
@@ -202,7 +241,7 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         let work = header
             .layout
             .minimum_work(header.sections, options.goal)
-            .ok_or(CacheError::Malformed)?;
+            .ok_or(CacheError::Record(CacheRecordError::Layout))?;
         budget.charge(self.host, Resource::ImportBytes, bytes)?;
         // Builder charges these requirements and meters additional work
         // dependent on individual operands during verification.
@@ -219,11 +258,11 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
     ) -> Result<(), CacheError<H::Error, R::Error>> {
         let host = self.host;
         while !expected.is_empty() {
-            let Some(CacheRecord::Source(bytes)) = self.next(budget)? else {
-                return Err(CacheError::Malformed);
+            let CacheRecord::Source(bytes) = self.record(budget)? else {
+                return Err(CacheError::Record(CacheRecordError::Order));
             };
             if bytes.is_empty() {
-                return Err(CacheError::Malformed);
+                return Err(CacheError::Record(CacheRecordError::EmptySource));
             }
             let (prefix, rest) = expected
                 .split_at_checked(bytes.len())
@@ -246,37 +285,37 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         builder: &mut Builder<H>,
     ) -> Result<(), CacheError<H::Error, R::Error>> {
         for _ in 0..header.sections.text_units {
-            let Some(CacheRecord::Unit(unit)) = self.next(budget)? else {
-                return Err(CacheError::Malformed);
+            let CacheRecord::Unit(unit) = self.record(budget)? else {
+                return Err(CacheError::Record(CacheRecordError::Order));
             };
             builder.unit(unit)?;
         }
         for _ in 0..header.layout.constants {
-            let Some(CacheRecord::Constant(value)) = self.next(budget)? else {
-                return Err(CacheError::Malformed);
+            let CacheRecord::Constant(value) = self.record(budget)? else {
+                return Err(CacheError::Record(CacheRecordError::Order));
             };
             builder.constant(value)?;
         }
         for _ in 0..header.sections.functions {
-            let Some(CacheRecord::Function(function)) = self.next(budget)? else {
-                return Err(CacheError::Malformed);
+            let CacheRecord::Function(function) = self.record(budget)? else {
+                return Err(CacheError::Record(CacheRecordError::Order));
             };
             builder.function(function)?;
         }
         for _ in 0..header.sections.module_entries {
-            let Some(CacheRecord::ModuleEntry(entry)) = self.next(budget)? else {
-                return Err(CacheError::Malformed);
+            let CacheRecord::ModuleEntry(entry) = self.record(budget)? else {
+                return Err(CacheError::Record(CacheRecordError::Order));
             };
             builder.module_entry(entry)?;
         }
         for _ in 0..header.layout.instructions {
-            let Some(CacheRecord::Instruction(instruction)) = self.next(budget)? else {
-                return Err(CacheError::Malformed);
+            let CacheRecord::Instruction(instruction) = self.record(budget)? else {
+                return Err(CacheError::Record(CacheRecordError::Order));
             };
             builder.emit(instruction)?;
         }
         if self.next(budget)?.is_some() {
-            return Err(CacheError::Malformed);
+            return Err(CacheError::Record(CacheRecordError::Trailing));
         }
         Ok(())
     }
@@ -361,10 +400,7 @@ where
     .await?;
     let mut builder = builder;
     stream.body(&mut memory, header, &mut builder)?;
-    let program = match pin!(builder.finish(host, &mut memory)).await {
-        Err(Fault::InvalidState) => return Err(CacheError::Malformed),
-        result => result?,
-    };
+    let program = pin!(builder.finish(host, &mut memory)).await?;
     memory.check(host)?;
     memory.keep();
     Ok(program)

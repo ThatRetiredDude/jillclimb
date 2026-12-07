@@ -7,6 +7,15 @@ use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::Partial;
 use value::{PropertyKey, Value};
 
+fn colliding_strings() -> (Vec<u16>, Vec<u16>) {
+    // Both hashes are 0x178bab1c.
+    let mut first = vec![0xd800; 300];
+    let mut second = first.clone();
+    first.extend([15457, 54522, 12614]);
+    second.extend([37575, 49770, 10080]);
+    (first, second)
+}
+
 /// Insertion-order identities survive all ten radix branches and collisions
 /// with non-string records interspersed. Repeated lookups cost finite fuel.
 #[test]
@@ -36,6 +45,28 @@ fn interleaved() {
     }
 }
 
+/// All 4,096 pairs differing only above bit 9 must remain searchable
+/// within the ordinary budget, including pairs with unpaired surrogates.
+#[test]
+fn high_utf16_bits() {
+    let host = Local;
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    ready(heap.reserve(&host, &mut budget, 4096, 8192)).unwrap();
+    let mut entries = Vec::new();
+    for left in 0..64u16 {
+        for right in 0..64u16 {
+            let text = [left << 10, right << 10];
+            let id = heap.intern(&host, &mut budget, &text).unwrap();
+            entries.push((text, id));
+        }
+    }
+    for (text, id) in entries {
+        assert_eq!(heap.find(&host, &mut budget, &text), Ok(Some(id)));
+        assert_eq!(heap.string(id).unwrap(), text);
+    }
+}
+
 /// Equal hashes and lengths cannot hide a difference in a later chunk.
 /// A failed metered lookup leaves the old root intact.
 #[test]
@@ -44,11 +75,7 @@ fn hash_collision() {
     let mut policy = Policy::permissive();
     let mut budget = Budget::new(&policy);
     let mut heap = Heap::new();
-    let mut first = vec![0xd800; 300];
-    let mut second = first.clone();
-    first.extend([15457, 54522, 12614]);
-    second.extend([37575, 49770, 10080]);
-    // Both hashes are 0x178bab1c.
+    let (first, second) = colliding_strings();
     ready(heap.reserve(&host, &mut budget, 2, 606)).unwrap();
     let a = heap.intern(&host, &mut budget, &first).unwrap();
     let b = heap.intern(&host, &mut budget, &second).unwrap();
@@ -60,6 +87,47 @@ fn hash_collision() {
     ));
     assert_eq!(heap.find(&host, &mut budget, &first).unwrap(), Some(a));
     assert_eq!(heap.find(&host, &mut budget, &second).unwrap(), Some(b));
+}
+
+/// Incremental hashing preserves canonical identity across growth and
+/// distinguishes colliding strings even when their prefixes differ.
+#[test]
+fn prefix_hash_collision() {
+    let host = Local;
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    let (first, second) = colliding_strings();
+    ready(heap.reserve(&host, &mut budget, 2, 603)).unwrap();
+    let a = heap.intern(&host, &mut budget, &first).unwrap();
+    let prefix = heap.intern(&host, &mut budget, &second[..300]).unwrap();
+    ready(heap.reserve(&host, &mut budget, 2, 3)).unwrap();
+    let duplicate = heap
+        .write_string(&host, &mut budget, Some(prefix), 3, |_, suffix, _| {
+            suffix.copy_from_slice(&first[300..]);
+            Ok(3)
+        })
+        .unwrap();
+    assert_eq!(duplicate, a);
+    let longer = heap
+        .write_string(&host, &mut budget, Some(prefix), 1, |_, suffix, _| {
+            suffix[0] = second[300];
+            Ok(1)
+        })
+        .unwrap();
+    let b = heap
+        .write_string(&host, &mut budget, Some(longer), 2, |_, suffix, _| {
+            suffix.copy_from_slice(&second[301..]);
+            Ok(2)
+        })
+        .unwrap();
+    assert_ne!(b, a);
+    assert_eq!(heap.find(&host, &mut budget, &first), Ok(Some(a)));
+    assert_eq!(heap.find(&host, &mut budget, &second), Ok(Some(b)));
+    assert_eq!(heap.string(prefix).unwrap(), &first[..300]);
+    assert!(matches!(
+        heap.write_string(&host, &mut budget, Some(prefix), 0, |_, _, _| Ok(0)),
+        Err(Fault::InvalidState)
+    ));
 }
 
 /// Discarding a field initializer also discards its new name. Reusing
@@ -122,4 +190,49 @@ fn staged_root() {
     );
     assert_eq!(frame.next(&host, &mut budget, &heap).unwrap(), Some(key));
     frame.release(&mut budget, &mut heap).unwrap();
+}
+
+/// Rollback permits reuse of a key slot. Registry searches meter each
+/// candidate from the physical key, or from zero for implicit units.
+#[test]
+fn registered_key_order() {
+    let host = Local;
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 6, 4)).unwrap();
+        let old = heap.intern(&host, &mut budget, &[30, 31]).unwrap();
+        let first = heap.registered_symbol(&host, &mut budget, old).unwrap();
+        let unit = heap.intern(&host, &mut budget, &[0xd800]).unwrap();
+        let second = heap.registered_symbol(&host, &mut budget, unit).unwrap();
+        let discarded = {
+            let mut batch = heap.batch();
+            let key = batch.intern(&host, &mut budget, &[30, 32]).unwrap();
+            batch.registered_symbol(&host, &mut budget, key).unwrap();
+            key
+        };
+        let new = heap.intern(&host, &mut budget, &[30, 33]).unwrap();
+        assert_eq!(new, discarded);
+        assert_eq!(
+            heap.find_registered_symbol(&host, &mut budget, new),
+            Ok(None)
+        );
+        heap.create_symbol(&host, &mut budget, Some(new)).unwrap();
+        let third = heap.registered_symbol(&host, &mut budget, new).unwrap();
+        // One admission charge plus each visited slot through the match.
+        for (key, id, fuel) in [(old, first, 3), (unit, second, 4), (new, third, 4)] {
+            policy.set(Resource::Fuel, Limit::Finite(fuel - 1));
+            assert!(matches!(
+                heap.find_registered_symbol(&host, &mut Budget::new(&policy), key),
+                Err(Fault::Exhausted(Resource::Fuel))
+            ));
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut exact = Budget::new(&policy);
+            assert_eq!(
+                heap.find_registered_symbol(&host, &mut exact, key),
+                Ok(Some(id))
+            );
+            assert_eq!(exact.used(Resource::Fuel), fuel);
+        }
+    }
 }

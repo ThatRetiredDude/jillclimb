@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use array_read::Mode;
+use array_visit::Holes;
 use binary::to_integer_saturating;
 use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost};
@@ -140,6 +141,8 @@ impl Cursor {
             Method::At | Method::Includes => Mode::Dense,
             Method::IndexOf | Method::LastIndexOf => Mode::Sparse,
         };
+        let reverse = method == Method::LastIndexOf;
+        let mut holes = Holes::default();
         while let Some(index) = self.next
             && index < self.length.get()
         {
@@ -171,10 +174,31 @@ impl Cursor {
                     }
                 }
             }
-            self.next = if method == Method::LastIndexOf {
-                index.checked_sub(1)
+            let mut remaining = if reverse {
+                0..index
             } else {
-                Some(index.checked_add(1).ok_or(Fault::Overflow)?)
+                index.checked_add(1).ok_or(Fault::Overflow)?..self.length.get()
+            };
+            if value.is_none()
+                && let Value::Object(object) = receiver.value()
+            {
+                // Searches charge one unit per logical position even when
+                // a single metered key walk proves many positions absent.
+                let before = remaining.len();
+                remaining = holes.skip(host, budget, heap, object, remaining, reverse)?;
+                let skipped = before
+                    .checked_sub(remaining.len())
+                    .ok_or(Fault::InvalidState)?;
+                if skipped != 0 {
+                    budget.charge(host, Resource::Fuel, skipped)?;
+                }
+            } else {
+                holes = Holes::default();
+            }
+            self.next = if reverse {
+                remaining.next_back()
+            } else {
+                remaining.next()
             };
         }
         Ok(method.absent())

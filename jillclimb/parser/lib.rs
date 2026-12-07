@@ -16,17 +16,17 @@ pub use parse_regexp::{PatternHost, PatternSlot};
 pub use syntax::{Id, Kind, Legacy, Node, Span};
 
 pub trait ParseHost: PatternHost {
-    type ParseNodes: AsRef<[Node]> + AsMut<[Node]>;
-    type ParseFrames: AsRef<[ParseFrame]> + AsMut<[ParseFrame]>;
+    type ParseNodes: AsRef<[Node]> + AsMut<[Node]> + Send;
+    type ParseFrames: AsRef<[ParseFrame]> + AsMut<[ParseFrame]> + Send;
 
     fn parse_nodes(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::ParseNodes, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::ParseNodes, Self::Error>> + Send;
     fn parse_frames(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::ParseFrames, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::ParseFrames, Self::Error>> + Send;
 }
 
 pub struct Tree<B> {
@@ -148,13 +148,13 @@ impl<B> Scratch<B> {
         &mut self,
         host: &H,
         memory: &mut Reservation<'_>,
-        request: impl FnOnce(usize) -> F,
+        request: impl FnOnce(usize) -> F + Send,
     ) -> Result<(), Fault<H::Error>>
     where
         H: Host,
         T: Copy,
         B: AsRef<[T]> + AsMut<[T]>,
-        F: Future<Output = Result<B, H::Error>>,
+        F: Future<Output = Result<B, H::Error>> + Send,
     {
         let required = self.slots.checked_add(1).ok_or(Fault::Overflow)?;
         let slots = memory.growth::<T, _>(self.slots, required, usize::MAX)?;

@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use host::{Local, run};
 use jillclimb::{
@@ -15,7 +15,7 @@ macro_rules! storage {
     ($name:ident, $method:ident, $entry:ty) => {
         type $name = Scratch<$entry>;
         async fn $method(&self, count: usize) -> Result<Self::$name, Self::Error> {
-            let cancel = (self.target == stringify!($method)).then(|| Rc::clone(&self.cancelled));
+            let cancel = (self.target == stringify!($method)).then(|| Arc::clone(&self.cancelled));
             Ok(Scratch {
                 slots: host::storage(count)?,
                 cancel,
@@ -26,14 +26,14 @@ macro_rules! storage {
 
 struct Trigger {
     target: &'static str,
-    cancelled: Rc<Cell<bool>>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl Trigger {
     fn new(target: &'static str) -> Self {
         Self {
             target,
-            cancelled: Rc::new(Cell::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -41,7 +41,7 @@ impl Trigger {
 impl Host for Trigger {
     type Error = TryReserveError;
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Ordering::Relaxed)
     }
 }
 
@@ -51,7 +51,7 @@ host::implement_storage!(Trigger => storage);
 
 struct Scratch<T> {
     slots: Vec<T>,
-    cancel: Option<Rc<Cell<bool>>>,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl<T> AsRef<[T]> for Scratch<T> {
@@ -69,7 +69,7 @@ impl<T> AsMut<[T]> for Scratch<T> {
 impl<T> Drop for Scratch<T> {
     fn drop(&mut self) {
         if let Some(flag) = self.cancel.as_ref() {
-            flag.set(true);
+            flag.store(true, Ordering::Relaxed);
         }
     }
 }

@@ -66,6 +66,11 @@ where
                     .transition(self.host, stack.budget(), owner, |_| {
                         Ok(ObjectKind::Generator(GeneratorState::Completed))
                     })?;
+                // GeneratorStart removes the executing context before
+                // creating the completed result. The resuming method may
+                // belong to a different realm from its caller and receiver.
+                self.heap
+                    .enter_realm(cursor.resumer.ok_or(Fault::InvalidState)?)?;
                 let result = match completion {
                     Ok(value) => Ok(pin!(iterator_result::result(
                         self.host,
@@ -175,6 +180,7 @@ where
         // find its handler there. The old caller's register has no meaning
         // after suspension, even when the two callers share the same code.
         let destination = cursor.destination.take();
+        cursor.resumer = None;
         *stack.top()?.context = Activation::Guest(cursor);
         pin!(self.suspensions.suspend(self.host, stack, owner)).await?;
         Ok(Flow::Complete(destination, Ok(result)))
@@ -226,7 +232,10 @@ where
         let Activation::Guest(cursor) = view.context else {
             return Err(Fault::InvalidState);
         };
-        if cursor.generator != Some(owner) || cursor.destination.is_some() {
+        if cursor.generator != Some(owner)
+            || cursor.destination.is_some()
+            || cursor.resumer.is_some()
+        {
             return Err(Fault::InvalidState);
         }
         let instruction = site(self.heap, self.programs, *cursor, view.registers.len())?;
@@ -234,6 +243,7 @@ where
             return Err(Fault::InvalidState);
         }
         cursor.destination = target.destination;
+        cursor.resumer = Some(self.heap.realm());
         self.heap.transition(self.host, view.budget, owner, |_| {
             Ok(ObjectKind::Generator(GeneratorState::Executing))
         })?;
@@ -259,7 +269,9 @@ where
 
     fn executing(&self, cursor: Cursor) -> Result<ObjectId, Fault<H::Error>> {
         let owner = cursor.generator.ok_or(Fault::InvalidState)?;
-        if self.heap.kind(owner)? != ObjectKind::Generator(GeneratorState::Executing) {
+        if cursor.resumer.is_none()
+            || self.heap.kind(owner)? != ObjectKind::Generator(GeneratorState::Executing)
+        {
             return Err(Fault::InvalidState);
         }
         Ok(owner)

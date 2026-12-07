@@ -7,14 +7,11 @@ use core::ops::Range;
 
 use date::{Moment, Time};
 use date_pattern::{Buffer, Pattern};
-use date_style::Options;
+use date_style::{Language, Options};
 use heap::{Heap, HeapHost, copy};
 use intl_record::{Data, Parts, Size, Source};
 use policy::{Budget, Fault, Resource};
 use value::Value;
-
-// English default range pattern, with an en dash as the shared literal.
-const SEPARATOR: &[u16] = &[0x20, 0x2013, 0x20];
 
 /// Endpoints have passed the appropriate Date or Temporal checks.
 #[derive(Clone, Copy)]
@@ -50,7 +47,12 @@ impl<T: Copy + Into<Moment>> Request<T> {
             if left.same_fields(right, options) {
                 Sequence::Collapsed(left)
             } else {
-                Sequence::Range(left, right, left.varying(right, options))
+                Sequence::Range(
+                    left,
+                    right,
+                    left.varying(right, options),
+                    options.settings().language,
+                )
             }
         } else {
             Sequence::Single(left)
@@ -69,7 +71,7 @@ impl<T: Copy + Into<Moment>> Request<T> {
 enum Sequence<'a> {
     Single(Pattern<'a>),
     Collapsed(Pattern<'a>),
-    Range(Pattern<'a>, Pattern<'a>, Range<usize>),
+    Range(Pattern<'a>, Pattern<'a>, Range<usize>, Language),
 }
 
 impl Sequence<'_> {
@@ -85,7 +87,7 @@ impl Sequence<'_> {
                     part(kind, units, source)?;
                 }
             }
-            Self::Range(start, end, varying) => {
+            Self::Range(start, end, varying, language) => {
                 for (i, field) in start.parts().enumerate().take(varying.end) {
                     let (kind, units) = field.map_err(|_| Fault::InvalidState)?;
                     let source = if i < varying.start {
@@ -95,7 +97,12 @@ impl Sequence<'_> {
                     };
                     part(kind, units, Some(source))?;
                 }
-                part("literal", SEPARATOR, Some(Source::Shared))?;
+                let separator: &[u16] = if *language == Language::Japanese {
+                    &[0xff5e]
+                } else {
+                    &[0x20, 0x2013, 0x20]
+                };
+                part("literal", separator, Some(Source::Shared))?;
                 for (i, field) in end.parts().enumerate().skip(varying.start) {
                     let (kind, units) = field.map_err(|_| Fault::InvalidState)?;
                     let source = if i < varying.end {

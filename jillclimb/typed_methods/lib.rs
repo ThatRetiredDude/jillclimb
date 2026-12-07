@@ -9,7 +9,7 @@ use buffers::BufferHost;
 use call::{Call, ErrorKind};
 use heap::HeapHost;
 use intrinsic::{Role, TypedArrayMethod};
-use length::Length;
+use length::{Length, absolute_index};
 use policy::{Fault, Resource};
 use typed_create::{Creation, Selection, Source, constructor};
 use typed_index::Index;
@@ -64,11 +64,7 @@ where
     let indexed = state.indexed(object)?;
     let element = indexed.view.element();
     let value = state.numeric(element, value)?;
-    let position = if index < 0 {
-        len.relative_index(index)
-    } else {
-        usize::try_from(index).ok()
-    };
+    let position = absolute_index(index, len.get());
     let Some(index) = position.filter(|&i| indexed.range(Index::At(i)).is_some()) else {
         return Err(Failure::Guest(ErrorKind::Range));
     };

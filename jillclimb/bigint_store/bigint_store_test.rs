@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use bigint::{Arithmetic, BigInt, Error};
@@ -16,16 +17,16 @@ use value::BigIntId;
 
 #[derive(Default)]
 struct TestHost {
-    cancelled: Cell<bool>,
-    calls: Cell<usize>,
-    failure: Cell<Option<(usize, Failure)>>,
+    cancelled: AtomicBool,
+    calls: AtomicUsize,
+    failure: Mutex<Option<(usize, Failure)>>,
 }
 
 impl Host for TestHost {
     type Error = fmt::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -33,9 +34,9 @@ impl BigIntHost for TestHost {
     type BigIntBuffer = Vec<u32>;
 
     async fn bigint_buffer(&self, mut count: usize) -> Result<Vec<u32>, fmt::Error> {
-        let current = self.calls.get();
-        self.calls.set(current + 1);
-        if let Some((call, failure)) = self.failure.get()
+        let current = self.calls.fetch_add(1, Relaxed);
+        let failure = *self.failure.lock().unwrap();
+        if let Some((call, failure)) = failure
             && current == call
         {
             match failure {
@@ -127,7 +128,7 @@ fn identity() {
     let zero = finish(table.intern(&host, &mut budget, BigInt::ZERO)).unwrap();
     assert_eq!(zero.index(), 0);
     assert!(table.contains(zero));
-    assert_eq!(host.calls.get(), 0);
+    assert_eq!(host.calls.load(Relaxed), 0);
     let a = BigInt::new(false, &[0, 0, 7]).unwrap();
     let b = BigInt::new(false, &[1, 0, 7]).unwrap();
     for _ in 0..2 {
@@ -138,7 +139,7 @@ fn identity() {
             assert_eq!(table.get(handle).unwrap().negative(), value.negative());
         }
     }
-    assert_eq!(host.calls.get(), 3);
+    assert_eq!(host.calls.load(Relaxed), 3);
     assert_eq!(budget.used(Resource::MemoryBytes), 48);
     assert!(!table.contains(BigIntId::new(4)));
     assert_eq!(
@@ -175,7 +176,7 @@ fn read_only_table() {
                 Fault::InvalidState
             );
         }
-        assert_eq!(host.calls.get(), 1);
+        assert_eq!(host.calls.load(Relaxed), 1);
         assert_eq!(budget.used(Resource::MemoryBytes), 20);
     }
 }
@@ -212,7 +213,7 @@ fn host_failure() {
                 (Failure::Long, Fault::Capacity),
             ] {
                 let (host, mut budget, mut table) = populated(&policy);
-                host.failure.set(Some((request, failure)));
+                *host.failure.lock().unwrap() = Some((request, failure));
                 assert_eq!(
                     finish(double(&mut table, &host, &mut budget)),
                     Err(Error::Interrupted(expected))
@@ -238,13 +239,13 @@ fn suspension() {
         for request in [1, 2] {
             for cancel in [true, false] {
                 let (host, mut budget, mut table) = populated(&policy);
-                host.failure.set(Some((request, Failure::Pause)));
+                *host.failure.lock().unwrap() = Some((request, Failure::Pause));
                 {
                     let mut future = pin!(double(&mut table, &host, &mut budget));
                     let mut context = Context::from_waker(Waker::noop());
                     assert!(future.as_mut().poll(&mut context).is_pending());
                     if cancel {
-                        host.cancelled.set(true);
+                        host.cancelled.store(true, Relaxed);
                         assert_eq!(
                             future.poll(&mut context),
                             Poll::Ready(Err(Error::Interrupted(Fault::Cancelled)))
@@ -252,7 +253,7 @@ fn suspension() {
                     }
                 }
                 retained(&table, &budget);
-                host.cancelled.set(false);
+                host.cancelled.store(false, Relaxed);
                 let result = finish(double(&mut table, &host, &mut budget));
                 if cancel {
                     assert_eq!(result, Err(Error::Interrupted(Fault::Cancelled)));
@@ -356,7 +357,7 @@ fn restore() {
     let empty = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
     input.finish().unwrap();
     assert!(!empty.contains(BigIntId::new(1)));
-    assert_eq!(host.calls.get(), 0);
+    assert_eq!(host.calls.load(Relaxed), 0);
 }
 
 /// Duplicate IDs, padded or empty magnitudes, forged signs and oversized
@@ -394,14 +395,14 @@ fn reject_forged_snapshot() {
     let mut input = stream;
     input.0[1] = Atom::U32(1);
     input.0[2] = Atom::U64(4);
-    let calls = host.calls.get();
+    let calls = host.calls.load(Relaxed);
     let (mut decoder, mut budget) =
         Decoder::new(&host, &mut input, &checkpoint, &Policy::permissive(), 1).unwrap();
     assert!(matches!(
         finish(BigInts::read_snapshot(&host, &mut budget, &mut decoder)),
         Err(SnapshotError::Invalid)
     ));
-    assert_eq!(host.calls.get(), calls);
+    assert_eq!(host.calls.load(Relaxed), calls);
 }
 
 /// Restoring distinct signs requires one comparison after reading all
@@ -450,7 +451,7 @@ fn restore_failures() {
             Failure::Long,
             Failure::Pause,
         ] {
-            host.failure.set(Some((host.calls.get(), failure)));
+            *host.failure.lock().unwrap() = Some((host.calls.load(Relaxed), failure));
             let mut copy = stream.clone();
             let (mut input, mut restored) =
                 Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
@@ -462,7 +463,7 @@ fn restore_failures() {
                     Failure::Refuse => Fault::Host(fmt::Error),
                     Failure::Pause => {
                         assert!(future.as_mut().poll(&mut context).is_pending());
-                        host.cancelled.set(true);
+                        host.cancelled.store(true, Relaxed);
                         Fault::Cancelled
                     }
                 };
@@ -470,7 +471,7 @@ fn restore_failures() {
                     matches!(future.poll(&mut context), Poll::Ready(Err(SnapshotError::Fault(error))) if error == expected)
                 );
             }
-            host.cancelled.set(false);
+            host.cancelled.store(false, Relaxed);
             assert_eq!(restored.used(Resource::MemoryBytes), 0);
             assert_eq!(restored.used(Resource::HostOperations), 0);
         }
@@ -511,7 +512,7 @@ fn dependent_write() {
             assert_eq!(table.bits64(value).unwrap(), bits);
         }
         assert_eq!(budget.used(Resource::MemoryBytes), 16);
-        assert_eq!(host.calls.get(), 3);
+        assert_eq!(host.calls.load(Relaxed), 3);
     }
 }
 
@@ -524,7 +525,7 @@ fn cancelled_stage() {
             let (host, mut budget, mut table) = populated(&policy);
             let result = finish(
                 table.intern64_with(&host, &mut budget, bits, false, |_, id| {
-                    host.cancelled.set(true);
+                    host.cancelled.store(true, Relaxed);
                     Ok(id)
                 }),
             );
@@ -532,7 +533,7 @@ fn cancelled_stage() {
             retained(&table, &budget);
         }
         let (host, mut budget, mut table) = populated(&policy);
-        host.failure.set(Some((1, Failure::Short)));
+        *host.failure.lock().unwrap() = Some((1, Failure::Short));
         let result: Result<(), _> =
             finish(table.intern64_with(&host, &mut budget, 2, false, |_, _| {
                 panic!("invalid buffer reached staging")

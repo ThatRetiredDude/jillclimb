@@ -1,18 +1,20 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
 use std::future::poll_fn;
 use std::pin::pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
 use jillclimb::{
     BigIntId, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
     Fault, Host, HostBinding, HostCall, HostResult, Limit, ObjectId, OwnValue, Policy, Realm,
-    Resource, StringId, Value, compile, export_cache, import_cache,
+    Resource, StringId, SymbolId, Value, compile, export_cache, import_cache,
 };
+use snapshot_examples::{Encoding, Output};
 
 const METHOD: HostBinding = HostBinding::Function {
     arity: 1,
@@ -27,22 +29,22 @@ const SCRIPT: HostBinding = HostBinding::Function {
 #[derive(Default)]
 struct Services {
     offset: i32,
-    receiver: Cell<Option<Value>>,
-    requests: Cell<usize>,
-    waiting: Cell<bool>,
-    allow_scripts: Cell<bool>,
-    cancelled: Cell<bool>,
+    receiver: Mutex<Option<Value>>,
+    requests: AtomicUsize,
+    waiting: AtomicBool,
+    allow_scripts: AtomicBool,
+    cancelled: AtomicBool,
 }
 
 impl Host for Services {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 
     fn allow_string_compilation(&self) -> bool {
-        self.allow_scripts.get()
+        self.allow_scripts.load(Relaxed)
     }
 }
 
@@ -54,10 +56,10 @@ impl ExtensionHost for Services {
         service: ExtensionId,
         call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
-        self.requests.set(self.requests.get() + 1);
-        self.receiver.set(Some(call.receiver()));
+        self.requests.fetch_add(1, Relaxed);
+        *self.receiver.lock().unwrap() = Some(call.receiver());
         poll_fn(|_| {
-            if self.waiting.get() {
+            if self.waiting.load(Relaxed) {
                 Poll::Pending
             } else {
                 Poll::Ready(())
@@ -241,7 +243,7 @@ fn execute_across_services() {
                 run(realm.execute(program)).unwrap(),
                 Value::Number(f64::from(40 + offset))
             );
-            assert_eq!(host.receiver.get(), Some(Value::Object(sensor)));
+            assert_eq!(*host.receiver.lock().unwrap(), Some(Value::Object(sensor)));
             realm
                 .bind_function(method, Some(ExtensionId::new(2)))
                 .unwrap();
@@ -256,7 +258,7 @@ fn execute_across_services() {
                     Capability::Extension
                 )))
             ));
-            assert_eq!(host.requests.get(), 2);
+            assert_eq!(host.requests.load(Relaxed), 2);
         }
         let mut policy = Policy::permissive();
         policy.set(Resource::Frames, Limit::Finite(1));
@@ -268,7 +270,7 @@ fn execute_across_services() {
             run(realm.execute(program)),
             Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
         ));
-        assert_eq!(host.requests.get(), 0);
+        assert_eq!(host.requests.load(Relaxed), 0);
     }
 }
 
@@ -339,7 +341,7 @@ fn web_callable() {
             Capability::Extension
         )))
     ));
-    assert_eq!(host.requests.get(), 2);
+    assert_eq!(host.requests.load(Relaxed), 2);
 }
 
 /// During suspension no reentrant operation may access the realm. A
@@ -356,7 +358,7 @@ fn suspended_call_excludes_reentry() {
         .unwrap();
         for finish in [Finish::Resume, Finish::Cancel, Finish::Drop] {
             let host = Services::default();
-            host.waiting.set(true);
+            host.waiting.store(true, Relaxed);
             let realm = Realm::new(&host, &policy);
             let id = run(realm.install(None, "read", METHOD)).unwrap();
             {
@@ -378,14 +380,14 @@ fn suspended_call_excludes_reentry() {
                 ));
                 match finish {
                     Finish::Resume => {
-                        host.waiting.set(false);
+                        host.waiting.store(false, Relaxed);
                         assert!(matches!(
                             request.as_mut().poll(&mut cx),
                             Poll::Ready(Ok(Value::Number(1.0)))
                         ));
                     }
                     Finish::Cancel => {
-                        host.cancelled.set(true);
+                        host.cancelled.store(true, Relaxed);
                         assert!(matches!(
                             request.as_mut().poll(&mut cx),
                             Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
@@ -394,13 +396,19 @@ fn suspended_call_excludes_reentry() {
                     Finish::Drop => {}
                 }
             }
-            assert_eq!(host.requests.get(), 1);
+            assert_eq!(host.requests.load(Relaxed), 1);
             match finish {
                 Finish::Resume => realm.bind_function(id, None).unwrap(),
-                Finish::Cancel | Finish::Drop => assert!(matches!(
-                    realm.bind_function(id, None),
-                    Err(ExecutionError::Fault(Fault::InvalidState))
-                )),
+                Finish::Cancel | Finish::Drop => {
+                    assert!(matches!(
+                        realm.inspect_ordinary(id, &[]),
+                        Err(ExecutionError::Fault(Fault::InvalidState))
+                    ));
+                    assert!(matches!(
+                        realm.bind_function(id, None),
+                        Err(ExecutionError::Fault(Fault::InvalidState))
+                    ));
+                }
             }
         }
     }
@@ -437,7 +445,7 @@ fn integer_callbacks() {
             run(realm.execute(&caught)),
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
-        assert_eq!(host.requests.get(), 4);
+        assert_eq!(host.requests.load(Relaxed), 4);
         assert!(matches!(
             realm.bind_function(id, None),
             Err(ExecutionError::Fault(Fault::InvalidState))
@@ -483,7 +491,7 @@ fn detach_buffer_from_callback() {
         };
         let id = run(realm.install(None, "detach", binding)).unwrap();
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
-        assert_eq!(host.requests.get(), 6);
+        assert_eq!(host.requests.load(Relaxed), 6);
         realm.bind_function(id, Some(ExtensionId::new(6))).unwrap();
         assert!(matches!(
             run(realm.execute(&invalid)),
@@ -523,9 +531,9 @@ fn web_consumers() {
                 "{source}: {result:?}"
             );
         }
-        assert_eq!(host.requests.get(), 2);
+        assert_eq!(host.requests.load(Relaxed), 2);
         run(realm.run_next_job()).unwrap();
-        assert_eq!(host.requests.get(), 3);
+        assert_eq!(host.requests.load(Relaxed), 3);
     }
 }
 
@@ -567,7 +575,7 @@ fn script_from_callback() {
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::HostOperations, Limit::Finite(1));
         let host = Services::default();
-        host.allow_scripts.set(true);
+        host.allow_scripts.store(true, Relaxed);
         let realm = Realm::new(&host, &policy);
         let id = run(realm.install(None, "script", SCRIPT)).unwrap();
         assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Number(42.0));
@@ -610,10 +618,10 @@ fn requested_script_requires_current_authority() {
             )))
         ));
 
-        host.allow_scripts.set(true);
+        host.allow_scripts.store(true, Relaxed);
         let realm = Realm::new(&host, &policy);
         run(realm.install(None, "script", SCRIPT)).unwrap();
-        host.waiting.set(true);
+        host.waiting.store(true, Relaxed);
         {
             let mut future = pin!(realm.execute(&code));
             let mut cx = Context::from_waker(Waker::noop());
@@ -622,8 +630,8 @@ fn requested_script_requires_current_authority() {
                 run(realm.execute(&code)),
                 Err(ExecutionError::Busy)
             ));
-            host.allow_scripts.set(false);
-            host.waiting.set(false);
+            host.allow_scripts.store(false, Relaxed);
+            host.waiting.store(false, Relaxed);
             assert!(matches!(
                 future.as_mut().poll(&mut cx),
                 Poll::Ready(Err(ExecutionError::Fault(Fault::MissingCapability(
@@ -632,7 +640,7 @@ fn requested_script_requires_current_authority() {
             ));
         }
 
-        host.allow_scripts.set(true);
+        host.allow_scripts.store(true, Relaxed);
         let invalid = Realm::new(&host, &policy);
         let id = run(invalid.install(None, "script", SCRIPT)).unwrap();
         invalid
@@ -714,7 +722,7 @@ fn inspect_properties() {
             realm.inspect_ordinary(ObjectId::new(u32::MAX), &[]),
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
-        host.cancelled.set(true);
+        host.cancelled.store(true, Relaxed);
         assert!(matches!(
             realm.inspect_ordinary(id, &[]),
             Err(ExecutionError::Fault(Fault::Cancelled))
@@ -734,11 +742,11 @@ fn nested_scripts_use_guest_frames() {
             policy.set(Resource::HostOperations, Limit::Finite(1));
             let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             let host = Services::default();
-            host.allow_scripts.set(true);
+            host.allow_scripts.store(true, Relaxed);
             let realm = Realm::new(&host, &policy);
             run(realm.install(None, "script", SCRIPT)).unwrap();
             assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(42.0));
-            assert_eq!(host.requests.get(), 129);
+            assert_eq!(host.requests.load(Relaxed), 129);
             policy.set(Resource::Frames, Limit::Finite(128));
             let bounded = Realm::new(&host, &policy);
             run(bounded.install(None, "script", SCRIPT)).unwrap();
@@ -750,4 +758,53 @@ fn nested_scripts_use_guest_frames() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Invalid handles in any input stop before dispatch. A rejected input
+/// consumes fuel through that position and leaves the realm usable.
+#[test]
+fn call_checks_receiver_then_arguments() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let realm = Realm::new(&host, &policy);
+        let id = run(realm.install(None, "read", METHOD)).unwrap();
+        let fuel = || {
+            realm
+                .snapshot(&mut Output::new(Encoding::Fixed))
+                .unwrap()
+                .budget()
+                .used(Resource::Fuel)
+        };
+        let valid = [
+            Value::BigInt(BigIntId::new(0)),
+            Value::Number(42.0),
+            Value::Object(id),
+        ];
+        let invalid = [
+            Value::Object(ObjectId::new(u32::MAX)),
+            Value::String(StringId::new(id.index())),
+            Value::Symbol(SymbolId::new(id.index())),
+            Value::BigInt(BigIntId::new(1)),
+        ];
+        let mut expected = fuel();
+        for position in 0..valid.len() {
+            for value in invalid {
+                let mut inputs = valid;
+                inputs[position] = value;
+                assert!(matches!(
+                    run(realm.call(id, inputs[0], &inputs[1..])),
+                    Err(ExecutionError::Fault(Fault::InvalidState))
+                ));
+            }
+            expected += invalid.len() * (position + 1);
+            assert_eq!(fuel(), expected);
+        }
+        assert_eq!(host.requests.load(Relaxed), 0);
+        assert_eq!(
+            run(realm.call(id, valid[0], &valid[1..])).unwrap(),
+            valid[1]
+        );
+        assert_eq!(host.requests.load(Relaxed), 1);
+        assert_eq!(*host.receiver.lock().unwrap(), Some(valid[0]));
+    }
 }

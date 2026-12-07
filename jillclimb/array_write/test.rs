@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use array_write::{Set, define, delete, set, set_length};
-use call::ErrorKind;
+use array_write::{Action, Resume, begin, define, length};
+use call::{BuiltinStep, CallStep, ErrorKind};
 use heap::{Heap, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{ArrayMethod, Builtin};
@@ -11,7 +11,22 @@ use policy::{Budget, Fault, Limit, Policy, Resource};
 use property::{Descriptor, Kind};
 use value::{ObjectId, PropertyKey, Value};
 
-const REJECT: Set = Set::Error(ErrorKind::Type);
+fn write(
+    heap: &mut Heap<Local>,
+    budget: &mut Budget,
+    object: ObjectId,
+    index: usize,
+    action: Action,
+) -> Option<CallStep<Resume>> {
+    ready(begin(&Local, budget, heap, object, index, action)).unwrap()
+}
+
+fn error(step: Option<CallStep<Resume>>) -> ErrorKind {
+    let Some(CallStep::Complete(BuiltinStep::Error(kind))) = step else {
+        panic!("expected guest error, got {step:?}");
+    };
+    kind
+}
 
 fn data(desc: Option<Descriptor>, configurable: bool) -> Value {
     let desc = desc.unwrap();
@@ -60,34 +75,53 @@ fn inherited_setter() {
         },
     };
     let key = PropertyKey::String(heap.intern_index(&Local, &mut budget, 12).unwrap());
-    let length = PropertyKey::String(heap.intern_str(&Local, &mut budget, "length").unwrap());
-    for k in [key, length] {
+    let length_key = PropertyKey::String(heap.intern_str(&Local, &mut budget, "length").unwrap());
+    for k in [key, length_key] {
         assert!(
             heap.define(&Local, &mut budget, parent, k, setter.into())
                 .unwrap()
         );
     }
+    let check_setter = |step: Option<CallStep<Resume>>, argument: Value| {
+        let Some(CallStep::Call {
+            callee,
+            receiver,
+            args,
+            resume,
+        }) = step
+        else {
+            panic!("expected inherited setter, got {step:?}");
+        };
+        assert_eq!(callee, callable);
+        assert_eq!(receiver, Value::Object(obj));
+        assert_eq!(args.as_ref(), [argument]);
+        assert!(resume.accepted::<()>(Value::Boolean(false)).unwrap());
+        assert!(resume.accepted::<()>(Value::Null).unwrap());
+    };
     let value = Value::Number(2.0);
-    assert_eq!(
-        ready(set(&Local, &mut budget, &mut heap, obj, 12, value)).unwrap(),
-        Set::Setter(callable)
+    check_setter(
+        write(&mut heap, &mut budget, obj, 12, Action::Set(value)),
+        value,
     );
-    assert_eq!(
-        ready(set_length(&Local, &mut budget, &mut heap, obj, Length::MAX)).unwrap(),
-        Set::Setter(callable)
+    check_setter(
+        ready(length(&Local, &mut budget, &mut heap, obj, Length::MAX)).unwrap(),
+        Value::Number(Length::MAX.number()),
     );
-    assert!(delete(&Local, &mut budget, &mut heap, obj, 12).unwrap());
+    assert!(write(&mut heap, &mut budget, obj, 12, Action::Delete).is_none());
     assert!(ready(define(&Local, &mut budget, &mut heap, obj, 12, value)).unwrap());
     assert_eq!(
         data(heap.own(&Local, &mut budget, obj, key).unwrap(), true),
         value
     );
-    assert!(delete(&Local, &mut budget, &mut heap, obj, 12).unwrap());
-    assert!(!delete(&Local, &mut budget, &mut heap, parent, 12).unwrap());
-    heap.prevent_extensions(&Local, &mut budget, obj).unwrap();
+    assert!(write(&mut heap, &mut budget, obj, 12, Action::Delete).is_none());
     assert_eq!(
-        ready(set(&Local, &mut budget, &mut heap, obj, 12, value)).unwrap(),
-        Set::Setter(callable)
+        error(write(&mut heap, &mut budget, parent, 12, Action::Delete)),
+        ErrorKind::Type
+    );
+    heap.prevent_extensions(&Local, &mut budget, obj).unwrap();
+    check_setter(
+        write(&mut heap, &mut budget, obj, 12, Action::Set(value)),
+        value,
     );
     assert!(!ready(define(&Local, &mut budget, &mut heap, obj, 12, value)).unwrap());
 }
@@ -107,8 +141,11 @@ fn virtual_indices() {
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, Some(string))
         .unwrap();
     for i in [1, 11] {
-        assert!(!delete(&Local, &mut budget, &mut heap, string, i).unwrap());
-        assert!(delete(&Local, &mut budget, &mut heap, child, i).unwrap());
+        assert_eq!(
+            error(write(&mut heap, &mut budget, string, i, Action::Delete)),
+            ErrorKind::Type
+        );
+        assert!(write(&mut heap, &mut budget, child, i, Action::Delete).is_none());
         assert!(
             !ready(define(
                 &Local,
@@ -121,10 +158,8 @@ fn virtual_indices() {
             .unwrap()
         );
         for obj in [string, child] {
-            assert_eq!(
-                ready(set(&Local, &mut budget, &mut heap, obj, i, Value::Null)).unwrap(),
-                REJECT
-            );
+            let step = write(&mut heap, &mut budget, obj, i, Action::Set(Value::Null));
+            assert_eq!(error(step), ErrorKind::Type);
         }
         if i == 11 {
             assert!(heap.find_index(&Local, &mut budget, 11).unwrap().is_none());
@@ -142,15 +177,8 @@ fn virtual_indices() {
         );
     }
     assert_eq!(
-        ready(set_length(
-            &Local,
-            &mut budget,
-            &mut heap,
-            child,
-            Length::MAX
-        ))
-        .unwrap(),
-        REJECT
+        error(ready(length(&Local, &mut budget, &mut heap, child, Length::MAX)).unwrap()),
+        ErrorKind::Type
     );
 }
 
@@ -165,15 +193,13 @@ fn length_bounds() {
     let (mut heap, mut budget, frozen) = fixture(kind);
     for len in [Length::new(100).unwrap(), Length::MAX] {
         assert_eq!(
-            ready(set_length(&Local, &mut budget, &mut heap, frozen, len)).unwrap(),
-            REJECT
+            error(ready(length(&Local, &mut budget, &mut heap, frozen, len)).unwrap()),
+            ErrorKind::Type
         );
     }
     for i in [100, 4_294_967_294] {
-        assert_eq!(
-            ready(set(&Local, &mut budget, &mut heap, frozen, i, Value::Null)).unwrap(),
-            REJECT
-        );
+        let step = write(&mut heap, &mut budget, frozen, i, Action::Set(Value::Null));
+        assert_eq!(error(step), ErrorKind::Type);
         assert!(
             !ready(define(
                 &Local,
@@ -208,9 +234,10 @@ fn length_bounds() {
     let obj = heap
         .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
         .unwrap();
-    assert_eq!(
-        ready(set_length(&Local, &mut budget, &mut heap, obj, Length::MAX)).unwrap(),
-        Set::Written
+    assert!(
+        ready(length(&Local, &mut budget, &mut heap, obj, Length::MAX))
+            .unwrap()
+            .is_none()
     );
     assert_eq!(
         data(
@@ -232,15 +259,8 @@ fn length_bounds() {
         )
         .unwrap();
     assert_eq!(
-        ready(set_length(
-            &Local,
-            &mut budget,
-            &mut heap,
-            array,
-            Length::MAX
-        ))
-        .unwrap(),
-        Set::Error(ErrorKind::Range)
+        error(ready(length(&Local, &mut budget, &mut heap, array, Length::MAX)).unwrap()),
+        ErrorKind::Range
     );
 }
 
@@ -274,17 +294,9 @@ fn partial_truncation() {
         heap.batch().set_array_length(&Local, &mut budget, array, 0),
         Err(Fault::InvalidState)
     ));
-    assert_eq!(
-        ready(set_length(
-            &Local,
-            &mut budget,
-            &mut heap,
-            array,
-            Length::new(0).unwrap()
-        ))
-        .unwrap(),
-        REJECT
-    );
+    let zero = Length::new(0).unwrap();
+    let step = ready(length(&Local, &mut budget, &mut heap, array, zero)).unwrap();
+    assert_eq!(error(step), ErrorKind::Type);
     assert_eq!(
         heap.kind(array).unwrap(),
         ObjectKind::Array {
@@ -322,13 +334,13 @@ fn atomic_extension() {
         for fuel in 0..256 {
             policy.set(Resource::Fuel, Limit::Finite(fuel));
             let mut limited = Budget::new(&policy);
-            let result = ready(set(
+            let result = ready(begin(
                 &Local,
                 &mut limited,
                 &mut heap,
                 array,
                 12_345,
-                Value::Null,
+                Action::Set(Value::Null),
             ));
             assert_eq!(limited.used(Resource::HostOperations), 0);
             match result {
@@ -340,7 +352,7 @@ fn atomic_extension() {
                             .is_none()
                     );
                 }
-                Ok(Set::Written) => {
+                Ok(None) => {
                     assert_eq!(limited.used(Resource::Fuel), fuel);
                     assert_eq!(
                         heap.kind(array).unwrap(),
@@ -387,8 +399,6 @@ fn proxy(heap: &mut Heap<Local>, budget: &mut Budget) -> ObjectId {
 /// Delete and define consult own properties. Trap rejection is abrupt.
 #[test]
 fn inherited_proxy() {
-    use array_write::{Action, begin, length};
-    use call::CallStep;
     use intrinsic::Intrinsic;
     let mut budget = Budget::new(&Policy::default());
     let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
@@ -486,8 +496,7 @@ fn inherited_proxy() {
 /// name nor any descriptor fields. At success all attributes are own.
 #[test]
 fn atomic_definition_request() {
-    use array_write::{Action, begin};
-    use call::{Arguments, CallStep};
+    use call::Arguments;
     use intrinsic::Intrinsic;
 
     let mut policy = Policy::permissive();
@@ -568,13 +577,11 @@ fn inherited_namespace_set() {
             .unwrap();
         let index = 12_345;
         for obj in [parent, child] {
+            let step = write(&mut heap, &mut budget, obj, index, Action::Set(Value::Null));
+            assert_eq!(error(step), ErrorKind::Type);
             assert_eq!(
-                ready(set(&Local, &mut budget, &mut heap, obj, index, Value::Null)).unwrap(),
-                REJECT
-            );
-            assert_eq!(
-                ready(set_length(&Local, &mut budget, &mut heap, obj, Length::MAX)).unwrap(),
-                REJECT
+                error(ready(length(&Local, &mut budget, &mut heap, obj, Length::MAX)).unwrap()),
+                ErrorKind::Type
             );
         }
         assert!(
@@ -595,8 +602,6 @@ fn inherited_namespace_set() {
 /// Neither an existing name nor a newly staged name blocks that growth.
 #[test]
 fn definition_grows_before_staging() {
-    use array_write::{Action, begin};
-    use call::CallStep;
     use heap::{ProxyKind, ProxySlots};
     use intrinsic::{Intrinsic, ReflectMethod, WellKnownSymbol};
 

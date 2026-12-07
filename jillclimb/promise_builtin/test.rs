@@ -1,20 +1,20 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use bootstrap::initialize;
 use call::{BuiltinStep, Call, ErrorKind};
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, PromiseMethod};
-use jobs::{Function, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
+use jobs::{Callback, Function, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement};
 use policy::{Budget, Fault, Host, Policy, Resource};
 use promise_builtin::{Arguments, Resume, Step, call, invoke, next_job, resume};
 use property::{Descriptor, Kind};
-use value::{ObjectId, PropertyKey, Value};
+use value::{ObjectId, PropertyKey, RealmId, Value};
 
 struct Instance {
     budget: Budget,
@@ -196,17 +196,17 @@ impl Instance {
     }
 }
 
-struct CancelAt(Rc<Cell<usize>>);
+struct CancelAt(Arc<AtomicUsize>);
 
 impl Host for CancelAt {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.0.get() == 0
+        self.0.load(Relaxed) == 0
     }
 }
 
-struct View<T>(Vec<T>, Rc<Cell<usize>>);
+struct View<T>(Vec<T>, Arc<AtomicUsize>);
 
 impl<T> AsRef<[T]> for View<T> {
     fn as_ref(&self) -> &[T] {
@@ -216,7 +216,7 @@ impl<T> AsRef<[T]> for View<T> {
 
 impl<T> AsMut<[T]> for View<T> {
     fn as_mut(&mut self) -> &mut [T] {
-        self.1.set(self.1.get().saturating_sub(1));
+        let _ = self.1.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
         &mut self.0
     }
 }
@@ -226,11 +226,11 @@ impl HeapHost for CancelAt {
     type StringUnits = View<u16>;
 
     async fn heap_slots(&self, n: usize) -> Result<Self::HeapSlots, Self::Error> {
-        Ok(View(Local.heap_slots(n).await?, Rc::clone(&self.0)))
+        Ok(View(Local.heap_slots(n).await?, Arc::clone(&self.0)))
     }
 
     async fn string_units(&self, n: usize) -> Result<Self::StringUnits, Self::Error> {
-        Ok(View(Local.string_units(n).await?, Rc::clone(&self.0)))
+        Ok(View(Local.string_units(n).await?, Arc::clone(&self.0)))
     }
 }
 
@@ -238,7 +238,7 @@ impl JobHost for CancelAt {
     type JobBuffer = View<JobSlot>;
 
     async fn job_buffer(&self, n: usize) -> Result<Self::JobBuffer, Self::Error> {
-        Ok(View(Local.job_buffer(n).await?, Rc::clone(&self.0)))
+        Ok(View(Local.job_buffer(n).await?, Arc::clone(&self.0)))
     }
 }
 
@@ -263,7 +263,7 @@ where
 }
 
 fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
-    let host = CancelAt(Rc::new(Cell::new(usize::MAX)));
+    let host = CancelAt(Arc::new(AtomicUsize::new(usize::MAX)));
     let mut budget = Budget::new(policy);
     let mut heap = ready(initialize(&host, &mut budget)).unwrap();
     let mut queue = Jobs::new();
@@ -306,12 +306,23 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
                     rejected: Some(handler),
                     capability: None,
                 },
+                RealmId::PRIMARY,
             )
             .unwrap();
     } else if op == Transition::Dequeue {
         assert!(source.claim(pair));
         queue
-            .adopt(&host, &mut budget, &mut source, pair, target, handler)
+            .adopt(
+                &host,
+                &mut budget,
+                &mut source,
+                pair,
+                target,
+                Callback {
+                    function: handler,
+                    realm: RealmId::PRIMARY,
+                },
+            )
             .unwrap();
     }
     heap.set_kind(id, ObjectKind::Promise(source)).unwrap();
@@ -328,7 +339,7 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
         new_target: None,
         args: &[arg],
     };
-    host.0.set(view);
+    host.0.store(view, Relaxed);
     let result = match op {
         Transition::Dequeue => {
             ready(next_job(&host, &mut budget, &mut heap, &mut queue)).map(Option::unwrap)
@@ -363,7 +374,7 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
         assert_eq!(budget.used(Resource::Jobs), jobs);
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
-    view - host.0.get()
+    view - host.0.load(Relaxed)
 }
 
 fn returned_object(step: Step) -> ObjectId {

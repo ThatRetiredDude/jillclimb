@@ -25,6 +25,10 @@ fn ordering() {
          try {obj[key];false} catch(e) {e===obj}",
         "let obj={};obj[18446744073709551617n]=7;\
          obj['18446744073709551617']===7 && obj[0x10000000000000001n]===7",
+        "let calls=0, obj={}, key={toString(){ ++calls; return 97*103; }};\
+         obj[key]=1; obj[9991n]+=2; let value=obj[key];\
+         delete obj[key] && value===3 && calls===3 && obj[9991]===undefined",
+        "let obj=Object.create({get 23(){return this}}); obj[23]===obj && obj[23n]===obj",
         "let n=0;let a=[];let v={valueOf:function(){return ++n===1 ? 4294967298 : 2}};\
          let result=(a.length=v); result===v && n===2 && a.length===2",
         "Array[Symbol.species]===Array",

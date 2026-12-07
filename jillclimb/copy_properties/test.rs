@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::future::pending;
 use std::io::{self, ErrorKind as IoError};
 use std::pin::pin;
+use std::sync::Mutex;
 use std::task::{Context, Waker};
 
 use call::{BuiltinStep, CallStep, ErrorKind};
@@ -194,13 +194,13 @@ enum Reply {
     Cancel,
 }
 
-struct Storage(Cell<Reply>);
+struct Storage(Mutex<Reply>);
 
 impl Host for Storage {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        matches!(self.0.get(), Reply::Cancel)
+        matches!(*self.0.lock().unwrap(), Reply::Cancel)
     }
 }
 
@@ -209,7 +209,8 @@ impl HeapHost for Storage {
     type StringUnits = Vec<u16>;
 
     async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
-        match self.0.get() {
+        let reply = *self.0.lock().unwrap();
+        match reply {
             Reply::Refuse => Err(IoError::PermissionDenied.into()),
             Reply::Short => Ok(Vec::new()),
             Reply::Suspend => pending().await,
@@ -454,7 +455,7 @@ fn storage_interruptions() {
     for policy in [Policy::default(), Policy::permissive()] {
         for reply in [Reply::Refuse, Reply::Short, Reply::Suspend, Reply::Cancel] {
             for after_getter in [false, true] {
-                let host = Storage(Cell::new(Reply::Ready));
+                let host = Storage(Mutex::new(Reply::Ready));
                 let mut budget = Budget::new(&policy);
                 let mut heap = Heap::new();
                 ready(heap.reserve(&host, &mut budget, 4, 0)).unwrap();
@@ -489,13 +490,13 @@ fn storage_interruptions() {
                     ))
                     .unwrap();
                     let state = callback(step, function, source, &[]);
-                    host.0.set(reply);
+                    *host.0.lock().unwrap() = reply;
                     failed(
                         reply,
                         resume(&host, &mut budget, &mut heap, state, Ok(Value::Null)),
                     );
                 } else {
-                    host.0.set(reply);
+                    *host.0.lock().unwrap() = reply;
                     failed(
                         reply,
                         begin(
@@ -511,7 +512,7 @@ fn storage_interruptions() {
                 assert!(!heap.has_work());
                 assert_eq!(budget.used(Resource::MemoryBytes), before);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
-                host.0.set(Reply::Ready);
+                *host.0.lock().unwrap() = Reply::Ready;
                 let mut observer = Budget::new(&policy);
                 assert!(
                     heap.own(&host, &mut observer, target, key)
@@ -682,7 +683,7 @@ fn interrupted_trap_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
         for reply in [Reply::Refuse, Reply::Short, Reply::Suspend, Reply::Cancel] {
             for after_keys in [false, true] {
-                let host = Storage(Cell::new(Reply::Ready));
+                let host = Storage(Mutex::new(Reply::Ready));
                 let mut budget = Budget::new(&policy);
                 let mut heap = ready(bootstrap::initialize(&host, &mut budget)).unwrap();
                 ready(heap.reserve(&host, &mut budget, 8, 8)).unwrap();
@@ -729,7 +730,7 @@ fn interrupted_trap_storage() {
                     else {
                         panic!()
                     };
-                    host.0.set(reply);
+                    *host.0.lock().unwrap() = reply;
                     failed(
                         reply,
                         resume(
@@ -741,13 +742,13 @@ fn interrupted_trap_storage() {
                         ),
                     );
                 } else {
-                    host.0.set(reply);
+                    *host.0.lock().unwrap() = reply;
                     failed(
                         reply,
                         begin(&host, &mut budget, &mut heap, object, proxy, &[symbol]),
                     );
                 }
-                host.0.set(Reply::Ready);
+                *host.0.lock().unwrap() = Reply::Ready;
                 assert!(!heap.has_work());
                 assert_eq!(budget.used(Resource::MemoryBytes), before);
                 assert_eq!(budget.used(Resource::HostOperations), 0);

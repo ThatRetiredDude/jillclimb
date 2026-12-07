@@ -80,7 +80,7 @@ impl List<'_> {
                 to_object_in(host, budget, &mut scratch, locales)?.ok_or(Fault::InvalidState)?;
             scratch.prototype(wrapper)?.ok_or(Fault::InvalidState)?
         };
-        let Some(length) = pin!(length_of(host, budget, heap, object)).await? else {
+        let Some(length) = length_of(host, budget, heap, object)? else {
             return Ok(Err(ErrorKind::Type));
         };
         let length = length.get();
@@ -144,7 +144,6 @@ impl List<'_> {
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-        goal: Goal,
     ) -> Result<Result<Size, ErrorKind>, Fault<H::Error>>
     where
         H: HeapHost,
@@ -161,24 +160,14 @@ impl List<'_> {
             else {
                 return Ok(Err(ErrorKind::Range));
             };
-            if goal == Goal::Validate || (goal == Goal::First && size.slots != 0) {
-                continue;
-            }
             let length = canonicalize(tag, None, || budget.charge(host, Resource::Fuel, 1))
                 .map_err(canonical_fault)?;
-            if goal == Goal::Array {
-                size.slots = size.slots.checked_add(1).ok_or(Fault::Overflow)?;
-                size.units = size.units.checked_add(length).ok_or(Fault::Overflow)?;
-            } else {
-                size.slots = 1;
-                size.units = size.units.max(length);
-            }
+            size.slots = size.slots.checked_add(1).ok_or(Fault::Overflow)?;
+            size.units = size.units.checked_add(length).ok_or(Fault::Overflow)?;
         }
-        if goal == Goal::Array {
-            let (slots, units) = list_capacity(size.slots).ok_or(Fault::Overflow)?;
-            size.slots = size.slots.checked_add(slots).ok_or(Fault::Overflow)?;
-            size.units = size.units.checked_add(units).ok_or(Fault::Overflow)?;
-        }
+        let (slots, units) = list_capacity(size.slots).ok_or(Fault::Overflow)?;
+        size.slots = size.slots.checked_add(slots).ok_or(Fault::Overflow)?;
+        size.units = size.units.checked_add(units).ok_or(Fault::Overflow)?;
         Ok(Ok(size))
     }
 
@@ -260,111 +249,12 @@ impl List<'_> {
         batch.commit();
         Ok(Some(id))
     }
-
-    fn find<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        heap: &mut Heap<H>,
-        goal: Goal,
-    ) -> Result<Option<StringId>, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
-        let available = (goal == Goal::FirstEnglish).then_some(Available::English);
-        for index in 0..self.len() {
-            if let Some(tag) = self.canonical(host, budget, heap, index, available)? {
-                return Ok(Some(tag));
-            }
-        }
-        Ok(None)
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Goal {
-    Validate,
-    First,
-    FirstEnglish,
-    Array,
 }
 
 #[derive(Default)]
 struct Size {
     slots: usize,
     units: usize,
-}
-
-/// Validate requests for a single-locale service with no relevant keys.
-pub async fn validate<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    locales: Value,
-) -> Result<Result<(), ErrorKind>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let list = match pin!(List::open(host, budget, heap, locales)).await? {
-        Ok(list) => list,
-        Err(error) => return Ok(Err(error)),
-    };
-    Ok(list
-        .measure(host, budget, heap, Goal::Validate)?
-        .map(|_| ()))
-}
-
-/// Canonicalize the first request after checking the complete locale list.
-pub fn first<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    locales: Value,
-) -> impl Future<Output = Result<Result<Option<StringId>, ErrorKind>, Fault<H::Error>>>
-where
-    H: HeapHost,
-{
-    select(host, budget, heap, locales, Goal::First)
-}
-
-/// Return the first canonical request that matches en, including extensions.
-pub fn first_english<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    locales: Value,
-) -> impl Future<Output = Result<Result<Option<StringId>, ErrorKind>, Fault<H::Error>>>
-where
-    H: HeapHost,
-{
-    select(host, budget, heap, locales, Goal::FirstEnglish)
-}
-
-/// Inspect the first matching request without retaining its canonical string.
-/// The borrowed spelling and its temporary heap ID cannot escape.
-pub async fn with_english<H, T>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    locales: Value,
-    inspect: impl FnOnce(&mut Budget, Option<&[u16]>) -> Result<T, Fault<H::Error>>,
-) -> Result<Result<T, ErrorKind>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let goal = Goal::FirstEnglish;
-    let list = match pin!(prepare(host, budget, heap, locales, goal)).await? {
-        Ok(list) => list,
-        Err(error) => return Ok(Err(error)),
-    };
-    let mut scratch = heap.batch();
-    let tag = match list.find(host, budget, &mut scratch, goal)? {
-        Some(id) => Some(scratch.string(id)?),
-        None => None,
-    };
-    let result = inspect(budget, tag)?;
-    budget.check(host)?;
-    Ok(Ok(result))
 }
 
 /// Inspect an already selected request in canonical form. The temporary
@@ -392,6 +282,24 @@ where
     Ok(Some(result))
 }
 
+/// Apply an already converted `numberingSystem` option during
+/// `ResolveLocale`. An unsupported but well-formed type preserves the
+/// selected system. Only a changed system supersedes a locale extension.
+pub fn system_option<H>(
+    host: &H,
+    budget: &mut Budget,
+    current: System,
+    name: &[u16],
+) -> Result<Result<System, ErrorKind>, Fault<H::Error>>
+where
+    H: Host,
+{
+    if !language_tag::is_well_formed_type(name, || budget.charge(host, Resource::Fuel, 1))? {
+        return Ok(Err(ErrorKind::Range));
+    }
+    Ok(Ok(System::parse(name).unwrap_or(current)))
+}
+
 /// Resolve a request selected with `Available::Number`. No temporary
 /// heap reference to the canonical spelling escapes the inspection.
 pub fn number<H>(
@@ -410,34 +318,6 @@ where
     })
 }
 
-/// Extract a supported Unicode numbering system from the original spelling
-/// of an already validated request. Release temporary canonical text.
-pub async fn numbering_system<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    selected: Option<StringId>,
-) -> Result<Option<System>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let system = pin!(with_selected(
-        host,
-        budget,
-        heap,
-        selected,
-        |budget, tag| {
-            if Available::English.matches(tag) {
-                system_keyword(host, budget, tag)
-            } else {
-                Ok(None)
-            }
-        }
-    ))
-    .await?;
-    Ok(system.flatten())
-}
-
 /// Read the numbering system from an already canonicalized tag.
 pub fn system_keyword<H>(
     host: &H,
@@ -454,48 +334,6 @@ where
         .and_then(System::parse))
 }
 
-async fn select<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    locales: Value,
-    goal: Goal,
-) -> Result<Result<Option<StringId>, ErrorKind>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let prepared = pin!(prepare(host, budget, heap, locales, goal)).await?;
-    match prepared {
-        Ok(list) => Ok(Ok(list.find(host, budget, heap, goal)?)),
-        Err(error) => Ok(Err(error)),
-    }
-}
-
-async fn prepare<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    locales: Value,
-    goal: Goal,
-) -> Result<Result<List<'static>, ErrorKind>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    let list = match pin!(List::open(host, budget, heap, locales)).await? {
-        Ok(list) => list,
-        Err(error) => return Ok(Err(error)),
-    };
-    let size = match list.measure(host, budget, heap, goal)? {
-        Ok(size) => size,
-        Err(error) => return Ok(Err(error)),
-    };
-    if size.slots == 0 {
-        return Ok(Ok(List::Empty));
-    }
-    pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
-    Ok(Ok(list))
-}
-
 /// Build an ordered array from the already observed, validated primitive
 /// spellings retained by the VM. The original array-like object is never read again.
 pub async fn collected<H>(
@@ -509,31 +347,11 @@ where
 {
     let list = List::Prepared(tags);
     let size = list
-        .measure(host, budget, heap, Goal::Array)?
+        .measure(host, budget, heap)?
         .map_err(|_| Fault::InvalidState)?;
     pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
     let result = list.collect(host, budget, heap, None)?;
     Ok(Value::Object(result))
-}
-
-/// Filter an ordered, canonical list against the service's available locales.
-pub fn supported<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    locales: Value,
-    options: Value,
-) -> impl Future<Output = Result<BuiltinStep, Fault<H::Error>>>
-where
-    H: HeapHost,
-{
-    array(
-        host,
-        budget,
-        heap,
-        locales,
-        Locales::Supported(Available::English, options),
-    )
 }
 
 /// Create a fresh array in request order, removing canonical duplicates.
@@ -551,7 +369,7 @@ where
         Ok(list) => list,
         Err(error) => return Ok(BuiltinStep::Error(error)),
     };
-    let size = match list.measure(host, budget, heap, Goal::Array)? {
+    let size = match list.measure(host, budget, heap)? {
         Ok(size) => size,
         Err(error) => return Ok(BuiltinStep::Error(error)),
     };

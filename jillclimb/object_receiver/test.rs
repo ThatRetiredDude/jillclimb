@@ -1,10 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use access::Get;
-use call::CallStep;
+use call::{BuiltinStep::Return, CallStep, CallStep::Complete};
 use heap::{Heap, HeapHost, ObjectKind, ProxyKind, ProxySlots};
 use heap_test_host::{Local, ready};
 use intrinsic::{Builtin, Intrinsic, ReflectMethod, StringMethod, WellKnownSymbol};
@@ -13,15 +12,15 @@ use policy::{Budget, Fault, Host, Policy};
 use property::{Change, Descriptor, Partial};
 use value::{PropertyKey, StringId, Value};
 
-struct Probe(Cell<usize>);
+struct Probe(AtomicUsize);
 
 impl Host for Probe {
     type Error = <Local as Host>::Error;
 
     fn cancelled(&self) -> bool {
-        let left = self.0.get();
-        self.0.set(left.saturating_sub(1));
-        left == 0
+        self.0
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_err()
     }
 }
 
@@ -48,7 +47,7 @@ fn wrapper_publication() {
 }
 
 fn publish(policy: &Policy, left: usize) -> bool {
-    let host = Probe(Cell::new(usize::MAX));
+    let host = Probe(AtomicUsize::new(usize::MAX));
     let mut heap = Heap::new();
     let mut budget = Budget::new(policy);
     let count = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 12;
@@ -79,32 +78,43 @@ fn publish(policy: &Policy, left: usize) -> bool {
     let subject = Value::String(heap.intern_str(&host, &mut budget, "ab").unwrap());
     let mut receiver = Receiver::new(subject).unwrap();
     let slots = heap.slot_count().unwrap();
-    let got = ready(receiver.lookup(&host, &mut budget, &mut heap, &[49])).unwrap();
-    let Some(Get::Value(Value::String(unit))) = got else {
+    let got = ready(receiver.get(&host, &mut budget, &mut heap, &[49])).unwrap();
+    let Complete(Return(Value::String(unit))) = got else {
         panic!()
     };
     assert_eq!(heap.string(unit).unwrap(), &[98]);
-    assert_eq!(
-        ready(receiver.lookup(&host, &mut budget, &mut heap, &[50])).unwrap(),
-        None
-    );
+    assert!(matches!(
+        ready(receiver.has(&host, &mut budget, &mut heap, &[50])).unwrap(),
+        Complete(Return(Value::Boolean(false)))
+    ));
+    assert!(matches!(
+        ready(receiver.get(&host, &mut budget, &mut heap, &[50])).unwrap(),
+        Complete(Return(Value::Undefined))
+    ));
     assert_eq!(receiver.value(), subject);
     assert_eq!(heap.slot_count().unwrap(), slots);
 
-    host.0.set(left);
-    let result = ready(receiver.lookup(&host, &mut budget, &mut heap, &[112]));
+    host.0.store(left, Relaxed);
+    let result = ready(receiver.get(&host, &mut budget, &mut heap, &[112]));
     match result {
         Err(Fault::Cancelled) => {
             assert_eq!(heap.slot_count().unwrap(), slots);
             assert_eq!(receiver.value(), subject);
             return false;
         }
-        Ok(Some(Get::Getter(callee))) => {
+        Ok(CallStep::Call {
+            callee,
+            receiver: this,
+            args,
+            ..
+        }) => {
             assert_eq!(callee, get);
+            assert_eq!(this, receiver.value());
+            assert!(args.as_ref().is_empty());
         }
         other => panic!("{other:?}"),
     }
-    host.0.set(usize::MAX);
+    host.0.store(usize::MAX, Relaxed);
     let Value::Object(wrapper) = receiver.value() else {
         panic!()
     };
@@ -119,10 +129,14 @@ fn publish(policy: &Policy, left: usize) -> bool {
         )
         .unwrap()
     );
-    assert_eq!(
-        ready(receiver.lookup(&host, &mut budget, &mut heap, &[112])).unwrap(),
-        Some(Get::Value(Value::Undefined))
-    );
+    assert!(matches!(
+        ready(receiver.has(&host, &mut budget, &mut heap, &[112])).unwrap(),
+        Complete(Return(Value::Boolean(true)))
+    ));
+    assert!(matches!(
+        ready(receiver.get(&host, &mut budget, &mut heap, &[112])).unwrap(),
+        Complete(Return(Value::Undefined))
+    ));
     assert_eq!(receiver.value(), Value::Object(wrapper));
     true
 }
@@ -136,7 +150,7 @@ fn invalid_input() {
     let mut budget = Budget::new(&Policy::default());
     let mut receiver = Receiver::new(Value::String(StringId::new(0))).unwrap();
     assert!(matches!(
-        ready(receiver.lookup(&Local, &mut budget, &mut heap, &[])),
+        ready(receiver.get(&Local, &mut budget, &mut heap, &[])),
         Err(Fault::InvalidState)
     ));
     assert_eq!(heap.slot_count().unwrap(), 0);
@@ -152,7 +166,7 @@ fn intercepted_wrapper() {
 }
 
 fn intercepted(policy: &Policy, left: usize) -> bool {
-    let host = Probe(Cell::new(usize::MAX));
+    let host = Probe(AtomicUsize::new(usize::MAX));
     let mut heap = Heap::new();
     let mut budget = Budget::new(policy);
     let count = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 12;
@@ -197,9 +211,9 @@ fn intercepted(policy: &Policy, left: usize) -> bool {
     assert_eq!(heap.slot_count().unwrap(), slots);
 
     let name = [65, 0xd800];
-    host.0.set(left);
+    host.0.store(left, Relaxed);
     let step = ready(receiver.get(&host, &mut budget, &mut heap, &name));
-    host.0.set(usize::MAX);
+    host.0.store(usize::MAX, Relaxed);
     let step = match step {
         Ok(step) => step,
         Err(Fault::Cancelled) => {

@@ -78,11 +78,7 @@ impl Write {
         proxy_trap::reflect(
             heap,
             ReflectMethod::Set,
-            Arguments::Three([
-                Value::Object(self.receiver),
-                key_list::as_value(self.key),
-                self.value,
-            ]),
+            Arguments::Three([Value::Object(self.receiver), self.key.value(), self.value]),
             Resume(Next::Write),
         )
     }
@@ -123,7 +119,7 @@ where
         return proxy_trap::reflect(
             heap,
             ReflectMethod::GetOwnPropertyDescriptor,
-            Arguments::Two([call.receiver, key_list::as_value(key)]),
+            Arguments::Two([call.receiver, key.value()]),
             Resume(Next::Own(write)),
         );
     }

@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
 use std::convert::Infallible;
 use std::future::{Future, pending};
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
@@ -20,20 +20,21 @@ use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer
 
 #[derive(Default)]
 struct Storage {
-    code: Cell<Mode>,
-    skip_code: Cell<usize>,
-    slots: Cell<Mode>,
-    short_code: Rc<Cell<bool>>,
-    short_slots: Rc<Cell<bool>>,
-    cancel_after: Cell<Option<usize>>,
+    code: Mutex<Mode>,
+    skip_code: AtomicUsize,
+    slots: Mutex<Mode>,
+    short_code: Arc<AtomicBool>,
+    short_slots: Arc<AtomicBool>,
+    cancel_after: Mutex<Option<usize>>,
 }
 
 impl Host for Storage {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        if let Some(left) = self.cancel_after.get() {
-            self.cancel_after.set(Some(left.saturating_sub(1)));
+        let mut countdown = self.cancel_after.lock().unwrap();
+        if let Some(left) = *countdown {
+            *countdown = Some(left.saturating_sub(1));
             left == 0
         } else {
             false
@@ -61,15 +62,18 @@ impl CodeHost for Storage {
     }
 
     async fn bytecode_buffer(&self, size: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
-        let mode = if let Some(left) = self.skip_code.get().checked_sub(1) {
-            self.skip_code.set(left);
+        let mode = if self
+            .skip_code
+            .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+            .is_ok()
+        {
             Mode::Success
         } else {
-            self.code.get()
+            *self.code.lock().unwrap()
         };
         Ok(View(
             mode.allocate(size).await?,
-            Rc::clone(&self.short_code),
+            Arc::clone(&self.short_code),
         ))
     }
 }
@@ -78,18 +82,21 @@ impl ProgramHost for Storage {
     type ProgramBuffer = View<ProgramSlot<View<u8>>>;
 
     async fn program_buffer(&self, size: usize) -> Result<Self::ProgramBuffer, Self::Error> {
+        let mode = *self.slots.lock().unwrap();
         Ok(View(
-            self.slots.get().allocate(size).await?,
-            Rc::clone(&self.short_slots),
+            mode.allocate(size).await?,
+            Arc::clone(&self.short_slots),
         ))
     }
 }
 
-struct View<T>(Vec<T>, Rc<Cell<bool>>);
+struct View<T>(Vec<T>, Arc<AtomicBool>);
 
 impl<T> View<T> {
     fn len(&self) -> usize {
-        self.0.len().saturating_sub(usize::from(self.1.get()))
+        self.0
+            .len()
+            .saturating_sub(usize::from(self.1.load(Relaxed)))
     }
 }
 
@@ -276,16 +283,16 @@ fn incomplete_retained_storage() {
         }
         let used = budget.used(Resource::MemoryBytes);
         for short in [&host.short_code, &host.short_slots] {
-            short.set(true);
+            short.store(true, Relaxed);
             assert!(matches!(
                 programs.function(CodeId(0), FunctionId(0)),
                 Err(Fault::Capacity)
             ));
-            short.set(false);
+            short.store(false, Relaxed);
             let meta = programs.function(CodeId(0), FunctionId(0)).unwrap();
             assert_eq!(meta.entry, Target(1));
         }
-        host.short_slots.set(true);
+        host.short_slots.store(true, Relaxed);
         assert!(matches!(
             programs.import_meta(CodeId(1)),
             Err(Fault::Capacity)
@@ -297,7 +304,7 @@ fn incomplete_retained_storage() {
         assert_eq!(budget.used(Resource::MemoryBytes), used);
         assert_eq!(budget.used(Resource::Modules), 1);
         assert_eq!(budget.used(Resource::HostOperations), 0);
-        host.short_slots.set(false);
+        host.short_slots.store(false, Relaxed);
         assert_eq!(*programs.import_meta(CodeId(1)).unwrap(), None);
         assert_eq!(
             ready(programs.retain(&host, &mut budget, &module)).unwrap(),
@@ -319,7 +326,7 @@ fn refused_growth() {
         let bytes = budget.used(Resource::MemoryBytes);
         for injection in [&host.code, &host.slots] {
             for mode in [Mode::Refuse, Mode::Short, Mode::Long, Mode::Pending] {
-                injection.set(mode);
+                *injection.lock().unwrap() = mode;
                 {
                     let future = programs.retain(&host, &mut budget, &program);
                     let result = pin!(future).poll(&mut Context::from_waker(Waker::noop()));
@@ -340,7 +347,7 @@ fn refused_growth() {
                     Err(Fault::InvalidState)
                 ));
             }
-            injection.set(Mode::Success);
+            *injection.lock().unwrap() = Mode::Success;
         }
         assert_eq!(
             ready(programs.retain(&host, &mut budget, &program)).unwrap(),
@@ -363,7 +370,7 @@ fn cancel_during_move() {
         }
         let bytes = budget.used(Resource::MemoryBytes);
         let fuel = budget.used(Resource::Fuel);
-        host.cancel_after.set(Some(poll));
+        *host.cancel_after.lock().unwrap() = Some(poll);
         let result = ready(programs.retain(&host, &mut budget, &program));
         if result.is_ok() {
             return;
@@ -425,7 +432,7 @@ fn peak() {
 #[test]
 fn owned_code() {
     let host = Storage::default();
-    host.code.set(Mode::Refuse);
+    *host.code.lock().unwrap() = Mode::Refuse;
     let mut programs = Programs::new();
     let code = code();
     let size = code.byte_len();
@@ -738,8 +745,8 @@ fn snapshot_storage_errors() {
         let (atoms, saved) = save(&programs, &budget);
         for (cell, skip) in [(&host.slots, 0), (&host.code, 0), (&host.code, 1)] {
             for mode in [Mode::Refuse, Mode::Short, Mode::Long] {
-                cell.set(mode);
-                host.skip_code.set(skip);
+                *cell.lock().unwrap() = mode;
+                host.skip_code.store(skip, Relaxed);
                 let result = restore(&host, &atoms, &saved, &policy);
                 if matches!(mode, Mode::Refuse) {
                     assert!(matches!(result, Err(SnapshotError::Fault(Fault::Host(_)))));
@@ -747,8 +754,8 @@ fn snapshot_storage_errors() {
                     assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
                 }
             }
-            cell.set(Mode::Pending);
-            host.skip_code.set(skip);
+            *cell.lock().unwrap() = Mode::Pending;
+            host.skip_code.store(skip, Relaxed);
             let mut input = Input(atoms.iter());
             let (mut decoder, mut balance) =
                 Decoder::new(&host, &mut input, &saved, &policy, 7).unwrap();
@@ -762,7 +769,7 @@ fn snapshot_storage_errors() {
             }
             assert_eq!(balance.used(Resource::MemoryBytes), 0);
             assert_eq!(balance.used(Resource::HostOperations), 0);
-            cell.set(Mode::Success);
+            *cell.lock().unwrap() = Mode::Success;
             restore(&host, &atoms, &saved, &policy).unwrap();
         }
     }
@@ -781,7 +788,7 @@ fn cancelled_snapshot() {
     }
     let (atoms, saved) = save(&programs, &budget);
     for poll in 0..1000 {
-        host.cancel_after.set(Some(poll));
+        *host.cancel_after.lock().unwrap() = Some(poll);
         let result = restore(&host, &atoms, &saved, &policy);
         if result.is_ok() {
             return;
@@ -803,7 +810,7 @@ fn module_count() {
     let mut programs = Programs::new();
     let mut budget = Budget::new(&policy);
     let code = module();
-    host.slots.set(Mode::Refuse);
+    *host.slots.lock().unwrap() = Mode::Refuse;
     let guard = budget
         .reserve(&host, Resource::MemoryBytes, code.byte_len())
         .unwrap();
@@ -813,7 +820,7 @@ fn module_count() {
     ));
     assert_eq!(budget.used(Resource::Modules), 0);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    host.slots.set(Mode::Success);
+    *host.slots.lock().unwrap() = Mode::Success;
     ready(programs.retain(&host, &mut budget, &module())).unwrap();
     let code = module();
     let guard = budget
@@ -822,7 +829,7 @@ fn module_count() {
     ready(programs.adopt(&host, code, guard)).unwrap();
     assert_eq!(budget.used(Resource::Modules), 2);
     let (atoms, saved) = save(&programs, &budget);
-    host.slots.set(Mode::Refuse);
+    *host.slots.lock().unwrap() = Mode::Refuse;
     for limit in [0, 1] {
         policy.set(Resource::Modules, Limit::Finite(limit));
         assert!(matches!(
@@ -830,7 +837,7 @@ fn module_count() {
             Err(SnapshotError::Fault(Fault::Exhausted(Resource::Modules)))
         ));
     }
-    host.slots.set(Mode::Success);
+    *host.slots.lock().unwrap() = Mode::Success;
     policy.set(Resource::Modules, Limit::Finite(2));
     let (mut restored, mut budget) = restore(&host, &atoms, &saved, &policy).unwrap();
     assert_eq!(budget.used(Resource::Modules), 2);
@@ -918,7 +925,7 @@ fn pending_growth_faults() {
         let token = ready(pending.push(&host, copy, memory)).unwrap();
         let before = budget.used(Resource::MemoryBytes);
         for mode in [Mode::Refuse, Mode::Short, Mode::Long, Mode::Pending] {
-            host.slots.set(mode);
+            *host.slots.lock().unwrap() = mode;
             let (copy, memory) = ready(original.duplicate(&host, &mut budget)).unwrap();
             {
                 let mut task = pin!(pending.push(&host, copy, memory));
@@ -932,7 +939,7 @@ fn pending_growth_faults() {
             }
             assert_eq!(budget.used(Resource::MemoryBytes), before);
         }
-        host.slots.set(Mode::Success);
+        *host.slots.lock().unwrap() = Mode::Success;
         let (copy, memory) = ready(original.duplicate(&host, &mut budget)).unwrap();
         let second = ready(pending.push(&host, copy, memory)).unwrap();
         for token in [second, token] {

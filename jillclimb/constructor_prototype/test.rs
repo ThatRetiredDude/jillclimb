@@ -79,6 +79,60 @@ fn ordinary() {
     );
 }
 
+/// `GetFunctionRealm` follows the original constructor through foreign
+/// proxies and bound functions, even when their allocation realms differ.
+#[test]
+fn foreign_target() {
+    use core::num::NonZeroU32;
+    use value::RealmId;
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let (slots, units) = bootstrap::additional_capacity().unwrap();
+    ready(heap.reserve(&Local, &mut budget, slots, units)).unwrap();
+    let mut batch = heap.batch();
+    bootstrap::populate(&Local, &mut budget, &mut batch, NonZeroU32::MIN).unwrap();
+    let target = batch.intrinsic(Intrinsic::Object).unwrap();
+    let expected = batch.intrinsic(DEFAULT).unwrap();
+    batch.enter_realm(RealmId::PRIMARY).unwrap();
+    batch.commit();
+    let handler = heap.intrinsic(Intrinsic::ObjectPrototype).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 3, 0)).unwrap();
+    let proxy = heap
+        .create_object(
+            &Local,
+            &mut budget,
+            ObjectKind::Proxy {
+                kind: ProxyKind::Constructor,
+                slots: Some(ProxySlots { target, handler }),
+            },
+            None,
+        )
+        .unwrap();
+    let bound = heap
+        .create_bound_function(&Local, &mut budget, proxy, None, Value::Null, &[])
+        .unwrap();
+    assert_ne!(expected, heap.intrinsic(DEFAULT).unwrap());
+    for new_target in [target, proxy, bound] {
+        assert_eq!(
+            finish(&Local, &mut budget, &heap, new_target, Value::Null, DEFAULT).unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            finish(
+                &Local,
+                &mut budget,
+                &heap,
+                new_target,
+                Value::Object(handler),
+                DEFAULT
+            )
+            .unwrap(),
+            Some(handler)
+        );
+    }
+}
+
 /// Revocation during the property read matters only for non-object
 /// results, even if a bound constructor hides the revoked proxy.
 #[test]

@@ -2,17 +2,18 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
+use std::error::Error;
 use std::future::pending;
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use bytecode::{
-    BinaryOp, Builder, CodeHost, CompileOptions, Condition, Constant, ConstantId, Cursor,
-    Declaration, Function, FunctionKind, Instruction, Layout, Program, Register, Sections, Target,
-    Text, UnaryOp,
+    BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, ConstantId,
+    Cursor, Declaration, Forward, Function, FunctionKind, Instruction, Layout, PatchOwner, Program,
+    Register, Sections, Target, Text, UnaryOp,
 };
 use policy::{Budget, Fault, Host, Limit, Policy, Reservation, Resource};
 
@@ -22,10 +23,10 @@ const TINY: Layout = layout(1, 0, 1);
 #[derive(Default)]
 struct Storage {
     mode: Mode,
-    cancelled: Cell<bool>,
-    token: Rc<()>,
-    requests: Cell<usize>,
-    visible: Rc<Cell<Option<usize>>>,
+    cancelled: AtomicBool,
+    token: Arc<()>,
+    requests: AtomicUsize,
+    visible: Arc<Mutex<Option<usize>>>,
 }
 
 impl Storage {
@@ -47,7 +48,7 @@ impl Storage {
     }
 
     fn assert_released(&self, budget: &Budget) {
-        assert_eq!(Rc::strong_count(&self.token), 1);
+        assert_eq!(Arc::strong_count(&self.token), 1);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(budget.used(Resource::HostOperations), 0);
     }
@@ -57,7 +58,7 @@ impl Host for Storage {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -87,7 +88,7 @@ impl CodeHost for Storage {
     }
 
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Buffer, Self::Error> {
-        self.requests.set(self.requests.get() + 1);
+        self.requests.fetch_add(1, Relaxed);
         if self.mode == Mode::Refuse {
             return Err(io::ErrorKind::QuotaExceeded.into());
         }
@@ -96,10 +97,11 @@ impl CodeHost for Storage {
         let buffer = Buffer {
             // Reserve one extra byte so a later view can grow in place.
             bytes: vec![0xff; end + 1],
-            visible: Rc::clone(&self.visible),
+            mode: self.mode,
+            visible: Arc::clone(&self.visible),
             read_start: usize::from(self.mode == Mode::ShortRead || self.mode == Mode::Offset),
             write_trim: usize::from(self.mode == Mode::ShortWrite || self.mode == Mode::Offset),
-            _token: Rc::clone(&self.token),
+            _token: Arc::clone(&self.token),
         };
         if self.mode == Mode::Suspend {
             pending::<()>().await;
@@ -118,19 +120,21 @@ enum Mode {
     Offset,
     Refuse,
     Suspend,
+    Flip(usize),
 }
 
 struct Buffer {
     bytes: Vec<u8>,
+    mode: Mode,
     read_start: usize,
     write_trim: usize,
-    _token: Rc<()>,
-    visible: Rc<Cell<Option<usize>>>,
+    _token: Arc<()>,
+    visible: Arc<Mutex<Option<usize>>>,
 }
 
 impl Buffer {
     fn end(&self) -> usize {
-        self.visible.get().unwrap_or(self.bytes.len() - 1)
+        self.visible.lock().unwrap().unwrap_or(self.bytes.len() - 1)
     }
 }
 
@@ -143,6 +147,9 @@ impl AsRef<[u8]> for Buffer {
 impl AsMut<[u8]> for Buffer {
     fn as_mut(&mut self) -> &mut [u8] {
         let len = self.end() - self.write_trim;
+        if let Mode::Flip(index) = self.mode {
+            self.bytes[index] ^= 1;
+        }
         &mut self.bytes[..len]
     }
 }
@@ -218,7 +225,7 @@ fn operand_bounds() {
                 assert_eq!(program.instruction(Target(1)), Some(instruction));
             } else {
                 assert!(
-                    matches!(program, Err(Fault::InvalidState)),
+                    matches!(program, Err(Fault::Bytecode(BytecodeError::Operand))),
                     "{instruction:?}"
                 );
             }
@@ -269,11 +276,103 @@ fn jump_bounds() {
             target: Target(index),
         })
         .unwrap();
+        let result = ready(code.finish(&host, &mut guard));
+        if index == 0 {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(Fault::Bytecode(BytecodeError::ControlFlow))
+            ));
+        }
+    }
+}
+
+/// Any change to a reserved instruction, including padding, invalidates the
+/// patch. Neither policy can publish the partly written image.
+#[test]
+fn changed_pending_instruction() {
+    let width = TINY.byte_len(0, Sections::default()).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for index in 0..width {
+            let host = Storage {
+                mode: Mode::Flip(index),
+                ..Storage::default()
+            };
+            let mut budget = Budget::new(&policy);
+            let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
+            let mut owner = PatchOwner::default();
+            let mut writer = code.writer(&mut owner);
+            let patch = writer.forward(Forward::Jump).unwrap();
+            let error = writer.patch(patch, Target(0)).unwrap_err();
+            assert!(matches!(error, Fault::Bytecode(BytecodeError::StalePatch)));
+            assert_eq!(
+                error.source().unwrap().downcast_ref::<BytecodeError>(),
+                Some(&BytecodeError::StalePatch)
+            );
+            assert!(matches!(
+                ready(code.finish(&host, &mut guard)),
+                Err(Fault::Bytecode(BytecodeError::Incomplete))
+            ));
+            drop(guard);
+            host.assert_released(&budget);
+        }
+    }
+}
+
+/// A failed reservation is retryable. A short or oversized view during
+/// resolution leaves the instruction pending even after capacity recovers.
+#[test]
+fn changed_pending_extent() {
+    let layout = layout(1, 0, 2);
+    let size = layout.byte_len(0, Sections::default()).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        for end in [size - 1, size + 1] {
+            let mut budget = Budget::new(&policy);
+            let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
+            let mut owner = PatchOwner::default();
+            let mut writer = code.writer(&mut owner);
+            *host.visible.lock().unwrap() = Some(end);
+            assert!(matches!(
+                writer.forward(Forward::Jump),
+                Err(Fault::Capacity)
+            ));
+            assert_eq!(writer.current(), Target(0));
+            *host.visible.lock().unwrap() = None;
+            let patch = writer.forward(Forward::Jump).unwrap();
+            let to = writer.emit(RETURN).unwrap();
+            *host.visible.lock().unwrap() = Some(end);
+            assert!(matches!(writer.patch(patch, to), Err(Fault::Capacity)));
+            *host.visible.lock().unwrap() = None;
+            assert!(matches!(
+                ready(code.finish(&host, &mut guard)),
+                Err(Fault::Bytecode(BytecodeError::Incomplete))
+            ));
+            drop(guard);
+            host.assert_released(&budget);
+        }
+    }
+}
+
+/// Even a complete last patch grants no right to publish after cancellation.
+#[test]
+fn cancelled_after_patch() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
+        let mut owner = PatchOwner::default();
+        let mut writer = code.writer(&mut owner);
+        let patch = writer.forward(Forward::Jump).unwrap();
+        writer.patch(patch, Target(0)).unwrap();
+        host.cancelled.store(true, Relaxed);
         assert!(matches!(
-            code.patch(Target(1), Target(0)),
-            Err(Fault::InvalidState)
+            ready(code.finish(&host, &mut guard)),
+            Err(Fault::Cancelled)
         ));
-        assert_eq!(ready(code.finish(&host, &mut guard)).is_ok(), index == 0);
+        drop(guard);
+        host.assert_released(&budget);
     }
 }
 
@@ -290,7 +389,7 @@ fn layout_preflight() {
         let mut budget = Budget::new(&Policy::default());
         assert!(ready(host.builder(&mut budget, layout)).is_err());
     }
-    assert_eq!(host.requests.get(), 0);
+    assert_eq!(host.requests.load(Relaxed), 0);
 }
 
 /// Both views of the host buffer are checked. Refusal preserves the host error.
@@ -372,9 +471,9 @@ fn interrupted_storage() {
                 let mut request = pin!(host.builder(&mut budget, TINY));
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(request.as_mut().poll(&mut cx).is_pending());
-                assert_eq!(Rc::strong_count(&host.token), 2);
+                assert_eq!(Arc::strong_count(&host.token), 2);
                 if resume {
-                    host.cancelled.set(true);
+                    host.cancelled.store(true, Relaxed);
                     assert!(matches!(
                         request.poll(&mut cx),
                         Poll::Ready(Err(Fault::Cancelled))
@@ -528,7 +627,12 @@ fn adjacent_region_roles() {
                 assert_eq!(memory.used(Resource::VerifyWork), 12);
             } else {
                 assert!(
-                    matches!(result, Err(Fault::InvalidState)),
+                    matches!(
+                        result,
+                        Err(Fault::Bytecode(
+                            BytecodeError::Operand | BytecodeError::ControlFlow
+                        ))
+                    ),
                     "{a:?} then {b:?}"
                 );
             }
@@ -898,14 +1002,14 @@ fn changed_image_extent() {
                     layout,
                 ))
                 .unwrap();
-                host.visible.set(Some(end));
+                *host.visible.lock().unwrap() = Some(end);
                 assert!(matches!(
                     code.constant(Constant::Number(81.0)),
                     Err(Fault::Capacity)
                 ));
                 assert!(matches!(code.emit(RETURN), Err(Fault::Capacity)));
                 assert_eq!(code.current(), Target(0));
-                host.visible.set(None);
+                *host.visible.lock().unwrap() = None;
                 let id = code.constant(Constant::Number(42.0)).unwrap();
                 let load = Instruction::LoadConstant {
                     dst: Register(0),
@@ -914,14 +1018,14 @@ fn changed_image_extent() {
                 code.emit(load).unwrap();
                 code.emit(RETURN).unwrap();
                 if invalidate_finish {
-                    host.visible.set(Some(end));
+                    *host.visible.lock().unwrap() = Some(end);
                     assert!(matches!(
                         ready(code.finish(&host, &mut guard)),
                         Err(Fault::Capacity)
                     ));
                 } else {
                     let program = ready(code.finish(&host, &mut guard)).unwrap();
-                    host.visible.set(Some(end));
+                    *host.visible.lock().unwrap() = Some(end);
                     assert!(program.source().is_none());
                     assert!(program.constant(id).is_none());
                     assert!(program.instruction(Target(0)).is_none());
@@ -932,13 +1036,13 @@ fn changed_image_extent() {
                         Err(Fault::Capacity)
                     ));
                     target.assert_released(&other);
-                    host.visible.set(None);
+                    *host.visible.lock().unwrap() = None;
                     let body = program.borrowed().unwrap();
                     assert_eq!(body.source(), Some(source));
                     assert_eq!(body.constant(id), Some(Constant::Number(42.0)));
                     assert_eq!(body.instruction(Target(0)), Some(load));
                 }
-                host.visible.set(None);
+                *host.visible.lock().unwrap() = None;
                 drop(guard);
                 host.assert_released(&budget);
             }

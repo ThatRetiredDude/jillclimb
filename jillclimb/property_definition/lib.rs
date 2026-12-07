@@ -182,7 +182,7 @@ where
     proxy_trap::reflect(
         heap,
         ReflectMethod::GetOwnPropertyDescriptor,
-        Arguments::Two([Value::Object(object), key_list::as_value(key)]),
+        Arguments::Two([Value::Object(object), key.value()]),
         Resume(Phase::Own(object, key, value)),
     )
 }

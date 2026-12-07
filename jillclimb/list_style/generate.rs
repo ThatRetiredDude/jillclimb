@@ -9,7 +9,7 @@ use cldr_xml::select;
 
 fn main() {
     let files = locale_source::load(env::args_os().skip(1));
-    println!("Tables {{");
+    println!("Families {{");
     for &(parents, _) in locale_source::SOURCES {
         let mut chain = Vec::new();
         for key in parents.iter().copied().chain(["root"]) {

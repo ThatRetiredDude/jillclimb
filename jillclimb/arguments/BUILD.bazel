@@ -11,7 +11,9 @@ interpreter_library(
         "//jillclimb/intrinsic",
         "//jillclimb/lexical",
         "//jillclimb/policy",
+        "//jillclimb/programs",
         "//jillclimb/property",
+        "//jillclimb/snapshot",
         "//jillclimb/value",
     ],
 )

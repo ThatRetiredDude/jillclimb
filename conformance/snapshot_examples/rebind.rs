@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
+use std::sync::Mutex;
 
 use host::{Local, run};
 use jillclimb::{
@@ -15,7 +15,7 @@ use snapshot_examples::{Encoding, Output};
 /// Local service and effect log. Both belong to the embedder.
 struct Recorder {
     service: ExtensionId,
-    digits: Cell<f64>,
+    digits: Mutex<f64>,
 }
 
 impl Host for Recorder {
@@ -40,7 +40,8 @@ impl ExtensionHost for Recorder {
         let [Value::Number(n)] = call.arguments() else {
             return Ok(Some(HostResult::Throw(Value::Null)));
         };
-        self.digits.set(10.0 * self.digits.get() + n);
+        let mut digits = self.digits.lock().unwrap();
+        *digits = 10.0 * *digits + n;
         Ok(Some(HostResult::Return(Value::Number(n + 1.0))))
     }
 }
@@ -67,13 +68,30 @@ fn rebind_parked_callback() {
     );
 }
 
+/// Clearing the global does not clear a parked alias. The first resumed
+/// job still requires a new grant, even inside a guest exception handler.
+#[test]
+fn rebind_awaited_callback() {
+    for body in [
+        "(async()=>{try{return f(await 3)}catch(e){return 99}})().then(f);",
+        "async function* g(){try{const n=f(await 3); f(await n)}catch(e){return 99}}
+         g().next();",
+        "function C(){return {set length(n){if(n===1)f(this[0])}}}
+         Array.fromAsync.call(C, {0:3,length:1}, x=>{try{return f(x)}catch(e){return 99}});",
+    ] {
+        let source =
+            format!("(function(f){{record=null; {body} return record===null && f}})(record)");
+        check_rebinding(&source, 1);
+    }
+}
+
 fn check_rebinding(source: &str, parked: usize) {
     for policy in [Policy::default(), Policy::permissive()] {
         let setup = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let old = Recorder {
                 service: ExtensionId::new(99),
-                digits: Cell::new(0.0),
+                digits: Mutex::new(0.0),
             };
             let original = Realm::new(&old, &policy);
             let method = HostBinding::Function {
@@ -100,11 +118,11 @@ fn check_rebinding(source: &str, parked: usize) {
                     Capability::Extension
                 )))
             ));
-            assert_eq!(old.digits.get(), 0.0);
+            assert_eq!(*old.digits.lock().unwrap(), 0.0);
 
             let new = Recorder {
                 service: ExtensionId::new(7),
-                digits: Cell::new(0.0),
+                digits: Mutex::new(0.0),
             };
             let resumed = run(Realm::restore(
                 &new,
@@ -116,9 +134,9 @@ fn check_rebinding(source: &str, parked: usize) {
             for (realm, service) in [(&original, &old), (&resumed, &new)] {
                 realm.bind_function(id, Some(service.service)).unwrap();
                 assert!(run(realm.run_next_job()).unwrap());
-                assert_eq!(service.digits.get(), 3.0);
+                assert_eq!(*service.digits.lock().unwrap(), 3.0);
                 assert!(run(realm.run_next_job()).unwrap());
-                assert_eq!(service.digits.get(), 34.0);
+                assert_eq!(*service.digits.lock().unwrap(), 34.0);
                 assert!(!run(realm.run_next_job()).unwrap());
             }
             let mut expected = Output::new(encoding);
@@ -151,7 +169,7 @@ fn rebind_web_callable() {
     for encoding in [Encoding::Fixed, Encoding::Varint] {
         let host = Recorder {
             service: ExtensionId::new(3),
-            digits: Cell::new(0.0),
+            digits: Mutex::new(0.0),
         };
         let original = Realm::new(&host, &policy);
         let binding = HostBinding::HtmlDda {
@@ -178,14 +196,14 @@ fn rebind_web_callable() {
                 Capability::Extension
             )))
         ));
-        assert_eq!(host.digits.get(), 0.0);
+        assert_eq!(*host.digits.lock().unwrap(), 0.0);
         let resumed = restore();
         resumed.bind_function(id, Some(host.service)).unwrap();
         for realm in [&original, &resumed] {
             assert_eq!(run(realm.execute(&shape)).unwrap(), Value::Boolean(true));
             assert_eq!(run(realm.execute(&call)).unwrap(), Value::Number(5.0));
         }
-        assert_eq!(host.digits.get(), 44.0);
+        assert_eq!(*host.digits.lock().unwrap(), 44.0);
     }
 }
 
@@ -220,7 +238,7 @@ fn collection_capabilities() {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let host = Recorder {
                 service: ExtensionId::new(76),
-                digits: Cell::new(0.0),
+                digits: Mutex::new(0.0),
             };
             let realm = Realm::new(&host, &policy);
             let id = run(realm.install(
@@ -243,7 +261,7 @@ fn collection_capabilities() {
                     Capability::Extension
                 )))
             ));
-            assert_eq!(host.digits.get(), 0.0);
+            assert_eq!(*host.digits.lock().unwrap(), 0.0);
             let resumed = restore();
             resumed.bind_function(id, Some(host.service)).unwrap();
             for inst in [&realm, &resumed] {
@@ -251,7 +269,7 @@ fn collection_capabilities() {
                 assert!(run(inst.run_next_job()).unwrap());
                 assert!(!run(inst.run_next_job()).unwrap());
             }
-            assert_eq!(host.digits.get(), 44.0);
+            assert_eq!(*host.digits.lock().unwrap(), 44.0);
         }
     }
 }

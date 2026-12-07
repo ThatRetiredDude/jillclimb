@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
+use errors::BytecodeError;
 use policy::{Budget, Fault, Host, Resource};
 use records::{BinaryOp, Encoding, Function, FunctionId, INSTRUCTION_BYTES, Instruction};
 use sections::Image;
@@ -58,11 +59,14 @@ impl Flow<'_> {
             let at = u32::try_from(i).map_err(|_| Fault::Overflow)?;
             while handler != NONE && at >= end {
                 work(1)?;
-                handler = self.slot(handler).ok_or(Fault::InvalidState)?.handler;
+                handler = self
+                    .slot(handler)
+                    .ok_or(Fault::Bytecode(BytecodeError::ControlFlow))?
+                    .handler;
                 if handler != NONE {
                     let Some(Instruction::Handler { target, .. }) = self.instruction(handler)
                     else {
-                        return Err(Fault::InvalidState.into());
+                        return Err(Fault::Bytecode(BytecodeError::ControlFlow).into());
                     };
                     end = target.0;
                 }
@@ -72,7 +76,7 @@ impl Flow<'_> {
                 ..VerificationSlot::default()
             };
             if let Instruction::Handler { target, .. } =
-                Instruction::decode(bytes).ok_or(Fault::InvalidState)?
+                Instruction::decode(bytes).ok_or(Fault::Bytecode(BytecodeError::Encoding))?
             {
                 handler = at;
                 end = target.0;
@@ -208,7 +212,9 @@ where
     F: From<Fault<E>>,
 {
     walk(image, bytes, slots, work)?;
-    let slot = slots.get(at).ok_or(Fault::InvalidState)?;
+    let slot = slots
+        .get(at)
+        .ok_or(Fault::Bytecode(BytecodeError::ControlFlow))?;
     Ok((slot.depth != NONE).then_some(slot.depth))
 }
 
@@ -228,7 +234,7 @@ where
         .ok_or(Fault::Capacity)?
         .as_chunks::<INSTRUCTION_BYTES>()
     else {
-        return Err(Fault::InvalidState.into());
+        return Err(Fault::Bytecode(BytecodeError::Encoding).into());
     };
     if code.len() != slots.len() {
         return Err(Fault::Capacity.into());
@@ -239,17 +245,22 @@ where
         pending: NONE,
     };
     flow.initialize(&mut work)?;
-    flow.reach(0, 0).ok_or(Fault::InvalidState)?;
+    flow.reach(0, 0)
+        .ok_or(Fault::Bytecode(BytecodeError::ControlFlow))?;
     for id in 0..image.sections.functions {
         work(1)?;
-        let range = image.function(FunctionId(id)).ok_or(Fault::InvalidState)?;
+        let range = image
+            .function(FunctionId(id))
+            .ok_or(Fault::Bytecode(BytecodeError::ControlFlow))?;
         let function = Function::decode(bytes.get(range).ok_or(Fault::Capacity)?)
-            .ok_or(Fault::InvalidState)?;
-        flow.reach(function.entry.0, 0).ok_or(Fault::InvalidState)?;
+            .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
+        flow.reach(function.entry.0, 0)
+            .ok_or(Fault::Bytecode(BytecodeError::ControlFlow))?;
     }
     while flow.pending != NONE {
         work(1)?;
-        flow.step().ok_or(Fault::InvalidState)?;
+        flow.step()
+            .ok_or(Fault::Bytecode(BytecodeError::ControlFlow))?;
     }
     work(0)
 }

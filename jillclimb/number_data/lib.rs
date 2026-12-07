@@ -5,7 +5,7 @@
 use core::iter::Copied;
 use core::slice::Iter;
 
-use number_locale::Locale;
+use number_locale::{Families, Locale};
 use plural_rules::Category;
 
 const TABLES: &Tables = &include!("tables.in");
@@ -38,18 +38,7 @@ pub struct Table {
 
 impl Table {
     pub const fn get(locale: Locale) -> &'static Self {
-        match locale {
-            Locale::German => &TABLES.de,
-            Locale::English | Locale::AmericanEnglish => &TABLES.en,
-            Locale::Spanish => &TABLES.es,
-            Locale::IndianEnglish => &TABLES.en_in,
-            Locale::Japanese => &TABLES.ja,
-            Locale::Korean => &TABLES.ko,
-            Locale::Portuguese => &TABLES.pt,
-            Locale::EuropeanPortuguese => &TABLES.pt_pt,
-            Locale::Chinese => &TABLES.zh,
-            Locale::TraditionalChinese | Locale::Taiwan => &TABLES.zh_hant,
-        }
+        TABLES.families.get(locale)
     }
 
     pub fn currency(&self, code: &str) -> Option<&'static Currency> {
@@ -98,17 +87,16 @@ pub struct Compact {
     // The first decimal magnitude selecting this row may exceed its exponent.
     pub first: i32,
     pub power: i32,
-    pub one: &'static str,
-    pub other: &'static str,
+    forms: Forms<&'static str>,
 }
 
 impl Compact {
     pub fn label(&self, category: Category) -> &'static str {
-        singular(category, self.one, self.other)
+        self.forms.get(category)
     }
 
-    pub fn varies(&self) -> bool {
-        self.one != self.other
+    pub const fn varies(&self) -> bool {
+        !self.forms.more.is_empty()
     }
 }
 
@@ -136,23 +124,22 @@ pub struct Currency {
     pub digits: u8,
     pub symbol: &'static str,
     pub narrow: &'static str,
-    pub one: &'static str,
-    pub other: &'static str,
+    forms: Forms<&'static str>,
     /// A translated name can be absent even when fraction digits are known.
     pub display: Option<&'static str>,
 }
 
 impl Currency {
     pub fn get(code: &str) -> Option<&'static Self> {
-        TABLES.en.currency(code)
+        Table::get(Locale::English).currency(code)
     }
 
     pub fn name(&self, category: Category) -> &'static str {
-        singular(category, self.one, self.other)
+        self.forms.get(category)
     }
 
-    pub fn varies(&self) -> bool {
-        self.one != self.other
+    pub const fn varies(&self) -> bool {
+        !self.forms.more.is_empty()
     }
 }
 
@@ -164,14 +151,13 @@ pub struct Unit {
 }
 
 pub struct Patterns {
-    pub one: Label,
-    pub other: Label,
+    forms: Forms<Label>,
     pub per: Label,
 }
 
 impl Patterns {
     pub fn label(&self, category: Category) -> Label {
-        singular(category, self.one, self.other)
+        self.forms.get(category)
     }
 }
 
@@ -204,25 +190,7 @@ pub struct Label {
 struct Tables {
     active: &'static [&'static str],
     width: usize,
-    de: Table,
-    en: Table,
-    en_in: Table,
-    es: Table,
-    ja: Table,
-    ko: Table,
-    pt: Table,
-    pt_pt: Table,
-    zh: Table,
-    zh_hant: Table,
-}
-
-// TODO(anp) Use Forms when the label generator emits additional categories.
-fn singular<T>(category: Category, one: T, other: T) -> T {
-    if category == Category::One {
-        one
-    } else {
-        other
-    }
+    families: Families<Table>,
 }
 
 /// Currencies with an open-ended tender record in the pinned data.

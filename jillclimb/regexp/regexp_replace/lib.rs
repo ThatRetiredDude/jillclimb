@@ -71,14 +71,11 @@ impl Instance {
             first,
             modes,
         } = self;
-        let original = PatternSource::new(heap.string(source)?, heap.string(flags)?)
-            .ok_or(Fault::InvalidState)?;
+        let original = PatternSource::original(heap, source, flags)?;
         let mut history = None;
         let (batch, result, next) = {
             let (mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
-            let pattern = original
-                .parse(host, &mut live, slots.as_mut())?
-                .ok_or(Fault::InvalidState)?;
+            let pattern = original.parse_original(host, &mut live, slots.as_mut())?;
             let update = modes.global || pattern.flags().global() || pattern.flags().sticky();
             if update && !last.writable {
                 drop(slots);

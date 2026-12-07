@@ -9,6 +9,8 @@ use core::future::{Future, poll_fn, ready};
 use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
+use errors::BytecodeError;
+
 // Keep the inventory, finite defaults and exhaustive field access in sync.
 // New resources automatically participate in both presets and boundary tests.
 macro_rules! resources {
@@ -55,8 +57,8 @@ macro_rules! resources {
 }
 
 /// Services shared by all host interfaces.
-pub trait Host {
-    type Error: Error + 'static;
+pub trait Host: Sync {
+    type Error: Error + Send + 'static;
 
     /// Polled even when every quota is unlimited. Wake suspended tasks when
     /// requesting cancellation so the interpreter can observe it.
@@ -68,15 +70,23 @@ pub trait Host {
         false
     }
 
+    /// Permit creation or restore of additional ECMAScript realms
+    /// sharing this instance's services, budget, heap and job queue.
+    /// Use separate running instances for security isolation. Revocation
+    /// affects future creation and restore, never existing object aliases.
+    fn allow_secondary_realms(&self) -> bool {
+        false
+    }
+
     /// Opt into a clock by returning UTC milliseconds since the Unix epoch.
     /// `None` denies the request. Only the executing realm may ask.
-    fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> {
+    fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> + Send {
         ready(Ok(None))
     }
 
     /// Opt into `Math.random` by providing uniform bits for the current
     /// realm. `None` denies the request. The host owns the random source.
-    fn random_bits(&self) -> impl Future<Output = Result<Option<u64>, Self::Error>> {
+    fn random_bits(&self) -> impl Future<Output = Result<Option<u64>, Self::Error>> + Send {
         ready(Ok(None))
     }
 }
@@ -139,7 +149,7 @@ resources! {
     Frames, frames, 1024;
     /// Retained modules per realm.
     Modules, modules, 1024;
-    /// Ready jobs and queued async generator requests per realm.
+    /// Ready jobs, async generator requests and pending atomic timeouts per realm.
     Jobs, jobs, 4096;
     /// Simultaneously outstanding host operations per compilation, import or realm.
     HostOperations, host_operations, 64;
@@ -321,11 +331,11 @@ impl Budget {
     pub async fn host_call<H, F, T>(
         &mut self,
         host: &H,
-        start: impl FnOnce() -> F,
+        start: impl FnOnce() -> F + Send,
     ) -> Result<T, Fault<H::Error>>
     where
         H: Host,
-        F: Future<Output = Result<T, H::Error>>,
+        F: Future<Output = Result<T, H::Error>> + Send,
     {
         let mut guard = self.reserve(host, Resource::HostOperations, 1)?;
         let result = {
@@ -354,11 +364,11 @@ impl Budget {
         &mut self,
         host: &H,
         slots: usize,
-        start: impl FnOnce() -> F,
+        start: impl FnOnce() -> F + Send,
     ) -> Result<(B, Reservation<'_>), Fault<H::Error>>
     where
         H: Host,
-        F: Future<Output = Result<B, H::Error>>,
+        F: Future<Output = Result<B, H::Error>> + Send,
         B: AsRef<[T]> + AsMut<[T]>,
     {
         let bytes = storage_bytes::<T>(slots).map_err(|stop| self.stop(stop))?;
@@ -446,11 +456,11 @@ impl Reservation<'_> {
         &mut self,
         host: &H,
         slots: usize,
-        start: impl FnOnce() -> F,
+        start: impl FnOnce() -> F + Send,
     ) -> Result<B, Fault<H::Error>>
     where
         H: Host,
-        F: Future<Output = Result<B, H::Error>>,
+        F: Future<Output = Result<B, H::Error>> + Send,
         B: AsRef<[T]> + AsMut<[T]>,
     {
         if self.resource != Resource::MemoryBytes {
@@ -591,6 +601,7 @@ impl Error for Stop {}
 #[derive(Debug, Eq, PartialEq)]
 pub enum Fault<E> {
     Host(E),
+    Bytecode(BytecodeError),
     MissingCapability(Capability),
     Cancelled,
     Exhausted(Resource),
@@ -600,10 +611,11 @@ pub enum Fault<E> {
     Unsupported,
 }
 
-impl<E: Display> Display for Fault<E> {
+impl<E> Display for Fault<E> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Host(error) => write!(f, "host failure: {error}"),
+            Self::Host(_) => f.write_str("host failure"),
+            Self::Bytecode(error) => error.fmt(f),
             Self::MissingCapability(capability) => {
                 write!(f, "missing host capability: {capability:?}")
             }
@@ -619,10 +631,16 @@ impl<E: Display> Display for Fault<E> {
 
 impl<E: Error + 'static> Error for Fault<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        if let Self::Host(error) = self {
-            Some(error)
-        } else {
-            None
+        match self {
+            Self::Host(error) => Some(error),
+            Self::Bytecode(error) => Some(error),
+            Self::MissingCapability(_)
+            | Self::Cancelled
+            | Self::Exhausted(_)
+            | Self::Capacity
+            | Self::Overflow
+            | Self::InvalidState
+            | Self::Unsupported => None,
         }
     }
 }
@@ -635,6 +653,7 @@ pub enum Capability {
     Random,
     Extension,
     StringCompilation,
+    SecondaryRealms,
 }
 
 fn storage_bytes<T>(slots: usize) -> Result<usize, Stop> {

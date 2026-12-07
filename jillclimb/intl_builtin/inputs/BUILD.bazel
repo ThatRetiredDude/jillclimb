@@ -7,14 +7,15 @@ interpreter_library(
     deps = [
         "//jillclimb/call",
         "//jillclimb/coerce",
+        "//jillclimb/constructor_prototype",
         "//jillclimb/heap",
+        "//jillclimb/intl_available",
         "//jillclimb/intl_option",
         "//jillclimb/intrinsic",
         "//jillclimb/locale_list",
         "//jillclimb/locale_request",
         "//jillclimb/policy",
         "//jillclimb/segment",
-        "//jillclimb/to_object",
         "//jillclimb/value",
     ],
 )

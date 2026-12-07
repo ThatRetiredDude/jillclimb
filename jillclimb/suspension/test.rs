@@ -1,20 +1,20 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::{Future, pending};
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
 use frames::{Arguments, Frame, FrameHost, Stack};
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
-use suspension::{Saved, Slot, SuspensionHost, Suspensions};
+use suspension::{ContextReader, Saved, Slot, SuspensionHost, Suspensions};
 use value::{ObjectId, Value};
 
 const FIRST: ObjectId = ObjectId::new(1);
@@ -23,9 +23,9 @@ const NONE: Arguments<'static> = Arguments::Values(&[]);
 
 #[derive(Default)]
 struct Storage {
-    requests: Cell<usize>,
-    failure: Cell<Option<(usize, Failure)>>,
-    state: Rc<State>,
+    requests: AtomicUsize,
+    failure: Mutex<Option<(usize, Failure)>>,
+    state: Arc<State>,
 }
 
 impl Storage {
@@ -33,11 +33,11 @@ impl Storage {
     where
         T: Default,
     {
-        let index = self.requests.get() + 1;
-        self.requests.set(index);
+        let index = self.requests.fetch_add(1, SeqCst) + 1;
         let fail = self
             .failure
-            .get()
+            .lock()
+            .unwrap()
             .filter(|(at, _)| *at == index)
             .map(|(_, f)| f);
         let count = match fail {
@@ -49,10 +49,10 @@ impl Storage {
         let mut data = Vec::new();
         data.resize_with(count, T::default);
         let bytes = std::mem::size_of_val(data.as_slice());
-        self.state.live.set(self.state.live.get() + bytes);
+        self.state.live.fetch_add(bytes, SeqCst);
         let buffer = Buffer {
             data,
-            state: Rc::clone(&self.state),
+            state: Arc::clone(&self.state),
         };
         if matches!(fail, Some(Failure::Cancel | Failure::Drop)) {
             pending::<()>().await
@@ -64,7 +64,7 @@ impl Storage {
 impl Host for Storage {
     type Error = io::Error;
     fn cancelled(&self) -> bool {
-        self.state.cancelled.get()
+        self.state.cancelled.load(SeqCst)
     }
 }
 impl FrameHost<u32> for Storage {
@@ -97,25 +97,24 @@ enum Failure {
 
 #[derive(Default)]
 struct State {
-    live: Cell<usize>,
-    views: Cell<usize>,
-    cancel_at: Cell<usize>,
-    cancel_on_drop: Cell<bool>,
-    cancelled: Cell<bool>,
+    live: AtomicUsize,
+    views: AtomicUsize,
+    cancel_at: AtomicUsize,
+    cancel_on_drop: AtomicBool,
+    cancelled: AtomicBool,
 }
 impl State {
     fn touch(&self) {
-        let views = self.views.get() + 1;
-        self.views.set(views);
-        if views == self.cancel_at.get() {
-            self.cancelled.set(true)
+        let views = self.views.fetch_add(1, SeqCst) + 1;
+        if views == self.cancel_at.load(SeqCst) {
+            self.cancelled.store(true, SeqCst)
         }
     }
 }
 
 struct Buffer<T> {
     data: Vec<T>,
-    state: Rc<State>,
+    state: Arc<State>,
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
@@ -132,12 +131,12 @@ impl<T> AsMut<[T]> for Buffer<T> {
 }
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
-        if self.state.cancel_on_drop.replace(false) {
-            self.state.cancelled.set(true);
+        if self.state.cancel_on_drop.swap(false, SeqCst) {
+            self.state.cancelled.store(true, SeqCst);
         }
         self.state
             .live
-            .set(self.state.live.get() - std::mem::size_of_val(self.data.as_slice()));
+            .fetch_sub(std::mem::size_of_val(self.data.as_slice()), SeqCst);
     }
 }
 
@@ -156,6 +155,56 @@ impl Reader for Tape {
     type Error = Infallible;
     fn read(&mut self) -> Result<Option<Atom>, Infallible> {
         Ok(self.0.pop_front())
+    }
+}
+
+enum FrameCheck {
+    Owner,
+    Plain,
+    SecondWindow,
+    PeakMemory(usize),
+}
+
+impl ContextReader<Storage, u32> for FrameCheck {
+    async fn context<R>(
+        &self,
+        host: &Storage,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, Storage, R>,
+        owner: ObjectId,
+        registers: usize,
+    ) -> Result<u32, SnapshotError<io::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        match self {
+            Self::Owner => {
+                let context = input.u32()?;
+                if context != owner.index() || registers != 1 {
+                    return Err(SnapshotError::Invalid);
+                }
+                return Ok(context);
+            }
+            Self::Plain => {}
+            Self::SecondWindow => {
+                if owner == SECOND {
+                    let _scratch = pin!(budget.storage(host, 1, || host.registers(1))).await?;
+                }
+            }
+            Self::PeakMemory(retained) => {
+                let missing = if owner == FIRST { 4 } else { 2 };
+                assert_eq!(budget.used(Resource::Frames), 2);
+                assert_eq!(
+                    budget.used(Resource::MemoryBytes),
+                    retained - missing * size_of::<Value>()
+                );
+                let (scratch, reservation) =
+                    pin!(budget.storage(host, 3, || host.registers(3))).await?;
+                drop(scratch);
+                drop(reservation);
+            }
+        }
+        input.u32()
     }
 }
 
@@ -192,7 +241,7 @@ where
         }
         Failure::Cancel => {
             assert!(result.is_pending());
-            host.state.cancelled.set(true);
+            host.state.cancelled.store(true, SeqCst);
             assert!(matches!(
                 future.poll(&mut cx),
                 Poll::Ready(Err(Fault::Cancelled))
@@ -236,7 +285,7 @@ fn transfer() {
     assert_eq!(stack.pop().unwrap(), 4);
     assert_eq!(stack.pop().unwrap(), 5);
     drop(stack);
-    assert_eq!(host.state.live.get(), 0);
+    assert_eq!(host.state.live.load(SeqCst), 0);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
     assert_eq!(budget.used(Resource::Frames), 0);
 }
@@ -263,8 +312,8 @@ fn failed_requests() {
                     }
                     let mut stack = Stack::new(&mut budget);
                     run(stack.push(&host, 3, 1, NONE)).unwrap();
-                    host.failure
-                        .set(Some((host.requests.get() + request, fail)));
+                    *host.failure.lock().unwrap() =
+                        Some((host.requests.load(SeqCst) + request, fail));
                     let bytes = stack.budget().used(Resource::MemoryBytes);
                     let parked = store.len();
                     if phase == 2 {
@@ -277,7 +326,7 @@ fn failed_requests() {
                     assert_eq!(stack.budget().used(Resource::Frames), parked + 1);
                     assert_eq!(stack.budget().used(Resource::HostOperations), 0);
                     assert_eq!(stack.budget().used(Resource::MemoryBytes), bytes);
-                    assert_eq!(host.state.live.get(), bytes);
+                    assert_eq!(host.state.live.load(SeqCst), bytes);
                     if !matches!(fail, Failure::Cancel) {
                         if phase == 2 {
                             run(store.resume(&host, &mut stack, FIRST)).unwrap()
@@ -287,7 +336,7 @@ fn failed_requests() {
                     }
                     drop(stack);
                     drop(store);
-                    assert_eq!(host.state.live.get(), 0);
+                    assert_eq!(host.state.live.load(SeqCst), 0);
                 }
             }
         }
@@ -306,8 +355,10 @@ fn cancelled_view() {
             run(store.restore(&host, &mut budget, image(FIRST))).unwrap();
             let mut stack = Stack::new(&mut budget);
             run(stack.push(&host, 3, 1, NONE)).unwrap();
-            let before = host.state.live.get();
-            host.state.cancel_at.set(host.state.views.get() + at);
+            let before = host.state.live.load(SeqCst);
+            host.state
+                .cancel_at
+                .store(host.state.views.load(SeqCst) + at, SeqCst);
             let result = if resume {
                 run(store.resume(&host, &mut stack, FIRST))
             } else {
@@ -325,9 +376,13 @@ fn cancelled_view() {
             assert_eq!(stack.budget().used(Resource::Frames), 2);
             assert_eq!(
                 stack.budget().used(Resource::MemoryBytes),
-                host.state.live.get()
+                host.state.live.load(SeqCst)
             );
-            assert_eq!(host.state.live.get(), before, "resume={resume} view={at}");
+            assert_eq!(
+                host.state.live.load(SeqCst),
+                before,
+                "resume={resume} view={at}"
+            );
         }
     }
 }
@@ -425,14 +480,8 @@ async fn decode(
         host,
         budget,
         input,
-        |input, owner, registers| {
-            let context = input.u32()?;
-            if context != owner.index() || registers != 1 {
-                return Err(SnapshotError::Invalid);
-            }
-            Ok(context)
-        },
-        |input, saved| {
+        &FrameCheck::Owner,
+        |input, _, saved| {
             input.work(1)?;
             let expected = image(saved.owner);
             if expected.arguments != saved.arguments || expected.registers != saved.registers {
@@ -474,7 +523,7 @@ fn snapshot_table() {
         for &resource in Resource::ALL {
             assert_eq!(budget.used(resource), imported.used(resource));
         }
-        assert_eq!(host.state.live.get(), 0);
+        assert_eq!(host.state.live.load(SeqCst), 0);
     }
 }
 
@@ -515,7 +564,7 @@ fn invalid_parked_records() {
             run(decode(&host, &mut budget, &mut input)),
             Err(SnapshotError::Invalid)
         ));
-        assert_eq!(host.state.live.get(), 0);
+        assert_eq!(host.state.live.load(SeqCst), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(budget.used(Resource::Frames), 0);
     }
@@ -530,7 +579,7 @@ fn invalid_parked_records() {
             run(decode(&host, &mut budget, &mut input)),
             Err(SnapshotError::Fault(Fault::Exhausted(Resource::Frames)))
         ));
-        assert_eq!(host.requests.get(), 0);
+        assert_eq!(host.requests.load(SeqCst), 0);
     }
 }
 
@@ -549,7 +598,7 @@ fn snapshot_storage_boundaries() {
                 Failure::Drop,
             ] {
                 let host = Storage::default();
-                host.failure.set(Some((request, failure)));
+                *host.failure.lock().unwrap() = Some((request, failure));
                 let mut data = tape.clone();
                 let (mut input, mut budget) =
                     Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
@@ -560,7 +609,7 @@ fn snapshot_storage_boundaries() {
                         Ok(table) => Ok(table),
                     }
                 });
-                assert_eq!(host.state.live.get(), 0);
+                assert_eq!(host.state.live.load(SeqCst), 0);
                 for resource in [
                     Resource::Frames,
                     Resource::HostOperations,
@@ -568,8 +617,8 @@ fn snapshot_storage_boundaries() {
                 ] {
                     assert_eq!(budget.used(resource), 0);
                 }
-                host.state.cancelled.set(false);
-                host.failure.set(None);
+                host.state.cancelled.store(false, SeqCst);
+                *host.failure.lock().unwrap() = None;
                 let mut retry = tape.clone();
                 let (mut input, mut budget) =
                     Decoder::new(&host, &mut retry, &checkpoint, &policy, 1).unwrap();
@@ -593,12 +642,12 @@ fn cancellation_in_all_snapshot_views() {
             Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
         let table = run(decode(&host, &mut budget, &mut input)).unwrap();
         input.finish().unwrap();
-        let views = host.state.views.get();
+        let views = host.state.views.load(SeqCst);
         let bytes = budget.used(Resource::MemoryBytes);
         drop(table);
         for at in 1..=views {
             let h = Storage::default();
-            h.state.cancel_at.set(at);
+            h.state.cancel_at.store(at, SeqCst);
             let mut tape = clean.clone();
             let (mut input, mut b) = Decoder::new(&h, &mut tape, &checkpoint, &policy, 1).unwrap();
             assert!(
@@ -608,7 +657,7 @@ fn cancellation_in_all_snapshot_views() {
                 ),
                 "{at}"
             );
-            assert_eq!(h.state.live.get(), 0);
+            assert_eq!(h.state.live.load(SeqCst), 0);
             for resource in [
                 Resource::Frames,
                 Resource::HostOperations,
@@ -642,7 +691,7 @@ fn cancellation_in_all_snapshot_views() {
                     assert_eq!(b.used(Resource::MemoryBytes), bytes);
                     drop(result);
                 }
-                assert_eq!(h.state.live.get(), 0);
+                assert_eq!(h.state.live.load(SeqCst), 0);
             }
         }
     }
@@ -686,8 +735,8 @@ fn variable_snapshot_windows() {
         &host,
         &mut imported,
         &mut input,
-        |input, _, _| input.u32(),
-        |_, _| Ok(()),
+        &FrameCheck::Plain,
+        |_, _, _| Ok(()),
     ))
     .unwrap();
     input.finish().unwrap();
@@ -704,7 +753,7 @@ fn variable_snapshot_windows() {
     for &resource in Resource::ALL {
         assert_eq!(budget.used(resource), imported.used(resource));
     }
-    assert_eq!(host.state.live.get(), 0);
+    assert_eq!(host.state.live.load(SeqCst), 0);
 }
 
 /// Refusal, cancellation or a dropped future during verification of the
@@ -721,22 +770,16 @@ fn suspended_site_verification_is_transactional() {
             Failure::Drop,
         ] {
             let host = Storage::default();
-            host.failure.set(Some((3, failure)));
+            *host.failure.lock().unwrap() = Some((3, failure));
             let mut tape = data.clone();
             let (mut input, mut budget) =
                 Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
             injected(&host, failure, async {
-                let result = Suspensions::read_linked_snapshot(
+                let result = Suspensions::read_snapshot(
                     &host,
                     &mut budget,
                     &mut input,
-                    async |meter, input, owner, _| {
-                        if owner == SECOND {
-                            let _scratch =
-                                pin!(meter.storage(&host, 1, || host.registers(1))).await?;
-                        }
-                        input.u32()
-                    },
+                    &FrameCheck::SecondWindow,
                     |_, prefix, saved| {
                         assert_eq!(saved.owner, FIRST);
                         assert!(prefix.is_empty());
@@ -750,7 +793,7 @@ fn suspended_site_verification_is_transactional() {
                     Ok(table) => Ok(table),
                 }
             });
-            assert_eq!(host.state.live.get(), 0);
+            assert_eq!(host.state.live.load(SeqCst), 0);
             for resource in [
                 Resource::Frames,
                 Resource::HostOperations,
@@ -780,23 +823,11 @@ fn verification_uses_original_budget_and_links_only_to_prior_entries() {
                 let mut tape = source.clone();
                 let (mut input, mut budget) =
                     Decoder::new(&host, &mut tape, &checkpoint, &ceiling, 1).unwrap();
-                let outcome = run(Suspensions::read_linked_snapshot(
+                let outcome = run(Suspensions::read_snapshot(
                     &host,
                     &mut budget,
                     &mut input,
-                    async |budget, input, owner, _| {
-                        let missing = if owner == FIRST { 4 } else { 2 };
-                        assert_eq!(budget.used(Resource::Frames), 2);
-                        assert_eq!(
-                            budget.used(Resource::MemoryBytes),
-                            retained - missing * size_of::<Value>()
-                        );
-                        let (scratch, reservation) =
-                            pin!(budget.storage(&host, 3, || host.registers(3))).await?;
-                        drop(scratch);
-                        drop(reservation);
-                        input.u32()
-                    },
+                    &FrameCheck::PeakMemory(retained),
                     |_, prefix, saved| {
                         if saved.owner == FIRST {
                             assert!(prefix.is_empty());
@@ -833,7 +864,7 @@ fn verification_uses_original_budget_and_links_only_to_prior_entries() {
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
                 assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(budget.used(Resource::Frames), 0);
-                assert_eq!(host.state.live.get(), 0);
+                assert_eq!(host.state.live.load(SeqCst), 0);
             }
         }
     }
@@ -851,26 +882,29 @@ fn retired_suspension_storage_latches_cancellation() {
             run(table.restore(&host, &mut budget, image(FIRST))).unwrap();
             let mut stack = Stack::new(&mut budget);
             run(stack.push(&host, 31, 1, NONE)).unwrap();
-            host.state.cancel_on_drop.set(true);
+            host.state.cancel_on_drop.store(true, SeqCst);
             let result = match action {
                 0 => run(table.restore(&host, stack.budget(), image(SECOND))),
                 1 => run(table.suspend(&host, &mut stack, SECOND)).map(|_| ()),
                 2 => run(table.resume(&host, &mut stack, FIRST)),
                 _ => table.discard(&host, stack.budget(), FIRST),
             };
-            assert!(host.state.cancelled.replace(false));
+            assert!(host.state.cancelled.swap(false, SeqCst));
             assert!(matches!(result, Err(Fault::Cancelled)), "action {action}");
             assert!(matches!(stack.budget().check(&host), Err(Fault::Cancelled)));
             assert_eq!(stack.budget().used(Resource::HostOperations), 0);
             assert_eq!(
                 stack.budget().used(Resource::MemoryBytes),
-                host.state.live.get()
+                host.state.live.load(SeqCst)
             );
             drop(stack);
             assert_eq!(budget.used(Resource::Frames), table.len());
-            assert_eq!(budget.used(Resource::MemoryBytes), host.state.live.get());
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                host.state.live.load(SeqCst)
+            );
             drop(table);
-            assert_eq!(host.state.live.get(), 0);
+            assert_eq!(host.state.live.load(SeqCst), 0);
         }
     }
 }

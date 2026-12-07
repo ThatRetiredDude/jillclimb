@@ -9,6 +9,7 @@ host_library(
         "//jillclimb:__subpackages__",
         "//oracles:__subpackages__",
         "//tests/conformance/additional/subject:__pkg__",
+        "//tests/suites:__subpackages__",
     ],
     deps = ["//jillclimb"],
 )

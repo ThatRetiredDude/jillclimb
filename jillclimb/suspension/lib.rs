@@ -7,6 +7,7 @@ use core::mem;
 use core::pin::pin;
 
 use frames::{FrameHost, Stack};
+use heap_storage::Storage;
 use policy::{Budget, Fault, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use value::{ObjectId, Value};
@@ -16,12 +17,31 @@ pub trait SuspensionHost<C>: FrameHost<C>
 where
     C: Copy,
 {
-    type Suspensions: AsRef<[Slot<C, Self::Registers>]> + AsMut<[Slot<C, Self::Registers>]>;
+    type Suspensions: AsRef<[Slot<C, Self::Registers>]> + AsMut<[Slot<C, Self::Registers>]> + Send;
 
     fn suspensions(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::Suspensions, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::Suspensions, Self::Error>> + Send;
+}
+
+/// Verify one parked cursor before reserving its register window.
+/// The returned future may borrow the live decoder and spend its budget.
+pub trait ContextReader<H, C>: Sync
+where
+    H: SuspensionHost<C>,
+    C: Copy,
+{
+    fn context<R>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        owner: ObjectId,
+        registers: usize,
+    ) -> impl Future<Output = Result<C, SnapshotError<H::Error, R::Error>>> + Send
+    where
+        R: Reader;
 }
 
 /// Each live frame belongs to exactly one object. Moving an entry in this
@@ -31,8 +51,7 @@ where
     H: SuspensionHost<C>,
     C: Copy,
 {
-    slots: Option<H::Suspensions>,
-    capacity: usize,
+    slots: Storage<H::Suspensions>,
     len: usize,
 }
 
@@ -43,14 +62,13 @@ where
 {
     pub const fn new() -> Self {
         Self {
-            slots: None,
-            capacity: 0,
+            slots: Storage::empty(),
             len: 0,
         }
     }
 
     pub const fn capacity(&self) -> usize {
-        self.capacity
+        self.slots.capacity()
     }
 
     pub const fn len(&self) -> usize {
@@ -67,8 +85,8 @@ where
             return Err(Fault::InvalidState);
         }
         let entry = self
-            .live()
-            .ok_or(Fault::Capacity)?
+            .slots
+            .read()?
             .get(index)
             .ok_or(Fault::Capacity)?
             .0
@@ -173,14 +191,6 @@ where
         budget.check(host)
     }
 
-    fn live(&self) -> Option<&[Slot<C, H::Registers>]> {
-        let all: &[_] = self.slots.as_ref().map_or(&[], AsRef::as_ref);
-        if all.len() != self.capacity {
-            return None;
-        }
-        all.get(..self.len)
-    }
-
     fn find(
         &self,
         host: &H,
@@ -189,8 +199,20 @@ where
         work: Resource,
     ) -> Result<Option<usize>, Fault<H::Error>> {
         budget.check(host)?;
-        for (index, slot) in self.live().ok_or(Fault::Capacity)?.iter().enumerate() {
-            budget.charge(host, work, 1)?;
+        self.lookup(owner, || budget.charge(host, work, 1))
+    }
+
+    fn lookup<E>(
+        &self,
+        owner: ObjectId,
+        mut charge: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<usize>, E>
+    where
+        E: From<Fault<H::Error>>,
+    {
+        let slots = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
+        for (index, slot) in slots.iter().enumerate() {
+            charge()?;
             if slot.0.as_ref().ok_or(Fault::InvalidState)?.owner == owner {
                 return Ok(Some(index));
             }
@@ -234,24 +256,19 @@ where
             total,
             values,
         };
-        if len <= self.capacity {
-            let slots = self.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
-            if slots.len() != self.capacity {
-                return Err(Fault::Capacity);
-            }
+        if len <= self.capacity() {
+            let slots = self.slots.write()?;
             let slot = slots.get_mut(self.len).ok_or(Fault::Capacity)?;
             memory.charge(host, work, 1)?;
             slot.0 = Some(entry);
         } else {
             let capacity =
-                memory.growth::<Slot<C, H::Registers>, _>(self.capacity, len, usize::MAX)?;
+                memory.growth::<Slot<C, H::Registers>, _>(self.capacity(), len, usize::MAX)?;
             memory.charge(host, work, capacity)?;
-            let mut slots =
+            let slots =
                 pin!(memory.extend_storage(host, capacity, || host.suspensions(capacity))).await?;
-            let buffer = slots.as_mut();
-            if buffer.len() != capacity {
-                return Err(Fault::Capacity);
-            }
+            let mut slots = Storage::accepted(slots, capacity);
+            let buffer = slots.write()?;
             for slot in &mut *buffer {
                 memory.check(host)?;
                 slot.0 = None;
@@ -260,31 +277,42 @@ where
                 .split_at_mut_checked(self.len)
                 .ok_or(Fault::Capacity)?;
             let last = tail.first_mut().ok_or(Fault::Capacity)?;
-            if let Some(old) = &mut self.slots {
-                let source = old.as_mut();
-                if source.len() != prefix.len() {
-                    return Err(Fault::Capacity);
-                }
-                memory.charge(host, work, source.len())?;
-                // Lengths have been checked. Reverse the entire move if
-                // cancellation arrives before publication.
-                source.swap_with_slice(prefix);
-                if let Err(error) = memory
-                    .check(host)
-                    .and_then(|()| memory.release(Resource::MemoryBytes, size_of_val(source)))
-                {
-                    source.swap_with_slice(prefix);
-                    return Err(error);
-                }
-            } else {
-                memory.check(host)?;
-            }
+            self.transfer(host, &mut memory, work, prefix)?;
             last.0 = Some(entry);
-            self.slots = Some(slots);
-            self.capacity = capacity;
+            self.slots = slots;
         }
         self.len = len;
         memory.keep();
+        Ok(())
+    }
+
+    /// Move existing owners only after validating the new tail. Publication
+    /// of the replacement table must be infallible after this returns.
+    fn transfer(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        work: Resource,
+        prefix: &mut [Slot<C, H::Registers>],
+    ) -> Result<(), Fault<H::Error>> {
+        if self.capacity() == 0 {
+            return budget.check(host);
+        }
+        let source = self.slots.write()?;
+        if source.len() != prefix.len() {
+            return Err(Fault::Capacity);
+        }
+        budget.charge(host, work, source.len())?;
+        // Lengths have been checked. Reverse the entire move if
+        // cancellation arrives before publication.
+        source.swap_with_slice(prefix);
+        if let Err(error) = budget
+            .check(host)
+            .and_then(|()| budget.release(Resource::MemoryBytes, size_of_val(source)))
+        {
+            source.swap_with_slice(prefix);
+            return Err(error);
+        }
         Ok(())
     }
 
@@ -297,8 +325,8 @@ where
         target: Option<(&mut [Value], usize)>,
     ) -> Result<(), Fault<H::Error>> {
         let len = self.len.checked_sub(1).ok_or(Fault::InvalidState)?;
-        let buffer = self.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
-        if buffer.len() != self.capacity || index > len {
+        let buffer = self.slots.write()?;
+        if index > len {
             return Err(Fault::Capacity);
         }
         let table_bytes = if len == 0 { size_of_val(buffer) } else { 0 };
@@ -340,8 +368,7 @@ where
         }
         last.0 = None;
         if len == 0 {
-            self.slots = None;
-            self.capacity = 0;
+            self.slots = Storage::empty();
         }
         self.len = len;
         Ok(())
@@ -366,7 +393,7 @@ where
     where
         W: Writer,
     {
-        out.size(self.capacity)?;
+        out.size(self.capacity())?;
         out.size(self.len)?;
         for index in 0..self.len {
             let saved = self.entry(index)?;
@@ -381,105 +408,46 @@ where
         Ok(())
     }
 
-    /// Reconstruct the table directly. Hold every reservation until all
-    /// owners, cursors and register contents have passed the caller's checks.
+    /// A realm can verify each continuation with temporary host storage
+    /// before reserving its window. Links to other frames are checked against
+    /// the already validated prefix while both reservations are still armed.
     pub async fn read_snapshot<R>(
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
-        context: impl Fn(
-            &mut Decoder<'_, H, R>,
-            ObjectId,
-            usize,
-        ) -> Result<C, SnapshotError<H::Error, R::Error>>,
-        validate: impl Fn(
-            &mut Decoder<'_, H, R>,
-            &Saved<'_, C>,
-        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
-    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
-    where
-        R: Reader,
-    {
-        pin!(Self::read_linked_snapshot(
-            host,
-            budget,
-            input,
-            async |_, input, owner, registers| context(input, owner, registers),
-            |input, _, saved| validate(input, saved),
-        ))
-        .await
-    }
-
-    /// A realm can verify each continuation with temporary host storage
-    /// before reserving its window. Links to other frames are checked against
-    /// the already validated prefix while both reservations are still armed.
-    pub async fn read_linked_snapshot<R>(
-        host: &H,
-        budget: &mut Budget,
-        input: &mut Decoder<'_, H, R>,
-        context: impl AsyncFn(
-            &mut Budget,
-            &mut Decoder<'_, H, R>,
-            ObjectId,
-            usize,
-        ) -> Result<C, SnapshotError<H::Error, R::Error>>,
+        reader: &impl ContextReader<H, C>,
         validate: impl Fn(
             &mut Decoder<'_, H, R>,
             &Self,
             &Saved<'_, C>,
-        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
+        ) -> Result<(), SnapshotError<H::Error, R::Error>>
+        + Send,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
     {
-        let capacity = input.size()?;
-        let len = input.size()?;
-        if capacity < len
-            || (len == 0 && capacity != 0)
-            || budget.used(Resource::Frames) != 0
-            || input.expected(Resource::Frames) != len
-        {
-            return Err(SnapshotError::Invalid);
-        }
+        let (capacity, len) = Self::read_layout(budget, input)?;
         if len == 0 {
             return Ok(Self::new());
         }
-        // Each frame needs an owner and two lengths before its cursor and values.
-        input.require_remaining(len.checked_mul(20).ok_or(SnapshotError::Invalid)?)?;
-        input.require_memory(
-            budget,
-            capacity
-                .checked_mul(size_of::<Slot<C, H::Registers>>())
-                .ok_or(SnapshotError::Invalid)?,
-        )?;
         let mut frames = budget.reserve(host, Resource::Frames, len)?;
         input.work(capacity)?;
-        let (mut slots, mut memory) =
+        let (slots, mut memory) =
             pin!(frames.storage(host, capacity, || host.suspensions(capacity))).await?;
-        let table = slots.as_mut();
-        if table.len() != capacity {
-            return Err(Fault::Capacity.into());
-        }
-        for slot in table {
+        let mut slots = Storage::accepted(slots, capacity);
+        for slot in slots.write()? {
             memory.check(host)?;
             slot.0 = None;
         }
-        let mut staged = Self {
-            slots: Some(slots),
-            capacity,
-            len: 0,
-        };
+        let mut staged = Self { slots, len: 0 };
         for index in 0..len {
             let owner = ObjectId::new(input.u32()?);
-            for slot in staged.live().ok_or(Fault::Capacity)? {
-                input.work(1)?;
-                if slot.0.as_ref().ok_or(Fault::InvalidState)?.owner == owner {
-                    return Err(SnapshotError::Invalid);
-                }
+            if staged.lookup(owner, || input.work(1))?.is_some() {
+                return Err(SnapshotError::Invalid);
             }
             let arguments = input.size()?;
             let registers = input.size()?;
-            let context = pin!(context(&mut memory, input, owner, registers)).await?;
+            let context = pin!(reader.context(host, &mut memory, input, owner, registers)).await?;
             let total = arguments
                 .checked_add(registers)
                 .ok_or(SnapshotError::Invalid)?;
@@ -512,10 +480,7 @@ where
                     registers: regs,
                 },
             )?;
-            let table = staged.slots.as_mut().ok_or(Fault::InvalidState)?.as_mut();
-            if table.len() != capacity {
-                return Err(Fault::Capacity.into());
-            }
+            let table = staged.slots.write()?;
             let slot = table.get_mut(index).ok_or(Fault::Capacity)?;
             memory.check(host)?;
             slot.0 = Some(Entry {
@@ -531,6 +496,36 @@ where
         memory.keep();
         frames.keep();
         Ok(staged)
+    }
+
+    /// Check the table dimensions against the checkpoint before reserving frames.
+    fn read_layout<R>(
+        budget: &Budget,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<(usize, usize), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let capacity = input.size()?;
+        let len = input.size()?;
+        if capacity < len
+            || (len == 0 && capacity != 0)
+            || budget.used(Resource::Frames) != 0
+            || input.expected(Resource::Frames) != len
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        if len != 0 {
+            // Each frame needs an owner and two lengths before its cursor and values.
+            input.require_remaining(len.checked_mul(20).ok_or(SnapshotError::Invalid)?)?;
+            input.require_memory(
+                budget,
+                capacity
+                    .checked_mul(size_of::<Slot<C, H::Registers>>())
+                    .ok_or(SnapshotError::Invalid)?,
+            )?;
+        }
+        Ok((capacity, len))
     }
 }
 

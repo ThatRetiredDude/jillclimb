@@ -24,6 +24,7 @@ interpreter_library(
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/number_data",
+        "//jillclimb/number_locale",
         "//jillclimb/number_localize",
         "//jillclimb/number_round",
         "//jillclimb/number_style",

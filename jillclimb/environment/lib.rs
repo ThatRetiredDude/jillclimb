@@ -8,33 +8,35 @@ use core::num::NonZeroU32;
 use core::pin::pin;
 
 use heap_storage::Storage;
-use policy::{Budget, Fault, Host, Resource};
+use policy::{Budget, Capability, Fault, Host, Resource};
 use snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use value::{ExportId, ObjectId, ParameterId, PrivateId, StringId, Value};
+use value::{ExportId, ObjectId, ParameterId, PrivateId, RealmId, StringId, Value};
 
 /// Buffers must be exclusive and both views must expose the same storage.
 pub trait EnvironmentHost: Host {
-    type EnvironmentBuffer: AsRef<[EnvironmentSlot]> + AsMut<[EnvironmentSlot]>;
+    type EnvironmentBuffer: AsRef<[EnvironmentSlot]> + AsMut<[EnvironmentSlot]> + Send + Sync;
 
     fn environment_buffer(
         &self,
         slots: usize,
-    ) -> impl Future<Output = Result<Self::EnvironmentBuffer, Self::Error>>;
+    ) -> impl Future<Output = Result<Self::EnvironmentBuffer, Self::Error>> + Send;
 }
 
-/// Index zero is the declarative part of the global environment. Each
-/// subsequent index denotes either a nested scope or one binding.
+/// Index zero is the primary declarative global environment. Each
+/// additional realm has a disjoint scope chain with its own global root.
 pub struct Environments<H: EnvironmentHost> {
     global: Scope,
     slots: Storage<H::EnvironmentBuffer>,
     len: usize,
     parameters: u32,
+    private_call: Option<PrivateCall>,
 }
 
 impl<H: EnvironmentHost> Environments<H> {
     pub const fn new() -> Self {
         Self {
             global: Scope {
+                realm: RealmId::PRIMARY,
                 outer: None,
                 head: None,
                 kind: ScopeKind::Lexical,
@@ -42,6 +44,7 @@ impl<H: EnvironmentHost> Environments<H> {
             slots: Storage::empty(),
             len: 0,
             parameters: 0,
+            private_call: None,
         }
     }
 
@@ -93,6 +96,38 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(())
     }
 
+    /// Check the executing host's grant before allocating a child realm
+    /// and again when the newly staged state is ready to publish.
+    pub fn authorize_secondary(host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
+        budget.check(host)?;
+        if !host.allow_secondary_realms() {
+            return Err(Fault::MissingCapability(Capability::SecondaryRealms));
+        }
+        budget.check(host)
+    }
+
+    /// Link a fresh global scope with an unpublished table of intrinsics.
+    /// The caller commits its heap batch only after this succeeds.
+    pub fn create_global(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        realm: RealmId,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        if realm == RealmId::PRIMARY {
+            return Err(Fault::InvalidState);
+        }
+        self.append_scope(host, budget, realm, None, ScopeKind::Lexical)
+    }
+
+    pub fn realm(&self, id: EnvironmentId) -> Result<RealmId, Fault<H::Error>> {
+        Ok(self.scope(id)?.realm)
+    }
+
+    pub fn is_global(&self, id: EnvironmentId) -> Result<bool, Fault<H::Error>> {
+        Ok(self.scope(id)?.outer.is_none())
+    }
+
     pub fn nest_checked(
         &mut self,
         host: &H,
@@ -118,6 +153,7 @@ impl<H: EnvironmentHost> Environments<H> {
             kind: ScopeKind::Lexical,
             outer: Some(_),
             head: None,
+            ..
         } = self.scope(scope)?
         else {
             return Err(Fault::InvalidState);
@@ -125,6 +161,80 @@ impl<H: EnvironmentHost> Environments<H> {
         budget.check(host)?;
         self.len = last;
         Ok(())
+    }
+
+    /// Invalidate the fresh-call proof before any instruction that may expose
+    /// a scope or retain a continuation. A snapshot never supplies this proof.
+    pub const fn expose_call(&mut self) {
+        self.private_call = None;
+    }
+
+    /// The VM has installed a new, strict synchronous guest activation.
+    /// Only a direct tail call can retire its predecessor's private records.
+    pub fn enter_private_call(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        mut base: EnvironmentId,
+        previous: Option<EnvironmentId>,
+        heap_slots: u32,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        budget.check(host)?;
+        if usize::try_from(base.index()).ok() != Some(self.len) || base == EnvironmentId::GLOBAL {
+            return Err(Fault::InvalidState);
+        }
+        if let Some(prior) = self.private_call
+            && Some(prior.base) == previous
+            && prior.heap_slots == heap_slots
+        {
+            base = self.retire_call(host, budget, prior.base, base)?;
+        }
+        self.private_call = Some(PrivateCall { base, heap_slots });
+        Ok(base)
+    }
+
+    fn retire_call(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        old: EnvironmentId,
+        new: EnvironmentId,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        let first = self.position(old.index())?;
+        let length = first.checked_add(1).ok_or(Fault::Overflow)?;
+        let suffix = self
+            .slots
+            .write()?
+            .get_mut(first..self.len)
+            .ok_or(Fault::Capacity)?;
+        let (incoming, previous) = suffix.split_last_mut().ok_or(Fault::InvalidState)?;
+        let (retiring, bindings) = previous.split_first_mut().ok_or(Fault::InvalidState)?;
+        let (Record::Scope(caller), Record::Scope(callee)) = (&retiring.0, &incoming.0) else {
+            return Err(Fault::InvalidState);
+        };
+        budget.charge(host, Resource::Fuel, 1)?;
+        let parent = callee.outer.ok_or(Fault::InvalidState)?;
+        if !caller.plain_call()
+            || !callee.plain_call()
+            || callee.head.is_some()
+            || parent.index() >= old.index()
+        {
+            return Ok(new);
+        }
+        for slot in bindings {
+            budget.charge(host, Resource::Fuel, 1)?;
+            // A scope, a private name, a shared or imported cell, or a
+            // declaration on an older scope keeps the entire suffix alive.
+            if !matches!(&slot.0, Record::Binding(binding) if binding.owner == old
+                && binding.kind == BindingKind::Mutable && binding.shared.is_none())
+            {
+                return Ok(new);
+            }
+        }
+        budget.check(host)?;
+        *retiring = *incoming;
+        self.len = length;
+        Ok(old)
     }
 
     pub fn nest_callee(
@@ -205,13 +315,32 @@ impl<H: EnvironmentHost> Environments<H> {
         kind: ScopeKind,
     ) -> Result<EnvironmentId, Fault<H::Error>> {
         budget.check(host)?;
-        self.scope(outer)?;
+        let realm = self.realm(outer)?;
+        self.append_scope(host, budget, realm, Some(outer), kind)
+    }
+
+    fn append_scope(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        realm: RealmId,
+        outer: Option<EnvironmentId>,
+        kind: ScopeKind,
+    ) -> Result<EnvironmentId, Fault<H::Error>> {
+        budget.check(host)?;
         let (index, len) = self.stage(Record::Scope(Scope {
-            outer: Some(outer),
+            realm,
+            outer,
             kind,
             head: None,
         }))?;
-        budget.check(host)?;
+        if outer.is_none() {
+            // The last host storage view can revoke permission. Both
+            // the scope and the intrinsic table are still unpublished.
+            Self::authorize_secondary(host, budget)?;
+        } else {
+            budget.check(host)?;
+        }
         self.len = len;
         Ok(EnvironmentId(index.get()))
     }
@@ -530,7 +659,7 @@ impl<H: EnvironmentHost> Environments<H> {
         variable: EnvironmentId,
     ) -> Result<Declarations<'_, H>, Fault<H::Error>> {
         let scope = self.scope(lexical)?;
-        if lexical == EnvironmentId::GLOBAL
+        if scope.outer.is_none()
             || !matches!(scope.kind, ScopeKind::Lexical)
             || scope.head.is_some()
             || self.with_object(variable)?.is_some()
@@ -576,7 +705,7 @@ impl<H: EnvironmentHost> Environments<H> {
             }
             from = current.outer.ok_or(Fault::InvalidState)?;
         }
-        Ok(variable == EnvironmentId::GLOBAL && self.own(host, budget, variable, name)?.is_some())
+        Ok(self.is_global(variable)? && self.own(host, budget, variable, name)?.is_some())
     }
 
     /// Link the initialized parameters of a sloppy function to freshly
@@ -784,13 +913,20 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(true)
     }
 
-    fn stage(&mut self, record: Record) -> Result<(NonZeroU32, usize), Fault<H::Error>> {
+    /// Identity reserved for the next record. Link a new global to its
+    /// intrinsic table before publishing either store.
+    pub fn next_index(&self) -> Result<NonZeroU32, Fault<H::Error>> {
         let len = self.len.checked_add(1).ok_or(Fault::Overflow)?;
         if len > self.slots.capacity() {
             return Err(Fault::Capacity);
         }
-        let index = NonZeroU32::try_from(u32::try_from(len).map_err(|_| Fault::Overflow)?)
-            .map_err(|_| Fault::InvalidState)?;
+        NonZeroU32::try_from(u32::try_from(len).map_err(|_| Fault::Overflow)?)
+            .map_err(|_| Fault::InvalidState)
+    }
+
+    fn stage(&mut self, record: Record) -> Result<(NonZeroU32, usize), Fault<H::Error>> {
+        let index = self.next_index()?;
+        let len = usize::try_from(index.get()).map_err(|_| Fault::Overflow)?;
         let slots = self.slots.write()?;
         slots.get_mut(self.len).ok_or(Fault::Capacity)?.0 = record;
         Ok((index, len))
@@ -897,6 +1033,58 @@ impl<H: EnvironmentHost> Environments<H> {
         Ok(())
     }
 
+    /// Check mapped bindings together so a function invocation can own
+    /// indices of only one arguments object. The argument values and the
+    /// visible 'arguments' binding may have changed independently.
+    pub fn check_parameters<R>(
+        &self,
+        input: &mut Decoder<'_, H, R>,
+        mut check: impl FnMut(
+            &mut Decoder<'_, H, R>,
+            ParameterBinding,
+            Option<ObjectId>,
+        ) -> Result<ObjectId, SnapshotError<H::Error, R::Error>>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        if self.parameters == 0 {
+            return Ok(());
+        }
+        let slots = self.slots.read()?;
+        for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
+            input.work(1)?;
+            let Record::Scope(Scope {
+                kind:
+                    ScopeKind::Function(FunctionBinding {
+                        callee: Some(callee),
+                        ..
+                    }),
+                mut head,
+                ..
+            }) = slot.0
+            else {
+                continue;
+            };
+            let mut owner = None;
+            while let Some(id) = head {
+                input.work(1)?;
+                let b = self.binding(id).map_err(SnapshotError::link)?;
+                head = b.previous;
+                if let Some(Shared::Parameter(id)) = b.shared {
+                    let link = ParameterBinding {
+                        id,
+                        callee,
+                        scope: b.owner,
+                        name: b.name,
+                    };
+                    owner = Some(check(input, link, owner)?);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Restore scopes without external function or parameter links.
     pub fn read_snapshot<R>(
         host: &H,
@@ -945,7 +1133,7 @@ impl<H: EnvironmentHost> Environments<H> {
             is_constructor,
             move |link| match link {
                 SnapshotLink::Parameter { id, .. } => Ok(valid_parameter(id)),
-                SnapshotLink::PrivateName(_) => Ok(false),
+                SnapshotLink::Global { .. } | SnapshotLink::PrivateName(_) => Ok(false),
             },
             move |parent, id, binding| Ok(valid_callee(parent, id, binding)),
         )
@@ -991,6 +1179,16 @@ impl<H: EnvironmentHost> Environments<H> {
         let mut largest_parameter = 0;
         for _ in 0..len {
             let tag = input.u8()?;
+            if tag == 16 {
+                let realm = RealmId::new(input.u32()?);
+                if input.flag()? || realm == RealmId::PRIMARY {
+                    return Err(SnapshotError::Invalid);
+                }
+                let scope = env.next_index()?;
+                SnapshotError::require_link(valid_link(SnapshotLink::Global { realm, scope }))?;
+                env.create_global(host, &mut guard, realm)?;
+                continue;
+            }
             let parent = env.environment(input.u32()?).map_err(SnapshotError::link)?;
             if matches!(tag, 0 | 7 | 8 | 10) {
                 let kind = ScopeKind::read(tag, input, &valid_value, &is_constructor)?;
@@ -1131,7 +1329,7 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
     {
         work()?;
         let owner = self.lexical.scope;
-        if owner == EnvironmentId::GLOBAL
+        if self.env.is_global(owner)?
             || self.variables.is_some()
             || !matches!(
                 self.env.scope(owner)?.kind,
@@ -1221,7 +1419,7 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         E: From<Fault<H::Error>>,
     {
         let chain = self.chain(kind);
-        if kind == BindingKind::EvalVar && chain.scope == EnvironmentId::GLOBAL {
+        if kind == BindingKind::EvalVar && self.env.is_global(chain.scope)? {
             return Err(Fault::InvalidState.into());
         }
         if self.env.find(chain.head, name, false, work)?.is_some() {
@@ -1289,8 +1487,10 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         let parent = self
             .env
             .outer(self.lexical.scope)?
-            .filter(|id| *id != EnvironmentId::GLOBAL)
             .ok_or(Fault::InvalidState)?;
+        if self.env.is_global(parent)? {
+            return Err(Fault::InvalidState);
+        }
         let value = if let Some(id) = self.env.own(host, budget, parent, name)? {
             if !copy {
                 return Ok(());
@@ -1370,9 +1570,18 @@ impl FunctionBinding {
     }
 }
 
+/// One validated function binding whose storage lives in the heap.
+pub struct ParameterBinding {
+    pub id: ParameterId,
+    pub callee: ObjectId,
+    pub scope: EnvironmentId,
+    pub name: StringId,
+}
+
 /// External links for which the realm must check the target's kind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SnapshotLink {
+    Global { realm: RealmId, scope: NonZeroU32 },
     Parameter { id: ParameterId, callee: ObjectId },
     PrivateName(StringId),
 }
@@ -1419,6 +1628,14 @@ pub enum Assignment {
 #[derive(Clone, Copy, Default)]
 pub struct EnvironmentSlot(Record);
 
+/// Creating a closure appends a heap object. Even one new heap slot or
+/// an intervening guest entry invalidates reuse of the earlier base.
+#[derive(Clone, Copy)]
+struct PrivateCall {
+    base: EnvironmentId,
+    heap_slots: u32,
+}
+
 #[derive(Clone, Copy, Default)]
 enum Record {
     #[default]
@@ -1434,12 +1651,25 @@ enum Record {
 
 #[derive(Clone, Copy)]
 struct Scope {
+    realm: RealmId,
     kind: ScopeKind,
     outer: Option<EnvironmentId>,
     head: Option<BindingId>,
 }
 
 impl Scope {
+    const fn plain_call(&self) -> bool {
+        matches!(
+            self.kind,
+            ScopeKind::Lexical
+                | ScopeKind::Function(FunctionBinding {
+                    callee: Some(_),
+                    this: Some(_),
+                    new_target: None,
+                })
+        )
+    }
+
     const fn accepts_parameters(self) -> bool {
         matches!(
             self.kind,
@@ -1458,7 +1688,15 @@ impl Scope {
         H: Host,
         W: Writer,
     {
-        let parent = self.outer.ok_or(Fault::InvalidState)?.index();
+        let Some(outer) = self.outer else {
+            if self.realm == RealmId::PRIMARY || !matches!(self.kind, ScopeKind::Lexical) {
+                return Err(Fault::InvalidState.into());
+            }
+            out.u8(16)?;
+            out.u32(self.realm.index())?;
+            return out.flag(false);
+        };
+        let parent = outer.index();
         match self.kind {
             ScopeKind::Lexical | ScopeKind::Class(_) => {
                 out.u8(0)?;

@@ -3,17 +3,18 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
 use std::io;
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
 use jillclimb::{
-    CacheError, CompileError, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy,
-    Pristine, Program, Realm, SnapshotError, Value, compile, export_cache, import_cache,
+    CacheError, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault,
+    Host, HostBinding, OwnValue, Policy, Pristine, Program, Realm, Resource, SnapshotError, Value,
+    compile, export_cache, import_cache,
 };
 use snapshot_examples::{Encoding, Output};
 
@@ -57,13 +58,14 @@ enum Mode {
 
 #[derive(Default)]
 struct Probe {
-    live: Rc<Cell<usize>>,
-    cancelled: Rc<Cell<bool>>,
-    trace: RefCell<Vec<(&'static str, usize)>>,
+    live: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
+    clock: Mutex<Option<i64>>,
+    trace: Mutex<Vec<(&'static str, usize)>>,
     target: usize,
     mode: Mode,
     short_job_link: usize,
-    heap_read: Rc<Cell<usize>>,
+    heap_read: Arc<HeapRead>,
 }
 
 impl Probe {
@@ -79,9 +81,16 @@ impl Probe {
     where
         T: Default,
     {
-        assert!(!self.cancelled.get(), "host called after cancellation");
-        let index = self.trace.borrow().len();
-        self.trace.borrow_mut().push((name, count));
+        assert!(
+            !self.cancelled.load(Relaxed),
+            "host called after cancellation"
+        );
+        let index = {
+            let mut trace = self.trace.lock().unwrap();
+            let index = trace.len();
+            trace.push((name, count));
+            index
+        };
         let mode = if index == self.target {
             self.mode
         } else {
@@ -101,14 +110,14 @@ impl Probe {
         } else {
             Vec::new()
         };
-        self.live.set(self.live.get() + 1);
+        self.live.fetch_add(1, Relaxed);
         if name == "job_buffer" {
-            self.heap_read.set(self.short_job_link);
+            self.heap_read.remaining.store(self.short_job_link, Relaxed);
         }
         let buffer = Buffer {
-            live: Rc::clone(&self.live),
-            cancelled: Rc::clone(&self.cancelled),
-            heap_read: (name == "heap_slots").then(|| Rc::clone(&self.heap_read)),
+            live: Arc::clone(&self.live),
+            cancelled: Arc::clone(&self.cancelled),
+            heap_read: (name == "heap_slots").then(|| Arc::clone(&self.heap_read)),
             mode,
             data,
             other,
@@ -116,7 +125,10 @@ impl Probe {
         if matches!(mode, Mode::Resume | Mode::Drop | Mode::CancelPending) {
             let mut first = true;
             poll_fn(|cx| {
-                assert!(!self.cancelled.get(), "host poll after cancellation");
+                assert!(
+                    !self.cancelled.load(Relaxed),
+                    "host poll after cancellation"
+                );
                 if first {
                     first = false;
                     cx.waker().wake_by_ref();
@@ -128,7 +140,7 @@ impl Probe {
             .await;
         }
         if mode == Mode::CancelReady {
-            self.cancelled.set(true);
+            self.cancelled.store(true, Relaxed);
         }
         Ok(buffer)
     }
@@ -152,7 +164,7 @@ impl Probe {
             return None;
         }
         if self.mode == Mode::CancelPending {
-            self.cancelled.set(true);
+            self.cancelled.store(true, Relaxed);
         }
         let Poll::Ready(output) = pinned.as_mut().poll(&mut cx) else {
             panic!("stuck pending")
@@ -184,14 +196,20 @@ impl Probe {
         } else {
             self.target + 1
         };
-        assert_eq!(self.trace.borrow().as_slice(), &baseline[..length]);
+        assert_eq!(self.trace.lock().unwrap().as_slice(), &baseline[..length]);
     }
 }
 
+#[derive(Default)]
+struct HeapRead {
+    remaining: AtomicUsize,
+    cancel: AtomicBool,
+}
+
 struct Buffer<T> {
-    live: Rc<Cell<usize>>,
-    cancelled: Rc<Cell<bool>>,
-    heap_read: Option<Rc<Cell<usize>>>,
+    live: Arc<AtomicUsize>,
+    cancelled: Arc<AtomicBool>,
+    heap_read: Option<Arc<HeapRead>>,
     data: Vec<T>,
     other: Vec<T>,
     mode: Mode,
@@ -199,22 +217,26 @@ struct Buffer<T> {
 
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
-        self.live.set(self.live.get() - 1);
+        self.live.fetch_sub(1, Relaxed);
     }
 }
 
 impl<T> AsRef<[T]> for Buffer<T> {
     fn as_ref(&self) -> &[T] {
         if self.mode == Mode::CancelRead {
-            self.cancelled.set(true);
+            self.cancelled.store(true, Relaxed);
         }
         if let Some(read) = &self.heap_read
-            && let Some(left) = read.get().checked_sub(1)
+            && read
+                .remaining
+                .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
+                == Ok(1)
         {
-            read.set(left);
-            if left == 0 {
-                return &self.data[..self.data.len() - 1];
+            if read.cancel.load(Relaxed) {
+                self.cancelled.store(true, Relaxed);
+                return &self.data;
             }
+            return &self.data[..self.data.len() - 1];
         }
         &self.data
     }
@@ -223,7 +245,7 @@ impl<T> AsRef<[T]> for Buffer<T> {
 impl<T> AsMut<[T]> for Buffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
         if self.mode == Mode::CancelWrite {
-            self.cancelled.set(true);
+            self.cancelled.store(true, Relaxed);
         }
         if self.mode == Mode::Disjoint {
             &mut self.other
@@ -236,12 +258,16 @@ impl<T> AsMut<[T]> for Buffer<T> {
 impl Host for Probe {
     type Error = io::Error;
 
+    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
+        Ok(*self.clock.lock().unwrap())
+    }
+
     fn allow_string_compilation(&self) -> bool {
         true
     }
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -253,8 +279,8 @@ type Trial = Option<Result<(), Fault<io::Error>>>;
 fn exercise(preset: &str, label: &str, purposes: &[&str], trial: impl Fn(&Probe) -> Trial) {
     let probe = Probe::default();
     trial(&probe).unwrap().unwrap();
-    assert_eq!(probe.live.get(), 0);
-    let trace = probe.trace.into_inner();
+    assert_eq!(probe.live.load(Relaxed), 0);
+    let trace = probe.trace.into_inner().unwrap();
     for &required in purposes {
         assert!(
             trace.iter().any(|(name, _)| *name == required),
@@ -266,13 +292,13 @@ fn exercise(preset: &str, label: &str, purposes: &[&str], trial: impl Fn(&Probe)
             let mut probe = Probe::new(target, mode);
             let result = trial(&probe);
             probe.verify(result, &trace);
-            assert_eq!(probe.live.get(), 0);
-            probe.cancelled.set(false);
+            assert_eq!(probe.live.load(Relaxed), 0);
+            probe.cancelled.store(false, Relaxed);
             probe.mode = Mode::Exact;
-            probe.trace.get_mut().clear();
+            probe.trace.get_mut().unwrap().clear();
             trial(&probe).unwrap().unwrap();
-            assert_eq!(probe.live.get(), 0);
-            assert_eq!(probe.trace.into_inner(), trace);
+            assert_eq!(probe.live.load(Relaxed), 0);
+            assert_eq!(probe.trace.into_inner().unwrap(), trace);
         }
     }
     if let Some(dir) = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR") {
@@ -373,6 +399,128 @@ fn initial_storage() {
     }
 }
 
+/// Installing a host binding can initialize the realm and grow string storage.
+/// A suspended request excludes reentry and a failed one leaks no storage.
+#[test]
+fn installation_storage() {
+    let name = "𝛼".repeat(8192);
+    let key: Vec<_> = name.encode_utf16().collect();
+    let binding = HostBinding::Function {
+        arity: 1,
+        service: ExtensionId::new(3),
+    };
+    for (preset, policy) in presets() {
+        exercise(preset, "install", &["heap_slots", "string_units"], |host| {
+            let realm = Realm::new(host, &policy);
+            let install = async {
+                let parent = pin!(realm.install(None, "hooks", HostBinding::Object)).await?;
+                let id = pin!(realm.install(Some(parent), &name, binding)).await?;
+                let property = realm.inspect_ordinary(parent, &key)?.unwrap();
+                assert_eq!(property.value(), OwnValue::Data(Value::Object(id)));
+                realm.bind_function(id, None)
+            };
+            let busy = || {
+                assert!(matches!(
+                    run(realm.run_next_job()),
+                    Err(ExecutionError::Busy)
+                ))
+            };
+            host.drive(install, busy).map(|r| match r {
+                Ok(()) => Ok(()),
+                Err(ExecutionError::Fault(error)) => Err(error),
+                Err(error) => panic!("{error:?}"),
+            })
+        });
+    }
+}
+
+/// Direct JSON parsing excludes host grants while suspended. Each
+/// interrupted reservation must release its storage under either preset.
+#[test]
+fn direct_json_storage() {
+    for (preset, policy) in presets() {
+        exercise(
+            preset,
+            "parse-json",
+            &["heap_slots", "string_units", "json_buffer"],
+            |host| {
+                let realm = Realm::new(host, &policy);
+                let busy = || {
+                    assert!(matches!(
+                        run(realm.install(None, "hooks", HostBinding::Object)),
+                        Err(ExecutionError::Busy)
+                    ));
+                };
+                let parse = realm.parse_json(br#"{"x":7,"nested":[null]}"#);
+                host.drive(parse, busy).map(|value| match value {
+                    Ok(Value::Object(id)) => {
+                        let key = [u16::from(b'x')];
+                        let prop = realm.inspect_ordinary(id, &key).unwrap().unwrap();
+                        assert_eq!(prop.value(), OwnValue::Data(Value::Number(7.0)));
+                        Ok(())
+                    }
+                    Err(ExecutionError::Fault(error)) => Err(error),
+                    other => panic!("{other:?}"),
+                })
+            },
+        );
+    }
+}
+
+/// A borrowed guest string or integer excludes all other readers and
+/// releases the realm when the callback returns.
+#[test]
+fn inspection_excludes_reentry() {
+    for (_, policy) in presets() {
+        let code = run(compile(&Local, "-7n", CompileOptions::default(), &policy)).unwrap();
+        let host = Probe::default();
+        let realm = Realm::new(&host, &policy);
+        let Value::BigInt(integer) = run(realm.execute(&code)).unwrap() else {
+            panic!("expected an integer");
+        };
+        let Value::String(text) = run(realm.parse_json(br#""\udfff""#)).unwrap() else {
+            panic!("expected a string");
+        };
+        let Err(ExecutionError::Exception(error)) = run(realm.parse_json(b"{")) else {
+            panic!("expected a syntax error");
+        };
+        let busy = || {
+            assert!(matches!(
+                realm.with_string(text, |_| ()),
+                Err(ExecutionError::Busy)
+            ));
+            assert!(matches!(
+                realm.with_bigint(integer, |_, _| ()),
+                Err(ExecutionError::Busy)
+            ));
+            assert!(matches!(realm.error_kind(error), Err(ExecutionError::Busy)));
+            assert!(matches!(
+                run(realm.parse_json(b"null")),
+                Err(ExecutionError::Busy)
+            ));
+        };
+        realm
+            .with_string(text, |units| {
+                busy();
+                assert_eq!(units, [0xdfff]);
+            })
+            .unwrap();
+        realm
+            .with_bigint(integer, |negative, words| {
+                busy();
+                assert!(negative);
+                assert_eq!(words, [7]);
+            })
+            .unwrap();
+        assert_eq!(
+            realm.error_kind(error).unwrap(),
+            Some(jillclimb::ErrorKind::Syntax)
+        );
+        drop(realm);
+        assert_eq!(host.live.load(Relaxed), 0);
+    }
+}
+
 /// A suspended request holds exclusive access to the realm. Storage
 /// faults and cancellation escape guest handlers under either preset.
 #[test]
@@ -453,7 +601,7 @@ fn execution_storage() {
             });
         }
         drop(template);
-        assert_eq!(owner.live.get(), 0);
+        assert_eq!(owner.live.load(Relaxed), 0);
     }
 }
 
@@ -524,7 +672,7 @@ fn restored_job_links() {
                     matches!(error, SnapshotError::Fault(Fault::Capacity)),
                     "{error:?}"
                 );
-                assert_eq!(host.live.get(), 0);
+                assert_eq!(host.live.load(Relaxed), 0);
             }
             host.short_job_link = 0;
             let copy = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
@@ -536,12 +684,16 @@ fn restored_job_links() {
 }
 
 /// Restore privately stages every decoded store before publication.
-/// A failed or abandoned restore leaves the original checkpoint reusable.
+/// A failed or abandoned second generator window also releases the first
+/// and leaves the original checkpoint reusable.
 #[test]
 fn restore_storage() {
     let source = "
         let m=new Map(); let buf=new ArrayBuffer(16);
         let a={t:/a+/, n:9999999999n}; m.set(a,buf);
+        function* g(x) { yield x; return x; }
+        let first=g(a), second=g(buf);
+        first.next(); second.next();
         Promise.resolve(a).then(function(x){ x.n += 1n; });";
     for (preset, policy) in presets() {
         let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
@@ -551,6 +703,7 @@ fn restore_storage() {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut out = Output::new(encoding);
             let cp = realm.snapshot(&mut out).unwrap();
+            assert_eq!(cp.budget().used(Resource::Frames), 2);
             exercise(
                 preset,
                 match encoding {
@@ -566,6 +719,9 @@ fn restore_storage() {
                     "heap_slots",
                     "environment_buffer",
                     "job_buffer",
+                    "suspensions",
+                    "verification_slots",
+                    "registers",
                 ],
                 |host| {
                     let mut input = out.input();
@@ -573,7 +729,8 @@ fn restore_storage() {
                     result.map(|r| match r {
                         Ok(restored) => {
                             let mut replay = Output::new(encoding);
-                            restored.snapshot(&mut replay).unwrap();
+                            let after = restored.snapshot(&mut replay).unwrap();
+                            assert_eq!(after.budget().used(Resource::Frames), 2);
                             assert_eq!(out.bytes(), replay.bytes());
                             Ok(())
                         }
@@ -583,5 +740,100 @@ fn restore_storage() {
                 },
             );
         }
+    }
+}
+
+/// Even an idle timer poll must latch cancellation during its final heap
+/// read and leave pending promise jobs unable to run.
+#[test]
+fn cancelled_timer_scan() {
+    for (_, policy) in presets() {
+        let host = Probe::default();
+        let realm = Realm::new(&host, &policy);
+        let code = run(compile(
+            &Local,
+            "Promise.resolve().then(() => 1)",
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        run(realm.execute(&code)).unwrap();
+        let remaining = &host.heap_read.remaining;
+        remaining.store(usize::MAX, Relaxed);
+        assert_eq!(run(realm.poll_timeout()).unwrap(), jillclimb::Timeout::Idle);
+        let reads = usize::MAX - remaining.load(Relaxed);
+        assert_ne!(reads, 0);
+        host.heap_read.cancel.store(true, Relaxed);
+        remaining.store(reads, Relaxed);
+        assert!(matches!(
+            run(realm.poll_timeout()),
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
+        host.cancelled.store(false, Relaxed);
+        assert!(matches!(
+            run(realm.run_next_job()),
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
+    }
+}
+
+/// Interrupt each storage site while registering a deadline, expiring it
+/// through the embedder, and invoking the resulting guest reaction.
+/// Fill the UTF-16 store so expiration must grow it before waking the waiter.
+#[test]
+fn finite_wait_storage() {
+    let setup = "
+        const a=new Int32Array(new SharedArrayBuffer(4));
+        let observed='waiting';
+        try {
+            const wait=Atomics.waitAsync(a,0,0,1);
+            wait.value.then(v=>{ observed=v; });
+        } catch (_) { observed='caught'; }
+        'w'.repeat(40000);";
+    for (preset, policy) in presets() {
+        let options = CompileOptions::default();
+        let code = run(compile(&Local, setup, options, &policy)).unwrap();
+        let check = run(compile(&Local, "observed==='timed-out'", options, &policy)).unwrap();
+        let owner = Probe::default();
+        let template = run(Pristine::new(&owner, &policy)).unwrap();
+        exercise(
+            preset,
+            "finite-wait",
+            &["buffer_bytes", "job_buffer", "frames"],
+            |host| {
+                let realm = Realm::from_template(host, &policy, &template);
+                *host.clock.lock().unwrap() = Some(0);
+                let trial = async {
+                    pin!(realm.execute(&code)).await?;
+                    *host.clock.lock().unwrap() = Some(1);
+                    let start = host.trace.lock().unwrap().len();
+                    assert!(matches!(
+                        pin!(realm.poll_timeout()).await?,
+                        jillclimb::Timeout::Fired
+                    ));
+                    assert!(
+                        host.trace.lock().unwrap()[start..]
+                            .iter()
+                            .any(|(name, _)| *name == "string_units")
+                    );
+                    assert!(pin!(realm.run_next_job()).await?);
+                    pin!(realm.execute(&check)).await
+                };
+                let busy = || {
+                    assert!(matches!(
+                        run(realm.poll_timeout()),
+                        Err(ExecutionError::Busy)
+                    ))
+                };
+                host.drive(trial, busy).map(|result| match result {
+                    Ok(value) => {
+                        assert_eq!(value, Value::Boolean(true));
+                        Ok(())
+                    }
+                    Err(ExecutionError::Fault(error)) => Err(error),
+                    Err(error) => panic!("{error:?}"),
+                })
+            },
+        );
     }
 }

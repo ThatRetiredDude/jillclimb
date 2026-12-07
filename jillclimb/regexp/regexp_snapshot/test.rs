@@ -2,12 +2,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::convert::Infallible;
 use std::future::pending;
 use std::io::{Error, ErrorKind};
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -17,17 +17,17 @@ use snapshot::{Atom, Checkpoint, Decoder, Reader, SnapshotError};
 
 #[derive(Default)]
 struct Provider {
-    mode: Cell<Request>,
-    live: Rc<Cell<bool>>,
-    cancel: Rc<Cell<bool>>,
-    calls: Cell<usize>,
+    mode: Mutex<Request>,
+    live: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    calls: AtomicUsize,
 }
 
 impl Host for Provider {
     type Error = Error;
 
     fn cancelled(&self) -> bool {
-        self.cancel.get()
+        self.cancel.load(Relaxed)
     }
 }
 
@@ -35,8 +35,8 @@ impl PatternHost for Provider {
     type PatternBuffer = Scratch;
 
     async fn regexp_pattern(&self, slots: usize) -> Result<Scratch, Error> {
-        self.calls.set(self.calls.get() + 1);
-        let request = self.mode.get();
+        self.calls.fetch_add(1, Relaxed);
+        let request = *self.mode.lock().unwrap();
         let count = match request {
             Request::Refuse => return Err(ErrorKind::OutOfMemory.into()),
             Request::Short => slots - 1,
@@ -44,11 +44,11 @@ impl PatternHost for Provider {
             Request::Ready | Request::Pending | Request::CancelOnDrop => slots,
         };
         let data = vec![PatternSlot::default(); count];
-        assert!(!self.live.replace(true));
+        assert!(!self.live.swap(true, Relaxed));
         let result = Scratch {
             data,
-            live: Rc::clone(&self.live),
-            cancel: Rc::clone(&self.cancel),
+            live: Arc::clone(&self.live),
+            cancel: Arc::clone(&self.cancel),
             cancel_on_drop: matches!(request, Request::CancelOnDrop),
         };
         if matches!(request, Request::Pending) {
@@ -71,8 +71,8 @@ enum Request {
 
 struct Scratch {
     data: Vec<PatternSlot>,
-    live: Rc<Cell<bool>>,
-    cancel: Rc<Cell<bool>>,
+    live: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
     cancel_on_drop: bool,
 }
 
@@ -90,9 +90,9 @@ impl AsMut<[PatternSlot]> for Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        assert!(self.live.replace(false));
+        assert!(self.live.swap(false, Relaxed));
         if self.cancel_on_drop {
-            self.cancel.set(true);
+            self.cancel.store(true, Relaxed);
         }
     }
 }
@@ -126,7 +126,7 @@ fn verify(
         };
         result
     };
-    assert!(!host.live.get());
+    assert!(!host.live.load(Relaxed));
     assert_eq!(budget.used(Resource::Fuel), 0);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
     assert_eq!(budget.used(Resource::HostOperations), 0);
@@ -176,28 +176,28 @@ fn scratch_is_fallible() {
                 matches!(verify(&host,&strict,"x",""),Err(SnapshotError::Fault(Fault::Exhausted(r))) if r==resource)
             );
         }
-        assert_eq!(host.calls.get(), 0);
+        assert_eq!(host.calls.load(Relaxed), 0);
         for mode in [Request::Short, Request::Long] {
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             assert!(matches!(
                 verify(&host, &policy, "x", ""),
                 Err(SnapshotError::Fault(Fault::Capacity))
             ));
         }
-        host.mode.set(Request::Refuse);
+        *host.mode.lock().unwrap() = Request::Refuse;
         assert!(
             matches!(verify(&host,&policy,"x",""),Err(SnapshotError::Fault(Fault::Host(e))) if e.kind()==ErrorKind::OutOfMemory)
         );
-        host.mode.set(Request::CancelOnDrop);
+        *host.mode.lock().unwrap() = Request::CancelOnDrop;
         for text in ["x", "("] {
-            host.cancel.set(false);
+            host.cancel.store(false, Relaxed);
             assert!(matches!(
                 verify(&host, &policy, text, ""),
                 Err(SnapshotError::Fault(Fault::Cancelled))
             ));
         }
-        host.mode.set(Request::Ready);
-        host.cancel.set(false);
+        *host.mode.lock().unwrap() = Request::Ready;
+        host.cancel.store(false, Relaxed);
         verify(&host, &policy, "x", "").unwrap();
     }
 }
@@ -209,7 +209,7 @@ fn suspended_requests() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Provider::default();
         let checkpoint = Checkpoint::from_trusted_parts(&host, &Budget::new(&policy), 4).unwrap();
-        host.mode.set(Request::Pending);
+        *host.mode.lock().unwrap() = Request::Pending;
         for cancel in [false, true] {
             let mut header = Header(Some(Atom::U32(1)));
             let (mut input, mut budget) =
@@ -218,21 +218,21 @@ fn suspended_requests() {
                 let mut op = pin!(check(&host, &mut budget, &mut input, &[0xdfff], &[117]));
                 let mut cx = Context::from_waker(Waker::noop());
                 assert!(op.as_mut().poll(&mut cx).is_pending());
-                assert!(host.live.get());
+                assert!(host.live.load(Relaxed));
                 if cancel {
-                    host.cancel.set(true);
+                    host.cancel.store(true, Relaxed);
                     assert!(matches!(
                         op.as_mut().poll(&mut cx),
                         Poll::Ready(Err(SnapshotError::Fault(Fault::Cancelled)))
                     ));
                 }
             }
-            assert!(!host.live.get());
+            assert!(!host.live.load(Relaxed));
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
             assert_eq!(budget.used(Resource::HostOperations), 0);
         }
-        host.mode.set(Request::Ready);
-        host.cancel.set(false);
+        *host.mode.lock().unwrap() = Request::Ready;
+        host.cancel.store(false, Relaxed);
         verify(&host, &policy, "(?:ok)", "u").unwrap();
     }
 }

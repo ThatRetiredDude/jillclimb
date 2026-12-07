@@ -16,8 +16,11 @@ pub enum Locale {
     Spanish,
     Japanese,
     Korean,
+    Polish,
     Portuguese,
     EuropeanPortuguese,
+    Serbian,
+    LatinSerbian,
     Chinese,
     TraditionalChinese,
     Taiwan,
@@ -32,8 +35,11 @@ impl Locale {
         Self::Spanish,
         Self::Japanese,
         Self::Korean,
+        Self::Polish,
         Self::Portuguese,
         Self::EuropeanPortuguese,
+        Self::Serbian,
+        Self::LatinSerbian,
         Self::Chinese,
         Self::TraditionalChinese,
         Self::Taiwan,
@@ -63,8 +69,11 @@ impl Locale {
             Self::Spanish => "es",
             Self::Japanese => "ja",
             Self::Korean => "ko",
+            Self::Polish => "pl",
             Self::Portuguese => "pt",
             Self::EuropeanPortuguese => "pt-PT",
+            Self::Serbian => "sr",
+            Self::LatinSerbian => "sr-Latn",
             Self::Chinese => "zh",
             Self::TraditionalChinese => "zh-Hant",
             Self::Taiwan => "zh-TW",
@@ -103,5 +112,45 @@ impl Locale {
             }
         }
         None
+    }
+}
+
+/// A generated table for each distinct CLDR pattern family. The compiler
+/// requires every generator to supply the same language and script keys.
+pub struct Families<T> {
+    pub de: T,
+    pub en: T,
+    pub en_in: T,
+    pub es: T,
+    pub ja: T,
+    pub ko: T,
+    pub pl: T,
+    pub pt: T,
+    pub pt_pt: T,
+    pub sr: T,
+    pub sr_latn: T,
+    pub zh: T,
+    pub zh_hant: T,
+}
+
+impl<T> Families<T> {
+    /// US English and Taiwanese Chinese retain their resolved locale names
+    /// while inheriting the English and traditional Chinese patterns.
+    pub const fn get(&self, locale: Locale) -> &T {
+        match locale {
+            Locale::German => &self.de,
+            Locale::English | Locale::AmericanEnglish => &self.en,
+            Locale::IndianEnglish => &self.en_in,
+            Locale::Spanish => &self.es,
+            Locale::Japanese => &self.ja,
+            Locale::Korean => &self.ko,
+            Locale::Polish => &self.pl,
+            Locale::Portuguese => &self.pt,
+            Locale::EuropeanPortuguese => &self.pt_pt,
+            Locale::Serbian => &self.sr,
+            Locale::LatinSerbian => &self.sr_latn,
+            Locale::Chinese => &self.zh,
+            Locale::TraditionalChinese | Locale::Taiwan => &self.zh_hant,
+        }
     }
 }

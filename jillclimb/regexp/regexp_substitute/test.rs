@@ -75,6 +75,17 @@ fn template_records() {
         ));
         assert_eq!(heap.slot_count().unwrap(), slots);
     }
+    // An absent capture cannot carry a value. Check both an indexed
+    // capture and the last sequential named read before publishing.
+    for i in [3, 10] {
+        let mut invalid = rows;
+        invalid[i] = Value::Boolean(false);
+        assert!(matches!(
+            ready(subject.finish(&Local, &mut budget, &mut heap, &invalid)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(heap.slot_count().unwrap(), slots);
+    }
     let id = ready(subject.finish(&Local, &mut budget, &mut heap, &rows)).unwrap();
     assert_eq!(heap.string(id).unwrap(), b"abcaza".map(u16::from));
 }

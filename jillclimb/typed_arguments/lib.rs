@@ -9,7 +9,7 @@ use buffers::BufferHost;
 use call::BuiltinStep::{Error, Return};
 use call::CallStep::Complete;
 use call::{Call, CallStep, ErrorKind};
-use heap::{HeapHost, ObjectKind};
+use heap::HeapHost;
 use intrinsic::TypedArrayMethod;
 use length::Length;
 use policy::{Fault, Resource};
@@ -161,16 +161,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    views.budget.charge(views.host, Resource::Fuel, 1)?;
-    let Value::Object(object) = call.receiver else {
-        return Ok(TYPE_ERROR);
-    };
-    if call.new_target.is_some()
-        || !matches!(views.heap.kind(object)?, ObjectKind::TypedArray { .. })
-    {
-        return Ok(TYPE_ERROR);
-    }
-    let Some(length) = views.length(object)? else {
+    let Some((object, length)) = views.receiver(call)? else {
         return Ok(TYPE_ERROR);
     };
     let source = Source { object, length };

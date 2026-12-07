@@ -1,4 +1,4 @@
-//! Validated options for English `Intl.DateTimeFormat` records.
+//! Validated options for `Intl.DateTimeFormat` records.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -10,6 +10,7 @@ use time_zone::Zone;
 use zone_rules::Rules;
 
 pub use calendar::Calendar;
+pub use date_language::Language;
 pub use numbering_system::System as NumberingSystem;
 
 // Use one spelling table for GetOption and resolvedOptions.
@@ -20,10 +21,7 @@ macro_rules! choices {
 
         impl $name {
             pub fn parse(value: &[u16]) -> Option<Self> {
-                $(if value.iter().copied().eq($text.encode_utf16()) {
-                    return Some(Self::$variant);
-                })+
-                None
+                intl_choice::exact(value, &[$(Self::$variant,)+], Self::name)
             }
 
             pub const fn name(self) -> &'static str {
@@ -69,10 +67,10 @@ impl Options {
     pub fn settings(self) -> Settings {
         let mut settings = self.request;
         if settings.date_style.is_none() && settings.time_style.is_none() {
-            settings.fields.defaults(self.mode);
-            settings
+            settings.fields = self.fields();
+            settings.fields.month = settings
                 .fields
-                .match_widths(settings.hour_cycle, settings.calendar);
+                .month_width(settings.language, settings.calendar);
         }
         settings
     }
@@ -80,13 +78,22 @@ impl Options {
     /// Components of the selected rendering pattern, including style expansion.
     pub fn fields(self) -> Fields {
         if self.request.date_style.is_none() && self.request.time_style.is_none() {
-            return self.settings().fields;
+            let mut fields = self.request.fields;
+            fields.defaults(self.mode);
+            fields.match_widths(self.request);
+            return fields;
         }
         let mut fields = Fields::default();
         if let Some(style) = self.request.date_style {
             fields.day = Some(Digits::Numeric);
             fields.year = Some(
-                if style == Style::Short && self.request.calendar == Calendar::Gregory {
+                if style == Style::Short
+                    && self.request.calendar == Calendar::Gregory
+                    && matches!(
+                        self.request.language,
+                        Language::English | Language::German | Language::AustrianGerman
+                    )
+                {
                     Digits::Two
                 } else {
                     Digits::Numeric
@@ -97,6 +104,16 @@ impl Options {
                 Style::Medium => Month::Short,
                 Style::Short => Month::Numeric,
             });
+            if matches!(
+                (self.request.language, style),
+                (
+                    Language::German | Language::AustrianGerman | Language::Japanese,
+                    Style::Short | Style::Medium
+                ) | (Language::Arabic | Language::EgyptianArabic, Style::Medium)
+            ) {
+                fields.month = Some(Month::Two);
+                fields.day = Some(Digits::Two);
+            }
             if style == Style::Full {
                 fields.weekday = Some(Name::Long);
             }
@@ -113,7 +130,7 @@ impl Options {
                 Style::Medium | Style::Short => None,
             };
         }
-        fields.match_widths(self.request.hour_cycle, self.request.calendar);
+        fields.match_widths(self.request);
         fields
     }
 
@@ -219,6 +236,7 @@ impl Plain {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Settings {
+    pub language: Language,
     pub calendar: Calendar,
     pub numbering_system: NumberingSystem,
     pub hour_cycle: HourCycle,
@@ -231,6 +249,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            language: Language::default(),
             calendar: Calendar::Gregory,
             numbering_system: NumberingSystem::Latn,
             hour_cycle: HourCycle::H12,
@@ -295,9 +314,43 @@ impl Fields {
         }
     }
 
-    fn match_widths(&mut self, cycle: HourCycle, calendar: Calendar) {
-        if self.hour.is_some() && !cycle.is_twelve_hour() {
-            self.hour = Some(Digits::Two);
+    /// Several East Asian patterns use a numeric month followed by a
+    /// literal unit even for a textual skeleton. Keep the skeleton in
+    /// the request and expose the width of the actual field.
+    pub fn month_width(self, language: Language, calendar: Calendar) -> Option<Month> {
+        let month = self.month?;
+        if language.year_first()
+            && matches!(
+                calendar,
+                Calendar::Gregory | Calendar::Japanese | Calendar::Roc | Calendar::Buddhist
+            )
+            && matches!(month, Month::Long | Month::Short | Month::Narrow)
+            && !(language == Language::Chinese && self.day.is_none() && self.year.is_none())
+        {
+            return Some(Month::Numeric);
+        }
+        Some(month)
+    }
+
+    fn match_widths(&mut self, settings: Settings) {
+        let calendar = settings.calendar;
+        let language = settings.language;
+        if language == Language::French
+            && calendar == Calendar::Gregory
+            && matches!(self.month, Some(Month::Numeric | Month::Two))
+            && (self.day.is_some() || self.year.is_some())
+        {
+            self.month = Some(Month::Two);
+            if self.day.is_some() {
+                self.day = Some(Digits::Two);
+            }
+        }
+        if self.hour.is_some() && !settings.hour_cycle.is_twelve_hour() {
+            if language != Language::Japanese
+                && !(language == Language::Chinese && self.minute.is_none())
+            {
+                self.hour = Some(Digits::Two);
+            }
             self.day_period = None;
         }
         // Adjacent clock fields are padded. A minute with fractional

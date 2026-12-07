@@ -2,10 +2,10 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
@@ -18,15 +18,15 @@ const DEFER: ExtensionId = ExtensionId::new(27);
 
 #[derive(Default)]
 struct Deferred {
-    cancelled: Cell<bool>,
-    polls: Cell<u32>,
+    cancelled: AtomicBool,
+    polls: AtomicU32,
 }
 
 impl Host for Deferred {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
@@ -38,8 +38,7 @@ impl ExtensionHost for Deferred {
     ) -> Result<Option<HostResult>, Self::Error> {
         assert_eq!(service, DEFER);
         poll_fn(|cx| {
-            self.polls.set(self.polls.get() + 1);
-            if self.polls.get() == 1 {
+            if self.polls.fetch_add(1, Relaxed) == 0 {
                 cx.waker().wake_by_ref();
                 Poll::Pending
             } else {
@@ -94,12 +93,12 @@ fn suspended_trap() {
             let mut evaluation = pin!(realm.execute(&program));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(evaluation.as_mut().poll(&mut cx).is_pending());
-            assert_eq!(host.polls.get(), 1);
+            assert_eq!(host.polls.load(Relaxed), 1);
             assert!(matches!(
                 realm.bind_function(id, None),
                 Err(ExecutionError::Busy)
             ));
-            host.cancelled.set(cancel);
+            host.cancelled.store(cancel, Relaxed);
             let Poll::Ready(result) = evaluation.as_mut().poll(&mut cx) else {
                 panic!("unexpected suspension")
             };
@@ -108,15 +107,15 @@ fn suspended_trap() {
                     result,
                     Err(ExecutionError::Fault(Fault::Cancelled))
                 ));
-                assert_eq!(host.polls.get(), 1);
-                host.cancelled.set(false);
+                assert_eq!(host.polls.load(Relaxed), 1);
+                host.cancelled.store(false, Relaxed);
                 assert!(matches!(
                     realm.bind_function(id, None),
                     Err(ExecutionError::Fault(Fault::InvalidState))
                 ));
             } else {
                 assert_eq!(result.unwrap(), Value::Boolean(true));
-                assert_eq!(host.polls.get(), 2);
+                assert_eq!(host.polls.load(Relaxed), 2);
                 realm.bind_function(id, None).unwrap();
             }
         }

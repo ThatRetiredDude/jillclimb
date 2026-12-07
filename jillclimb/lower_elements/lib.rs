@@ -3,8 +3,8 @@
 #![forbid(unsafe_code)]
 #![no_std]
 
-use bytecode::{CodeHost, Condition, Constant, Instruction, Register, Target, UnaryOp};
-use lower_core::{Pass, Slot, Task};
+use bytecode::{CodeHost, Condition, Constant, Forward, Instruction, Register, UnaryOp};
+use lower_core::{Handler, Pass, Pending, Slot, Task};
 use lower_iterator::Protocol;
 use policy::Fault;
 
@@ -14,8 +14,7 @@ use policy::Fault;
 pub struct Elements {
     iterator: Register,
     done: Register,
-    scratch: Register,
-    handler: Target,
+    handler: Handler,
 }
 
 impl Elements {
@@ -32,21 +31,16 @@ impl Elements {
         Protocol::new(pass, iterator, scratch)?.open()?;
         pass.load(done, Constant::Boolean(false))?;
         let scopes = pass.scopes()?;
-        let handler = pass.emit(Instruction::Handler {
-            dst: scratch,
-            target: pass.current(),
-            scopes,
-        })?;
+        let handler = pass.handler(scratch, scopes)?;
         Ok(Self {
             iterator,
             done,
-            scratch,
             handler,
         })
     }
 
     pub const fn scratch(self) -> Register {
-        self.scratch
+        self.handler.dst()
     }
 
     /// An elision takes a step without accessing the result's value.
@@ -62,9 +56,7 @@ impl Elements {
         let already_done = self.if_done(pass)?;
         let exhausted = self.advance(pass, value)?;
         if let Some(dst) = value {
-            let success = pass.emit(Instruction::Jump {
-                target: pass.current(),
-            })?;
+            let success = pass.forward(Forward::Jump)?;
             pass.patch(already_done, pass.current())?;
             pass.patch(exhausted, pass.current())?;
             pass.load(dst, Constant::Undefined)?;
@@ -110,18 +102,18 @@ impl Elements {
         H: CodeHost,
         F: Slot<Task>,
     {
-        let normal = pass.emit(Instruction::Jump {
-            target: pass.current(),
-        })?;
+        let normal = pass.forward(Forward::Jump)?;
         pass.patch(self.handler, pass.current())?;
         let rethrow = self.if_done(pass)?;
-        let callee = pass.after(self.scratch)?;
-        Protocol::new(pass, self.iterator, callee)?.close_on_throw(self.scratch)?;
+        let callee = pass.after(self.scratch())?;
+        Protocol::new(pass, self.iterator, callee)?.close_on_throw(self.scratch())?;
         pass.patch(rethrow, pass.current())?;
-        pass.emit(Instruction::Throw { src: self.scratch })?;
+        pass.emit(Instruction::Throw {
+            src: self.scratch(),
+        })?;
         pass.patch(normal, pass.current())?;
         let skip = self.if_done(pass)?;
-        Protocol::new(pass, self.iterator, self.scratch)?.close()?;
+        Protocol::new(pass, self.iterator, self.scratch())?.close()?;
         pass.patch(skip, pass.current())
     }
 
@@ -150,12 +142,12 @@ impl Elements {
         self,
         pass: &mut Pass<'_, H, F>,
         value: Option<Register>,
-    ) -> Result<Target, Fault<H::Error>>
+    ) -> Result<Pending, Fault<H::Error>>
     where
         H: CodeHost,
         F: Slot<Task>,
     {
-        let result = value.unwrap_or(self.scratch);
+        let result = value.unwrap_or_else(|| self.scratch());
         let callee = pass.after(result)?;
         pass.load(self.done, Constant::Boolean(true))?;
         let mut protocol = Protocol::new(pass, self.iterator, callee)?;
@@ -167,15 +159,14 @@ impl Elements {
         Ok(exhausted)
     }
 
-    fn if_done<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<Target, Fault<H::Error>>
+    fn if_done<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<Pending, Fault<H::Error>>
     where
         H: CodeHost,
         F: Slot<Task>,
     {
-        pass.emit(Instruction::Branch {
+        pass.forward(Forward::Branch {
             test: self.done,
             when: Condition::Truthy,
-            target: pass.current(),
         })
     }
 }

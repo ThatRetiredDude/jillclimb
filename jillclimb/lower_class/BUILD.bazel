@@ -7,7 +7,9 @@ interpreter_library(
     deps = [
         "//jillclimb/bytecode",
         "//jillclimb/lexer",
+        "//jillclimb/lower_class_method",
         "//jillclimb/lower_core",
+        "//jillclimb/lower_decorator",
         "//jillclimb/lower_function",
         "//jillclimb/policy",
         "//jillclimb/syntax",

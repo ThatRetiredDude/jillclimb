@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/constructor_prototype",
         "//jillclimb/format_object",
         "//jillclimb/heap",
+        "//jillclimb/intl_available",
         "//jillclimb/intl_option",
         "//jillclimb/intl_record",
         "//jillclimb/intrinsic",

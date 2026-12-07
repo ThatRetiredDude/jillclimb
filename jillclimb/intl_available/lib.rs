@@ -11,7 +11,9 @@ pub const NAME_WIDTH: usize = 8 + 1 + 4 + 1 + 3;
 /// request needs only its canonical primary language.
 #[derive(Clone, Copy, Debug)]
 pub enum Available {
-    English,
+    DateTime,
+    Segmenter,
+    Collator,
     Number,
     Plural,
     Display,
@@ -32,7 +34,9 @@ impl Available {
 
     fn primary(self, language: &[u16]) -> bool {
         match self {
-            Self::English => language == [0x65, 0x6e],
+            Self::Segmenter => segment_locale::Locale::lookup(language).is_some(),
+            Self::DateTime => date_language::Language::parse(language).is_some(),
+            Self::Collator => collator_style::Locale::parse(language).is_some(),
             Self::Number => number_locale::Locale::lookup(language).is_some(),
             Self::Plural => plural_rules::Locale::lookup(language).is_some(),
             Self::Display => display_style::Locale::parse(language).is_some(),

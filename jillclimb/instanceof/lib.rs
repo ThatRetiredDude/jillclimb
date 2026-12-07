@@ -143,10 +143,13 @@ where
                     if !callee_kind.is_callable() {
                         return Ok(TYPE_ERROR);
                     }
+                    // A foreign intrinsic must enter its own realm so errors
+                    // from OrdinaryHasInstance use that realm's prototypes.
                     if !matches!(
                         callee_kind,
                         ObjectKind::Builtin(Builtin::Function(FunctionMethod::HasInstance))
-                    ) {
+                    ) || heap.realm_of(callee)? != heap.realm()
+                    {
                         return Ok(CallStep::Call {
                             callee,
                             receiver: Value::Object(target),

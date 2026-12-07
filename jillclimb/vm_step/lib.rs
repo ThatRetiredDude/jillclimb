@@ -972,14 +972,8 @@ where
     }
 }
 
-const fn property_key<E>(value: Value) -> Result<PropertyKey, Fault<E>> {
-    if let Value::String(id) = value {
-        Ok(PropertyKey::String(id))
-    } else if let Value::Symbol(id) = value {
-        Ok(PropertyKey::Symbol(id))
-    } else {
-        Err(Fault::InvalidState)
-    }
+fn property_key<E>(value: Value) -> Result<PropertyKey, Fault<E>> {
+    PropertyKey::from_value(value).ok_or(Fault::InvalidState)
 }
 
 // Stack::top slices the frame to the exact verified register count,

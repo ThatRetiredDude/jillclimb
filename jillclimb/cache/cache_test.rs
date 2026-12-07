@@ -1,28 +1,29 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::RefCell;
 use std::collections::TryReserveError;
 use std::convert::Infallible;
+use std::error::Error;
 use std::slice::Iter;
+use std::sync::Mutex;
 
 use cache::import_with_budget;
 use host::{Local, run};
 use jillclimb::bytecode::{
-    BYTECODE_VERSION, Constant, ConstantId, Cursor, Declaration, Instruction, Layout, ModuleEntry,
-    Register, Sections, Target, Text,
+    BYTECODE_VERSION, BytecodeError, Constant, ConstantId, Cursor, Declaration, Instruction,
+    Layout, ModuleEntry, Register, Sections, Target, Text,
 };
 use jillclimb::{
-    Budget, CacheError, CacheHeader, CacheReader, CacheRecord, Capability, CompileOptions,
-    ExecutionError, ExtensionHost, Fault, Goal, Host, Limit, Policy, Realm, Resource, Value,
-    compile, export_cache, import_cache,
+    Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, Capability,
+    CompileOptions, ExecutionError, ExtensionHost, Fault, Goal, Host, Limit, Policy, Realm,
+    Resource, Value, compile, export_cache, import_cache,
 };
 
 const RETURN: CacheRecord<'static> =
     CacheRecord::Instruction(Instruction::Return { src: Register(0) });
 
 #[derive(Default)]
-struct Services(RefCell<Vec<Capability>>);
+struct Services(Mutex<Vec<Capability>>);
 
 impl Host for Services {
     type Error = TryReserveError;
@@ -32,12 +33,12 @@ impl Host for Services {
     }
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        self.0.borrow_mut().push(Capability::Clock);
+        self.0.lock().unwrap().push(Capability::Clock);
         Ok(Some(17))
     }
 
     async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
-        self.0.borrow_mut().push(Capability::Random);
+        self.0.lock().unwrap().push(Capability::Random);
         Ok(Some(1 << 63))
     }
 }
@@ -164,7 +165,7 @@ fn capabilities_belong_to_the_realm() {
         &mut export_cache(&compiled),
     ))
     .unwrap();
-    assert!(producer.0.borrow().is_empty());
+    assert!(producer.0.lock().unwrap().is_empty());
     for program in [&compiled, &imported] {
         let host = Services::default();
         let granted = Realm::new(&host, &Policy::default());
@@ -173,7 +174,7 @@ fn capabilities_belong_to_the_realm() {
             Err(ExecutionError::Exception(Value::Number(34.5)))
         ));
         assert_eq!(
-            host.0.borrow().as_slice(),
+            host.0.lock().unwrap().as_slice(),
             [Capability::Clock, Capability::Random, Capability::Clock]
         );
         let denied = Realm::new(&Local, &policy);
@@ -266,7 +267,12 @@ fn module_records() {
         &Policy::default(),
         &mut Tape::new(&wrong),
     ));
-    assert!(matches!(result, Err(CacheError::Malformed)));
+    let error = result.err().unwrap();
+    assert_eq!(
+        error,
+        CacheError::Fault(Fault::Bytecode(BytecodeError::Module))
+    );
+    assert_eq!(error.to_string(), "invalid bytecode module declaration");
 }
 
 /// Callers must match the version, exact options and source bytes. Checking
@@ -325,48 +331,130 @@ fn eval_is_private() {
     }
 }
 
-/// Missing, extra, misordered and nonprogressing records cannot construct
-/// a program. The verifier also checks unreachable instructions.
+/// The record reader reports how framing failed and releases any partial program.
 #[test]
 fn malformed() {
+    use CacheRecordError::{EmptySource, Layout, Order, Trailing, Truncated};
+
     let h = CacheRecord::Header(header("1"));
     let source = CacheRecord::Source(b"1");
-    for records in [
-        &[][..],
-        &[source],
-        &[h],
-        &[h, RETURN],
-        &[h, source],
-        &[h, source, h],
-        &[h, CacheRecord::Source(b""), source, RETURN],
-        &[h, source, RETURN, RETURN],
-        &[h, source, CacheRecord::Unit(0), RETURN],
+    let mut invalid = header("1");
+    invalid.layout.instructions = 0;
+    for (records, cause) in [
+        (&[][..], Truncated),
+        (&[source], Order),
+        (&[CacheRecord::Header(invalid)], Layout),
+        (&[h], Truncated),
+        (&[h, RETURN], Order),
+        (&[h, source], Truncated),
+        (&[h, source, h], Order),
+        (&[h, CacheRecord::Source(b""), source, RETURN], EmptySource),
+        (&[h, source, RETURN, RETURN], Trailing),
+        (&[h, source, CacheRecord::Unit(0), RETURN], Order),
     ] {
-        assert_eq!(reject("1", records), CacheError::Malformed);
+        let error = reject("1", records);
+        assert_eq!(error, CacheError::Record(cause));
+        assert_eq!(error.source().unwrap().downcast_ref(), Some(&cause));
+        assert_eq!(error.to_string(), cause.to_string());
     }
-    let mut h = header("");
-    h.layout.instructions = 2;
-    for bad in [
-        Instruction::Jump {
-            target: Target(u32::MAX),
-        },
-        Instruction::Return { src: Register(1) },
-        Instruction::LoadConstant {
-            dst: Register(0),
-            constant: ConstantId(0),
-        },
-    ] {
-        assert_eq!(
-            reject(
+}
+
+/// No table can consume a record of another kind. Failure stops at that
+/// record and releases both the reader and the reserved bytecode buffer.
+#[test]
+fn section_boundaries() {
+    let mut units = header("");
+    units.sections.text_units = 1;
+    let mut constants = header("");
+    constants.layout.constants = 1;
+    let mut functions = header("");
+    functions.sections.functions = 1;
+    functions.layout.instructions = 2;
+    let mut entries = header("");
+    entries.options.goal = Goal::Module;
+    entries.sections.module_entries = 1;
+    for policy in [Policy::default(), Policy::permissive()] {
+        for h in [units, constants, functions, entries] {
+            let records = [CacheRecord::Header(h), RETURN, RETURN];
+            let mut reader = Tape::new(&records);
+            let mut budget = Budget::new(&policy);
+            let result = run(import_with_budget(
+                &Local,
+                &mut budget,
                 "",
-                &[
-                    CacheRecord::Header(h),
-                    RETURN,
-                    CacheRecord::Instruction(bad)
-                ]
-            ),
-            CacheError::Malformed
+                h.options,
+                &mut reader,
+            ));
+            assert_eq!(
+                result.err(),
+                Some(CacheError::Record(CacheRecordError::Order))
+            );
+            assert_eq!(reader.reads, 2);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(
+                budget.used(Resource::ImportBytes),
+                h.import_bytes().unwrap()
+            );
+        }
+    }
+}
+
+/// Even an unreachable instruction reports its original structural failure
+/// through the public cache error chain and publishes no executable.
+#[test]
+fn invalid_operands() {
+    let mut h = header("");
+    h.layout.instructions = 3;
+    for (bad, expected) in [
+        (
+            Instruction::Jump {
+                target: Target(u32::MAX),
+            },
+            BytecodeError::ControlFlow,
+        ),
+        (
+            Instruction::Return { src: Register(1) },
+            BytecodeError::Operand,
+        ),
+        (
+            Instruction::LoadConstant {
+                dst: Register(0),
+                constant: ConstantId(0),
+            },
+            BytecodeError::Operand,
+        ),
+        (
+            Instruction::Handler {
+                dst: Register(1),
+                scopes: 0,
+                target: Target(2),
+            },
+            BytecodeError::Operand,
+        ),
+        (
+            Instruction::Handler {
+                dst: Register(0),
+                scopes: 0,
+                target: Target(1),
+            },
+            BytecodeError::ControlFlow,
+        ),
+    ] {
+        let error = reject(
+            "",
+            &[
+                CacheRecord::Header(h),
+                RETURN,
+                CacheRecord::Instruction(bad),
+                RETURN,
+            ],
         );
+        assert_eq!(error, CacheError::Fault(Fault::Bytecode(expected)));
+        assert_eq!(error.to_string(), expected.to_string());
+        let cause = error.source().unwrap().source().unwrap();
+        assert_eq!(cause.downcast_ref::<BytecodeError>(), Some(&expected));
+        assert!(cause.source().is_none());
     }
 }
 
@@ -558,9 +646,11 @@ fn unreachable_patterns() {
             ))
             .unwrap();
         } else {
+            let error = reject("0", &records);
+            assert_eq!(error.to_string(), "invalid bytecode regular expression");
             assert_eq!(
-                reject("0", &records),
-                CacheError::Malformed,
+                error,
+                CacheError::Fault(Fault::Bytecode(BytecodeError::Pattern)),
                 "{pattern:?} {flags}"
             );
         }
@@ -601,7 +691,10 @@ fn invalid_call_target() {
             if options == CompileOptions::default() {
                 assert!(result.is_ok());
             } else {
-                assert!(matches!(result, Err(CacheError::Malformed)));
+                assert!(matches!(
+                    result,
+                    Err(CacheError::Fault(Fault::Bytecode(BytecodeError::Operand)))
+                ));
             }
         }
     }
@@ -617,5 +710,8 @@ fn invalid_call_target() {
         CacheRecord::Instruction(Instruction::LeaveScope),
         RETURN,
     ];
-    assert_eq!(reject("", &records), CacheError::Malformed);
+    assert_eq!(
+        reject("", &records),
+        CacheError::Fault(Fault::Bytecode(BytecodeError::ControlFlow))
+    );
 }

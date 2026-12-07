@@ -576,6 +576,7 @@ fn raw_primitive_rollback() {
     let symbol = Value::Symbol(r.heap.well_known(WellKnownSymbol::Match).unwrap());
     r.property(template, "raw", Some(raw));
     let slots = r.heap.slot_count().unwrap();
+    let memory = r.budget.used(Resource::MemoryBytes);
     assert_eq!(
         r.drive(
             StringMethod::Raw,
@@ -586,6 +587,7 @@ fn raw_primitive_rollback() {
         TYPE
     );
     assert_eq!(r.heap.slot_count().unwrap(), slots);
+    assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
 }
 
 /// Numeric concat receivers must not leave intermediate guest strings

@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::collections::TryReserveError;
 use std::future::poll_fn;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use host::{Local, run};
@@ -17,22 +17,22 @@ use jillclimb::{
 #[derive(Default)]
 struct Clock {
     millis: i64,
-    calls: Cell<usize>,
-    waiting: Cell<bool>,
-    cancelled: Cell<bool>,
+    calls: AtomicUsize,
+    waiting: AtomicBool,
+    cancelled: AtomicBool,
 }
 
 impl Host for Clock {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        self.calls.set(self.calls.get() + 1);
+        self.calls.fetch_add(1, Relaxed);
         poll_fn(|_| {
-            if self.waiting.get() {
+            if self.waiting.load(Relaxed) {
                 Poll::Pending
             } else {
                 Poll::Ready(Ok(Some(self.millis)))
@@ -78,7 +78,7 @@ fn explicit_clock() {
             run(realm.execute(&script)).unwrap(),
             Value::Number(expected)
         );
-        assert_eq!(clock.calls.get(), 5);
+        assert_eq!(clock.calls.load(Relaxed), 5);
     }
 }
 
@@ -105,7 +105,7 @@ fn clock_interruptions() {
         ));
         for cancelled in [false, true] {
             let clock = Clock::default();
-            clock.waiting.set(true);
+            clock.waiting.store(true, Relaxed);
             let realm = Realm::new(&clock, &policy);
             let mut pending = pin!(realm.execute(&script));
             let mut cx = Context::from_waker(Waker::noop());
@@ -114,9 +114,9 @@ fn clock_interruptions() {
                 run(realm.execute(&script)),
                 Err(ExecutionError::Busy)
             ));
-            clock.cancelled.set(cancelled);
+            clock.cancelled.store(cancelled, Relaxed);
             if !cancelled {
-                clock.waiting.set(false);
+                clock.waiting.store(false, Relaxed);
             }
             let result = pending.as_mut().poll(&mut cx);
             if cancelled {
@@ -127,7 +127,7 @@ fn clock_interruptions() {
             } else {
                 assert!(matches!(result, Poll::Ready(Ok(Value::Number(0.)))));
             }
-            assert_eq!(clock.calls.get(), 1);
+            assert_eq!(clock.calls.load(Relaxed), 1);
         }
     }
 }

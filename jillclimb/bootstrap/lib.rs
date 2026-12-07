@@ -7,7 +7,7 @@ use core::num::NonZeroU32;
 use core::pin::pin;
 
 use call::ErrorKind;
-use heap::{Batch, Heap, HeapHost, ObjectKind};
+use heap::{Batch, Heap, HeapHost, INTL_FALLBACK, ObjectKind};
 use intrinsic::{
     ArrayMethod, Builtin, CollectionMethod, DateMethod, DisposableMethod, FunctionMethod,
     Intrinsic, IteratorField, Key, NumberMethod, Role, StringMethod, TypedArrayMethod,
@@ -347,6 +347,14 @@ impl<'a, H: HeapHost> Installer<'a, H> {
                 ObjectKind::Boolean(false)
             } else if root == Intrinsic::NumberPrototype {
                 ObjectKind::Number(0.0)
+            } else if root == Intrinsic::Intl {
+                let name = self
+                    .heap
+                    .intern_str(self.host, self.budget, INTL_FALLBACK)?;
+                let fallback = self
+                    .heap
+                    .create_symbol(self.host, self.budget, Some(name))?;
+                ObjectKind::Intl { fallback }
             } else {
                 ObjectKind::Ordinary
             };
@@ -630,6 +638,7 @@ impl Capacity {
         // Match history follows the original RegExp constructor.
         c.add(2, 0)?;
         c.add(6, "lengthnameprototypeconstructormessage".len())?;
+        c.add(2, INTL_FALLBACK.len())?;
         for field in IteratorField::RESULTS {
             c.add(1, field.units().len())?;
         }

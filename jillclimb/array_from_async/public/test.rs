@@ -4,8 +4,10 @@
 
 use host::{Local, run};
 use jillclimb::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError, Value,
+    compile,
 };
+use snapshot_examples::{Encoding, Output};
 
 fn execute(realm: &Realm<'_, Local>, source: &str) -> Value {
     let program = run(compile(
@@ -34,6 +36,61 @@ fn check(source: &str) {
         assert_eq!(execute(&realm, source), Value::Boolean(true), "{source}");
         drain(&realm, 64);
         assert_eq!(execute(&realm, "ok"), Value::Boolean(true), "{source}");
+    }
+}
+
+/// Recreate one branch between every pair of jobs. The live branch keeps
+/// the same captured factory, argument window and pending error throughout.
+fn check_parked(jobs: usize, source: &str) {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let live = Realm::new(&Local, &policy);
+            assert_eq!(execute(&live, source), Value::Boolean(true));
+            let mut data = Output::new(encoding);
+            let mut saved = live.snapshot(&mut data).unwrap();
+            for resource in [Resource::Frames, Resource::Jobs] {
+                let limit = saved.budget().used(resource).checked_sub(1).unwrap();
+                let mut restricted = Policy::permissive();
+                restricted.set(resource, Limit::Finite(limit));
+                assert!(matches!(
+                    run(Realm::restore(&Local, &restricted, &saved, &mut data.input())),
+                    Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource
+                ));
+            }
+            for step in 0..=jobs {
+                let copy = run(Realm::restore(
+                    &Local,
+                    &Policy::permissive(),
+                    &saved,
+                    &mut data.input(),
+                ))
+                .unwrap();
+                for realm in [&live, &copy] {
+                    assert_eq!(run(realm.run_next_job()).unwrap(), step < jobs, "{source}");
+                }
+                if step == jobs {
+                    assert_eq!(saved.budget().used(Resource::Frames), 0);
+                    assert_eq!(saved.budget().used(Resource::Jobs), 0);
+                    for realm in [&live, &copy] {
+                        assert_eq!(execute(realm, "ok"), Value::Boolean(true), "{source}");
+                    }
+                    break;
+                }
+                data = Output::new(encoding);
+                saved = copy.snapshot(&mut data).unwrap();
+                let mut expected = Output::new(encoding);
+                let checkpoint = live.snapshot(&mut expected).unwrap();
+                assert!(data.bytes() == expected.bytes(), "job {step}, {source}");
+                assert_eq!(saved.budget().policy(), checkpoint.budget().policy());
+                for &resource in Resource::ALL {
+                    assert_eq!(
+                        saved.budget().used(resource),
+                        checkpoint.budget().used(resource),
+                        "job {step}, {resource:?}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -83,7 +140,8 @@ fn sync_fallback() {
          },self).then(v=>{ok=v.length===2&&v[0]===40&&v[1]===3});
          !ok",
     );
-    check(
+    check_parked(
+        9,
         "var ok=false;
          Array.fromAsync('a🦭b').then(v=>{ok=v.length===3&&v[1]==='🦭'});
          !ok",
@@ -139,7 +197,8 @@ fn immediate_rejections() {
 /// method. A rejected close is awaited and preserves the first error.
 #[test]
 fn late_async_close() {
-    check(
+    check_parked(
+        5,
         "var ok=false, token={}, trace=0, s={next(){return {value:7}}};
          s[Symbol.asyncIterator]=function(){return this};
          Array.fromAsync(s,function(v){
@@ -246,7 +305,8 @@ fn rejected_steps() {
 /// final length after a done result cannot call return.
 #[test]
 fn destination_errors() {
-    check(
+    check_parked(
+        3,
         "var ok=false, calls=0;
          var src={next(){return {value:1}},return(){calls++;return {}}};
          function C(){return Object.preventExtensions({})}
@@ -268,7 +328,8 @@ fn destination_errors() {
 /// Thenables produced by the source, mapper and custom result resolve in order.
 #[test]
 fn intrinsic_thenables() {
-    check(
+    check_parked(
+        6,
         "var ok=false, trace=0, context={};
          function mark(n){trace=trace*10+n}
          Promise.resolve=function(){throw 9};
@@ -309,7 +370,8 @@ fn noncallable_next() {
 /// continuation retains the source, destination and original argument.
 #[test]
 fn nested_mapper() {
-    check(
+    check_parked(
+        9,
         "var ok=false, trace=0;
          var nested=function(n,i) {
              trace=trace*10+n;
@@ -368,5 +430,71 @@ fn rejected_trap_awaits_close() {
          })}
          Array.fromAsync.call(C,items).then(null,e=>{ok=e===token&&trace===123});
          !ok && trace===0",
+    );
+}
+
+/// Restoring an idle factory must preserve the captured next method and
+/// the mapper's pending result without consulting the iterator again.
+#[test]
+fn restore_dormant_mapper() {
+    check_parked(
+        5,
+        "let ok=false, trace='', release;
+         const target={}, token={}, context={};
+         const gate=new Promise(r=>{release=r});
+         const source={
+           [Symbol.asyncIterator](){return this},
+           get next(){
+             trace+='N';
+             let first=true;
+             return function(){
+               if(this!==source)throw token;
+               if(!first){trace+='D'; return {done:true}}
+               first=false; trace+='V'; return {value:token}
+             }
+           }
+         };
+         function C(){
+           trace+='C';
+           Object.defineProperty(source,'next',{get(){throw token}});
+           return target
+         }
+         Array.fromAsync.call(C,source,function(v,i){
+           if(this!==context||v!==token||i!==0)throw token;
+           trace+='M'; return gate
+         },context).then(a=>{
+           ok=a===target&&a[0]===token&&a.length===1&&trace==='NCVMRD'
+         });
+         Promise.resolve().then(()=>{trace+='R'; release(token)});
+         !ok&&trace==='NCV'",
+    );
+}
+
+/// `Array.fromAsync` boxes an array-like source once. Both inherited
+/// accessors must observe the same object, including its negative zero.
+#[test]
+fn boxed_source_identity() {
+    check_parked(
+        2,
+        "let ok=false, box;
+         Object.defineProperty(Number.prototype,'length',{get(){box=this;return 1}});
+         Object.defineProperty(Number.prototype,'0',{get(){return this}});
+         Array.fromAsync(-0).then(a=>{ok=a[0]===box && Object.is(+box,-0)});
+         !ok",
+    );
+}
+
+/// A throw from the captured `next` method rejects without closing.
+/// Restore must preserve revocation even though the first step succeeded.
+#[test]
+fn revoked_next_does_not_close() {
+    check_parked(
+        2,
+        "let ok=false, closed=false, n=0;
+         const step=Proxy.revocable(()=>({done:++n>1}),{});
+         const src={ [Symbol.asyncIterator](){return this}, next:step.proxy,
+                     return(){closed=true;return {}} };
+         Array.fromAsync(src).catch(e=>{ok=e instanceof TypeError && !closed});
+         step.revoke(); !ok",
     );
 }

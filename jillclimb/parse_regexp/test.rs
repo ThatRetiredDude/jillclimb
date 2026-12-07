@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::fmt;
 use std::future::{Future, pending};
 use std::pin::pin;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use parse_core::ParseError;
@@ -15,25 +15,26 @@ use syntax::{Kind, Node, Span};
 
 #[derive(Default)]
 struct Storage {
-    mode: Cell<Mode>,
-    cancelled: Rc<Cell<bool>>,
-    requests: Cell<usize>,
+    mode: Mutex<Mode>,
+    cancelled: Arc<AtomicBool>,
+    requests: AtomicUsize,
 }
 
 impl Host for Storage {
     type Error = fmt::Error;
     fn cancelled(&self) -> bool {
-        self.cancelled.get()
+        self.cancelled.load(Relaxed)
     }
 }
 
 impl PatternHost for Storage {
     type PatternBuffer = Buffer;
     async fn regexp_pattern(&self, slots: usize) -> Result<Self::PatternBuffer, Self::Error> {
-        self.requests.set(self.requests.get() + 1);
-        let (size, cancel) = match self.mode.get() {
+        self.requests.fetch_add(1, Relaxed);
+        let mode = *self.mode.lock().unwrap();
+        let (size, cancel) = match mode {
             Mode::Allow | Mode::Resize(_) => (slots, None),
-            Mode::CancelOnDrop => (slots, Some(Rc::clone(&self.cancelled))),
+            Mode::CancelOnDrop => (slots, Some(Arc::clone(&self.cancelled))),
             Mode::Refuse => return Err(fmt::Error),
             Mode::Invalid => (0, None),
             Mode::Suspend => return pending().await,
@@ -41,7 +42,7 @@ impl PatternHost for Storage {
         Ok(Buffer {
             cells: vec![PatternSlot::default(); size],
             cancel,
-            mode: self.mode.get(),
+            mode,
             validated: false,
         })
     }
@@ -49,7 +50,7 @@ impl PatternHost for Storage {
 
 struct Buffer {
     cells: Vec<PatternSlot>,
-    cancel: Option<Rc<Cell<bool>>>,
+    cancel: Option<Arc<AtomicBool>>,
     mode: Mode,
     validated: bool,
 }
@@ -76,7 +77,7 @@ impl AsMut<[PatternSlot]> for Buffer {
 impl Drop for Buffer {
     fn drop(&mut self) {
         if let Some(cancel) = &self.cancel {
-            cancel.set(true);
+            cancel.store(true, Relaxed);
         }
     }
 }
@@ -125,14 +126,14 @@ fn check_all_literals() {
         finish(check(&host, &mut budget, "", &[Node::default()])),
         Ok(())
     );
-    assert_eq!(host.requests.get(), 0);
+    assert_eq!(host.requests.load(Relaxed), 0);
     let source = "/./g; if (false) /(?<a>x)(?<a>y)/u";
     let nodes = [literal(0, 4), literal(17, 34)];
     assert_eq!(
         finish(check(&host, &mut budget, source, &nodes)),
         Err(ParseError::Syntax(17))
     );
-    assert_eq!(host.requests.get(), 1);
+    assert_eq!(host.requests.load(Relaxed), 1);
     released(&budget);
     assert_eq!(
         finish(check(&host, &mut budget, "", &nodes)),
@@ -158,7 +159,7 @@ fn refusal_and_retry() {
             (Mode::Resize(1), Err(ParseError::Fault(Fault::Capacity))),
             (Mode::Allow, Ok(())),
         ] {
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             assert_eq!(
                 finish(check(&host, &mut budget, "/x/", &[literal(0, 3)])),
                 expected
@@ -201,7 +202,7 @@ fn boundaries() {
 fn suspended_request() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
-        host.mode.set(Mode::Suspend);
+        *host.mode.lock().unwrap() = Mode::Suspend;
         let mut budget = Budget::new(&policy);
         let nodes = [literal(0, 3)];
         let mut context = Context::from_waker(Waker::noop());
@@ -210,7 +211,7 @@ fn suspended_request() {
                 let mut future = pin!(check(&host, &mut budget, "/x/", &nodes));
                 assert!(future.as_mut().poll(&mut context).is_pending());
                 if cancel {
-                    host.cancelled.set(true);
+                    host.cancelled.store(true, Relaxed);
                     assert_eq!(
                         future.as_mut().poll(&mut context),
                         Poll::Ready(Err(ParseError::Fault(Fault::Cancelled)))
@@ -230,7 +231,7 @@ fn cancelled_on_release() {
     for policy in [Policy::default(), Policy::permissive()] {
         for source in ["/./", "/(/"] {
             let host = Storage::default();
-            host.mode.set(Mode::CancelOnDrop);
+            *host.mode.lock().unwrap() = Mode::CancelOnDrop;
             let mut budget = Budget::new(&policy);
             assert_eq!(
                 finish(check(&host, &mut budget, source, &[literal(0, 3)])),

@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::cell::Cell;
 use std::convert::Infallible;
-use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use heap::{Heap, HeapHost, HeapSlot, ObjectKind, snapshot_keys};
 use heap_test_host::ready;
@@ -13,20 +13,21 @@ use value::{PropertyKey, Value};
 
 #[derive(Default)]
 struct Provider {
-    slots: Rc<Cell<isize>>,
-    units: Rc<Cell<isize>>,
-    requests: Cell<usize>,
-    checks_left: Cell<Option<usize>>,
+    slots: Arc<AtomicIsize>,
+    units: Arc<AtomicIsize>,
+    requests: AtomicUsize,
+    checks_left: Mutex<Option<usize>>,
 }
 
 impl Host for Provider {
     type Error = Infallible;
     fn cancelled(&self) -> bool {
-        match self.checks_left.get() {
+        let mut remaining = self.checks_left.lock().unwrap();
+        match *remaining {
             None => false,
             Some(0) => true,
             Some(n) => {
-                self.checks_left.set(Some(n - 1));
+                *remaining = Some(n - 1);
                 false
             }
         }
@@ -38,12 +39,12 @@ impl HeapHost for Provider {
     type StringUnits = View<u16>;
 
     async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Infallible> {
-        self.requests.set(self.requests.get() + 1);
+        self.requests.fetch_add(1, Relaxed);
         Ok(View::new(count, &self.slots))
     }
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Infallible> {
-        self.requests.set(self.requests.get() + 1);
+        self.requests.fetch_add(1, Relaxed);
         Ok(View::new(count, &self.units))
     }
 }
@@ -51,28 +52,34 @@ impl HeapHost for Provider {
 struct View<T> {
     data: Vec<T>,
     count: usize,
-    delta: Rc<Cell<isize>>,
+    delta: Arc<AtomicIsize>,
 }
 
 impl<T: Default + Clone> View<T> {
-    fn new(count: usize, delta: &Rc<Cell<isize>>) -> Self {
+    fn new(count: usize, delta: &Arc<AtomicIsize>) -> Self {
         Self {
             data: vec![T::default(); count + 1],
             count,
-            delta: Rc::clone(delta),
+            delta: Arc::clone(delta),
         }
     }
 }
 
 impl<T> AsRef<[T]> for View<T> {
     fn as_ref(&self) -> &[T] {
-        &self.data[..self.count.checked_add_signed(self.delta.get()).unwrap()]
+        &self.data[..self
+            .count
+            .checked_add_signed(self.delta.load(Relaxed))
+            .unwrap()]
     }
 }
 
 impl<T> AsMut<[T]> for View<T> {
     fn as_mut(&mut self) -> &mut [T] {
-        &mut self.data[..self.count.checked_add_signed(self.delta.get()).unwrap()]
+        &mut self.data[..self
+            .count
+            .checked_add_signed(self.delta.load(Relaxed))
+            .unwrap()]
     }
 }
 
@@ -91,20 +98,20 @@ fn retained_capacity() {
         let name = heap.intern(&host, &mut budget, &[0xd800, 0xdc00]).unwrap();
         let bytes = budget.used(Resource::MemoryBytes);
         for delta in [-1, 1] {
-            host.slots.set(delta);
+            host.slots.store(delta, Relaxed);
             assert_eq!(heap.kind(object), Err(Fault::Capacity));
             assert_eq!(
                 heap.create_object(&host, &mut budget, ObjectKind::Ordinary, None),
                 Err(Fault::Capacity)
             );
-            host.slots.set(0);
-            host.units.set(delta);
+            host.slots.store(0, Relaxed);
+            host.units.store(delta, Relaxed);
             assert_eq!(heap.string(name), Err(Fault::Capacity));
             assert_eq!(
                 heap.intern(&host, &mut budget, &[10, 11]),
                 Err(Fault::Capacity)
             );
-            host.units.set(0);
+            host.units.store(0, Relaxed);
             assert_eq!(heap.slot_count(), Ok(2));
             assert_eq!(budget.used(Resource::MemoryBytes), bytes);
             assert_eq!(heap.string(name).unwrap(), [0xd800, 0xdc00]);
@@ -122,10 +129,10 @@ fn retained_capacity() {
             .unwrap()
         );
         let mut keys = ready(snapshot_keys(&host, &mut budget, &mut heap, object, &[])).unwrap();
-        host.slots.set(1);
+        host.slots.store(1, Relaxed);
         assert_eq!(keys.next(&host, &mut budget, &heap), Err(Fault::Capacity));
         keys.release(&mut budget, &mut heap).unwrap();
-        host.slots.set(0);
+        host.slots.store(0, Relaxed);
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         assert!(!heap.has_work());
         ready(heap.reserve(&host, &mut budget, 3, 3)).unwrap();
@@ -146,7 +153,7 @@ fn combined_peak() {
             ready(heap.reserve(&host, &mut budget, 1, 1)),
             Err(Fault::Exhausted(Resource::MemoryBytes))
         );
-        assert_eq!(host.requests.get(), 0);
+        assert_eq!(host.requests.load(Relaxed), 0);
         assert_eq!(heap.slot_count(), Ok(0));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(budget.used(Resource::HostOperations), 0);
@@ -201,9 +208,9 @@ fn lookup_limits() {
                 read(&mut Budget::new(&exact)),
                 Err(Fault::Exhausted(Resource::Fuel))
             );
-            host.checks_left.set(Some(visits - 1));
+            *host.checks_left.lock().unwrap() = Some(visits - 1);
             assert_eq!(read(&mut Budget::new(&policy)), Err(Fault::Cancelled));
-            host.checks_left.set(None);
+            *host.checks_left.lock().unwrap() = None;
             assert_eq!(read(&mut budget), Ok(value));
         }
     }
@@ -235,9 +242,9 @@ fn interrupted_property_links() {
         let count = heap.slot_count().unwrap();
         let mut committed = false;
         for checks in 0..150 {
-            host.checks_left.set(Some(checks));
+            *host.checks_left.lock().unwrap() = Some(checks);
             let result = heap.define(&host, &mut Budget::new(&policy), owner, key, data.into());
-            host.checks_left.set(None);
+            *host.checks_left.lock().unwrap() = None;
             if result == Ok(true) {
                 committed = true;
                 break;
@@ -250,7 +257,7 @@ fn interrupted_property_links() {
         for key in keys.into_iter().chain([key]) {
             assert!(heap.own(&host, &mut budget, owner, key).unwrap().is_some());
         }
-        assert_eq!(host.requests.get(), 1);
+        assert_eq!(host.requests.load(Relaxed), 1);
     }
 }
 

@@ -22,7 +22,6 @@ const RANGE: ListStep = ListStep::Invoke(CallStep::Complete(BuiltinStep::Error(E
 pub enum Goal {
     Validate,
     First,
-    English,
     Available(locale_list::Available),
 }
 
@@ -46,28 +45,30 @@ struct Selection {
 }
 
 impl Selection {
+    // Match each initial, subsequent and resumed result here to keep extra
+    // copies of large continuations off the calling function's stack.
     async fn advance<H>(
         mut self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        mut step: ListStep,
+        mut step: Result<ListStep, Fault<H::Error>>,
     ) -> Result<Step, Fault<H::Error>>
     where
         H: HeapHost,
     {
         loop {
             let cursor = match step {
-                ListStep::Length { cursor, .. } => cursor,
-                ListStep::Item {
+                Err(fault) => return Err(fault),
+                Ok(ListStep::Length { cursor, .. }) => cursor,
+                Ok(ListStep::Item {
                     tag,
                     language,
                     cursor,
-                } => {
+                }) => {
                     let matched = match self.goal {
                         Goal::Validate => false,
                         Goal::First => true,
-                        Goal::English => locale_list::Available::English.supports(language),
                         Goal::Available(service) => service.supports(language),
                     };
                     if matched && self.selected.is_none() {
@@ -75,7 +76,7 @@ impl Selection {
                     }
                     cursor
                 }
-                ListStep::End => {
+                Ok(ListStep::End) => {
                     let id = if let Some(value) = self.selected {
                         let id = pin!(coerce::to_string(host, budget, heap, value))
                             .await?
@@ -86,14 +87,14 @@ impl Selection {
                     };
                     return Ok(Step::Ready(id));
                 }
-                ListStep::Invoke(call) => {
+                Ok(ListStep::Invoke(call)) => {
                     return Ok(Step::Invoke(call.map_resume(|pending| Resume {
                         selection: self,
                         pending,
                     })));
                 }
             };
-            step = pin!(next(host, budget, heap, cursor)).await?;
+            step = pin!(next(host, budget, heap, cursor)).await;
         }
     }
 }
@@ -153,7 +154,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    let step = pin!(list(host, budget, heap, locales)).await?;
+    let step = pin!(list(host, budget, heap, locales)).await;
     let selection = Selection {
         goal,
         selected: None,
@@ -171,7 +172,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    let step = pin!(reply(host, budget, heap, resume.pending, result)).await?;
+    let step = pin!(reply(host, budget, heap, resume.pending, result)).await;
     pin!(resume.selection.advance(host, budget, heap, step)).await
 }
 
@@ -203,23 +204,29 @@ where
     let Some(mut object) = Receiver::new(locales) else {
         return Ok(TYPE);
     };
-    let got = pin!(array_length::of(host, budget, heap, &mut object)).await?;
-    Ok(length(object, got))
+    let got = pin!(array_length::of(host, budget, heap, &mut object)).await;
+    length(object, got)
 }
 
-fn length(object: Receiver, step: array_length::Step) -> ListStep {
+fn length<E>(
+    object: Receiver,
+    step: Result<array_length::Step, Fault<E>>,
+) -> Result<ListStep, Fault<E>> {
     match step {
-        array_length::Step::Length(count) => {
+        Err(fault) => Err(fault),
+        Ok(array_length::Step::Length(count)) => {
             let length = count.get();
             let cursor = Cursor(Entries::Indexed {
                 object,
                 index: 0,
                 length,
             });
-            ListStep::Length { length, cursor }
+            Ok(ListStep::Length { length, cursor })
         }
-        array_length::Step::Invoke(call) => {
-            ListStep::Invoke(call.map_resume(|pending| ListResume(After::Length(object, pending))))
+        Ok(array_length::Step::Invoke(call)) => {
+            Ok(ListStep::Invoke(call.map_resume(|pending| {
+                ListResume(After::Length(object, pending))
+            })))
         }
     }
 }
@@ -242,14 +249,16 @@ async fn scan<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    cursor: Cursor,
+    mut cursor: Cursor,
     mut checked: Option<bool>,
 ) -> Result<ListStep, Fault<H::Error>>
 where
     H: HeapHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
-    let (mut object, mut index, length) = match cursor.0 {
+    // Both traps retain this receiver. Has resumes at the current
+    // index, while Get and conversion resume at the following index.
+    let (object, index, length) = match &mut cursor.0 {
         Entries::Empty => return Ok(ListStep::End),
         Entries::Single(id) => {
             return item(
@@ -257,52 +266,48 @@ where
                 budget,
                 heap,
                 Cursor(Entries::Empty),
-                Value::String(id),
+                Value::String(*id),
             );
         }
         Entries::Indexed {
             object,
             index,
             length,
-        } => (object, index, length),
+        } => (object, index, *length),
     };
-    while index < length {
+    while *index < length {
         budget.charge(host, Resource::Fuel, 1)?;
         let mut digits = [0; 20];
-        let key = heap::index_units(index, &mut digits).ok_or(Fault::Overflow)?;
+        let key = heap::index_units(*index, &mut digits).ok_or(Fault::Overflow)?;
         let present = if let Some(result) = checked.take() {
             result
         } else {
-            let step = pin!(object.has(host, budget, heap, key)).await?;
-            let CallStep::Complete(BuiltinStep::Return(Value::Boolean(present))) = step else {
-                let cursor = Cursor(Entries::Indexed {
-                    object,
-                    index,
-                    length,
-                });
-                return Ok(ListStep::Invoke(
-                    step.map_resume(|()| ListResume(After::Has(cursor))),
-                ));
-            };
-            present
+            let result = pin!(object.has(host, budget, heap, key)).await;
+            match result {
+                Err(fault) => return Err(fault),
+                Ok(CallStep::Complete(BuiltinStep::Return(Value::Boolean(present)))) => present,
+                Ok(call) => {
+                    return Ok(ListStep::Invoke(
+                        call.map_resume(|()| ListResume(After::Has(cursor))),
+                    ));
+                }
+            }
         };
-        index = index.checked_add(1).ok_or(Fault::Overflow)?;
+        *index = index.checked_add(1).ok_or(Fault::Overflow)?;
         if !present {
             continue;
         }
         // A Has trap may replace, remove or shadow the property.
-        let step = pin!(object.get(host, budget, heap, key)).await?;
-        let cursor = Cursor(Entries::Indexed {
-            object,
-            index,
-            length,
-        });
-        let CallStep::Complete(BuiltinStep::Return(value)) = step else {
-            return Ok(ListStep::Invoke(
-                step.map_resume(|()| ListResume(After::Get(cursor))),
-            ));
+        let step = pin!(object.get(host, budget, heap, key)).await;
+        return match step {
+            Err(fault) => Err(fault),
+            Ok(CallStep::Complete(BuiltinStep::Return(value))) => {
+                pin!(entry(host, budget, heap, cursor, value)).await
+            }
+            Ok(call) => Ok(ListStep::Invoke(
+                call.map_resume(|()| ListResume(After::Get(cursor))),
+            )),
         };
-        return pin!(entry(host, budget, heap, cursor, value)).await;
     }
     Ok(ListStep::End)
 }
@@ -328,8 +333,8 @@ where
     }
     match resume.0 {
         After::Length(object, pending) => {
-            let step = pin!(array_length::resume(host, budget, heap, pending, result)).await?;
-            Ok(length(object, step))
+            let step = pin!(array_length::resume(host, budget, heap, pending, result)).await;
+            length(object, step)
         }
         After::Has(cursor) => {
             let Value::Boolean(present) = value else {
@@ -339,7 +344,7 @@ where
         }
         After::Get(cursor) => pin!(entry(host, budget, heap, cursor, value)).await,
         After::Convert(cursor, pending) => {
-            let step = pin!(primitive::resume(host, budget, heap, pending, result)).await?;
+            let step = pin!(primitive::resume(host, budget, heap, pending, result)).await;
             converted(host, budget, heap, cursor, step)
         }
     }
@@ -361,7 +366,7 @@ where
     if !matches!(value, Value::Object(_)) {
         return Ok(TYPE);
     }
-    let step = pin!(primitive::begin(host, budget, heap, value, Hint::String)).await?;
+    let step = pin!(primitive::begin(host, budget, heap, value, Hint::String)).await;
     converted(host, budget, heap, cursor, step)
 }
 
@@ -370,17 +375,19 @@ fn converted<H>(
     budget: &mut Budget,
     heap: &Heap<H>,
     cursor: Cursor,
-    step: CallStep<primitive::Resume>,
+    step: Result<CallStep<primitive::Resume>, Fault<H::Error>>,
 ) -> Result<ListStep, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    if let CallStep::Complete(BuiltinStep::Return(tag)) = step {
-        item(host, budget, heap, cursor, tag)
-    } else {
-        Ok(ListStep::Invoke(step.map_resume(|pending| {
-            ListResume(After::Convert(cursor, pending))
-        })))
+    match step {
+        Err(fault) => Err(fault),
+        Ok(CallStep::Complete(BuiltinStep::Return(tag))) => item(host, budget, heap, cursor, tag),
+        Ok(call) => {
+            Ok(ListStep::Invoke(call.map_resume(|pending| {
+                ListResume(After::Convert(cursor, pending))
+            })))
+        }
     }
 }
 

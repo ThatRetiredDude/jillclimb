@@ -2,11 +2,11 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::cell::Cell;
 use std::future::pending;
 use std::pin::pin;
-use std::rc::Rc;
 use std::str::ParseBoolError;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 
 use call::{BuiltinStep, Call, CallStep};
@@ -26,16 +26,16 @@ const PAIR: Call<'static> = Call {
 
 #[derive(Default)]
 struct Probe {
-    mode: Cell<Mode>,
-    requests: Cell<usize>,
-    stopped: Rc<Cell<bool>>,
+    mode: Mutex<Mode>,
+    requests: AtomicUsize,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Host for Probe {
     type Error = ParseBoolError;
 
     fn cancelled(&self) -> bool {
-        self.stopped.get()
+        self.stopped.load(Relaxed)
     }
 }
 
@@ -48,9 +48,10 @@ impl HeapHost for Probe {
     }
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
-        self.requests.set(self.requests.get() + 1);
+        self.requests.fetch_add(1, Relaxed);
         assert_eq!(count, 4);
-        let len = match self.mode.get() {
+        let mode = *self.mode.lock().unwrap();
+        let len = match mode {
             Mode::Short => count - 1,
             Mode::Long => count + 1,
             Mode::Refuse => return Err("refused".parse::<bool>().unwrap_err()),
@@ -59,9 +60,9 @@ impl HeapHost for Probe {
         };
         Ok(Scratch {
             data: vec![0xffff; len],
-            mode: self.mode.get(),
+            mode,
             admitted: false,
-            stopped: Rc::clone(&self.stopped),
+            stopped: Arc::clone(&self.stopped),
         })
     }
 }
@@ -70,13 +71,13 @@ struct Scratch {
     data: Vec<u16>,
     mode: Mode,
     admitted: bool,
-    stopped: Rc<Cell<bool>>,
+    stopped: Arc<AtomicBool>,
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
         if matches!(self.mode, Mode::CancelOnDrop) {
-            self.stopped.set(true);
+            self.stopped.store(true, Relaxed);
         }
     }
 }
@@ -149,7 +150,7 @@ fn scratch_failures() {
             Mode::Grow,
             Mode::Shrink,
         ] {
-            host.mode.set(mode);
+            *host.mode.lock().unwrap() = mode;
             let fault = ready(invoke(&host, &mut budget, &mut heap, id, PAIR)).unwrap_err();
             assert!(matches!(
                 (mode, fault),
@@ -164,7 +165,7 @@ fn scratch_failures() {
         }
         let fuel = budget.used(Resource::Fuel);
         let mut cx = Context::from_waker(Waker::noop());
-        host.mode.set(Mode::Suspend);
+        *host.mode.lock().unwrap() = Mode::Suspend;
         {
             let mut task = pin!(invoke(&host, &mut budget, &mut heap, id, PAIR));
             assert!(task.as_mut().poll(&mut cx).is_pending());
@@ -172,16 +173,16 @@ fn scratch_failures() {
         assert!(budget.used(Resource::Fuel) > fuel);
         assert_eq!(budget.used(Resource::MemoryBytes), before);
         assert_eq!(budget.used(Resource::HostOperations), 0);
-        host.mode.set(Mode::Ready);
+        *host.mode.lock().unwrap() = Mode::Ready;
         assert!(matches!(
             ready(invoke(&host, &mut budget, &mut heap, id, PAIR)).unwrap(),
             CallStep::Complete(BuiltinStep::Return(Value::Number(-1.0)))
         ));
-        host.mode.set(Mode::Suspend);
+        *host.mode.lock().unwrap() = Mode::Suspend;
         {
             let mut task = pin!(invoke(&host, &mut budget, &mut heap, id, PAIR));
             assert!(task.as_mut().poll(&mut cx).is_pending());
-            host.stopped.set(true);
+            host.stopped.store(true, Relaxed);
             assert!(matches!(
                 task.as_mut().poll(&mut cx),
                 std::task::Poll::Ready(Err(Fault::Cancelled))
@@ -201,12 +202,12 @@ fn cancellation_on_release() {
         let host = Probe::default();
         let (mut budget, mut heap, id) = setup(&host, &policy);
         let before = budget.used(Resource::MemoryBytes);
-        host.mode.set(Mode::CancelOnDrop);
+        *host.mode.lock().unwrap() = Mode::CancelOnDrop;
         assert!(matches!(
             ready(invoke(&host, &mut budget, &mut heap, id, PAIR)),
             Err(Fault::Cancelled)
         ));
-        host.stopped.set(false);
+        host.stopped.store(false, Relaxed);
         assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
         assert_eq!(budget.used(Resource::MemoryBytes), before);
         assert_eq!(budget.used(Resource::HostOperations), 0);
@@ -237,7 +238,7 @@ fn precise_limits() {
                     assert!(matches!(result,Err(Fault::Exhausted(r)) if r==resource));
                     assert!(matches!(budget.check(&host),Err(Fault::Exhausted(r)) if r==resource));
                     if resource == Resource::MemoryBytes {
-                        assert_eq!(host.requests.get(), 0)
+                        assert_eq!(host.requests.load(Relaxed), 0)
                     }
                 } else {
                     assert!(matches!(

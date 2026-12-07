@@ -9,7 +9,7 @@ use call::CallStep::Complete;
 use call::{Arguments, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, Integrity};
 use intrinsic::ReflectMethod;
-use key_list::{Array, as_value};
+use key_list::Array;
 use policy::{Budget, Fault, Resource};
 use property::{Change, Kind, Partial};
 use proxy_trap::reflect;
@@ -150,7 +150,7 @@ impl Scan {
         reflect(
             heap,
             ReflectMethod::GetOwnPropertyDescriptor,
-            Arguments::Two([target, as_value(key)]),
+            Arguments::Two([target, key.value()]),
             Resume(Phase::Descriptor(self, key)),
         )
     }

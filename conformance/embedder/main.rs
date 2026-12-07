@@ -367,7 +367,7 @@ fn test262(
         Ok(program) => program,
         Err(error) => return Ok(Reply::compilation(error)),
     };
-    let global = match run(Services::install(realm)) {
+    let global = match run(services.install(realm)) {
         Ok(global) => global,
         Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
     };

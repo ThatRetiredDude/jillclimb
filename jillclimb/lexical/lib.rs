@@ -24,6 +24,11 @@ pub struct Bindings<'a, H: HeapHost + EnvironmentHost> {
 }
 
 impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
+    fn global_object(&self, scope: EnvironmentId) -> Result<ObjectId, Fault<H::Error>> {
+        self.heap
+            .intrinsic_in(self.env.realm(scope)?, Intrinsic::Global)
+    }
+
     /// Instantiate one verified declaration prologue before executing its
     /// body. Global declaration conflicts are runtime guest exceptions.
     pub fn instantiate<B>(
@@ -62,9 +67,13 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
     {
         self.budget.check(self.host)?;
         let destination = eval.unwrap_or(self.scope);
-        let global = destination == EnvironmentId::GLOBAL;
+        let global = self.env.is_global(destination)?;
+        let global_script = self.env.is_global(self.scope)?;
+        if self.env.realm(self.scope)? != self.heap.realm() {
+            return Err(Fault::InvalidState);
+        }
         if eval.is_some()
-            && (self.scope == EnvironmentId::GLOBAL
+            && (global_script
                 || program.options().goal != Goal::Eval
                 || program.options().strict && destination != self.scope)
         {
@@ -156,7 +165,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                     prohibited |= !accepted && kind != Declaration::LegacyVar;
                     continue;
                 }
-                if self.scope == EnvironmentId::GLOBAL {
+                if global_script {
                     let object = properties.intrinsic(Intrinsic::Global)?;
                     if properties
                         .own(self.host, self.budget, object, PropertyKey::String(name))?
@@ -281,7 +290,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         let target = if let Some(index) = index {
             let id = self.env.environment(index)?;
             self.check_ancestor(id)?;
-            if id != EnvironmentId::GLOBAL
+            if !self.env.is_global(id)?
                 && self.env.with_object(id)?.is_none()
                 && !self.env.known_binding(self.host, self.budget, id, name)?
             {
@@ -329,8 +338,8 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
             } else if self.env.own(self.host, self.budget, scope, name)?.is_some() {
                 return Ok(Candidate::Done(r));
             }
-            if scope == EnvironmentId::GLOBAL {
-                let object = self.heap.intrinsic(Intrinsic::Global)?;
+            let Some(outer) = self.env.outer(scope)? else {
+                let object = self.global_object(scope)?;
                 let found = self
                     .heap
                     .lookup(self.host, self.budget, object, PropertyKey::String(name))?
@@ -339,8 +348,8 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                     name,
                     target: found.then_some(scope),
                 }));
-            }
-            scope = self.env.outer(scope)?.ok_or(Fault::InvalidState)?;
+            };
+            scope = outer;
         }
     }
 
@@ -381,8 +390,8 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         {
             return Ok(Location::Binding(binding));
         }
-        Ok(if target == EnvironmentId::GLOBAL {
-            Location::Object(self.heap.intrinsic(Intrinsic::Global)?)
+        Ok(if self.env.is_global(target)? {
+            Location::Object(self.global_object(target)?)
         } else {
             Location::Deleted(target)
         })
@@ -497,7 +506,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
             Location::Unresolvable | Location::Deleted(_) if strict => {
                 return Ok(Access::Error(ErrorKind::Reference));
             }
-            Location::Unresolvable => self.heap.intrinsic(Intrinsic::Global)?,
+            Location::Unresolvable => self.global_object(self.scope)?,
             Location::Deleted(scope) => {
                 // SetMutableBinding can recreate a deleted local variable.
                 pin!(self.env.reserve(self.host, self.budget, 1)).await?;
@@ -578,8 +587,8 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         {
             return Ok(Access::Value(value));
         }
-        if self.scope == EnvironmentId::GLOBAL {
-            let global = self.heap.intrinsic(Intrinsic::Global)?;
+        if self.env.is_global(self.scope)? {
+            let global = self.global_object(self.scope)?;
             // TODO(anp) retain the initial eligibility decision on the
             // activation when a configurable global can be deleted.
             if !self.heap.extensible(global)?

@@ -4,21 +4,23 @@
 
 use core::pin::pin;
 
-use call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use coerce::Text;
+use constructor_prototype::Step as Prototype;
 use heap::{Heap, HeapHost, ObjectKind};
 use intl_option::{Kind, Options};
 use intrinsic::{IntlMethod, Intrinsic};
 use policy::{Budget, Fault, Resource};
-use segment::Granularity;
-use to_object::Prototype;
+use segment::{Granularity, Locale};
 use value::{ObjectId, Value};
 
+const DEFAULT: Intrinsic = Intrinsic::SegmenterPrototype;
 const TYPE: Step = Step::Invoke(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 const RANGE: Step = Step::Invoke(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range)));
 
 pub enum Step {
     Segmenter {
+        locale: Locale,
         prototype: ObjectId,
         granularity: Option<Text>,
     },
@@ -44,7 +46,7 @@ pub struct Resume(Phase);
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
-    Prototype,
+    Prototype(ObjectId),
     Locales(ObjectId, locale_request::Resume),
     Option(Settings, intl_option::Resume),
     Argument(IntlMethod, intl_option::Resume),
@@ -52,6 +54,7 @@ enum Phase {
 
 #[derive(Clone, Copy, Debug)]
 struct Settings {
+    locale: Locale,
     prototype: ObjectId,
     options: Options,
     field: Field,
@@ -106,6 +109,7 @@ impl Settings {
                     }
                     return Ok(Step::Segmenter {
                         prototype: self.prototype,
+                        locale: self.locale,
                         granularity,
                     });
                 }
@@ -136,20 +140,15 @@ where
             let Some(target) = call.new_target else {
                 return Ok(TYPE);
             };
-            return match to_object::prototype(
-                host,
-                budget,
-                heap,
-                target,
-                Intrinsic::SegmenterPrototype,
-            )? {
+            let step = pin!(constructor_prototype::begin(
+                host, budget, heap, target, DEFAULT
+            ))
+            .await?;
+            return match step {
                 Prototype::Ready(id) => pin!(locales(host, budget, heap, call, id)).await,
-                Prototype::Getter(callee) => Ok(Step::Invoke(CallStep::Call {
-                    callee,
-                    receiver: Value::Object(target),
-                    args: Arguments::None,
-                    resume: Resume(Phase::Prototype),
-                })),
+                Prototype::Invoke(next) => Ok(Step::Invoke(
+                    next.map_resume(|()| Resume(Phase::Prototype(target))),
+                )),
             };
         }
         IntlMethod::Segment | IntlMethod::Containing => {
@@ -196,8 +195,12 @@ where
         }
     };
     match next.0 {
-        Phase::Prototype => {
-            let id = to_object::prototype_value(heap, value, Intrinsic::SegmenterPrototype)?;
+        Phase::Prototype(target) => {
+            let Some(id) =
+                constructor_prototype::finish(host, budget, heap, target, value, DEFAULT)?
+            else {
+                return Ok(TYPE);
+            };
             pin!(locales(host, budget, heap, call, id)).await
         }
         Phase::Locales(id, next) => {
@@ -225,14 +228,14 @@ async fn locales<H>(
 where
     H: HeapHost,
 {
-    // English is the only available locale. There are no relevant keys,
+    // There are no relevant extension keys,
     // but every locale and its guest effects must still be processed.
     let step = pin!(locale_request::begin(
         host,
         budget,
         heap,
         call.arg(0),
-        locale_request::Goal::Validate
+        locale_request::Goal::Available(locale_list::Available::Segmenter)
     ))
     .await?;
     pin!(options(host, budget, heap, call, prototype, step)).await
@@ -249,15 +252,28 @@ async fn options<H>(
 where
     H: HeapHost,
 {
-    if let locale_request::Step::Invoke(call) = step {
-        return Ok(Step::Invoke(
-            call.map_resume(|next| Resume(Phase::Locales(prototype, next))),
-        ));
-    }
+    let selected = match step {
+        locale_request::Step::Invoke(call) => {
+            return Ok(Step::Invoke(
+                call.map_resume(|next| Resume(Phase::Locales(prototype, next))),
+            ));
+        }
+        locale_request::Step::Ready(id) => id,
+    };
     let Some(options) = Options::strict(call.arg(1)) else {
         return Ok(TYPE);
     };
+    let locale = pin!(locale_list::with_selected(
+        host,
+        budget,
+        heap,
+        selected,
+        |_, tag| { intl_available::lookup(tag, Locale::lookup).ok_or(Fault::InvalidState) }
+    ))
+    .await?
+    .unwrap_or(Locale::ENGLISH);
     let settings = Settings {
+        locale,
         prototype,
         options,
         field: Field::Matcher,

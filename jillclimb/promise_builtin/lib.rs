@@ -10,12 +10,13 @@ use call::{BuiltinStep, Call, CallStep, ErrorKind};
 use heap::{Heap, HeapHost, ObjectKind};
 use intrinsic::{Intrinsic, PromiseMethod, WellKnownSymbol};
 use jobs::{
-    Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Resolver, Settlement,
+    Callback, Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Resolver,
+    Settlement,
 };
 use policy::{Budget, Fault, Resource};
 use promise_elements::Kind as Collection;
 use promise_objects::{
-    Capability, Functions, attach, capture, new_capability, new_promise, with_resolvers,
+    Capability, Functions, attach, capture, job_realm, new_capability, new_promise, with_resolvers,
 };
 use value::{ObjectId, PropertyKey, Value};
 
@@ -418,16 +419,21 @@ where
 
     fn settle(
         &mut self,
-        mut promise: Promise,
+        promise: Promise,
         pair: Resolver,
         outcome: Settlement,
         returns: Delivery,
     ) -> Result<Action, Fault<H::Error>> {
+        let count = usize::try_from(promise.dormant().count()).map_err(|_| Fault::Overflow)?;
+        self.budget.check_charge(self.host, Resource::Jobs, count)?;
+        let plan = self
+            .jobs
+            .prepare_settlement(promise, pair, outcome, |handler| {
+                job_realm(self.host, self.budget, self.heap, pair.promise(), handler)
+            })?;
         self.heap
             .transition(self.host, self.budget, pair.promise(), |budget| {
-                self.jobs
-                    .settle(self.host, budget, &mut promise, pair, outcome)?;
-                Ok(ObjectKind::Promise(promise))
+                Ok(ObjectKind::Promise(plan.commit(self.host, budget)?))
             })?;
         Ok(returns.finish())
     }
@@ -680,12 +686,30 @@ where
                 }
                 Action::Create(work) => pin!(self.create(work)).await,
                 Action::Adopt(pair, target, then, returns) => {
+                    self.budget.check_charge(self.host, Resource::Jobs, 1)?;
                     pin!(self.jobs.reserve(self.host, self.budget)).await?;
                     let mut promise = self.resolving(pair)?;
+                    let realm = job_realm(
+                        self.host,
+                        self.budget,
+                        self.heap,
+                        pair.promise(),
+                        Some(then),
+                    )?;
+                    let callback = Callback {
+                        function: then,
+                        realm,
+                    };
                     self.heap
                         .transition(self.host, self.budget, pair.promise(), |budget| {
-                            self.jobs
-                                .adopt(self.host, budget, &mut promise, pair, target, then)?;
+                            self.jobs.adopt(
+                                self.host,
+                                budget,
+                                &mut promise,
+                                pair,
+                                target,
+                                callback,
+                            )?;
                             Ok(ObjectKind::Promise(promise))
                         })?;
                     Ok(returns.finish())
@@ -959,10 +983,13 @@ where
     H: HeapHost + JobHost,
 {
     budget.check(host)?;
-    let Some(job) = jobs.peek()? else {
+    let Some(queued) = jobs.peek()? else {
         return Ok(None);
     };
-    let action = match job {
+    if queued.realm != heap.realm() {
+        return Err(Fault::InvalidState);
+    }
+    let action = match queued.job {
         Job::Thenable {
             resolver,
             thenable,
@@ -996,10 +1023,7 @@ where
                 return Err(Fault::InvalidState);
             };
             let outcome = source.result().ok_or(Fault::InvalidState)?;
-            let (handler, arg) = match outcome {
-                Settlement::Fulfilled(value) => (reactions.fulfilled, value),
-                Settlement::Rejected(value) => (reactions.rejected, value),
-            };
+            let (handler, arg) = reactions.selected(outcome);
             let action = if let Some(callee) = handler {
                 Action::call(
                     callee,
