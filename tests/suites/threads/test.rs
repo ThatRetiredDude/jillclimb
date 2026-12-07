@@ -12,18 +12,21 @@ use std::thread;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Goal, Host, HostBinding,
-    HostCall, HostResult, Limit, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution,
-    ModuleSlot, Policy, Program, Realm, Resource, SnapshotError, Value, compile,
+    Capability, CompileOptions, DynamicRequest, ExecutionError, ExtensionHost, ExtensionId, Fault,
+    Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleKey, ModuleLoader, ModuleRequest,
+    ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource, SnapshotError, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 const SCRIPT: &str =
     "var count = 19; try { count += pause(23); } catch (e) { count = -11; throw e; } count";
+const IMPORT: &str = "var count = 0; import('dep').then(m => count += m.step); count";
 
 #[derive(Default)]
 struct Agent {
     cancelled: AtomicBool,
+    allow_import: AtomicBool,
+    resolutions: AtomicUsize,
     started: AtomicUsize,
     finished: AtomicUsize,
     throws: bool,
@@ -34,6 +37,10 @@ impl Host for Agent {
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(SeqCst)
+    }
+
+    fn allow_dynamic_import(&self) -> bool {
+        self.allow_import.load(SeqCst)
     }
 }
 
@@ -73,6 +80,17 @@ impl ModuleLoader for Agent {
         _: ModuleRequest<'_>,
     ) -> Result<ModuleResolution, Self::Error> {
         Ok(ModuleResolution::Denied)
+    }
+
+    async fn resolve_dynamic(
+        &self,
+        request: DynamicRequest<'_>,
+    ) -> Result<ModuleResolution, Self::Error> {
+        self.resolutions.fetch_add(1, SeqCst);
+        suspend().await;
+        assert_eq!(request.referrer().source(), Some(IMPORT));
+        assert!(request.specifier().iter().copied().eq("dep".encode_utf16()));
+        Ok(ModuleResolution::Module(ModuleKey(0)))
     }
 }
 
@@ -337,5 +355,97 @@ fn competing_calls_have_one_owner() {
         );
         assert_eq!(host.started.load(SeqCst), 2);
         assert_eq!(host.finished.load(SeqCst), 2);
+    }
+}
+
+/// Dropping a transferred import or revoking its grant in either the resolver
+/// or graph reservation keeps the job pending. Retry must authorize it anew.
+#[test]
+fn transfer_suspended_import() {
+    let enqueue = program(IMPORT, Goal::Script);
+    let read = program("count", Goal::Script);
+    let modules = [program("count += 1; export const step = 41", Goal::Module)];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Agent::default();
+        let realm = Realm::new(&host, &policy);
+        host.allow_import.store(true, SeqCst);
+        assert_eq!(
+            run(pin!(realm.execute(&enqueue))).unwrap(),
+            Value::Number(0.0)
+        );
+        for at_storage in [false, true] {
+            for revoke in [false, true] {
+                {
+                    let mut job = pin!(realm.run_next_module_job(&modules, &host));
+                    start(job.as_mut());
+                    if at_storage {
+                        start(job.as_mut());
+                    }
+                    busy(&realm, &read);
+                    if revoke {
+                        host.allow_import.store(false, SeqCst);
+                        assert!(matches!(
+                            run(job),
+                            Err(ExecutionError::Fault(Fault::MissingCapability(
+                                Capability::ModuleLoader
+                            )))
+                        ));
+                        host.allow_import.store(true, SeqCst);
+                    }
+                }
+                assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
+                assert_eq!(run(pin!(realm.execute(&read))).unwrap(), Value::Number(0.0));
+            }
+        }
+        let mut job = pin!(realm.run_next_module_job(&modules, &host));
+        start(job.as_mut());
+        start(job.as_mut());
+        assert!(run(job).unwrap());
+        assert_eq!(host.resolutions.load(SeqCst), 5);
+        assert_eq!(run(pin!(realm.execute(&read))).unwrap(), Value::Number(1.0));
+        // Resolve the import with its namespace, then run the user reaction.
+        assert!(run(pin!(realm.run_next_job())).unwrap());
+        assert_eq!(run(pin!(realm.execute(&read))).unwrap(), Value::Number(1.0));
+        assert!(run(pin!(realm.run_next_job())).unwrap());
+        assert!(!run(pin!(realm.run_next_job())).unwrap());
+        assert_eq!(
+            run(pin!(realm.execute(&read))).unwrap(),
+            Value::Number(42.0)
+        );
+    }
+}
+
+/// Cancelling a transferred load at either suspension remains terminal even
+/// after the host resets its signal. No later poll can authorize another load.
+#[test]
+fn cancel_transferred_import() {
+    let enqueue = program(IMPORT, Goal::Script);
+    let modules = [program("export const step = 42", Goal::Module)];
+    for policy in [Policy::default(), Policy::permissive()] {
+        for at_storage in [false, true] {
+            let host = Agent::default();
+            let realm = Realm::new(&host, &policy);
+            host.allow_import.store(true, SeqCst);
+            assert_eq!(
+                run(pin!(realm.execute(&enqueue))).unwrap(),
+                Value::Number(0.0)
+            );
+            let mut job = pin!(realm.run_next_module_job(&modules, &host));
+            start(job.as_mut());
+            if at_storage {
+                start(job.as_mut());
+            }
+            host.cancelled.store(true, SeqCst);
+            assert!(matches!(
+                run(job),
+                Err(ExecutionError::Fault(Fault::Cancelled))
+            ));
+            host.cancelled.store(false, SeqCst);
+            assert!(matches!(
+                run(pin!(realm.run_next_module_job(&modules, &host))),
+                Err(ExecutionError::Fault(Fault::Cancelled))
+            ));
+            assert_eq!(host.resolutions.load(SeqCst), 1);
+        }
     }
 }
