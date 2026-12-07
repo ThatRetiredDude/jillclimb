@@ -4,8 +4,8 @@ interpreter_library(
     name = "realm_lease",
     src = "lib.rs",
     visibility = [
-        "//jillclimb/vm:__pkg__",
+        "//jillclimb/runtime/vm:__pkg__",
         "//tests/suites/realm_lease:__pkg__",
     ],
-    deps = ["//jillclimb/policy"],
+    deps = ["//jillclimb/runtime/policy"],
 )

@@ -6,44 +6,44 @@ use core::error::Error;
 use core::fmt;
 use core::pin::pin;
 
-use parser::ParseError;
+use jillclimb_parser::ParseError;
 
-pub use bigint_store::BigIntHost;
-pub use bootstrap::Pristine;
-pub use buffers::{BufferHost, BufferSlot};
-pub use builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
-pub use bytecode;
-pub use bytecode::{CodeHost, CompileOptions, Goal, Program, VerificationSlot};
-pub use cache::{
+pub use jillclimb_bigint_store::BigIntHost;
+pub use jillclimb_bootstrap::Pristine;
+pub use jillclimb_buffers::{BufferHost, BufferSlot};
+pub use jillclimb_builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
+pub use jillclimb_bytecode as bytecode;
+pub use jillclimb_bytecode::{CodeHost, CompileOptions, Goal, Program, VerificationSlot};
+pub use jillclimb_cache::{
     CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, export_cache, import_cache,
 };
-pub use call::ErrorKind;
-pub use collation::Ducet;
-pub use collection::{CollectionHost, CollectionSlot};
-pub use cursor::Cursor;
-pub use dynamic::DynamicHost;
-pub use environment::{EnvironmentHost, EnvironmentSlot};
-pub use extension::{
+pub use jillclimb_call::ErrorKind;
+pub use jillclimb_collation::Ducet;
+pub use jillclimb_collection::{CollectionHost, CollectionSlot};
+pub use jillclimb_cursor::Cursor;
+pub use jillclimb_dynamic::DynamicHost;
+pub use jillclimb_environment::{EnvironmentHost, EnvironmentSlot};
+pub use jillclimb_extension::{
     BigInt, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, OrdinaryProperty,
     OwnValue, RealmSetup,
 };
-pub use frames::{Frame, FrameHost};
-pub use heap::{HeapHost, HeapSlot};
-pub use jobs::{JobHost, JobSlot};
-pub use lower::{LowerFrame, LowerHost};
-pub use module_graph::{
+pub use jillclimb_frames::{Frame, FrameHost};
+pub use jillclimb_heap::{HeapHost, HeapSlot};
+pub use jillclimb_jobs::{JobHost, JobSlot};
+pub use jillclimb_lower::{LowerFrame, LowerHost};
+pub use jillclimb_module_graph::{
     ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, module_specifier,
 };
-pub use parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Tree};
-pub use policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
-pub use programs::{ProgramHost, ProgramSlot};
-pub use snapshot::{
+pub use jillclimb_parser::{Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Tree};
+pub use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
+pub use jillclimb_programs::{ProgramHost, ProgramSlot};
+pub use jillclimb_snapshot::{
     Atom, Checkpoint, Reader as SnapshotReader, SnapshotError, Writer as SnapshotWriter,
 };
-pub use suspension::{Slot as SuspensionSlot, SuspensionHost};
-pub use value::{BigIntId, ObjectId, StringId, SymbolId, Value};
-pub use vm::{ExecutionError, Lock, ModuleError, Realm, Runtime, Timeout};
-pub use vm_call::Activation;
+pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionHost};
+pub use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+pub use jillclimb_vm::{ExecutionError, Lock, ModuleError, Realm, Runtime, Timeout};
+pub use jillclimb_vm_call::Activation;
 
 #[derive(Debug)]
 pub enum CompileError<E> {
@@ -101,7 +101,14 @@ where
     let mut budget = Budget::new(policy);
     let tree = pin!(checked_parse(host, &mut budget, source, options)).await?;
     let nodes = tree.nodes().ok_or(Fault::Capacity)?;
-    let program = pin!(lower::lower(host, &mut budget, source, options, nodes)).await?;
+    let program = pin!(jillclimb_lower::lower(
+        host,
+        &mut budget,
+        source,
+        options,
+        nodes
+    ))
+    .await?;
     drop(tree);
     budget.check(host)?;
     Ok(program)
@@ -137,7 +144,14 @@ where
         Goal::Module => true,
         Goal::Eval => return Err(Fault::InvalidState.into()),
     };
-    let result = pin!(parser::parse(host, budget, source, module, options.strict,)).await;
+    let result = pin!(jillclimb_parser::parse(
+        host,
+        budget,
+        source,
+        module,
+        options.strict,
+    ))
+    .await;
     if !matches!(result, Err(ParseError::Fault(_))) {
         budget.check(host)?;
     }

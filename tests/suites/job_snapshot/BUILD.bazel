@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "job_snapshot_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/promise_elements",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/job_snapshot",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)

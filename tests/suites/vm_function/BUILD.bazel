@@ -1,0 +1,22 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "vm_function_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "field_snapshot_test",
+    src = "field_snapshot_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

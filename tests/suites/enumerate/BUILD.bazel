@@ -1,0 +1,30 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "enumerate_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/array_like",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/descriptor_value",
+        "//jillclimb/runtime/enumerate",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "embedding_test",
+    src = "embedding_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

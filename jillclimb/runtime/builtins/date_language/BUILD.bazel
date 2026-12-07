@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "date_language",
+    src = "lib.rs",
+    visibility = [
+        "//build/generators/date_calendar:__pkg__",
+        "//jillclimb:__subpackages__",
+    ],
+)

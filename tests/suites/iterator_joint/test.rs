@@ -1,0 +1,656 @@
+//! Observable joint iteration through the public compiler, VM and codecs.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use jillclimb_host::{Local, run};
+use jillclimb_interpreter::{
+    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+};
+use jillclimb_snapshot_examples::{Encoding, Output};
+
+fn check(source: &str) {
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap_or_else(|e| panic!("compile {source}: {e}"));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let result = run(realm.execute(&code)).unwrap_or_else(|e| panic!("execute {source}: {e}"));
+        assert_eq!(result, Value::Boolean(true), "{source}");
+    }
+}
+
+/// Concatenation reads all opening methods at creation, calls each lazily
+/// with the original receiver, and closes only a suspended input.
+#[test]
+fn concatenation() {
+    check(
+        r#"
+        let log = '';
+        function item(n) {
+            const o = {get [Symbol.iterator]() {
+                log += n;
+                return function() {
+                    if (this !== o || arguments.length) throw 1;
+                    log += 'o';
+                    return {next(){return {value:n}}, return(){log += 'c'; return {}}};
+                }
+            }};
+            return o;
+        }
+        const a = item('a'), b = item('b');
+        const h = Iterator.concat([], a, b);
+        if (log !== 'ab') throw 2;
+        delete a[Symbol.iterator];
+        const first = h.next(7);
+        const end = h.return(99);
+        log === 'aboc' && first.value === 'a' && !first.done &&
+            end.value === undefined && end.done && h.next().done &&
+            h[Symbol.toStringTag] === 'Iterator Helper' && h[Symbol.iterator]() === h;
+    "#,
+    );
+}
+
+/// An invalid source is rejected eagerly. Failure of the cached opening
+/// method happens lazily and permanently completes the helper.
+#[test]
+fn concat_errors() {
+    check(
+        r#"
+        let n=0;
+        for (const bad of [0, 'abc', null, {}, {next(){}}, {[Symbol.iterator]:1}]) {
+            try {Iterator.concat([],bad)} catch(e){ if(e instanceof TypeError)n++ }
+        }
+        const h=Iterator.concat({[Symbol.iterator](){return 1}});
+        try {h.next()} catch(e){if(e instanceof TypeError)n++}
+        n===7 && h.next().done && Iterator.concat().next().done &&
+            Iterator.concat({[Symbol.iterator](){throw 1}}).return().done;
+    "#,
+    );
+}
+
+/// Shortest mode and return close live inputs in reverse acquisition
+/// order. A later close error must never hide the first throw.
+#[test]
+fn shortest() {
+    check(
+        r#"
+        let log='';
+        function input(n) {
+            return {next(){log+=n;return {value:n,done:n===2}},
+                get return(){log+='r'+n;return function(){throw n}}};
+        }
+        const h=Iterator.zip([input(1),input(2),input(3)]);
+        let thrown;
+        try { h.next() } catch(e){ thrown=e }
+        thrown===3 && log==='12r3r1' && h.next().done && h.return().done;
+    "#,
+    );
+}
+
+/// Strict exhaustion of the first input probes later done getters but
+/// never reads value or steps an input beyond the first mismatch.
+#[test]
+fn strict() {
+    check(
+        r#"
+        let log='';
+        function input(n) {
+            return {next(){ log+=n; return {done:n<3, get value(){throw 7}} },
+                return(){log+='r'+n;throw 4}};
+        }
+        const h=Iterator.zip([input(1),input(2),input(3),input(4)],{mode:'strict'});
+        let typed=false;
+        try {h.next()} catch(e){typed=e instanceof TypeError}
+        const equal=Iterator.zip([[3],[4]],{mode:'strict'});
+        const row=equal.next().value;
+        typed && log==='123r4r3' && row.length===2 && row[0]===3 && row[1]===4 &&
+            equal.next().done && h.next().done;
+    "#,
+    );
+}
+
+/// Longest mode consumes at most one padding value per iterator. A
+/// still-open padding iterator is closed even for zero inputs.
+#[test]
+fn longest() {
+    check(
+        r#"
+        let pulls=0, closes=0;
+        const pad={ [Symbol.iterator](){return this}, next(){return {value:++pulls}},
+            return(){closes++; return {}} };
+        const empty=Iterator.zip([], {mode:'longest',padding:pad});
+        if (!empty.next().done || pulls!==0 || closes!==1) throw 1;
+        const h=Iterator.zip([[],[4,5],[]],{mode:'longest',padding:pad});
+        const a=h.next(), b=h.next(), c=h.next();
+        pulls===3 && closes===2 && a.value[0]===1 && a.value[1]===4 && a.value[2]===3 &&
+            b.value[0]===1 && b.value[1]===5 && b.value!==a.value && c.done;
+    "#,
+    );
+}
+
+/// An abrupt inner acquisition closes previous inputs before the
+/// outer iterator. An outer step failure must not close the outer.
+#[test]
+fn acquisition_errors() {
+    check(
+        r#"
+        let log='';
+        function make(stepError) {
+            let i=0;
+            return {
+                [Symbol.iterator](){return this},
+                next(){
+                    if (++i===3) {
+                        if(stepError)throw 11;
+                        return {value:{get next(){throw 12}}};
+                    }
+                    const n=i;
+                    return {value:{return(){log+=n;throw 13}}}
+                },
+                return(){log+='o';throw 14}
+            }
+        }
+        let a,b;
+        try{Iterator.zip(make(false))}catch(e){a=e}
+        try{Iterator.zip(make(true))}catch(e){b=e}
+        a===12 && b===11 && log==='21o21';
+    "#,
+    );
+}
+
+/// Malformed step results and throwing result accessors close the other
+/// live inputs, preserve the error, and complete the helper permanently.
+#[test]
+fn abrupt_step_results() {
+    check(
+        r#"
+        let closed=0, errors=0;
+        for (const next of [()=>0, ()=>({get done(){throw 9}}), ()=>({get value(){throw 9}})]) {
+            const h=Iterator.zip([{next,return(){throw 8}},{return(){closed++;return false}}]);
+            try { h.next() } catch(e) { if (closed===1 ? e instanceof TypeError : e===9)errors++ }
+            if (!h.next().done) throw 7;
+        }
+        closed===3 && errors===3;
+    "#,
+    );
+}
+
+/// Separate captures of the same object can have different next methods.
+/// The first invalid return result wins over a later close exception.
+#[test]
+fn aliased_inputs() {
+    check(
+        r#"
+        let reads=0, log='';
+        const x={
+            get next(){const done=++reads===2; return ()=>({done})},
+            return(){log+='x'; throw 1}
+        };
+        const y={next(){return {}}, return(){log+='y'; return false}};
+        const h=Iterator.zip([x,y,x]);
+        let typed=false;
+        try {h.next()} catch(e){typed=e instanceof TypeError}
+        reads===2 && typed && log==='yx' && h.next().done;
+    "#,
+    );
+}
+
+/// Reject non-object iterators immediately, never close a failed
+/// acquisition and never inspect a completed padding result's value.
+#[test]
+fn incomplete_acquisition() {
+    check(
+        r#"
+        let closed=0, errors=0;
+        try { Iterator.zip([{[Symbol.iterator](){return false}}]) }
+        catch(e) { if (e instanceof TypeError)errors++ }
+        const item={[Symbol.iterator](){
+            return {get next(){throw 9}, return(){closed++;return {}}}
+        }};
+        try { Iterator.zipKeyed({item}) } catch(e) { if(e===9)errors++ }
+        const padding={
+            [Symbol.iterator](){return this},
+            next(){return {done:true, get value(){throw 7}}},
+            return(){closed++;return {}}
+        };
+        const h=Iterator.zip([[],[1]],{mode:'longest',padding});
+        const row=h.next().value;
+        errors===2 && closed===0 && row[0]===undefined && row[1]===1 && h.next().done;
+    "#,
+    );
+}
+
+/// Keyed zip snapshots all keys, rechecks enumerability after each
+/// effect, omits undefined entries and creates null-prototype rows.
+#[test]
+fn keyed() {
+    check(
+        r#"
+        const s=Symbol('key');
+        let log='';
+        const source={
+            get a(){
+                log+='a'; delete source.b;
+                Object.defineProperty(source,'c',{ enumerable: true });
+                source.late=4; return [];
+            },
+            b:[], c:[3,4], missing:undefined, [s]:[6]
+        };
+        Object.defineProperty(source,'c',{ enumerable: false });
+        const padding={get a(){log+='A';return 9},get c(){log+='C'},get [s](){log+='S';return 7}};
+        const h=Iterator.zipKeyed(source,{mode:'longest', padding});
+        const x=h.next().value, y=h.next().value;
+        log==='aACS' && Object.getPrototypeOf(x)===null && Reflect.ownKeys(x).length===3 &&
+            x.a===9 && x.c===3 && x[s]===6 && y[s]===7 && y.c===4 && h.next().done;
+    "#,
+    );
+}
+
+/// Inherited traps see the original receiver. Opening occurs lazily,
+/// through the captured method, after its supplying proxy is revoked.
+#[test]
+fn inherited_traps() {
+    check(
+        r#"
+        let log='';
+        const pair=Proxy.revocable({}, {get(target,key,receiver) {
+            if(key!==Symbol.iterator || receiver!==input) throw 1;
+            log+='i';
+            return function() {
+                if(this!==input || arguments.length) throw 2;
+                log+='o'; return [7].values();
+            };
+        }});
+        const input=Object.create(pair.proxy);
+        const h=Iterator.concat(input);
+        pair.revoke();
+        const opts=Object.create(new Proxy({}, {get(t,k,r) {
+            if(r!==opts) throw 3;
+            log+=k;
+            return k==='mode'?'longest':[2,3];
+        }}));
+        const z=Iterator.zip([h,[]],opts), row=z.next().value;
+        log==='imodepaddingo' && row[0]===7 && row[1]===3 && z.next().done;
+    "#,
+    );
+}
+
+/// A protected ownKeys list is fixed before descriptor and value
+/// lookups. Each key observes the current descriptor and a separate get.
+#[test]
+fn protected_keys() {
+    check(
+        r#"
+        let log='';
+        const s=Symbol(), keys=[s,'a','b','gone','missing'];
+        const name=k=>k===s?'s':k;
+        const source=new Proxy({}, {
+            ownKeys(){log+='K'; return keys},
+            getOwnPropertyDescriptor(t,k){
+                log+='D'+name(k);
+                if(k==='gone') return;
+                return {enumerable:k!=='b',configurable:true,value:0};
+            },
+            get(t,k,r){
+                if(r!==source)throw 1;
+                log+='G'+name(k);
+                keys[1]='changed';
+                if(k!=='missing')return k===s?[]:[4];
+            }
+        });
+        const padding=new Proxy({}, {get(t,k,r){
+            if(r!==padding)throw 2; log+='P'+name(k); return 9;
+        }});
+        const list=Reflect.ownKeys;
+        Reflect.ownKeys=Reflect.getOwnPropertyDescriptor=Reflect.get=()=>{throw 3};
+        const h=Iterator.zipKeyed(source,{mode:'longest',padding});
+        const row=h.next().value;
+        log==='KDsGsDaGaDbDgoneDmissingGmissingPsPa' &&
+            row[s]===9 && row.a===4 && list(row).length===2 &&
+            Object.getPrototypeOf(row)===null && h.next().done;
+    "#,
+    );
+}
+
+/// A descriptor error closes only previously opened inputs. Duplicate
+/// proxy keys and revoked sources fail before any keys can be acquired.
+#[test]
+fn protected_failures() {
+    check(
+        r#"
+        let log='', n=0;
+        const source=new Proxy({},{
+            ownKeys(){return ['a','b','c']},
+            getOwnPropertyDescriptor(t,k){
+                log+=k;
+                if(k==='c')throw 9;
+                return {enumerable:true,configurable:true};
+            },
+            get(t,k){return {return(){log+=k;throw 8}}}
+        });
+        try{Iterator.zipKeyed(source)}catch(e){if(e===9)n++}
+        const bad=new Proxy({}, {
+            ownKeys(){return ['x','x']},
+            getOwnPropertyDescriptor(){throw 1}
+        });
+        try{Iterator.zipKeyed(bad)}catch(e){if(e instanceof TypeError)n++}
+        const revoked=Proxy.revocable({},{}); revoked.revoke();
+        try{Iterator.zipKeyed(revoked.proxy)}catch(e){if(e instanceof TypeError)n++}
+        try{Iterator.concat(revoked.proxy)}catch(e){if(e instanceof TypeError)n++}
+        try{Iterator.zip([],revoked.proxy)}catch(e){if(e instanceof TypeError)n++}
+        n===5 && log==='abcba';
+    "#,
+    );
+}
+
+/// A strict probe bypasses value and keeps the mismatch error through
+/// a failed return. Ordinary stepping reads both protected properties.
+#[test]
+fn protected_step() {
+    check(
+        r#"
+        let log='';
+        const result=new Proxy({}, {get(t,k,r) {
+            if (r!==result) throw 1;
+            log+=k; return k==='value'?17:false;
+        }});
+        const it=new Proxy({}, {get(t,k,r){
+            if(r!==it) throw 2;
+            if(k===Symbol.iterator){ log+='i'; return ()=>it }
+            log+=k;
+            if(k==='next')return function(){if(this!==it)throw 3;return result};
+            if(k==='return')throw 4;
+        }});
+        const h=Iterator.zip([[],it],{mode:'strict'});
+        let typed=false;
+        try{h.next()}catch(e){typed=e instanceof TypeError}
+        const c=Iterator.concat(it);
+        typed && c.next().value===17 && log==='inextdonereturninextdonevalue' && h.next().done;
+    "#,
+    );
+}
+
+/// A value getter failure removes only its own iterator. The remaining
+/// inputs close in reverse order and the first error completes the helper.
+#[test]
+fn failed_row() {
+    check(
+        r"
+        const cause = {};
+        let log = '';
+        function normal(tag) {
+            return {next(){ return {value: tag}; }, return(){ log += tag; throw 1; }};
+        }
+        const broken = {
+            next(){ return {get value(){ throw cause; }}; },
+            return(){ log += 'bad'; return {}; }
+        };
+        const h = Iterator.zipKeyed({a: normal('a'), b: broken, c: normal('c')});
+        let thrown;
+        try { h.next(); } catch(e) { thrown = e; }
+        thrown === cause && log === 'ca' && h.next().done && h.return().done
+    ",
+    );
+}
+
+/// Options are inspected before acquiring any iterator. Reject invalid
+/// mode types without coercion and do not read padding outside longest.
+#[test]
+fn options() {
+    check(
+        r#"
+        let log='', errors=0;
+        const source={get [Symbol.iterator](){log+='i'; return function(){return [].values()}}};
+        const options={get mode(){log+='m';return 'strict'},get padding(){throw 7}};
+        Iterator.zip(source,options);
+        for(const mode of [0, null, 'other', {toString(){throw 8}}]){
+            try{Iterator.zip(source,{mode})}catch(e){if(e instanceof TypeError)errors++}
+        }
+        try{Iterator.zip(source,{mode:'longest',padding:null})}catch(e){if(e instanceof TypeError)errors++}
+        try{Iterator.zip(null,options)}catch(e){if(e instanceof TypeError)errors++}
+        try{Iterator.zipKeyed({},null)}catch(e){if(e instanceof TypeError)errors++}
+        log==='mi' && errors===7 && Iterator.zip.length===1 && Iterator.zipKeyed.length===1 &&
+            Iterator.concat.length===0;
+    "#,
+    );
+}
+
+/// Early return completes the helper before closing. Normal iteration
+/// and return after a yield keep it busy during all guest callbacks.
+#[test]
+fn reentry() {
+    check(
+        r#"
+        let h,n=0;
+        const source={
+            next(){
+                try{h.next()}catch(e){if(e instanceof TypeError)n++}
+                return {value:1};
+            },
+            return(){
+                try{if(h.next().done)n+=10}catch(e){if(e instanceof TypeError)n+=100}
+                return {};
+            }
+        };
+        h=Iterator.zip([source]); h.return();
+        h=Iterator.zip([source]); h.next(); h.return();
+        n===111 && h.next().done;
+    "#,
+    );
+}
+
+/// Both encodings retain suspended concat and longest zip state, aliases,
+/// live methods and padding, including symbol keys and large integers.
+#[test]
+fn snapshots() {
+    replay(
+        r#"
+        const s=Symbol(), tail=[3];
+        const n=12345678901234567890123456789n;
+        const c=Iterator.concat([1,2],tail), alias=c;
+        const h=Iterator.zipKeyed({a:c,[s]:[]},{mode:'longest',padding:{[s]:n}});
+        tail[Symbol.iterator]=0;
+        const row=h.next().value;
+        row.a===1 && row[s]===n;
+    "#,
+        r#"
+        const row2=h.next().value;
+        row2.a===2 && row2[s]===n && alias===c && alias.next().value===3 &&
+            h.next().done && c.next().done;
+    "#,
+    );
+}
+
+/// A zip source and its bound next method own different adjacent records.
+/// Restore must retain both receivers and every argument across an empty zip.
+#[test]
+fn bound_sources_survive_restore() {
+    replay(
+        r#"
+        const key='a\uD800z', state={[key]:0};
+        const advance=function(k,d){ return {value:this[k]+=d} }.bind(state,key,3);
+        const empty=Iterator.zip([]);
+        const zip=Iterator.zip([{next:advance},[4,5]]);
+        const next=zip.next.bind(zip);
+        const first=next().value;
+        first[0]===3 && first[1]===4 && state[key]===3;
+    "#,
+        r#"
+        const second=next().value;
+        second[0]===6 && second[1]===5 && state[key]===6 &&
+            empty.next().done && next().done;
+    "#,
+    );
+}
+
+/// A revoked source cannot be looked up again. Its previously captured
+/// next method remains callable with the same receiver and closed-over state.
+#[test]
+fn revoked_snapshot() {
+    replay(
+        r#"
+        let n=0, reads=0;
+        const pair=Proxy.revocable({}, {get(t,k){
+            if(k!=='next')throw 1;
+            reads++;
+            return function(){
+                if(this!==pair.proxy)throw 2;
+                return {value:++n};
+            };
+        }});
+        const c=Iterator.concat({[Symbol.iterator](){return pair.proxy}});
+        const h=Iterator.zipKeyed({item:c}), alias=h;
+        const first=h.next();
+        pair.revoke();
+        reads===1 && first.value.item===1;
+    "#,
+        r#"
+        let typed=false;
+        const second=alias.next();
+        try { h.return() } catch(e){ typed=e instanceof TypeError }
+        reads===1 && n===2 && h===alias && second.value.item===2 && typed &&
+            h.next().done && c.next().done;
+    "#,
+    );
+}
+
+/// A parked generator, a sliding window and a closure over the first row
+/// survive restore. Nested iterator calls keep independent registers and
+/// close the earlier source when the shorter sequence finishes.
+#[test]
+fn parked_window_and_nested_join() {
+    replay(
+        r#"
+        let reads=0, closed=0;
+        function* source(){
+            try {while(reads<9)yield reads++;}
+            finally {closed++;}
+        }
+        const gen=source(), key=Symbol();
+        const input={a:gen.windows(4),[key]:[5,6,7,8].values().chunks(2)};
+        const zipped=Iterator.zipKeyed(new Proxy(input,{}));
+        const outer=Iterator.concat(zipped,[{a:[-1],[key]:[11]}]);
+        const derived=outer.map(row=>({
+            toString(){
+                const pairs=Iterator.zip([row.a,row[key]]).toArray();
+                return pairs[0].values().join(',');
+            }
+        }));
+        const first=derived.next().value;
+        first.toString()==='0,5' && reads===4 && closed===0;
+    "#,
+        r#"
+        const sep={toString(){return Iterator.concat([';']).join('');}};
+        const text=derived.join(sep);
+        text==='1,7;-1,11' && first.toString()==='0,5' &&
+            reads===6 && closed===1 && gen.next().done && zipped.next().done;
+    "#,
+    );
+}
+
+fn replay(before: &str, after: &str) {
+    let compile_source = |source: &str| {
+        run(compile(
+            &Local,
+            source,
+            CompileOptions::default(),
+            &Policy::default(),
+        ))
+        .unwrap()
+    };
+    let setup = compile_source(before);
+    let resume = compile_source(after);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
+            let mut snapshot = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut snapshot).unwrap();
+            assert_eq!(run(realm.execute(&resume)).unwrap(), Value::Boolean(true));
+            let final_state = realm.snapshot(&mut Output::new(encoding)).unwrap();
+            let used = final_state.budget().used(Resource::Fuel);
+            assert!(used > checkpoint.budget().used(Resource::Fuel));
+            let mut ceiling = policy.clone();
+            ceiling.set(Resource::Fuel, Limit::Finite(used));
+            let restored = run(Realm::restore(
+                &Local,
+                &ceiling,
+                &checkpoint,
+                &mut snapshot.input(),
+            ))
+            .unwrap();
+            assert_eq!(
+                run(restored.execute(&resume)).unwrap(),
+                Value::Boolean(true)
+            );
+            let final_state = restored.snapshot(&mut Output::new(encoding)).unwrap();
+            assert_eq!(used, final_state.budget().used(Resource::Fuel));
+
+            ceiling.set(Resource::Fuel, Limit::Finite(used.checked_sub(1).unwrap()));
+            let short = run(Realm::restore(
+                &Local,
+                &ceiling,
+                &checkpoint,
+                &mut snapshot.input(),
+            ))
+            .unwrap();
+            assert!(matches!(
+                run(short.execute(&resume)),
+                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
+            ));
+        }
+    }
+}
+
+/// Nested opening and stepping uses metered VM frames. A single quota
+/// cannot be caught by guest code, even under a permissive policy.
+#[test]
+fn nesting() {
+    exercise_frames(
+        r#"
+        let h=[8];
+        for (let i=0;i<64;i++) h=Iterator.concat(h);
+        try {h.next().value===8 && h.next().done} catch(e){false}
+    "#,
+    );
+}
+
+/// Nested proxy callbacks use the same guest frame quota and bounded
+/// native dispatch loop as ordinary helper calls.
+#[test]
+fn nested_traps() {
+    exercise_frames(
+        r#"
+        function run(n) {
+            const source=new Proxy({}, {
+                ownKeys(){return ['x']},
+                getOwnPropertyDescriptor(){return {enumerable:true,configurable:true}},
+                get(){return [n===0 ? 5 : run(n-1)]}
+            });
+            return 1+Iterator.zipKeyed(source).next().value.x;
+        }
+        try {run(64)===70} catch(e){false}
+    "#,
+    );
+}
+
+fn exercise_frames(source: &'static str) {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || check(source))
+        .unwrap()
+        .join()
+        .unwrap();
+    let mut policy = Policy::permissive();
+    let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    policy.set(Resource::Frames, Limit::Finite(12));
+    let realm = Realm::new(&Local, &policy);
+    assert!(matches!(
+        run(realm.execute(&code)),
+        Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+    ));
+}

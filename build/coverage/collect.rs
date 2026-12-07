@@ -75,7 +75,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use coverage::{Action, Raw, Result, hex, sha256};
+use jillclimb_coverage::{Action, Raw, Result, hex, sha256};
 
 const TOOLS: &str = "bazel-bin/build/toolchains";
 // LLVM assembles complete JSON documents in memory before writing them.

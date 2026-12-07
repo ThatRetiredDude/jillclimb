@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "display_names_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/canonical_tag",
+        "//jillclimb/runtime/builtins/display_names",
+        "//jillclimb/runtime/builtins/display_style",
+    ],
+)

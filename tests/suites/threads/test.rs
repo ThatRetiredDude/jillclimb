@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use host::{Local, run};
-use jillclimb::{
+use jillclimb_host::{Local, run};
+use jillclimb_interpreter::{
     CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Goal, Host, HostBinding,
     HostCall, HostResult, Limit, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution,
     ModuleSlot, Policy, Program, Realm, Resource, SnapshotError, Value, compile,
 };
-use snapshot_examples::{Encoding, Output};
+use jillclimb_snapshot_examples::{Encoding, Output};
 
 const SCRIPT: &str =
     "var count = 19; try { count += pause(23); } catch (e) { count = -11; throw e; } count";
@@ -37,7 +37,7 @@ impl Host for Agent {
     }
 }
 
-host::implement_storage!(Agent);
+jillclimb_host::implement_storage!(Agent);
 
 impl ExtensionHost for Agent {
     async fn extension(
@@ -64,7 +64,7 @@ impl ModuleLoader for Agent {
 
     async fn module_buffer(&self, count: usize) -> Result<Self::ModuleBuffer, Self::Error> {
         suspend().await;
-        host::storage(count)
+        jillclimb_host::storage(count)
     }
 
     async fn resolve(

@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use compile_fail::check;
+use jillclimb_compile_fail::check;
 
 /// An otherwise valid runtime cannot return a thread-local extension future.
 /// Only the state inside the returned future changes between the two clients.
@@ -14,14 +14,14 @@ fn extension_future_must_be_send() {
         use std::pin::Pin;
         use std::task::{Context, Poll};
 
-        use jillclimb::{ExtensionHost, ExtensionId, Host, HostCall, HostResult};
+        use jillclimb_interpreter::{ExtensionHost, ExtensionId, Host, HostCall, HostResult};
 
         struct Services;
         impl Host for Services {
             type Error = TryReserveError;
             fn cancelled(&self) -> bool { false }
         }
-        host::implement_storage!(Services);
+        jillclimb_host::implement_storage!(Services);
 
         struct Operation<T>(T);
         impl<T> Future for Operation<T> {
@@ -51,7 +51,7 @@ fn snapshot_reader_needs_send_only() {
         use std::cell::Cell;
         use std::convert::Infallible;
 
-        use jillclimb::{Atom, SnapshotReader};
+        use jillclimb_interpreter::{Atom, SnapshotReader};
 
         struct Input<T>(T);
         impl SnapshotReader for Input<Cell<u8>> {
@@ -75,7 +75,7 @@ fn admission_closure_must_be_send() {
         r#"
         use std::future::ready;
 
-        use jillclimb::{Budget, Host};
+        use jillclimb_interpreter::{Budget, Host};
 
         fn schedule<H: Host>(budget: &mut Budget, host: &H) {
             let token = std::rc::Rc::new(());
@@ -98,7 +98,7 @@ fn admitted_request_must_be_send() {
         use std::future::ready;
         use std::sync::Arc;
 
-        use jillclimb::{Budget, Host};
+        use jillclimb_interpreter::{Budget, Host};
 
         fn schedule<H: Host>(budget: &mut Budget, host: &H) {
             let _ = budget.host_call(host, || ready(Ok(Arc::new(()))));

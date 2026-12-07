@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "atomics_builtin",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/atomics_builtin:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/atomics",
+        "//jillclimb/runtime/builtins/atomics_wait",
+        "//jillclimb/runtime/builtins/buffer_builtin",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/primitive",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+    ],
+)

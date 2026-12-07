@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "date_style_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/date_style",
+        "//jillclimb/runtime/builtins/time_zone",
+    ],
+)

@@ -6,8 +6,8 @@
 
 use std::fs;
 
-use observations::Outcome;
-use subject::{Grants, Observed, Subject};
+use jillclimb_observations::Outcome;
+use jillclimb_subject::{Grants, Observed, Subject};
 
 // Count calls on the upstream success paths, excluding assert(false).
 // The descriptor loop makes 7 x 4 calls. The web compatibility helper checks
@@ -106,8 +106,8 @@ fn evaluate(subject: &Subject, source: &str, expected: usize, check: Check) -> O
 
 /// Every independent pinned file runs as an unmodified script in a fresh realm.
 #[test]
-fn jerry() -> observations::Result<()> {
-    let root = observations::upstream()?;
+fn jerry() -> jillclimb_observations::Result<()> {
+    let root = jillclimb_observations::upstream()?;
     let manifest = fs::read_to_string(root.join("manifest.tsv"))?;
     let mut paths = manifest
         .lines()
@@ -122,14 +122,14 @@ fn jerry() -> observations::Result<()> {
     }
     assert_eq!(paths.next(), None);
     let subject = Subject::new()?;
-    observations::run(cases, |(source, expected, check)| {
+    jillclimb_observations::run(cases, |(source, expected, check)| {
         evaluate(&subject, &source, expected, check)
     })
 }
 
 /// Skipped, extra or swallowed assertions and throws after success earn no credit.
 #[test]
-fn assertion_accounting() -> observations::Result<()> {
+fn assertion_accounting() -> jillclimb_observations::Result<()> {
     let subject = Subject::new()?;
     let run = |source: &str| evaluate(&subject, source, 1, Check::Plain);
     assert!(matches!(

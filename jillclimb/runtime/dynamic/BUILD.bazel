@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "dynamic",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/dynamic:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/compiler/lower",
+        "//jillclimb/compiler/parser",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

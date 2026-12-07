@@ -1,8 +1,0 @@
-load("//build:rust.bzl", "interpreter_library")
-
-interpreter_library(
-    name = "collator_style",
-    src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
-    deps = ["//jillclimb/intl_choice"],
-)

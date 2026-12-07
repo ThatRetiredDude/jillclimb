@@ -1,0 +1,38 @@
+load("//build:rust.bzl", "interpreter_library")
+
+filegroup(
+    name = "locales",
+    srcs = [
+        "@cldr//:common/main/ar.xml",
+        "@cldr//:common/main/de.xml",
+        "@cldr//:common/main/de_AT.xml",
+        "@cldr//:common/main/en.xml",
+        "@cldr//:common/main/fr.xml",
+        "@cldr//:common/main/ja.xml",
+        "@cldr//:common/main/root.xml",
+        "@cldr//:common/main/zh.xml",
+    ],
+)
+
+genrule(
+    name = "tables",
+    srcs = [
+        ":locales",
+        "@cldr//:common/supplemental/dayPeriods.xml",
+    ],
+    outs = ["tables.in"],
+    cmd = "$(location //build/generators/date_calendar:generate) $(location @cldr//:common/supplemental/dayPeriods.xml) $(locations :locales) > $@",
+    tools = ["//build/generators/date_calendar:generate"],
+)
+
+interpreter_library(
+    name = "date_calendar",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/builtins/calendar",
+        "//jillclimb/runtime/builtins/date_style",
+        "//jillclimb/runtime/builtins/gregorian",
+    ],
+)

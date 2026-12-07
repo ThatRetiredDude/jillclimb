@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "string_call",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/string_call:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/intl_builtin",
+        "//jillclimb/runtime/builtins/regexp/string_regexp",
+        "//jillclimb/runtime/builtins/string_builtin",
+        "//jillclimb/runtime/builtins/string_case",
+        "//jillclimb/runtime/builtins/string_replace",
+        "//jillclimb/runtime/builtins/string_split",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/constructor_prototype",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/primitive",
+        "//jillclimb/runtime/text_primitive",
+        "//jillclimb/runtime/value",
+    ],
+)

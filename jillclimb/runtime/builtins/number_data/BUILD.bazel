@@ -1,0 +1,53 @@
+load("//build:rust.bzl", "interpreter_library")
+
+filegroup(
+    name = "locales",
+    srcs = [
+        "@cldr//:common/main/de.xml",
+        "@cldr//:common/main/en.xml",
+        "@cldr//:common/main/en_001.xml",
+        "@cldr//:common/main/en_IN.xml",
+        "@cldr//:common/main/es.xml",
+        "@cldr//:common/main/ja.xml",
+        "@cldr//:common/main/ko.xml",
+        "@cldr//:common/main/pl.xml",
+        "@cldr//:common/main/pt.xml",
+        "@cldr//:common/main/pt_PT.xml",
+        "@cldr//:common/main/root.xml",
+        "@cldr//:common/main/sr.xml",
+        "@cldr//:common/main/sr_Latn.xml",
+        "@cldr//:common/main/zh.xml",
+        "@cldr//:common/main/zh_Hant.xml",
+    ],
+    visibility = [
+        "//jillclimb/runtime/builtins/duration_format:__pkg__",
+        "//jillclimb/runtime/builtins/list_format:__pkg__",
+        "//jillclimb/runtime/builtins/list_style:__pkg__",
+        "//jillclimb/runtime/builtins/relative_format:__pkg__",
+    ],
+)
+
+genrule(
+    name = "tables",
+    srcs = [
+        ":locales",
+        "@cldr//:common/supplemental/supplementalData.xml",
+    ],
+    outs = ["tables.in"],
+    cmd = "$(location //build/generators/number_data:generate) $(location @cldr//:common/supplemental/supplementalData.xml) $(locations :locales) > $@",
+    tools = ["//build/generators/number_data:generate"],
+)
+
+interpreter_library(
+    name = "number_data",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/number_data:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/number_locale",
+        "//jillclimb/runtime/builtins/plural_rules",
+    ],
+)

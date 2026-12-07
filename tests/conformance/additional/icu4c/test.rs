@@ -5,8 +5,8 @@
 
 use std::fs;
 
-use observations::Outcome;
-use subject::{Observed, Subject};
+use jillclimb_observations::Outcome;
+use jillclimb_subject::{Observed, Subject};
 
 const FILE: &str = "icu4c/source/test/testdata/casing.txt";
 const CASING: &str = r#"Headers { "Input", "Output", "Locale" }"#;
@@ -101,11 +101,11 @@ fn extract(source: &str) -> Result<Vec<(String, Case)>, &'static str> {
 
 /// Every pinned case runs in a fresh realm. Compare all UTF-16 units.
 #[test]
-fn casing() -> observations::Result<()> {
-    let source = fs::read_to_string(observations::upstream()?.join(FILE))?;
+fn casing() -> jillclimb_observations::Result<()> {
+    let source = fs::read_to_string(jillclimb_observations::upstream()?.join(FILE))?;
     let rows = extract(&source)?;
     let subject = Subject::new();
-    observations::run(rows, |case| match &subject {
+    jillclimb_observations::run(rows, |case| match &subject {
         Ok(subject) => case.evaluate(subject),
         Err(error) => Outcome::Infrastructure(error.to_string()),
     })
@@ -113,8 +113,8 @@ fn casing() -> observations::Result<()> {
 
 /// Preserve the requested locale, precise section widths and string bounds.
 #[test]
-fn inputs() -> observations::Result<()> {
-    let source = fs::read_to_string(observations::upstream()?.join(FILE))?;
+fn inputs() -> jillclimb_observations::Result<()> {
+    let source = fs::read_to_string(jillclimb_observations::upstream()?.join(FILE))?;
     let rows = extract(&source)?;
     assert_eq!(rows.len(), 6);
     assert!(rows[0].1.script.starts_with("\" "));
@@ -138,7 +138,7 @@ fn inputs() -> observations::Result<()> {
 /// Dropping a locale, a supplementary code point or the return value
 /// must never satisfy an upstream string expectation.
 #[test]
-fn wrong_results() -> observations::Result<()> {
+fn wrong_results() -> jillclimb_observations::Result<()> {
     let subject = Subject::new()?;
     for (script, expected) in [
         ("'I'.toLowerCase()", "ı"),

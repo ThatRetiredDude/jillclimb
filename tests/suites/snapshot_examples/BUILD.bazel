@@ -1,0 +1,43 @@
+load("//build:rust.bzl", "host_library", "host_test")
+
+host_library(
+    name = "snapshot_examples",
+    testonly = True,
+    src = "lib.rs",
+    visibility = [
+        "//tests/conformance:__subpackages__",
+        "//tests/oracles:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = ["//jillclimb"],
+)
+
+host_test(
+    name = "rebind",
+    src = "rebind.rs",
+    deps = [
+        ":snapshot_examples",
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "round_trip",
+    src = "round_trip.rs",
+    deps = [
+        ":snapshot_examples",
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "regexp",
+    src = "regexp.rs",
+    deps = [
+        ":snapshot_examples",
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

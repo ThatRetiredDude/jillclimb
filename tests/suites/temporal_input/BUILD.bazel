@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "temporal_input_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/temporal_test",
+    ],
+)

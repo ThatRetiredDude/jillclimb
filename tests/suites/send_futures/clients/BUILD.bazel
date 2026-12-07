@@ -4,7 +4,7 @@ compile_fail_test(
     name = "send_clients",
     src = "test.rs",
     deps = [
-        "//conformance/host",
         "//jillclimb",
+        "//tests/conformance/host",
     ],
 )

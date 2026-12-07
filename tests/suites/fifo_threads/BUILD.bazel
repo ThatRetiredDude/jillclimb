@@ -1,11 +1,11 @@
 load("//build:rust.bzl", "host_test")
 
 host_test(
-    name = "jillclimb_fifo_thread_probe",
+    name = "fifo_threads_test",
     src = "test.rs",
     deps = [
-        "//conformance/host",
-        "//conformance/snapshot_examples",
         "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
     ],
 )

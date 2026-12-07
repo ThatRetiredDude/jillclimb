@@ -11,8 +11,8 @@
 use std::collections::BTreeSet;
 use std::fs;
 
-use observations::{Outcome, Result, Sha256, run, upstream};
-use subject::{Error, ErrorKind, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256, run, upstream};
+use jillclimb_subject::{Error, ErrorKind, Observed, Subject};
 
 /// Headerless UTF-8 rows of ID, projected input and expected output,
 /// separated by tab and terminated by LF in source order.

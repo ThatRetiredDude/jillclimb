@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "interpreter_library")
+
+genrule(
+    name = "tables",
+    srcs = [
+        "@cldr//:common/supplemental/ordinals.xml",
+        "@cldr//:common/supplemental/pluralRanges.xml",
+        "@cldr//:common/supplemental/plurals.xml",
+    ],
+    outs = ["tables.in"],
+    cmd = "$(location //build/generators/plural_rules:generate) $(location @cldr//:common/supplemental/plurals.xml) " +
+          "$(location @cldr//:common/supplemental/ordinals.xml) " +
+          "$(location @cldr//:common/supplemental/pluralRanges.xml) > $@",
+    tools = ["//build/generators/plural_rules:generate"],
+)
+
+interpreter_library(
+    name = "plural_rules",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+)

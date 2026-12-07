@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "number_builtin",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/number_builtin:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/builtins/bigint_format",
+        "//jillclimb/runtime/builtins/bigint_ops",
+        "//jillclimb/runtime/builtins/number",
+        "//jillclimb/runtime/builtins/number_format",
+        "//jillclimb/runtime/builtins/number_format_builtin",
+        "//jillclimb/runtime/builtins/number_parse",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/constructor_prototype",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/primitive",
+        "//jillclimb/runtime/value",
+    ],
+)

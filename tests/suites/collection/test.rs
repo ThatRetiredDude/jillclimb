@@ -1,0 +1,978 @@
+//! Key identity, live order and host storage failure regressions.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::future::pending;
+use std::io;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use jillclimb_collection::{
+    CollectionHost, CollectionId, CollectionIterator, CollectionSlot, Collections, Kind, Mode,
+};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+
+#[derive(Default)]
+struct Store {
+    response: Mutex<Response>,
+    cancelled: AtomicBool,
+}
+
+impl Host for Store {
+    type Error = io::Error;
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+}
+
+impl CollectionHost for Store {
+    type CollectionBuffer = Vec<CollectionSlot>;
+
+    async fn collection_buffer(&self, slots: usize) -> io::Result<Self::CollectionBuffer> {
+        let response = *self.response.lock().unwrap();
+        let count = match response {
+            Response::Exact => slots,
+            Response::Short => slots - 1,
+            Response::Long => slots + 1,
+            Response::Refused => return Err(io::ErrorKind::OutOfMemory.into()),
+            Response::Pending => pending().await,
+        };
+        Ok(vec![CollectionSlot::default(); count])
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Response {
+    #[default]
+    Exact,
+    Short,
+    Long,
+    Refused,
+    Pending,
+}
+
+#[derive(Default)]
+struct Controls {
+    cancel_write: AtomicBool,
+    cancel_drop: AtomicBool,
+    cancelled: AtomicBool,
+    read_len: Mutex<Option<usize>>,
+    write_len: Mutex<Option<usize>>,
+}
+
+/// Retain one hidden slot and vary view lengths only after the host's
+/// initial read and write have passed admission.
+struct Buffer {
+    state: Arc<Controls>,
+    slots: Vec<CollectionSlot>,
+    admitted: bool,
+}
+
+impl AsRef<[CollectionSlot]> for Buffer {
+    fn as_ref(&self) -> &[CollectionSlot] {
+        let mut len = self.slots.len() - 1;
+        if self.admitted {
+            len = self.state.read_len.lock().unwrap().unwrap_or(len);
+        }
+        &self.slots[..len]
+    }
+}
+
+impl AsMut<[CollectionSlot]> for Buffer {
+    fn as_mut(&mut self) -> &mut [CollectionSlot] {
+        if self.state.cancel_write.swap(false, Relaxed) {
+            self.state.cancelled.store(true, Relaxed);
+        }
+        let mut len = self.slots.len() - 1;
+        if self.admitted {
+            len = self.state.write_len.lock().unwrap().unwrap_or(len);
+        }
+        self.admitted = true;
+        &mut self.slots[..len]
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if self.state.cancel_drop.swap(false, Relaxed) {
+            self.state.cancelled.store(true, Relaxed);
+        }
+    }
+}
+
+#[derive(Default)]
+struct TestHost(Arc<Controls>);
+
+impl TestHost {
+    fn map(&self, budget: &mut Budget, capacity: usize) -> (Collections<Self>, CollectionId) {
+        let mut tables = Collections::new();
+        ready(tables.reserve(self, budget, capacity)).unwrap();
+        let id = tables
+            .map_entry(self, budget, Value::Null, Value::Null, |_, _| {
+                Ok(ObjectId::new(0))
+            })
+            .unwrap();
+        (tables, id)
+    }
+}
+
+impl Host for TestHost {
+    type Error = io::Error;
+    fn cancelled(&self) -> bool {
+        self.0.cancelled.load(Relaxed)
+    }
+}
+
+impl CollectionHost for TestHost {
+    type CollectionBuffer = Buffer;
+    async fn collection_buffer(&self, n: usize) -> io::Result<Self::CollectionBuffer> {
+        Ok(Buffer {
+            state: Arc::clone(&self.0),
+            slots: vec![CollectionSlot::default(); n + 1],
+            admitted: false,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct Fields {
+    atoms: Vec<Atom>,
+    position: usize,
+}
+
+impl Writer for Fields {
+    type Error = io::Error;
+    fn write(&mut self, atom: Atom) -> io::Result<()> {
+        self.atoms.push(atom);
+        Ok(())
+    }
+}
+
+impl Reader for Fields {
+    type Error = io::Error;
+    fn read(&mut self) -> io::Result<Option<Atom>> {
+        let atom = self.atoms.get(self.position).copied();
+        self.position += 1;
+        Ok(atom)
+    }
+}
+
+fn save<H>(
+    host: &H,
+    budget: &Budget,
+    tables: &Collections<H>,
+    cursor: CollectionIterator,
+) -> (Checkpoint, Fields)
+where
+    H: CollectionHost<Error = io::Error>,
+{
+    let mut fields = Fields::default();
+    let mut out = Encoder::new(host, &mut fields, budget, 1).unwrap();
+    tables.write_snapshot(&mut out).unwrap();
+    cursor.write_snapshot(&mut out).unwrap();
+    (out.finish().unwrap(), fields)
+}
+
+fn ready<T>(future: impl Future<Output = T>) -> T {
+    let Poll::Ready(value) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("unexpected suspension")
+    };
+    value
+}
+
+fn create(
+    tables: &mut Collections<Store>,
+    host: &Store,
+    budget: &mut Budget,
+    kind: Kind,
+    index: u32,
+) -> CollectionId {
+    ready(tables.reserve(host, budget, 1)).unwrap();
+    let mut id = None;
+    tables
+        .create(host, budget, kind, |table, _| {
+            id = Some(table);
+            Ok(ObjectId::new(index))
+        })
+        .unwrap();
+    id.unwrap()
+}
+
+/// Key equality distinguishes types and identities while equating all NaN
+/// payloads and both zeros. Map values retain their own signed zero.
+#[test]
+fn key_identity() {
+    let host = Store::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut tables = Collections::new();
+    let id = create(&mut tables, &host, &mut budget, Kind::Map, 10);
+    let nan = Value::Number(f64::from_bits(0xfff8_1212_3456_7890));
+    let keys = [
+        Value::Number(-0.0),
+        nan,
+        Value::String(StringId::new(0)),
+        Value::Symbol(SymbolId::new(0)),
+        Value::BigInt(BigIntId::new(0)),
+        Value::Object(ObjectId::new(0)),
+        Value::Object(ObjectId::new(1)),
+        Value::Null,
+        Value::Undefined,
+        Value::Boolean(false),
+        Value::Boolean(true),
+        Value::Number(f64::INFINITY),
+        Value::Number(f64::NEG_INFINITY),
+    ];
+    for (n, key) in keys.into_iter().enumerate() {
+        ready(tables.set(&host, &mut budget, id, key, Value::Number(n as f64))).unwrap();
+    }
+    for (n, key) in keys.into_iter().enumerate() {
+        assert_eq!(
+            tables.get(&host, &mut budget, id, key).unwrap(),
+            Some(Value::Number(n as f64))
+        );
+    }
+    assert_eq!(
+        tables
+            .get(&host, &mut budget, id, Value::Number(f64::NAN))
+            .unwrap(),
+        Some(Value::Number(1.0))
+    );
+    ready(tables.set(
+        &host,
+        &mut budget,
+        id,
+        Value::Number(0.0),
+        Value::Number(-0.0),
+    ))
+    .unwrap();
+    assert_eq!(tables.size(id).unwrap() as usize, keys.len());
+    let mut iter = CollectionIterator::new(id, Mode::Entries);
+    let (key, value) = tables.next(&host, &mut budget, &mut iter).unwrap().unwrap();
+    assert!(key.same_value(Value::Number(0.0)));
+    assert!(value.same_value(Value::Number(-0.0)));
+}
+
+/// Reinsertion visits the tail, overwritten values keep their position,
+/// clear permits more visits, and exhaustion is permanent.
+#[test]
+fn live_order() {
+    let host = Store::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut tables = Collections::new();
+    let id = create(&mut tables, &host, &mut budget, Kind::Map, 10);
+    let [a, b, c] = [Value::Null, Value::Number(1.0), Value::Undefined];
+    let mut iter = CollectionIterator::new(id, Mode::Entries);
+    for k in [a, b, c] {
+        ready(tables.set(&host, &mut budget, id, k, k)).unwrap();
+    }
+    assert_eq!(
+        tables.next(&host, &mut budget, &mut iter).unwrap(),
+        Some((a, a))
+    );
+    assert!(tables.delete(&host, &mut budget, id, a).unwrap());
+    assert!(tables.delete(&host, &mut budget, id, b).unwrap());
+    assert!(!tables.delete(&host, &mut budget, id, b).unwrap());
+    for k in [a, c, b] {
+        ready(tables.set(&host, &mut budget, id, k, b)).unwrap();
+    }
+    for k in [c, a, b] {
+        assert_eq!(
+            tables.next(&host, &mut budget, &mut iter).unwrap(),
+            Some((k, b))
+        );
+    }
+    tables.clear(&host, &mut budget, id).unwrap();
+    ready(tables.set(&host, &mut budget, id, c, a)).unwrap();
+    assert_eq!(
+        tables.next(&host, &mut budget, &mut iter).unwrap(),
+        Some((c, a))
+    );
+    assert_eq!(tables.next(&host, &mut budget, &mut iter).unwrap(), None);
+    ready(tables.set(&host, &mut budget, id, b, b)).unwrap();
+    assert_eq!(tables.next(&host, &mut budget, &mut iter).unwrap(), None);
+}
+
+/// Long shared bit prefixes and repeated delete/reinsert cannot deepen
+/// the search past 68 records or damage another table's links.
+#[test]
+fn bounded_lookup() {
+    let host = Store::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut tables = Collections::new();
+    let id = create(&mut tables, &host, &mut budget, Kind::Set, 3);
+    let other = create(&mut tables, &host, &mut budget, Kind::Map, 4);
+    let keys = (0..512)
+        .map(|i| Value::Number(f64::from_bits(1.0_f64.to_bits() + i)))
+        .collect::<Vec<_>>();
+    for &key in &keys {
+        ready(tables.set(&host, &mut budget, id, key, Value::Null)).unwrap();
+        ready(tables.set(&host, &mut budget, other, key, Value::Boolean(false))).unwrap();
+    }
+    for &key in keys.iter().rev() {
+        assert!(tables.delete(&host, &mut budget, id, key).unwrap());
+        ready(tables.set(&host, &mut budget, id, key, Value::Null)).unwrap();
+    }
+    let mut iter = CollectionIterator::new(id, Mode::Values);
+    for &key in keys.iter().rev() {
+        let before = budget.used(Resource::Fuel);
+        assert_eq!(tables.get(&host, &mut budget, id, key).unwrap(), Some(key));
+        assert!(budget.used(Resource::Fuel) - before <= 69);
+        assert_eq!(
+            tables.next(&host, &mut budget, &mut iter).unwrap(),
+            Some((key, key))
+        );
+        assert_eq!(
+            tables.get(&host, &mut budget, other, key).unwrap(),
+            Some(Value::Boolean(false))
+        );
+    }
+    assert_eq!(tables.next(&host, &mut budget, &mut iter).unwrap(), None);
+}
+
+/// Invalid buffers, refusal and dropped requests leave the table and live
+/// reservations unchanged. A valid retry succeeds under either preset.
+#[test]
+fn growth_failures() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut tables = Collections::new();
+        let id = create(&mut tables, &host, &mut budget, Kind::Map, 10);
+        let key = Value::Null;
+        for response in [
+            Response::Short,
+            Response::Long,
+            Response::Refused,
+            Response::Pending,
+        ] {
+            *host.response.lock().unwrap() = response;
+            let result = pin!(tables.set(&host, &mut budget, id, key, key))
+                .poll(&mut Context::from_waker(Waker::noop()));
+            match response {
+                Response::Short | Response::Long => {
+                    assert!(matches!(result, Poll::Ready(Err(Fault::Capacity))))
+                }
+                Response::Refused => assert!(
+                    matches!(result,Poll::Ready(Err(Fault::Host(e))) if e.kind()==io::ErrorKind::OutOfMemory)
+                ),
+                Response::Pending => assert!(result.is_pending()),
+                Response::Exact => unreachable!(),
+            }
+            assert_eq!(tables.size(id).unwrap(), 0);
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                size_of::<CollectionSlot>()
+            );
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        *host.response.lock().unwrap() = Response::Exact;
+        ready(tables.set(&host, &mut budget, id, key, key)).unwrap();
+        assert_eq!(tables.size(id).unwrap(), 1);
+
+        *host.response.lock().unwrap() = Response::Pending;
+        {
+            let mut f = pin!(tables.set(&host, &mut budget, id, Value::Undefined, key));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(f.as_mut().poll(&mut cx).is_pending());
+            host.cancelled.store(true, Relaxed);
+            assert!(matches!(
+                f.poll(&mut cx),
+                Poll::Ready(Err(Fault::Cancelled))
+            ));
+        }
+        assert_eq!(tables.size(id).unwrap(), 1);
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            2 * size_of::<CollectionSlot>()
+        );
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+}
+
+/// Updating an existing key needs no reservation. For growth at a tight
+/// peak-memory boundary, only the minimum replacement is requested.
+#[test]
+fn exact_peak() {
+    let host = Store::default();
+    let mut policy = Policy::permissive();
+    policy.set(
+        Resource::MemoryBytes,
+        Limit::Finite(5 * size_of::<CollectionSlot>()),
+    );
+    let mut budget = Budget::new(&policy);
+    let mut tables = Collections::new();
+    let id = create(&mut tables, &host, &mut budget, Kind::Map, 3);
+    for key in [Value::Null, Value::Undefined, Value::Null] {
+        ready(tables.set(&host, &mut budget, id, key, Value::Null)).unwrap();
+    }
+    assert_eq!(
+        budget.used(Resource::MemoryBytes),
+        3 * size_of::<CollectionSlot>()
+    );
+    assert!(matches!(
+        ready(tables.set(&host, &mut budget, id, Value::Boolean(true), Value::Null)),
+        Err(Fault::Exhausted(Resource::MemoryBytes))
+    ));
+    assert_eq!(tables.size(id).unwrap(), 2);
+}
+
+/// Restore rebuilds lookup paths, positions before a clear, deleted keys
+/// and spare capacity. Running the same continuation costs the same fuel.
+#[test]
+fn resume_snapshot() {
+    let host = Store::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut tables = Collections::new();
+    let id = create(&mut tables, &host, &mut budget, Kind::Map, 8);
+    let mut cursor = CollectionIterator::new(id, Mode::Entries);
+    let stale = Value::Number(998.0);
+    ready(tables.set(&host, &mut budget, id, stale, stale)).unwrap();
+    tables.next(&host, &mut budget, &mut cursor).unwrap();
+    tables.clear(&host, &mut budget, id).unwrap();
+    for key in [Value::Undefined, Value::Null, Value::Number(f64::NAN)] {
+        ready(tables.set(&host, &mut budget, id, key, Value::Number(-0.0))).unwrap();
+    }
+    tables
+        .delete(&host, &mut budget, id, Value::Undefined)
+        .unwrap();
+    tables.delete(&host, &mut budget, id, Value::Null).unwrap();
+    ready(tables.set(&host, &mut budget, id, Value::Undefined, Value::Null)).unwrap();
+    let (checkpoint, mut fields) = save(&host, &budget, &tables, cursor);
+    assert!(!fields.atoms.contains(&Atom::U64(998.0_f64.to_bits())));
+    let (mut input, mut resumed) =
+        Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
+    let mut copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    let mut restored = CollectionIterator::read_snapshot(&mut input).unwrap();
+    copy.validate(
+        &mut input,
+        |o, t| Ok(o == ObjectId::new(8) && t == id),
+        |_| Ok(true),
+        |_| Ok(false),
+    )
+    .unwrap();
+    input.finish().unwrap();
+    assert_eq!(
+        copy.snapshot_iterator_owner::<io::Error>(restored).unwrap(),
+        ObjectId::new(8)
+    );
+    assert_eq!(cursor, restored);
+    assert_eq!(save(&host, &resumed, &copy, restored).1.atoms, fields.atoms);
+    for (tables, budget, cursor) in [
+        (&mut tables, &mut budget, &mut cursor),
+        (&mut copy, &mut resumed, &mut restored),
+    ] {
+        for key in [
+            Value::Null,
+            Value::Boolean(false),
+            Value::Boolean(true),
+            Value::Number(-0.0),
+        ] {
+            ready(tables.set(&host, budget, id, key, key)).unwrap();
+        }
+        let (key, value) = tables.next(&host, budget, cursor).unwrap().unwrap();
+        assert!(key.same_value(Value::Number(f64::NAN)));
+        assert!(value.same_value(Value::Number(-0.0)));
+        for expected in [
+            Value::Undefined,
+            Value::Null,
+            Value::Boolean(false),
+            Value::Boolean(true),
+            Value::Number(0.0),
+        ] {
+            let (key, value) = tables.next(&host, budget, cursor).unwrap().unwrap();
+            assert!(key.same_value(expected));
+            assert!(
+                tables
+                    .get(&host, budget, id, expected)
+                    .unwrap()
+                    .unwrap()
+                    .same_value(value)
+            );
+        }
+        assert_eq!(tables.next(&host, budget, cursor).unwrap(), None);
+    }
+    for resource in [
+        Resource::MemoryBytes,
+        Resource::Fuel,
+        Resource::HostOperations,
+    ] {
+        assert_eq!(budget.used(resource), resumed.used(resource));
+    }
+}
+
+/// Reject excessive capacity, duplicate keys, invalid owners and references,
+/// and a cursor belonging to a different table, even with quotas disabled.
+#[test]
+fn reject_malformed_snapshots() {
+    let host = Store::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut tables = Collections::new();
+    let id = create(&mut tables, &host, &mut budget, Kind::Map, 0);
+    for key in [Value::Null, Value::Undefined] {
+        ready(tables.set(&host, &mut budget, id, key, Value::Null)).unwrap();
+    }
+    let other = create(&mut tables, &host, &mut budget, Kind::WeakSet, 1);
+    ready(tables.set(
+        &host,
+        &mut budget,
+        other,
+        Value::Symbol(SymbolId::new(9)),
+        Value::Null,
+    ))
+    .unwrap();
+    let mut iter = CollectionIterator::new(id, Mode::Values);
+    tables.next(&host, &mut budget, &mut iter).unwrap();
+    let (checkpoint, original) = save(&host, &budget, &tables, iter);
+    for (offset, bad) in [
+        (2, Atom::U64(1_000_000)),
+        (6, Atom::U32(5)),
+        (12, Atom::U8(1)),
+        (19, Atom::U8(5)),
+    ] {
+        let mut fields = original.clone();
+        fields.atoms[offset] = bad;
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            ready(Collections::read_snapshot(&host, &mut resumed, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+        assert_eq!(resumed.used(Resource::HostOperations), 0);
+    }
+    let mut fields = original;
+    *fields.atoms.last_mut().unwrap() = Atom::U32(4);
+    let (mut input, mut resumed) =
+        Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
+    let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
+    for bad in [cursor, CollectionIterator::new(other, Mode::Values)] {
+        assert!(matches!(
+            copy.snapshot_iterator_owner::<io::Error>(bad),
+            Err(SnapshotError::Invalid)
+        ));
+    }
+    // Every heap callback can fail independently. A retry against intact
+    // backing storage must still see the original links.
+    for fail in 0..3 {
+        let check = |index| {
+            if index == fail {
+                Err(Fault::Capacity)
+            } else {
+                Ok(true)
+            }
+        };
+        assert!(matches!(
+            copy.validate(&mut input, |_, _| check(0), |_| check(1), |_| check(2)),
+            Err(SnapshotError::Fault(Fault::Capacity))
+        ));
+    }
+    copy.validate(&mut input, |_, _| Ok(true), |_| Ok(true), |_| Ok(true))
+        .unwrap();
+    assert!(matches!(
+        copy.validate(&mut input, |_, _| Ok(true), |_| Ok(true), |_| Ok(false)),
+        Err(SnapshotError::Invalid)
+    ));
+    assert!(matches!(
+        copy.validate(&mut input, |_, _| Ok(true), |_| Ok(false), |_| Ok(true)),
+        Err(SnapshotError::Invalid)
+    ));
+    assert!(matches!(
+        copy.validate(&mut input, |_, _| Ok(false), |_| Ok(true), |_| Ok(true)),
+        Err(SnapshotError::Invalid)
+    ));
+}
+
+/// A second, owning-object storage request can suspend, fail or be
+/// cancelled while both original and replacement table buffers are charged.
+#[test]
+fn compound_reservation() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut tables = Collections::new();
+        let id = create(&mut tables, &host, &mut budget, Kind::Map, 1);
+        let old = budget.used(Resource::MemoryBytes);
+        let result = ready(
+            tables.reserve_with_object(&host, &mut budget, 1, async |meter| {
+                assert_eq!(meter.used(Resource::MemoryBytes), 3 * old);
+                meter
+                    .host_call(&host, async || Err(io::ErrorKind::OutOfMemory.into()))
+                    .await
+            }),
+        );
+        assert!(matches!(result, Err(Fault::Host(_))));
+        assert_eq!(budget.used(Resource::MemoryBytes), old);
+        for cancel in [false, true] {
+            {
+                let mut future = pin!(tables.reserve_with_object(
+                    &host,
+                    &mut budget,
+                    1,
+                    async |meter| meter.host_call(&host, pending).await
+                ));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(future.as_mut().poll(&mut cx).is_pending());
+                if cancel {
+                    host.cancelled.store(true, Relaxed);
+                    assert!(matches!(
+                        future.poll(&mut cx),
+                        Poll::Ready(Err(Fault::Cancelled))
+                    ));
+                }
+            }
+            assert_eq!(budget.used(Resource::MemoryBytes), old);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+            assert_eq!(tables.owner(id).unwrap(), ObjectId::new(1));
+        }
+    }
+}
+
+/// A failed Set copy must not publish its header, partial entries, or
+/// mutate the original. An exact retry still uses the same starting slot.
+#[test]
+fn atomic_set_copy() {
+    let host = Store::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut tables = Collections::new();
+    let id = create(&mut tables, &host, &mut budget, Kind::Set, 0);
+    let keys = [Value::Undefined, Value::Null, Value::Number(1.0)];
+    for key in keys {
+        ready(tables.set(&host, &mut budget, id, key, key)).unwrap();
+    }
+    ready(tables.reserve(&host, &mut budget, 4)).unwrap();
+    let mut attempted = None;
+    for fuel in 1..100 {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let result = tables.copy_set(&host, &mut Budget::new(&policy), id, |table, _| {
+            if let Some(previous) = attempted {
+                assert_eq!(table, previous);
+            }
+            attempted = Some(table);
+            Ok(ObjectId::new(1))
+        });
+        assert_eq!(tables.size(id).unwrap(), 3);
+        if let Ok(copy) = result {
+            assert_eq!(tables.size(copy).unwrap(), 3);
+            for key in keys {
+                assert!(tables.delete(&host, &mut budget, copy, key).unwrap());
+            }
+            assert_eq!(tables.size(id).unwrap(), 3);
+            return;
+        }
+        assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+        assert!(matches!(
+            tables.size(attempted.unwrap()),
+            Err(Fault::InvalidState)
+        ));
+    }
+    panic!("copy did not complete");
+}
+
+/// Cancellation while acquiring the final mutable host view must be
+/// observed before publishing an entry, replacement, deletion or clear.
+#[test]
+fn published_mutations_recheck_cancellation() {
+    let mut failures = Vec::new();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for action in [
+            "create",
+            "new",
+            "update",
+            "reserved_new",
+            "reserved_update",
+            "delete",
+            "clear",
+        ] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut tables = Collections::new();
+            ready(tables.reserve(&host, &mut budget, 3)).unwrap();
+            let mut id = None;
+            tables
+                .create(&host, &mut budget, Kind::Map, |table, _| {
+                    id = Some(table);
+                    Ok(ObjectId::new(0))
+                })
+                .unwrap();
+            let id = id.unwrap();
+            let one = Value::Number(1.0);
+            let two = Value::Number(2.0);
+            ready(tables.set(&host, &mut budget, id, one, one)).unwrap();
+            host.0.cancel_write.store(true, Relaxed);
+            let result = match action {
+                "create" => tables
+                    .create(&host, &mut budget, Kind::Map, |_, _| {
+                        panic!("owner created after cancellation")
+                    })
+                    .map(|_| ()),
+                "new" => ready(tables.set(&host, &mut budget, id, two, two)),
+                "update" => ready(tables.set(&host, &mut budget, id, one, two)),
+                "reserved_new" => tables.set_reserved(&host, &mut budget, id, two, two),
+                "reserved_update" => tables.set_reserved(&host, &mut budget, id, one, two),
+                "delete" => tables.delete(&host, &mut budget, id, one).map(|_| ()),
+                "clear" => tables.clear(&host, &mut budget, id),
+                _ => unreachable!(),
+            };
+            assert!(host.0.cancelled.swap(false, Relaxed));
+            let mut inspect = Budget::new(&policy);
+            let size = tables.size(id).unwrap();
+            let value = tables.get(&host, &mut inspect, id, one).unwrap();
+            if !matches!(result, Err(Fault::Cancelled)) || size != 1 || value != Some(one) {
+                failures.push((action, result, size, value));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Refusal of the first entry keeps its header unpublished and leaves
+/// the same slot available for the next complete Map.
+#[test]
+fn atomic_first_map_entry() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut tables = Collections::new();
+        ready(tables.reserve(&host, &mut budget, 1)).unwrap();
+        let mut attempted = None;
+        let owner = ObjectId::new(123);
+        let key = Value::Null;
+        let value = Value::Number(42.0);
+        let result = tables.map_entry(&host, &mut budget, key, value, |id, _| {
+            attempted = Some(id);
+            Ok(owner)
+        });
+        assert!(matches!(result, Err(Fault::Capacity)));
+        let id = attempted.unwrap();
+        assert!(matches!(tables.owner(id), Err(Fault::InvalidState)));
+        ready(tables.reserve(&host, &mut budget, 2)).unwrap();
+        let actual = tables
+            .map_entry(&host, &mut budget, key, value, |_, _| Ok(owner))
+            .unwrap();
+        assert_eq!(actual, id);
+        assert_eq!(
+            tables.get(&host, &mut budget, id, key).unwrap(),
+            Some(value)
+        );
+        assert_eq!(tables.owner(id).unwrap(), owner);
+    }
+}
+
+/// Later host views must match the admitted extent even when every
+/// live slot still fits. Refusing a changed view preserves data and charges.
+#[test]
+fn admitted_extent() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let (mut tables, id) = host.map(&mut budget, 3);
+        let key = Value::Null;
+        for len in [2, 4] {
+            *host.0.read_len.lock().unwrap() = Some(len);
+            assert!(matches!(tables.size(id), Err(Fault::Capacity)));
+            let mut fields = Fields::default();
+            let mut out = Encoder::new(&host, &mut fields, &budget, 1).unwrap();
+            assert!(matches!(
+                tables.write_snapshot(&mut out),
+                Err(SnapshotError::Fault(Fault::Capacity))
+            ));
+            assert!(matches!(
+                ready(tables.reserve(&host, &mut budget, 3)),
+                Err(Fault::Capacity)
+            ));
+            *host.0.read_len.lock().unwrap() = None;
+            *host.0.write_len.lock().unwrap() = Some(len);
+            assert!(matches!(
+                tables.set_reserved(&host, &mut budget, id, key, Value::Undefined),
+                Err(Fault::Capacity)
+            ));
+            *host.0.write_len.lock().unwrap() = None;
+            assert_eq!(tables.get(&host, &mut budget, id, key).unwrap(), Some(key));
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                3 * size_of::<CollectionSlot>()
+            );
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        for len in [5, 7] {
+            *host.0.write_len.lock().unwrap() = Some(len);
+            assert!(matches!(
+                ready(tables.reserve(&host, &mut budget, 3)),
+                Err(Fault::Capacity)
+            ));
+            *host.0.write_len.lock().unwrap() = None;
+            assert_eq!(tables.size(id).unwrap(), 1);
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                3 * size_of::<CollectionSlot>()
+            );
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+        ready(tables.reserve(&host, &mut budget, 3)).unwrap();
+        assert_eq!(tables.size(id).unwrap(), 1);
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            6 * size_of::<CollectionSlot>()
+        );
+    }
+}
+
+/// A host view change during restore is a capacity fault. All reservations
+/// must be returned and the unchanged image must remain usable.
+#[test]
+fn restore_extent() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let (tables, id) = host.map(&mut budget, 3);
+        let (checkpoint, mut fields) = save(
+            &host,
+            &budget,
+            &tables,
+            CollectionIterator::new(id, Mode::Values),
+        );
+        for view in [&host.0.read_len, &host.0.write_len] {
+            for len in [2, 4] {
+                *view.lock().unwrap() = Some(len);
+                let mut source = fields.clone();
+                let (mut input, mut resumed) =
+                    Decoder::new(&host, &mut source, &checkpoint, &policy, 1).unwrap();
+                assert!(matches!(
+                    ready(Collections::read_snapshot(&host, &mut resumed, &mut input)),
+                    Err(SnapshotError::Fault(Fault::Capacity))
+                ));
+                assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+                assert_eq!(resumed.used(Resource::HostOperations), 0);
+                *view.lock().unwrap() = None;
+            }
+        }
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
+        let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
+        assert_eq!(
+            copy.snapshot_iterator_owner::<io::Error>(cursor).unwrap(),
+            ObjectId::new(0)
+        );
+        input.finish().unwrap();
+        assert_eq!(copy.size(id).unwrap(), 1);
+        assert_eq!(
+            resumed.used(Resource::MemoryBytes),
+            budget.used(Resource::MemoryBytes)
+        );
+    }
+}
+
+/// Cancellation during retirement leaves only the replacement charged.
+/// No further guest mutation may publish after the old buffer drops.
+#[test]
+fn cancelled_retirement() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let (mut tables, id) = host.map(&mut budget, 2);
+        host.0.cancel_drop.store(true, Relaxed);
+        assert!(matches!(
+            ready(tables.reserve(&host, &mut budget, 1)),
+            Err(Fault::Cancelled)
+        ));
+        assert!(host.0.cancelled.swap(false, Relaxed));
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            4 * size_of::<CollectionSlot>()
+        );
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+        assert!(matches!(
+            tables.set_reserved(&host, &mut budget, id, Value::Undefined, Value::Null),
+            Err(Fault::Cancelled)
+        ));
+        assert_eq!(tables.size(id).unwrap(), 1);
+    }
+}
+
+/// A weak table rejects strong operations and ineligible primitives even
+/// with spare capacity. Eligible objects and symbols remain usable.
+#[test]
+fn weak_tables_reject_strong_operations() {
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for kind in [Kind::WeakMap, Kind::WeakSet] {
+            let mut budget = Budget::new(&policy);
+            let mut tables = Collections::default();
+            let weak = create(&mut tables, &host, &mut budget, kind, 1);
+            let key = Value::Object(ObjectId::new(2));
+            ready(tables.set(&host, &mut budget, weak, key, Value::Null)).unwrap();
+            ready(tables.reserve(&host, &mut budget, 2)).unwrap();
+            let memory = budget.used(Resource::MemoryBytes);
+
+            let start = CollectionIterator::new(weak, Mode::Entries);
+            let mut cursor = start;
+            assert!(matches!(
+                tables.next(&host, &mut budget, &mut cursor),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(cursor, start);
+            assert!(matches!(
+                tables.clear(&host, &mut budget, weak),
+                Err(Fault::InvalidState)
+            ));
+            assert!(matches!(
+                tables.set_reserved(&host, &mut budget, weak, key, Value::Undefined),
+                Err(Fault::InvalidState)
+            ));
+            let mut called = false;
+            let copied = tables.copy_set(&host, &mut budget, weak, |_, _| {
+                called = true;
+                Ok(ObjectId::new(3))
+            });
+            assert!(matches!(copied, Err(Fault::InvalidState)));
+            assert!(!called);
+            for invalid in [
+                Value::Undefined,
+                Value::Null,
+                Value::Boolean(false),
+                Value::Number(0.0),
+                Value::BigInt(BigIntId::new(0)),
+                Value::String(StringId::new(0)),
+            ] {
+                assert!(matches!(
+                    ready(tables.set(&host, &mut budget, weak, invalid, key)),
+                    Err(Fault::InvalidState)
+                ));
+                assert_eq!(tables.get(&host, &mut budget, weak, invalid).unwrap(), None);
+            }
+
+            assert_eq!(tables.kind(weak).unwrap(), kind);
+            assert_eq!(tables.owner(weak).unwrap(), ObjectId::new(1));
+            assert_eq!(tables.size(weak).unwrap(), 1);
+            let expected = if kind == Kind::WeakSet {
+                key
+            } else {
+                Value::Null
+            };
+            assert_eq!(
+                tables.get(&host, &mut budget, weak, key).unwrap(),
+                Some(expected)
+            );
+            let symbol = Value::Symbol(SymbolId::new(2));
+            ready(tables.set(&host, &mut budget, weak, symbol, key)).unwrap();
+            assert_eq!(tables.size(weak).unwrap(), 2);
+            assert!(tables.delete(&host, &mut budget, weak, key).unwrap());
+            let expected = if kind == Kind::WeakSet { symbol } else { key };
+            assert_eq!(
+                tables.get(&host, &mut budget, weak, symbol).unwrap(),
+                Some(expected)
+            );
+            assert_eq!(budget.used(Resource::MemoryBytes), memory);
+            assert_eq!(budget.used(Resource::HostOperations), 0);
+        }
+    }
+}

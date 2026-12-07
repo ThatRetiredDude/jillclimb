@@ -9,8 +9,8 @@ host_library(
         "//tests/suites:__subpackages__",
     ],
     deps = [
-        "//conformance/embedder/fixtures",
-        "//conformance/host",
         "//jillclimb",
+        "//tests/conformance/embedder/fixtures",
+        "//tests/conformance/host",
     ],
 )

@@ -8,8 +8,8 @@ use std::error::Error;
 use std::str::ParseBoolError;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jillclimb::bytecode::BytecodeError;
-use jillclimb::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
+use jillclimb_interpreter::bytecode::BytecodeError;
+use jillclimb_interpreter::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
 
 #[derive(Default)]
 struct CancelOnSecondPoll(AtomicUsize);

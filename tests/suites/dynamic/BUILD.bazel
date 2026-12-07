@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "dynamic_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/compiler/lower",
+        "//jillclimb/compiler/parser",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/dynamic",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/conformance/host",
+        "//tests/suites/heap_test_host",
+    ],
+)

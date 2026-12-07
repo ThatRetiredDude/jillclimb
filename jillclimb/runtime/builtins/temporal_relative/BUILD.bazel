@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "temporal_relative",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/temporal_relative:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/calendar_math",
+        "//jillclimb/runtime/builtins/duration",
+        "//jillclimb/runtime/builtins/temporal",
+        "//jillclimb/runtime/builtins/temporal_math",
+        "//jillclimb/runtime/builtins/temporal_span",
+    ],
+)

@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "typed_array",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+    ],
+)

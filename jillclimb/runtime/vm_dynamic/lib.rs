@@ -1,0 +1,472 @@
+//! Prepare dynamic code and return control to the guest dispatch loop.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use jillclimb_bytecode::{FunctionId, FunctionKind, Register};
+use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use jillclimb_cursor::Cursor;
+use jillclimb_dynamic::{Compiled, Entry, EvalScope, Source};
+use jillclimb_environment::{EnvironmentHost, EnvironmentId, Environments};
+use jillclimb_frames::View;
+use jillclimb_functions::Closure;
+use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_intrinsic::Intrinsic;
+use jillclimb_lexical::Bindings;
+use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_programs::{CodeId, Pending, PendingId, ProgramHost, Programs};
+use jillclimb_to_object::{Prototype, prototype, prototype_value};
+use jillclimb_value::{ObjectId, StringId, Value};
+
+pub use jillclimb_dynamic::{Constructor, DynamicHost, check};
+
+/// An already evaluated argument and the caller context allowed to enter
+/// the script. Indirect eval never inherits lexical or strict mode state.
+pub struct Eval {
+    argument: Argument,
+    destination: Option<Register>,
+    caller: Option<Caller>,
+}
+
+impl Eval {
+    pub const fn direct(
+        argument: Value,
+        destination: Option<Register>,
+        caller: &Cursor,
+        strict: bool,
+    ) -> Self {
+        Self {
+            argument: Argument::Eval(argument),
+            destination,
+            caller: Some(Caller {
+                lexical: caller.current,
+                variables: caller.variable_scope,
+                strict,
+            }),
+        }
+    }
+
+    pub const fn indirect(argument: Value, destination: Option<Register>) -> Self {
+        Self {
+            argument: Argument::Eval(argument),
+            destination,
+            caller: None,
+        }
+    }
+
+    /// Only an explicit host response requests a global Script. Its
+    /// declarations belong to the realm and follow Script semantics.
+    pub const fn script(source: StringId, destination: Option<Register>) -> Self {
+        Self {
+            argument: Argument::Script(source),
+            ..Self::indirect(Value::Undefined, destination)
+        }
+    }
+
+    /// ECMA-262 §19.2.1.1. Lexicals always get a fresh environment.
+    /// Strict eval also creates its variables there.
+    pub async fn begin<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        env: &mut Environments<H>,
+        programs: &mut Programs<H>,
+    ) -> Result<Outcome, Fault<H::Error>>
+    where
+        H: DynamicHost + HeapHost + EnvironmentHost + ProgramHost,
+    {
+        budget.check(host)?;
+        let caller = if let Some(caller) = self.caller {
+            caller
+        } else {
+            let global = env.environment(heap.global_scope(heap.realm())?)?;
+            Caller {
+                lexical: global,
+                variables: global,
+                strict: false,
+            }
+        };
+        let source = match self.argument {
+            Argument::Script(id) => {
+                check(host, budget)?;
+                Source::Script(heap.string(id)?)
+            }
+            Argument::Eval(Value::String(id)) => {
+                check(host, budget)?;
+                Source::Eval {
+                    units: heap.string(id)?,
+                    strict: caller.strict,
+                    scope: caller.scope(host, budget, heap, env, programs)?,
+                }
+            }
+            Argument::Eval(value) => return Ok(Outcome::Value(self.destination, value)),
+        };
+        let private =
+            |budget: &mut Budget, name: &str| caller.private(host, budget, heap, env, name);
+        let Compiled {
+            code,
+            mut memory,
+            entry,
+        } = match pin!(source.compile_in(host, budget, private)).await? {
+            Ok(compiled) => compiled,
+            Err(error) => return Ok(Outcome::Error(error)),
+        };
+        let registers = usize::try_from(code.layout().registers).map_err(|_| Fault::Overflow)?;
+        if entry == Entry::Script && matches!(self.argument, Argument::Script(_)) {
+            let id = pin!(programs.adopt(host, code, memory)).await?;
+            check(host, budget)?;
+            let cursor = Cursor {
+                code: Some(id),
+                base: caller.lexical,
+                current: caller.lexical,
+                variable_scope: caller.variables,
+                destination: self.destination,
+                ..Cursor::script()
+            };
+            return Ok(Outcome::Enter(cursor, registers));
+        }
+        if entry != Entry::Eval || !matches!(self.argument, Argument::Eval(_)) {
+            return Err(Fault::InvalidState);
+        }
+        pin!(env.reserve(host, &mut memory, 1)).await?;
+        let base = env.nest_checked(host, &mut memory, caller.lexical)?;
+        let variables = if code.options().strict {
+            base
+        } else {
+            caller.variables
+        };
+        let mut bindings = Bindings {
+            host,
+            budget: &mut memory,
+            heap,
+            env,
+            scope: base,
+        };
+        let instantiated = pin!(bindings.instantiate_eval(&code, variables)).await?;
+        let pc = match instantiated {
+            Ok(pc) => pc,
+            Err(error) => {
+                // Instantiation rolled back its declarations. No guest
+                // instruction ran and no closure could capture this scope.
+                env.discard_empty_lexical(host, &mut memory, base)?;
+                drop(code);
+                check(host, &mut memory)?;
+                return Ok(Outcome::Error(error));
+            }
+        };
+        let id = pin!(programs.adopt(host, code, memory)).await?;
+        check(host, budget)?;
+        let cursor = Cursor {
+            pc,
+            base,
+            current: base,
+            variable_scope: variables,
+            code: Some(id),
+            destination: self.destination,
+            ..Cursor::script()
+        };
+        Ok(Outcome::Enter(cursor, registers))
+    }
+}
+
+struct Caller {
+    lexical: EnvironmentId,
+    variables: EnvironmentId,
+    strict: bool,
+}
+
+impl Caller {
+    /// `EvalDeclarationInstantiation` checks free names against captured
+    /// classes before executing any guest instruction. Indirect eval has
+    /// a global scope and cannot inherit a private name.
+    fn private<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        env: &Environments<H>,
+        spelling: &str,
+    ) -> Result<bool, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentHost,
+    {
+        if env.is_global(self.lexical)? {
+            return Ok(false);
+        }
+        let key = env.resolve_private_by(host, budget, self.lexical, |budget, id| {
+            budget.charge(host, Resource::ParseWork, spelling.len())?;
+            let mut chars = char::decode_utf16(heap.string(id)?.iter().copied());
+            for expected in jillclimb_lexer::identifier_chars(spelling) {
+                budget.check(host)?;
+                if chars.next() != Some(Ok(expected)) {
+                    return Ok(false);
+                }
+            }
+            Ok(chars.next().is_none())
+        })?;
+        Ok(key.is_some())
+    }
+
+    /// Arrow functions and nested eval inherit the nearest this binding.
+    /// A module binds this to undefined without an enclosing function.
+    fn scope<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        env: &Environments<H>,
+        programs: &Programs<H>,
+    ) -> Result<EvalScope, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentHost + ProgramHost,
+    {
+        let binding = env.this(host, budget, self.lexical)?;
+        let Some(callee) = binding.and_then(|binding| binding.callee) else {
+            return Ok(EvalScope::Global);
+        };
+        let ObjectKind::Function {
+            program, function, ..
+        } = heap.kind(callee)?
+        else {
+            return Err(Fault::InvalidState);
+        };
+        let meta = programs.function(CodeId(program), FunctionId(function))?;
+        if meta.kind == FunctionKind::DerivedClass {
+            Ok(EvalScope::DerivedConstructor)
+        } else if meta.kind == FunctionKind::Initializer {
+            Ok(EvalScope::Initializer)
+        } else if meta.kind.is_method() || meta.kind == FunctionKind::Class {
+            Ok(EvalScope::Method)
+        } else {
+            Ok(EvalScope::Function)
+        }
+    }
+}
+
+enum Argument {
+    Eval(Value),
+    Script(StringId),
+}
+
+pub enum Outcome {
+    Value(Option<Register>, Value),
+    Error(ErrorKind),
+    Enter(Cursor, usize),
+}
+
+/// `CreateDynamicFunction` converts parameters from left to right, then
+/// the body. The completed primitives live in the native frame's registers
+/// while getters and conversion methods run on the guest stack.
+pub enum FunctionCall {
+    Start(Constructor, ObjectId),
+    Resume(Resume, Result<Value, Value>),
+}
+
+impl FunctionCall {
+    pub async fn advance<H, C>(
+        self,
+        host: &H,
+        frame: View<'_, C>,
+        heap: &mut Heap<H>,
+        programs: &mut Programs<H>,
+        staged: &mut Pending<H>,
+        scope: EnvironmentId,
+    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    where
+        H: DynamicHost + HeapHost + ProgramHost,
+    {
+        let View {
+            budget,
+            arguments: args,
+            registers: primitives,
+            ..
+        } = frame;
+        if args.len() != primitives.len() {
+            return Err(Fault::InvalidState);
+        }
+        let (kind, target, mut index, mut pending) = match self {
+            Self::Start(kind, target) => (kind, target, 0, None),
+            Self::Resume(Resume(Stage::Prototype(next)), result) => {
+                let request = Request::Prototype(next, result);
+                return pin!(construct(
+                    host, budget, heap, programs, staged, request, scope
+                ))
+                .await;
+            }
+            Self::Resume(
+                Resume(Stage::Argument {
+                    kind,
+                    target,
+                    index,
+                    step,
+                }),
+                result,
+            ) => {
+                if index >= args.len() {
+                    return Err(Fault::InvalidState);
+                }
+                (kind, target, index, Some((step, result)))
+            }
+        };
+        while let Some(&value) = args.get(index) {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let step = if let Some((next, result)) = pending.take() {
+                pin!(jillclimb_text_primitive::resume(
+                    host, budget, heap, next, result
+                ))
+                .await?
+            } else {
+                pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await?
+            };
+            let CallStep::Complete(BuiltinStep::Return(value)) = step else {
+                return Ok(step.map_resume(|step| {
+                    Resume(Stage::Argument {
+                        kind,
+                        target,
+                        index,
+                        step,
+                    })
+                }));
+            };
+            // Symbols fail before any later argument can have effects.
+            if matches!(value, Value::Symbol(_)) {
+                return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
+            }
+            *primitives.get_mut(index).ok_or(Fault::InvalidState)? = value;
+            index = index.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        // HostEnsureCanCompileStrings follows all observable conversions.
+        // Only then may the compiler request source or bytecode storage.
+        let request = Request::Compile(kind, target, primitives);
+        pin!(construct(
+            host, budget, heap, programs, staged, request, scope
+        ))
+        .await
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume(Stage);
+
+#[derive(Clone, Copy, Debug)]
+enum Stage {
+    Argument {
+        kind: Constructor,
+        target: ObjectId,
+        index: usize,
+        step: jillclimb_text_primitive::Resume,
+    },
+    Prototype(AfterPrototype),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AfterPrototype {
+    image: PendingId,
+    function: FunctionId,
+    default: Intrinsic,
+}
+
+enum Request<'a> {
+    Compile(Constructor, ObjectId, &'a [Value]),
+    Prototype(AfterPrototype, Result<Value, Value>),
+}
+
+/// ECMA-262 §20.2.1.1.1. Create a closure in the global environment
+/// without executing the enclosing declaration or binding its name.
+async fn construct<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    programs: &mut Programs<H>,
+    staged: &mut Pending<H>,
+    request: Request<'_>,
+    scope: EnvironmentId,
+) -> Result<CallStep<Resume>, Fault<H::Error>>
+where
+    H: DynamicHost + HeapHost + ProgramHost,
+{
+    let (code, mut memory, function, parent) = match request {
+        Request::Compile(kind, target, args) => {
+            let default = match kind {
+                Constructor::Normal => Intrinsic::FunctionPrototype,
+                Constructor::Generator => Intrinsic::GeneratorFunctionPrototype,
+                Constructor::Async => Intrinsic::AsyncFunctionPrototype,
+                Constructor::AsyncGenerator => Intrinsic::AsyncGeneratorFunctionPrototype,
+            };
+            let source = Source::Function {
+                kind,
+                strings: heap.strings()?,
+                args,
+            };
+            let Compiled {
+                code,
+                mut memory,
+                entry,
+            } = match pin!(source.compile(host, budget)).await? {
+                Ok(compiled) => compiled,
+                Err(error) => return Ok(CallStep::Complete(BuiltinStep::Error(error))),
+            };
+            let Entry::Function(function) = entry else {
+                return Err(Fault::InvalidState);
+            };
+            match prototype(host, &mut memory, heap, target, default)? {
+                Prototype::Ready(parent) => (code, memory, function, parent),
+                Prototype::Getter(callee) => {
+                    let image = pin!(staged.push(host, code, memory)).await?;
+                    check(host, budget)?;
+                    return Ok(CallStep::Call {
+                        callee,
+                        receiver: Value::Object(target),
+                        args: Arguments::None,
+                        resume: Resume(Stage::Prototype(AfterPrototype {
+                            image,
+                            function,
+                            default,
+                        })),
+                    });
+                }
+            }
+        }
+        Request::Prototype(next, result) => {
+            let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
+            let code = staged.pop(host, &mut memory, next.image)?;
+            let value = match result {
+                Ok(value) => value,
+                Err(thrown) => {
+                    drop(code);
+                    check(host, &mut memory)?;
+                    return Ok(CallStep::Complete(BuiltinStep::Throw(thrown)));
+                }
+            };
+            check(host, &mut memory)?;
+            let parent = prototype_value(heap, value, next.default)?;
+            (code, memory, next.function, parent)
+        }
+    };
+    let meta = code.function(function).ok_or(Fault::InvalidState)?;
+    let (slots, units) = Closure::capacity(meta)?;
+    let slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
+    let units = units
+        .checked_add("anonymous".len())
+        .ok_or(Fault::Overflow)?;
+    pin!(heap.reserve(host, &mut memory, slots, units)).await?;
+    let code = pin!(programs.adopt(host, code, memory)).await?;
+    let closure = Closure {
+        code,
+        function,
+        environment: scope,
+    };
+    let mut batch = heap.batch();
+    let name = batch.intern_str(host, budget, "anonymous")?;
+    let object = closure.create_reserved(host, budget, &mut batch, meta, Some(name))?;
+    if !batch.set_prototype(host, budget, object, Some(parent))? {
+        return Err(Fault::InvalidState);
+    }
+    check(host, budget)?;
+    batch.commit();
+    Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
+        object,
+    ))))
+}

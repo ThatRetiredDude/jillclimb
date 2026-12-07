@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "bigint_builtin",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/bigint_builtin:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/builtins/bigint",
+        "//jillclimb/runtime/builtins/bigint_convert",
+        "//jillclimb/runtime/builtins/bigint_format",
+        "//jillclimb/runtime/builtins/bigint_ops",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/primitive",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -6,6 +6,6 @@ host_test(
     src = "test.rs",
     deps = [
         "//jillclimb",
-        "//jillclimb/shared_lane",
+        "//jillclimb/runtime/shared_lane",
     ],
 )

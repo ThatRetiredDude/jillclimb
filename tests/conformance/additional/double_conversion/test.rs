@@ -6,8 +6,8 @@
 
 use std::fs;
 
-use observations::{Outcome, Result, Sha256};
-use subject::{CompileOptions, Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_subject::{CompileOptions, Grants, Observed, Subject};
 
 const ROWS: usize = 100_000;
 
@@ -93,9 +93,9 @@ impl Table {
             return Err("extra field".into());
         }
         let expected = match self {
-            Self::Shortest => decimal_spelling::shortest(false, digits, point)?,
-            Self::Fixed => decimal_spelling::fixed(digits, point, count)?,
-            Self::Precision => decimal_spelling::precision(digits, point, count)?,
+            Self::Shortest => jillclimb_decimal_spelling::shortest(false, digits, point)?,
+            Self::Fixed => jillclimb_decimal_spelling::fixed(digits, point, count)?,
+            Self::Precision => jillclimb_decimal_spelling::precision(digits, point, count)?,
         };
         Ok(Case {
             table: self,
@@ -121,7 +121,7 @@ impl Case {
         }
     }
 
-    fn observe(&self, actual: std::result::Result<Observed, subject::Error>) -> Outcome {
+    fn observe(&self, actual: std::result::Result<Observed, jillclimb_subject::Error>) -> Outcome {
         let expected = Observed::String(self.expected.encode_utf16().collect());
         self.annotate(Outcome::compare(actual, &expected))
     }
@@ -137,7 +137,7 @@ impl Case {
 /// reach the callee. Retire the realm after an error and try the next row.
 #[test]
 fn binary64_formatting() -> Result<()> {
-    let root = observations::upstream()?.join("test/cctest");
+    let root = jillclimb_observations::upstream()?.join("test/cctest");
     let mut cases = Vec::with_capacity(3 * ROWS);
     for table in [Table::Shortest, Table::Fixed, Table::Precision] {
         table.read(&fs::read_to_string(root.join(table.file()))?, &mut cases)?;
@@ -151,7 +151,7 @@ fn binary64_formatting() -> Result<()> {
     let shortest = compile("x => x.toString()");
     let fixed = compile("(x, n) => x.toFixed(n)");
     let precision = compile("(x, n) => x.toPrecision(n)");
-    observations::run_batches(cases, 100, |batch| {
+    jillclimb_observations::run_batches(cases, 100, |batch| {
         let mut outcomes = Vec::with_capacity(batch.len());
         while let Some(first) = batch.get(outcomes.len()) {
             let code = match first.table {
@@ -168,7 +168,9 @@ fn binary64_formatting() -> Result<()> {
             };
             let run = subject.run(Grants::default(), |session| {
                 let Observed::Object(callee) = session.execute(code)? else {
-                    return Err(subject::Error::Setup("expected a function".into()));
+                    return Err(jillclimb_subject::Error::Setup(
+                        "expected a function".into(),
+                    ));
                 };
                 let mut replies = Vec::with_capacity(batch.len() - outcomes.len());
                 for row in &batch[outcomes.len()..] {

@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "regexp_substitute_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_substitute",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)

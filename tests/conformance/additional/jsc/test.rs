@@ -5,8 +5,8 @@
 
 use std::fs;
 
-use observations::{Outcome, Result, Sha256, run, text, upstream};
-use subject::{Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256, run, text, upstream};
+use jillclimb_subject::{Grants, Observed, Subject};
 
 // Fixed across scripts and controls. Some upstream loops run a million iterations.
 const FUEL: usize = 50_000_000;

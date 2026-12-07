@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "suspension",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/suspension:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/heap_storage",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+    ],
+)

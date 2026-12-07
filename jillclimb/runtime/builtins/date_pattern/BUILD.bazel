@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "date_pattern",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/date_pattern:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/date",
+        "//jillclimb/runtime/builtins/date_calendar",
+        "//jillclimb/runtime/builtins/date_layout",
+        "//jillclimb/runtime/builtins/date_style",
+        "//jillclimb/runtime/builtins/zone_label",
+        "//jillclimb/runtime/utf16",
+    ],
+)

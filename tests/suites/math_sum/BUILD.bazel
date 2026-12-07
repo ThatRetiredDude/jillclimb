@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "math_sum_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/math_sum",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/value",
+    ],
+)
+
+host_test(
+    name = "iteration_test",
+    src = "iteration_test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/array_iterator",
+        "//jillclimb/runtime/builtins/array_like",
+        "//jillclimb/runtime/builtins/math_sum",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)

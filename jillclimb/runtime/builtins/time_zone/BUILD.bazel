@@ -1,0 +1,46 @@
+load("//build:rust.bzl", "interpreter_library")
+
+exports_files(["LICENSE"])
+
+filegroup(
+    name = "zones",
+    srcs = [
+        "@iana_africa//file",
+        "@iana_antarctica//file",
+        "@iana_asia//file",
+        "@iana_australasia//file",
+        "@iana_backward//file",
+        "@iana_etcetera//file",
+        "@iana_europe//file",
+        "@iana_factory//file",
+        "@iana_northamerica//file",
+        "@iana_southamerica//file",
+    ],
+    visibility = ["//jillclimb:__subpackages__"],
+)
+
+genrule(
+    name = "tables",
+    srcs = [
+        ":zones",
+        "@cldr//:common/bcp47/timezone.xml",
+        "@iana_backzone//file",
+        "@iana_zone_tab//file",
+    ],
+    outs = ["tables.in"],
+    cmd = "$(location //build/generators/time_zone:generate) $(location @cldr//:common/bcp47/timezone.xml) " +
+          "$(location @iana_zone_tab//file) $(location @iana_backzone//file) $(locations :zones) > $@",
+    tools = ["//build/generators/time_zone:generate"],
+)
+
+interpreter_library(
+    name = "time_zone",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//build/generators/zone_label:__pkg__",
+        "//build/generators/zone_rules:__pkg__",
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+)

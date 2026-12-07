@@ -1,0 +1,52 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "buffer_builtin_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/buffer_builtin",
+        "//jillclimb/runtime/builtins/typed_array",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+host_test(
+    name = "script_test",
+    size = "small",
+    src = "script.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "addressability_test",
+    size = "small",
+    src = "addressability.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "immutable_test",
+    size = "small",
+    src = "immutable.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

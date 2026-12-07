@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use observations::{Outcome, Result, Sha256};
-use subject::{Error, Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_subject::{Error, Grants, Observed, Subject};
 
 const SHELL: &str = "var WScript = { Echo: print, Arguments: [] }, console = { log: print };";
 
@@ -74,7 +74,7 @@ impl Script {
         };
         outcome.with_detail(&format!(
             "{phase}, raw stdout {}",
-            observations::text(&run.output)
+            jillclimb_observations::text(&run.output)
         ))
     }
 }
@@ -192,7 +192,7 @@ fn catalog(input: &str) -> Result<Vec<(&str, &str)>> {
 /// All selected scripts retain their original goal, loop counts and expected output.
 #[test]
 fn profile() -> Result<()> {
-    let root = observations::upstream()?;
+    let root = jillclimb_observations::upstream()?;
     let array = root.join("test/Array");
     let xml = fs::read_to_string(array.join("rlexe.xml"))?;
     let framework = fs::read_to_string(root.join("test/UnitTestFramework/UnitTestFramework.js"))?;
@@ -213,7 +213,7 @@ fn profile() -> Result<()> {
         cases.push((format!("test/Array/{name}"), script));
     }
     let subject = Subject::new()?;
-    observations::run(cases, |case| case.run(&subject, &framework))
+    jillclimb_observations::run(cases, |case| case.run(&subject, &framework))
 }
 
 /// Echo preserves blank lines, ordered string-hint conversion and partial output.
@@ -265,7 +265,7 @@ fn incomplete_or_different_output() -> Result<()> {
 /// Unknown fields, broken pairings and paths outside the fixture tree fail closed.
 #[test]
 fn invalid_catalog() -> Result<()> {
-    let xml = fs::read_to_string(observations::upstream()?.join("test/Array/rlexe.xml"))?;
+    let xml = fs::read_to_string(jillclimb_observations::upstream()?.join("test/Array/rlexe.xml"))?;
     for replacement in [
         "<baseline>array_ctr.baseline</baseline>",
         "<baseline>../array_fastinit.baseline</baseline>",

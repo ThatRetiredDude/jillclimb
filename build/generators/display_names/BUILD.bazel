@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_binary")
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+    visibility = ["//jillclimb/runtime/builtins/display_names:__pkg__"],
+    deps = ["//build/generators/ucd/cldr_xml"],
+)

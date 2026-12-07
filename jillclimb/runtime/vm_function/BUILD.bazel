@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "vm_function",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/arguments",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/derived",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/functions",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/lexical",
+        "//jillclimb/runtime/method",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/vm_flow",
+        "//jillclimb/runtime/vm_forward",
+    ],
+)

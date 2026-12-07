@@ -13,8 +13,8 @@ use std::collections::TryReserveError;
 use std::fs;
 use std::path::Path;
 
-use jillclimb::{Budget, Ducet, Fault, Host, Policy};
-use observations::{Outcome, Sha256};
+use jillclimb_interpreter::{Budget, Ducet, Fault, Host, Policy};
+use jillclimb_observations::{Outcome, Sha256};
 
 const ROWS: usize = 212_066;
 // S3.10 makes ties possible only for equal NFD sequences. Independently
@@ -33,7 +33,7 @@ struct Profile {
 }
 
 impl Profile {
-    fn read(root: &Path, mode: Ducet) -> observations::Result<Self> {
+    fn read(root: &Path, mode: Ducet) -> jillclimb_observations::Result<Self> {
         let name = match mode {
             Ducet::NonIgnorable => "CollationTest_NON_IGNORABLE_SHORT.txt",
             Ducet::Shifted => "CollationTest_SHIFTED_SHORT.txt",
@@ -67,7 +67,7 @@ impl Profile {
         let issue = self.issue.get_or_init(|| probe(self.mode, compare));
         match compare(self.mode, left, right) {
             Ok(order) => verdict(order, issue.as_deref()),
-            Err(error) => subject::Error::from(error).into(),
+            Err(error) => jillclimb_subject::Error::from(error).into(),
         }
     }
 }
@@ -160,8 +160,9 @@ fn verdict(order: Ordering, issue: Option<&str>) -> Outcome {
 /// Both complete SHORT lists must be nondecreasing, including every surrogate row.
 /// Each ID identifies the physical line of the second string of a real pair.
 #[test]
-fn profile() -> observations::Result<()> {
-    let root = observations::upstream()?.join("unicodetools/data/uca/18.0.0/CollationTest");
+fn profile() -> jillclimb_observations::Result<()> {
+    let root =
+        jillclimb_observations::upstream()?.join("unicodetools/data/uca/18.0.0/CollationTest");
     let profiles = [
         Profile::read(&root, Ducet::NonIgnorable)?,
         Profile::read(&root, Ducet::Shifted)?,
@@ -176,7 +177,7 @@ fn profile() -> observations::Result<()> {
     let count = cases.len();
     let mut passed = 0;
     let mut signs = Sha256::new();
-    let result = observations::run(cases, |(profile, [a, b])| {
+    let result = jillclimb_observations::run(cases, |(profile, [a, b])| {
         let outcome = profile.observe(a, b);
         if let Outcome::Pass(order) = &outcome {
             signs.update(order.as_bytes());

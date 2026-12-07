@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "parse_regexp",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/parse_regexp:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/compiler/parse_core",
+        "//jillclimb/compiler/syntax",
+        "//jillclimb/runtime/builtins/regexp",
+        "//jillclimb/runtime/builtins/regexp/regexp_host",
+        "//jillclimb/runtime/policy",
+    ],
+)

@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "number_localize",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/intl_part",
+        "//jillclimb/runtime/builtins/number",
+        "//jillclimb/runtime/builtins/number_data",
+        "//jillclimb/runtime/builtins/number_round",
+        "//jillclimb/runtime/builtins/number_style",
+        "//jillclimb/runtime/builtins/number_unit",
+        "//jillclimb/runtime/builtins/numbering_system",
+        "//jillclimb/runtime/policy",
+    ],
+)

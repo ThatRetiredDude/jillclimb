@@ -9,7 +9,9 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
-use jillclimb::{Budget, Capability, CompileError, Fault, Host, Limit, Policy, Resource};
+use jillclimb_interpreter::{
+    Budget, Capability, CompileError, Fault, Host, Limit, Policy, Resource,
+};
 
 struct Services;
 

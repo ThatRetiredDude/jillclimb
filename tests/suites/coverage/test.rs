@@ -6,7 +6,7 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use coverage::{Action, Result, declare_child, register_child, sha256};
+use jillclimb_coverage::{Action, Result, declare_child, register_child, sha256};
 
 const ID: &str = "abababababababababababababababababababab";
 

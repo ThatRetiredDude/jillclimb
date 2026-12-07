@@ -1,0 +1,327 @@
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::convert::Infallible;
+
+use jillclimb_regexp::{Error, Flags, Node, Set, Slot, capacity, parse, parse_literal};
+
+const STEP: fn() -> Result<(), Infallible> = || Ok(());
+
+fn syntax(literal: &str) -> Result<(), Error<Infallible>> {
+    let mut slots = vec![Slot::default(); capacity(literal.len()).unwrap()];
+    parse_literal(literal, &mut slots, STEP)?;
+    Ok(())
+}
+
+/// Capture numbering follows opening parentheses, and a repeat resets
+/// exactly its own captures. References to a later capture are legal.
+#[test]
+fn captures_and_repeats() {
+    let mut slots = [Slot::default(); 32];
+    let p = parse_literal(r"/\3(a(b))+?(c)/u", &mut slots, STEP).unwrap();
+    assert_eq!(p.captures(), 3);
+    let Some(Node::Sequence(prefix, tail)) = p.node(p.root()) else {
+        panic!()
+    };
+    assert!(matches!(p.node(tail), Some(Node::Capture(3, _))));
+    let Some(Node::Sequence(reference, repeated)) = p.node(prefix) else {
+        panic!()
+    };
+    assert!(matches!(p.node(reference), Some(Node::Backref(3, _))));
+    assert!(matches!(
+        p.node(repeated),
+        Some(Node::Repeat {
+            min: 1,
+            max: None,
+            lazy: true,
+            first: 1,
+            end: 3,
+            ..
+        })
+    ));
+}
+
+/// Duplicate names must be separated by a disjunction, including across
+/// nested groups. Escaped names and forward references share one ID.
+#[test]
+fn names_and_disjunctions() {
+    let mut slots = [Slot::default(); 32];
+    let p = parse_literal(r"/\k<𐀀>(?:(?<\uD800\uDC00>x)|(?<𐀀>y))/", &mut slots, STEP).unwrap();
+    let name = p.name(1).unwrap();
+    assert_eq!(p.name(2), Some(name));
+    assert!(p.name(0).is_none() && p.name(3).is_none());
+    let Some(Node::Sequence(reference, _)) = p.node(p.root()) else {
+        panic!()
+    };
+    assert_eq!(
+        p.node(reference),
+        Some(Node::NamedBackref(name, Flags::default()))
+    );
+    let [cp] = p.letters(name).unwrap() else {
+        panic!()
+    };
+    assert_eq!(cp.letter(), Some(0x1_0000));
+    assert_eq!(syntax("/(?<q>)|((?<q>)|(?<q>))/"), Ok(()));
+    for invalid in [
+        r"/(?<x>)|((?<x>)|y)(?<\u0078>)/",
+        "/(?<x>(?:(?<x>)|y))/",
+        r"/\k<missing>(?<other>)/",
+        r"/(?<\u{d800}>)/",
+        "/(?<1st>)/",
+        "/(?<１２３>)/",
+    ] {
+        assert_eq!(syntax(invalid), Err(Error::Syntax), "{invalid}");
+    }
+}
+
+/// Class operators follow the v grammar and propagate `MayContainStrings`,
+/// including a zero-length alternative and an intersection with a singleton.
+#[test]
+fn string_classes() {
+    let mut slots = [Slot::default(); 64];
+    let p = parse_literal(r"/[[\q{ab|}]--\p{ASCII}]/v", &mut slots, STEP).unwrap();
+    let Some(Node::Class(set, _)) = p.node(p.root()) else {
+        panic!()
+    };
+    assert!(matches!(p.set(set), Some(Set::Difference(..))));
+    assert!(p.may_contain_strings(set));
+    assert_eq!(p.max_units(set), Some(4));
+    for valid in [
+        r"/[^\q{ab|}&&[a]]/v",
+        r"/[^a--\q{ab}]/v",
+        r"/[^\q{a|\u{1F916}}]/v",
+        r"/[[a-z]&&\p{sc=Latn}&&\P{Lu}]/vi",
+        r"/[\&\&\[\]\{\}\-\|\(\)\/]/v",
+        r"/\p{RGI_Emoji}/v",
+    ] {
+        assert_eq!(syntax(valid), Ok(()), "{valid}");
+    }
+    for invalid in [
+        r"/[a-b&&c]/v",
+        r"/[a--b&&c]/v",
+        r"/[a&&bc]/v",
+        r"/[a--b-c]/v",
+        r"/[a&&&b]/v",
+        r"/[a--]/v",
+        r"/[-]/v",
+        r"/[!!]/v",
+        r"/[\q{a|!!}]/v",
+        r"/[\q{\d}]/v",
+        r"/[^\q{ab}--\q{ab}]/v",
+        r"/[^\q{}]/v",
+        r"/\P{RGI_Emoji}/v",
+        r"/\p{Basic_Emoji}/u",
+        r"/\p{script=Latin}/u",
+        r"/\p{sc=Lu}/u",
+        r"/\p{L=/u",
+    ] {
+        assert_eq!(syntax(invalid), Err(Error::Syntax), "{invalid}");
+    }
+}
+
+/// Annex B extends only legacy patterns. Modifier groups are lexical
+/// and assertions cannot be quantified except for legacy lookaheads.
+#[test]
+fn grammar_modes() {
+    for pattern in [
+        r"[\d-a]",
+        r"\8",
+        r"\1",
+        r"\k<x>",
+        r"\u{110000}",
+        r"\c1",
+        r"\a",
+        r"(?=a)?",
+        "a{",
+        "}",
+    ] {
+        assert_eq!(syntax(&format!("/{pattern}/")), Ok(()), "{pattern}");
+        assert_eq!(
+            syntax(&format!("/{pattern}/u")),
+            Err(Error::Syntax),
+            "{pattern}"
+        );
+    }
+    for bad in [
+        "/(/",
+        "/)/",
+        "/[/",
+        "/[z-a]/",
+        "/a{5,1}/",
+        "/x**/",
+        "/{3}/",
+        "/^+/",
+        "/(?<=a)?/",
+        "/x/x/",
+        "/a\\\nb/",
+        "/a/guv",
+        "/a/gg",
+    ] {
+        assert_eq!(syntax(bad), Err(Error::Syntax), "{bad}");
+    }
+    let mut slots = [Slot::default(); 10];
+    let p = parse_literal("/(?s-i:.)a/i", &mut slots, STEP).unwrap();
+    let Some(Node::Sequence(dot, a)) = p.node(p.root()) else {
+        panic!()
+    };
+    let Some(Node::Dot(scoped)) = p.node(dot) else {
+        panic!()
+    };
+    assert!(scoped.dot_all() && !scoped.ignore_case());
+    assert_eq!(p.node(a), Some(Node::Literal(97, p.flags())));
+    assert!(!p.flags().dot_all() && p.flags().ignore_case());
+}
+
+/// A compiled constructor pattern survives the loss of its UTF-16 source,
+/// including unpaired surrogates and the empty pattern.
+#[test]
+fn constructor() {
+    let mut slots = [Slot::default(); 4];
+    let p = {
+        let source = vec![0xd800];
+        parse(&source, Flags::default(), &mut slots, STEP).unwrap()
+    };
+    assert_eq!(p.node(p.root()), Some(Node::Literal(0xd800, p.flags())));
+    let p = parse(&[], Flags::default(), &mut slots, STEP).unwrap();
+    assert_eq!(p.node(p.root()), Some(Node::Empty));
+}
+
+/// Every cancellation point stays distinguishable from syntax. Scratch may
+/// be reused after work failure or capacity refusal.
+#[test]
+fn cancellation_and_reuse() {
+    let literal = r"/(?<x>[\q{ab|c}])|(?<\u0078>x){1,3}/v";
+    let mut slots = vec![Slot::default(); capacity(literal.len()).unwrap()];
+    let mut count = 0;
+    parse_literal(literal, &mut slots, || {
+        count += 1;
+        STEP()
+    })
+    .unwrap();
+    for stop in 0..count {
+        let mut n = 0;
+        let result = parse_literal(literal, &mut slots, || {
+            if n == stop {
+                return Err(stop);
+            }
+            n += 1;
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err(), Error::Work(stop));
+    }
+    for limit in 0..slots.len() {
+        match parse_literal(literal, &mut slots[..limit], STEP) {
+            Err(Error::Capacity) => {}
+            Ok(p) => assert_eq!(p.captures(), 2),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(capacity(usize::MAX), None);
+    let p = parse_literal("/(a)(b)/", &mut slots, STEP).unwrap();
+    assert!(p.name(1).is_none() && p.name(2).is_none());
+}
+
+/// Guest nesting uses bounded arena storage even on a small native stack.
+#[test]
+fn deep_nesting() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let mut input = String::from("/");
+            for c in "([])".chars() {
+                input.extend(std::iter::repeat_n(c, 10_000));
+            }
+            input.push_str("/v");
+            syntax(&input).unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Mode-specific restrictions apply only in their grammar context. These
+/// cases reduce disagreements found by bounded seeded constructor probes.
+#[test]
+fn context_sensitive_punctuation() {
+    let mut slots = [Slot::default(); 32];
+    let flags = Flags::parse(&[u16::from(b'v')]).unwrap();
+    let raw = "/!!--".encode_utf16().collect::<Vec<_>>();
+    parse(&raw, flags, &mut slots, STEP).unwrap();
+    // The triple of atoms \D, dash, dash forms an Annex B union.
+    assert_eq!(syntax(r"/[\D--+]/"), Ok(()));
+    assert_eq!(syntax(r"/[\k]/"), Ok(()));
+    for invalid in [
+        r"/(?<x>)[\k]/",
+        r"/[\🐛]/u",
+        r"/[\ä]/v",
+        r"/[\q{\D}]/v",
+        r"/[;\b&&$]/v",
+    ] {
+        assert_eq!(syntax(invalid), Err(Error::Syntax), "{invalid}");
+    }
+}
+
+/// Packed, unaligned pool operands preserve surrogate units and Unicode
+/// pairs. Invalid flags, truncated units and malformed syntax fail early.
+#[test]
+fn bytecode_operands() {
+    let mut slots = [Slot::default(); 12];
+    let bytes = [0, 0, 216, 0, 220];
+    let p = jillclimb_regexp::parse_encoded(&bytes[1..], &[b'u', 0], &mut slots, STEP).unwrap();
+    assert_eq!(p.node(p.root()), Some(Node::Literal(0x10000, p.flags())));
+    let p = jillclimb_regexp::parse_encoded(&bytes[1..3], &[b'v', 0], &mut slots, STEP).unwrap();
+    assert_eq!(p.node(p.root()), Some(Node::Literal(0xd800, p.flags())));
+    for (source, flags) in [
+        (&bytes[..], &[][..]),
+        (&bytes[1..], b"u".as_slice()),
+        (&bytes[1..], &[b'g', 1]),
+        (&bytes[1..], &[b'u', 0, b'v', 0]),
+        (&bytes[1..], &[b'y', 0, b'y', 0]),
+        (&[b'[', 0], &[]),
+    ] {
+        assert!(matches!(
+            jillclimb_regexp::parse_encoded(source, flags, &mut slots, STEP),
+            Err(Error::Syntax)
+        ));
+    }
+    assert!(matches!(
+        jillclimb_regexp::parse_encoded(&bytes[1..], &[], &mut slots, || Err(7)),
+        Err(Error::Work(7))
+    ));
+}
+
+/// The packed literal reader uses lexical delimiter constraints. Runtime
+/// constructor patterns may instead be empty or contain raw slash or LF.
+#[test]
+fn packed_literal_delimiters() {
+    let mut slots = [Slot::default(); 16];
+    for input in [
+        "",
+        "/",
+        "a/b",
+        "\n",
+        "\\\n",
+        "\r",
+        "\\\r",
+        "\u{2028}",
+        "\\\u{2029}",
+    ] {
+        let units = input.encode_utf16().collect::<Vec<_>>();
+        let bytes = units
+            .iter()
+            .flat_map(|u| u.to_le_bytes())
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            jillclimb_regexp::parse_encoded(&bytes, &[], &mut slots, STEP),
+            Err(Error::Syntax)
+        ));
+        parse(&units, Flags::default(), &mut slots, STEP).unwrap();
+    }
+    for input in [r"\/", "[/]", r"\n", r"\u2028"] {
+        let bytes = input
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        jillclimb_regexp::parse_encoded(&bytes, &[b'u', 0], &mut slots, STEP).unwrap();
+    }
+}

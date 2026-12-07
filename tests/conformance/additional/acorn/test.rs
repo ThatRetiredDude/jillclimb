@@ -7,8 +7,8 @@
 
 use std::fs;
 
-use observations::{Outcome, Result, Sha256};
-use subject::{CompileOptions, Error, Goal, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_subject::{CompileOptions, Error, Goal, Subject};
 
 const FILE: &str = "tests-class-features-2022.js";
 
@@ -219,10 +219,10 @@ fn inventory(file: &str) -> Result<Vec<(String, Registration<'_>)>> {
 /// Every original registration in the frozen profile reaches public compilation.
 #[test]
 fn profile() -> Result<()> {
-    let file = fs::read_to_string(observations::upstream()?.join("test").join(FILE))?;
+    let file = fs::read_to_string(jillclimb_observations::upstream()?.join("test").join(FILE))?;
     let cases = inventory(&file)?;
     let subject = Subject::new()?;
-    observations::run(cases, |case| case.evaluate(&subject))
+    jillclimb_observations::run(cases, |case| case.evaluate(&subject))
 }
 
 /// The fixture decoder preserves line terminators and guest Unicode escapes
@@ -283,7 +283,7 @@ fn module_goal() -> Result<()> {
 /// inventory construction before any registration reaches the compiler.
 #[test]
 fn changed_registration() -> Result<()> {
-    let file = fs::read_to_string(observations::upstream()?.join("test").join(FILE))?;
+    let file = fs::read_to_string(jillclimb_observations::upstream()?.join("test").join(FILE))?;
     let changed = file.replacen("class C { aaa }", "class C { bbb }", 1);
     assert!(inventory(&changed).is_err());
     Ok(())

@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "calendar_fields_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/calendar_fields",
+        "//jillclimb/runtime/builtins/temporal",
+    ],
+)

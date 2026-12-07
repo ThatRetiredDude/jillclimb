@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "site_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/activation_site",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//tests/conformance/host",
+    ],
+)

@@ -1,0 +1,27 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "duration_format_builtin",
+    src = "lib.rs",
+    visibility = ["//jillclimb/runtime/builtins/temporal_builtin:__pkg__"],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/duration",
+        "//jillclimb/runtime/builtins/duration_format",
+        "//jillclimb/runtime/builtins/duration_options",
+        "//jillclimb/runtime/builtins/duration_style",
+        "//jillclimb/runtime/builtins/intl_record",
+        "//jillclimb/runtime/builtins/intl_render",
+        "//jillclimb/runtime/builtins/locale_list",
+        "//jillclimb/runtime/builtins/locale_request",
+        "//jillclimb/runtime/builtins/temporal_input",
+        "//jillclimb/runtime/builtins/temporal_object",
+        "//jillclimb/runtime/builtins/temporal_read",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/constructor_prototype",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -1,0 +1,1413 @@
+//! Promise internal slots and the realm's FIFO of Promise jobs (ECMA-262 §27.5).
+//! All guest calls, including property accessors, run on the VM stack.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::future::Future;
+use core::num::NonZeroU64;
+use core::pin::pin;
+
+use jillclimb_date::Time;
+use jillclimb_heap_storage::Storage;
+use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_promise_elements::Element;
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_value::{ObjectId, RealmId, Value};
+
+pub trait JobHost: Host {
+    type JobBuffer: AsRef<[JobSlot]> + AsMut<[JobSlot]> + Send + Sync;
+
+    fn job_buffer(
+        &self,
+        slots: usize,
+    ) -> impl Future<Output = Result<Self::JobBuffer, Self::Error>> + Send;
+}
+
+/// Reactions waiting for a promise and ready jobs share one arena. The
+/// promise owns a list of dormant reactions. Settlement appends the whole
+/// list to the FIFO after checking the job quota, without allocation.
+/// Async generators keep separate FIFOs of requests in the same storage.
+pub struct Jobs<H: JobHost> {
+    slots: Storage<H::JobBuffer>,
+    free: Option<u32>,
+    ready: List,
+}
+
+impl<H: JobHost> Jobs<H> {
+    pub const fn new() -> Self {
+        Self {
+            slots: Storage::empty(),
+            free: None,
+            ready: List::EMPTY,
+        }
+    }
+
+    pub const fn ready(&self) -> u32 {
+        self.ready.count
+    }
+
+    /// The charged extent also determines snapshot size and future growth.
+    pub const fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    pub const fn ready_jobs(&self) -> Ready {
+        Ready(Records(self.ready))
+    }
+
+    /// Ensure space for a reaction or a thenable. No promise borrow is needed
+    /// during suspension. Both buffers count against peak memory during growth.
+    pub async fn reserve(&mut self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
+        budget.check(host)?;
+        if self.free.is_some() {
+            return Ok(());
+        }
+        let old = self.capacity();
+        let bound = usize::try_from(u32::MAX).map_err(|_| Fault::Overflow)?;
+        let required = old.checked_add(1).ok_or(Fault::Overflow)?;
+        let count = budget.growth::<JobSlot, H::Error>(old, required, bound)?;
+        let old_bytes = old
+            .checked_mul(size_of::<JobSlot>())
+            .ok_or(Fault::Overflow)?;
+        budget.charge(host, Resource::Fuel, count)?;
+        let (buffer, mut memory) =
+            pin!(budget.storage(host, count, || host.job_buffer(count))).await?;
+        let mut replacement = Storage::accepted(buffer, count);
+        let slots = replacement.write()?;
+        for (out, slot) in slots.iter_mut().zip(self.slots.read()?) {
+            memory.check(host)?;
+            *out = *slot;
+        }
+        let free = initialize_free(host, &mut memory, slots, old)?;
+        memory.check(host)?;
+        memory.release(Resource::MemoryBytes, old_bytes)?;
+        self.slots = replacement;
+        self.free = free;
+        memory.keep();
+        // Dropping the old host buffer can request cancellation.
+        budget.check(host)
+    }
+
+    /// `PerformPromiseThen`. Non-callable guest handlers are represented by None.
+    pub fn then(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        promise: &mut Promise,
+        reactions: Reactions,
+        realm: RealmId,
+    ) -> Result<(), Fault<H::Error>> {
+        let job = Job::Reaction {
+            promise: promise.pair.promise,
+            reactions,
+        };
+        let (list, handled) = promise.state.reactions();
+        self.insert(host, budget, Queued { job, realm }, list)?;
+        *handled = true;
+        Ok(())
+    }
+
+    /// Stage the job realm only when the outcome is known. These fields
+    /// are private scratch while the reactions are dormant. A failed or
+    /// dropped preparation publishes no jobs. A retry replaces every field.
+    pub fn prepare_settlement(
+        &mut self,
+        promise: Promise,
+        pair: Resolver,
+        result: Settlement,
+        mut select: impl FnMut(Option<ObjectId>) -> Result<RealmId, Fault<H::Error>>,
+    ) -> Result<SettlementPlan<'_, H>, Fault<H::Error>> {
+        let mut list = promise.claimed(pair).ok_or(Fault::InvalidState)?;
+        if list.count != 0 {
+            let slots = self.slots.write()?;
+            if slots.is_empty() {
+                return Err(Fault::InvalidState);
+            }
+            while list.count != 0 {
+                let slot = slots.get_mut(index(list.first)?).ok_or(Fault::Capacity)?;
+                let Some(Payload::Job(queued)) = &mut slot.payload else {
+                    return Err(Fault::InvalidState);
+                };
+                let Job::Reaction {
+                    promise: source,
+                    reactions,
+                } = queued.job
+                else {
+                    return Err(Fault::InvalidState);
+                };
+                if source != pair.promise {
+                    return Err(Fault::InvalidState);
+                }
+                list = list.rest(slot.next).ok_or(Fault::InvalidState)?;
+                let (handler, _) = reactions.selected(result);
+                queued.realm = select(handler)?;
+            }
+        }
+        Ok(SettlementPlan {
+            jobs: self,
+            promise,
+            result,
+        })
+    }
+
+    /// Capture the callable obtained by the synchronous Get(then). Only the
+    /// job gets the next pair, so stale callbacks cannot win during adoption.
+    pub fn adopt(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        promise: &mut Promise,
+        pair: Resolver,
+        thenable: ObjectId,
+        then: Callback,
+    ) -> Result<(), Fault<H::Error>> {
+        let reactions = promise.claimed(pair).ok_or(Fault::InvalidState)?;
+        if pair.promise == thenable {
+            return Err(Fault::InvalidState);
+        }
+        let round = pair.round.checked_add(1).ok_or(Fault::Overflow)?;
+        let resolver = Resolver {
+            promise: pair.promise,
+            round,
+        };
+        self.insert(
+            host,
+            budget,
+            Queued {
+                job: Job::Thenable {
+                    resolver,
+                    thenable,
+                    then: then.function,
+                },
+                realm: then.realm,
+            },
+            None,
+        )?;
+        promise.pair = resolver;
+        promise.state = State::Pending {
+            reactions,
+            phase: Phase::Adopting,
+            handled: promise.handled(),
+        };
+        Ok(())
+    }
+
+    /// Inspect a job while preparing any required host storage.
+    pub fn peek(&self) -> Result<Option<Queued>, Fault<H::Error>> {
+        self.ready_jobs().next(self)
+    }
+
+    /// Remove one job before invoking guest code. A callback may enqueue more
+    /// jobs, which run after the remainder of the FIFO.
+    pub fn pop(&mut self, host: &H, budget: &mut Budget) -> Result<Option<Job>, Fault<H::Error>> {
+        budget.check(host)?;
+        if self.ready.count == 0 {
+            return Ok(None);
+        }
+        let (job, rest) = self.take(host, budget, self.ready, Payload::job)?;
+        self.ready = rest;
+        Ok(Some(job.job))
+    }
+
+    /// Charge a queued generator request until its capability is taken for
+    /// settlement. Only ready Promise jobs count towards `ready()`.
+    pub fn push_request(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        requests: &mut Requests,
+        request: Request,
+    ) -> Result<(), Fault<H::Error>> {
+        let mut quota = budget.reserve(host, Resource::Jobs, 1)?;
+        self.link(
+            host,
+            &mut quota,
+            Payload::Request(owner, request),
+            Some(&mut requests.0),
+        )?;
+        quota.keep();
+        Ok(())
+    }
+
+    pub fn first_request(
+        &self,
+        owner: ObjectId,
+        mut requests: Requests,
+    ) -> Result<Option<Request>, Fault<H::Error>> {
+        requests.0.next(self, |v| v.request(owner))
+    }
+
+    pub fn pop_request(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        owner: ObjectId,
+        requests: &mut Requests,
+    ) -> Result<Request, Fault<H::Error>> {
+        let (request, rest) = self.take(host, budget, requests.0, |v| v.request(owner))?;
+        requests.0 = rest;
+        Ok(request)
+    }
+
+    fn slot(&self, id: u32) -> Result<&JobSlot, Fault<H::Error>> {
+        let slots = self.slots.read()?;
+        if slots.is_empty() {
+            return Err(Fault::InvalidState);
+        }
+        slots.get(index(id)?).ok_or(Fault::Capacity)
+    }
+
+    fn take<T>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        list: List,
+        decode: impl FnOnce(Payload) -> Option<T>,
+    ) -> Result<(T, List), Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let head = list.first;
+        let slots = self.slots.write()?;
+        if slots.is_empty() {
+            return Err(Fault::InvalidState);
+        }
+        let slot = slots.get_mut(index(head)?).ok_or(Fault::Capacity)?;
+        let item = slot.payload.and_then(decode).ok_or(Fault::InvalidState)?;
+        let rest = list.rest(slot.next).ok_or(Fault::InvalidState)?;
+        budget.check(host)?;
+        budget.release(Resource::Jobs, 1)?;
+        *slot = JobSlot {
+            payload: None,
+            next: self.free,
+        };
+        self.free = Some(head);
+        Ok((item, rest))
+    }
+
+    /// Rebuild private links only from logical records. Retain both
+    /// reservations until all heap references and counts have been checked.
+    pub async fn read_snapshot<R>(
+        host: &H,
+        budget: &mut Budget,
+        input: &mut Decoder<'_, H, R>,
+        timers: usize,
+        decode: impl FnOnce(
+            &mut Decoder<'_, H, R>,
+            u32,
+            &mut Restore<'_, H>,
+        ) -> Result<(), SnapshotError<H::Error, R::Error>>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let capacity = input.size()?;
+        let ready = input.u32()?;
+        let count = index(ready)?;
+        let total = input.expected(Resource::Jobs);
+        // Timed waits already validated in the heap consume the same quota
+        // as ready jobs and generator requests, but have no arena records.
+        let queued = total.checked_sub(timers).ok_or(SnapshotError::Invalid)?;
+        let requests = queued.checked_sub(count).ok_or(SnapshotError::Invalid)?;
+        if u32::try_from(capacity).is_err() || queued > capacity {
+            return Err(SnapshotError::Invalid);
+        }
+        // Each ready record has a tag, owner and at least three flags.
+        // Each request has a completion tag, value and two callbacks.
+        let minimum = count
+            .checked_mul(8)
+            .and_then(|bytes| bytes.checked_add(requests.checked_mul(10)?))
+            .ok_or(SnapshotError::Invalid)?;
+        input.require_remaining(minimum)?;
+        input.require_memory(
+            budget,
+            capacity
+                .checked_mul(size_of::<JobSlot>())
+                .ok_or(SnapshotError::Invalid)?,
+        )?;
+        input.work(capacity)?;
+        let mut quota = budget.reserve(host, Resource::Jobs, total)?;
+        let mut memory = quota.reserve(host, Resource::MemoryBytes, 0)?;
+        let mut jobs = Self::new();
+        if capacity != 0 {
+            let buffer =
+                pin!(memory.extend_storage(host, capacity, || host.job_buffer(capacity))).await?;
+            jobs.slots = Storage::accepted(buffer, capacity);
+            jobs.free = initialize_free(host, &mut memory, jobs.slots.write()?, 0)?;
+        }
+        let mut staged = Restore {
+            host,
+            budget: &mut memory,
+            jobs: &mut jobs,
+            requests,
+        };
+        decode(input, ready, &mut staged)?;
+        if staged.requests != 0 || jobs.ready() != ready {
+            return Err(SnapshotError::Invalid);
+        }
+        memory.check(host)?;
+        memory.keep();
+        quota.keep();
+        Ok(jobs)
+    }
+
+    fn insert(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        job: Queued,
+        dormant: Option<&mut List>,
+    ) -> Result<(), Fault<H::Error>> {
+        let mut quota = budget.reserve(host, Resource::Jobs, usize::from(dormant.is_none()))?;
+        self.link(host, &mut quota, Payload::Job(job), dormant)?;
+        quota.keep();
+        Ok(())
+    }
+
+    fn link(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        payload: Payload,
+        dormant: Option<&mut List>,
+    ) -> Result<(), Fault<H::Error>> {
+        let head = self.free.ok_or(Fault::Capacity)?;
+        let slots = self.slots.write()?;
+        let pos = index(head)?;
+        let free = slots.get(pos).ok_or(Fault::Capacity)?;
+        if free.payload.is_some() {
+            return Err(Fault::InvalidState);
+        }
+        let next = free.next;
+        budget.check(host)?;
+        let list = dormant.unwrap_or(&mut self.ready);
+        if let Payload::Request(owner, _) = payload
+            && list.count != 0
+        {
+            let last = slots.get(index(list.last)?).ok_or(Fault::Capacity)?;
+            if last.payload.and_then(|v| v.request(owner)).is_none() {
+                return Err(Fault::InvalidState);
+            }
+        }
+        list.append(
+            slots,
+            List {
+                first: head,
+                last: head,
+                count: 1,
+            },
+        )?;
+        *slots.get_mut(pos).ok_or(Fault::Capacity)? = JobSlot {
+            payload: Some(payload),
+            next: None,
+        };
+        self.free = next;
+        Ok(())
+    }
+}
+
+impl<H: JobHost> Default for Jobs<H> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Holds exclusive access to the staged reactions until the heap and
+/// queue can commit together. No callback or suspension may intervene.
+pub struct SettlementPlan<'a, H: JobHost> {
+    jobs: &'a mut Jobs<H>,
+    promise: Promise,
+    result: Settlement,
+}
+
+impl<H: JobHost> SettlementPlan<'_, H> {
+    pub fn commit(mut self, host: &H, budget: &mut Budget) -> Result<Promise, Fault<H::Error>> {
+        let State::Pending { reactions, .. } = self.promise.state else {
+            return Err(Fault::InvalidState);
+        };
+        let count = usize::try_from(reactions.count).map_err(|_| Fault::Overflow)?;
+        let mut quota = budget.reserve(host, Resource::Jobs, count)?;
+        if count != 0 {
+            let slots = self.jobs.slots.write()?;
+            if slots.is_empty() {
+                return Err(Fault::InvalidState);
+            }
+            quota.check(host)?;
+            self.jobs.ready.append(slots, reactions)?;
+        }
+        self.promise.state = State::Settled {
+            result: self.result,
+            handled: self.promise.handled(),
+        };
+        quota.keep();
+        Ok(self.promise)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Promise {
+    pair: Resolver,
+    state: State,
+}
+
+impl Promise {
+    pub const fn new(id: ObjectId) -> (Self, Resolver) {
+        let pair = Resolver {
+            promise: id,
+            round: 0,
+        };
+        let state = State::Pending {
+            reactions: List::EMPTY,
+            phase: Phase::Open,
+            handled: false,
+        };
+        (Self { pair, state }, pair)
+    }
+
+    /// Record an atomic wait on a fresh intrinsic promise. Both
+    /// stores publish in order, with the buffer first and the resolver last.
+    pub const fn waiting(id: ObjectId, waiter: Waiter) -> Option<Self> {
+        let Some(state) = State::waiting(id, waiter, false) else {
+            return None;
+        };
+        let (_, pair) = Self::new(id);
+        Some(Self { pair, state })
+    }
+
+    pub const fn waiter(self) -> Option<Waiter> {
+        if let State::Waiting { waiter, .. } = self.state {
+            Some(waiter)
+        } else {
+            None
+        }
+    }
+
+    /// Enable just the resolving pair that immediately follows removal of
+    /// this atomic waiter. Even a restored alias cannot resolve it earlier.
+    pub fn wake<E>(&mut self, budget: &mut Budget, pair: Resolver) -> Result<(), Fault<E>> {
+        let State::Waiting {
+            waiter,
+            reactions,
+            handled,
+        } = self.state
+        else {
+            return Err(Fault::InvalidState);
+        };
+        if self.pair != pair {
+            return Err(Fault::InvalidState);
+        }
+        if waiter.deadline.is_some() {
+            budget.release(Resource::Jobs, 1)?;
+        }
+        self.state = State::Pending {
+            phase: Phase::Open,
+            reactions,
+            handled,
+        };
+        Ok(())
+    }
+
+    /// A fresh, settled intrinsic promise with no reactions. Only undefined
+    /// can fulfill it here, so a thenable can never bypass assimilation.
+    pub const fn completed(id: ObjectId, result: Result<(), Value>) -> Self {
+        let (mut promise, _) = Self::new(id);
+        let result = match result {
+            Ok(()) => Settlement::Fulfilled(Value::Undefined),
+            Err(reason) => Settlement::Rejected(reason),
+        };
+        promise.state = State::Settled {
+            result,
+            handled: false,
+        };
+        promise
+    }
+
+    /// Consume a resolving pair before any observable Get(then). The VM
+    /// writes the slot back and reloads it after the getter, which may have
+    /// attached additional reactions. Duplicate calls are ignored.
+    pub fn claim(&mut self, pair: Resolver) -> bool {
+        let State::Pending { phase, .. } = &mut self.state else {
+            return false;
+        };
+        if *phase != Phase::Open || self.pair != pair {
+            return false;
+        }
+        *phase = Phase::Claimed;
+        true
+    }
+
+    /// The new pair cannot be used until the thenable job issues its
+    /// resolving functions. No stale pair can reactivate a promise.
+    pub fn start_thenable(&mut self, pair: Resolver) -> bool {
+        let State::Pending { phase, .. } = &mut self.state else {
+            return false;
+        };
+        if *phase != Phase::Adopting || self.pair != pair {
+            return false;
+        }
+        *phase = Phase::Open;
+        true
+    }
+
+    pub const fn result(self) -> Option<Settlement> {
+        match self.state {
+            State::Pending { .. } | State::Waiting { .. } => None,
+            State::Settled { result, .. } => Some(result),
+        }
+    }
+
+    pub const fn dormant(self) -> Records {
+        match self.state {
+            State::Pending { reactions, .. } | State::Waiting { reactions, .. } => {
+                Records(reactions)
+            }
+            State::Settled { .. } => Records(List::EMPTY),
+        }
+    }
+
+    pub const fn handled(self) -> bool {
+        match self.state {
+            State::Pending { handled, .. }
+            | State::Waiting { handled, .. }
+            | State::Settled { handled, .. } => handled,
+        }
+    }
+
+    /// Mark an original, unused resolver pair as the exclusive output
+    /// of one suspended operation. Job restore reopens it after all
+    /// possible owners have been checked, before linking dormant jobs.
+    pub fn reserve_result(&mut self, pair: Resolver) -> bool {
+        let State::Pending {
+            phase, reactions, ..
+        } = &mut self.state
+        else {
+            return false;
+        };
+        if *phase != Phase::Open || self.pair != pair || pair.round != 0 || reactions.count != 0 {
+            return false;
+        }
+        *phase = Phase::Reserved;
+        true
+    }
+
+    /// The job stream separately encodes the reactions in registration
+    /// order. No list indices or spare slot contents enter the snapshot.
+    pub fn write_snapshot<H, W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        self.pair.write_snapshot(out)?;
+        out.flag(self.handled())?;
+        match self.state {
+            State::Pending {
+                phase: Phase::Open, ..
+            } => out.u8(0),
+            State::Pending {
+                phase: Phase::Adopting,
+                ..
+            } => out.u8(1),
+            State::Waiting { waiter, .. } => {
+                if let Some(deadline) = waiter.deadline {
+                    out.u8(6)?;
+                    out.u64(deadline.as_millis().cast_unsigned())?;
+                } else {
+                    out.u8(5)?;
+                }
+                out.u32(waiter.buffer.index())?;
+                out.size(waiter.byte_offset)?;
+                out.u32(waiter.resolve.index())
+            }
+            State::Pending {
+                phase: Phase::Claimed,
+                ..
+            } => Err(SnapshotError::Busy),
+            State::Pending {
+                phase: Phase::Unlinked | Phase::Reserved,
+                ..
+            } => Err(SnapshotError::Invalid),
+            State::Settled {
+                result: Settlement::Fulfilled(value),
+                ..
+            } => {
+                out.u8(2)?;
+                out.value(value)
+            }
+            State::Settled {
+                result: Settlement::Rejected(value),
+                ..
+            } => {
+                out.u8(3)?;
+                out.value(value)
+            }
+        }
+    }
+
+    /// Produces provisional slots. Job restore checks the owner, links
+    /// every dormant list and validates all referenced guest values.
+    pub fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        let pair = Resolver::read_snapshot(input)?;
+        let handled = input.flag()?;
+        let state = match input.u8()? {
+            0 => State::Pending {
+                reactions: List::EMPTY,
+                phase: Phase::Open,
+                handled,
+            },
+            1 if pair.round != 0 => State::Pending {
+                reactions: List::EMPTY,
+                phase: Phase::Unlinked,
+                handled,
+            },
+            2 => {
+                let value = input.value()?;
+                if value == Value::Object(pair.promise) {
+                    return Err(SnapshotError::Invalid);
+                }
+                State::Settled {
+                    result: Settlement::Fulfilled(value),
+                    handled,
+                }
+            }
+            3 => State::Settled {
+                result: Settlement::Rejected(input.value()?),
+                handled,
+            },
+            tag @ (5 | 6) if pair.round == 0 => {
+                let deadline = if tag == 6 {
+                    let millis = input.u64()?.cast_signed();
+                    Some(Deadline::from_millis(millis).ok_or(SnapshotError::Invalid)?)
+                } else {
+                    None
+                };
+                let waiter = Waiter {
+                    deadline,
+                    buffer: ObjectId::new(input.u32()?),
+                    byte_offset: input.size()?,
+                    resolve: ObjectId::new(input.u32()?),
+                };
+                State::waiting(pair.promise, waiter, handled).ok_or(SnapshotError::Invalid)?
+            }
+            _ => return Err(SnapshotError::Invalid),
+        };
+        Ok(Self { pair, state })
+    }
+
+    /// Every promised adoption must have been linked and no getter may
+    /// still be active at a checkpoint.
+    pub fn valid_idle(self, id: ObjectId, slot_count: u32) -> bool {
+        // Every completed adoption issued two heap objects in this append-only heap.
+        if self.pair.round > slot_count {
+            return false;
+        }
+        self.pair.promise == id
+            && match self.state {
+                State::Settled { .. } => true,
+                State::Pending {
+                    phase: Phase::Open | Phase::Adopting,
+                    reactions,
+                    handled,
+                }
+                | State::Waiting {
+                    reactions, handled, ..
+                } => handled == (reactions.count != 0),
+                State::Pending { .. } => false,
+            }
+    }
+
+    fn claimed(self, pair: Resolver) -> Option<List> {
+        if self.pair != pair {
+            return None;
+        }
+        match self.state {
+            State::Pending {
+                reactions,
+                phase: Phase::Claimed,
+                ..
+            } => Some(reactions),
+            State::Pending { .. } | State::Waiting { .. } | State::Settled { .. } => None,
+        }
+    }
+}
+
+/// Only an explicit wake can open an atomic wait. Keeping its data
+/// alongside the handled flag avoids enlarging every heap slot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum State {
+    Pending {
+        reactions: List,
+        phase: Phase,
+        handled: bool,
+    },
+    Waiting {
+        reactions: List,
+        waiter: Waiter,
+        handled: bool,
+    },
+    Settled {
+        result: Settlement,
+        handled: bool,
+    },
+}
+
+impl State {
+    const fn waiting(id: ObjectId, waiter: Waiter, handled: bool) -> Option<Self> {
+        if !waiter.byte_offset.is_multiple_of(4)
+            || waiter.buffer.index() >= id.index()
+            || waiter.resolve.index() <= id.index()
+        {
+            return None;
+        }
+        Some(Self::Waiting {
+            reactions: List::EMPTY,
+            waiter,
+            handled,
+        })
+    }
+
+    const fn reactions(&mut self) -> (Option<&mut List>, &mut bool) {
+        match self {
+            Self::Pending {
+                reactions, handled, ..
+            }
+            | Self::Waiting {
+                reactions, handled, ..
+            } => (Some(reactions), handled),
+            Self::Settled { handled, .. } => (None, handled),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Open,
+    Claimed,
+    Adopting,
+    /// Awaiting exactly one thenable job in a provisional snapshot.
+    Unlinked,
+    /// An exclusive async result during snapshot validation.
+    Reserved,
+}
+
+/// The key is the backing object and its absolute byte index. Different
+/// integer views can wait on and notify the same location.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Waiter {
+    pub buffer: ObjectId,
+    pub byte_offset: usize,
+    pub resolve: ObjectId,
+    pub deadline: Option<Deadline>,
+}
+
+/// UTC milliseconds when a timeout can first fire. A deadline beyond
+/// the clock's range is still a finite job that notification can cancel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct Deadline(NonZeroU64);
+
+impl Deadline {
+    pub const BEYOND_CLOCK: Self = Self(NonZeroU64::MAX);
+    const SIGN_BIT: u64 = 1 << 63;
+
+    pub fn from_millis(millis: i64) -> Option<Self> {
+        if millis != i64::MAX {
+            Time::from_millis(millis)?;
+            // A queued delay is at least one millisecond beyond a valid start.
+            Time::from_millis(millis.checked_sub(1)?)?;
+        }
+        // Bias by the least signed value to preserve chronological order.
+        // The clock excludes i64::MIN, leaving zero for indefinite waits.
+        Some(Self(NonZeroU64::new(
+            millis.cast_unsigned() ^ Self::SIGN_BIT,
+        )?))
+    }
+
+    pub const fn as_millis(self) -> i64 {
+        (self.0.get() ^ Self::SIGN_BIT).cast_signed()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Settlement {
+    Fulfilled(Value),
+    Rejected(Value),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Function {
+    Resolve(Resolver),
+    Reject(Resolver),
+    Executor {
+        id: ObjectId,
+        capture: Capture,
+    },
+    Finally {
+        ctor: ObjectId,
+        callback: ObjectId,
+        rejected: bool,
+    },
+    Thunk(Settlement),
+    Element(Element),
+    RejectElement(ObjectId),
+}
+
+impl Function {
+    pub fn write_snapshot<H, W>(
+        &self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        match *self {
+            Self::Resolve(pair) => {
+                out.u8(0)?;
+                pair.write_snapshot(out)
+            }
+            Self::Reject(pair) => {
+                out.u8(1)?;
+                pair.write_snapshot(out)
+            }
+            Self::Finally {
+                ctor,
+                callback,
+                rejected,
+            } => {
+                out.u8(3)?;
+                out.u32(ctor.index())?;
+                out.u32(callback.index())?;
+                out.flag(rejected)
+            }
+            Self::Element(element) => {
+                out.u8(6)?;
+                element.write_snapshot(out)
+            }
+            Self::RejectElement(id) => {
+                out.u8(7)?;
+                out.u32(id.index())
+            }
+            Self::Thunk(Settlement::Fulfilled(value)) => {
+                out.u8(4)?;
+                out.value(value)
+            }
+            Self::Thunk(Settlement::Rejected(value)) => {
+                out.u8(5)?;
+                out.value(value)
+            }
+            Self::Executor { id, capture } => {
+                out.u8(2)?;
+                out.u32(id.index())?;
+                match capture {
+                    Capture::Empty => out.u8(0),
+                    Capture::Invalid => out.u8(1),
+                    Capture::Ready(callbacks) => {
+                        out.u8(2)?;
+                        out.u32(callbacks.resolve.index())?;
+                        out.u32(callbacks.reject.index())
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        match input.u8()? {
+            0 => Ok(Self::Resolve(Resolver::read_snapshot(input)?)),
+            1 => Ok(Self::Reject(Resolver::read_snapshot(input)?)),
+            2 => {
+                let id = ObjectId::new(input.u32()?);
+                let capture = match input.u8()? {
+                    0 => Capture::Empty,
+                    1 => Capture::Invalid,
+                    2 => Capture::Ready(Callbacks {
+                        resolve: ObjectId::new(input.u32()?),
+                        reject: ObjectId::new(input.u32()?),
+                    }),
+                    _ => return Err(SnapshotError::Invalid),
+                };
+                Ok(Self::Executor { id, capture })
+            }
+            3 => Ok(Self::Finally {
+                ctor: ObjectId::new(input.u32()?),
+                callback: ObjectId::new(input.u32()?),
+                rejected: input.flag()?,
+            }),
+            4 => Ok(Self::Thunk(Settlement::Fulfilled(input.value()?))),
+            5 => Ok(Self::Thunk(Settlement::Rejected(input.value()?))),
+            6 => Ok(Self::Element(Element::read_snapshot(input)?)),
+            7 => Ok(Self::RejectElement(ObjectId::new(input.u32()?))),
+            _ => Err(SnapshotError::Invalid),
+        }
+    }
+}
+
+/// State of a capability executor. Two undefined arguments leave it
+/// empty. Other invalid arguments fail only after construction returns.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Capture {
+    Empty,
+    Invalid,
+    Ready(Callbacks),
+}
+
+/// Identity of the shared one-shot cell for a resolve/reject pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Resolver {
+    promise: ObjectId,
+    round: u32,
+}
+
+impl Resolver {
+    pub const fn promise(self) -> ObjectId {
+        self.promise
+    }
+
+    /// Queued thenables have not issued their callbacks. Earlier rounds
+    /// may survive in guest objects, but remain permanently consumed.
+    pub fn issued(self, promise: Promise) -> bool {
+        self.promise == promise.pair.promise
+            && (self.round < promise.pair.round
+                || (self.round == promise.pair.round
+                    && !matches!(
+                        promise.state,
+                        State::Pending {
+                            phase: Phase::Adopting | Phase::Unlinked,
+                            ..
+                        }
+                    )))
+    }
+
+    fn write_snapshot<H, W>(
+        self,
+        out: &mut Encoder<'_, H, W>,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: Host,
+        W: Writer,
+    {
+        out.u32(self.promise.index())?;
+        out.u32(self.round)
+    }
+
+    fn read_snapshot<H, R>(
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: Host,
+        R: Reader,
+    {
+        Ok(Self {
+            promise: ObjectId::new(input.u32()?),
+            round: input.u32()?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Job {
+    /// The settlement is immutable by the time the job becomes ready.
+    Reaction {
+        promise: ObjectId,
+        reactions: Reactions,
+    },
+    Thenable {
+        resolver: Resolver,
+        thenable: ObjectId,
+        then: ObjectId,
+    },
+}
+
+/// A job's realm survives revocation of any proxy in its callback chain.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Queued {
+    pub job: Job,
+    pub realm: RealmId,
+}
+
+#[derive(Clone, Copy)]
+pub struct Callback {
+    pub function: ObjectId,
+    pub realm: RealmId,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Reactions {
+    pub fulfilled: Option<ObjectId>,
+    pub rejected: Option<ObjectId>,
+    pub capability: Option<Callbacks>,
+}
+
+impl Reactions {
+    pub const fn selected(self, result: Settlement) -> (Option<ObjectId>, Value) {
+        match result {
+            Settlement::Fulfilled(value) => (self.fulfilled, value),
+            Settlement::Rejected(value) => (self.rejected, value),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Callbacks {
+    pub resolve: ObjectId,
+    pub reject: ObjectId,
+}
+
+/// Only ready jobs have an observable enqueue-time realm.
+pub struct Ready(Records);
+
+impl Ready {
+    pub const fn count(&self) -> u32 {
+        self.0.count()
+    }
+
+    pub fn next<H>(&mut self, jobs: &Jobs<H>) -> Result<Option<Queued>, Fault<H::Error>>
+    where
+        H: JobHost,
+    {
+        self.0.entry(jobs)
+    }
+}
+
+/// Traverse a list in order while its queue and heap remain stationary.
+pub struct Records(List);
+
+impl Records {
+    pub const fn count(&self) -> u32 {
+        self.0.count
+    }
+
+    pub fn next<H>(&mut self, jobs: &Jobs<H>) -> Result<Option<Job>, Fault<H::Error>>
+    where
+        H: JobHost,
+    {
+        Ok(self.entry(jobs)?.map(|entry| entry.job))
+    }
+
+    fn entry<H>(&mut self, jobs: &Jobs<H>) -> Result<Option<Queued>, Fault<H::Error>>
+    where
+        H: JobHost,
+    {
+        self.0.next(jobs, Payload::job)
+    }
+}
+
+/// Provisional queue with capacity and queued-job reservations already held.
+/// Only a successful, complete restore can turn this into a running queue.
+pub struct Restore<'a, H: JobHost> {
+    host: &'a H,
+    budget: &'a mut Budget,
+    jobs: &'a mut Jobs<H>,
+    requests: usize,
+}
+
+impl<H: JobHost> Restore<'_, H> {
+    /// Called at the result's slot, after all earlier request owners.
+    pub fn open_result(&self, result: &mut Promise) -> bool {
+        if let State::Pending { phase, .. } = &mut result.state
+            && *phase == Phase::Reserved
+        {
+            *phase = Phase::Open;
+            return true;
+        }
+        false
+    }
+
+    /// Reconstruct one nonempty FIFO. Never accept private arena links
+    /// or admit requests beyond the original checkpoint's live charge.
+    pub fn read_requests<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        owner: ObjectId,
+        mut validate: impl FnMut(Value, Callbacks) -> Result<(), Fault<H::Error>>,
+    ) -> Result<Requests, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let count = index(input.u32()?)?;
+        if count == 0 || count > self.requests {
+            return Err(SnapshotError::Invalid);
+        }
+        input.require_remaining(count.checked_mul(10).ok_or(SnapshotError::Invalid)?)?;
+        let mut queue = Requests::EMPTY;
+        for _ in 0..count {
+            if self.jobs.free.is_none() {
+                return Err(SnapshotError::Invalid);
+            }
+            let tag = input.u8()?;
+            let value = input.value()?;
+            let completion = match tag {
+                0 => Resumption::Next(value),
+                1 => Resumption::Return(value),
+                2 => Resumption::Throw(value),
+                _ => return Err(SnapshotError::Invalid),
+            };
+            let callbacks = Callbacks {
+                resolve: ObjectId::new(input.u32()?),
+                reject: ObjectId::new(input.u32()?),
+            };
+            validate(value, callbacks).map_err(SnapshotError::link)?;
+            self.jobs.link(
+                self.host,
+                self.budget,
+                Payload::Request(
+                    owner,
+                    Request {
+                        completion,
+                        callbacks,
+                    },
+                ),
+                Some(&mut queue.0),
+            )?;
+        }
+        self.requests = self
+            .requests
+            .checked_sub(count)
+            .ok_or(SnapshotError::Invalid)?;
+        Ok(queue)
+    }
+
+    pub fn reaction<C>(
+        &mut self,
+        source: &mut Promise,
+        reactions: Reactions,
+        realm: Option<RealmId>,
+    ) -> Result<(), SnapshotError<H::Error, C>> {
+        if !source.handled()
+            || self.jobs.free.is_none()
+            || source.result().is_some() != realm.is_some()
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        let job = Job::Reaction {
+            promise: source.pair.promise,
+            reactions,
+        };
+        let (list, _) = source.state.reactions();
+        self.jobs.link(
+            self.host,
+            self.budget,
+            Payload::Job(Queued {
+                job,
+                realm: realm.unwrap_or(RealmId::PRIMARY),
+            }),
+            list,
+        )?;
+        Ok(())
+    }
+
+    pub fn thenable<C>(
+        &mut self,
+        source: &mut Promise,
+        thenable: ObjectId,
+        then: Callback,
+    ) -> Result<(), SnapshotError<H::Error, C>> {
+        let State::Pending { phase, .. } = &mut source.state else {
+            return Err(SnapshotError::Invalid);
+        };
+        if *phase != Phase::Unlinked || source.pair.promise == thenable || self.jobs.free.is_none()
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        self.jobs.link(
+            self.host,
+            self.budget,
+            Payload::Job(Queued {
+                job: Job::Thenable {
+                    resolver: source.pair,
+                    thenable,
+                    then: then.function,
+                },
+                realm: then.realm,
+            }),
+            None,
+        )?;
+        *phase = Phase::Adopting;
+        Ok(())
+    }
+}
+
+/// The generator's pending requests. Only an executing or draining
+/// generator has a queue. Its links are private to the job arena.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Requests(List);
+
+impl Requests {
+    pub const EMPTY: Self = Self(List::EMPTY);
+
+    pub const fn count(self) -> u32 {
+        self.0.count
+    }
+
+    pub fn write_snapshot<H, W>(
+        mut self,
+        out: &mut Encoder<'_, H, W>,
+        jobs: &Jobs<H>,
+        owner: ObjectId,
+    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    where
+        H: JobHost,
+        W: Writer,
+    {
+        if self.count() == 0 {
+            return Err(SnapshotError::Invalid);
+        }
+        out.u32(self.count())?;
+        while let Some(request) = self.0.next(jobs, |v| v.request(owner))? {
+            let (tag, value) = match request.completion {
+                Resumption::Next(value) => (0, value),
+                Resumption::Return(value) => (1, value),
+                Resumption::Throw(value) => (2, value),
+            };
+            out.u8(tag)?;
+            out.value(value)?;
+            out.u32(request.callbacks.resolve.index())?;
+            out.u32(request.callbacks.reject.index())?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Request {
+    pub completion: Resumption,
+    pub callbacks: Callbacks,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Resumption {
+    Next(Value),
+    Return(Value),
+    Throw(Value),
+}
+
+/// Opaque storage for a reaction, ready job, generator request or free link.
+#[derive(Clone, Copy, Default)]
+pub struct JobSlot {
+    payload: Option<Payload>,
+    next: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum Payload {
+    Job(Queued),
+    Request(ObjectId, Request),
+}
+
+impl Payload {
+    const fn job(self) -> Option<Queued> {
+        if let Self::Job(job) = self {
+            Some(job)
+        } else {
+            None
+        }
+    }
+
+    fn request(self, owner: ObjectId) -> Option<Request> {
+        if let Self::Request(generator, request) = self
+            && generator == owner
+        {
+            Some(request)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct List {
+    first: u32,
+    last: u32,
+    count: u32,
+}
+
+impl List {
+    const EMPTY: Self = Self {
+        first: 0,
+        last: 0,
+        count: 0,
+    };
+
+    fn next<H, T>(
+        &mut self,
+        jobs: &Jobs<H>,
+        decode: impl FnOnce(Payload) -> Option<T>,
+    ) -> Result<Option<T>, Fault<H::Error>>
+    where
+        H: JobHost,
+    {
+        if self.count == 0 {
+            return Ok(None);
+        }
+        let slot = jobs.slot(self.first)?;
+        let value = slot.payload.and_then(decode).ok_or(Fault::InvalidState)?;
+        *self = self.rest(slot.next).ok_or(Fault::InvalidState)?;
+        Ok(Some(value))
+    }
+
+    fn append<E>(&mut self, slots: &mut [JobSlot], other: Self) -> Result<(), Fault<E>> {
+        if self.count == 0 {
+            *self = other;
+            return Ok(());
+        }
+        let count = self.count.checked_add(other.count).ok_or(Fault::Overflow)?;
+        let last = slots.get_mut(index(self.last)?).ok_or(Fault::Capacity)?;
+        if self.last == other.last || last.next.is_some() || last.payload.is_none() {
+            return Err(Fault::InvalidState);
+        }
+        last.next = Some(other.first);
+        self.last = other.last;
+        self.count = count;
+        Ok(())
+    }
+
+    fn rest(self, next: Option<u32>) -> Option<Self> {
+        let count = self.count.checked_sub(1)?;
+        if count == 0 {
+            return (self.first == self.last && next.is_none()).then_some(Self::EMPTY);
+        }
+        Some(Self {
+            first: next?,
+            last: self.last,
+            count,
+        })
+    }
+}
+
+fn initialize_free<H>(
+    host: &H,
+    budget: &mut Budget,
+    slots: &mut [JobSlot],
+    old: usize,
+) -> Result<Option<u32>, Fault<H::Error>>
+where
+    H: Host,
+{
+    let mut free = None;
+    for (index, slot) in slots.iter_mut().enumerate().skip(old).rev() {
+        budget.check(host)?;
+        *slot = JobSlot {
+            payload: None,
+            next: free,
+        };
+        free = Some(u32::try_from(index).map_err(|_| Fault::Overflow)?);
+    }
+    Ok(free)
+}
+
+fn index<E>(slot: u32) -> Result<usize, Fault<E>> {
+    usize::try_from(slot).map_err(|_| Fault::Overflow)
+}

@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "calendar_math_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/calendar",
+        "//jillclimb/runtime/builtins/calendar_math",
+        "//jillclimb/runtime/builtins/duration",
+        "//jillclimb/runtime/builtins/gregorian",
+    ],
+)

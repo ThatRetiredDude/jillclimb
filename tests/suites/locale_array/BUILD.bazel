@@ -1,0 +1,27 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "locale_array_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "collector_test",
+    size = "small",
+    src = "collector_test.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/locale_array",
+        "//jillclimb/runtime/builtins/locale_list",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)

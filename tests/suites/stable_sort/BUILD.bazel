@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "stable_sort_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/stable_sort",
+        "//jillclimb/runtime/value",
+    ],
+)

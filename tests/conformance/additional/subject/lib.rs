@@ -6,14 +6,14 @@ use std::collections::TryReserveError;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
-use fixtures::Fixtures;
-use host::run;
-use jillclimb::{
+use jillclimb_fixtures::Fixtures;
+use jillclimb_host::run;
+use jillclimb_interpreter::{
     CompileError, ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostCall,
     HostResult, Limit, ModuleError, Policy, Pristine, Program, Realm, Value, compile, parse,
 };
 
-pub use jillclimb::{
+pub use jillclimb_interpreter::{
     Capability, CompileOptions, ErrorKind, Fault, Goal, Kind, Node, Resource, Tree,
 };
 
@@ -272,7 +272,7 @@ impl Session<'_> {
         })
     }
 
-    fn local(&self, object: &ObjectId) -> Result<jillclimb::ObjectId, Error> {
+    fn local(&self, object: &ObjectId) -> Result<jillclimb_interpreter::ObjectId, Error> {
         if Arc::ptr_eq(&object.scope, &self.scope) {
             Ok(object.id)
         } else {
@@ -324,7 +324,7 @@ pub enum Observed {
 /// Retain only the session identity, never its heap or authority.
 #[derive(Clone, Debug)]
 pub struct ObjectId {
-    id: jillclimb::ObjectId,
+    id: jillclimb_interpreter::ObjectId,
     scope: Arc<()>,
 }
 
@@ -467,7 +467,7 @@ impl ExtensionHost for Services {
     }
 }
 
-host::implement_storage!(Services);
+jillclimb_host::implement_storage!(Services);
 
 #[derive(Default)]
 struct Capture {

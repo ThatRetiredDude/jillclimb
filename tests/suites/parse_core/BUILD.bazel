@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "parse_core_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/compiler/lexer",
+        "//jillclimb/compiler/parse_core",
+        "//jillclimb/compiler/syntax",
+        "//jillclimb/runtime/policy",
+    ],
+)

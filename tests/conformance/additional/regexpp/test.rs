@@ -7,8 +7,8 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
-use observations::{Outcome, Result, Sha256};
-use subject::{CompileOptions, Error, Kind, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_subject::{CompileOptions, Error, Kind, Subject};
 
 const ROW_DIGEST: &str = "b9f0bef5e88beb33a5d8024988ba75469890a7154f464a944c1f3f1952f758cd";
 const CONFLICTS: &str = include_str!("conflicts.tsv");
@@ -236,7 +236,8 @@ fn verdict(expected: Expected, reading: Reading, missing: Option<&str>) -> Outco
 /// A syntax rejection earns no credit without evidence of modern grammar support.
 #[test]
 fn profile() -> Result<()> {
-    let cases = Inventory::read(&observations::upstream()?.join("test/fixtures/parser/literal"))?;
+    let cases =
+        Inventory::read(&jillclimb_observations::upstream()?.join("test/fixtures/parser/literal"))?;
     let subject = Subject::new()?;
     let mut missing = None;
     for probe in [
@@ -254,7 +255,7 @@ fn profile() -> Result<()> {
             break;
         }
     }
-    observations::run(cases, |case| {
+    jillclimb_observations::run(cases, |case| {
         let outcome = match observe(&subject, &case.literal) {
             Ok(reading) => verdict(case.expected, reading, missing.as_deref()),
             Err(failure) => failure,

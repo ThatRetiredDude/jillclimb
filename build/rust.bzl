@@ -93,6 +93,23 @@ def _check_library_name(name):
     if name != native.package_name().split("/")[-1]:
         fail("put library %s in its own %s/BUILD.bazel" % (name, name))
 
+def _crate_name(name, library):
+    package = native.package_name()
+    if library:
+        if package == "jillclimb":
+            return "jillclimb_interpreter"
+        suffix = name
+    else:
+        # Tests and host programs often share names like "script" or "generate".
+        parts = package.split("/")
+        leaf = parts[-1]
+        if name == leaf or name.startswith(leaf + "_"):
+            parts = parts[:-1]
+        suffix = "_".join(parts + [name])
+    if "jillclimb_" in suffix:
+        fail("the Rust rules supply the jillclimb_ prefix: //%s:%s" % (package, name))
+    return "jillclimb_" + suffix
+
 def interpreter_library(name, src, deps = [], visibility = None, compile_data = []):
     _check_library_name(name)
     inner = name + "_core_only"
@@ -103,7 +120,7 @@ def interpreter_library(name, src, deps = [], visibility = None, compile_data = 
         "interpreter",
         compile_data = compile_data,
         deps = deps,
-        crate_name = name,
+        crate_name = _crate_name(name, True),
         target_compatible_with = ["//build:core_only"],
         visibility = ["//visibility:private"],
         tags = ["manual"],
@@ -111,7 +128,7 @@ def interpreter_library(name, src, deps = [], visibility = None, compile_data = 
     _boundary(name = name, lib = ":" + inner, deps = deps, visibility = visibility)
 
 def _host(rule_fn, name, src, **kwargs):
-    _crate(rule_fn, name, src, "global", **kwargs)
+    _crate(rule_fn, name, src, "global", crate_name = _crate_name(name, rule_fn == rust_library), **kwargs)
     rust_clippy_test(name = name + "_clippy", targets = [":" + name], size = "small")
     rustfmt_test(name = name + "_fmt", targets = [":" + name], size = "small")
 

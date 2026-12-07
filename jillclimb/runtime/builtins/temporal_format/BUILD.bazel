@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "temporal_format",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/temporal_format:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/temporal",
+        "//jillclimb/runtime/utf16",
+    ],
+)

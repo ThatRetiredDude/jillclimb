@@ -7,8 +7,8 @@
 
 use std::fs;
 
-use observations::{Outcome, Sha256, text};
-use subject::{Grants, Observed, Session, Subject};
+use jillclimb_observations::{Outcome, Sha256, text};
+use jillclimb_subject::{Grants, Observed, Session, Subject};
 
 const ORDER: [&str; 6] = ["zero", "one", "two", "few", "many", "other"];
 const ROWS_SHA256: &str = "a0681057c3320499b23fc4f60b06d82a610008de00052ed51635339dbbbce5f9";
@@ -22,7 +22,7 @@ struct Case<'a> {
 impl<'a> Case<'a> {
     // Consume every field of the pinned format. Only literal ASCII locale
     // tokens and the two mapped plural types may enter a guest script.
-    fn parse(input: &'a str) -> observations::Result<Vec<(String, Self)>> {
+    fn parse(input: &'a str) -> jillclimb_observations::Result<Vec<(String, Self)>> {
         let rows = input
             .strip_prefix("[\n  {\n")
             .and_then(|s| s.strip_suffix("\n  }\n]\n"))
@@ -88,7 +88,11 @@ impl<'a> Case<'a> {
         }
     }
 
-    fn inspect(&self, session: &Session<'_>, options: &str) -> Result<Outcome, subject::Error> {
+    fn inspect(
+        &self,
+        session: &Session<'_>,
+        options: &str,
+    ) -> Result<Outcome, jillclimb_subject::Error> {
         let locale = session.script(&format!(
             "var o = {options}; var c = o.pluralCategories; o.locale"
         ))?;
@@ -152,13 +156,14 @@ fn ordered(categories: &[&str]) -> bool {
 
 /// Each ICU4X row checks the complete category array in its own fresh realm.
 #[test]
-fn categories() -> observations::Result<()> {
+fn categories() -> jillclimb_observations::Result<()> {
     let input = fs::read_to_string(
-        observations::upstream()?.join("components/plurals/tests/fixtures/categories.json"),
+        jillclimb_observations::upstream()?
+            .join("components/plurals/tests/fixtures/categories.json"),
     )?;
     let cases = Case::parse(&input)?;
     let subject = Subject::new();
-    observations::run(cases, |case| match &subject {
+    jillclimb_observations::run(cases, |case| match &subject {
         Ok(subject) => case.evaluate(subject),
         Err(error) => Outcome::Infrastructure(format!("initialization {error:?}")),
     })

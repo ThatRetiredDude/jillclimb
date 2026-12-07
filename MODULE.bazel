@@ -20,10 +20,10 @@ register_toolchains("//build/toolchains:all", "@default_rust_toolchains//rustfmt
 
 register_toolchains("@llvm//toolchain:all")
 
-include("//conformance:upstreams.MODULE.bazel")
-include("//jillclimb/time_zone:iana.MODULE.bazel")
-include("//jillclimb/ucd:ucd.MODULE.bazel")
-include("//oracles:engines.MODULE.bazel")
+include("//tests/conformance:upstreams.MODULE.bazel")
+include("//jillclimb/runtime/builtins/time_zone:iana.MODULE.bazel")
+include("//build/generators/ucd:ucd.MODULE.bazel")
+include("//tests/oracles:engines.MODULE.bazel")
 include("//tests/conformance/additional:upstreams.MODULE.bazel")
 
 sandbox_root = use_repo_rule("//build:sandbox.bzl", "sandbox_root")

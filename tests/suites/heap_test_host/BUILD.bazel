@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "heap_test_host",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/suites:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/json_builtin",
+        "//jillclimb/runtime/builtins/regexp/regexp_exec",
+        "//jillclimb/runtime/builtins/regexp/regexp_host",
+        "//jillclimb/runtime/collection",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
+    ],
+)

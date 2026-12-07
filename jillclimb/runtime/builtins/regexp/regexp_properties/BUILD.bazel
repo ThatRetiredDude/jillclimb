@@ -1,0 +1,31 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_properties",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb/runtime/builtins/regexp:__subpackages__",
+        "//tests/suites/regexp/regexp_properties:__pkg__",
+    ],
+)
+
+genrule(
+    name = "tables",
+    srcs = [
+        "@ucd_case_folding//file",
+        "@ucd_derived_core_properties//file",
+        "@ucd_derived_normalization_props//file",
+        "@ucd_emoji_data//file",
+        "@ucd_emoji_sequences//file",
+        "@ucd_emoji_zwj_sequences//file",
+        "@ucd_prop_list//file",
+        "@ucd_property_value_aliases//file",
+        "@ucd_script_extensions//file",
+        "@ucd_scripts//file",
+        "@ucd_unicode_data//file",
+    ],
+    outs = ["tables.inc"],
+    cmd = "$(location //build/generators/regexp/regexp_properties:generate) $(SRCS) > $@",
+    tools = ["//build/generators/regexp/regexp_properties:generate"],
+)

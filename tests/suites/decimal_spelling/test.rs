@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use decimal_spelling::{InvalidDecimal, fixed, precision, shortest};
+use jillclimb_decimal_spelling::{InvalidDecimal, fixed, precision, shortest};
 
 /// The decimal point is one more than the exponent. Both endpoints
 /// of the fixed interval are inclusive and minus zero loses its sign.

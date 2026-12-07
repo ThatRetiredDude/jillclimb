@@ -3,8 +3,8 @@
 
 use std::env;
 
-use observations::{Outcome, Result, run, run_batches};
-use subject::{Error, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, run, run_batches};
+use jillclimb_subject::{Error, Observed, Subject};
 
 fn main() -> Result<()> {
     let subject = Subject::new()?;

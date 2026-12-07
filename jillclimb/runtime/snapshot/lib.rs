@@ -1,0 +1,449 @@
+//! Typed, format-independent snapshot streams. The checkpoint is trusted
+//! embedder state. It must never be reconstructed from untrusted guest data.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::error::Error;
+use core::fmt;
+
+use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
+use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+
+/// A codec must bound its own encoded size and work. Discard partial output
+/// unless export returns a checkpoint.
+pub trait Writer {
+    type Error: Error + 'static;
+
+    fn write(&mut self, atom: Atom) -> Result<(), Self::Error>;
+}
+
+/// Return `None` only at the end of the stream. A partial encoded field
+/// must produce a codec error. The codec is responsible for framing.
+pub trait Reader: Send {
+    type Error: Error + 'static;
+
+    fn read(&mut self) -> Result<Option<Atom>, Self::Error>;
+}
+
+/// Host-controlled authorization for restoring a specific snapshot. Keep it
+/// with the snapshot in trusted storage. Applications preventing forks or
+/// rollback must separately control which checkpoints can still be used.
+#[derive(Debug)]
+pub struct Checkpoint {
+    budget: Budget,
+    bytes: usize,
+}
+
+impl Checkpoint {
+    /// Recover metadata from trusted storage. This authorizes the policy and
+    /// spent counters in `budget`. Recorded frames must all belong to idle
+    /// suspensions. Never pass counters from the guest stream.
+    pub fn from_trusted_parts<H>(
+        host: &H,
+        budget: &Budget,
+        bytes: usize,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        budget.status()?;
+        if budget.used(Resource::HostOperations) != 0 {
+            return Err(Fault::InvalidState);
+        }
+        let mut saved = Budget::new(budget.policy());
+        for &resource in Resource::ALL {
+            saved.charge(host, resource, budget.used(resource))?;
+        }
+        Ok(Self {
+            budget: saved,
+            bytes,
+        })
+    }
+
+    /// Includes cumulative consumption. Live resources are charged again
+    /// against actual storage and queue lengths during restore.
+    pub const fn budget(&self) -> &Budget {
+        &self.budget
+    }
+
+    /// Sum of logical field widths, independent of the embedder's encoding.
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// Unsigned fields in the guest stream. Numbers use their binary64 bits
+/// and string units preserve unpaired UTF-16 surrogates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Atom {
+    U8(u8),
+    U16(u16),
+    U32(u32),
+    U64(u64),
+}
+
+impl Atom {
+    const fn width(self) -> usize {
+        match self {
+            Self::U8(_) => 1,
+            Self::U16(_) => 2,
+            Self::U32(_) => 4,
+            Self::U64(_) => 8,
+        }
+    }
+}
+
+pub struct Encoder<'a, H, W> {
+    host: &'a H,
+    writer: &'a mut W,
+    live: &'a Budget,
+    meter: Budget,
+}
+
+impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
+    pub fn new(
+        host: &'a H,
+        writer: &'a mut W,
+        live: &'a Budget,
+        version: u32,
+    ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
+        Self::with_suspensions(host, writer, live, version, 0)
+    }
+
+    /// The realm holds its exclusive lease and accounts for every live
+    /// frame in the suspension table. Active host calls still block export.
+    pub fn with_suspensions(
+        host: &'a H,
+        writer: &'a mut W,
+        live: &'a Budget,
+        version: u32,
+        parked: usize,
+    ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
+        live.status()?;
+        if live.used(Resource::Frames) != parked || live.used(Resource::HostOperations) != 0 {
+            return Err(SnapshotError::Busy);
+        }
+        let mut stream = Self {
+            host,
+            writer,
+            meter: Budget::new(live.policy()),
+            live,
+        };
+        stream.u32(version)?;
+        Ok(stream)
+    }
+
+    pub fn finish(mut self) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>> {
+        self.meter.check(self.host)?;
+        let bytes = self.meter.used(Resource::SnapshotBytes);
+        Ok(Checkpoint::from_trusted_parts(self.host, self.live, bytes)?)
+    }
+
+    /// Charge traversal that does not emit fields.
+    pub fn work(&mut self, units: usize) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.meter
+            .charge(self.host, Resource::SnapshotWork, units)?;
+        Ok(())
+    }
+
+    fn write(&mut self, atom: Atom) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.work(1)?;
+        self.meter
+            .charge(self.host, Resource::SnapshotBytes, atom.width())?;
+        self.writer.write(atom).map_err(SnapshotError::Codec)
+    }
+
+    pub fn u8(&mut self, n: u8) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.write(Atom::U8(n))
+    }
+
+    pub fn u16(&mut self, n: u16) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.write(Atom::U16(n))
+    }
+
+    pub fn u32(&mut self, n: u32) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.write(Atom::U32(n))
+    }
+
+    pub fn u64(&mut self, n: u64) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.write(Atom::U64(n))
+    }
+
+    pub fn flag(&mut self, flag: bool) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.u8(u8::from(flag))
+    }
+
+    pub fn size(&mut self, size: usize) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.u64(u64::try_from(size).map_err(|_| Fault::Overflow)?)
+    }
+
+    pub fn value(&mut self, value: Value) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        let (tag, index) = match value {
+            Value::Undefined => return self.u8(0),
+            Value::Null => return self.u8(1),
+            Value::Boolean(false) => return self.u8(2),
+            Value::Boolean(true) => return self.u8(3),
+            Value::Number(number) => {
+                self.u8(4)?;
+                return self.u64(number.to_bits());
+            }
+            Value::String(id) => (5, id.index()),
+            Value::Object(id) => (6, id.index()),
+            Value::Symbol(id) => (7, id.index()),
+            Value::BigInt(id) => (8, id.index()),
+        };
+        self.u8(tag)?;
+        self.u32(index)
+    }
+}
+
+pub struct Decoder<'a, H, R> {
+    host: &'a H,
+    reader: &'a mut R,
+    meter: Budget,
+    remaining: usize,
+    original: &'a Budget,
+}
+
+impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
+    /// The returned budget belongs to the new, still isolated instance.
+    /// Check the complete logical size before reading or reserving storage.
+    pub fn new(
+        host: &'a H,
+        reader: &'a mut R,
+        checkpoint: &'a Checkpoint,
+        ceiling: &Policy,
+        version: u32,
+    ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
+        let budget = inherit(host, &checkpoint.budget, ceiling)?;
+        let mut meter = Budget::new(budget.policy());
+        meter.charge(host, Resource::SnapshotBytes, checkpoint.bytes)?;
+        let mut stream = Self {
+            host,
+            reader,
+            meter,
+            remaining: checkpoint.bytes,
+            original: &checkpoint.budget,
+        };
+        if stream.u32()? != version {
+            return Err(SnapshotError::Version);
+        }
+        Ok((stream, budget))
+    }
+
+    pub fn finish(mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.meter.check(self.host)?;
+        if self.remaining != 0 {
+            return Err(SnapshotError::Incomplete);
+        }
+        if self.reader.read().map_err(SnapshotError::Codec)?.is_some() {
+            return Err(SnapshotError::Trailing);
+        }
+        self.meter.check(self.host)?;
+        Ok(())
+    }
+
+    /// Check minimum payload lengths before requesting host buffers.
+    pub const fn require_remaining(
+        &self,
+        bytes: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        if bytes > self.remaining {
+            return Err(SnapshotError::Incomplete);
+        }
+        Ok(())
+    }
+
+    /// Usage recorded by the trusted checkpoint. A restored section must
+    /// charge the destination budget for its actual live records.
+    pub const fn expected(&self, resource: Resource) -> usize {
+        self.original.used(resource)
+    }
+
+    /// Bound untrusted retained capacities by the original allocation, even
+    /// when the host disables optional quotas. The realm must still reserve
+    /// actual storage under the new policy.
+    pub fn require_memory(
+        &self,
+        budget: &Budget,
+        additional: usize,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        let total = budget
+            .used(Resource::MemoryBytes)
+            .checked_add(additional)
+            .ok_or(SnapshotError::Invalid)?;
+        if total > self.expected(Resource::MemoryBytes) {
+            return Err(SnapshotError::Invalid);
+        }
+        Ok(())
+    }
+
+    /// Charge work such as checking references and traversing chains.
+    pub fn work(&mut self, units: usize) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.meter
+            .charge(self.host, Resource::SnapshotWork, units)?;
+        Ok(())
+    }
+
+    fn read(&mut self) -> Result<Atom, SnapshotError<H::Error, R::Error>> {
+        self.work(1)?;
+        self.require_remaining(1)?;
+        let atom = self
+            .reader
+            .read()
+            .map_err(SnapshotError::Codec)?
+            .ok_or(SnapshotError::Incomplete)?;
+        self.remaining = self
+            .remaining
+            .checked_sub(atom.width())
+            .ok_or(SnapshotError::Incomplete)?;
+        Ok(atom)
+    }
+
+    pub fn u8(&mut self) -> Result<u8, SnapshotError<H::Error, R::Error>> {
+        let Atom::U8(n) = self.read()? else {
+            return Err(SnapshotError::Invalid);
+        };
+        Ok(n)
+    }
+
+    pub fn u16(&mut self) -> Result<u16, SnapshotError<H::Error, R::Error>> {
+        let Atom::U16(n) = self.read()? else {
+            return Err(SnapshotError::Invalid);
+        };
+        Ok(n)
+    }
+
+    pub fn u32(&mut self) -> Result<u32, SnapshotError<H::Error, R::Error>> {
+        let Atom::U32(n) = self.read()? else {
+            return Err(SnapshotError::Invalid);
+        };
+        Ok(n)
+    }
+
+    pub fn u64(&mut self) -> Result<u64, SnapshotError<H::Error, R::Error>> {
+        let Atom::U64(n) = self.read()? else {
+            return Err(SnapshotError::Invalid);
+        };
+        Ok(n)
+    }
+
+    pub fn flag(&mut self) -> Result<bool, SnapshotError<H::Error, R::Error>> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(SnapshotError::Invalid),
+        }
+    }
+
+    pub fn size(&mut self) -> Result<usize, SnapshotError<H::Error, R::Error>> {
+        usize::try_from(self.u64()?).map_err(|_| SnapshotError::Invalid)
+    }
+
+    /// Handles returned here are unresolved. Check their bounds and slot
+    /// kinds before making the restored instance available to the embedder.
+    pub fn value(&mut self) -> Result<Value, SnapshotError<H::Error, R::Error>> {
+        match self.u8()? {
+            0 => Ok(Value::Undefined),
+            1 => Ok(Value::Null),
+            2 => Ok(Value::Boolean(false)),
+            3 => Ok(Value::Boolean(true)),
+            4 => Ok(Value::Number(f64::from_bits(self.u64()?))),
+            5 => Ok(Value::String(StringId::new(self.u32()?))),
+            6 => Ok(Value::Object(ObjectId::new(self.u32()?))),
+            7 => Ok(Value::Symbol(SymbolId::new(self.u32()?))),
+            8 => Ok(Value::BigInt(BigIntId::new(self.u32()?))),
+            _ => Err(SnapshotError::Invalid),
+        }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum SnapshotError<E, C> {
+    Busy,
+    Version,
+    Incomplete,
+    Trailing,
+    Invalid,
+    Unbound,
+    Fault(Fault<E>),
+    Codec(C),
+}
+
+impl<E, C> SnapshotError<E, C> {
+    /// Require a reference to have the expected role in a provisional store.
+    /// Keep a refusal or shortened storage view distinct from an invalid link.
+    pub fn require_link(valid: Result<bool, Fault<E>>) -> Result<(), Self> {
+        if valid.map_err(Self::link)? {
+            Ok(())
+        } else {
+            Err(Self::Invalid)
+        }
+    }
+
+    /// Invalid links in an image are input errors. Storage and policy
+    /// failures while checking those links retain their original types.
+    pub fn link(fault: Fault<E>) -> Self {
+        if matches!(fault, Fault::InvalidState) {
+            Self::Invalid
+        } else {
+            Self::Fault(fault)
+        }
+    }
+}
+
+impl<E, C> From<Fault<E>> for SnapshotError<E, C> {
+    fn from(fault: Fault<E>) -> Self {
+        Self::Fault(fault)
+    }
+}
+
+impl<E: fmt::Display, C: fmt::Display> fmt::Display for SnapshotError<E, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy => f.write_str("instance is busy"),
+            Self::Version => f.write_str("incompatible snapshot version"),
+            Self::Incomplete => f.write_str("incomplete snapshot"),
+            Self::Trailing => f.write_str("trailing snapshot data"),
+            Self::Invalid => f.write_str("invalid snapshot data"),
+            Self::Unbound => f.write_str("unbound snapshot capability"),
+            Self::Fault(fault) => fault.fmt(f),
+            Self::Codec(codec) => codec.fmt(f),
+        }
+    }
+}
+
+impl<E: Error + 'static, C: Error + 'static> Error for SnapshotError<E, C> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Codec(e) => Some(e),
+            Self::Fault(e) => Some(e),
+            Self::Busy
+            | Self::Version
+            | Self::Incomplete
+            | Self::Trailing
+            | Self::Invalid
+            | Self::Unbound => None,
+        }
+    }
+}
+
+fn inherit<H>(host: &H, old: &Budget, ceiling: &Policy) -> Result<Budget, Fault<H::Error>>
+where
+    H: Host,
+{
+    let mut policy = Policy::permissive();
+    for &resource in Resource::ALL {
+        policy.set(
+            resource,
+            old.policy().limit(resource).min(ceiling.limit(resource)),
+        );
+    }
+    let mut budget = Budget::new(&policy);
+    for &resource in Resource::ALL {
+        if !resource.is_live() {
+            budget.charge(host, resource, old.used(resource))?;
+        }
+    }
+    Ok(budget)
+}

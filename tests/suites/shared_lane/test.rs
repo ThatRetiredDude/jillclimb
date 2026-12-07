@@ -8,8 +8,8 @@ use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::thread;
 
-use jillclimb::{Budget, Fault, Host, Limit, Policy, Resource};
-use shared_lane::Lane;
+use jillclimb_interpreter::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_shared_lane::Lane;
 
 struct Stop(bool);
 

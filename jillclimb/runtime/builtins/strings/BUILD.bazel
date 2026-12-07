@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "strings",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/strings:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/compiler/character",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/utf16",
+    ],
+)

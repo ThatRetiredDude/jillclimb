@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_text",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/builtins/regexp:__subpackages__",
+        "//tests/suites/regexp/regexp_text:__pkg__",
+    ],
+)

@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use jillclimb::bytecode::BytecodeError;
-use observations::{Outcome, text};
-use subject::{Error, Fault, Observed, Subject};
+use jillclimb_interpreter::bytecode::BytecodeError;
+use jillclimb_observations::{Outcome, text};
+use jillclimb_subject::{Error, Fault, Observed, Subject};
 
 const DIGEST: &str = "880553fca8fcea94e325ee2cfb48e5a985cc797f39a14cc6d3cedecfeb2ae4d2";
 static NEXT: AtomicUsize = AtomicUsize::new(0);

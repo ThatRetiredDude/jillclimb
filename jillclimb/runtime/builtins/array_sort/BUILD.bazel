@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "array_sort",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/array_sort:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/array_compare",
+        "//jillclimb/runtime/builtins/array_length",
+        "//jillclimb/runtime/builtins/array_like",
+        "//jillclimb/runtime/builtins/array_read",
+        "//jillclimb/runtime/builtins/array_write",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/stable_sort",
+        "//jillclimb/runtime/to_object",
+        "//jillclimb/runtime/value",
+    ],
+)

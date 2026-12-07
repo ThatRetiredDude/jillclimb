@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "vm_dynamic",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/compiler/lexer",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/dynamic",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/functions",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/lexical",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/text_primitive",
+        "//jillclimb/runtime/to_object",
+        "//jillclimb/runtime/value",
+    ],
+)

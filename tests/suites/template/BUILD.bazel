@@ -1,0 +1,30 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "restore_test",
+    size = "small",
+    src = "restore_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "template_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/template",
+        "//jillclimb/runtime/value",
+        "//tests/conformance/host",
+    ],
+)

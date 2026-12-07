@@ -9,9 +9,9 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use subject::{Error, Fault, Observed};
+use jillclimb_subject::{Error, Fault, Observed};
 
-pub use sha256::Sha256;
+pub use jillclimb_sha256::Sha256;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

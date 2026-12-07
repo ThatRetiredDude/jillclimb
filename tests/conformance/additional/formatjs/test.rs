@@ -6,8 +6,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use observations::Outcome;
-use subject::{Grants, Observed, Session, Subject};
+use jillclimb_observations::Outcome;
+use jillclimb_subject::{Grants, Observed, Session, Subject};
 
 const ROOT: &str = "packages/intl-numberformat/tests";
 const PERCENT: &str = "style:'percent',notation:'compact'";
@@ -320,7 +320,7 @@ fn combined(title: &str, required: usize, outcomes: Vec<Outcome>) -> Outcome {
 
 // The pinned tables use only single quotes and one Unicode escape. Never
 // evaluate TypeScript or pass an expected result into a guest program.
-fn quoted(source: &str) -> observations::Result<Vec<String>> {
+fn quoted(source: &str) -> jillclimb_observations::Result<Vec<String>> {
     let mut fields = Vec::new();
     let mut tail = source;
     while let Some((_, rest)) = tail.split_once('\'') {
@@ -335,7 +335,7 @@ fn quoted(source: &str) -> observations::Result<Vec<String>> {
     Ok(fields)
 }
 
-fn row<const N: usize>(source: &str, line: usize) -> observations::Result<[String; N]> {
+fn row<const N: usize>(source: &str, line: usize) -> jillclimb_observations::Result<[String; N]> {
     let text = source
         .lines()
         .nth(line - 1)
@@ -345,21 +345,25 @@ fn row<const N: usize>(source: &str, line: usize) -> observations::Result<[Strin
         .map_err(|_| format!("expected {N} strings at {line}").into())
 }
 
-fn notation(source: &str) -> observations::Result<Vec<(String, Case)>> {
+fn notation(source: &str) -> jillclimb_observations::Result<Vec<(String, Case)>> {
     let mut cases = Vec::new();
-    let mut add =
-        |line: usize, id: &str, arg: &str, required, groups| -> observations::Result<()> {
-            let [title] = row(source, line)?;
-            cases.push((
-                format!("notation-composition/{id}"),
-                Case {
-                    title: format!("{line} {}", title.replace("%s", arg)),
-                    required,
-                    groups,
-                },
-            ));
-            Ok(())
-        };
+    let mut add = |line: usize,
+                   id: &str,
+                   arg: &str,
+                   required,
+                   groups|
+     -> jillclimb_observations::Result<()> {
+        let [title] = row(source, line)?;
+        cases.push((
+            format!("notation-composition/{id}"),
+            Case {
+                title: format!("{line} {}", title.replace("%s", arg)),
+                required,
+                groups,
+            },
+        ));
+        Ok(())
+    };
     for line in 10..=12 {
         let [locale, expected] = row(source, line)?;
         let [kind, value] = row(source, 21)?;
@@ -454,7 +458,7 @@ fn notation(source: &str) -> observations::Result<Vec<(String, Case)>> {
         add(84, &format!("group-{arg}"), arg, 1, vec![group])?;
     }
 
-    let range = |line, arguments| -> observations::Result<Check> {
+    let range = |line, arguments| -> jillclimb_observations::Result<Check> {
         let [expected] = row(source, line)?;
         Ok(Check::Text(
             format!("nf.formatRange({arguments})"),
@@ -497,7 +501,7 @@ fn notation(source: &str) -> observations::Result<Vec<(String, Case)>> {
     Ok(cases)
 }
 
-fn overlap(subject: &Subject, root: &Path) -> observations::Result<()> {
+fn overlap(subject: &Subject, root: &Path) -> jillclimb_observations::Result<()> {
     let mut report = "case\tformatjs\tobservation\n".to_owned();
     let mut asserted = 0;
     let mut uncalled = 0;
@@ -569,8 +573,8 @@ fn overlap(subject: &Subject, root: &Path) -> observations::Result<()> {
 /// Run every notation case. The requested sign tables overlap `Test262` and
 /// have a separate unscored report even on strict runs.
 #[test]
-fn profile() -> observations::Result<()> {
-    let root = observations::upstream()?.join(ROOT);
+fn profile() -> jillclimb_observations::Result<()> {
+    let root = jillclimb_observations::upstream()?.join(ROOT);
     let source = fs::read_to_string(root.join("notation-composition.test.ts"))?;
     let cases = notation(&source)?;
     let n: usize = cases.iter().map(|(_, c)| c.required).sum();
@@ -578,7 +582,7 @@ fn profile() -> observations::Result<()> {
         return Err("incomplete notation inventory".into());
     }
     let subject = Subject::new().map_err(|e| format!("subject setup {e:?}"))?;
-    let result = observations::run(cases, |case| case.evaluate(&subject));
+    let result = jillclimb_observations::run(cases, |case| case.evaluate(&subject));
     overlap(&subject, &root)?;
     result
 }

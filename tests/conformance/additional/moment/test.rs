@@ -11,8 +11,8 @@
 use std::fs;
 use std::sync::Arc;
 
-use observations::{Outcome, Result, Sha256};
-use subject::{Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_subject::{Grants, Observed, Subject};
 
 // SHA-256 over an independent extraction of the input and the two
 // expectations. Columns are ID, signed epoch seconds, hour, minute,
@@ -206,7 +206,7 @@ fn add_file(path: &str, file: &str, rows: &mut Vec<(String, Transition)>) -> Opt
 }
 
 fn inventory() -> Result<Vec<(String, Transition)>> {
-    let root = observations::upstream()?;
+    let root = jillclimb_observations::upstream()?;
     let manifest = fs::read_to_string(root.join("manifest.tsv"))?;
     let mut rows = Vec::new();
     let mut zones = 0;
@@ -272,7 +272,7 @@ fn evaluate(subject: &Subject, rows: &[Transition]) -> Vec<Outcome> {
         let run = subject.run(Grants::default(), |session| {
             let value = session.script(&probe(&zone[0].zone))?;
             let Observed::Object(function) = value else {
-                return Err(subject::Error::Setup(format!(
+                return Err(jillclimb_subject::Error::Setup(format!(
                     "missing zone projection {value:?}"
                 )));
             };
@@ -300,7 +300,7 @@ fn evaluate(subject: &Subject, rows: &[Transition]) -> Vec<Outcome> {
 fn transitions() -> Result<()> {
     let cases = inventory()?;
     let subject = Subject::new()?;
-    observations::run_batches(cases, 32, |rows| evaluate(&subject, rows))
+    jillclimb_observations::run_batches(cases, 32, |rows| evaluate(&subject, rows))
 }
 
 /// Input conversion preserves exact UTC seconds on both sides of the epoch

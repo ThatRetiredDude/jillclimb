@@ -1,0 +1,21 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "arguments_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/arguments",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/functions",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/lexical",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)

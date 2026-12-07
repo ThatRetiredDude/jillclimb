@@ -11,8 +11,8 @@
 use std::fmt::Write;
 use std::fs;
 
-use observations::{Outcome, Result, Sha256};
-use subject::{Error, Fault, Observed, Resource, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_subject::{Error, Fault, Observed, Resource, Subject};
 
 // UTF-8 rows in table order, each "ID<TAB>source<TAB>signed hex answer<LF>".
 const PROJECTION: &str = "5b5f5d3797e4f248fb33fc7bdc35135d6833d322aa1406dd5b069d1f5a35fa49";
@@ -181,10 +181,11 @@ fn project(go: &str) -> Result<Vec<(String, Case)>> {
 /// Compare every projected expression's completion value in a fresh realm.
 #[test]
 fn profile() -> Result<()> {
-    let go = fs::read_to_string(observations::upstream()?.join("src/math/big/int_test.go"))?;
+    let go =
+        fs::read_to_string(jillclimb_observations::upstream()?.join("src/math/big/int_test.go"))?;
     let cases = project(&go)?;
     let subject = Subject::new()?;
-    observations::run(cases, |case| case.check(subject.script(&case.source)))
+    jillclimb_observations::run(cases, |case| case.check(subject.script(&case.source)))
 }
 
 /// Malformed fields must never become guest code. Missing or extra Go records
@@ -196,7 +197,8 @@ fn framing() -> Result<()> {
     ] {
         assert!(Integer::parse(invalid).is_err());
     }
-    let go = fs::read_to_string(observations::upstream()?.join("src/math/big/int_test.go"))?;
+    let go =
+        fs::read_to_string(jillclimb_observations::upstream()?.join("src/math/big/int_test.go"))?;
     for replacement in [
         "absent = []intShiftTest{",
         "rshTests = []intShiftTest{\n{\"1\", 1, \"0\"},",

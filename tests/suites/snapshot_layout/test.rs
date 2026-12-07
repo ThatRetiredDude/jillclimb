@@ -4,7 +4,7 @@
 
 use std::error::Error;
 
-use snapshot_layout::{LayoutError, Ledger, Store, WriterLayout};
+use jillclimb_snapshot_layout::{LayoutError, Ledger, Store, WriterLayout};
 
 /// Widths belong to the exact element kind, even when the receiving host
 /// stores several kinds in identically sized records.

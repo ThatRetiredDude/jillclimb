@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_character",
+    src = "lib.rs",
+    visibility = ["//jillclimb/runtime/builtins/regexp/regexp_match:__pkg__"],
+    deps = [
+        "//jillclimb/compiler/character",
+        "//jillclimb/runtime/builtins/case_mapping",
+        "//jillclimb/runtime/builtins/regexp",
+        "//jillclimb/runtime/builtins/regexp/regexp_properties",
+    ],
+)

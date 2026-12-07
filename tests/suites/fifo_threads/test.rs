@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::task::{Context, Poll, Waker};
 use std::thread::{self, ThreadId};
 
-use host::run;
-use jillclimb::{
+use jillclimb_host::run;
+use jillclimb_interpreter::{
     Checkpoint, CompileOptions, ExecutionError, Fault, Host, Policy, Program, Realm, Resource,
     SnapshotError, Value, compile,
 };
-use snapshot_examples::{Encoding, Output};
+use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
     (BufferBytes, buffer_bytes, $byte:ty) => {
@@ -24,7 +24,7 @@ macro_rules! storage {
         async fn buffer_bytes(&self, count: usize) -> Result<Self::BufferBytes, Self::Error> {
             self.requests.fetch_add(1, SeqCst);
             let block = Block {
-                bytes: host::storage(count)?,
+                bytes: jillclimb_host::storage(count)?,
                 _lease: Arc::clone(&self.blocks),
             };
             poll_fn(|cx| {
@@ -41,7 +41,7 @@ macro_rules! storage {
         }
     };
     ($name:ident, $method:ident, $entry:ty) => {
-        host::implement_storage!($name, $method, $entry);
+        jillclimb_host::implement_storage!($name, $method, $entry);
     };
 }
 
@@ -71,9 +71,9 @@ impl Host for Service {
     }
 }
 
-impl jillclimb::ExtensionHost for Service {}
+impl jillclimb_interpreter::ExtensionHost for Service {}
 
-host::implement_storage!(Service => storage);
+jillclimb_host::implement_storage!(Service => storage);
 
 struct Block {
     bytes: Vec<u8>,

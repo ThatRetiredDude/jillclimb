@@ -15,8 +15,8 @@
 
 use std::fs;
 
-use observations::{Outcome, Sha256};
-use subject::{Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Sha256};
+use jillclimb_subject::{Grants, Observed, Subject};
 
 // Tab-separated script ID, mode, source line, directive kind and canonical
 // literal. Hash every LF-terminated row in script ID and source order.
@@ -91,7 +91,7 @@ impl Script {
             session.install_streaming_print()?;
             session.script(&self.source)
         });
-        let evidence = format!("output={}", observations::text(&run.output));
+        let evidence = format!("output={}", jillclimb_observations::text(&run.output));
         let completed = match run.result {
             Ok(value) => value,
             Err(error) => return Outcome::from(error).with_detail(&evidence),
@@ -199,10 +199,10 @@ fn horizontal_space(line: &str) -> String {
 
 /// Every pinned script runs in its own realm with only a bounded print sink.
 #[test]
-fn hermes() -> observations::Result<()> {
+fn hermes() -> jillclimb_observations::Result<()> {
     let mut cases = Vec::new();
     let mut checks = 0;
-    for file in fs::read_dir(observations::upstream()?.join("test/hermes"))? {
+    for file in fs::read_dir(jillclimb_observations::upstream()?.join("test/hermes"))? {
         let file = file?;
         let name = file
             .file_name()
@@ -232,7 +232,7 @@ fn hermes() -> observations::Result<()> {
         return Err("Hermes FileCheck inventory changed".into());
     }
     let subject = Subject::new()?;
-    observations::run(cases, |(script, guard_shift)| {
+    jillclimb_observations::run(cases, |(script, guard_shift)| {
         script.evaluate(&subject, guard_shift)
     })
 }
@@ -298,7 +298,7 @@ fn invalid_directives() {
 
 /// A successful print sequence cannot mask an abrupt completion.
 #[test]
-fn throw_after_output() -> observations::Result<()> {
+fn throw_after_output() -> jillclimb_observations::Result<()> {
     let subject = Subject::new()?;
     let source =
         "// RUN: %hermes %s | %FileCheck --match-full-lines %s\n// CHECK: ok 12\nprint('ok', 12);";

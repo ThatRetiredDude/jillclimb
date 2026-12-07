@@ -113,7 +113,7 @@
   `Fault::Overflow` on restore. Use `Resource::MemoryBytes` for quotas.
   Exhaustion and fallible storage errors remain terminal.
 - Add each new runtime storage purpose to the test host inventory and
-  exercise it through the public API in `//jillclimb/policy/integration:storage`.
+  exercise it through the public API in `//tests/suites/policy/integration:storage`.
   Each observed request, including growth, must support interruption and safe
   cleanup under both policy presets. Exercise loader storage separately.
 - Make the interpreter generic over an embedder-supplied runtime trait. Use

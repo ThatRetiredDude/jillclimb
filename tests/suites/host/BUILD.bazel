@@ -1,0 +1,19 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "example",
+    src = "example.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "functions",
+    src = "functions.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

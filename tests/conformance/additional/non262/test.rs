@@ -5,8 +5,8 @@
 
 use std::fs;
 
-use observations::{Outcome, Result, text};
-use subject::{Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, text};
+use jillclimb_subject::{Grants, Observed, Subject};
 
 // Each fresh realm gets the same finite fuel ceiling. The unmodified
 // Unicode 17 script constructs 5,988 regular expressions. No case retries.
@@ -152,14 +152,14 @@ enum Completion {
 /// service. A satisfied skip condition never earns credit.
 #[test]
 fn profile() -> Result<()> {
-    let root = observations::upstream()?.join("js/src/tests/non262");
+    let root = jillclimb_observations::upstream()?.join("js/src/tests/non262");
     let mut cases = Vec::new();
     for (name, checks) in SCRIPTS {
         let source = fs::read_to_string(root.join(name))?;
         cases.push((name.to_owned(), (source, checks)));
     }
     let subject = Subject::with_fuel(FUEL)?;
-    observations::run(cases, |(source, checks)| checks.run(&subject, &source))
+    jillclimb_observations::run(cases, |(source, checks)| checks.run(&subject, &source))
 }
 
 /// Verify `SameValue`, ordered array elements, exact output and terminal

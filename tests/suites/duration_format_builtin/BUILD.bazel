@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "duration_format_builtin_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+        "//tests/suites/temporal_test",
+    ],
+)

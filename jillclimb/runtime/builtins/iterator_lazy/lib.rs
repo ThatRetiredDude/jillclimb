@@ -1,0 +1,500 @@
+//! Resumable synchronous iterator helpers. Every next method, getter
+//! and callback runs on guest frames, including nested helper chains.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::pin::pin;
+
+use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_intrinsic::{Intrinsic, IteratorMethod};
+use jillclimb_iterator_record::{Progress, Protocol, Record};
+use jillclimb_iterator_result::Resumption;
+use jillclimb_iterator_state::{Cursor, Operation, State};
+use jillclimb_length::Length;
+use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_primitive::Hint;
+use jillclimb_value::{ObjectId, Value};
+
+const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
+const UNDEFINED: BuiltinStep = BuiltinStep::Return(Value::Undefined);
+type Step = CallStep<Resume>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Resume {
+    next: Next,
+    realms: Resumption,
+}
+
+impl Resume {
+    pub async fn resume<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        result: Result<Value, Value>,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        budget.charge(host, Resource::Fuel, 1)?;
+        self.realms.activate(heap)?;
+        let mut cx = Context {
+            host,
+            budget,
+            heap,
+            realms: self.realms,
+        };
+        let work = match self.next {
+            Next::Limit(iterator, operation, next) => {
+                let step = pin!(jillclimb_primitive::resume(
+                    host, cx.budget, cx.heap, next, result
+                ))
+                .await?;
+                cx.limit(iterator, operation, step)
+            }
+            Next::Open(op, count, next) => {
+                opened(op, count, next.resume(host, cx.budget, cx.heap, result)?)
+            }
+            Next::Read(visit, next) => {
+                let item = next.resume(host, cx.budget, cx.heap, result)?;
+                cx.item(visit, item)
+            }
+            Next::Callback(visit, value) => cx.callback(visit, value, result),
+            Next::Inner(visit, next) => {
+                let item = next.resume(host, cx.budget, cx.heap, result)?;
+                cx.inner(visit, item)
+            }
+            Next::Close(close, next) => {
+                let step = next.resume(host, cx.budget, cx.heap, result, |n| Ok(close.at(n)))?;
+                cx.closed(close, step)
+            }
+        }?;
+        pin!(cx.finish(work)).await
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    Limit(ObjectId, Operation, jillclimb_primitive::Resume),
+    Open(Operation, f64, jillclimb_iterator_record::Resume),
+    Read(Visit, jillclimb_iterator_record::Resume),
+    Callback(Visit, Value),
+    Inner(Visit, jillclimb_iterator_record::Resume),
+    Close(Close, jillclimb_iterator_close::Resume),
+}
+
+/// While executing, only this native frame retains the cursor.
+#[derive(Clone, Copy, Debug)]
+struct Visit {
+    helper: ObjectId,
+    cursor: Cursor,
+}
+
+impl Visit {
+    const fn outer(self) -> Close {
+        Close {
+            helper: Some(self.helper),
+            outer: self.cursor.iterator,
+            inner: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Close {
+    helper: Option<ObjectId>,
+    outer: ObjectId,
+    inner: Option<ObjectId>,
+}
+
+impl Close {
+    const fn at(self, n: u32) -> Option<ObjectId> {
+        if n == 0 { Some(self.outer) } else { self.inner }
+    }
+}
+
+enum Work {
+    Step(CallStep<Next>),
+    Create(Cursor),
+    Yield(Visit, Value),
+    Done(ObjectId),
+}
+
+struct Context<'a, H>
+where
+    H: HeapHost,
+{
+    host: &'a H,
+    budget: &'a mut Budget,
+    heap: &'a mut Heap<H>,
+    realms: Resumption,
+}
+
+impl<H> Context<'_, H>
+where
+    H: HeapHost,
+{
+    fn limit(
+        &mut self,
+        iterator: ObjectId,
+        op: Operation,
+        step: CallStep<jillclimb_primitive::Resume>,
+    ) -> Result<Work, Fault<H::Error>> {
+        let value = match step {
+            CallStep::Complete(BuiltinStep::Return(value)) => value,
+            CallStep::Complete(error) => return self.invalid(iterator, error),
+            CallStep::Call { .. } | CallStep::Forward { .. } => {
+                return Ok(Work::Step(
+                    step.map_resume(|r| Next::Limit(iterator, op, r)),
+                ));
+            }
+        };
+        let Some(n) = jillclimb_coerce::to_number(self.host, self.budget, self.heap, value)? else {
+            return self.invalid(iterator, TYPE_ERROR);
+        };
+        let count = if n == f64::INFINITY {
+            n
+        } else if !n.is_nan()
+            && let Some(n) = Length::from_index(n)
+        {
+            n.number()
+        } else {
+            return self.invalid(iterator, BuiltinStep::Error(ErrorKind::Range));
+        };
+        self.open(iterator, op, count)
+    }
+
+    fn invalid(&mut self, outer: ObjectId, error: BuiltinStep) -> Result<Work, Fault<H::Error>> {
+        self.close(
+            Close {
+                helper: None,
+                outer,
+                inner: None,
+            },
+            error,
+        )
+    }
+
+    fn open(
+        &mut self,
+        iterator: ObjectId,
+        op: Operation,
+        count: f64,
+    ) -> Result<Work, Fault<H::Error>> {
+        opened(
+            op,
+            count,
+            Record::direct(self.host, self.budget, self.heap, iterator)?,
+        )
+    }
+
+    fn set(&mut self, helper: ObjectId, state: State) -> Result<(), Fault<H::Error>> {
+        self.heap.transition(self.host, self.budget, helper, |_| {
+            Ok(ObjectKind::IteratorHelper(state))
+        })
+    }
+
+    fn helper(&mut self, helper: ObjectId, returning: bool) -> Result<Work, Fault<H::Error>> {
+        let ObjectKind::IteratorHelper(state) = self.heap.kind(helper)? else {
+            return Ok(Work::Step(CallStep::Complete(TYPE_ERROR)));
+        };
+        let cursor = match state {
+            State::Completed => return Ok(Work::Done(helper)),
+            State::Executing => return Ok(Work::Step(CallStep::Complete(TYPE_ERROR))),
+            // Buffered helpers use metered frame registers while collecting a row.
+            State::Buffered(_) => return Err(Fault::InvalidState),
+            State::Suspended(cursor) => cursor,
+        };
+        let visit = Visit { helper, cursor };
+        // Returning before the first yield completes the helper before
+        // invoking any return getter. Other re-entrant calls must fail.
+        if returning && !cursor.yielded {
+            self.set(helper, State::Completed)?;
+        } else {
+            self.realms.enter(self.heap, helper)?;
+            self.set(helper, State::Executing)?;
+        }
+        if returning {
+            let mut close = visit.outer();
+            if let Operation::Inner { iterator, .. } = cursor.operation {
+                close.inner = Some(iterator);
+            }
+            return self.close(close, UNDEFINED);
+        }
+        self.read(visit)
+    }
+
+    fn read(&mut self, visit: Visit) -> Result<Work, Fault<H::Error>> {
+        let cursor = visit.cursor;
+        if cursor.operation == Operation::Take && cursor.count == 0.0 {
+            return self.close(visit.outer(), UNDEFINED);
+        }
+        let record = if let Operation::Inner { iterator, next, .. } = cursor.operation {
+            Record::captured(iterator, Some(next))
+        } else {
+            Record::captured(cursor.iterator, cursor.next)
+        };
+        let progress = if cursor.operation == Operation::Drop && cursor.count > 0.0 {
+            record.step_result(self.host, self.budget, self.heap)?
+        } else {
+            record.step(self.host, self.budget, self.heap)?
+        };
+        let Progress::Step(step) = progress else {
+            return Err(Fault::InvalidState);
+        };
+        self.reading(visit, step)
+    }
+
+    /// Outer step errors end the helper without closing the source.
+    /// A failing inner step closes only the still-live outer record.
+    fn reading(
+        &mut self,
+        visit: Visit,
+        step: CallStep<jillclimb_iterator_record::Resume>,
+    ) -> Result<Work, Fault<H::Error>> {
+        if let CallStep::Complete(error) = step {
+            if matches!(visit.cursor.operation, Operation::Inner { .. }) {
+                return self.close(visit.outer(), error);
+            }
+            self.set(visit.helper, State::Completed)?;
+            return Ok(Work::Step(CallStep::Complete(error)));
+        }
+        Ok(Work::Step(step.map_resume(|r| Next::Read(visit, r))))
+    }
+
+    fn item(&mut self, mut visit: Visit, item: Progress) -> Result<Work, Fault<H::Error>> {
+        let value = match item {
+            Progress::Value(value) => value,
+            Progress::Step(step) => return self.reading(visit, step),
+            Progress::Opened(_) => return Err(Fault::InvalidState),
+            Progress::Done => {
+                if let Operation::Inner { mapper, .. } = visit.cursor.operation {
+                    visit.cursor.operation = Operation::FlatMap(mapper);
+                    return self.read(visit);
+                }
+                return Ok(Work::Done(visit.helper));
+            }
+        };
+        match visit.cursor.operation {
+            Operation::Drop if visit.cursor.count > 0.0 => {
+                visit.cursor.count -= 1.0;
+                return self.read(visit);
+            }
+            Operation::Take => visit.cursor.count -= 1.0,
+            Operation::Drop | Operation::Inner { .. } => (),
+            Operation::Map(callee) | Operation::Filter(callee) | Operation::FlatMap(callee) => {
+                return Ok(Work::Step(CallStep::Call {
+                    callee,
+                    receiver: Value::Undefined,
+                    args: Arguments::Two([value, Value::Number(visit.cursor.count)]),
+                    resume: Next::Callback(visit, value),
+                }));
+            }
+        }
+        Ok(Work::Yield(visit, value))
+    }
+
+    fn callback(
+        &mut self,
+        mut visit: Visit,
+        value: Value,
+        result: Result<Value, Value>,
+    ) -> Result<Work, Fault<H::Error>> {
+        let mapped = match result {
+            Ok(v) => v,
+            Err(reason) => return self.close(visit.outer(), BuiltinStep::Throw(reason)),
+        };
+        // Store the index of the next callback, including across inner
+        // yields. Binary64 addition stops advancing at 2^53.
+        visit.cursor.count += 1.0;
+        match visit.cursor.operation {
+            Operation::Map(_) => Ok(Work::Yield(visit, mapped)),
+            Operation::Filter(_) => {
+                if jillclimb_coerce::to_boolean(self.heap, mapped)? {
+                    Ok(Work::Yield(visit, value))
+                } else {
+                    self.read(visit)
+                }
+            }
+            Operation::FlatMap(_) => {
+                let item =
+                    Protocol::Flattenable.object(self.host, self.budget, self.heap, mapped)?;
+                self.inner(visit, item)
+            }
+            Operation::Take | Operation::Drop | Operation::Inner { .. } => Err(Fault::InvalidState),
+        }
+    }
+
+    fn inner(&mut self, mut visit: Visit, item: Progress) -> Result<Work, Fault<H::Error>> {
+        match item {
+            Progress::Opened(record) => {
+                let Operation::FlatMap(mapper) = visit.cursor.operation else {
+                    return Err(Fault::InvalidState);
+                };
+                let Some(next) = record.next_method() else {
+                    return self.close(visit.outer(), TYPE_ERROR);
+                };
+                visit.cursor.operation = Operation::Inner {
+                    mapper,
+                    iterator: record.iterator(),
+                    next,
+                };
+                self.read(visit)
+            }
+            Progress::Step(CallStep::Complete(error)) => self.close(visit.outer(), error),
+            Progress::Step(step) => Ok(Work::Step(step.map_resume(|r| Next::Inner(visit, r)))),
+            Progress::Value(_) | Progress::Done => Err(Fault::InvalidState),
+        }
+    }
+
+    fn close(&mut self, close: Close, result: BuiltinStep) -> Result<Work, Fault<H::Error>> {
+        let count = if close.inner.is_some() { 2 } else { 1 };
+        let step = jillclimb_iterator_close::begin(
+            self.host,
+            self.budget,
+            self.heap,
+            count,
+            result,
+            |n| Ok(close.at(n)),
+        )?;
+        self.closed(close, step)
+    }
+
+    fn closed(
+        &mut self,
+        close: Close,
+        step: CallStep<jillclimb_iterator_close::Resume>,
+    ) -> Result<Work, Fault<H::Error>> {
+        if let Some(helper) = close.helper
+            && let CallStep::Complete(outcome) = step
+        {
+            if matches!(outcome, BuiltinStep::Return(_)) {
+                return Ok(Work::Done(helper));
+            }
+            self.set(helper, State::Completed)?;
+        }
+        Ok(Work::Step(step.map_resume(|r| Next::Close(close, r))))
+    }
+
+    async fn finish(&mut self, work: Work) -> Result<Step, Fault<H::Error>> {
+        let (helper, state, value, done) = match work {
+            Work::Step(step) => {
+                return Ok(step.map_resume(|next| Resume {
+                    next,
+                    realms: self.realms,
+                }));
+            }
+            Work::Create(cursor) => {
+                let prototype = self.heap.intrinsic(Intrinsic::IteratorHelperPrototype)?;
+                pin!(self.heap.reserve(self.host, self.budget, 1, 0)).await?;
+                let kind = ObjectKind::IteratorHelper(State::Suspended(cursor));
+                let id = self
+                    .heap
+                    .create_object(self.host, self.budget, kind, Some(prototype))?;
+                return Ok(Step::Complete(BuiltinStep::Return(Value::Object(id))));
+            }
+            Work::Yield(mut visit, value) => {
+                visit.cursor.yielded = true;
+                (visit.helper, State::Suspended(visit.cursor), value, false)
+            }
+            Work::Done(helper) => (helper, State::Completed, Value::Undefined, true),
+        };
+        pin!(self.heap.reserve(
+            self.host,
+            self.budget,
+            jillclimb_iterator_result::SLOTS,
+            jillclimb_iterator_result::UNITS
+        ))
+        .await?;
+        let mut batch = self.heap.batch();
+        let result = self
+            .realms
+            .create(self.host, self.budget, &mut batch, value, done)?;
+        batch.commit_kind(
+            self.host,
+            self.budget,
+            helper,
+            ObjectKind::IteratorHelper(state),
+        )?;
+        Ok(Step::Complete(BuiltinStep::Return(Value::Object(result))))
+    }
+}
+
+/// Validate the receiver and arguments before capturing next. Argument
+/// errors close the source even if its next getter is missing or throws.
+pub async fn begin<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    method: IteratorMethod,
+    call: Call<'_>,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    budget.charge(host, Resource::Fuel, 1)?;
+    let Value::Object(iterator) = call.receiver else {
+        return Ok(Step::Complete(TYPE_ERROR));
+    };
+    let realms = Resumption::new(heap.realm());
+    let mut cx = Context {
+        host,
+        budget,
+        heap,
+        realms,
+    };
+    let work = if matches!(
+        method,
+        IteratorMethod::HelperNext | IteratorMethod::HelperReturn
+    ) {
+        cx.helper(iterator, method == IteratorMethod::HelperReturn)?
+    } else if matches!(method, IteratorMethod::Take | IteratorMethod::Drop) {
+        let op = if method == IteratorMethod::Take {
+            Operation::Take
+        } else {
+            Operation::Drop
+        };
+        let step = pin!(jillclimb_primitive::begin(
+            host,
+            cx.budget,
+            cx.heap,
+            call.arg(0),
+            Hint::Number
+        ))
+        .await?;
+        cx.limit(iterator, op, step)?
+    } else if let Value::Object(callback) = call.arg(0)
+        && cx.heap.kind(callback)?.is_callable()
+    {
+        let op = if method == IteratorMethod::Map {
+            Operation::Map(callback)
+        } else if method == IteratorMethod::Filter {
+            Operation::Filter(callback)
+        } else if method == IteratorMethod::FlatMap {
+            Operation::FlatMap(callback)
+        } else {
+            return Err(Fault::InvalidState);
+        };
+        cx.open(iterator, op, 0.0)?
+    } else {
+        cx.invalid(iterator, TYPE_ERROR)?
+    };
+    pin!(cx.finish(work)).await
+}
+
+fn opened<E>(operation: Operation, count: f64, item: Progress) -> Result<Work, Fault<E>> {
+    match item {
+        Progress::Opened(record) => Ok(Work::Create(Cursor {
+            iterator: record.iterator(),
+            next: record.next_method(),
+            operation,
+            count,
+            yielded: false,
+        })),
+        Progress::Step(step) => Ok(Work::Step(
+            step.map_resume(|r| Next::Open(operation, count, r)),
+        )),
+        Progress::Value(_) | Progress::Done => Err(Fault::InvalidState),
+    }
+}

@@ -5,13 +5,13 @@
 use std::collections::TryReserveError;
 use std::future::Future;
 
-use host::Local;
-use jillclimb::{
+use jillclimb_host::Local;
+use jillclimb_interpreter::{
     Budget, Checkpoint, CompileOptions, Goal, HostBinding, LowerHost, ModuleKey, ModuleLoader,
     ModuleRequest, ModuleResolution, ModuleSlot, ParseHost, Policy, Pristine, Program, Realm,
     Resource, Runtime, SnapshotReader, Timeout, Value, compile, parse,
 };
-use snapshot_examples::{Encoding, Output};
+use jillclimb_snapshot_examples::{Encoding, Output};
 
 struct Loader;
 
@@ -20,7 +20,7 @@ impl ModuleLoader for Loader {
     type ModuleBuffer = Vec<ModuleSlot>;
 
     async fn module_buffer(&self, count: usize) -> Result<Self::ModuleBuffer, Self::Error> {
-        host::storage(count)
+        jillclimb_host::storage(count)
     }
 
     async fn resolve(
@@ -41,7 +41,7 @@ fn run<F>(future: F) -> F::Output
 where
     F: Future + Send,
 {
-    host::run(future)
+    jillclimb_host::run(future)
 }
 
 fn program<H>(host: &H, policy: &Policy, goal: Goal, source: &str) -> Program<H::BytecodeBuffer>

@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_binary")
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+    visibility = ["//jillclimb/runtime/builtins/zone_rules:__pkg__"],
+    deps = [
+        "//jillclimb/runtime/builtins/gregorian",
+        "//jillclimb/runtime/builtins/time_zone",
+    ],
+)

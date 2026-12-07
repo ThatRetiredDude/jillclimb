@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "calendar_fields",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/calendar_fields:__pkg__",
+    ],
+    deps = ["//jillclimb/runtime/builtins/temporal"],
+)

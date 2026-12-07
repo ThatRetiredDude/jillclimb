@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "typed_array_test",
+    size = "small",
+    src = "typed_array_test.rs",
+    deps = [
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/builtins/typed_array",
+    ],
+)

@@ -1,7 +1,0 @@
-load("//build:rust.bzl", "host_library")
-
-host_library(
-    name = "ldml",
-    src = "lib.rs",
-    visibility = ["//jillclimb/collation:__pkg__"],
-)

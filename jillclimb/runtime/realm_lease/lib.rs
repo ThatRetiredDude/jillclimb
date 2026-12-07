@@ -2,7 +2,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use policy::{Budget, Fault, Host};
+use jillclimb_policy::{Budget, Fault, Host};
 
 /// An initially occupied slot. Both operations must be atomic with respect
 /// to each other. The interpreter owns the state while the slot is vacant,

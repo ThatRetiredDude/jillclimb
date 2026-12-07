@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "bytecode_test",
+    src = "bytecode_test.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/policy",
+    ],
+)

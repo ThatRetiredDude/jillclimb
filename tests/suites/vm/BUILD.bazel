@@ -1,0 +1,31 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "bigint_test",
+    src = "bigint_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "buffer_snapshot_test",
+    size = "small",
+    src = "buffer_snapshot_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "view_test",
+    size = "small",
+    src = "view_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

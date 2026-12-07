@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 
-use observations::{Outcome, Result, Sha256, run_batches};
-use subject::{Code, CompileOptions, Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256, run_batches};
+use jillclimb_subject::{Code, CompileOptions, Grants, Observed, Subject};
 
 const OPERATIONS: [(&str, &str); 3] = [
     ("f64_add", "(a, b) => a + b"),

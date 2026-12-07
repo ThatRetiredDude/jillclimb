@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-use jillclimb::{Budget, Fault, Host, Lock, Policy};
-use realm_lease::{ReadLease, WriteLease};
+use jillclimb_interpreter::{Budget, Fault, Host, Lock, Policy};
+use jillclimb_realm_lease::{ReadLease, WriteLease};
 
 struct Slot<T> {
     value: Mutex<Option<T>>,

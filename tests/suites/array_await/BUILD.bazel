@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "codec_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/array_await",
+        "//jillclimb/runtime/builtins/array_from",
+        "//jillclimb/runtime/builtins/array_from_async",
+        "//jillclimb/runtime/builtins/iterator_record",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/object_receiver",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/promise_objects",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/vm_call",
+        "//tests/conformance/host",
+    ],
+)

@@ -2,10 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use compile_fail::check;
+use jillclimb_compile_fail::check;
 
 const READ: &str = r"
-use realm_lease::{Lock, ReadLease};
+use jillclimb_realm_lease::{Lock, ReadLease};
 pub fn read<L: Lock<Option<u32>>>(slot: &L) -> Option<u32> {
     let lease = ReadLease::new(slot)?;
     let value = lease.state()?;
@@ -14,7 +14,7 @@ pub fn read<L: Lock<Option<u32>>>(slot: &L) -> Option<u32> {
 ";
 
 const WRITE: &str = r"
-use realm_lease::{Lock, WriteLease};
+use jillclimb_realm_lease::{Lock, WriteLease};
 pub fn abandon<L: Lock<Option<u32>>>(slot: &L) -> Option<()> {
     let mut lease = WriteLease::new(slot)?;
     let (value, changes) = lease.edit()?;
@@ -25,7 +25,7 @@ pub fn abandon<L: Lock<Option<u32>>>(slot: &L) -> Option<()> {
 ";
 
 const MOVABLE: &str = r"
-use realm_lease::{Lock, ReadLease, WriteLease};
+use jillclimb_realm_lease::{Lock, ReadLease, WriteLease};
 pub fn transfer<T: Send, L: Lock<Option<T>> + Sync>(slot: &L) {
     fn movable(_: impl Send) {}
     movable(ReadLease::new(slot));

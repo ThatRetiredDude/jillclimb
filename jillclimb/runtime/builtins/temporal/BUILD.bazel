@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "temporal",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/calendar",
+        "//jillclimb/runtime/builtins/date_style",
+        "//jillclimb/runtime/builtins/gregorian",
+        "//jillclimb/runtime/builtins/time_zone",
+        "//jillclimb/runtime/builtins/zone_rules",
+    ],
+)

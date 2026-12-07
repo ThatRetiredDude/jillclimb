@@ -6,8 +6,8 @@
 use std::fs;
 use std::path::Path;
 
-use observations::{Outcome, Result};
-use subject::{Code, CompileOptions, Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result};
+use jillclimb_subject::{Code, CompileOptions, Grants, Observed, Subject};
 
 // Original scripts repeat thousands of iterator checks in a single realm.
 // Give every script, control and probe the same finite budget with no retries.
@@ -95,7 +95,7 @@ impl Script {
             }
         };
         // Preserve partial reports, but never credit a truncated script.
-        vec![error.with_detail(&observations::text(&run.output)); self.tests.len()]
+        vec![error.with_detail(&jillclimb_observations::text(&run.output)); self.tests.len()]
     }
 
     fn results(&self, subject: &Subject, text: &str) -> Option<Vec<Outcome>> {
@@ -318,7 +318,7 @@ fn setup(subject: &Subject, root: &Path) -> Result<Code> {
 /// and complete its full source-derived matcher count through the public API.
 #[test]
 fn libjs() -> Result<()> {
-    let root = observations::upstream()?.join("Tests/LibJS/Runtime");
+    let root = jillclimb_observations::upstream()?.join("Tests/LibJS/Runtime");
     let scripts = Script::inventory(&root)?;
     let mut cases = Vec::new();
     for script in &scripts {
@@ -331,7 +331,7 @@ fn libjs() -> Result<()> {
     let setup = setup(&subject, &root)?;
     let mut current = None;
     let mut results = Vec::new();
-    observations::run(cases, |(script, index)| {
+    jillclimb_observations::run(cases, |(script, index)| {
         if current != Some(script.path) {
             results = script.evaluate(&subject, &setup);
             current = Some(script.path);
@@ -345,7 +345,7 @@ fn libjs() -> Result<()> {
 #[test]
 fn matcher_controls() -> Result<()> {
     let subject = Subject::with_fuel(FUEL).map_err(|e| format!("{e:?}"))?;
-    let root = observations::upstream()?.join("Tests/LibJS/Runtime");
+    let root = jillclimb_observations::upstream()?.join("Tests/LibJS/Runtime");
     let setup = setup(&subject, &root)?;
     let mut script = Script {
         path: "controls",

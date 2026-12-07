@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "parser",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb/compiler/parse_class",
+        "//jillclimb/compiler/parse_context",
+        "//jillclimb/compiler/parse_core",
+        "//jillclimb/compiler/parse_expr",
+        "//jillclimb/compiler/parse_function",
+        "//jillclimb/compiler/parse_literal",
+        "//jillclimb/compiler/parse_member",
+        "//jillclimb/compiler/parse_module",
+        "//jillclimb/compiler/parse_regexp",
+        "//jillclimb/compiler/parse_scope",
+        "//jillclimb/compiler/parse_stmt",
+        "//jillclimb/compiler/syntax",
+        "//jillclimb/runtime/policy",
+    ],
+)

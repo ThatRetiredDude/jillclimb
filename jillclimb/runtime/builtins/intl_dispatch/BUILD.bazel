@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "intl_dispatch",
+    src = "lib.rs",
+    visibility = ["//jillclimb/runtime/builtin:__pkg__"],
+    deps = [
+        "//jillclimb/runtime/builtins/collator_builtin",
+        "//jillclimb/runtime/builtins/date_format_call",
+        "//jillclimb/runtime/builtins/display_builtin",
+        "//jillclimb/runtime/builtins/intl_builtin",
+        "//jillclimb/runtime/builtins/locale_builtin",
+        "//jillclimb/runtime/builtins/relative_call",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

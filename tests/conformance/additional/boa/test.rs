@@ -8,8 +8,8 @@
 use std::fmt::Write;
 use std::fs;
 
-use observations::{Outcome, Result, Sha256};
-use subject::{Error, ErrorKind, Grants, Observed, Session, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_subject::{Error, ErrorKind, Grants, Observed, Session, Subject};
 
 // Independently expanded language actions, in upstream order.
 const ACTION_DIGEST: &str = "2f6f3fabbc3182fa6e409b4d726d6091fc67ad68fbf0b9a5c599284bffe532a5";
@@ -413,7 +413,7 @@ fn digest(cases: &[(String, Vec<Action>)]) -> Result<String> {
 }
 
 fn inventory() -> Result<Vec<(String, Vec<Action>)>> {
-    let root = observations::upstream()?.join("core/engine/src");
+    let root = jillclimb_observations::upstream()?.join("core/engine/src");
     let engine = fs::read_to_string(root.join("lib.rs"))?;
     let mut reader = Reader::new(&engine);
     reader.through("Inner::RunHarness => {")?;
@@ -434,7 +434,7 @@ fn map_and_regexp() -> Result<()> {
     let cases = inventory()?;
     assert_eq!(digest(&cases)?, ACTION_DIGEST);
     let subject = Subject::new()?;
-    observations::run(cases, |actions| sequence(&subject, &actions))
+    jillclimb_observations::run(cases, |actions| sequence(&subject, &actions))
 }
 
 /// Unknown macros, implementation callbacks and missing actions fail closed.

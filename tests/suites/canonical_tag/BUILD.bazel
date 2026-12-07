@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "canonical_tag_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/canonical_tag",
+        "//jillclimb/runtime/builtins/language_tag",
+    ],
+)

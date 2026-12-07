@@ -1,0 +1,340 @@
+//! Codec and budget boundary tests.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::error::Error;
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
+
+const VERSION: u32 = 1;
+
+#[derive(Default)]
+struct TestHost(AtomicBool);
+
+impl Host for TestHost {
+    type Error = Infallible;
+
+    fn cancelled(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+}
+
+#[derive(Clone, Default)]
+struct Fields(VecDeque<Atom>);
+
+impl Writer for Fields {
+    type Error = Infallible;
+
+    fn write(&mut self, atom: Atom) -> Result<(), Infallible> {
+        self.0.push_back(atom);
+        Ok(())
+    }
+}
+
+impl Reader for Fields {
+    type Error = Infallible;
+
+    fn read(&mut self) -> Result<Option<Atom>, Infallible> {
+        Ok(self.0.pop_front())
+    }
+}
+
+struct Refuse;
+
+impl Writer for Refuse {
+    type Error = fmt::Error;
+
+    fn write(&mut self, _: Atom) -> Result<(), fmt::Error> {
+        Err(fmt::Error)
+    }
+}
+
+impl Reader for Refuse {
+    type Error = fmt::Error;
+
+    fn read(&mut self) -> Result<Option<Atom>, fmt::Error> {
+        Err(fmt::Error)
+    }
+}
+
+/// Field types preserve signed zero, UTF-16 code units and handle identities.
+#[test]
+fn round_trip() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    let mut tape = Fields::default();
+    let values = [
+        Value::Undefined,
+        Value::Null,
+        Value::Boolean(false),
+        Value::Boolean(true),
+        Value::Number(-0.0),
+        Value::Number(f64::NAN),
+        Value::String(StringId::new(1)),
+        Value::Object(ObjectId::new(2)),
+        Value::Object(ObjectId::new(2)),
+        Value::Symbol(SymbolId::new(3)),
+        Value::BigInt(BigIntId::new(4)),
+    ];
+    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+    out.u16(0xdfff).unwrap();
+    out.flag(true).unwrap();
+    out.size(values.len()).unwrap();
+    for v in values {
+        out.value(v).unwrap();
+    }
+    let checkpoint = out.finish().unwrap();
+    let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+    assert_eq!(input.u16().unwrap(), 0xdfff);
+    assert!(input.flag().unwrap());
+    assert_eq!(input.size().unwrap(), values.len());
+    for v in values {
+        let actual = input.value().unwrap();
+        match (v, actual) {
+            (Value::Number(expected), Value::Number(number)) => {
+                assert_eq!(expected.to_bits(), number.to_bits())
+            }
+            _ => assert_eq!(actual, v),
+        }
+    }
+    input.finish().unwrap();
+}
+
+/// The saved ceilings and cumulative usage survive a more permissive host.
+/// A stricter override must accommodate spent work before the codec runs.
+#[test]
+fn authority_stays_outside_the_stream() {
+    let host = TestHost::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(10));
+    let mut budget = Budget::new(&policy);
+    budget.charge(&host, Resource::Fuel, 9).unwrap();
+    budget.charge(&host, Resource::Jobs, 1).unwrap();
+    budget.charge(&host, Resource::Modules, 2).unwrap();
+    budget.charge(&host, Resource::MemoryBytes, 16).unwrap();
+    let mut tape = Fields::default();
+    let checkpoint = Encoder::new(&host, &mut tape, &budget, VERSION)
+        .unwrap()
+        .finish()
+        .unwrap();
+    assert_eq!(tape.0, [Atom::U32(VERSION)]);
+    assert_eq!(checkpoint.bytes(), 4);
+    assert_eq!(checkpoint.budget().used(Resource::Fuel), 9);
+
+    let mut stricter = Policy::permissive();
+    stricter.set(Resource::Fuel, Limit::Finite(8));
+    assert!(matches!(
+        Decoder::new(&host, &mut tape, &checkpoint, &stricter, VERSION),
+        Err(SnapshotError::Fault(Fault::Exhausted(Resource::Fuel)))
+    ));
+    let (input, mut state) = Decoder::new(
+        &host,
+        &mut tape,
+        &checkpoint,
+        &Policy::permissive(),
+        VERSION,
+    )
+    .unwrap();
+    for &resource in Resource::ALL {
+        assert_eq!(input.expected(resource), budget.used(resource));
+    }
+    assert_eq!(state.used(Resource::Modules), 0);
+    state.charge(&host, Resource::Modules, 1).unwrap();
+    assert_eq!(input.expected(Resource::Modules), 2);
+    assert_eq!(input.expected(Resource::Jobs), 1);
+    assert_eq!(checkpoint.budget().used(Resource::MemoryBytes), 16);
+    assert_eq!(state.used(Resource::MemoryBytes), 0);
+    input.require_memory(&state, 16).unwrap();
+    state.charge(&host, Resource::MemoryBytes, 1).unwrap();
+    assert_eq!(
+        input.require_memory(&state, 16),
+        Err(SnapshotError::Invalid)
+    );
+    input.finish().unwrap();
+    assert_eq!(state.policy(), &policy);
+    assert_eq!(state.used(Resource::Jobs), 0);
+    state.charge(&host, Resource::Fuel, 1).unwrap();
+    assert_eq!(
+        state.charge(&host, Resource::Fuel, 1),
+        Err(Fault::Exhausted(Resource::Fuel))
+    );
+    assert!(matches!(
+        Checkpoint::from_trusted_parts(&host, &state, 4),
+        Err(Fault::Exhausted(Resource::Fuel))
+    ));
+}
+
+/// Inclusive work and byte ceilings apply to each operation, even with other
+/// quotas disabled. Refused exports do not consume realm fuel.
+#[test]
+fn inclusive_quotas() {
+    let host = TestHost::default();
+    for (resource, needed) in [(Resource::SnapshotBytes, 6), (Resource::SnapshotWork, 3)] {
+        let mut policy = Policy::permissive();
+        policy.set(resource, Limit::Finite(needed));
+        let budget = Budget::new(&policy);
+        let mut tape = Fields::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+        out.work(1).unwrap();
+        out.u16(1).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+        input.work(1).unwrap();
+        input.u16().unwrap();
+        input.finish().unwrap();
+
+        let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+        out.work(1).unwrap();
+        out.u16(1).unwrap();
+        assert_eq!(
+            out.u8(1),
+            Err(SnapshotError::Fault(Fault::Exhausted(resource)))
+        );
+        assert_eq!(
+            out.finish().unwrap_err(),
+            SnapshotError::Fault(Fault::Exhausted(resource))
+        );
+        assert_eq!(budget.used(Resource::Fuel), 0);
+
+        policy.set(resource, Limit::Finite(0));
+        assert!(
+            matches!(Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION),
+            Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource)
+        );
+        let zero = Budget::new(&policy);
+        assert!(matches!(Encoder::new(&host, &mut tape, &zero, VERSION),
+            Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource));
+    }
+}
+
+/// Corrupt type tags, unknown versions, incomplete fields and trailing data
+/// fail without changing the trusted checkpoint.
+#[test]
+fn rejects_malformed() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let budget = Budget::new(&policy);
+    let mut tape = Fields::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+    out.u8(9).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let mut wrong_version = tape.clone();
+    assert!(matches!(
+        Decoder::new(&host, &mut wrong_version, &checkpoint, &policy, VERSION + 1),
+        Err(SnapshotError::Version)
+    ));
+    for probe in 0..3 {
+        let mut data = tape.clone();
+        let (mut input, _) = Decoder::new(&host, &mut data, &checkpoint, &policy, VERSION).unwrap();
+        let error = match probe {
+            0 => input.value().unwrap_err(),
+            1 => input.flag().unwrap_err(),
+            _ => input.u64().unwrap_err(),
+        };
+        assert_eq!(error, SnapshotError::Invalid);
+    }
+    let mut short = tape.clone();
+    short.0.pop_back();
+    let (mut input, _) = Decoder::new(&host, &mut short, &checkpoint, &policy, VERSION).unwrap();
+    assert_eq!(
+        input.require_remaining(usize::MAX),
+        Err(SnapshotError::Incomplete)
+    );
+    assert_eq!(input.u8(), Err(SnapshotError::Incomplete));
+
+    tape.0.push_back(Atom::U8(0));
+    let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+    input.u8().unwrap();
+    assert_eq!(input.finish(), Err(SnapshotError::Trailing));
+}
+
+/// Unaccounted frames and host calls block export. Codec errors keep their
+/// type, and cancellation is polled even in the permissive preset.
+#[test]
+fn busy_refusal_and_cancellation() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut tape = Fields::default();
+    for resource in [Resource::HostOperations, Resource::Frames] {
+        let guard = budget.reserve(&host, resource, 1).unwrap();
+        assert!(matches!(
+            Encoder::new(&host, &mut tape, &guard, VERSION),
+            Err(SnapshotError::Busy)
+        ));
+    }
+    host.0.store(true, Relaxed);
+    assert!(matches!(
+        Encoder::new(&host, &mut tape, &budget, VERSION),
+        Err(SnapshotError::Fault(Fault::Cancelled))
+    ));
+    host.0.store(false, Relaxed);
+    budget.check(&host).unwrap();
+    assert!(tape.0.is_empty());
+    let Err(error) = Encoder::new(&host, &mut Refuse, &budget, VERSION) else {
+        panic!("writer refusal ignored")
+    };
+    assert!(error.source().unwrap().is::<fmt::Error>());
+
+    let out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+    host.0.store(true, Relaxed);
+    assert!(matches!(
+        out.finish(),
+        Err(SnapshotError::Fault(Fault::Cancelled))
+    ));
+    host.0.store(false, Relaxed);
+    tape.0.clear();
+    let checkpoint = Encoder::new(&host, &mut tape, &budget, VERSION)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let Err(error) = Decoder::new(&host, &mut Refuse, &checkpoint, &policy, VERSION) else {
+        panic!("reader refusal ignored")
+    };
+    assert!(error.source().unwrap().is::<fmt::Error>());
+    let (input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+    host.0.store(true, Relaxed);
+    assert!(matches!(
+        input.finish(),
+        Err(SnapshotError::Fault(Fault::Cancelled))
+    ));
+}
+
+/// Only the exact number of parked frames can be captured. Any active
+/// host service prevents export even when the number of frames matches.
+#[test]
+fn parked_frames() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut tape = Fields::default();
+    budget.charge(&host, Resource::Frames, 2).unwrap();
+    for count in [0, 1, 3] {
+        assert!(matches!(
+            Encoder::with_suspensions(&host, &mut tape, &budget, VERSION, count),
+            Err(SnapshotError::Busy)
+        ));
+    }
+    let service = budget.reserve(&host, Resource::HostOperations, 1).unwrap();
+    assert!(matches!(
+        Encoder::with_suspensions(&host, &mut tape, &service, VERSION, 2),
+        Err(SnapshotError::Busy)
+    ));
+    drop(service);
+    assert!(tape.0.is_empty());
+    let checkpoint = Encoder::with_suspensions(&host, &mut tape, &budget, VERSION, 2)
+        .unwrap()
+        .finish()
+        .unwrap();
+    let (input, state) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+    assert_eq!(input.expected(Resource::Frames), 2);
+    assert_eq!(state.used(Resource::Frames), 0);
+    input.finish().unwrap();
+}

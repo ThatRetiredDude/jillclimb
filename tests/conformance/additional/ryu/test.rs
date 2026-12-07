@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use decimal_spelling::shortest;
-use observations::{Outcome, Sha256};
-use subject::{Code, CompileOptions, Grants, Observed, Subject};
+use jillclimb_decimal_spelling::shortest;
+use jillclimb_observations::{Outcome, Sha256};
+use jillclimb_subject::{Code, CompileOptions, Grants, Observed, Subject};
 
 struct Case {
     number: f64,
@@ -190,13 +190,14 @@ fn scientific_projection() {
 
 /// Every distinct operand must return the exact upstream spelling projected to JS.
 #[test]
-fn profile() -> observations::Result<()> {
-    let input = fs::read_to_string(observations::upstream()?.join("ryu/tests/d2s_test.cc"))?;
+fn profile() -> jillclimb_observations::Result<()> {
+    let input =
+        fs::read_to_string(jillclimb_observations::upstream()?.join("ryu/tests/d2s_test.cc"))?;
     let subject = Subject::new()?;
     let projection = subject
         .compile("(n => n.toString())", CompileOptions::default())
         .map_err(Outcome::from);
-    observations::run(Case::inventory(&input), |case| match &projection {
+    jillclimb_observations::run(Case::inventory(&input), |case| match &projection {
         Ok(code) => case.evaluate(&subject, code),
         Err(reason) => reason.clone(),
     })

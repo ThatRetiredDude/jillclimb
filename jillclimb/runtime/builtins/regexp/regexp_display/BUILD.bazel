@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_display",
+    src = "lib.rs",
+    visibility = ["//jillclimb/runtime/builtins/regexp/regexp_get:__pkg__"],
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_escape",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

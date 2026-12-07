@@ -7,8 +7,8 @@
 use std::fs;
 use std::iter::repeat_n;
 
-use observations::{Outcome, Result, Sha256, run, text, upstream};
-use subject::{Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256, run, text, upstream};
+use jillclimb_subject::{Grants, Observed, Subject};
 
 const DIRECTORY: &str = "tests/ecmascript/bi-json";
 

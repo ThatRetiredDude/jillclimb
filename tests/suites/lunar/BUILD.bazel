@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "lunar_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/gregorian",
+        "//jillclimb/runtime/builtins/lunar",
+    ],
+)

@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{self, Command, ExitCode};
 
-use coverage::{Action, declare_child, register_child, sha256};
+use jillclimb_coverage::{Action, declare_child, register_child, sha256};
 
 const DIRECTORY: &str = "JILLCLIMB_COVERAGE_DIRECTORY";
 

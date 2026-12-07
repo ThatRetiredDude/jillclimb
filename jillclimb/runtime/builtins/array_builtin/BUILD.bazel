@@ -1,0 +1,27 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "array_builtin",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/array_concat",
+        "//jillclimb/runtime/builtins/array_deque",
+        "//jillclimb/runtime/builtins/array_edit",
+        "//jillclimb/runtime/builtins/array_like",
+        "//jillclimb/runtime/builtins/array_search",
+        "//jillclimb/runtime/builtins/array_slice",
+        "//jillclimb/runtime/builtins/array_species",
+        "//jillclimb/runtime/builtins/array_splice",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/constructor_prototype",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

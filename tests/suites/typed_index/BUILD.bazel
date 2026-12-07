@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "typed_index_test",
+    size = "small",
+    src = "test.rs",
+    deps = ["//jillclimb/runtime/builtins/typed_index"],
+)

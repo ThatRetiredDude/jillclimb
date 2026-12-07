@@ -1,22 +1,5 @@
-load("//build:rust.bzl", "host_binary", "host_test")
-
-host_binary(
-    name = "embedder",
-    testonly = True,
-    src = "main.rs",
-    visibility = ["//conformance:__pkg__"],
-    deps = [
-        "//conformance/embedder/fixtures",
-        "//conformance/embedder/services",
-        "//conformance/host",
-        "//jillclimb",
-        "//jillclimb/fingerprint",
-    ],
-)
-
-host_test(
+# Preserve the original top-level validation command.
+test_suite(
     name = "embedder_test",
-    src = "embedder_test.rs",
-    data = [":embedder"],
-    env = {"EMBEDDER": "$(rootpath :embedder)"},
+    tests = ["//tests/conformance/embedder:embedder_test"],
 )

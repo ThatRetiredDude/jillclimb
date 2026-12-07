@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "view_builtin_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/array_like",
+        "//jillclimb/runtime/builtins/buffer_builtin",
+        "//jillclimb/runtime/builtins/typed_array",
+        "//jillclimb/runtime/builtins/typed_index",
+        "//jillclimb/runtime/builtins/view_builtin",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+        "//tests/suites/heap_test_host",
+    ],
+)

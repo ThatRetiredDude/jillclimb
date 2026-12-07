@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use subject::{Capability, CompileOptions, Error, ErrorKind, Grants, Observed, Resource, Subject};
+use jillclimb_subject::{
+    Capability, CompileOptions, Error, ErrorKind, Grants, Observed, Resource, Subject,
+};
 
 /// Compilation alone never invokes code. A single session shares declarations,
 /// and subsequent cases never inherit globals or a previous evaluation grant.

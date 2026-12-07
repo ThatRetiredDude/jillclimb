@@ -1,0 +1,274 @@
+//! Explicit, per-evaluation authority for static module requests.
+
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::error::Error;
+use core::future::Future;
+use core::pin::pin;
+
+use jillclimb_bytecode::{Constant, ConstantId, Goal, ModuleEntry, ModuleEntryId, Program};
+use jillclimb_call::ErrorKind;
+use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource};
+use jillclimb_table::{LinkError, ModuleKey, ModuleSlot, Position, Table, attribute};
+
+/// Only the selected loader may name a dependency. There is no implicit
+/// search path, URL resolver or fallback. A key denotes one module within
+/// this evaluation. Both storage views must expose the same stable slots.
+pub trait ModuleLoader: Sync {
+    type Error: Error + Send + 'static;
+    type ModuleBuffer: AsRef<[ModuleSlot]> + AsMut<[ModuleSlot]> + Send;
+
+    fn module_buffer(
+        &self,
+        slots: usize,
+    ) -> impl Future<Output = Result<Self::ModuleBuffer, Self::Error>> + Send;
+
+    /// Validate all attributes and the exact
+    /// UTF-16 specifier before granting access. Pending requests must release
+    /// their resources on drop and wake the executor on cancellation.
+    fn resolve(
+        &self,
+        referrer: ModuleKey,
+        request: ModuleRequest<'_>,
+    ) -> impl Future<Output = Result<ModuleResolution, Self::Error>> + Send;
+}
+
+/// A denial is terminal. A loader may report a guest error such as a
+/// syntax error encountered compiling a requested module.
+#[derive(Clone, Copy, Debug)]
+pub enum ModuleResolution {
+    Module(ModuleKey),
+    Denied,
+    Rejected(ErrorKind),
+}
+
+/// Read-only decoded names. Attribute keys are sorted by UTF-16 code units.
+pub struct ModuleRequest<'a> {
+    program: Program<&'a [u8]>,
+    specifier: ConstantId,
+    attributes: &'a [ModuleSlot],
+}
+
+impl ModuleRequest<'_> {
+    pub fn specifier(&self) -> Option<impl ExactSizeIterator<Item = u16> + Clone + '_> {
+        self.text(self.specifier)
+    }
+
+    pub const fn attributes(&self) -> usize {
+        self.attributes.len()
+    }
+
+    pub fn attribute(
+        &self,
+        index: usize,
+    ) -> Option<(
+        impl ExactSizeIterator<Item = u16> + Clone + '_,
+        impl ExactSizeIterator<Item = u16> + Clone + '_,
+    )> {
+        let (key, value) = attribute(self.attributes.get(index)?)?;
+        Some((self.text(key)?, self.text(value)?))
+    }
+
+    fn text(&self, id: ConstantId) -> Option<impl ExactSizeIterator<Item = u16> + Clone + '_> {
+        let Constant::String(text) = self.program.constant(id)? else {
+            return None;
+        };
+        self.program.text(text)
+    }
+}
+
+/// Inspect a static request when preparing a registry. Non-request rows
+/// return None. This inspection grants no loading authority.
+pub fn module_specifier<B>(
+    program: &Program<B>,
+    index: u32,
+) -> Option<impl ExactSizeIterator<Item = u16> + Clone + '_>
+where
+    B: AsRef<[u8]>,
+{
+    let ModuleEntry::Request { specifier } = program.module_entry(ModuleEntryId(index))? else {
+        return None;
+    };
+    let Constant::String(text) = program.constant(specifier)? else {
+        return None;
+    };
+    program.text(text)
+}
+
+/// Discover dependencies in source order. Complete each DFS node once and
+/// record the postorder for synchronous evaluation, even across cycles.
+pub async fn load<H, B, L>(
+    table: &mut Table<'_, H, B>,
+    memory: &mut Reservation<'_>,
+    root: ModuleKey,
+    loader: &L,
+) -> Result<ModuleKey, LinkError<H::Error>>
+where
+    H: Host,
+    B: AsRef<[u8]>,
+    L: ModuleLoader<Error = H::Error>,
+{
+    let host = table.host;
+    let mut current = Some(root);
+    let mut head = None;
+    let mut tail = None;
+    let mut count = 0_usize;
+    while let Some(key) = current {
+        memory.charge(host, Resource::Fuel, 1)?;
+        if !table.node(key)?.active {
+            let program = table.program(key)?;
+            if program.options().goal != Goal::Module {
+                return Err(Fault::InvalidState.into());
+            }
+            program.admit(host, memory)?;
+            count = count.checked_add(1).ok_or(Fault::Overflow)?;
+            // Validate the full reachable prefix before calling another
+            // resolver. Actual retained charges transfer on instantiation.
+            drop(memory.reserve(host, Resource::Modules, count)?);
+            memory.grow(host, program.byte_len())?;
+            table.node_mut(key)?.active = true;
+        }
+
+        let node = table.node(key)?;
+        if node.cursor == node.entries {
+            current = node.previous;
+            if let Some(last) = tail {
+                table.node_mut(last)?.next = Some(key);
+            } else {
+                head = Some(key);
+            }
+            tail = Some(key);
+            continue;
+        }
+        let at = Position {
+            key,
+            index: node.cursor,
+        };
+        let entry = table.entry(at)?;
+        let cursor = at.index.checked_add(1).ok_or(Fault::Overflow)?;
+        table.node_mut(key)?.cursor = cursor;
+        if let ModuleEntry::Request { specifier } = entry {
+            attributes(table, memory, at)?;
+            let target = if let Some(loaded) = previous(table, memory, at, specifier)? {
+                loaded
+            } else {
+                let request = ModuleRequest {
+                    program: table.program(key)?.borrowed().ok_or(Fault::Capacity)?,
+                    specifier,
+                    attributes: table.attributes(at)?,
+                };
+                match pin!(memory.host_call(host, || loader.resolve(key, request))).await? {
+                    ModuleResolution::Module(key) => key,
+                    ModuleResolution::Denied => {
+                        return Err(Fault::MissingCapability(Capability::ModuleLoader).into());
+                    }
+                    ModuleResolution::Rejected(kind) => return Err(LinkError::Guest(kind)),
+                }
+            };
+            table.row_mut(at)?.target = Some(target);
+            table.node_mut(key)?.request = Some(target);
+            if !table.node(target)?.active {
+                table.node_mut(target)?.previous = Some(key);
+                current = Some(target);
+            }
+        } else if matches!(
+            entry,
+            ModuleEntry::Import { .. }
+                | ModuleEntry::ImportNamespace { .. }
+                | ModuleEntry::ExportFrom { .. }
+                | ModuleEntry::ExportNamespace { .. }
+                | ModuleEntry::ExportStar
+        ) {
+            let target = table.node(key)?.request.ok_or(Fault::InvalidState)?;
+            table.row_mut(at)?.target = Some(target);
+        }
+    }
+    head.ok_or(LinkError::Fault(Fault::InvalidState))
+}
+
+/// Select the same dependency for equivalent requests from one referrer,
+/// regardless of escape spelling and source order of attributes.
+fn previous<H, B>(
+    table: &Table<'_, H, B>,
+    budget: &mut Budget,
+    at: Position,
+    source: ConstantId,
+) -> Result<Option<ModuleKey>, Fault<H::Error>>
+where
+    H: Host,
+    B: AsRef<[u8]>,
+{
+    let current = table.attributes(at)?;
+    for index in 0..at.index {
+        budget.charge(table.host, Resource::Fuel, 1)?;
+        let earlier = Position { index, ..at };
+        let ModuleEntry::Request { specifier } = table.entry(earlier)? else {
+            continue;
+        };
+        let old = table.attributes(earlier)?;
+        if old.len() != current.len()
+            || !table
+                .compare(budget, at.name(source), earlier.name(specifier))?
+                .is_eq()
+        {
+            continue;
+        }
+        let mut equal = true;
+        for (old, new) in old.iter().zip(current) {
+            let (x, a) = attribute(old).ok_or(Fault::InvalidState)?;
+            let (y, b) = attribute(new).ok_or(Fault::InvalidState)?;
+            if !table.compare(budget, at.name(x), at.name(y))?.is_eq()
+                || !table.compare(budget, at.name(a), at.name(b))?.is_eq()
+            {
+                equal = false;
+                break;
+            }
+        }
+        if equal {
+            return Ok(Some(table.target(earlier)?));
+        }
+    }
+    Ok(None)
+}
+
+/// Sort the request's contiguous attributes in scratch. The program retains
+/// their source order. The verifier already rejected duplicate keys.
+fn attributes<H, B>(
+    table: &mut Table<'_, H, B>,
+    budget: &mut Budget,
+    at: Position,
+) -> Result<(), Fault<H::Error>>
+where
+    H: Host,
+    B: AsRef<[u8]>,
+{
+    let first = at.index.checked_add(1).ok_or(Fault::Overflow)?;
+    let mut count = 0_usize;
+    for index in first..table.node(at.key)?.entries {
+        budget.charge(table.host, Resource::Fuel, 1)?;
+        let mut pos = Position { index, ..at };
+        let ModuleEntry::Attribute { key, value } = table.entry(pos)? else {
+            break;
+        };
+        while pos.index > first {
+            let prev = Position {
+                index: pos.index.checked_sub(1).ok_or(Fault::InvalidState)?,
+                ..at
+            };
+            let item = table.row(prev)?.attribute.ok_or(Fault::InvalidState)?;
+            if table
+                .compare(budget, at.name(key), at.name(item.0))?
+                .is_gt()
+            {
+                break;
+            }
+            table.row_mut(pos)?.attribute = Some(item);
+            pos = prev;
+        }
+        table.row_mut(pos)?.attribute = Some((key, value));
+        count = count.checked_add(1).ok_or(Fault::Overflow)?;
+    }
+    table.row_mut(at)?.attributes = count;
+    Ok(())
+}

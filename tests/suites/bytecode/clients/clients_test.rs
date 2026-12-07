@@ -2,9 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use compile_fail::check;
+use jillclimb_compile_fail::check;
 
-const JUMP: &str = "use bytecode::{Builder, CodeHost, Forward, Instruction, PatchOwner, Register};
+const JUMP: &str =
+    "use jillclimb_bytecode::{Builder, CodeHost, Forward, Instruction, PatchOwner, Register};
 pub fn jump<H: CodeHost>(builder: &mut Builder<H>) {
     let mut owner = PatchOwner::default();
     let mut writer = builder.writer(&mut owner);
@@ -18,11 +19,11 @@ pub fn jump<H: CodeHost>(builder: &mut Builder<H>) {
 #[test]
 fn jump_requires_target() {
     check(
-        "pub fn jump() -> bytecode::Instruction {
-            bytecode::Instruction::Jump { target: bytecode::Target(0) }
+        "pub fn jump() -> jillclimb_bytecode::Instruction {
+            jillclimb_bytecode::Instruction::Jump { target: jillclimb_bytecode::Target(0) }
         }",
-        "bytecode::Target(0)",
-        "bytecode::ConstantId(0)",
+        "jillclimb_bytecode::Target(0)",
+        "jillclimb_bytecode::ConstantId(0)",
         "E0308",
     );
 }
@@ -31,14 +32,14 @@ fn jump_requires_target() {
 #[test]
 fn load_requires_register() {
     check(
-        "pub fn load() -> bytecode::Instruction {
-            bytecode::Instruction::LoadConstant {
-                dst: bytecode::Register(0),
-                constant: bytecode::ConstantId(0),
+        "pub fn load() -> jillclimb_bytecode::Instruction {
+            jillclimb_bytecode::Instruction::LoadConstant {
+                dst: jillclimb_bytecode::Register(0),
+                constant: jillclimb_bytecode::ConstantId(0),
             }
         }",
-        "bytecode::Register(0)",
-        "bytecode::Target(0)",
+        "jillclimb_bytecode::Register(0)",
+        "jillclimb_bytecode::Target(0)",
         "E0308",
     );
 }
@@ -47,10 +48,10 @@ fn load_requires_register() {
 #[test]
 fn packed_bytes_are_private() {
     check(
-        "pub fn read(program: &mut bytecode::Program<Vec<u8>>) {
-            let _ = program.instruction(bytecode::Target(0));
+        "pub fn read(program: &mut jillclimb_bytecode::Program<Vec<u8>>) {
+            let _ = program.instruction(jillclimb_bytecode::Target(0));
         }",
-        "instruction(bytecode::Target(0))",
+        "instruction(jillclimb_bytecode::Target(0))",
         "buffer.clear()",
         "E0616",
     );
@@ -60,7 +61,7 @@ fn packed_bytes_are_private() {
 #[test]
 fn verified_borrow_cannot_escape() {
     check(
-        "use bytecode::Program;
+        "use jillclimb_bytecode::Program;
         pub fn borrow(original: &Program<Vec<u8>>, _local: Program<Vec<u8>>) -> Option<Program<&[u8]>> {
             original.borrowed()
         }",
@@ -74,7 +75,7 @@ fn verified_borrow_cannot_escape() {
 #[test]
 fn builder_is_not_executable() {
     check(
-        "use bytecode::{Builder, CodeHost, Program};
+        "use jillclimb_bytecode::{Builder, CodeHost, Program};
         pub fn run<H: CodeHost>(program: Program<H::BytecodeBuffer>, _builder: Builder<H>) {
             let _: Program<H::BytecodeBuffer> = program;
         }",
@@ -125,7 +126,7 @@ fn writer_keeps_exclusive_builder() {
 #[test]
 fn live_patch_prevents_recycling_owner() {
     check(
-        "use bytecode::{Builder, CodeHost, Forward, PatchOwner};
+        "use jillclimb_bytecode::{Builder, CodeHost, Forward, PatchOwner};
         pub fn open<H: CodeHost>(a: &mut Builder<H>, b: &mut Builder<H>) {
             let mut first = PatchOwner::default();
             let mut second = PatchOwner::default();

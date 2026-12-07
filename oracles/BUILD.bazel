@@ -1,46 +1,5 @@
-load("//build:rust.bzl", "host_test")
-
-ENGINES = {
-    "BUN": "@oracle_bun//:bun",
-    "NODE": "@oracle_node//:bin/node",
-    "QJS": "@oracle_qjs//file",
-}
-
-PLATFORMS = [
-    "@platforms//cpu:x86_64",
-    "@platforms//os:linux",
-]
-
-host_test(
+# Preserve the original top-level validation command.
+test_suite(
     name = "smoke_test",
-    src = "smoke_test.rs",
-    data = ENGINES.values(),
-    env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
-    target_compatible_with = PLATFORMS,
-)
-
-host_test(
-    name = "differential_test",
-    src = "differential_test.rs",
-    data = ENGINES.values(),
-    env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
-    target_compatible_with = PLATFORMS,
-    deps = [
-        "//conformance/host",
-        "//conformance/snapshot_examples",
-        "//jillclimb",
-    ],
-)
-
-host_test(
-    name = "module_test",
-    src = "module_test.rs",
-    data = ENGINES.values(),
-    env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
-    target_compatible_with = PLATFORMS,
-    deps = [
-        "//conformance/host",
-        "//conformance/snapshot_examples",
-        "//jillclimb",
-    ],
+    tests = ["//tests/oracles:smoke_test"],
 )

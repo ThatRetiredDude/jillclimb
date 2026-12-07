@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "collection_builtin",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/collection_builtin:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/array_like",
+        "//jillclimb/runtime/builtins/collection_constructor",
+        "//jillclimb/runtime/builtins/iterator_result",
+        "//jillclimb/runtime/builtins/map_group",
+        "//jillclimb/runtime/builtins/set_operation",
+        "//jillclimb/runtime/builtins/weak_builtin",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/collection",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -4,7 +4,7 @@ interpreter_library(
     name = "snapshot_layout",
     src = "lib.rs",
     visibility = [
-        "//jillclimb/snapshot:__pkg__",
+        "//jillclimb/runtime/snapshot:__pkg__",
         "//tests/suites/snapshot_layout:__pkg__",
     ],
 )

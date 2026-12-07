@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "duration_format_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/duration",
+        "//jillclimb/runtime/builtins/duration_format",
+        "//jillclimb/runtime/builtins/duration_style",
+        "//jillclimb/runtime/builtins/numbering_system",
+        "//jillclimb/runtime/policy",
+    ],
+)

@@ -9,8 +9,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use observations::{Outcome, Result, Sha256};
-use subject::{Error, ErrorKind, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_subject::{Error, ErrorKind, Observed, Subject};
 
 const DRIVER: &str = include_str!("arithmetic.js");
 const LABELS: &str = include_str!("inputs.tsv");
@@ -210,14 +210,14 @@ fn read_answers(snapshot: &str) -> Result<BTreeMap<&str, &str>> {
 /// the inverse operation, or an isolated `RangeError` with a positive witness.
 #[test]
 fn instant_addition() -> Result<()> {
-    let dir = observations::upstream()?.join("polyfill/test/thorough");
+    let dir = jillclimb_observations::upstream()?.join("polyfill/test/thorough");
     let support = fs::read_to_string(dir.join("support.mjs"))?;
     let inputs = Inputs::read(&support)?;
     let cases = inputs.cases(&fs::read_to_string(
         dir.join("instantaddition.snapshot.json"),
     )?)?;
     let subject = Subject::new()?;
-    observations::run(cases, |case| case.compare(subject.script(&case.script())))
+    jillclimb_observations::run(cases, |case| case.compare(subject.script(&case.script())))
 }
 
 /// Throws during setup, rendering, an inverse or the positive witness must
@@ -299,7 +299,7 @@ fn reject_spurious_matches() -> Result<()> {
 /// Snapshot keys must pair one-to-one with the complete input product.
 #[test]
 fn reject_changed_keys() -> Result<()> {
-    let dir = observations::upstream()?.join("polyfill/test/thorough");
+    let dir = jillclimb_observations::upstream()?.join("polyfill/test/thorough");
     let support = fs::read_to_string(dir.join("support.mjs"))?;
     let inputs = Inputs::read(&support)?;
     let snapshot = fs::read_to_string(dir.join("instantaddition.snapshot.json"))?;

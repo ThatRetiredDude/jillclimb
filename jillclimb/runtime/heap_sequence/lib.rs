@@ -1,0 +1,115 @@
+//! Snapshot records can reserve adjacent slots. Derive the owner of
+//! each captured argument or joint iterator input from the checked prefix.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use jillclimb_heap_record::Record;
+use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
+use jillclimb_object_kind::ObjectKind;
+use jillclimb_policy::{Fault, Host};
+use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
+use jillclimb_value::ObjectId;
+
+#[derive(Clone, Copy)]
+enum Capture {
+    Arguments(ObjectId),
+    Items(ObjectId),
+}
+
+/// Read one record at a time. Finish decoding the record before
+/// entering the heap reconstruction frame. No record buffer is needed.
+pub fn read<'a, H, R>(
+    input: &mut Decoder<'a, H, R>,
+    slots: usize,
+    mut stage: impl FnMut(
+        &mut Decoder<'a, H, R>,
+        Record,
+        u32,
+        Option<ObjectId>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>,
+) -> Result<(), SnapshotError<H::Error, R::Error>>
+where
+    H: Host,
+    R: Reader,
+{
+    let roots = Intrinsic::ALL
+        .len()
+        .checked_add(WellKnownSymbol::ALL.len())
+        .ok_or(Fault::Overflow)?;
+    let mut roots_end = 0;
+    let mut duration_tail = false;
+    let mut capture = None;
+    let mut end = 0;
+    for index in 0..slots {
+        let record = Record::read(input)?;
+        if matches!(record, Record::DurationTail(_)) != duration_tail {
+            return Err(SnapshotError::Invalid);
+        }
+        duration_tail = matches!(
+            record,
+            Record::Object {
+                kind: ObjectKind::Duration(_),
+                ..
+            }
+        );
+        if index == 0 && matches!(record, Record::Root(_)) {
+            if slots < roots {
+                return Err(SnapshotError::Invalid);
+            }
+            roots_end = roots;
+        }
+        if matches!(record, Record::Root(_)) != (index < roots_end) {
+            return Err(SnapshotError::Invalid);
+        }
+        if index >= end {
+            capture = None;
+        }
+        if matches!(record, Record::BoundArgument(_))
+            != matches!(capture, Some(Capture::Arguments(_)))
+            || matches!(record, Record::JointItem(_)) != matches!(capture, Some(Capture::Items(_)))
+        {
+            return Err(SnapshotError::Invalid);
+        }
+        let owner = match capture {
+            Some(Capture::Arguments(id) | Capture::Items(id)) => Some(id),
+            None => None,
+        };
+        let slot = u32::try_from(index).map_err(|_| Fault::Overflow)?;
+        if let Record::Object { kind, .. } = &record {
+            let following = if let ObjectKind::BoundFunction { count, .. } = kind {
+                // The owner and a mandatory receiver precede the arguments.
+                Some((Capture::Arguments(ObjectId::new(slot)), *count, 2))
+            } else if let ObjectKind::JointIterator(joint) = kind {
+                Some((Capture::Items(ObjectId::new(slot)), joint.count, 1))
+            } else {
+                None
+            };
+            if let Some((next, count, prefix)) = following {
+                let count = usize::try_from(count).map_err(|_| Fault::Overflow)?;
+                end = index
+                    .checked_add(count)
+                    .and_then(|n| n.checked_add(prefix))
+                    .filter(|&n| n <= slots)
+                    .ok_or(SnapshotError::Invalid)?;
+                capture = Some(next);
+            }
+        }
+        // The primary table owns the shared well-known symbols. Each
+        // subsequent realm marker requires a full table of intrinsic roots.
+        if matches!(record, Record::Realm(_)) {
+            if roots_end == 0 {
+                return Err(SnapshotError::Invalid);
+            }
+            roots_end = index
+                .checked_add(1)
+                .and_then(|start| start.checked_add(Intrinsic::ALL.len()))
+                .filter(|&end| end <= slots)
+                .ok_or(SnapshotError::Invalid)?;
+        }
+        stage(input, record, slot, owner)?;
+    }
+    if duration_tail {
+        return Err(SnapshotError::Invalid);
+    }
+    Ok(())
+}

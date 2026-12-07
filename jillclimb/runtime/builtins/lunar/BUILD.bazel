@@ -1,0 +1,22 @@
+load("//build:rust.bzl", "interpreter_library")
+
+exports_files(["LICENSE"])
+
+genrule(
+    name = "tables",
+    srcs = ["years.txt"],
+    outs = ["tables.in"],
+    cmd = "$(location //build/generators/lunar:generate) $(location years.txt) > $@",
+    tools = ["//build/generators/lunar:generate"],
+)
+
+interpreter_library(
+    name = "lunar",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/lunar:__pkg__",
+    ],
+    deps = ["//jillclimb/runtime/builtins/gregorian"],
+)

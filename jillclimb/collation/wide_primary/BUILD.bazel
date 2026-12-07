@@ -1,7 +1,0 @@
-load("//build:rust.bzl", "interpreter_library")
-
-interpreter_library(
-    name = "wide_primary",
-    src = "lib.rs",
-    visibility = ["//jillclimb/collation:__subpackages__"],
-)

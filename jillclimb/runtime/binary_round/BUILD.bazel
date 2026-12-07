@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "binary_round",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/builtins/bigint_convert:__pkg__",
+        "//jillclimb/runtime/builtins/math_sum:__pkg__",
+        "//jillclimb/runtime/builtins/number_parse:__pkg__",
+    ],
+)

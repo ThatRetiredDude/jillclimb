@@ -1,0 +1,1051 @@
+//! Adversarial verification through the typed bytecode construction boundary.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::error::Error;
+use std::future::pending;
+use std::io;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
+
+use jillclimb_bytecode::{
+    BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, ConstantId,
+    Cursor, Declaration, Forward, Function, FunctionKind, Instruction, Layout, PatchOwner, Program,
+    Register, Sections, Target, Text, UnaryOp,
+};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Reservation, Resource};
+
+const RETURN: Instruction = Instruction::Return { src: Register(0) };
+const TINY: Layout = layout(1, 0, 1);
+
+#[derive(Default)]
+struct Storage {
+    mode: Mode,
+    cancelled: AtomicBool,
+    token: Arc<()>,
+    requests: AtomicUsize,
+    visible: Arc<Mutex<Option<usize>>>,
+}
+
+impl Storage {
+    async fn builder<'a>(
+        &self,
+        budget: &'a mut Budget,
+        layout: Layout,
+    ) -> Result<(Builder<Self>, Reservation<'a>), Fault<io::Error>> {
+        Builder::new(self, budget, "", CompileOptions::default(), layout).await
+    }
+
+    fn verify_one(&self, budget: &mut Budget, registers: u32) -> Result<usize, Fault<io::Error>> {
+        let layout = Layout { registers, ..TINY };
+        let (mut code, mut guard) = ready(self.builder(budget, layout))?;
+        code.emit(RETURN).unwrap();
+        let program = ready(code.finish(self, &mut guard))?;
+        assert_eq!(guard.used(Resource::MemoryBytes), program.byte_len());
+        Ok(program.byte_len())
+    }
+
+    fn assert_released(&self, budget: &Budget) {
+        assert_eq!(Arc::strong_count(&self.token), 1);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+}
+
+impl Host for Storage {
+    type Error = io::Error;
+
+    fn cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
+    }
+}
+
+impl jillclimb_bytecode::PatternHost for Storage {
+    type PatternBuffer = Vec<jillclimb_bytecode::PatternSlot>;
+
+    async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(io::Error::other)?;
+        rows.resize_with(count, jillclimb_bytecode::PatternSlot::default);
+        Ok(rows)
+    }
+}
+
+impl CodeHost for Storage {
+    type BytecodeBuffer = Buffer;
+    type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(io::Error::other)?;
+        rows.resize_with(count, jillclimb_bytecode::VerificationSlot::default);
+        Ok(rows)
+    }
+
+    async fn bytecode_buffer(&self, bytes: usize) -> Result<Buffer, Self::Error> {
+        self.requests.fetch_add(1, Relaxed);
+        if self.mode == Mode::Refuse {
+            return Err(io::ErrorKind::QuotaExceeded.into());
+        }
+        assert!(bytes <= 1_048_576, "unexpected request of {bytes} bytes");
+        let end = bytes + usize::from(matches!(self.mode, Mode::Oversized | Mode::Offset));
+        let buffer = Buffer {
+            // Reserve one extra byte so a later view can grow in place.
+            bytes: vec![0xff; end + 1],
+            mode: self.mode,
+            visible: Arc::clone(&self.visible),
+            read_start: usize::from(self.mode == Mode::ShortRead || self.mode == Mode::Offset),
+            write_trim: usize::from(self.mode == Mode::ShortWrite || self.mode == Mode::Offset),
+            _token: Arc::clone(&self.token),
+        };
+        if self.mode == Mode::Suspend {
+            pending::<()>().await;
+        }
+        Ok(buffer)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Mode {
+    #[default]
+    Normal,
+    ShortRead,
+    ShortWrite,
+    Oversized,
+    Offset,
+    Refuse,
+    Suspend,
+    Flip(usize),
+}
+
+struct Buffer {
+    bytes: Vec<u8>,
+    mode: Mode,
+    read_start: usize,
+    write_trim: usize,
+    _token: Arc<()>,
+    visible: Arc<Mutex<Option<usize>>>,
+}
+
+impl Buffer {
+    fn end(&self) -> usize {
+        self.visible.lock().unwrap().unwrap_or(self.bytes.len() - 1)
+    }
+}
+
+impl AsRef<[u8]> for Buffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes[self.read_start..self.end()]
+    }
+}
+
+impl AsMut<[u8]> for Buffer {
+    fn as_mut(&mut self) -> &mut [u8] {
+        let len = self.end() - self.write_trim;
+        if let Mode::Flip(index) = self.mode {
+            self.bytes[index] ^= 1;
+        }
+        &mut self.bytes[..len]
+    }
+}
+
+fn ready<T>(future: impl Future<Output = T>) -> T {
+    let Poll::Ready(result) = pin!(future).poll(&mut Context::from_waker(Waker::noop())) else {
+        panic!("unexpected suspension");
+    };
+    result
+}
+
+const fn layout(registers: u32, constants: u32, instructions: u32) -> Layout {
+    Layout {
+        registers,
+        constants,
+        instructions,
+    }
+}
+
+/// Every operand is checked, even for unreachable instructions and the largest index.
+#[test]
+fn operand_bounds() {
+    let host = Storage::default();
+    let layout = layout(1, 1, 3);
+    let load = |dst, constant| Instruction::LoadConstant { dst, constant };
+    let unary = |dst, src| Instruction::Unary {
+        dst,
+        op: UnaryOp::Minus,
+        src,
+    };
+    let binary = |dst, left, right| Instruction::Binary {
+        dst,
+        op: BinaryOp::Add,
+        left,
+        right,
+    };
+    let zero = Register(0);
+    for index in [0, 1, u32::MAX] {
+        let operand = Register(index);
+        for instruction in [
+            load(operand, ConstantId(0)),
+            load(zero, ConstantId(index)),
+            unary(operand, zero),
+            unary(zero, operand),
+            binary(operand, zero, zero),
+            binary(zero, operand, zero),
+            binary(zero, zero, operand),
+            Instruction::Move {
+                dst: operand,
+                src: zero,
+            },
+            Instruction::Move {
+                dst: zero,
+                src: operand,
+            },
+            Instruction::Branch {
+                test: operand,
+                when: Condition::Truthy,
+                target: Target(0),
+            },
+            Instruction::Return { src: operand },
+            Instruction::Throw { src: operand },
+        ] {
+            let mut budget = Budget::new(&Policy::permissive());
+            let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
+            code.constant(Constant::Null).unwrap();
+            code.emit(RETURN).unwrap();
+            code.emit(instruction).unwrap();
+            code.emit(RETURN).unwrap();
+            let program = ready(code.finish(&host, &mut guard));
+            if index == 0 {
+                let program = program.unwrap();
+                assert_eq!(program.instruction(Target(1)), Some(instruction));
+            } else {
+                assert!(
+                    matches!(program, Err(Fault::Bytecode(BytecodeError::Operand))),
+                    "{instruction:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A partial constant or instruction table and a fallthrough off the end are invalid.
+#[test]
+fn incomplete_programs() {
+    let host = Storage::default();
+    let fallthrough = Instruction::Unary {
+        dst: Register(0),
+        op: UnaryOp::Void,
+        src: Register(0),
+    };
+    for (layout, instruction) in [
+        (layout(1, 1, 1), RETURN),
+        (layout(1, 0, 2), RETURN),
+        (TINY, fallthrough),
+        (
+            TINY,
+            Instruction::Branch {
+                test: Register(0),
+                when: Condition::Falsy,
+                target: Target(0),
+            },
+        ),
+    ] {
+        let mut budget = Budget::new(&Policy::permissive());
+        let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
+        code.emit(instruction).unwrap();
+        assert!(ready(code.finish(&host, &mut guard)).is_err());
+        drop(guard);
+        host.assert_released(&budget);
+    }
+}
+
+/// A self-loop has a valid target. One past the code and the largest possible
+/// ordinal are invalid even if their bytes would fit in non-code storage.
+#[test]
+fn jump_bounds() {
+    let host = Storage::default();
+    for index in [0, 1, u32::MAX] {
+        let mut budget = Budget::new(&Policy::permissive());
+        let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
+        code.emit(Instruction::Jump {
+            target: Target(index),
+        })
+        .unwrap();
+        let result = ready(code.finish(&host, &mut guard));
+        if index == 0 {
+            assert!(result.is_ok());
+        } else {
+            assert!(matches!(
+                result,
+                Err(Fault::Bytecode(BytecodeError::ControlFlow))
+            ));
+        }
+    }
+}
+
+/// Any change to a reserved instruction, including padding, invalidates the
+/// patch. Neither policy can publish the partly written image.
+#[test]
+fn changed_pending_instruction() {
+    let width = TINY.byte_len(0, Sections::default()).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for index in 0..width {
+            let host = Storage {
+                mode: Mode::Flip(index),
+                ..Storage::default()
+            };
+            let mut budget = Budget::new(&policy);
+            let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
+            let mut owner = PatchOwner::default();
+            let mut writer = code.writer(&mut owner);
+            let patch = writer.forward(Forward::Jump).unwrap();
+            let error = writer.patch(patch, Target(0)).unwrap_err();
+            assert!(matches!(error, Fault::Bytecode(BytecodeError::StalePatch)));
+            assert_eq!(
+                error.source().unwrap().downcast_ref::<BytecodeError>(),
+                Some(&BytecodeError::StalePatch)
+            );
+            assert!(matches!(
+                ready(code.finish(&host, &mut guard)),
+                Err(Fault::Bytecode(BytecodeError::Incomplete))
+            ));
+            drop(guard);
+            host.assert_released(&budget);
+        }
+    }
+}
+
+/// A failed reservation is retryable. A short or oversized view during
+/// resolution leaves the instruction pending even after capacity recovers.
+#[test]
+fn changed_pending_extent() {
+    let layout = layout(1, 0, 2);
+    let size = layout.byte_len(0, Sections::default()).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        for end in [size - 1, size + 1] {
+            let mut budget = Budget::new(&policy);
+            let (mut code, mut guard) = ready(host.builder(&mut budget, layout)).unwrap();
+            let mut owner = PatchOwner::default();
+            let mut writer = code.writer(&mut owner);
+            *host.visible.lock().unwrap() = Some(end);
+            assert!(matches!(
+                writer.forward(Forward::Jump),
+                Err(Fault::Capacity)
+            ));
+            assert_eq!(writer.current(), Target(0));
+            *host.visible.lock().unwrap() = None;
+            let patch = writer.forward(Forward::Jump).unwrap();
+            let to = writer.emit(RETURN).unwrap();
+            *host.visible.lock().unwrap() = Some(end);
+            assert!(matches!(writer.patch(patch, to), Err(Fault::Capacity)));
+            *host.visible.lock().unwrap() = None;
+            assert!(matches!(
+                ready(code.finish(&host, &mut guard)),
+                Err(Fault::Bytecode(BytecodeError::Incomplete))
+            ));
+            drop(guard);
+            host.assert_released(&budget);
+        }
+    }
+}
+
+/// Even a complete last patch grants no right to publish after cancellation.
+#[test]
+fn cancelled_after_patch() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let (mut code, mut guard) = ready(host.builder(&mut budget, TINY)).unwrap();
+        let mut owner = PatchOwner::default();
+        let mut writer = code.writer(&mut owner);
+        let patch = writer.forward(Forward::Jump).unwrap();
+        writer.patch(patch, Target(0)).unwrap();
+        host.cancelled.store(true, Relaxed);
+        assert!(matches!(
+            ready(code.finish(&host, &mut guard)),
+            Err(Fault::Cancelled)
+        ));
+        drop(guard);
+        host.assert_released(&budget);
+    }
+}
+
+/// Impossible and over-budget layouts must fail before requesting backing storage.
+#[test]
+fn layout_preflight() {
+    let host = Storage::default();
+    for layout in [
+        layout(0, 0, 1),
+        layout(1, 0, 0),
+        layout(1, u32::MAX, 1),
+        layout(1, 0, u32::MAX),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        assert!(ready(host.builder(&mut budget, layout)).is_err());
+    }
+    assert_eq!(host.requests.load(Relaxed), 0);
+}
+
+/// Both views of the host buffer are checked. Refusal preserves the host error.
+#[test]
+fn invalid_capacity_and_refusal() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut host = Storage::default();
+        for mode in [
+            Mode::ShortRead,
+            Mode::ShortWrite,
+            Mode::Oversized,
+            Mode::Offset,
+            Mode::Refuse,
+        ] {
+            host.mode = mode;
+            let mut budget = Budget::new(&policy);
+            let error = host.verify_one(&mut budget, 1).unwrap_err();
+            if mode == Mode::Refuse {
+                assert!(
+                    matches!(error, Fault::Host(err) if err.kind() == io::ErrorKind::QuotaExceeded)
+                );
+            } else {
+                assert!(matches!(error, Fault::Capacity));
+            }
+            host.assert_released(&budget);
+        }
+        host.mode = Mode::Normal;
+        let mut budget = Budget::new(&policy);
+        host.verify_one(&mut budget, 1).unwrap();
+    }
+}
+
+/// A tiny instruction stream cannot hide excessive register claims. Limiting one
+/// resource under an otherwise permissive policy still enforces its precise boundary.
+#[test]
+fn verification_limits() {
+    let host = Storage::default();
+    let mut baseline = Budget::new(&Policy::permissive());
+    let bytes = host.verify_one(&mut baseline, 17).unwrap();
+    assert_eq!(baseline.used(Resource::VerifyWork), 18);
+    for (resource, needed) in [
+        (Resource::VerifyWork, 18),
+        (Resource::BytecodeBytes, bytes),
+        (Resource::MemoryBytes, bytes),
+        (Resource::HostOperations, 1),
+    ] {
+        for limit in [0, needed - 1, needed, needed + 1] {
+            let mut policy = Policy::permissive();
+            policy.set(resource, Limit::Finite(limit));
+            let mut budget = Budget::new(&policy);
+            let outcome = host.verify_one(&mut budget, 17);
+            if limit < needed {
+                assert!(matches!(outcome, Err(Fault::Exhausted(r)) if r == resource));
+            } else {
+                assert_eq!(outcome.unwrap(), bytes);
+            }
+            host.assert_released(&budget);
+        }
+    }
+    let mut budget = Budget::new(&Policy::default());
+    assert!(matches!(
+        host.verify_one(&mut budget, u32::MAX),
+        Err(Fault::Exhausted(Resource::VerifyWork))
+    ));
+}
+
+/// Dropping a pending request or polling it after cancellation releases
+/// partial storage even when the underlying host future never becomes ready.
+#[test]
+fn interrupted_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage {
+            mode: Mode::Suspend,
+            ..Storage::default()
+        };
+        for resume in [false, true] {
+            let mut budget = Budget::new(&policy);
+            {
+                let mut request = pin!(host.builder(&mut budget, TINY));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(request.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(Arc::strong_count(&host.token), 2);
+                if resume {
+                    host.cancelled.store(true, Relaxed);
+                    assert!(matches!(
+                        request.poll(&mut cx),
+                        Poll::Ready(Err(Fault::Cancelled))
+                    ));
+                }
+            }
+            host.assert_released(&budget);
+        }
+    }
+}
+
+fn private_program(
+    script: &[Instruction],
+    kind: FunctionKind,
+    body: &[Instruction],
+) -> Result<Program<Buffer>, Fault<io::Error>> {
+    private_body(script, private_header(kind), body)
+}
+
+fn private_header(kind: FunctionKind) -> Function {
+    Function {
+        entry: Target(0),
+        registers: 2,
+        kind,
+        strict: true,
+        name: None,
+        length: 0,
+        source_start: 0,
+        source_end: 0,
+    }
+}
+
+fn private_body(
+    script: &[Instruction],
+    mut header: Function,
+    body: &[Instruction],
+) -> Result<Program<Buffer>, Fault<io::Error>> {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let instructions = u32::try_from(script.len() + body.len()).unwrap();
+    let sections = Sections {
+        text_units: 4,
+        functions: 1,
+        module_entries: 0,
+    };
+    let (mut code, mut memory) = ready(Builder::with_sections(
+        &host,
+        &mut budget,
+        "",
+        CompileOptions::default(),
+        layout(2, 4, instructions),
+        sections,
+    ))?;
+    for unit in [0x0123, 0x78, 0x23, 0x78] {
+        code.unit(unit).unwrap();
+    }
+    for constant in [
+        Constant::String(Text { start: 2, len: 2 }),
+        Constant::String(Text { start: 0, len: 2 }),
+        Constant::String(Text { start: 2, len: 1 }),
+        Constant::Undefined,
+    ] {
+        code.constant(constant).unwrap();
+    }
+    header.entry = Target(u32::try_from(script.len()).unwrap());
+    code.function(header).unwrap();
+    for &op in script.iter().chain(body) {
+        code.emit(op).unwrap();
+    }
+    ready(code.finish(&host, &mut memory))
+}
+
+/// Function kinds, argument prologues and strictness cannot carry into
+/// the adjacent body. Valid pairs have identical structural charges.
+#[test]
+fn adjacent_region_roles() {
+    use jillclimb_bytecode::FunctionKind as K;
+    let dst = Register(0);
+    let arguments = Instruction::Arguments { dst, mapped: true };
+    let ready_async = Instruction::Await { dst, src: dst };
+    let base = Instruction::SuperBase { dst };
+    let ctor = Instruction::SuperConstructor { dst };
+    let generator = Instruction::GeneratorStart;
+    let fields = Instruction::RunField { index: 0 };
+    let cases = [
+        (K::Normal, false, arguments, true),
+        (K::Normal, true, arguments, false),
+        (K::Arrow, false, arguments, false),
+        (
+            K::Normal,
+            false,
+            Instruction::EnterBody {
+                parameter_expressions: false,
+            },
+            true,
+        ),
+        (K::Async, true, ready_async, true),
+        (K::Normal, true, ready_async, false),
+        (K::Method, true, base, true),
+        (K::Method, true, ctor, false),
+        (K::Arrow, true, ctor, true),
+        (K::Initializer, true, base, true),
+        (K::Normal, true, base, false),
+        (K::Generator, false, generator, true),
+        (K::Generator, true, RETURN, false),
+        (K::Normal, true, generator, false),
+        (K::Class, true, fields, true),
+        (K::DerivedClass, true, fields, false),
+        (
+            K::DerivedClass,
+            true,
+            Instruction::DerivedStart { fields: 0 },
+            true,
+        ),
+    ];
+    let sections = Sections {
+        functions: 2,
+        ..Sections::default()
+    };
+    let host = Storage::default();
+    for &a in &cases {
+        for &b in &cases {
+            let mut budget = Budget::new(&Policy::default());
+            let (mut code, mut memory) = ready(Builder::with_sections(
+                &host,
+                &mut budget,
+                "",
+                CompileOptions::default(),
+                layout(1, 0, 5),
+                sections,
+            ))
+            .unwrap();
+            code.emit(RETURN).unwrap();
+            let mut valid = true;
+            for (at, (kind, strict, op, allowed)) in [(1, a), (3, b)] {
+                valid &= allowed;
+                code.function(Function {
+                    entry: Target(at),
+                    strict,
+                    ..private_header(kind)
+                })
+                .unwrap();
+                code.emit(op).unwrap();
+                code.emit(RETURN).unwrap();
+            }
+            let result = ready(code.finish(&host, &mut memory));
+            if valid {
+                let program = result.unwrap();
+                // Five registers, five instructions and two function headers.
+                assert_eq!(program.verify_work(), 12);
+                assert_eq!(memory.used(Resource::VerifyWork), 12);
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(Fault::Bytecode(
+                            BytecodeError::Operand | BytecodeError::ControlFlow
+                        ))
+                    ),
+                    "{a:?} then {b:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Static field and block closures have a class home and no declared
+/// parameters or name. Ordinary function metadata cannot impersonate one.
+#[test]
+fn static_initializers() {
+    let make = |dst, class, index| Instruction::StaticInitializer {
+        dst: Register(dst),
+        class: Register(class),
+        function: jillclimb_bytecode::FunctionId(index),
+    };
+    for kind in [FunctionKind::Method, FunctionKind::Initializer] {
+        let op = make(1, 0, 0);
+        let program = private_program(&[op, RETURN], kind, &[RETURN]).unwrap();
+        assert_eq!(program.instruction(Target(0)), Some(op));
+        for bad in [make(2, 0, 0), make(1, 2, 0), make(1, 0, 1)] {
+            assert!(private_program(&[bad, RETURN], kind, &[RETURN]).is_err());
+        }
+        let header = private_header(kind);
+        for bad in [
+            Function {
+                length: 1,
+                ..header
+            },
+            Function {
+                strict: false,
+                ..header
+            },
+            Function {
+                name: Some(ConstantId(0)),
+                ..header
+            },
+            Function {
+                kind: FunctionKind::AsyncMethod,
+                ..header
+            },
+            Function {
+                kind: FunctionKind::Normal,
+                ..header
+            },
+        ] {
+            assert!(private_body(&[op, RETURN], bad, &[RETURN]).is_err());
+        }
+    }
+}
+
+/// All six selectors preserve placement. Private output requires an
+/// anonymous strict method, a valid private spelling and matching accessor arity.
+#[test]
+fn private_methods() {
+    use jillclimb_bytecode::{MethodKind, PrivateMethodKind};
+
+    for (kind, role, is_static) in [
+        (
+            PrivateMethodKind::InstanceMethod,
+            MethodKind::ClassMethod,
+            false,
+        ),
+        (
+            PrivateMethodKind::InstanceGetter,
+            MethodKind::ClassGetter,
+            false,
+        ),
+        (
+            PrivateMethodKind::InstanceSetter,
+            MethodKind::ClassSetter,
+            false,
+        ),
+        (
+            PrivateMethodKind::StaticMethod,
+            MethodKind::ClassMethod,
+            true,
+        ),
+        (
+            PrivateMethodKind::StaticGetter,
+            MethodKind::ClassGetter,
+            true,
+        ),
+        (
+            PrivateMethodKind::StaticSetter,
+            MethodKind::ClassSetter,
+            true,
+        ),
+    ] {
+        assert_eq!(kind.is_static(), is_static);
+        assert_eq!(kind.method_kind(), role);
+        let make = |class, name, id| Instruction::DefinePrivateMethod {
+            class: Register(class),
+            name: ConstantId(name),
+            function: jillclimb_bytecode::FunctionId(id),
+            kind,
+        };
+        let header = private_header(FunctionKind::Method);
+        let script = [make(0, 0, 0), RETURN];
+        let program = private_body(&script, header, &[RETURN]).unwrap();
+        assert_eq!(program.instruction(Target(0)), Some(script[0]));
+        for op in [
+            make(2, 0, 0),
+            make(0, 1, 0),
+            make(0, 2, 0),
+            make(0, 3, 0),
+            make(0, 0, 1),
+        ] {
+            assert!(private_body(&[op, RETURN], header, &[RETURN]).is_err());
+        }
+        for bad in [
+            Function {
+                strict: false,
+                ..header
+            },
+            Function {
+                name: Some(ConstantId(0)),
+                ..header
+            },
+            private_header(FunctionKind::Class),
+            private_header(FunctionKind::Initializer),
+        ] {
+            assert!(private_body(&script, bad, &[RETURN]).is_err());
+        }
+        for length in [1, 2] {
+            let expected =
+                role == MethodKind::ClassMethod || (role == MethodKind::ClassSetter && length == 1);
+            let metadata = Function { length, ..header };
+            assert_eq!(private_body(&script, metadata, &[RETURN]).is_ok(), expected);
+        }
+        let method = role == MethodKind::ClassMethod;
+        assert_eq!(
+            private_program(&script, FunctionKind::AsyncMethod, &[RETURN]).is_ok(),
+            method
+        );
+        for k in [
+            FunctionKind::GeneratorMethod,
+            FunctionKind::AsyncGeneratorMethod,
+        ] {
+            let body = [Instruction::GeneratorStart, RETURN];
+            assert_eq!(private_program(&script, k, &body).is_ok(), method);
+        }
+    }
+}
+
+/// Private list storage must stay disjoint from class operands and
+/// initializer destinations in either instruction order.
+#[test]
+fn classes_cannot_alias_a_list() {
+    use jillclimb_bytecode::{FunctionId, PrivateMethodKind as P};
+
+    let list = Instruction::StartList { list: Cursor(0) };
+    let function = FunctionId(0);
+    let check = |op, valid| {
+        for script in [[list, op, RETURN], [op, list, RETURN]] {
+            let built = private_program(&script, FunctionKind::Method, &[RETURN]);
+            assert_eq!(built.is_ok(), valid, "{script:?}");
+        }
+    };
+    for i in [0, 1, 2, u32::MAX] {
+        let class = Register(i);
+        for kind in [
+            P::InstanceMethod,
+            P::InstanceGetter,
+            P::InstanceSetter,
+            P::StaticMethod,
+            P::StaticGetter,
+            P::StaticSetter,
+        ] {
+            let op = Instruction::DefinePrivateMethod {
+                class,
+                name: ConstantId(0),
+                function,
+                kind,
+            };
+            check(op, i == 0);
+        }
+        for j in [0, 1, 2, u32::MAX] {
+            let op = Instruction::StaticInitializer {
+                dst: Register(j),
+                class,
+                function,
+            };
+            check(op, i == 0 && j == 0);
+        }
+    }
+}
+
+/// Private declarations require a new lexical scope, even in a function
+/// with a separate parameter environment. Only an initializer can add a field.
+#[test]
+fn private_declarations_and_initialization() {
+    let name = ConstantId(0);
+    let declare = Instruction::Declare {
+        name,
+        kind: Declaration::PrivateName,
+    };
+    let script = [
+        Instruction::EnterScope,
+        declare,
+        Instruction::LeaveScope,
+        RETURN,
+    ];
+    let add = Instruction::AddPrivate {
+        object: Register(0),
+        name,
+        value: Register(1),
+    };
+    let kind = FunctionKind::Initializer;
+    let program = private_program(&script, kind, &[add, RETURN]).unwrap();
+    assert!(matches!(
+        program.instruction(Target(1)),
+        Some(Instruction::Declare {
+            name: ConstantId(0),
+            kind: Declaration::PrivateName,
+        })
+    ));
+    assert!(matches!(
+        program.instruction(Target(4)),
+        Some(Instruction::AddPrivate {
+            object: Register(0),
+            name: ConstantId(0),
+            value: Register(1),
+        })
+    ));
+    assert!(private_program(&[add, RETURN], kind, &[RETURN]).is_err());
+    assert!(private_program(&[declare, RETURN], kind, &[RETURN]).is_err());
+    for other in [
+        FunctionKind::Normal,
+        FunctionKind::Class,
+        FunctionKind::Method,
+    ] {
+        assert!(private_program(&script, other, &[add, RETURN]).is_err());
+    }
+    for parameter_expressions in [false, true] {
+        let body = [
+            Instruction::EnterBody {
+                parameter_expressions,
+            },
+            declare,
+            RETURN,
+        ];
+        assert!(private_program(&[RETURN], FunctionKind::Normal, &body).is_err());
+    }
+}
+
+/// Each private operation checks the complete UTF-16 number sign, a
+/// nonempty name and both ordinary registers, even in unreachable code.
+#[test]
+fn private_operands() {
+    let kind = FunctionKind::Initializer;
+    for index in [0, 1, 2, 3, u32::MAX] {
+        let name = ConstantId(index);
+        let declare = Instruction::Declare {
+            name,
+            kind: Declaration::PrivateName,
+        };
+        let script = [Instruction::EnterScope, declare, RETURN];
+        assert_eq!(
+            private_program(&script, kind, &[RETURN]).is_ok(),
+            index == 0
+        );
+        for (object, dst) in [(0, 1), (2, 1), (0, 2)] {
+            let object = Register(object);
+            let dst = Register(dst);
+            let ops = [
+                Instruction::GetPrivate { dst, object, name },
+                Instruction::HasPrivate { dst, object, name },
+                Instruction::SetPrivate {
+                    object,
+                    name,
+                    value: dst,
+                },
+                Instruction::AddPrivate {
+                    object,
+                    name,
+                    value: dst,
+                },
+            ];
+            assert_ne!(ops[0], ops[1]);
+            assert_ne!(ops[2], ops[3]);
+            for op in ops {
+                let program = private_program(&[RETURN], kind, &[RETURN, op, RETURN]);
+                assert_eq!(program.is_ok(), index == 0 && object.0 < 2 && dst.0 < 2);
+                if let Ok(program) = program {
+                    assert_eq!(program.instruction(Target(2)), Some(op));
+                    let list = Instruction::StartList { list: Cursor(0) };
+                    assert!(private_program(&[RETURN], kind, &[op, list, RETURN]).is_err());
+                }
+            }
+        }
+    }
+}
+
+/// No control transfer may skip scope entry and enter a private declaration
+/// batch. An object environment also cannot substitute for a class's scope.
+#[test]
+fn private_declaration_edges() {
+    let declare = Instruction::Declare {
+        name: ConstantId(0),
+        kind: Declaration::PrivateName,
+    };
+    let kind = FunctionKind::Normal;
+    for dest in [1, 2] {
+        let target = Target(dest);
+        for edge in [
+            Instruction::Jump { target },
+            Instruction::Branch {
+                test: Register(0),
+                target,
+                when: Condition::Truthy,
+            },
+        ] {
+            let script = [
+                edge,
+                Instruction::EnterScope,
+                declare,
+                Instruction::LeaveScope,
+                RETURN,
+            ];
+            assert_eq!(private_program(&script, kind, &[RETURN]).is_ok(), dest == 1);
+        }
+    }
+    for dest in [2, 3] {
+        let script = [
+            Instruction::Handler {
+                target: Target(dest),
+                dst: Register(0),
+                scopes: 0,
+            },
+            Instruction::Throw { src: Register(0) },
+            Instruction::EnterScope,
+            declare,
+            Instruction::LeaveScope,
+            RETURN,
+        ];
+        assert_eq!(private_program(&script, kind, &[RETURN]).is_ok(), dest == 2);
+    }
+    let script = [
+        Instruction::EnterWith {
+            object: Register(0),
+        },
+        declare,
+        RETURN,
+    ];
+    assert!(private_program(&script, kind, &[RETURN]).is_err());
+}
+
+/// A visible prefix never authorizes emission, verification or reuse
+/// of an image with a changed extent, even if the requested slot fits.
+#[test]
+fn changed_image_extent() {
+    let source = "42";
+    let layout = layout(1, 1, 2);
+    let size = layout.byte_len(source.len(), Sections::default()).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let target = Storage::default();
+        for end in [size - 1, size + 1] {
+            let mut budget = Budget::new(&policy);
+            for invalidate_finish in [true, false] {
+                let (mut code, mut guard) = ready(Builder::new(
+                    &host,
+                    &mut budget,
+                    source,
+                    CompileOptions::default(),
+                    layout,
+                ))
+                .unwrap();
+                *host.visible.lock().unwrap() = Some(end);
+                assert!(matches!(
+                    code.constant(Constant::Number(81.0)),
+                    Err(Fault::Capacity)
+                ));
+                assert!(matches!(code.emit(RETURN), Err(Fault::Capacity)));
+                assert_eq!(code.current(), Target(0));
+                *host.visible.lock().unwrap() = None;
+                let id = code.constant(Constant::Number(42.0)).unwrap();
+                let load = Instruction::LoadConstant {
+                    dst: Register(0),
+                    constant: id,
+                };
+                code.emit(load).unwrap();
+                code.emit(RETURN).unwrap();
+                if invalidate_finish {
+                    *host.visible.lock().unwrap() = Some(end);
+                    assert!(matches!(
+                        ready(code.finish(&host, &mut guard)),
+                        Err(Fault::Capacity)
+                    ));
+                } else {
+                    let program = ready(code.finish(&host, &mut guard)).unwrap();
+                    *host.visible.lock().unwrap() = Some(end);
+                    assert!(program.source().is_none());
+                    assert!(program.constant(id).is_none());
+                    assert!(program.instruction(Target(0)).is_none());
+                    assert!(program.borrowed().is_none());
+                    let mut other = Budget::new(&policy);
+                    assert!(matches!(
+                        ready(program.duplicate(&target, &mut other)),
+                        Err(Fault::Capacity)
+                    ));
+                    target.assert_released(&other);
+                    *host.visible.lock().unwrap() = None;
+                    let body = program.borrowed().unwrap();
+                    assert_eq!(body.source(), Some(source));
+                    assert_eq!(body.constant(id), Some(Constant::Number(42.0)));
+                    assert_eq!(body.instruction(Target(0)), Some(load));
+                }
+                *host.visible.lock().unwrap() = None;
+                drop(guard);
+                host.assert_released(&budget);
+            }
+        }
+    }
+}

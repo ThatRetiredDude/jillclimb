@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "number_format_test",
+    size = "small",
+    src = "test.rs",
+    deps = ["//jillclimb/runtime/builtins/number_format"],
+)

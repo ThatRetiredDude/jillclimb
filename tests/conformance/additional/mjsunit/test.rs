@@ -4,8 +4,8 @@
 
 use std::fs;
 
-use observations::{Outcome, Result, run, upstream};
-use subject::{Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, run, upstream};
+use jillclimb_subject::{Grants, Observed, Subject};
 
 const CONTROLS: &str = include_str!("controls.js");
 const AUDIT: &str = include_str!("audit.js");

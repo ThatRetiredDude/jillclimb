@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use sha256::Sha256;
+use jillclimb_sha256::Sha256;
 
 /// The empty, short and million-byte vectors exercise initialization and compression.
 #[test]

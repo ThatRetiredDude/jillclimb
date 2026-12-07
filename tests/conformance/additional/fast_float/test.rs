@@ -17,8 +17,8 @@ use std::fmt::Write;
 use std::fs;
 use std::path::PathBuf;
 
-use observations::{Outcome, Result, Sha256};
-use subject::{CompileOptions, Error, Goal, Grants, Kind, Node, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_subject::{CompileOptions, Error, Goal, Grants, Kind, Node, Observed, Subject};
 
 // Includes the official expectations and the JS projection, in addition to
 // the ordered case ID hash enforced by the common runner.
@@ -367,19 +367,21 @@ fn inventory(cases: &[(String, Case<'_>)]) -> Result<String> {
 /// Exercise every reviewed decimal-token projection in its upstream mode.
 #[test]
 fn profile() -> Result<()> {
-    let source = fs::read_to_string(observations::upstream()?.join("tests/javascript_fmt.cpp"))?;
+    let source =
+        fs::read_to_string(jillclimb_observations::upstream()?.join("tests/javascript_fmt.cpp"))?;
     let cases = extract(&source)?;
     let output = PathBuf::from(env::var("TEST_UNDECLARED_OUTPUTS_DIR")?);
     fs::write(output.join("inventory.tsv"), inventory(&cases)?)?;
     let subject = Subject::new()?;
-    observations::run(cases, |case| case.evaluate(&subject))
+    jillclimb_observations::run(cases, |case| case.evaluate(&subject))
 }
 
 /// Changed signs, mode, missing rows and malformed C++ records must
 /// invalidate fixture extraction even if the remaining case IDs match.
 #[test]
 fn projection_controls() -> Result<()> {
-    let source = fs::read_to_string(observations::upstream()?.join("tests/javascript_fmt.cpp"))?;
+    let source =
+        fs::read_to_string(jillclimb_observations::upstream()?.join("tests/javascript_fmt.cpp"))?;
     let mut cases = extract(&source)?;
     inventory(&cases)?;
     let saved = cases[0].1;
