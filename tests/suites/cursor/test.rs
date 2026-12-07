@@ -76,8 +76,10 @@ fn bounded_unwind() {
     cursor.leave(&scopes).unwrap();
     assert_eq!(cursor.leave(&scopes), Err(Fault::InvalidState));
     assert_eq!(cursor.current, cursor.base);
-    cursor.pc.0 = u32::MAX;
+    cursor.pc.0 = u32::MAX - 1;
+    cursor.advance::<Infallible>().unwrap();
     assert_eq!(cursor.advance::<Infallible>(), Err(Fault::Overflow));
+    assert_eq!(cursor.pc.0, u32::MAX);
 }
 
 fn function(scopes: &mut Environments<Local>, budget: &mut Budget) -> Cursor {
@@ -106,6 +108,11 @@ fn body_entry() {
     );
     for strict in [false, true] {
         let mut cursor = function(&mut scopes, &mut budget);
+        let mut simple = cursor;
+        ready(simple.enter_body(&Local, &mut budget, &mut scopes, strict, false)).unwrap();
+        assert_eq!(simple.current, cursor.base);
+        assert_eq!(simple.variable_scope, cursor.base);
+        assert_eq!(simple.depth, 0);
         if !strict {
             assert_eq!(
                 ready(cursor.enter_body(&Local, &mut budget, &mut scopes, strict, true)),
@@ -203,4 +210,103 @@ fn derived_returns() {
             );
         }
     }
+}
+
+/// An unwind with inconsistent depth may fail after leaving a lexical
+/// child. It must retain the entire original frame, including the body scope.
+#[test]
+fn inconsistent_depth_cannot_publish_an_unwind() {
+    let mut scopes = Environments::new();
+    let mut budget = Budget::new(&Policy::default());
+    let mut frame = function(&mut scopes, &mut budget);
+    ready(frame.enter_body(&Local, &mut budget, &mut scopes, true, true)).unwrap();
+    let body = frame.variable_scope;
+    ready(frame.enter(&Local, &mut budget, &mut scopes)).unwrap();
+    assert_eq!(frame.depth, 2);
+    for (current, depth) in [(frame.base, 1), (frame.current, 1), (frame.current, 3)] {
+        let mut cursor = Cursor {
+            current,
+            depth,
+            ..frame
+        };
+        assert_eq!(
+            cursor.unwind(&Local, &mut budget, &scopes, 0),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(cursor.current, current);
+        assert_eq!(cursor.depth, depth);
+        assert_eq!(cursor.variable_scope, body);
+        assert_eq!(cursor.base, frame.base);
+    }
+    frame.unwind(&Local, &mut budget, &scopes, 0).unwrap();
+    assert_eq!(frame.current, frame.base);
+    assert_eq!(frame.variable_scope, frame.base);
+    assert_eq!(frame.depth, 0);
+}
+
+/// An implicit derived return needs the actual callee, a construction
+/// target and an object receiver. The target need not equal the callee.
+#[test]
+fn derived_return_checks_the_retained_activation() {
+    let class = ObjectId::new(1);
+    let other = ObjectId::new(2);
+    let receiver = ObjectId::new(3);
+    let object = Value::Object(receiver);
+    let mut scopes = Environments::new();
+    let mut budget = Budget::new(&Policy::default());
+    ready(scopes.reserve(&Local, &mut budget, 4)).unwrap();
+    let mut activation = |callee, this, target| {
+        let base = scopes
+            .nest_callee(
+                &Local,
+                &mut budget,
+                EnvironmentId::GLOBAL,
+                callee,
+                this,
+                target,
+            )
+            .unwrap();
+        Cursor {
+            base,
+            current: base,
+            variable_scope: base,
+            function: Some(FunctionId(0)),
+            callee: Some(class),
+            construct: Some(Receiver::Derived),
+            ..Cursor::script()
+        }
+    };
+    let invalid = [
+        activation(other, object, Some(class)),
+        activation(class, object, None),
+        activation(class, Value::Null, Some(class)),
+    ];
+    let derived = activation(class, object, Some(other));
+    for cursor in invalid {
+        assert_eq!(
+            cursor.returned(&Local, &mut budget, &scopes, Value::Undefined),
+            Err(Fault::InvalidState)
+        );
+    }
+    assert_eq!(
+        derived.returned(&Local, &mut budget, &scopes, Value::Undefined),
+        Ok(Ok(object))
+    );
+    let base = Cursor {
+        construct: Some(Receiver::Base(receiver)),
+        ..derived
+    };
+    assert_eq!(
+        base.returned(&Local, &mut budget, &scopes, Value::Null),
+        Ok(Ok(object))
+    );
+    let replacement = Value::Object(other);
+    assert_eq!(
+        base.returned(&Local, &mut budget, &scopes, replacement),
+        Ok(Ok(replacement))
+    );
+    assert_eq!(
+        Cursor::script().returned(&Local, &mut budget, &scopes, Value::Null),
+        Ok(Ok(Value::Null))
+    );
 }
