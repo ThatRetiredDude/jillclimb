@@ -13,8 +13,8 @@ use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 pub use jillclimb_snapshot_layout::{LayoutError, Store, WriterLayout};
 pub use jillclimb_snapshot_schema::{
-    MigrationError, MigrationIssue, RecordStep, Section, SnapshotAnchor, SnapshotOrigin,
-    SnapshotRevision, SnapshotVersion,
+    MigrationError, MigrationIssue, RealmSchema, RecordStep, Section, SnapshotAnchor,
+    SnapshotOrigin, SnapshotRevision, SnapshotVersion,
 };
 
 /// A codec must bound its own encoded size and work. Discard partial output
@@ -56,6 +56,20 @@ impl Checkpoint {
     where
         H: Host,
     {
+        Self::from_live_parts(host, budget, bytes, RealmSchema::Standard)
+    }
+
+    /// Recover a live schema and all counters from trusted metadata bound
+    /// to the complete image. Guest fields cannot select this schema.
+    pub fn from_live_parts<H>(
+        host: &H,
+        budget: &Budget,
+        bytes: usize,
+        schema: RealmSchema,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: Host,
+    {
         budget.status()?;
         if budget.used(Resource::HostOperations) != 0 {
             return Err(Fault::InvalidState);
@@ -67,7 +81,7 @@ impl Checkpoint {
         Ok(Self {
             budget: saved,
             bytes,
-            origin: SnapshotOrigin::CURRENT,
+            origin: SnapshotOrigin::live(schema),
             layout: WriterLayout::empty(),
         })
     }
@@ -149,6 +163,7 @@ pub struct Encoder<'a, H, W> {
     writer: &'a mut W,
     live: &'a Budget,
     meter: Budget,
+    schema: RealmSchema,
 }
 
 impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
@@ -170,6 +185,36 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         version: u32,
         parked: usize,
     ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
+        Self::open(host, writer, live, parked, RealmSchema::Standard, version)
+    }
+
+    /// Frame a realm with the same typed schema that will be bound
+    /// to the resulting checkpoint.
+    pub fn realm(
+        host: &'a H,
+        writer: &'a mut W,
+        live: &'a Budget,
+        parked: usize,
+        schema: RealmSchema,
+    ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
+        Self::open(
+            host,
+            writer,
+            live,
+            parked,
+            schema,
+            schema.version().number(),
+        )
+    }
+
+    fn open(
+        host: &'a H,
+        writer: &'a mut W,
+        live: &'a Budget,
+        parked: usize,
+        schema: RealmSchema,
+        version: u32,
+    ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
         live.status()?;
         if live.used(Resource::Frames) != parked || live.used(Resource::HostOperations) != 0 {
             return Err(SnapshotError::Busy);
@@ -179,15 +224,25 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
             writer,
             meter: Budget::new(live.policy()),
             live,
+            schema,
         };
         stream.u32(version)?;
         Ok(stream)
     }
 
+    pub const fn schema(&self) -> RealmSchema {
+        self.schema
+    }
+
     pub fn finish(mut self) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>> {
         self.meter.check(self.host)?;
         let bytes = self.meter.used(Resource::SnapshotBytes);
-        Ok(Checkpoint::from_trusted_parts(self.host, self.live, bytes)?)
+        Ok(Checkpoint::from_live_parts(
+            self.host,
+            self.live,
+            bytes,
+            self.schema,
+        )?)
     }
 
     /// Charge traversal that does not emit fields.
@@ -267,6 +322,11 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         ceiling: &Policy,
         version: u32,
     ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
+        if let Some(schema @ RealmSchema::RelocatedIntl) = checkpoint.origin.schema() {
+            return Err(schema
+                .error(Section::Realm, MigrationIssue::WriterMismatch)
+                .into());
+        }
         if checkpoint.origin.writer().is_some() {
             return Err(MigrationError::Incompatible {
                 section: Section::Realm,
@@ -315,25 +375,56 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
                 checkpoint.budget.used(Resource::MemoryBytes),
             ),
         };
-        let header = stream.u32()?;
-        let origin = checkpoint.origin;
+        stream.check_header(version)?;
+        Ok((stream, budget))
+    }
+
+    fn check_header(&mut self, version: u32) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        let header = self.u32()?;
+        let origin = self.origin();
         if origin.writer().is_some() {
             origin.check_header(header)?;
             let mut from = origin.version();
             while from != SnapshotOrigin::CURRENT.version() {
-                stream.work(1)?;
+                self.work(1)?;
                 from = from.next().ok_or(MigrationError::Incompatible {
                     section: Section::Realm,
                     from,
                 })?;
             }
         } else if header != version {
+            if let Some(schema @ RealmSchema::RelocatedIntl) = origin.schema() {
+                return Err(schema
+                    .error(Section::Realm, MigrationIssue::WriterMismatch)
+                    .into());
+            }
             return Err(SnapshotError::Version);
         }
-        Ok((stream, budget))
+        Ok(())
     }
 
     pub fn finish(mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.check_end()
+    }
+
+    /// Keep the original work meter live while installing derived links
+    /// after the guest stream and all old references have been checked.
+    pub fn finish_with(
+        mut self,
+        install: impl FnOnce(Completion<'_, H>) -> Result<(), SnapshotError<H::Error, R::Error>>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.check_end()?;
+        let result = install(Completion {
+            origin: self.origin(),
+            traversal: self.traversal(),
+        });
+        self.meter.status()?;
+        result?;
+        self.meter.check(self.host)?;
+        Ok(())
+    }
+
+    fn check_end(&mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
         self.meter.check(self.host)?;
         if self.remaining != 0 {
             return Err(SnapshotError::Incomplete);
@@ -481,9 +572,16 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
 
     /// Charge work such as checking references and traversing chains.
     pub fn work(&mut self, units: usize) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.meter
-            .charge(self.host, Resource::SnapshotWork, units)?;
+        self.traversal().spend(units).map_err(Stop::fault)?;
         Ok(())
+    }
+
+    /// Lend only the work meter to synchronous validation.
+    pub const fn traversal(&mut self) -> Traversal<'_, H> {
+        Traversal {
+            host: self.host,
+            meter: &mut self.meter,
+        }
     }
 
     /// Poll the storage reservation after releasing scratch, then pass its
@@ -575,6 +673,36 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             8 => Ok(Value::BigInt(BigIntId::new(self.u32()?))),
             _ => Err(SnapshotRecordError::ValueTag.into()),
         }
+    }
+}
+
+/// Proof that the decoder checked its exact length and codec EOF. It
+/// does not authenticate the image or prove application-specific links.
+pub struct Completion<'a, H> {
+    origin: SnapshotOrigin,
+    traversal: Traversal<'a, H>,
+}
+
+impl<'a, H> Completion<'a, H> {
+    pub const fn origin(&self) -> SnapshotOrigin {
+        self.origin
+    }
+
+    pub const fn into_traversal(self) -> Traversal<'a, H> {
+        self.traversal
+    }
+}
+
+/// Synchronous scans can spend work and poll cancellation without
+/// carrying codec or host error payloads in their stack frames.
+pub struct Traversal<'a, H> {
+    host: &'a H,
+    meter: &'a mut Budget,
+}
+
+impl<H: Host> Traversal<'_, H> {
+    pub fn spend(&mut self, units: usize) -> Result<(), Stop> {
+        self.meter.spend(self.host, Resource::SnapshotWork, units)
     }
 }
 

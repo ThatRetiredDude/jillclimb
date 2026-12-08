@@ -19,7 +19,8 @@ use jillclimb_object_kind::{
 use jillclimb_policy::{Fault, Host};
 use jillclimb_property::Descriptor;
 use jillclimb_snapshot::{
-    Decoder, Encoder, Reader, Section, SnapshotError, SnapshotVersion, Writer,
+    Decoder, Encoder, MigrationIssue, Reader, RecordStep, Section, SnapshotAnchor, SnapshotError,
+    SnapshotOrigin, SnapshotVersion, Writer,
 };
 use jillclimb_typed_array::{DataView, TypedArray};
 use jillclimb_value::{
@@ -29,6 +30,8 @@ use jillclimb_value::{
 pub use jillclimb_for_in::KeyRole;
 pub use jillclimb_private_element::Member as PrivateMember;
 
+// Only the relocated schema encodes a reciprocal private symbol.
+const INTL_SYMBOL: u8 = 92;
 const STRING: u8 = 1;
 const STRING_APPEND: u8 = 106;
 const COLLATOR_LOCALE: u8 = 0x80;
@@ -36,6 +39,11 @@ const COLLATOR_LOCALE: u8 = 0x80;
 // English retains the original kind and style tokens. Only other locales
 // carry an intervening canonical name from the number locale codec.
 const NAMED_LIST: u8 = 0x80;
+
+// First V11 writer on the original ancestry, 032bf044. The complete
+// intrinsic and symbol tables agree by index. The supported slots preserve
+// their identity, and an object with tag 4 belongs to the primary realm.
+const PRIMARY: RecordStep = RecordStep::new(Section::Heap, 1306);
 
 /// Indices in a record remain untrusted until the heap checks all references.
 pub enum Record {
@@ -64,6 +72,10 @@ pub enum Record {
         end: u32,
     },
     Symbol(Option<StringId>),
+    IntlSymbol {
+        owner: ObjectId,
+        description: StringId,
+    },
     RegisteredSymbol(StringId),
     Resource {
         root: ObjectId,
@@ -108,6 +120,16 @@ pub enum Record {
 }
 
 impl Record {
+    /// Select only the qualified writer with this historical slot layout.
+    pub const fn primary_layout(origin: SnapshotOrigin) -> bool {
+        let Some(writer) = origin.key() else {
+            return false;
+        };
+        matches!(writer.anchor(), SnapshotAnchor::Original)
+            && matches!(writer.version(), SnapshotVersion::V11)
+            && writer.ordinal() == PRIMARY.first()
+    }
+
     pub fn write<H, W>(
         &self,
         out: &mut Encoder<'_, H, W>,
@@ -190,6 +212,11 @@ impl Record {
             Self::JointItem(item) => item.write(out),
             Self::String { end } => write_words(out, STRING, [end]),
             Self::StringAppend { end } => write_words(out, STRING_APPEND, [end]),
+            Self::IntlSymbol { owner, description } => {
+                jillclimb_realm_roots::IntlRoot::at(SnapshotOrigin::live(out.schema()))
+                    .appended_symbol()?;
+                write_words(out, INTL_SYMBOL, [owner.index(), description.index()])
+            }
             Self::Symbol(description) => write_tagged(out, 2, |out| {
                 write_index(out, description.map(StringId::index))
             }),
@@ -241,12 +268,31 @@ impl Record {
         R: Reader,
     {
         let tag = input.u8()?;
+        if tag == INTL_SYMBOL {
+            jillclimb_realm_roots::IntlRoot::at(input.origin()).appended_symbol()?;
+        }
+        if Self::primary_layout(input.origin()) {
+            input.work(1)?;
+            match tag {
+                // Roots, flat strings and symbols, primary objects, descriptors
+                // and the original RegExp constructor's two history slots.
+                0..=5 | 104 | 105 => {}
+                6 | 11 | 16 | 17 | 90 | 91 | STRING_APPEND => {
+                    return Err(PRIMARY.error(MigrationIssue::WriterMismatch).into());
+                }
+                _ => return Err(PRIMARY.error(MigrationIssue::Schema).into()),
+            }
+        }
         match tag {
             12 => read_as(input, ClassField::read, Self::ClassField),
             13 => Self::read_argument(input),
             10 => read_as(input, read_index, |id| Self::ForIn(id.map(ObjectId::new))),
             9 => Self::read_for_in_key(input),
             90 => read_as(input, read_scope, Self::Realm),
+            INTL_SYMBOL => read_pair(input, Decoder::u32, |owner, description| Self::IntlSymbol {
+                owner: ObjectId::new(owner),
+                description: StringId::new(description),
+            }),
             16 => Self::read_export(input),
             17 => Self::read_namespace(input),
             0 => read_as(input, read_index, Self::Root),
@@ -875,6 +921,17 @@ where
     R: Reader,
 {
     let tag = input.u8()?;
+    if Record::primary_layout(input.origin()) {
+        input.work(1)?;
+        match tag {
+            // Plain and primitive objects, built-ins, functions with
+            // captured environments but no home object.
+            0 | 2..=5 | 7 | 12 => {}
+            84 => jillclimb_realm_roots::IntlRoot::at(input.origin()).keyed_object()?,
+            55 => return Err(PRIMARY.error(MigrationIssue::WriterMismatch).into()),
+            _ => return Err(PRIMARY.error(MigrationIssue::Schema).into()),
+        }
+    }
     match tag {
         0 => Ok(ObjectKind::Ordinary),
         1 => Ok(ObjectKind::Error),

@@ -36,7 +36,7 @@ use jillclimb_realm_lease::{Changes, ReadLease, Retirement, WriteLease};
 use jillclimb_regexp_host::PatternHost;
 use jillclimb_shared_wait::{Agent, Delivery, Reason, WaitQueue};
 use jillclimb_snapshot::{
-    Checkpoint, Decoder, Encoder, MigrationError, Reader, Section, SnapshotError, SnapshotOrigin,
+    Checkpoint, Decoder, Encoder, MigrationError, Reader, RealmSchema, Section, SnapshotError,
     SnapshotRecordError, SnapshotVersion, Writer,
 };
 use jillclimb_suspension::{SuspensionHost, Suspensions};
@@ -47,8 +47,6 @@ use jillclimb_vm_flow::{Step, write};
 use jillclimb_vm_step::Action;
 
 pub use jillclimb_realm_lease::Lock;
-
-const SNAPSHOT_VERSION: u32 = SnapshotOrigin::CURRENT.version().number();
 
 /// Execution services. Compiled programs never contain these capabilities.
 pub trait Runtime:
@@ -119,13 +117,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
             suspensions,
             collections,
         } = lease.state().ok_or(Fault::InvalidState)?;
-        let mut out = Encoder::with_suspensions(
-            self.host,
-            writer,
-            budget,
-            SNAPSHOT_VERSION,
-            suspensions.len(),
-        )?;
+        let schema = heap
+            .as_ref()
+            .map_or(RealmSchema::Standard, Heap::snapshot_schema);
+        let mut out = Encoder::realm(self.host, writer, budget, suspensions.len(), schema)?;
         // An external registration cannot be duplicated by replaying
         // guest records. Delivery or timeout must complete first.
         if let Some(agent) = &self.agent {
@@ -1404,7 +1399,13 @@ impl<H: Runtime> State<H> {
         }
         pin!(self.restore_links(host, &mut input)).await?;
         input.reconcile(&self.budget)?;
-        input.finish()?;
+        if input.origin().key().is_some()
+            && let Some(heap) = &mut self.heap
+        {
+            input.finish_with(|done| heap.upgrade_intl(done))?;
+        } else {
+            input.finish()?;
+        }
         if secondary {
             // Host storage and the reader's EOF check may revoke a grant.
             Environments::authorize_secondary(host, &mut self.budget)?;
@@ -1477,7 +1478,7 @@ impl<H: Runtime> State<H> {
                 }
             ))
             .await?;
-            heap.check_realm(input)?;
+            heap.check_staged_realm(input)?;
             let timers = jillclimb_buffer_snapshot::validate(input, &heap, &self.buffers)?;
             self.jobs = pin!(jillclimb_job_snapshot::read_snapshot(
                 host,
@@ -1497,6 +1498,8 @@ impl<H: Runtime> State<H> {
             self.heap = Some(heap);
         } else if self.buffers.count() != 0 {
             return Err(SnapshotError::Invalid);
+        } else if let Some(schema) = input.origin().schema() {
+            schema.check_heap(RealmSchema::Standard)?;
         }
         Ok(())
     }

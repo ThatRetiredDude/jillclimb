@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
-    Atom, Checkpoint, Decoder, Encoder, LayoutError, MigrationError, Reader, Section,
-    SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotVersion, Store, Writer,
-    WriterLayout,
+    Atom, Checkpoint, Decoder, Encoder, LayoutError, MigrationError, MigrationIssue, Reader,
+    RealmSchema, Section, SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotVersion,
+    Store, Writer, WriterLayout,
 };
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
@@ -65,6 +65,39 @@ impl Reader for Refuse {
     fn read(&mut self) -> Result<Option<Atom>, fmt::Error> {
         Err(fmt::Error)
     }
+}
+
+/// A section decoder cannot authorize an extension using a caller-chosen
+/// version, even if the numeric base version of the section agrees.
+#[test]
+fn realm_variants_require_a_realm_decoder() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    let schema = RealmSchema::RelocatedIntl;
+    let saved = Checkpoint::from_live_parts(&host, &budget, 8, schema).unwrap();
+    let expected = MigrationError::Live {
+        schema,
+        section: Section::Realm,
+        issue: MigrationIssue::WriterMismatch,
+    };
+    assert_ne!(saved.origin(), SnapshotOrigin::CURRENT);
+    assert_eq!(
+        saved.origin().check_header(13),
+        Err(MigrationError::HeaderMismatch {
+            expected: SnapshotVersion::V14
+        }),
+    );
+    saved.origin().check_header(14).unwrap();
+    assert!(matches!(
+        Decoder::new(&host, &mut Refuse, &saved, &policy, 14),
+        Err(SnapshotError::Migration(error)) if error == expected
+    ));
+    assert!(expected.source().is_none());
+    assert_eq!(
+        expected.to_string(),
+        "snapshot RelocatedIntl Realm has a record inconsistent with the authorized writer"
+    );
 }
 
 /// Field types preserve signed zero, UTF-16 code units and handle identities.
@@ -653,5 +686,71 @@ fn nested_verification_reserves_remaining_snapshot_work() {
             input.finish(),
             Err(SnapshotError::Fault(Fault::InvalidState))
         );
+    }
+}
+
+/// Final installation is unavailable until the exact stream is consumed.
+#[test]
+fn completion_requires_exact_end_of_input() {
+    let host = TestHost::default();
+    let policy = Policy::permissive();
+    let budget = Budget::new(&policy);
+    let mut tape = Fields::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+    out.u8(19).unwrap();
+    let saved = out.finish().unwrap();
+    let mut copy = tape.clone();
+    let (input, _) = Decoder::new(&host, &mut copy, &saved, &policy, VERSION).unwrap();
+    assert_eq!(
+        input.finish_with(|_| panic!("unread payload")),
+        Err(SnapshotError::Incomplete)
+    );
+    tape.write(Atom::U8(77)).unwrap();
+    let (mut input, _) = Decoder::new(&host, &mut tape, &saved, &policy, VERSION).unwrap();
+    assert_eq!(input.u8().unwrap(), 19);
+    assert_eq!(
+        input.finish_with(|_| panic!("trailing field")),
+        Err(SnapshotError::Trailing)
+    );
+}
+
+/// Completion retains the spent meter. An ignored stop still takes
+/// precedence over a later cancellation or callback error.
+#[test]
+fn completion_keeps_the_first_terminal_error() {
+    let host = TestHost::default();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let budget = Budget::new(&policy);
+        let mut tape = Fields::default();
+        let saved = Encoder::new(&host, &mut tape, &budget, VERSION)
+            .unwrap()
+            .finish()
+            .unwrap();
+        policy.set(Resource::SnapshotWork, Limit::Finite(3));
+        for (spend, cancel, expected) in [
+            (2, false, Ok(())),
+            (2, true, Err(SnapshotError::Fault(Fault::Cancelled))),
+            (
+                3,
+                true,
+                Err(SnapshotError::Fault(Fault::Exhausted(
+                    Resource::SnapshotWork,
+                ))),
+            ),
+        ] {
+            let mut fields = tape.clone();
+            let (input, _) = Decoder::new(&host, &mut fields, &saved, &policy, VERSION).unwrap();
+            let result = input.finish_with(|done| {
+                assert_eq!(done.origin(), saved.origin());
+                let charged = done.into_traversal().spend(spend);
+                host.0.store(cancel, Relaxed);
+                if charged.is_err() {
+                    return Err(SnapshotError::Invalid);
+                }
+                Ok(())
+            });
+            host.0.store(false, Relaxed);
+            assert_eq!(result, expected);
+        }
     }
 }

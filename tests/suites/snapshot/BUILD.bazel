@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "snapshot_test",
@@ -7,5 +8,14 @@ host_test(
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
+    ],
+)
+
+compile_fail_test(
+    name = "completion_clients",
+    src = "completion_clients.rs",
+    deps = [
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
     ],
 )

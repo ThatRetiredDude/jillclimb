@@ -7,8 +7,8 @@ use std::io;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, Budget, Checkpoint, Limit, Policy, Realm, Resource, SnapshotError, SnapshotOrigin,
-    SnapshotReader, Store, WriterLayout,
+    Atom, Budget, Checkpoint, Limit, Policy, Realm, RealmSchema, Resource, SnapshotError,
+    SnapshotOrigin, SnapshotReader, Store, WriterLayout,
 };
 use jillclimb_snapshot_examples::{Input, Output};
 
@@ -115,7 +115,13 @@ impl<'a> Fixture<'a> {
     ) {
         let mut current = Output::new(alternate(encoding));
         let saved = upgraded.snapshot(&mut current).unwrap();
-        assert_eq!(saved.origin(), SnapshotOrigin::CURRENT);
+        let schema =
+            if self.origin.writer() == Some(1306) && self.budget.used(Resource::MemoryBytes) != 0 {
+                RealmSchema::RelocatedIntl
+            } else {
+                RealmSchema::Standard
+            };
+        assert_eq!(saved.origin(), SnapshotOrigin::live(schema));
         assert_eq!(saved.budget().policy(), self.budget.policy());
         for &resource in Resource::ALL {
             let original = self.budget.used(resource);

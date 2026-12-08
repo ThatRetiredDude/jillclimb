@@ -369,6 +369,19 @@
   Never let a stream choose which historical interpretation to authorize.
   Check old references within their original domains before adding addressable
   slots. Reconcile original memory charges and receiving capacities separately.
+- Keep the original heap indices when a migration adds an intrinsic. Admit
+  only qualified writer layouts. Check roots, old references, charges and
+  codec EOF before installing new links in the unpublished realm. Lend the
+  decoder's remaining work meter to this step and recheck cancellation.
+  Validate reciprocal ownership and uniqueness of relocated identities.
+- Bind the live `RealmSchema` to the authenticated checkpoint and payload.
+  Ordinary exports keep schema 13. Schema 14 requires a relocated primary
+  Intl key. Secondary realms keep adjacent keys. Reopen a live variant with
+  the original checkpoint or `Checkpoint::from_live_parts` and its trusted
+  schema. `Checkpoint::from_trusted_parts` selects the standard layout.
+  A successful empty restore or a typed denial earns no populated migration
+  support. Resume the original guest continuation through both codecs and
+  compare aliases, effects and restricted budgets after another round trip.
 - Version persisted schemas and semantics independently of host codecs.
   Declare old representations, supported forward steps and fallible upgrades
   beside the types that own them. Compose those steps iteratively for caches

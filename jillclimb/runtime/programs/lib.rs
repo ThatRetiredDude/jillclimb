@@ -761,7 +761,7 @@ impl SlotSchema {
     };
 
     const fn for_origin(origin: SnapshotOrigin, modules: usize) -> Result<Self, MigrationError> {
-        use SnapshotVersion::{V1, V2, V3, V4, V5, V8, V9, V11, V12, V13};
+        use SnapshotVersion::{V1, V2, V3, V4, V5, V8, V9, V11, V12, V13, V14};
 
         match origin.version() {
             V1 => Err(MigrationError::Incompatible {
@@ -785,7 +785,7 @@ impl SlotSchema {
             }
             V3 | V4 | V5 => Ok(Self::Modules),
             V8 | V9 | V11 | V12 => Ok(Self::ImportMeta),
-            V13 => Ok(Self::Referrers),
+            V13 | V14 => Ok(Self::Referrers),
         }
     }
 

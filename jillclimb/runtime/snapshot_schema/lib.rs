@@ -15,11 +15,17 @@ const FIRST_MODULE_WRITER: u16 = 1605;
 /// single realm version. A known origin does not imply every record migrates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotOrigin {
-    writer: Option<SnapshotRevision>,
+    identity: Identity,
 }
 
 impl SnapshotOrigin {
-    pub const CURRENT: Self = Self { writer: None };
+    pub const CURRENT: Self = Self::live(RealmSchema::Standard);
+
+    pub const fn live(schema: RealmSchema) -> Self {
+        Self {
+            identity: Identity::Live(schema),
+        }
+    }
 
     /// The embedder must authenticate the exact writer, the snapshot and its
     /// checkpoint together. The ordinal is the one-based first-parent index
@@ -53,7 +59,7 @@ impl SnapshotOrigin {
             _ => return Err(MigrationError::UnknownWriter),
         };
         Ok(Self {
-            writer: Some(SnapshotRevision {
+            identity: Identity::Historical(SnapshotRevision {
                 anchor,
                 ordinal,
                 version,
@@ -62,22 +68,34 @@ impl SnapshotOrigin {
     }
 
     pub const fn key(self) -> Option<SnapshotRevision> {
-        self.writer
+        match self.identity {
+            Identity::Live(_) => None,
+            Identity::Historical(key) => Some(key),
+        }
+    }
+
+    pub const fn schema(self) -> Option<RealmSchema> {
+        match self.identity {
+            Identity::Live(schema) => Some(schema),
+            Identity::Historical(_) => None,
+        }
     }
 
     /// Ordinal local to the authenticated anchor. Use the entire key to
     /// distinguish writers on histories that diverged before this index.
     pub const fn writer(self) -> Option<u16> {
-        match self.writer {
+        match self.key() {
             Some(writer) => Some(writer.ordinal()),
             None => None,
         }
     }
 
+    /// Base section layouts. A live schema also selects its exact header
+    /// and the permitted extensions to those layouts.
     pub const fn version(self) -> SnapshotVersion {
-        match self.writer {
-            Some(writer) => writer.version(),
-            None => SnapshotVersion::V13,
+        match self.identity {
+            Identity::Historical(writer) => writer.version(),
+            Identity::Live(schema) => schema.version(),
         }
     }
 
@@ -107,6 +125,58 @@ impl SnapshotOrigin {
             Ok(())
         } else {
             Err(MigrationError::HeaderMismatch { expected })
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Identity {
+    Live(RealmSchema),
+    Historical(SnapshotRevision),
+}
+
+/// A host must authenticate the complete schema with its checkpoint
+/// and stream. A live schema never grants a historical writer identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RealmSchema {
+    Standard,
+    /// An upgraded primary realm owns a later, reciprocal Intl symbol.
+    RelocatedIntl,
+}
+
+impl RealmSchema {
+    /// An absent heap has the standard layout. A different variant
+    /// requires its corresponding records in the validated heap.
+    pub fn check_heap(self, observed: Self) -> Result<(), MigrationError> {
+        if self != observed {
+            return Err(self.error(Section::IntlFallback, MigrationIssue::Malformed));
+        }
+        Ok(())
+    }
+
+    pub const fn version(self) -> SnapshotVersion {
+        match self {
+            Self::Standard => SnapshotVersion::V13,
+            Self::RelocatedIntl => SnapshotVersion::V14,
+        }
+    }
+
+    /// Final optional edge for a verified historical primary root. It
+    /// must be taken once, after the ordinary section upgrades through S13.
+    pub const fn relocate(self) -> Result<Self, MigrationError> {
+        match self {
+            Self::Standard => Ok(Self::RelocatedIntl),
+            Self::RelocatedIntl => {
+                Err(self.error(Section::IntlFallback, MigrationIssue::Malformed))
+            }
+        }
+    }
+
+    pub const fn error(self, section: Section, issue: MigrationIssue) -> MigrationError {
+        MigrationError::Live {
+            schema: self,
+            section,
+            issue,
         }
     }
 }
@@ -179,6 +249,8 @@ pub enum SnapshotVersion {
     V12,
     /// Retained referrers, module namespaces, evaluation and import jobs.
     V13,
+    /// Relocated primary Intl key, with current layouts for all other sections.
+    V14,
 }
 
 impl SnapshotVersion {
@@ -203,6 +275,7 @@ impl SnapshotVersion {
             Self::V11 => (11, Some(Self::V12)),
             Self::V12 => (12, Some(Self::V13)),
             Self::V13 => (13, None),
+            Self::V14 => (14, None),
         }
     }
 }
@@ -280,6 +353,11 @@ pub enum Section {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationError {
     UnknownWriter,
+    Live {
+        schema: RealmSchema,
+        section: Section,
+        issue: MigrationIssue,
+    },
     Layout {
         at: u16,
         cause: LayoutError,
@@ -303,6 +381,13 @@ pub enum MigrationError {
 impl fmt::Display for MigrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Live {
+                schema,
+                section,
+                issue,
+            } => {
+                write!(f, "snapshot {schema:?} {section:?} has {issue}")
+            }
             Self::Layout { at, cause } => write!(f, "snapshot storage at writer {at}: {cause}"),
             Self::UnknownWriter => f.write_str("unknown snapshot writer"),
             Self::HeaderMismatch { expected } => write!(f, "expected snapshot {expected:?}"),
@@ -321,6 +406,7 @@ impl Error for MigrationError {
         match self {
             Self::Layout { cause, .. } => Some(cause),
             Self::UnknownWriter
+            | Self::Live { .. }
             | Self::HeaderMismatch { .. }
             | Self::Incompatible { .. }
             | Self::Record { .. } => None,

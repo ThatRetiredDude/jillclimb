@@ -7,14 +7,18 @@ use std::path::Path;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotAnchor,
-    SnapshotError, SnapshotMigrationError, SnapshotOrigin, SnapshotReader, SnapshotRecordError,
-    SnapshotVersion, SnapshotWriter, Value, compile,
+    Atom, Checkpoint, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, RealmSchema,
+    Resource, SnapshotAnchor, SnapshotError, SnapshotMigrationError, SnapshotMigrationIssue,
+    SnapshotOrigin, SnapshotReader, SnapshotRecordError, SnapshotSection, SnapshotVersion,
+    SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::Output;
 use jillclimb_snapshot_history::{Encoding, Fixture, alternate};
 
 const DIRECTORY: &str = "tests/suites/snapshot_history/realms";
+
+const RELOCATED: RealmSchema = RealmSchema::RelocatedIntl;
+const MARKER: Atom = Atom::U32(14);
 
 struct Scenario<'a> {
     writers: &'a str,
@@ -101,11 +105,22 @@ impl<'a> Scenario<'a> {
             .unwrap();
             self.finish(&restored);
             Self::check_admission(&history, codec);
-            // TODO(anp) Also replay initialized heaps when historical intrinsic
-            // identities and retained functions can be upgraded.
-            if self.stem == "spent" {
+            // TODO(anp) Admit the earlier populated heaps once their
+            // different intrinsic roots and references can be upgraded.
+            if self.stem == "spent" || writer == 1306 {
                 self.check_spent_limits(&history, codec);
                 history.upgrade(codec, |realm| self.finish(realm)).unwrap();
+            }
+            if self.stem == "descriptor" && writer == 1306 {
+                let other = Fixture::new(1307, &metadata, &fixed, &varint);
+                assert!(matches!(
+                    other.upgrade(codec, |_| panic!("unadmitted writer")),
+                    Err(SnapshotError::Migration(SnapshotMigrationError::Record {
+                        section: SnapshotSection::Realm,
+                        at: 1307,
+                        issue: SnapshotMigrationIssue::Schema,
+                    }))
+                ));
             }
         }
         self.finish(&fresh);
@@ -159,7 +174,10 @@ impl<'a> Scenario<'a> {
     fn check_spent_limits(&self, history: &Fixture<'_>, codec: Encoding) {
         let checkpoint = history.checkpoint();
         let spent = history.budget().used(Resource::Fuel);
-        assert_eq!(history.budget().used(Resource::MemoryBytes), 0);
+        assert_eq!(
+            history.budget().used(Resource::MemoryBytes) == 0,
+            self.stem == "spent"
+        );
         let mut policy = Policy::permissive();
         policy.set(Resource::Fuel, Limit::Finite(spent));
         let exhausted = run(Realm::restore(
@@ -222,6 +240,107 @@ impl<'a> Scenario<'a> {
     }
 }
 
+struct LiveImage {
+    fields: Vec<Atom>,
+    checkpoint: Checkpoint,
+    encoding: Encoding,
+}
+
+impl LiveImage {
+    fn capture(realm: &Realm<'_, Local>, encoding: Encoding) -> Self {
+        let mut out = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut out).unwrap();
+        let mut input = out.input();
+        let mut fields = Vec::new();
+        while let Some(atom) = input.read().unwrap() {
+            fields.push(atom);
+        }
+        Self {
+            fields,
+            checkpoint,
+            encoding,
+        }
+    }
+
+    fn relocated(codec: Encoding) -> Self {
+        let realm = migrated_descriptor(codec, &Policy::default());
+        let image = Self::capture(&realm, alternate(codec));
+        assert_eq!(image.checkpoint.origin(), SnapshotOrigin::live(RELOCATED));
+        assert_eq!(image.fields[0], MARKER);
+        image
+    }
+
+    // Grant a matching byte extent so these adversarial controls reach
+    // the section reader. Never derive trusted metadata this way in a host.
+    fn frame(&self, fields: &[Atom], schema: RealmSchema) -> (Checkpoint, Output) {
+        let mut out = Output::new(self.encoding);
+        let mut bytes = 0;
+        for &field in fields {
+            out.write(field).unwrap();
+            bytes += match field {
+                Atom::U8(_) => 1,
+                Atom::U16(_) => 2,
+                Atom::U32(_) => 4,
+                Atom::U64(_) => 8,
+            };
+        }
+        let saved =
+            Checkpoint::from_live_parts(&Local, self.checkpoint.budget(), bytes, schema).unwrap();
+        (saved, out)
+    }
+
+    fn reject(
+        &self,
+        fields: &[Atom],
+        schema: RealmSchema,
+        section: SnapshotSection,
+        issue: SnapshotMigrationIssue,
+    ) {
+        let (saved, out) = self.frame(fields, schema);
+        let result = run(Realm::restore(
+            &Local,
+            &Policy::default(),
+            &saved,
+            &mut out.input(),
+        ));
+        let Err(SnapshotError::Migration(error)) = result else {
+            panic!("unexpected admission result {:?}", result.err());
+        };
+        assert_eq!(
+            error,
+            SnapshotMigrationError::Live {
+                schema,
+                section,
+                issue
+            }
+        );
+    }
+
+    fn reject_symbol(&self, fields: &[Atom]) {
+        self.reject(
+            fields,
+            RELOCATED,
+            SnapshotSection::IntlFallback,
+            SnapshotMigrationIssue::Malformed,
+        );
+    }
+}
+
+fn migrated_descriptor(codec: Encoding, ceiling: &Policy) -> Realm<'static, Local> {
+    let path = Path::new(DIRECTORY).join("1306/descriptor");
+    let metadata = fs::read_to_string(path.with_extension("checkpoint")).unwrap();
+    let fixed = fs::read(path.with_extension("fixed")).unwrap();
+    let varint = fs::read(path.with_extension("varint")).unwrap();
+    let history = Fixture::new(1306, &metadata, &fixed, &varint);
+    run(Realm::restore(
+        &Local,
+        ceiling,
+        &history.checkpoint(),
+        &mut history.input(codec),
+    ))
+    .unwrap()
+}
+
 /// The original ancestry has images in every schema through V11. Its
 /// successor is the separately authenticated integrated V12 writer.
 #[test]
@@ -276,7 +395,8 @@ fn every_origin_has_an_image() {
 }
 
 /// Every receipt preserves old counters and rejects a forged header or
-/// insufficient budget. No-heap realms must also upgrade and execute.
+/// insufficient budget. Empty realms and the first schema-11 descriptor
+/// must also survive migration, a codec change and guest execution.
 #[test]
 fn historical_scenarios() {
     for entry in include_str!("cases.tsv").lines() {
@@ -305,5 +425,177 @@ fn an_invalid_historical_flag_cannot_publish_a_realm() {
             result,
             Err(SnapshotError::Record(SnapshotRecordError::Flag))
         ));
+    }
+}
+
+/// Both codecs must agree with trusted variant and size metadata. A
+/// standard realm, including an empty one, has no relocated symbol.
+#[test]
+fn schema_selection_requires_a_matching_image() {
+    for codec in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &Policy::default());
+        let script = run(compile(
+            &Local,
+            "const o={}; o.self=o; o===o.self",
+            CompileOptions::default(),
+            &Policy::default(),
+        ))
+        .unwrap();
+        for initialized in [false, true] {
+            if initialized {
+                assert_eq!(run(realm.execute(&script)).unwrap(), Value::Boolean(true));
+            }
+            let mut image = LiveImage::capture(&realm, codec);
+            assert_eq!(image.fields[0], Atom::U32(13));
+            assert_eq!(image.checkpoint.origin(), SnapshotOrigin::CURRENT);
+            image.fields[0] = MARKER;
+            image.reject_symbol(&image.fields);
+        }
+        let image = LiveImage::relocated(codec);
+        let (saved, out) = image.frame(&image.fields, RELOCATED);
+        assert_eq!(saved.bytes(), image.checkpoint.bytes());
+        let mut policy = Policy::default();
+        policy.set(Resource::SnapshotBytes, Limit::Finite(saved.bytes() - 1));
+        let mut input = out.input();
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &saved, &mut input)),
+            Err(SnapshotError::Fault(Fault::Exhausted(
+                Resource::SnapshotBytes
+            )))
+        ));
+        assert_eq!(input.read().unwrap(), Some(MARKER));
+        policy.set(Resource::SnapshotBytes, Limit::Finite(saved.bytes()));
+        let restored = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+        let replay = LiveImage::capture(&restored, codec);
+        assert_eq!(replay.fields, image.fields);
+        for &resource in Resource::ALL {
+            assert_eq!(
+                replay.checkpoint.budget().used(resource),
+                saved.budget().used(resource)
+            );
+        }
+        let standard =
+            Checkpoint::from_trusted_parts(&Local, saved.budget(), saved.bytes()).unwrap();
+        assert!(matches!(
+            run(Realm::restore(&Local, &policy, &standard, &mut out.input())),
+            Err(SnapshotError::Version)
+        ));
+        let mut other = image.fields.clone();
+        for forged in [Atom::U32(15), Atom::U32(u32::MAX), Atom::U32(13)] {
+            other[0] = forged;
+            image.reject(
+                &other,
+                RELOCATED,
+                SnapshotSection::Realm,
+                SnapshotMigrationIssue::WriterMismatch,
+            );
+        }
+        image.reject(
+            &other,
+            RealmSchema::Standard,
+            SnapshotSection::IntlFallback,
+            SnapshotMigrationIssue::WriterMismatch,
+        );
+    }
+}
+
+/// A marker must be unique and reciprocal with the original Intl root.
+/// No ordinary, dangling or forged symbol can supply this private identity.
+#[test]
+fn relocated_symbols_require_exact_reciprocal_links() {
+    for codec in [Encoding::Fixed, Encoding::Varint] {
+        let image = LiveImage::relocated(codec);
+        let marker = [Atom::U8(92), Atom::U32(246), Atom::U32(4906)];
+        let slot = image.fields.windows(3).position(|w| w == marker).unwrap();
+        for (offset, values) in [(1, [0, 245, 4907, u32::MAX]), (2, [0, 246, 4907, u32::MAX])] {
+            for value in values {
+                let mut fields = image.fields.clone();
+                fields[slot + offset] = Atom::U32(value);
+                image.reject_symbol(&fields);
+            }
+        }
+        let mut duplicate = image.fields.clone();
+        let count = duplicate
+            .iter()
+            .position(|field| *field == Atom::U32(4908))
+            .unwrap();
+        duplicate[count] = Atom::U32(4909);
+        duplicate.splice(slot + 3..slot + 3, marker);
+        image.reject_symbol(&duplicate);
+        let mut ordinary = image.fields.clone();
+        ordinary[slot] = Atom::U8(2);
+        ordinary[slot + 1] = Atom::U8(1);
+        image.reject_symbol(&ordinary);
+        let mut other = image.fields.clone();
+        let key = other
+            .windows(2)
+            .position(|w| w == [Atom::U8(84), Atom::U32(4907)])
+            .unwrap();
+        other[key + 1] = Atom::U32(245);
+        image.reject_symbol(&other);
+        let description: Vec<_> = "IntlLegacyConstructedSymbol"
+            .encode_utf16()
+            .map(Atom::U16)
+            .collect();
+        let mut wrong = image.fields.clone();
+        let name = wrong
+            .windows(description.len())
+            .position(|w| w == description)
+            .unwrap();
+        wrong[name] = Atom::U16(u16::from(b'U'));
+        image.reject_symbol(&wrong);
+    }
+}
+
+/// Legacy formatters retain one unregistered key even after the global
+/// Intl binding changes. Guest properties keyed by it survive both codecs.
+#[test]
+fn legacy_formatters_share_the_migrated_symbol() {
+    let setup = run(compile(
+        &Local,
+        r"
+        var N = Intl.NumberFormat, first = Object.create(N.prototype);
+        N.call(first, 'en', {minimumFractionDigits: 1});
+        var legacy = Object.getOwnPropertySymbols(first)[0];
+        b[legacy] = first;
+        Intl = {};
+        legacy.description === 'IntlLegacyConstructedSymbol' &&
+            Symbol.keyFor(legacy) === undefined && legacy !== Symbol(legacy.description)
+        ",
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    let check = run(compile(
+        &Local,
+        r"
+        var second = Object.create(N.prototype);
+        N.call(second, 'en', {minimumFractionDigits: 2});
+        a[key] === b && b.read === b && b[legacy] === first &&
+            Object.getOwnPropertySymbols(second)[0] === legacy &&
+            first.format(7) === '7.0' && second.format(7) === '7.00'
+        ",
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for ceiling in [Policy::default(), Policy::permissive()] {
+        for codec in [Encoding::Fixed, Encoding::Varint] {
+            let migrated = migrated_descriptor(codec, &ceiling);
+            assert_eq!(run(migrated.execute(&setup)).unwrap(), Value::Boolean(true));
+            let mut out = Output::new(alternate(codec));
+            let checkpoint = migrated.snapshot(&mut out).unwrap();
+            assert_eq!(checkpoint.origin(), SnapshotOrigin::live(RELOCATED));
+            let resumed = run(Realm::restore(
+                &Local,
+                &ceiling,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            for current in [&migrated, &resumed] {
+                assert_eq!(run(current.execute(&check)).unwrap(), Value::Boolean(true));
+            }
+        }
     }
 }

@@ -33,6 +33,7 @@ interpreter_library(
         "//jillclimb/runtime/private_element",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/property_index",
+        "//jillclimb/runtime/realm_roots",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/weak_cell",

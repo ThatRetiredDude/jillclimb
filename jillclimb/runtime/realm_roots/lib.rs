@@ -8,7 +8,7 @@ use core::ops::Range;
 
 use jillclimb_intrinsic::{Intrinsic, IteratorField, WellKnownSymbol};
 use jillclimb_snapshot_schema::{
-    MigrationError, MigrationIssue, Section, SnapshotAnchor, SnapshotOrigin,
+    MigrationError, MigrationIssue, RealmSchema, Section, SnapshotAnchor, SnapshotOrigin,
 };
 
 // First canonical writer and intrinsic count. All 15 symbols retain
@@ -203,11 +203,15 @@ pub enum IntlRoot {
     Ordinary(u16),
     Adjacent(u16),
     Current,
+    Relocated,
 }
 
 impl IntlRoot {
     pub const fn at(origin: SnapshotOrigin) -> Self {
         let Some(key) = origin.key() else {
+            if let Some(RealmSchema::RelocatedIntl) = origin.schema() {
+                return Self::Relocated;
+            }
             return Self::Current;
         };
         let at = key.ordinal();
@@ -221,17 +225,61 @@ impl IntlRoot {
         }
     }
 
+    /// Original V11 bootstrap installed eight mandatory strings after
+    /// the table, then the original objects in order with two extra
+    /// `RegExp` history slots. Each well-known symbol consumed four slots
+    /// (description, identity, property name and property). Guest writes
+    /// can shadow every public name but cannot move any of these roots.
+    pub fn check_primary(self, slot: usize, id: u32) -> Result<(), MigrationError> {
+        const OBJECTS: usize = 172;
+        const SYMBOLS: usize = 15;
+        const FIRST: usize = OBJECTS + SYMBOLS + 8;
+        let invalid = match self {
+            Self::Ordinary(at) => MigrationError::Record {
+                section: Section::Intrinsics,
+                at,
+                issue: MigrationIssue::Malformed,
+            },
+            Self::Relocated => {
+                RealmSchema::RelocatedIntl.error(Section::Intrinsics, MigrationIssue::Malformed)
+            }
+            Self::Current | Self::Adjacent(_) => return Ok(()),
+        };
+        if Intrinsic::ALL.len() != OBJECTS || WellKnownSymbol::ALL.len() != SYMBOLS {
+            return Err(invalid);
+        }
+        let expected = if slot <= Intrinsic::RegExp.index() {
+            FIRST.checked_add(slot)
+        } else if slot < OBJECTS {
+            (FIRST + 2).checked_add(slot)
+        } else if slot < OBJECTS + SYMBOLS {
+            slot.checked_sub(OBJECTS)
+                .and_then(|n| n.checked_mul(4))
+                .and_then(|n| n.checked_add(FIRST + OBJECTS + 2 + 1))
+        } else {
+            None
+        };
+        if expected != Some(usize::try_from(id).map_err(|_| invalid)?) {
+            return Err(invalid);
+        }
+        Ok(())
+    }
+
     pub const fn keyed_object(self) -> Result<(), MigrationError> {
         match self {
             Self::Ordinary(at) => Err(Self::mismatch(at)),
-            Self::Adjacent(_) | Self::Current => Ok(()),
+            Self::Adjacent(_) | Self::Current | Self::Relocated => Ok(()),
         }
     }
 
     pub const fn appended_symbol(self) -> Result<(), MigrationError> {
         match self {
             Self::Ordinary(at) | Self::Adjacent(at) => Err(Self::mismatch(at)),
-            Self::Current => Ok(()),
+            Self::Current => {
+                Err(RealmSchema::Standard
+                    .error(Section::IntlFallback, MigrationIssue::WriterMismatch))
+            }
+            Self::Relocated => Ok(()),
         }
     }
 

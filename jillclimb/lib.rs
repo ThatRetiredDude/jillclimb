@@ -44,9 +44,9 @@ pub use jillclimb_programs::{ProgramHost, ProgramSlot};
 pub use jillclimb_shared_wait::{WaitQueue, WaitSignal, WaitSlot};
 pub use jillclimb_snapshot::{
     Atom, Checkpoint, LayoutError as SnapshotLayoutError, MigrationError as SnapshotMigrationError,
-    MigrationIssue as SnapshotMigrationIssue, Reader as SnapshotReader, Section as SnapshotSection,
-    SnapshotAnchor, SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotRevision,
-    SnapshotVersion, Store, Writer as SnapshotWriter, WriterLayout,
+    MigrationIssue as SnapshotMigrationIssue, Reader as SnapshotReader, RealmSchema,
+    Section as SnapshotSection, SnapshotAnchor, SnapshotError, SnapshotOrigin, SnapshotRecordError,
+    SnapshotRevision, SnapshotVersion, Store, Writer as SnapshotWriter, WriterLayout,
 };
 pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionHost};
 pub use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};

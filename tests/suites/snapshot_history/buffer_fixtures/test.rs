@@ -93,10 +93,17 @@ impl Case {
         // TODO(anp) Require a successful upgrade for each writer once its
         // retained programs and initialized heap can be migrated together.
         let upgrade = fixture.upgrade(codec, |realm| self.advance(realm));
+        // The first original V11 primary reaches the heap decoder. Its
+        // historical buffer objects still lack an admitted conversion.
+        let expected = if writer == 1306 {
+            SnapshotSection::Heap
+        } else {
+            SnapshotSection::Realm
+        };
         assert!(
             matches!(upgrade, Err(SnapshotError::Migration(SnapshotMigrationError::Record {
-            section: SnapshotSection::Realm, at, issue: SnapshotMigrationIssue::Schema,
-        })) if at == writer),
+                section, at, issue: SnapshotMigrationIssue::Schema,
+            })) if section == expected && at == writer),
             "writer {writer} {} returned {upgrade:?}",
             self.name
         );

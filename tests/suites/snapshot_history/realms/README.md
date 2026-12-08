@@ -60,3 +60,21 @@ Reproducing a capture proves behavior on its original writer. Only a
 successful historical restore followed by the continuation and a second
 current-format round trip demonstrates a working migration. See
 [`Scenario::replay`](test.rs) for the cases that require that result.
+
+## Supported continuations
+
+The ten `spent` fixtures have no heap. They check fuel carried across a
+stricter restore and refused export. The first populated upgrade uses
+[`1306/descriptor`](1306/descriptor.checkpoint) from original writer
+`032bf044ca931a42b8d2544c577ee15a48a558b1` (schema 11). Its continuation
+must preserve the cycle, inherited getter, fixed descriptor and key, then
+shadow the parent's count of 41 with 42 on the child.
+
+This writer's primary Intl object has no private fallback key. Restore
+checks references in the original index ranges, accounts for the old and
+receiving storage separately, and adds the key after codec EOF. Re-export
+uses live schema 14. The checkpoint must authorize the relocated key and
+the validated heap must contain its reciprocal link. Ordinary exports keep
+schema 13. `legacy_formatters_share_the_migrated_symbol` exercises the new
+key through JavaScript before and after changing codecs. The other populated
+fixtures in this directory still require historical layout upgrades.

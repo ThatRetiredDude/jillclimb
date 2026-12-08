@@ -113,7 +113,7 @@ impl Schema {
             SnapshotVersion::V8 if writer < 983 => Ok(Self::Classes),
             SnapshotVersion::V8 | SnapshotVersion::V9 | SnapshotVersion::V11 => Ok(Self::Derived),
             SnapshotVersion::V13 if revision.is_module_history() => Ok(Self::Modules),
-            SnapshotVersion::V12 | SnapshotVersion::V13 => {
+            SnapshotVersion::V12 | SnapshotVersion::V13 | SnapshotVersion::V14 => {
                 Err(error(writer, MigrationIssue::Schema))
             }
         }

@@ -6,7 +6,9 @@ use std::mem::size_of;
 
 use jillclimb_intrinsic::{Intrinsic, IteratorField};
 use jillclimb_realm_roots::{Extension, IntlRoot, Population, first_field};
-use jillclimb_snapshot::{MigrationError, MigrationIssue, Section, SnapshotAnchor, SnapshotOrigin};
+use jillclimb_snapshot::{
+    MigrationError, MigrationIssue, RealmSchema, Section, SnapshotAnchor, SnapshotOrigin,
+};
 
 const CONTENT: &str = include_str!("writers.tsv");
 
@@ -138,7 +140,18 @@ fn qualified_root_layouts() {
     let current = IntlRoot::at(SnapshotOrigin::CURRENT);
     assert_eq!(current, IntlRoot::Current);
     assert_eq!(current.keyed_object(), Ok(()));
-    assert_eq!(current.appended_symbol(), Ok(()));
+    assert_eq!(
+        current.appended_symbol(),
+        Err(MigrationError::Live {
+            schema: RealmSchema::Standard,
+            section: Section::IntlFallback,
+            issue: MigrationIssue::WriterMismatch,
+        })
+    );
+    let relocated = IntlRoot::at(SnapshotOrigin::live(RealmSchema::RelocatedIntl));
+    assert_eq!(relocated, IntlRoot::Relocated);
+    assert_eq!(relocated.keyed_object(), Ok(()));
+    assert_eq!(relocated.appended_symbol(), Ok(()));
 }
 
 /// All four early branch writers retain the original symbol positions.
