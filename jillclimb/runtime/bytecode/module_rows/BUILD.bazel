@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "module_rows",
+    src = "lib.rs",
+    visibility = ["//jillclimb/runtime/bytecode:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/bytecode/sections",
+        "//jillclimb/runtime/policy",
+    ],
+)

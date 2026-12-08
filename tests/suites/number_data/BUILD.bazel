@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "number_data_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/number_data",
+        "//jillclimb/runtime/builtins/number_locale",
+        "//jillclimb/runtime/builtins/number_unit",
+        "//jillclimb/runtime/builtins/plural_rules",
+    ],
+)

@@ -1,0 +1,27 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "array_flat_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "storage_test",
+    size = "small",
+    src = "storage_test.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/array_flat",
+        "//jillclimb/runtime/builtins/array_species",
+        "//jillclimb/runtime/builtins/array_write",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)

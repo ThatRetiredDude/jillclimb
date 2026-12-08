@@ -1,0 +1,12 @@
+# Unicode License V3 and the accompanying ICU notices are in LICENSE.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_icu4c",
+    files = {
+        "LICENSE": "e09827667e0bb3c808b2a463548ba814a5e6249b67353234d70c8dfc2bcc417d",
+        "icu4c/source/test/testdata/casing.txt": "12ee0470fe2231fb8c4930ff5bd78e4a8e388ebac0d4720d54abf505e138b015",
+    },
+    project = "unicode-org/icu",
+    revision = "503a4bfe7f9160bfd644cb8a77014dac9bfd635f",
+)

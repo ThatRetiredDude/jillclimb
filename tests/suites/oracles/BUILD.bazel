@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "host_test")
+load("//tests/oracles:engines.bzl", "ENGINES", "PLATFORMS")
+
+host_test(
+    name = "differential_test",
+    src = "differential_test.rs",
+    data = ENGINES.values(),
+    env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
+    target_compatible_with = PLATFORMS,
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "module_test",
+    src = "module_test.rs",
+    data = ENGINES.values(),
+    env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
+    target_compatible_with = PLATFORMS,
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

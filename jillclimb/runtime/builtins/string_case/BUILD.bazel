@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "string_case",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/builtins/case_mapping",
+        "//jillclimb/runtime/builtins/locale_request",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/text_primitive",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "json_stringify",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/builtins/json_children",
+        "//jillclimb/runtime/builtins/json_options",
+        "//jillclimb/runtime/builtins/json_output",
+        "//jillclimb/runtime/builtins/json_value",
+        "//jillclimb/runtime/builtins/json_work",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "array_dense_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/array_dense",
+        "//jillclimb/runtime/builtins/array_edit",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)

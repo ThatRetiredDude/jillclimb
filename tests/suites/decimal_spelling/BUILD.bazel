@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "spelling_test",
+    size = "small",
+    src = "test.rs",
+    deps = ["//tests/conformance/additional/decimal_spelling"],
+)

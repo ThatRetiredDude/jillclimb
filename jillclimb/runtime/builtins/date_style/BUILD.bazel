@@ -1,0 +1,19 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "date_style",
+    src = "lib.rs",
+    visibility = [
+        "//build/generators/locale_data:__pkg__",
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/calendar",
+        "//jillclimb/runtime/builtins/date_language",
+        "//jillclimb/runtime/builtins/intl_choice",
+        "//jillclimb/runtime/builtins/numbering_system",
+        "//jillclimb/runtime/builtins/time_zone",
+        "//jillclimb/runtime/builtins/zone_rules",
+    ],
+)

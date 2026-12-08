@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "array_callback_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/array_callback",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+host_test(
+    name = "public_test",
+    size = "small",
+    src = "public_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

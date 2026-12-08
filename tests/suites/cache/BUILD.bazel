@@ -1,0 +1,21 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "cache_test",
+    src = "cache_test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode/cache",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "storage_test",
+    src = "storage_test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode/cache",
+        "//tests/conformance/host",
+    ],
+)

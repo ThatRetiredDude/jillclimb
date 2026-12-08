@@ -46,6 +46,10 @@ def toolchains(version):
             "//conditions:default": ":full_rust_std",
         }),
     )
+
+    # An interpreter dependency of a host tool may use the exec configuration.
+    # Apply the same policy in both configurations, including Clippy.
+    safety_flags = {triple: ["-Funsafe_code"] for triple in _TRIPLES}
     declare_rustc_toolchains(
         name = "jill",
         version = version,
@@ -53,4 +57,6 @@ def toolchains(version):
         exec_triples = _TRIPLES,
         target_triples = _TRIPLES,
         rust_std = ":sysroot",
+        extra_rustc_flags = safety_flags,
+        extra_exec_rustc_flags = safety_flags,
     )

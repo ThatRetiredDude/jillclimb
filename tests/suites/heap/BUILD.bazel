@@ -1,0 +1,48 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "heap_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/collator_style",
+        "//jillclimb/runtime/builtins/date_style",
+        "//jillclimb/runtime/builtins/display_style",
+        "//jillclimb/runtime/builtins/duration",
+        "//jillclimb/runtime/builtins/duration_style",
+        "//jillclimb/runtime/builtins/iterator_state",
+        "//jillclimb/runtime/builtins/list_format",
+        "//jillclimb/runtime/builtins/list_style",
+        "//jillclimb/runtime/builtins/locale_array",
+        "//jillclimb/runtime/builtins/number_style",
+        "//jillclimb/runtime/builtins/number_unit",
+        "//jillclimb/runtime/builtins/numbering_system",
+        "//jillclimb/runtime/builtins/regexp/regexp_record",
+        "//jillclimb/runtime/builtins/relative_style",
+        "//jillclimb/runtime/builtins/temporal",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/disposal",
+        "//jillclimb/runtime/enumerate",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/heap_record",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+    ],
+)
+
+host_test(
+    name = "module_records",
+    src = "module_records.rs",
+    deps = [
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/heap_record",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

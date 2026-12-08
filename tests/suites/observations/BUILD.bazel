@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "host_binary", "host_test")
+
+host_binary(
+    name = "observation_peer",
+    testonly = True,
+    src = "peer.rs",
+    deps = [
+        "//tests/conformance/additional/observations",
+        "//tests/conformance/additional/subject",
+    ],
+)
+
+host_test(
+    name = "observations_test",
+    src = "test.rs",
+    data = [":observation_peer"],
+    env = {
+        "JILLCLIMB_TEST_PROGRAM": "PEER",
+        "PEER": "$(rootpath :observation_peer)",
+    },
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/additional/observations",
+        "//tests/conformance/additional/subject",
+    ],
+)

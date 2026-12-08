@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "proxy_method_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/proxy_method",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)

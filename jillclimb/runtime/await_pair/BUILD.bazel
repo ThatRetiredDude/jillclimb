@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "await_pair",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

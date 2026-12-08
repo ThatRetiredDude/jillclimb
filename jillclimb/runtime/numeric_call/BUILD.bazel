@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "numeric_call",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/bigint_builtin",
+        "//jillclimb/runtime/builtins/number_builtin",
+        "//jillclimb/runtime/builtins/number_format_call",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

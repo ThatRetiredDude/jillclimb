@@ -1,0 +1,7 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "sha256_test",
+    src = "test.rs",
+    deps = ["//tests/conformance/additional/sha256"],
+)

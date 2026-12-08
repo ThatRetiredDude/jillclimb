@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "sections",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/bytecode:__subpackages__",
+        "//tests/suites/bytecode/context_upgrade:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bytecode/code_history",
+        "//jillclimb/runtime/bytecode/records",
+    ],
+)

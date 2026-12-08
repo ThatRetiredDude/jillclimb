@@ -1,4 +1,4 @@
-load(":rust.bzl", "host_test")
+load(":rust.bzl", "host_test", "lint_flags", "tool_checks")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -17,6 +17,15 @@ platform(
 
 exports_files(["check_layout.sh"])
 
+tool_checks(
+    name = "tool_checks",
+    tags = ["manual"],
+)
+
+lint_flags("global")
+
+lint_flags("interpreter")
+
 exports_files(glob([
     "*/clippy.args",
     "*/clippy.toml",
@@ -25,6 +34,17 @@ exports_files(glob([
 config_setting(
     name = "hermetic",
     values = {"platform_suffix": "hermetic"},
+)
+
+config_setting(
+    name = "source_coverage",
+    values = {"features": "jillclimb_source_coverage"},
+)
+
+config_setting(
+    name = "source_coverage_linux",
+    constraint_values = ["@platforms//os:linux"],
+    values = {"features": "jillclimb_source_coverage"},
 )
 
 host_test(

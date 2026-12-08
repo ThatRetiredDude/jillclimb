@@ -1,0 +1,22 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "proxy_keys",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/proxy_keys:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/array_length",
+        "//jillclimb/runtime/builtins/array_like",
+        "//jillclimb/runtime/builtins/proxy_trap",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/key_list",
+        "//jillclimb/runtime/key_scope",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

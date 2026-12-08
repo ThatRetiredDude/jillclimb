@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "interpreter_library")
+
+genrule(
+    name = "tables",
+    srcs = ["//jillclimb/runtime/builtins/time_zone:zones"],
+    outs = [
+        "changes.bin",
+        "tables.in",
+    ],
+    cmd = "$(location //build/generators/zone_rules:generate) $(@D)/changes.bin $(locations //jillclimb/runtime/builtins/time_zone:zones) > $(@D)/tables.in",
+    tools = ["//build/generators/zone_rules:generate"],
+)
+
+interpreter_library(
+    name = "zone_rules",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/zone_rules:__pkg__",
+    ],
+    deps = ["//jillclimb/runtime/builtins/time_zone"],
+)

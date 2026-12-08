@@ -1,0 +1,27 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "object_builtin",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/object_builtin:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/object_definitions",
+        "//jillclimb/runtime/builtins/object_integrity",
+        "//jillclimb/runtime/builtins/object_iterable",
+        "//jillclimb/runtime/builtins/object_prototype",
+        "//jillclimb/runtime/builtins/object_tag",
+        "//jillclimb/runtime/builtins/proxy_trap",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/copy_properties",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/object_property",
+        "//jillclimb/runtime/own_properties",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/to_object",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_binary")
+
+host_binary(
+    name = "generate",
+    src = "generate.rs",
+    visibility = ["//jillclimb/runtime/builtins/collation:__pkg__"],
+    deps = [
+        "//build/generators/collation/ldml",
+        "//jillclimb/runtime/builtins/collation/wide_primary",
+        "//jillclimb/runtime/builtins/collator_style",
+        "//jillclimb/runtime/builtins/normalize",
+    ],
+)

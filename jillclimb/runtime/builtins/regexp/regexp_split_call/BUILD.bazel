@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_split_call",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/regexp/regexp_split_call:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/builtins/regexp/regexp_exec",
+        "//jillclimb/runtime/builtins/regexp/regexp_index",
+        "//jillclimb/runtime/builtins/regexp/regexp_result",
+        "//jillclimb/runtime/builtins/regexp/regexp_species",
+        "//jillclimb/runtime/builtins/regexp/regexp_split",
+        "//jillclimb/runtime/builtins/regexp/regexp_steps",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

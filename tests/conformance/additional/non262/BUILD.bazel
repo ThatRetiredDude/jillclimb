@@ -1,0 +1,9 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "non262",
+    src = "test.rs",
+    count = 4,
+    digest = "97f56f02337803c0800f18404a27a14a339392d5fd2193eb4c0b5f92742fbdc0",
+    known_failures = ["RegExp/unicode-index.js"],
+)

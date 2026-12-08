@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "locale_data_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/canonical_tag",
+        "//jillclimb/runtime/builtins/date_style",
+        "//jillclimb/runtime/builtins/language_tag",
+        "//jillclimb/runtime/builtins/locale_data",
+    ],
+)

@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "iterator_joint_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/builtins/iterator_joint_step",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

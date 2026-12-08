@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "agent_protocol",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/embedder/services",
+        "//tests/conformance/host",
+    ],
+)

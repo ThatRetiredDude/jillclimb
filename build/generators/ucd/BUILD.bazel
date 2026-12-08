@@ -1,0 +1,8 @@
+load("//build:inventory.bzl", "rust_inventory")
+
+exports_files([
+    "CLDR_LICENSE",
+    "LICENSE",
+])
+
+rust_inventory()

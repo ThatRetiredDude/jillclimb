@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "modules",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/functions",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/lexical",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+    ],
+)

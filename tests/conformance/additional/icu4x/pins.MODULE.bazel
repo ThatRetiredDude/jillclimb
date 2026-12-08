@@ -1,0 +1,12 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_icu4x",
+    files = {
+        "LICENSE": "f367c1b8e1aa262435251e442901da4607b4650e0e63a026f5044473ecfb90f2",
+        "components/plurals/tests/categories.rs": "e3920a7574dfc676de212ff3bd37b22bd756ffc603f6c485700afc39f469ac80",
+        "components/plurals/tests/fixtures/categories.json": "0ebafdd7892c861146b79e6328be2a4a6e3c700dda1a68312ea7654dc13899ab",
+    },
+    project = "unicode-org/icu4x",
+    revision = "4864930a2692f9a1d0839af1603e59cf7e598156",
+)

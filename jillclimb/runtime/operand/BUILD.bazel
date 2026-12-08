@@ -1,0 +1,27 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "operand",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/operand:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/bigint_format",
+        "//jillclimb/runtime/builtins/bigint_ops",
+        "//jillclimb/runtime/builtins/proxy_trap",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/error_object",
+        "//jillclimb/runtime/expressions",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/instanceof",
+        "//jillclimb/runtime/operators",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/primitive",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "interpreter_library")
+
+genrule(
+    name = "patterns",
+    srcs = ["//jillclimb/runtime/builtins/number_data:locales"],
+    outs = ["patterns.in"],
+    cmd = "$(location //build/generators/relative_format:generate) $(locations //jillclimb/runtime/builtins/number_data:locales) > $@",
+    tools = ["//build/generators/relative_format:generate"],
+)
+
+interpreter_library(
+    name = "relative_format",
+    src = "lib.rs",
+    compile_data = [":patterns"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/relative_format:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/number_data",
+        "//jillclimb/runtime/builtins/number_locale",
+        "//jillclimb/runtime/builtins/number_localize",
+        "//jillclimb/runtime/builtins/number_round",
+        "//jillclimb/runtime/builtins/number_style",
+        "//jillclimb/runtime/builtins/relative_style",
+        "//jillclimb/runtime/policy",
+    ],
+)

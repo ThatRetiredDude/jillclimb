@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "intl_legacy",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/builtins/proxy_trap",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/descriptor_value",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/instanceof",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -1,0 +1,19 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "array_read",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/array_read:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/access",
+        "//jillclimb/runtime/builtins/proxy_trap",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/object_receiver",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

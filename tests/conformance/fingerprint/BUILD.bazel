@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "fingerprint",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/conformance/embedder:__pkg__"],
+    deps = [
+        "//jillclimb/compiler/lexer",
+        "//jillclimb/compiler/literal",
+        "//jillclimb/compiler/syntax",
+        "//jillclimb/runtime/builtins/number",
+        "//jillclimb/runtime/builtins/number_parse",
+    ],
+)

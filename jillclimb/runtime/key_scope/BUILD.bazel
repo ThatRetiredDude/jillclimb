@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "key_scope",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/key_scope:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+    ],
+)

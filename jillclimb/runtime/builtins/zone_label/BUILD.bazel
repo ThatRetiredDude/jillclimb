@@ -1,0 +1,41 @@
+load("//build:rust.bzl", "interpreter_library")
+
+filegroup(
+    name = "locales",
+    srcs = [
+        "@cldr//:common/main/ar.xml",
+        "@cldr//:common/main/de.xml",
+        "@cldr//:common/main/en.xml",
+        "@cldr//:common/main/fr.xml",
+        "@cldr//:common/main/ja.xml",
+        "@cldr//:common/main/zh.xml",
+    ],
+)
+
+genrule(
+    name = "tables",
+    srcs = [
+        ":locales",
+        "@cldr//:common/main/root.xml",
+        "@cldr//:common/supplemental/metaZones.xml",
+    ],
+    outs = ["tables.in"],
+    cmd = "$(location //build/generators/zone_label:generate) $(location @cldr//:common/main/root.xml) " +
+          "$(location @cldr//:common/supplemental/metaZones.xml) $(locations :locales) > $@",
+    tools = ["//build/generators/zone_label:generate"],
+)
+
+interpreter_library(
+    name = "zone_label",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/zone_label:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/date_style",
+        "//jillclimb/runtime/builtins/time_zone",
+        "//jillclimb/runtime/builtins/zone_rules",
+    ],
+)

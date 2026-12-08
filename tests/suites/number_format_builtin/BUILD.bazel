@@ -1,0 +1,40 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "number_format_builtin_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/locale_list",
+        "//jillclimb/runtime/builtins/number_format_call",
+        "//jillclimb/runtime/builtins/number_resolved",
+        "//jillclimb/runtime/builtins/number_style",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)
+
+host_test(
+    name = "integer_test",
+    src = "integer_test.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/bigint_ops",
+        "//jillclimb/runtime/builtins/locale_list",
+        "//jillclimb/runtime/builtins/number_format_builtin",
+        "//jillclimb/runtime/builtins/number_style",
+        "//jillclimb/runtime/builtins/numbering_system",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)

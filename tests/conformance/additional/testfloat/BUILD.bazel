@@ -1,0 +1,39 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+# Freeze the output of //build/testfloat:regenerate with gzip -n -9.
+# Normal and strict runs have no dependency on the native reference tools.
+genrule(
+    name = "vectors",
+    testonly = True,
+    srcs = [
+        "NOTICE",
+        "level1.txt.gz",
+        "@additional_testfloat//:COPYING.txt",
+        "@additional_testfloat_extra//:COPYING.txt",
+    ],
+    outs = ["level1.txt"],
+    cmd = """
+        {
+            cat $(location @additional_testfloat//:COPYING.txt) $(location @additional_testfloat_extra//:COPYING.txt)
+            echo 'Jillclimb uses the generated vectors only. See //build/testfloat:regenerate.'
+        } | cmp - $(location NOTICE)
+        data=$(location level1.txt.gz)
+        expected=c408b580120c76346fe9ae8b7df1826c76762b1f6463ef5b9d8a4f4cba456bff
+        if command -v sha256sum >/dev/null; then
+            echo "$$expected  $$data" | sha256sum -c -
+        else
+            echo "$$expected  $$data" | shasum -a 256 -c -
+        fi
+        gzip -dc $(location level1.txt.gz) > $@
+    """,
+)
+
+additional_suite(
+    name = "testfloat",
+    src = "test.rs",
+    count = 139392,
+    digest = "c9753fa31d7872eb7dbe53d3d7effe9a3276c597fd68bb3ca3a5eb634e09b6da",
+    known_failures = [],
+    paths = {"VECTORS": ":vectors"},
+    shards = 3,
+)

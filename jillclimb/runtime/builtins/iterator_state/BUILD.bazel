@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "iterator_state",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/heap:__pkg__",
+        "//tests/suites/snapshot_history/nested:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -1,0 +1,12 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_cldr",
+    files = {
+        "LICENSE": "65eb33419e22a297550a811b5b535f5e532f9a7e0114b516c0ea18afd53c3804",
+        "common/testData/localeIdentifiers/likelySubtags.txt": "aa3528a875353924378e9ef055764711f4a83c1703773a1476869bf2f861ca91",
+        "common/testData/localeIdentifiers/localeCanonicalization.txt": "f979d937cef53c85490fb419ac68e6fd8066a520f617fe7b367b18bf854564a9",
+    },
+    project = "unicode-org/cldr",
+    revision = "d978a8b89955a26137c33b799d87015f16c0da66",
+)

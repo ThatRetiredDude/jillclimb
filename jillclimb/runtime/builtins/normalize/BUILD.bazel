@@ -1,0 +1,29 @@
+load("//build:rust.bzl", "interpreter_library")
+
+genrule(
+    name = "tables",
+    srcs = [
+        "@ucd_derived_normalization_props//file",
+        "@ucd_unicode_data//file",
+    ],
+    outs = [
+        "classes.bin",
+        "compositions.bin",
+        "decompositions.bin",
+        "sequences.txt",
+    ],
+    cmd = "$(location //build/generators/normalize:generate) $(location @ucd_unicode_data//file) $(location @ucd_derived_normalization_props//file) $(@D)",
+    tools = ["//build/generators/normalize:generate"],
+)
+
+interpreter_library(
+    name = "normalize",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//build/generators/collation:__pkg__",
+        "//jillclimb:__subpackages__",
+        "//tests/suites/normalize:__pkg__",
+    ],
+    deps = ["//jillclimb/runtime/utf16"],
+)

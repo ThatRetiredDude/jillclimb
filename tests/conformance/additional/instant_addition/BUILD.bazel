@@ -1,0 +1,14 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "instant_addition",
+    src = "test.rs",
+    compile_data = [
+        "arithmetic.js",
+        "inputs.tsv",
+    ],
+    count = 10472,
+    digest = "4802cf9c316cd3a217974b27c1ba17c111f04c8a4dd1d821d06eae67d9b748fe",
+    known_failures = [],
+    shards = 4,
+)

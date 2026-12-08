@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "typed_items",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/typed_items:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/typed_index",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/object_receiver",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+        "//jillclimb/runtime/view_reference",
+    ],
+)

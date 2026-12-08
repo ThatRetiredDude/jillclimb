@@ -1,0 +1,27 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "bigint_store_test",
+    src = "bigint_store_test.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/bigint",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+    ],
+)
+
+host_test(
+    name = "capacity_test",
+    size = "small",
+    src = "capacity_test.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/bigint",
+        "//jillclimb/runtime/builtins/bigint_ops",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/value",
+    ],
+)

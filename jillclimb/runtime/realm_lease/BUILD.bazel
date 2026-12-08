@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "realm_lease",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/vm:__pkg__",
+        "//tests/suites/realm_lease:__pkg__",
+    ],
+    deps = ["//jillclimb/runtime/policy"],
+)

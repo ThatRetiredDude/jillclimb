@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "bigint_bits_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/bigint",
+        "//jillclimb/runtime/builtins/bigint_bits",
+    ],
+)

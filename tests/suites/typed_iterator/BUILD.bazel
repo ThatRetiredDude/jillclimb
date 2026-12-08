@@ -1,0 +1,22 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "typed_iterator_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/array_iterator",
+        "//jillclimb/runtime/builtins/typed_array",
+        "//jillclimb/runtime/builtins/typed_iterator",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+        "//tests/suites/heap_test_host",
+    ],
+)

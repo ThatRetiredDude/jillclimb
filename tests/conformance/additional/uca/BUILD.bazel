@@ -1,0 +1,10 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "uca",
+    src = "test.rs",
+    count = 424130,
+    digest = "8018f79f8b4b62ac91ec8acacdbfe5bff0eb5ab58da721d89df8afc42597c438",
+    known_failures = [],
+    deps = ["//jillclimb"],
+)

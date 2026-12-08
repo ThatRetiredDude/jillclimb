@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "segment_locale",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/builtins/intl_available:__pkg__",
+        "//jillclimb/runtime/builtins/segment:__pkg__",
+    ],
+)

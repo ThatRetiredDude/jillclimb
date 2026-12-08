@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "typed_factory",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/array_length",
+        "//jillclimb/runtime/builtins/iterator_list",
+        "//jillclimb/runtime/builtins/iterator_record",
+        "//jillclimb/runtime/builtins/proxy_trap",
+        "//jillclimb/runtime/builtins/typed_constructor",
+        "//jillclimb/runtime/builtins/typed_create",
+        "//jillclimb/runtime/builtins/typed_items",
+        "//jillclimb/runtime/builtins/typed_species",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/length",
+        "//jillclimb/runtime/object_receiver",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+    ],
+)

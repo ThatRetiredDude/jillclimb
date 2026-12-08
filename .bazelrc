@@ -38,3 +38,7 @@ build --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml
 test --test_env=USER=sandbox
 test --test_output=errors
 test:strict --test_env=JILLCLIMB_STRICT=1
+
+# Source instrumentation is independent of the uninstrumented grading profiles.
+build:source_coverage --features=jillclimb_source_coverage
+test:source_coverage --run_under=//build/coverage:launch

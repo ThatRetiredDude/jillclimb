@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "subject",
+    testonly = True,
+    src = "lib.rs",
+    visibility = [
+        "//tests/conformance/additional:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/embedder/fixtures",
+        "//tests/conformance/host",
+    ],
+)

@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "list_style_test",
+    size = "small",
+    src = "test.rs",
+    data = ["@cldr//:common/main/en.xml"],
+    env = {"ENGLISH": "$(rootpath @cldr//:common/main/en.xml)"},
+    deps = ["//jillclimb/runtime/builtins/list_style"],
+)

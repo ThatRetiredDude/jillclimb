@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "buffers",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+        "//tests/suites/snapshot_history/buffer_records:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/typed_array",
+        "//jillclimb/runtime/heap_storage",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/shared_lane",
+        "//jillclimb/runtime/shared_memory",
+        "//jillclimb/runtime/shared_wait",
+        "//jillclimb/runtime/snapshot",
+    ],
+)

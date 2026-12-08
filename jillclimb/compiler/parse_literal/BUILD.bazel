@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "parse_literal",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/parse_literal:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/compiler/lexer",
+        "//jillclimb/compiler/parse_core",
+        "//jillclimb/compiler/parse_name",
+        "//jillclimb/compiler/syntax",
+        "//jillclimb/runtime/policy",
+    ],
+)

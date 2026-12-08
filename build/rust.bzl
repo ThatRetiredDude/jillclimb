@@ -5,6 +5,8 @@ load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "rust_common", "rustfmt_aspect", "rustfmt_test")
+load("//build:inventory.bzl", "check_invocations", "rust_inventory")
+load("//build/toolchains:coverage.bzl", "coverage_flags")
 
 _Interpreter = provider(doc = "A library built by interpreter_library.")
 
@@ -22,8 +24,24 @@ _core_only = transition(
     outputs = ["//command_line_option:platforms", "@rules_rust//rust/settings:no_std"],
 )
 
+def _tool_checks_impl(ctx):
+    return [DefaultInfo(files = ctx.attr._verify[0][DefaultInfo].files)]
+
+# Bazel does not request _validation outputs for exec dependencies. Apply the
+# same platform transition in the exec configuration and request the probes
+# from the public library in its target configuration too.
+tool_checks = rule(
+    implementation = _tool_checks_impl,
+    attrs = {
+        "_verify": attr.label(cfg = _core_only, default = "//build/toolchains:verify"),
+        "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+    },
+)
+
 def _boundary_impl(ctx):
     lib = ctx.attr.lib[0]
+    checked_sysroot = ctx.attr._verify[0][DefaultInfo].files
+    check_invocations(lib, core_root = checked_sysroot.to_list()[0].root.path)
     groups = lib[OutputGroupInfo]
     return [
         _Interpreter(),
@@ -34,7 +52,7 @@ def _boundary_impl(ctx):
         OutputGroupInfo(
             clippy_checks = groups.clippy_checks,
             rustfmt_checks = groups.rustfmt_checks,
-            _validation = depset(transitive = [groups.clippy_checks, groups.rustfmt_checks, ctx.attr._verify[0][DefaultInfo].files]),
+            _validation = depset(transitive = [groups.clippy_checks, groups.rustfmt_checks, checked_sysroot, ctx.attr._tool_checks[DefaultInfo].files]),
         ),
     ]
 
@@ -42,14 +60,40 @@ _boundary = rule(
     implementation = _boundary_impl,
     attrs = {
         "deps": attr.label_list(providers = [_Interpreter]),
+        "_tool_checks": attr.label(cfg = "exec", default = "//build:tool_checks"),
         "_verify": attr.label(cfg = _core_only, default = "//build/toolchains:verify"),
         "lib": attr.label(cfg = _core_only, aspects = [rust_clippy_aspect, rustfmt_aspect]),
         "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
     },
 )
 
+def lint_flags(profile):
+    """A response file may contain lint levels, never overrides or further inputs."""
+    native.genrule(
+        name = profile + "_flags",
+        srcs = [profile + "/clippy.args"],
+        outs = [profile + "/checked.args"],
+        cmd = """
+LC_ALL=C awk '
+    !/^-[ADFW][a-z_][a-z_0-9:]*$$/ { print "invalid lint option at line " NR; exit 1 }
+    /^-[ADW]unsafe_code$$/ { print "conflicting unsafe_code level"; exit 1 }
+    /^-Funsafe_code$$/ { safe++ }
+    END { if (safe != 1) { print "expected one -Funsafe_code"; exit 1 } }
+' $< >&2 && cp $< $@
+""",
+        tags = ["manual"],
+    )
+
 def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
-    flags = "//build:" + profile + "/clippy.args"
+    tree = native.package_name().split("/")[0]
+    if tree not in ["jillclimb", "build", "tests"] or (tree == "jillclimb") != (profile == "interpreter"):
+        fail("put interpreter libraries under jillclimb and host crates under tests or build")
+    if "/" in src or not src.endswith(".rs"):
+        fail("crate root must be a local Rust source file")
+    if tree == "tests":
+        kwargs.setdefault("testonly", True)
+    rust_inventory()
+    flags = "//build:" + profile + "_flags"
     layout = name + "_layout"
 
     # Keep the response file beside generated outputs. rules_rust expands
@@ -62,13 +106,27 @@ def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
         cmd = "$(location //build:check_layout.sh) %s $(location %s) && cp $(location %s) $@" % (profile, src, flags),
         tags = ["manual"],
     )
+    if profile == "interpreter":
+        compile_data = compile_data + select({
+            "//build:source_coverage": ["//build/toolchains:profiler_metadata"],
+            "//conditions:default": [],
+        })
+    instrumentation = select({
+        "//build:source_coverage": coverage_flags("$(BINDIR)", profile == "interpreter"),
+        "//conditions:default": [],
+    })
+    if rule_fn != rust_library:
+        instrumentation = instrumentation + select({
+            "//build:source_coverage_linux": ["-Clink-arg=-Wl,--build-id=sha1"],
+            "//conditions:default": [],
+        })
     rule_fn(
         name = name,
         srcs = [src],
         crate_root = src,
         edition = "2024",
         compile_data = compile_data + [":" + layout],
-        rustc_flags = ["@$(location :%s)" % layout],
+        rustc_flags = ["@$(location :%s)" % layout] + instrumentation,
         clippy_config = "//build:" + profile + "/clippy.toml",
         **kwargs
     )
@@ -78,7 +136,24 @@ def _check_library_name(name):
     if name != native.package_name().split("/")[-1]:
         fail("put library %s in its own %s/BUILD.bazel" % (name, name))
 
-def interpreter_library(name, src, deps = [], visibility = None):
+def _crate_name(name, library):
+    package = native.package_name()
+    if library:
+        if package == "jillclimb":
+            return "jillclimb_interpreter"
+        suffix = name
+    else:
+        # Tests and host programs often share names like "script" or "generate".
+        parts = package.split("/")
+        leaf = parts[-1]
+        if name == leaf or name.startswith(leaf + "_"):
+            parts = parts[:-1]
+        suffix = "_".join(parts + [name])
+    if "jillclimb_" in suffix:
+        fail("the Rust rules supply the jillclimb_ prefix: //%s:%s" % (package, name))
+    return "jillclimb_" + suffix
+
+def interpreter_library(name, src, deps = [], visibility = None, compile_data = []):
     _check_library_name(name)
     inner = name + "_core_only"
     _crate(
@@ -86,8 +161,9 @@ def interpreter_library(name, src, deps = [], visibility = None):
         inner,
         src,
         "interpreter",
+        compile_data = compile_data,
         deps = deps,
-        crate_name = name,
+        crate_name = _crate_name(name, True),
         target_compatible_with = ["//build:core_only"],
         visibility = ["//visibility:private"],
         tags = ["manual"],
@@ -95,7 +171,11 @@ def interpreter_library(name, src, deps = [], visibility = None):
     _boundary(name = name, lib = ":" + inner, deps = deps, visibility = visibility)
 
 def _host(rule_fn, name, src, **kwargs):
-    _crate(rule_fn, name, src, "global", **kwargs)
+    kwargs["target_compatible_with"] = kwargs.get("target_compatible_with", []) + select({
+        "//build:core_only": ["@platforms//:incompatible"],
+        "//conditions:default": [],
+    })
+    _crate(rule_fn, name, src, "global", crate_name = _crate_name(name, rule_fn == rust_library), **kwargs)
     rust_clippy_test(name = name + "_clippy", targets = [":" + name], size = "small")
     rustfmt_test(name = name + "_fmt", targets = [":" + name], size = "small")
 

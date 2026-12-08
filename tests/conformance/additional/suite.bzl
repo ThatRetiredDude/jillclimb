@@ -1,0 +1,83 @@
+"""Independent accounting for supplemental test profiles."""
+
+load("//build:rust.bzl", "host_test")
+
+def _baseline_impl(ctx):
+    for entry in ctx.attr.entries:
+        if not entry or "\n" in entry or "\r" in entry or "\t" in entry:
+            fail("invalid baseline entry %r" % entry)
+    baseline = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(baseline, "".join([entry + "\n" for entry in ctx.attr.entries]))
+    return [DefaultInfo(files = depset([baseline]))]
+
+_baseline = rule(
+    implementation = _baseline_impl,
+    attrs = {"entries": attr.string_list(mandatory = True)},
+)
+
+def _strict_test_impl(ctx):
+    binary = ctx.attr.normal[DefaultInfo]
+    run = ctx.attr.normal[RunEnvironmentInfo]
+    ctx.actions.symlink(
+        output = ctx.outputs.executable,
+        target_file = binary.files_to_run.executable,
+        is_executable = True,
+    )
+    return [
+        DefaultInfo(executable = ctx.outputs.executable, runfiles = binary.default_runfiles),
+        RunEnvironmentInfo(environment = dict(run.environment, ADDITIONAL_STRICT = "1")),
+    ]
+
+# Both TestRunner actions execute the very same instrumentable host binary.
+_strict_test = rule(
+    implementation = _strict_test_impl,
+    test = True,
+    attrs = {"normal": attr.label(mandatory = True)},
+)
+
+def additional_suite(name, src, count, digest, known_failures = ["*"], shards = 1, size = "large", paths = {}, data = [], compile_data = [], deps = []):
+    """Require the same ordered inventory, fixtures and failures in both modes."""
+    if name != native.package_name().split("/")[-1] or shards < 1 or shards > count:
+        fail("invalid profile name, shards or count")
+    if len(digest) != 64 or [c for c in digest.elems() if c not in "0123456789abcdef"]:
+        fail("expected lowercase SHA-256 of ordered LF-terminated IDs")
+    if type(known_failures) == "string":
+        baseline = known_failures
+    else:
+        _baseline(name = name + "_baseline", entries = known_failures)
+        baseline = ":" + name + "_baseline"
+
+    repo = "@additional_" + name + "//:"
+    files = {"BASELINE": baseline, "UPSTREAM": repo + "manifest.tsv"}
+    env = {
+        "CASE_COUNT": str(count),
+        "CASE_DIGEST": digest,
+        "CASE_SHARDS": str(shards),
+        "SUITE": name,
+    }
+    for key in paths:
+        if key in files or key in env or key in ["ADDITIONAL_STRICT", "JILLCLIMB_STRICT"] or key.startswith("TEST_"):
+            fail("reserved suite environment variable %s" % key)
+    files.update(paths)
+    env.update({key: "$(rootpath %s)" % label for key, label in files.items()})
+    common = {
+        "args": ["--nocapture"],
+        "size": size,
+        "shard_count": shards if shards > 1 else None,
+        "visibility": ["//tests/conformance/additional:__pkg__"],
+    }
+    host_test(
+        name = name,
+        src = src,
+        data = data + files.values() + [repo + "files"],
+        compile_data = compile_data,
+        deps = deps + ["//tests/conformance/additional/observations", "//tests/conformance/additional/subject"],
+        env = dict(env, ADDITIONAL_STRICT = "0"),
+        **common
+    )
+    _strict_test(
+        name = name + "_strict",
+        normal = ":" + name,
+        tags = ["manual"],
+        **common
+    )

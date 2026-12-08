@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "syntax",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/conformance/fingerprint:__pkg__",
+        "//tests/suites:__subpackages__",
+    ],
+)

@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "collation_test",
+    src = "test.rs",
+    data = [
+        "@cldr//:common/collation/ja.xml",
+        "@cldr//:common/collation/ko.xml",
+        "@cldr//:common/collation/zh.xml",
+        "@cldr//:common/uca/CollationTest_CLDR_NON_IGNORABLE.txt",
+        "@cldr//:common/uca/CollationTest_CLDR_SHIFTED.txt",
+        "@cldr//:common/uca/FractionalUCA.txt",
+    ],
+    env = {
+        "JAPANESE": "$(rootpath @cldr//:common/collation/ja.xml)",
+        "KOREAN": "$(rootpath @cldr//:common/collation/ko.xml)",
+        "CHINESE": "$(rootpath @cldr//:common/collation/zh.xml)",
+        "FRACTIONAL": "$(rootpath @cldr//:common/uca/FractionalUCA.txt)",
+        "NON_IGNORABLE": "$(rootpath @cldr//:common/uca/CollationTest_CLDR_NON_IGNORABLE.txt)",
+        "SHIFTED": "$(rootpath @cldr//:common/uca/CollationTest_CLDR_SHIFTED.txt)",
+    },
+    deps = [
+        "//jillclimb/runtime/builtins/collation",
+        "//jillclimb/runtime/builtins/collator_style",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/utf16",
+    ],
+)

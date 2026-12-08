@@ -1,0 +1,7 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "number_unit_test",
+    src = "test.rs",
+    deps = ["//jillclimb/runtime/builtins/number_unit"],
+)

@@ -1,0 +1,25 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "relative_call",
+    src = "lib.rs",
+    visibility = ["//jillclimb/runtime/builtins/intl_dispatch:__pkg__"],
+    deps = [
+        "//jillclimb/runtime/builtins/intl_option",
+        "//jillclimb/runtime/builtins/intl_record",
+        "//jillclimb/runtime/builtins/intl_render",
+        "//jillclimb/runtime/builtins/locale_list",
+        "//jillclimb/runtime/builtins/locale_request",
+        "//jillclimb/runtime/builtins/number_localize",
+        "//jillclimb/runtime/builtins/number_round",
+        "//jillclimb/runtime/builtins/relative_format",
+        "//jillclimb/runtime/builtins/relative_style",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/constructor_prototype",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

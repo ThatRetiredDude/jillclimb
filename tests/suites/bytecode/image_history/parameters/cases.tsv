@@ -1,0 +1,22 @@
+top	strict	function add(x){return 2+x} add(3)===5
+local	script	const f=function(x,y){'use strict';return x-y}; f(5,8)===-3
+arrow	strict	const f=(a,b,c)=>a+b*10+c*100; f(1,2,3)===321
+unicode	strict	const f=(𝛕,π)=>𝛕/π; f(6,3)===2
+nested	strict	const f=x=>y=>x-y; const c=f(6); c(2)===4&&c(8)===-2
+mixed	script	let n=0; const a=x=>x+1; const b=function(q){'use strict';n=q}; b(a(9)); n===10
+unmapped	script	const f=function(a,b){'use strict'; a=8; arguments[1]=9; return arguments[0]===1&&b===2}; f(1,2)
+two_yields	strict	const f=function*(a,b){yield b;return a}; const it=f(3,5); it.next().value===5&&it.next().value===3
+immediate_async	strict	let n=1; const f=async x=>{n=x}; f(5); n===5
+object_method	strict	const o={f(a,b){return a>b}}; o.f(6,2)===true
+class	script	class C{constructor(n){this.n=n} incr(x){return this.n+x}} new C(4).incr(2)===6
+fields	script	class C{v=9;w=2;constructor(a){this.v+=a}} const k=new C(3); k.v===12&&k.w===2
+setter	script	class C{set x(k){this.k=k}} const o=new C; o.x=8; o.k===8
+exported	module	export function f(a,b){return a-b}; if(f(3,9)!==-6)throw 1
+body_var	strict	const f=function(n){var n; n=8; return n}; f(3)===8
+rest	strict	const f=(x,...t)=>x+t.length; f(4,5,6)===6
+defaults	strict	const f=(x=4,y=x+1)=>y; f()===5
+patterns	strict	const f=({a},b)=>a+b; f({a:3},9)===12
+no_formals	strict	const f=()=>1; f()===1
+mapped	script	const f=function(x){x=9;return arguments[0]}; f(2)===9
+duplicates	script	const f=function(a,a){return a}; f(1,4)===4
+catch	strict	const f=function(x){try{throw x}catch(n){return n+1}}; f(3)===4

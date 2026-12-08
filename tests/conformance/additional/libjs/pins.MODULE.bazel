@@ -1,0 +1,78 @@
+# Ladybird LibJS Runtime. All builtins/{Proxy,Iterator}, iterators,
+# computed-property-*.js and redefine-*-builtin-iterators.js files.
+# Exclusions within these sections (jit.prepare/jit.compile hooks):
+#   iterators/watchpoints/array-iterator-method.js
+#   iterators/watchpoints/changes-after-unrelated-changes.js
+#   iterators/watchpoints/next-accessor.js
+#   iterators/watchpoints/next-assignment-of-same-value.js
+#   iterators/watchpoints/next-assignment.js
+#   iterators/watchpoints/next-deletion.js
+#   iterators/watchpoints/next-object-assign.js
+#   iterators/watchpoints/return-from-new-prototype-of-array-iterator-prototype.js
+#   iterators/watchpoints/return-from-new-prototype-of-iterator-prototype.js
+#   iterators/watchpoints/return-getter.js
+#   iterators/watchpoints/return-on-array-iterator-prototype.js
+#   iterators/watchpoints/return-on-iterator-prototype.js
+#   iterators/watchpoints/return-on-object-prototype.js
+# Outside this profile: other builtins and Runtime regressions, 3rdparty,
+# VM, GC and JIT tests. Retain the original BSD-2-Clause notice.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_libjs",
+    files = {
+        "LICENSE": "275f18944ac7ba41acabbb468387c1c9e8e2f81f7d49e6442dafe37c25ffeea7",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.concat.js": "2d839691e0eb0ffb0c22fae7410a516244e5ea43edf95f5c1a509545b4527977",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.from.js": "fc8e2662ca46bd8f15e793deaf8426c89610a2f8dd8149127e25a0afeb1f7f48",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.js": "e07e79f4997da778ae5531141f9d33adaa1df63d6662c996348d6f67e916202f",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.@@toStringTag.js": "6004cfa646ff87a18094857cffcd853447c14879cf1fc088182fe0b905d706c5",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.chunks.js": "cff2aae2a8b282ee03d2f1973a7501bb56e56b2a9b5dad8d692ff55b379458e0",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.constructor.js": "bc4d00720f2c0a848da404c436c19cc5828ed1fe68554255c591de6aeb18b05e",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.drop.js": "74ff7d836dcfad4711849605f3109bc7af9d69b35cbee256ec0fe05ce105f538",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.every.js": "cc779a16741c858f880e52d191899d2ba4fb3def9479f230d4ba3348084c55ad",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.filter.js": "b73b0c90bce89bcc116e33396b46f6904d48c92ab9a1bd9a68186f7ad6996b15",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.find.js": "5bfdebf8c9fcc2b6e1eaab45a448cef23981cc51b15024ed3fb945b1f55b6641",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.flatMap.js": "3dad4af9bf6ed8bb003080c4858b11a0b0bce0ba3308c68a5b0ce7aa5db027e3",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.forEach.js": "e5f4f26959962e6075aa985d9ff95cbf1da7eb687fb02d1ffd5f1b823f660bbf",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.join.js": "45280809bf8fe1cd93589b6a49810fbfca0e30e5dd442259a2cbc0ff4561bae1",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.map.js": "4d44007e2631ca6febc1d3d9f2f6d5ef458c4e84dbcfeba56418bc5f28d23bec",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.reduce.js": "887442d03665ea8eef26bf2b4a3672268e61d34c08cf79f53b68102ce3435c04",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.some.js": "754cc4c5ba9d0047315c3d964320d748e240c43872e10983f83af499de0daf55",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.take.js": "44f6bb6a8889e625f49cb6dfa1339ef1279c942c835cdbbb4cef76e978b901d5",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.toArray.js": "758489dfb55214a3d89790ea0d36b8e51964fafc521e2191afbd42a83a902523",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.prototype.windows.js": "0acfb13ba7f4fb0bac9dd2d6bd98521f65a8368479e2f12feb41f3fc9b80d11c",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.zip.js": "b70360e3881c8275de913c3d3fae848c71dd7159ba91d1834e18a7226788b25a",
+        "Tests/LibJS/Runtime/builtins/Iterator/Iterator.zipKeyed.js": "2a7a53f53bc62658dee46932661887bee1a805cc8b651ae14321a262268a91e7",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-apply.js": "e55f19617ec912a7f6a2958f6b4281af58a43e45d6bab7484e7faf95e6dd9e01",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-construct.js": "1330165a2edbafb7667d7de2e8ee96307f47e7132eb5edc8a3aaffc5c18341f5",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-defineProperty.js": "77db795472d23c7c1f44deda5469b51cddc1b6aba190701cf4e2b31b77399505",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-deleteProperty.js": "41dbd03c33aad62a9e37ed2df071e3d1ff3b03f3b56ed12f96705e18eebbb7c2",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-get.js": "62d56bc7a8af0e7d0c0f2107bde87171c5e577a9bf14180356ecc519ffcae0ea",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-getOwnPropertyDescriptor.js": "7dd2e8da432ce07dee87091dcf18911017504b9f2582b66727c80437c45f51e2",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-getPrototypeOf.js": "a932888eca0ef52e1dec6a636eb76d6dd23c2e7dbcd9173f57bd7e8a814a1997",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-has.js": "a7a74b467da967fa5cb9256d69d543efa93119a7ff660d6fa8acad063477afb8",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-isExtensible.js": "8f5f433475a4866b0f56a39ad2f479a4e049ed9f63f55caccaf3da6b52553039",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-ownKeys.js": "512955fb8f379d7cde7a2c98d567cc76eab84677374c31573c7651d400076fba",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-preventExtensions.js": "4be3547d576191ef8f8c4f1318169b6c5e3d152824fdcafc05ff6a7b6192a438",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-set.js": "bae45703a0a3b911979a69772ad7f6f7e3319cdfaed6108f5dcaf7bd1d84a9ad",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.handler-setPrototypeOf.js": "bd3881d70b11fa41f6bf9d49b09bf1fe42371dfc644fed92d28f4afa09acb5ec",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.js": "5a7dad270e79dc439331c4a3df4c47fd36dff6e7c1908bc000128670abf1b20c",
+        "Tests/LibJS/Runtime/builtins/Proxy/Proxy.revocable.js": "e7d3660cb15a9b93fb64f38278b4aec1e42909886d1d0e7bab76b94d5dd066cc",
+        "Tests/LibJS/Runtime/builtins/Proxy/iterate-over-proxy.js": "5dfad6028a95e9bdea394aee29887420c21df1481a30d40882c2f37ce317cdf8",
+        "Tests/LibJS/Runtime/computed-property-key-evaluation-order.js": "8f688de685a9d4bbefed920f8d6095a261459f8e9589e9f33562da556acd209b",
+        "Tests/LibJS/Runtime/computed-property-sideeffects.js": "62eafb804d4d1489c02eeeffb92f62f83d42185ab26684f0f7747b3400fe4f72",
+        "Tests/LibJS/Runtime/computed-property-throws.js": "9376dd7c582433200e3f7ec1ccdba8c1d51731760fe3bc4d1ff36a6d0ccd0cf1",
+        "Tests/LibJS/Runtime/iterators/%IteratorPrototype%.js": "235772becb6b650c5ea993b214df0940fc7e1a5a8784ce688d98d92d2a5fda87",
+        "Tests/LibJS/Runtime/iterators/array-iterator.js": "672ffff897f332c8919538b0445b9ab33d9d4b8f829f094c1796b0119f942bdf",
+        "Tests/LibJS/Runtime/iterators/builtin-step-throw-marks-done.js": "a65faa8d4f5dafa66e3d0c70a2ef10d0fbb2569b6f126491a87d114bd33b9cf1",
+        "Tests/LibJS/Runtime/iterators/generator-builtin-step.js": "10be19e0d2d5bd2445002de53dc1fa1b5ac0cfbecd99769521542ff914bedc64",
+        "Tests/LibJS/Runtime/iterators/iterator-close-return-lookup.js": "df6d64ed8ea578f15a2eccaec8f1b86b883d8740df44de55c8161ad2bdabfe59",
+        "Tests/LibJS/Runtime/iterators/string-iterator.js": "0048b8e899b6b07a7b3a6cdbe66a02b46318e0a010c4c2b7e8cb6670811c31f0",
+        "Tests/LibJS/Runtime/iterators/watchpoints/builtins-iterating-arrays.js": "9249afc3b1955ea0f3c8568eab288653eba669de24a34db8aba15e893c59afe1",
+        "Tests/LibJS/Runtime/redefine-next-in-builtin-iterators.js": "bf6fd4e25dd157e6c14de9102a390056ea29ea021fd156edb0f21561098e8716",
+        "Tests/LibJS/Runtime/redefine-prototype-of-builtin-iterators.js": "eee84fe42039f49d7b89d46567e6ede74ad883d918815551d06d7ab41af5a74e",
+        "Tests/LibJS/Runtime/test-common.js": "c7adab2d6a404aba5c276a5e75c24754de28fbd453ef354eb2ae6c060f64044f",
+    },
+    project = "LadybirdBrowser/ladybird",
+    revision = "3ada832b8bc6f5e84d049234618d6ac422c0b270",
+)

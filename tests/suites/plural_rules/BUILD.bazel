@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "plural_rules_test",
+    src = "test.rs",
+    data = [
+        "@cldr//:common/supplemental/ordinals.xml",
+        "@cldr//:common/supplemental/pluralRanges.xml",
+        "@cldr//:common/supplemental/plurals.xml",
+    ],
+    env = {
+        "CARDINAL": "$(rootpath @cldr//:common/supplemental/plurals.xml)",
+        "ORDINAL": "$(rootpath @cldr//:common/supplemental/ordinals.xml)",
+        "RANGES": "$(rootpath @cldr//:common/supplemental/pluralRanges.xml)",
+    },
+    deps = [
+        "//build/generators/ucd/cldr_xml",
+        "//jillclimb/runtime/builtins/plural_rules",
+    ],
+)

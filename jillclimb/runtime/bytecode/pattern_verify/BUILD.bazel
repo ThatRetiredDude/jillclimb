@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "pattern_verify",
+    src = "lib.rs",
+    visibility = ["//jillclimb/runtime/bytecode:__pkg__"],
+    deps = [
+        "//jillclimb/runtime/builtins/regexp",
+        "//jillclimb/runtime/builtins/regexp/regexp_host",
+        "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/bytecode/sections",
+        "//jillclimb/runtime/policy",
+    ],
+)

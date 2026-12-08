@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "operators_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/operators",
+        "//jillclimb/runtime/value",
+    ],
+)

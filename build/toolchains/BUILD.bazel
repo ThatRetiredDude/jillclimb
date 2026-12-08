@@ -1,11 +1,33 @@
+load("//build:inventory.bzl", "rust_inventory")
 load(":check_sysroot.bzl", "check_sysroot")
+load(":coverage.bzl", "coverage_tools", "profiler_metadata")
 load(":toolchains.bzl", "toolchains")
 
 toolchains(version = "1.98.1")
 
 check_sysroot(
     name = "verify",
+    profiler = select({
+        "//build:source_coverage": ":profiler_metadata",
+        "//conditions:default": None,
+    }),
     tags = ["manual"],
     target_compatible_with = ["//build:core_only"],
     visibility = ["//visibility:public"],
 )
+
+profiler_metadata(
+    name = "profiler_metadata",
+    std = ":full_rust_std",
+    tags = ["manual"],
+    target_compatible_with = ["//build:core_only"],
+    visibility = ["//visibility:public"],
+)
+
+coverage_tools(
+    name = "coverage_tools",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+rust_inventory()

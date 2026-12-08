@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "context_upgrade_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode/code_history",
+        "//jillclimb/runtime/bytecode/context_upgrade",
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/bytecode/sections",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/snapshot",
+    ],
+)

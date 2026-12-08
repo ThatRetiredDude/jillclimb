@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "cursor_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

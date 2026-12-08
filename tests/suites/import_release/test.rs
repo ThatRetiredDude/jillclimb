@@ -1,0 +1,139 @@
+//! Check cancellation at the final host release of a dynamic import graph.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::TryReserveError;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use jillclimb_host::{Local, run};
+use jillclimb_interpreter::{
+    CompileOptions, DynamicRequest, ExecutionError, ExtensionHost, Fault, Goal, Host, ModuleKey,
+    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Realm, compile,
+};
+
+#[derive(Default)]
+struct Services {
+    cancel: AtomicBool,
+}
+
+impl Host for Services {
+    type Error = TryReserveError;
+
+    fn allow_dynamic_import(&self) -> bool {
+        true
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Relaxed)
+    }
+}
+
+impl ExtensionHost for Services {}
+jillclimb_host::implement_storage!(Services);
+
+struct Loader<'a>(&'a Services);
+
+impl<'a> ModuleLoader for Loader<'a> {
+    type Error = TryReserveError;
+    type ModuleBuffer = Scratch<'a>;
+
+    async fn module_buffer(&self, count: usize) -> Result<Scratch<'a>, Self::Error> {
+        Ok(Scratch {
+            slots: jillclimb_host::storage(count)?,
+            cancel: &self.0.cancel,
+        })
+    }
+
+    async fn resolve_dynamic(
+        &self,
+        request: DynamicRequest<'_>,
+    ) -> Result<ModuleResolution, Self::Error> {
+        assert!(
+            request
+                .specifier()
+                .iter()
+                .copied()
+                .eq("root".encode_utf16())
+        );
+        Ok(ModuleResolution::Module(ModuleKey(0)))
+    }
+
+    async fn resolve(
+        &self,
+        key: ModuleKey,
+        request: ModuleRequest<'_>,
+    ) -> Result<ModuleResolution, Self::Error> {
+        assert_eq!(key, ModuleKey(0));
+        assert_eq!(request.attributes(), 0);
+        assert!(request.specifier().unwrap().eq("leaf".encode_utf16()));
+        Ok(ModuleResolution::Module(ModuleKey(1)))
+    }
+}
+
+struct Scratch<'a> {
+    slots: Vec<ModuleSlot>,
+    cancel: &'a AtomicBool,
+}
+
+impl AsRef<[ModuleSlot]> for Scratch<'_> {
+    fn as_ref(&self) -> &[ModuleSlot] {
+        &self.slots
+    }
+}
+
+impl AsMut<[ModuleSlot]> for Scratch<'_> {
+    fn as_mut(&mut self) -> &mut [ModuleSlot] {
+        &mut self.slots
+    }
+}
+
+impl Drop for Scratch<'_> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+/// Releasing module storage can signal cancellation on success, suspension,
+/// a guest throw or a link failure. No path can deliver or resume the import.
+#[test]
+fn cancelled_release_retires_the_instance() {
+    let host = Services::default();
+    let loader = Loader(&host);
+    let code = |goal, s: &str| {
+        run(compile(
+            &Local,
+            s,
+            CompileOptions {
+                goal,
+                strict: false,
+            },
+            &Policy::default(),
+        ))
+        .unwrap()
+    };
+    let enqueue = code(Goal::Script, "import('root')");
+    for root in [
+        "import 'leaf'; export const n=42",
+        "import 'leaf'; export const n=await Promise.resolve(42)",
+        "import 'leaf'; throw 17",
+        "import { absent } from 'leaf'",
+    ] {
+        let registry = [
+            code(Goal::Module, root),
+            code(Goal::Module, "export const value=41"),
+        ];
+        for policy in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&host, &policy);
+            run(realm.execute(&enqueue)).unwrap();
+            assert!(matches!(
+                run(realm.run_next_module_job(&registry, &loader)),
+                Err(ExecutionError::Fault(Fault::Cancelled))
+            ));
+            assert!(host.cancel.swap(false, Relaxed));
+            assert!(matches!(
+                run(realm.run_next_job()),
+                Err(ExecutionError::Fault(Fault::InvalidState))
+            ));
+        }
+    }
+}

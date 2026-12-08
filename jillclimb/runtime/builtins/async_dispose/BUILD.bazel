@@ -1,0 +1,22 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "async_dispose",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/async_dispose:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/async_step",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/disposable_builtin",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/disposal",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/promise_objects",
+        "//jillclimb/runtime/value",
+    ],
+)

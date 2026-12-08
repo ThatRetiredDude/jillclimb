@@ -1,16 +1,9 @@
-load("//build:rust.bzl", "host_binary", "host_test")
+load("//build:inventory.bzl", "rust_inventory")
 
-host_binary(
-    name = "embedder",
-    testonly = True,
-    src = "main.rs",
-    visibility = ["//conformance:__pkg__"],
-    deps = ["//jillclimb"],
-)
+rust_inventory()
 
-host_test(
+# Preserve the original top-level validation command.
+test_suite(
     name = "embedder_test",
-    src = "embedder_test.rs",
-    data = [":embedder"],
-    env = {"EMBEDDER": "$(rootpath :embedder)"},
+    tests = ["//tests/conformance/embedder:embedder_test"],
 )

@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "regexp_escape_test",
+    size = "small",
+    src = "test.rs",
+    deps = ["//jillclimb/runtime/builtins/regexp/regexp_escape"],
+)

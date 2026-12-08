@@ -1,0 +1,27 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "number_localize_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/number_localize",
+        "//jillclimb/runtime/builtins/number_round",
+        "//jillclimb/runtime/builtins/number_style",
+        "//jillclimb/runtime/builtins/number_unit",
+        "//jillclimb/runtime/builtins/numbering_system",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+host_test(
+    name = "locale_test",
+    src = "locales.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/number_localize",
+        "//jillclimb/runtime/builtins/number_round",
+        "//jillclimb/runtime/builtins/number_style",
+        "//jillclimb/runtime/builtins/number_unit",
+        "//jillclimb/runtime/builtins/numbering_system",
+        "//jillclimb/runtime/policy",
+    ],
+)

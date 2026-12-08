@@ -1,0 +1,35 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "lower_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/compiler/lower",
+        "//jillclimb/compiler/syntax",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+host_test(
+    name = "program_test",
+    size = "small",
+    src = "program_test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/compiler/lower",
+        "//jillclimb/runtime/bytecode",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "publication_test",
+    size = "small",
+    src = "publication_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

@@ -1,0 +1,20 @@
+bytes	60271
+SourceBytes	0	unlimited
+ParseWork	0	unlimited
+CompileWork	0	unlimited
+BytecodeBytes	0	unlimited
+ImportBytes	0	unlimited
+VerifyWork	0	unlimited
+Fuel	289413	unlimited
+MemoryBytes	252143	unlimited
+Frames	0	unlimited
+Modules	0	unlimited
+Jobs	2	unlimited
+HostOperations	0	unlimited
+SnapshotBytes	0	unlimited
+SnapshotWork	0	unlimited
+HeapSlot	72
+EnvironmentSlot	48
+JobSlot	40
+ProgramSlot	112
+Value	16

@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "temporal_math_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/duration",
+        "//jillclimb/runtime/builtins/temporal",
+        "//jillclimb/runtime/builtins/temporal_math",
+    ],
+)

@@ -1,0 +1,34 @@
+load("//build:rust.bzl", "host_binary", "host_library", "host_test")
+
+host_library(
+    name = "harness",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/conformance:__pkg__"],
+)
+
+# A controllable protocol peer for the transport test only.
+host_binary(
+    name = "peer",
+    testonly = True,
+    src = "peer.rs",
+    visibility = ["//visibility:private"],
+    deps = [":harness"],
+)
+
+host_test(
+    name = "transport_test",
+    src = "transport_test.rs",
+    data = [
+        "empty.txt",
+        ":peer",
+    ],
+    env = {
+        "BASELINE": "$(rootpath empty.txt)",
+        "CASE_COUNT": "9",
+        "CASE_DIGEST": "7fb4d19c6e34b88a",
+        "EMBEDDER": "$(rootpath :peer)",
+        "SUITE": "transport_test",
+    },
+    deps = [":harness"],
+)

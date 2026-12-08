@@ -1,0 +1,20 @@
+# Used only to reproduce the frozen TestFloat comparison data offline.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "berkeley_testfloat",
+    build_file = "//build/testfloat:testfloat.BUILD.bazel",
+    sha256 = "54852fd1d11f0109011e54d69952cda097d3c49709ce46e4800353a6e8c764c3",
+    strip_prefix = "berkeley-testfloat-3-a9c849f1b0eb0264b626d9686ffae167d996e3be",
+    type = "tar.gz",
+    url = "https://codeload.github.com/ucb-bar/berkeley-testfloat-3/tar.gz/a9c849f1b0eb0264b626d9686ffae167d996e3be",
+)
+
+http_archive(
+    name = "berkeley_softfloat",
+    build_file = "//build/testfloat:softfloat.BUILD.bazel",
+    sha256 = "dafd66b2e6089206e7a90266701fdf90c4eab1b2776b203eae6b1d5dd58460b0",
+    strip_prefix = "berkeley-softfloat-3-7ba7965422693f5f45b41378481f25916673d3b1",
+    type = "tar.gz",
+    url = "https://codeload.github.com/ucb-bar/berkeley-softfloat-3/tar.gz/7ba7965422693f5f45b41378481f25916673d3b1",
+)

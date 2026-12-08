@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "errors",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/bytecode:__subpackages__",
+        "//jillclimb/runtime/policy:__pkg__",
+    ],
+)

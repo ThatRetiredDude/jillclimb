@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "gregorian",
+    src = "lib.rs",
+    visibility = [
+        "//build/generators/lunar:__pkg__",
+        "//build/generators/zone_label:__pkg__",
+        "//build/generators/zone_rules:__pkg__",
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+)

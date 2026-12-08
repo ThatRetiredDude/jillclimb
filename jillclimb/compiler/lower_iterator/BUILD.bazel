@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "lower_iterator",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/compiler/lower_core",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/policy",
+    ],
+)

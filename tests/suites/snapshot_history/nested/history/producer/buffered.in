@@ -1,0 +1,30 @@
+fn buffered() -> Vec<iterator_state::State> {
+    use std::num::NonZeroU32;
+
+    use iterator_state::{BufferKind, Buffered, State};
+    use value::ObjectId;
+
+    let mut values = Vec::new();
+    for kind in [
+        BufferKind::Chunks { yielded: false },
+        BufferKind::Chunks { yielded: true },
+        BufferKind::Windows { partial: false },
+        BufferKind::Windows { partial: true },
+        BufferKind::Sliding {
+            full: 18,
+            tail: None,
+        },
+        BufferKind::Sliding {
+            full: 18,
+            tail: Some(30),
+        },
+    ] {
+        values.push(State::Buffered(Buffered {
+            iterator: ObjectId::new(5),
+            next: Some(ObjectId::new(7)),
+            width: NonZeroU32::new(5).unwrap(),
+            kind,
+        }));
+    }
+    values
+}

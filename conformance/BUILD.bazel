@@ -1,85 +1,9 @@
-load(":suite.bzl", "suite")
+load("//build:inventory.bzl", "rust_inventory")
 
-suite(
-    name = "harness_test",
-    src = "harness_test.rs",
-    count = 4,
-    digest = "8b889d4a32b6c779",
-    known_failures = [
-        "*",
-        "!good",
-        "!regressed",
-    ],
-)
+rust_inventory()
 
-suite(
-    name = "json",
-    src = "json.rs",
-    count = 318,
-    data = ["@json_data//:suite"],
-    digest = "5c7ac20c3527dda2",
-    paths = {"LICENSE": "@json_data//:LICENSE"},
-)
-
-suite(
-    name = "normalization",
-    src = "unicode.rs",
-    count = 315406,
-    digest = "137081c00be57436",
-    paths = {
-        "NORMALIZATION": "@normalization//file",
-        "UNICODE_DATA": "@unicode_data//file",
-    },
-)
-
-suite(
-    name = "parser",
-    src = "parser.rs",
-    count = 3380,
-    data = ["@parser_data//:suite"],
-    digest = "8ceeb05e89237ee5",
-    paths = {"LICENSE": "@parser_data//:licenses.md"},
-)
-
-suite(
-    name = "promises",
-    src = "promises.rs",
-    compile_data = ["promises.js"],
-    count = 872,
-    data = ["@promises_data//:suite"],
-    digest = "ef9211914b2467bc",
-    paths = {"LICENSE": "@promises_data//:LICENSE.txt"},
-)
-
-suite(
-    name = "segmentation",
-    src = "unicode.rs",
-    count = 3309,
-    digest = "9e22b6a9966d09a3",
-    paths = {
-        "GRAPHEME": "@grapheme//file",
-        "SENTENCE": "@sentence//file",
-        "WORD": "@word//file",
-    },
-)
-
-suite(
-    name = "test262",
-    src = "test262.rs",
-    count = 103416,
-    data = ["@test262_data//:suite"],
-    digest = "58e9dbafeeadeb02",
-    paths = {"LICENSE": "@test262_data//:LICENSE"},
-)
-
+# Preserve the original top-level validation command.
 test_suite(
     name = "all_suites",
-    tests = [
-        ":json",
-        ":normalization",
-        ":parser",
-        ":promises",
-        ":segmentation",
-        ":test262",
-    ],
+    tests = ["//tests/conformance:all_suites"],
 )

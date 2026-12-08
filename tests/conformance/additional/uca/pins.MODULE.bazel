@@ -1,0 +1,12 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_uca",
+    files = {
+        "LICENSE": "fe5c62b543e287981db198f2acfa0ca732d12591a1024536dc8fd85dacd77104",
+        "unicodetools/data/uca/18.0.0/CollationTest/CollationTest_NON_IGNORABLE_SHORT.txt": "ec67b1e03eeacd3a3408b5baf62b4fabacaeb2410a3c96f01dfd6b6d11ceb8d8",
+        "unicodetools/data/uca/18.0.0/CollationTest/CollationTest_SHIFTED_SHORT.txt": "ddc8decdf76b5063fedb74e098f929cfd0ac2b2b348d4cd9bd596a0e093d562d",
+    },
+    project = "unicode-org/unicodetools",
+    revision = "dab2709cbea876ec702b6cb150921e8e611e4891",
+)

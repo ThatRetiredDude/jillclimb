@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "locale_source",
+    src = "lib.rs",
+    visibility = [
+        "//build/generators/duration_format:__pkg__",
+        "//build/generators/list_format:__pkg__",
+        "//build/generators/list_style:__pkg__",
+        "//build/generators/number_data:__pkg__",
+        "//build/generators/number_data/layout_source:__pkg__",
+        "//build/generators/relative_format:__pkg__",
+    ],
+    deps = ["//build/generators/ucd/cldr_xml"],
+)

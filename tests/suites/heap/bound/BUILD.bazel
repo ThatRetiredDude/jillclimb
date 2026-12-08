@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "bound_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/suites/heap_test_host",
+    ],
+)

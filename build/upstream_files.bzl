@@ -1,0 +1,124 @@
+"""Individual, inert, SHA-256-pinned GitHub fixtures for supplemental suites."""
+
+_HEX = "0123456789abcdef"
+_PATH_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-+/"
+_RESERVED = [
+    "build",
+    "build.bazel",
+    "files",
+    "manifest.tsv",
+    "module.bazel",
+    "repo.bazel",
+    "workspace",
+    "workspace.bazel",
+]
+
+def _is_hex(value, size):
+    return len(value) == size and all([c in _HEX for c in value.elems()])
+
+def _path(value, allowed = _PATH_CHARS):
+    if not all([c in allowed for c in value.elems()]):
+        return False
+    for part in value.split("/"):
+        if not part or part.startswith(".") or part.endswith("."):
+            return False
+    return True
+
+def _fixture_path(path):
+    # JS intrinsic and symbol names can contain literal '%' and '@'.
+    # Disallow Bazel repository labels and pre-escaped URL components.
+    if path.startswith("@") or not _path(path, _PATH_CHARS + "%@"):
+        return False
+    for suffix in path.lower().split("%")[1:]:
+        if _is_hex(suffix[:2], 2):
+            return False
+    return True
+
+def _check(project, revision, files):
+    if not _path(project) or len(project.split("/")) != 2:
+        return "expected a GitHub owner/repository"
+    if not _is_hex(revision, 40):
+        return "expected a full commit SHA"
+    if not files:
+        return "empty upstream inventory"
+
+    # Do this before scheduling even the first download. Bazel must never
+    # see a package boundary or a build program from an upstream checkout.
+    seen = {}
+    for path in sorted(files, key = lambda name: name.lower()):
+        lower = path.lower()
+        parts = lower.split("/")
+        if not _fixture_path(path) or any([p in _RESERVED for p in parts]) or lower.endswith(".bzl"):
+            return "invalid fixture path: %s" % path
+        if any(["/".join(parts[:n + 1]) in seen for n in range(len(parts))]):
+            return "case-insensitive fixture collision: %s" % path
+        seen[lower] = True
+        if not _is_hex(files[path], 64):
+            return "expected a SHA-256 for %s" % path
+    return None
+
+def _upstream_files_impl(ctx):
+    files = ctx.attr.files
+    error = _check(ctx.attr.project, ctx.attr.revision, files)
+    if error:
+        fail(error)
+
+    base = "https://raw.githubusercontent.com/%s/%s/" % (ctx.attr.project, ctx.attr.revision)
+    paths = sorted(files)
+    for offset in range(0, len(paths), 8):
+        pending = []
+        for path in paths[offset:offset + 8]:
+            url = base + path.replace("%", "%25")
+            pending.append(ctx.download(
+                url = url,
+                output = path,
+                sha256 = files[path],
+                canonical_id = url,
+                block = False,
+            ))
+        for request in pending:
+            request.wait()
+
+    ctx.file("manifest.tsv", "".join(["%s\t%s\n" % (p, files[p]) for p in paths]), executable = False)
+    ctx.file("BUILD.bazel", """
+exports_files(["manifest.tsv"] + {paths})
+filegroup(name = "files", srcs = {paths}, visibility = ["//visibility:public"])
+""".format(paths = repr(paths)), executable = False)
+    return ctx.repo_metadata(reproducible = True)
+
+upstream_files = repository_rule(
+    implementation = _upstream_files_impl,
+    attrs = {
+        "project": attr.string(mandatory = True),
+        "revision": attr.string(mandatory = True),
+        "files": attr.string_dict(mandatory = True),
+    },
+)
+
+def _controls_impl(_ctx):
+    project = "example/repository"
+    revision = "a" * 40
+    digest = "b" * 64
+    valid = {
+        "tests/%IteratorPrototype%.js": digest,
+        "tests/Iterator.prototype.@@toStringTag.js": digest,
+        "src/LICENSE.txt": digest,
+    }
+    if _check(project, revision, valid):
+        return [AnalysisTestResultInfo(success = False, message = "valid inventory rejected")]
+    invalid = [
+        ("example/../repository", revision, valid),
+        (project, "main", valid),
+        (project, revision, {}),
+        (project, revision, {"a": ""}),
+        (project, revision, {"A": digest, "a": digest}),
+        (project, revision, {"src": digest, "SRC/test": digest}),
+    ]
+    for path in ["../a", "/a", "@a", "%2f", "a/%2E/b", "a?b", "sub/BUILD", "BUILD.bazel", "a.bzl", "manifest.tsv"]:
+        invalid.append((project, revision, {path: digest}))
+    for args in invalid:
+        if not _check(*args):
+            return [AnalysisTestResultInfo(success = False, message = "invalid inventory accepted: " + repr(args))]
+    return [AnalysisTestResultInfo(success = True, message = "")]
+
+upstream_files_test = rule(implementation = _controls_impl, analysis_test = True)

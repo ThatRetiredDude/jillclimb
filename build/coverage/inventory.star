@@ -1,0 +1,31 @@
+"""Configured test actions, their declared children and all interpreter archives."""
+
+def format(target):
+    options = build_options(target)
+    if options["//command_line_option:is exec configuration"]:
+        return ""
+    if "jillclimb_source_coverage" not in options["//command_line_option:features"]:
+        fail("expected --config=source_coverage")
+    ps = providers(target)
+    crate = [v for k, v in ps.items() if k.endswith("%CrateInfo")][0]
+    deps = [v for k, v in ps.items() if k.endswith("%DepInfo")][0]
+    if crate.is_test:
+        kind = "test"
+    elif crate.output.extension == "rlib":
+        kind = "library"
+    elif any([c.owner.name.endswith("_core_only") for c in deps.transitive_crates.to_list()]):
+        kind = "interpreter"
+    else:
+        kind = "host"
+    env = ps["RunEnvironmentInfo"].environment if "RunEnvironmentInfo" in ps else {}
+    child = env.get(env.get("JILLCLIMB_TEST_PROGRAM", "EMBEDDER"), "-")
+    actions = [a for a in target.actions if a.mnemonic == "TestRunner"]
+    return "\t".join([
+        "//%s:%s" % (target.label.package, target.label.name),
+        kind,
+        crate.name,
+        crate.output.path,
+        crate.output.short_path,
+        str(len(actions)),
+        child,
+    ])

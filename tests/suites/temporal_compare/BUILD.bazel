@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "compare_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/builtins/temporal_compare",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+        "//tests/conformance/host",
+        "//tests/suites/temporal_test",
+    ],
+)

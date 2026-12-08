@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "vm_async",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/activation_site",
+        "//jillclimb/runtime/await_pair",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/promise_objects",
+        "//jillclimb/runtime/suspension",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/vm_async_generator",
+        "//jillclimb/runtime/vm_call",
+        "//jillclimb/runtime/vm_flow",
+    ],
+)

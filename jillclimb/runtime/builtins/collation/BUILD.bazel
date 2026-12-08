@@ -1,0 +1,71 @@
+load("//build:rust.bzl", "interpreter_library")
+
+filegroup(
+    name = "rules",
+    srcs = [
+        "@cldr//:common/collation/ar.xml",
+        "@cldr//:common/collation/da.xml",
+        "@cldr//:common/collation/de.xml",
+        "@cldr//:common/collation/es.xml",
+        "@cldr//:common/collation/fi.xml",
+        "@cldr//:common/collation/fr.xml",
+        "@cldr//:common/collation/it.xml",
+        "@cldr//:common/collation/ja.xml",
+        "@cldr//:common/collation/ko.xml",
+        "@cldr//:common/collation/ln.xml",
+        "@cldr//:common/collation/mt.xml",
+        "@cldr//:common/collation/nb.xml",
+        "@cldr//:common/collation/nn.xml",
+        "@cldr//:common/collation/no.xml",
+        "@cldr//:common/collation/root.xml",
+        "@cldr//:common/collation/si.xml",
+        "@cldr//:common/collation/sv.xml",
+        "@cldr//:common/collation/th.xml",
+        "@cldr//:common/collation/tr.xml",
+        "@cldr//:common/collation/zh.xml",
+        "@cldr//:common/collation/zh_Hant.xml",
+    ],
+)
+
+genrule(
+    name = "tables",
+    srcs = [
+        ":rules",
+        "@cldr//:common/uca/FractionalUCA.txt",
+        "@cldr//:common/uca/allkeys_CLDR.txt",
+        "@uca_allkeys//file",
+        "@ucd_unicode_data//file",
+    ],
+    outs = [
+        "anchors.in",
+        "elements.bin",
+        "hanja.bin",
+        "jis.bin",
+        "nodes.bin",
+        "pinyin.bin",
+        "stroke.bin",
+        "unihan.bin",
+        "zhuyin.bin",
+    ],
+    cmd = "$(location //build/generators/collation:generate) $(location @cldr//:common/uca/allkeys_CLDR.txt) " +
+          "$(location @uca_allkeys//file) $(location @cldr//:common/uca/FractionalUCA.txt) " +
+          "$(location @ucd_unicode_data//file) $(@D) $(locations :rules)",
+    tools = ["//build/generators/collation:generate"],
+)
+
+interpreter_library(
+    name = "collation",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/collation:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/collation/wide_primary",
+        "//jillclimb/runtime/builtins/collator_style",
+        "//jillclimb/runtime/builtins/normalize",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/utf16",
+    ],
+)

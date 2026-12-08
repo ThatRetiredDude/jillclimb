@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "number_parse",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/conformance/fingerprint:__pkg__",
+        "//tests/suites/number_parse:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/compiler/character",
+        "//jillclimb/runtime/binary_round",
+    ],
+)

@@ -1,0 +1,146 @@
+//! ECMAScript strings contain arbitrary UTF-16 code units, including lone surrogates.
+
+#![no_std]
+
+use core::fmt::{self, Write};
+use core::slice;
+
+/// A Unicode code point, including surrogate code points.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CodePoint(Repr);
+
+impl CodePoint {
+    /// Accepts values from U+0000 through U+10FFFF.
+    pub fn new(value: u32) -> Option<Self> {
+        if let Some(scalar) = char::from_u32(value) {
+            return Some(Self(Repr::Scalar(scalar)));
+        }
+        // The only non-scalar values that fit in a single unit are surrogates.
+        Some(Self(Repr::Surrogate(u16::try_from(value).ok()?)))
+    }
+
+    /// Decodes at a code unit index. Starting on a trailing surrogate returns it alone.
+    pub fn at(units: &[u16], index: usize) -> Option<Self> {
+        let suffix = units.get(index..)?;
+        let point = char::decode_utf16(suffix.iter().copied()).next()?;
+        Some(Self(match point {
+            Ok(scalar) => Repr::Scalar(scalar),
+            Err(unpaired) => Repr::Surrogate(unpaired.unpaired_surrogate()),
+        }))
+    }
+
+    /// Decodes the last point in the prefix ending at the exclusive code unit index.
+    pub fn before(units: &[u16], end: usize) -> Option<Self> {
+        let prefix = units.get(..end)?;
+        let width = if matches!(prefix, [.., 0xd800..=0xdbff, 0xdc00..=0xdfff]) {
+            2
+        } else {
+            1
+        };
+        Self::at(prefix, end.checked_sub(width)?)
+    }
+
+    /// Returns the occupied part of a buffer sized for any one code point.
+    pub const fn encode(self, buffer: &mut [u16; 2]) -> &[u16] {
+        match self.0 {
+            Repr::Scalar(scalar) => scalar.encode_utf16(buffer),
+            Repr::Surrogate(unit) => {
+                let [first, _] = buffer;
+                *first = unit;
+                slice::from_ref(first)
+            }
+        }
+    }
+
+    pub fn value(self) -> u32 {
+        match self.0 {
+            Repr::Scalar(scalar) => u32::from(scalar),
+            Repr::Surrogate(unit) => u32::from(unit),
+        }
+    }
+
+    pub const fn width(self) -> usize {
+        match self.0 {
+            Repr::Scalar(scalar) => scalar.len_utf16(),
+            Repr::Surrogate(_) => 1,
+        }
+    }
+
+    /// Returns `None` for a surrogate code point.
+    pub const fn scalar(self) -> Option<char> {
+        match self.0 {
+            Repr::Scalar(scalar) => Some(scalar),
+            Repr::Surrogate(_) => None,
+        }
+    }
+}
+
+/// ASCII hexadecimal digits in ECMAScript strings.
+#[derive(Clone, Copy)]
+pub enum Hex {
+    Upper,
+    Lower,
+}
+
+impl Hex {
+    /// Accept either case. Check the complete code unit before narrowing.
+    pub fn parse_byte(high: u16, low: u16) -> Option<u8> {
+        let digit = |unit| char::from_u32(u32::from(unit))?.to_digit(16);
+        u8::try_from((digit(high)? << 4) | digit(low)?).ok()
+    }
+
+    pub fn byte(self, byte: u8) -> [u16; 2] {
+        let digit = |nibble: u8| {
+            let base = match self {
+                _ if nibble < 10 => b'0',
+                Self::Upper => b'A' - 10,
+                Self::Lower => b'a' - 10,
+            };
+            // Both nibbles are four bits wide, so saturation is impossible.
+            u16::from(base.saturating_add(nibble))
+        };
+        [digit(byte >> 4), digit(byte & 15)]
+    }
+
+    pub fn unit(self, unit: u16) -> [u16; 4] {
+        let [low, high] = unit.to_le_bytes();
+        let [a, b] = self.byte(high);
+        let [c, d] = self.byte(low);
+        [a, b, c, d]
+    }
+}
+
+/// Write well-formed text to fixed scratch space. An individual `write_str`
+/// succeeds in full or leaves the cursor and buffer unchanged. Callers must
+/// meter unbounded input and publish formatted output only after success.
+pub struct Writer<'a>(slice::IterMut<'a, u16>);
+
+impl<'a> Writer<'a> {
+    pub fn new(output: &'a mut [u16]) -> Self {
+        Self(output.iter_mut())
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl Write for Writer<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        // UTF-16 never takes more units than UTF-8 bytes. When the byte
+        // length does not prove capacity, check just one unit past the end.
+        if text.len() > self.remaining() && text.encode_utf16().nth(self.remaining()).is_some() {
+            return Err(fmt::Error);
+        }
+        for unit in text.encode_utf16() {
+            *self.0.next().ok_or(fmt::Error)? = unit;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Repr {
+    Scalar(char),
+    Surrogate(u16),
+}

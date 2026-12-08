@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "async_step",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

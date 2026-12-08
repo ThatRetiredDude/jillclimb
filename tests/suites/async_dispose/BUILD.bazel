@@ -1,0 +1,28 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "script",
+    src = "script.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "dispatch",
+    size = "small",
+    src = "dispatch.rs",
+    deps = [
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/async_dispose",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/disposal",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+        "//tests/conformance/host",
+    ],
+)

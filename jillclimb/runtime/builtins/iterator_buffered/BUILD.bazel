@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "iterator_buffered",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/builtins/array_like",
+        "//jillclimb/runtime/builtins/iterator_argument",
+        "//jillclimb/runtime/builtins/iterator_record",
+        "//jillclimb/runtime/builtins/iterator_result",
+        "//jillclimb/runtime/builtins/iterator_state",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/error_object",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

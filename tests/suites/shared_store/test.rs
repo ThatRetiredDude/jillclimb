@@ -1,0 +1,407 @@
+//! Authority, lifetime and peak-memory controls for shared blocks.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::error::Error;
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::task::{Context, Poll, Waker};
+
+use jillclimb_host::{Local, run};
+use jillclimb_interpreter::{
+    BindError, Capability, CompileOptions, ExecutionError, Fault, Limit, ObjectId, Policy, Program,
+    Realm, Resource, SharedError, SharedId, SharedMemory, Value, WaitQueue, WaitSlot, compile,
+};
+use jillclimb_shared_probe::{Action, Probe, Purpose};
+use jillclimb_snapshot_examples::{Encoding, Output};
+
+const KEY: SharedId = SharedId::new(0);
+
+fn script(source: &str) -> Program<Vec<u8>> {
+    run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap()
+}
+
+fn object(value: Value) -> ObjectId {
+    let Value::Object(id) = value else {
+        panic!("expected an object")
+    };
+    id
+}
+
+fn eval(realm: &Realm<'_, Probe<'_>>, source: &str) -> Value {
+    run(pin!(realm.execute(&script(source)))).unwrap()
+}
+
+/// Malformed lengths and short or oversized storage leave host data intact.
+/// Successful construction clears the inactive tail before any grant.
+#[test]
+fn storage_admission_and_zeroing() {
+    let mut words = [AtomicU64::new(u64::MAX)];
+    for (length, maximum, expected) in [
+        (9, Some(7), SharedError::InvalidLength),
+        (0, Some(usize::MAX), SharedError::InvalidLength),
+        (0, Some(9), SharedError::Capacity),
+        (0, None, SharedError::Capacity),
+    ] {
+        let actual = SharedMemory::new(&mut words, length, maximum)
+            .err()
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert!(!actual.to_string().is_empty());
+        assert_eq!(words[0].load(SeqCst), u64::MAX);
+    }
+    let empty = SharedMemory::new(&mut [], 0, None).unwrap();
+    assert_eq!(empty.max_byte_length(), 0);
+    let block = SharedMemory::new(&mut words, 1, Some(7)).unwrap();
+    assert_eq!(block.byte_length(), 1);
+    assert_eq!(block.max_byte_length(), 7);
+    assert_eq!(words[0].load(SeqCst), 0);
+}
+
+/// A caller must grant the specific shared object. Shape mismatches and
+/// unknown or revoked credentials never copy local bytes into the shared block.
+#[test]
+fn only_explicit_compatible_grants_replace_storage() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut words = [const { AtomicU64::new(7) }; 2];
+        let block = SharedMemory::new(&mut words, 7, Some(13)).unwrap();
+        let services = Probe::new(&block, &block);
+        let realm = Realm::new(&services, &policy);
+        for setup in ["({})", "new ArrayBuffer(7)"] {
+            let id = object(eval(&realm, setup));
+            assert!(matches!(
+                realm.bind_shared(id, KEY),
+                Err(BindError::WrongKind)
+            ));
+        }
+        for setup in [
+            "new SharedArrayBuffer(7)",
+            "new SharedArrayBuffer(7, {maxByteLength: 12})",
+            "new SharedArrayBuffer(8, {maxByteLength: 13})",
+        ] {
+            let id = object(eval(&realm, setup));
+            assert!(matches!(
+                realm.bind_shared(id, KEY),
+                Err(BindError::Incompatible)
+            ));
+        }
+        let id = object(eval(
+            &realm,
+            "let b = new SharedArrayBuffer(7, {maxByteLength: 13});
+            let bytes = new Uint8Array(b), fixed = new Uint8Array(b, 0, 7);
+            bytes[0] = 71; b",
+        ));
+        let denied = realm.bind_shared(id, SharedId::new(7)).unwrap_err();
+        assert!(matches!(
+            denied,
+            BindError::Fault(Fault::MissingCapability(Capability::SharedMemory))
+        ));
+        assert!(denied.source().is_some());
+        assert_eq!(eval(&realm, "bytes[0]"), Value::Number(71.0));
+        realm.bind_shared(id, KEY).unwrap();
+        assert!(matches!(
+            realm.bind_shared(id, KEY),
+            Err(BindError::AlreadyBound)
+        ));
+        assert_eq!(eval(&realm, "fixed[0]"), Value::Number(0.0));
+        assert_eq!(
+            eval(
+                &realm,
+                "bytes[6] = 203; b.grow(13); b.grow(13);
+            fixed.length === 7 && bytes.length === 13 && bytes[6] === 203 &&
+            bytes[7] === 0 && bytes[8] === 0 && bytes[12] === 0"
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(block.byte_length(), 13);
+        assert_eq!(
+            eval(
+                &realm,
+                "try { b.grow(9); false } catch (e) { e instanceof RangeError }"
+            ),
+            Value::Boolean(true)
+        );
+    }
+}
+
+/// A pending isolated waiter belongs to its original block until resolved.
+/// Reject the grant without dropping the waiter or changing its stored marks.
+#[test]
+fn registration_cannot_be_orphaned_by_a_grant() {
+    let mut words = [AtomicU64::new(0)];
+    let block = SharedMemory::new(&mut words, 8, None).unwrap();
+    let services = Probe::new(&block, &block);
+    let realm = Realm::new(&services, &Policy::default());
+    let id = object(eval(
+        &realm,
+        "let b = new SharedArrayBuffer(8); let a = new Int32Array(b);
+        Atomics.waitAsync(a, 0, 0); b",
+    ));
+    assert!(matches!(
+        realm.bind_shared(id, KEY),
+        Err(BindError::PendingWait)
+    ));
+    assert_eq!(eval(&realm, "Atomics.notify(a, 0)"), Value::Number(1.0));
+    realm.bind_shared(id, KEY).unwrap();
+}
+
+/// Revoking a key or silently retargeting it to a same-shaped block
+/// fails outside guest handlers and cannot mutate either allocation.
+#[test]
+fn changing_registry_cannot_redirect_existing_authority() {
+    let setup = script("let b = new SharedArrayBuffer(4); let v = new Int32Array(b); b");
+    let modify = script("try { v[0] = 99; } catch (e) { 33; }");
+    for policy in [Policy::default(), Policy::permissive()] {
+        for redirect in [true, false] {
+            let mut one = [AtomicU64::new(0)];
+            let mut two = [AtomicU64::new(0)];
+            let original = SharedMemory::new(&mut one, 4, None).unwrap();
+            let second = SharedMemory::new(&mut two, 4, None).unwrap();
+            let services = Probe::new(&original, &second);
+            let realm = Realm::new(&services, &policy);
+            let id = object(run(pin!(realm.execute(&setup))).unwrap());
+            realm.bind_shared(id, KEY).unwrap();
+            assert_eq!(eval(&realm, "v[0] = 11"), Value::Number(11.0));
+            if redirect {
+                services.retarget();
+            } else {
+                services.revoke();
+            }
+            assert!(matches!(
+                run(pin!(realm.execute(&modify))),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::SharedMemory
+                )))
+            ));
+            drop(realm);
+            assert_eq!(one[0].load(SeqCst), 11);
+            assert_eq!(two[0].load(SeqCst), 0);
+        }
+    }
+}
+
+/// Cancellation during host grant lookup cannot publish the new identity.
+/// Cancellation remains terminal even after the host clears its signal.
+#[test]
+fn cancellation_at_grant_admission_is_terminal() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut words = [AtomicU64::new(0)];
+        let block = SharedMemory::new(&mut words, 4, None).unwrap();
+        let services = Probe::new(&block, &block);
+        let realm = Realm::new(&services, &policy);
+        let id = object(eval(&realm, "new SharedArrayBuffer(4)"));
+        services.cancel_lookup();
+        assert!(matches!(
+            realm.bind_shared(id, KEY),
+            Err(BindError::Fault(Fault::Cancelled))
+        ));
+        services.reset_cancellation();
+        assert!(matches!(
+            realm.bind_shared(id, KEY),
+            Err(BindError::Fault(Fault::Cancelled))
+        ));
+        drop(realm);
+        assert_eq!(words[0].load(SeqCst), 0);
+    }
+}
+
+/// Binding must fund the whole padded block and any waiter queue, including
+/// both headers, while the restored object's private allocation still exists.
+#[test]
+fn restored_policy_bounds_the_binding_peak() {
+    // Retain the slot extent of this host's historical snapshots.
+    assert_eq!(size_of::<jillclimb_interpreter::BufferSlot<Vec<u8>>>(), 56);
+    let setup = script("let b = new SharedArrayBuffer(1, {maxByteLength: 65537}); b");
+    let mut words = jillclimb_host::storage::<AtomicU64>(8193).unwrap();
+    let backing = size_of_val(words.as_slice());
+    for capacity in [None, Some(0), Some(31)] {
+        let mut slots = jillclimb_host::storage::<WaitSlot>(capacity.unwrap_or(0)).unwrap();
+        let slot_bytes = size_of_val(slots.as_slice());
+        let queue = WaitQueue::new(&mut slots);
+        let mut block = SharedMemory::new(&mut words, 1, Some(65537)).unwrap();
+        let mut bytes = backing + size_of_val(&block);
+        if capacity.is_some() {
+            block = block.with_waiters(&queue).unwrap();
+            bytes += size_of_val(&queue) + slot_bytes;
+        }
+        assert_eq!(block.waiter_capacity(), capacity);
+        check_binding_peak(&setup, &block, bytes);
+    }
+}
+
+fn check_binding_peak(setup: &Program<Vec<u8>>, block: &SharedMemory<'_>, bytes: usize) {
+    let services = Probe::new(block, block);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let initial = Realm::new(&Local, &policy);
+            let id = object(run(pin!(initial.execute(setup))).unwrap());
+            assert!(matches!(
+                initial.bind_shared(id, KEY),
+                Err(BindError::Fault(Fault::MissingCapability(
+                    Capability::SharedMemory
+                )))
+            ));
+            let mut output = Output::new(encoding);
+            let checkpoint = initial.snapshot(&mut output).unwrap();
+            let peak = checkpoint.budget().used(Resource::MemoryBytes) + bytes;
+            for limit in [peak - 1, peak] {
+                let mut ceiling = policy.clone();
+                ceiling.set(Resource::MemoryBytes, Limit::Finite(limit));
+                let restored = run(Realm::restore(
+                    &services,
+                    &ceiling,
+                    &checkpoint,
+                    &mut output.input(),
+                ))
+                .unwrap();
+                let granted = restored.bind_shared(id, KEY);
+                if limit == peak {
+                    granted.unwrap();
+                } else {
+                    assert!(matches!(
+                        granted,
+                        Err(BindError::Fault(Fault::Exhausted(Resource::MemoryBytes)))
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// An evaluation retains the instance lease while a private buffer request
+/// suspends. The failed grant cannot replace any guest bytes on re-entry.
+#[test]
+fn paused_evaluation_excludes_shared_binding() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            let setup =
+                script("let b = new SharedArrayBuffer(1), v = new Uint8Array(b); v[0] = 7; b");
+            let allocate = script("new ArrayBuffer(3); v[0]");
+            for policy in [Policy::default(), Policy::permissive()] {
+                let mut words = [AtomicU64::new(0)];
+                let block = SharedMemory::new(&mut words, 1, None).unwrap();
+                let services = Probe::new(&block, &block);
+                let realm = Realm::new(&services, &policy);
+                let id = object(run(pin!(realm.execute(&setup))).unwrap());
+                services.arm(Purpose::Buffer, Action::Pause);
+                let mut task = pin!(realm.execute(&allocate));
+                let mut context = Context::from_waker(Waker::noop());
+                assert!(matches!(task.as_mut().poll(&mut context), Poll::Pending));
+                assert!(matches!(realm.bind_shared(id, KEY), Err(BindError::Busy)));
+                assert_eq!(run(task).unwrap(), Value::Number(7.0));
+                realm.bind_shared(id, KEY).unwrap();
+                assert_eq!(eval(&realm, "v[0]"), Value::Number(0.0));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// Access to shared bytes alone grants neither wait registration nor agent
+/// suspension. Immediate results need neither a clock nor a waiter queue.
+#[test]
+fn shared_words_do_not_grant_scheduling() {
+    let setup = script(
+        "let b = new SharedArrayBuffer(8), a = new Int32Array(b);
+        let wide = new BigInt64Array(b); b",
+    );
+    let immediate = script(
+        "let bad = Atomics.waitAsync(a, 0, 1);
+        let zero = Atomics.waitAsync(wide, 0, 0n, -1);
+        let blocked = false;
+        try { Atomics.wait(a, 0, 1, 0); } catch (e) { blocked = e instanceof TypeError; }
+        !bad.async && bad.value === 'not-equal' && !zero.async && zero.value === 'timed-out' &&
+            blocked && Atomics.notify(wide, 0) === 0 && Atomics.isLockFree(4)",
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut words = [AtomicU64::new(0)];
+        let block = SharedMemory::new(&mut words, 8, None).unwrap();
+        let services = Probe::new(&block, &block);
+        for pending in [
+            "try { Atomics.waitAsync(a, 0, 0); } catch (e) { 17; }",
+            "try { Atomics.waitAsync(wide, 0, 0n, 10); } catch (e) { 17; }",
+        ] {
+            let realm = Realm::new(&services, &policy);
+            let id = object(run(pin!(realm.execute(&setup))).unwrap());
+            realm.bind_shared(id, KEY).unwrap();
+            assert_eq!(
+                run(pin!(realm.execute(&immediate))).unwrap(),
+                Value::Boolean(true)
+            );
+            assert!(matches!(
+                run(pin!(realm.execute(&script(pending)))),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::AtomicWait
+                )))
+            ));
+        }
+    }
+}
+
+/// Shared views compare after the last coercion. An immediate async return
+/// requires no job slot, while synchronous denial still observes conversions.
+#[test]
+fn shared_wait_samples_after_conversion() {
+    let source = script(
+        r"
+        let order = '';
+        const i = {valueOf() {order += 'i'; return 1;}};
+        const v = {valueOf() {order += 'v'; return 4294967295;}};
+        const t = {valueOf() {
+            order += 't';
+            Atomics.store(wide, 0, -1n);
+            return -Infinity;
+        }};
+        let first = Atomics.waitAsync(a, i, v, t);
+        let second = Atomics.waitAsync(wide, 0, 18446744073709551615n, -0);
+        let third = Atomics.waitAsync(a, 1, 0, 0);
+        let rejected = false;
+        try {Atomics.wait(a, i, v, t);}
+        catch (e) {rejected = e instanceof TypeError;}
+        let count = Atomics.notify(a, 0, {valueOf() {order += 'n'; return Infinity;}});
+        order === 'ivtivtn' && rejected && !first.async && first.value === 'timed-out' &&
+            !second.async && second.value === 'timed-out' &&
+            !third.async && third.value === 'not-equal' && count === 0;
+        ",
+    );
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Jobs, Limit::Finite(0));
+        let mut words = [AtomicU64::new(0)];
+        let block = SharedMemory::new(&mut words, 8, None).unwrap();
+        let host = Probe::new(&block, &block);
+        let realm = Realm::new(&host, &policy);
+        let a = object(eval(
+            &realm,
+            "const a = new Int32Array(new SharedArrayBuffer(8)); a.buffer",
+        ));
+        let b = object(eval(
+            &realm,
+            "const wide = new BigInt64Array(new SharedArrayBuffer(8)); wide.buffer",
+        ));
+        realm.bind_shared(a, KEY).unwrap();
+        realm.bind_shared(b, SharedId::new(1)).unwrap();
+        assert_eq!(
+            run(pin!(realm.execute(&source))).unwrap(),
+            Value::Boolean(true)
+        );
+        let wait = script("try { Atomics.waitAsync(a, 1, -1, NaN); } catch (e) { 17; }");
+        assert!(matches!(
+            run(pin!(realm.execute(&wait))),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::AtomicWait
+            )))
+        ));
+        assert!(matches!(
+            run(pin!(realm.execute(&wait))),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+    }
+}

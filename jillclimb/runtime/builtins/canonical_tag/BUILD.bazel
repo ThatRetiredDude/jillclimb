@@ -1,0 +1,33 @@
+load("//build:rust.bzl", "interpreter_library")
+
+genrule(
+    name = "tables",
+    srcs = [
+        "@cldr//:bcp47",
+        "@cldr//:common/supplemental/likelySubtags.xml",
+        "@cldr//:common/supplemental/supplementalMetadata.xml",
+    ],
+    outs = [
+        "choices.bin",
+        "compound.bin",
+        "likely.bin",
+        "single.bin",
+        "values.bin",
+        "variants.bin",
+    ],
+    cmd = "$(location //build/generators/canonical_tag:generate) $(@D) $(location @cldr//:common/supplemental/supplementalMetadata.xml) " +
+          "$(location @cldr//:common/supplemental/likelySubtags.xml) $(locations @cldr//:bcp47)",
+    tools = ["//build/generators/canonical_tag:generate"],
+)
+
+interpreter_library(
+    name = "canonical_tag",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//build/generators/plural_rules:__pkg__",
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = ["//jillclimb/runtime/builtins/language_tag"],
+)

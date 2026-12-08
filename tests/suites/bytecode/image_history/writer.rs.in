@@ -1,0 +1,167 @@
+//! Write images with the historical compiler and verifier alone.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::collections::TryReserveError;
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::PathBuf;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use bytecode::{CompileOptions, Goal, Program};
+use policy::{Budget, Policy, Resource};
+use snapshot::{Decoder, Encoder};
+use snapshot_examples::{Encoding, Output};
+
+macro_rules! buffer {
+    ($name:ident, $method:ident, $entry:ty) => {
+        type $name = Vec<$entry>;
+        async fn $method(&self, count: usize) -> Result<Self::$name, Self::Error> {
+            let mut slots = Vec::new();
+            slots.try_reserve_exact(count)?;
+            slots.resize_with(count, <$entry>::default);
+            Ok(slots)
+        }
+    };
+}
+
+const ENVELOPE: u32 = 0x494d_4701;
+
+struct Local;
+
+impl policy::Host for Local {
+    type Error = TryReserveError;
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+impl parser::PatternHost for Local {
+    buffer!(PatternBuffer, regexp_pattern, parser::PatternSlot);
+}
+
+impl parser::ParseHost for Local {
+    buffer!(ParseNodes, parse_nodes, parser::Node);
+    buffer!(ParseFrames, parse_frames, parser::ParseFrame);
+}
+
+impl lower::LowerHost for Local {
+    buffer!(LowerFrames, lower_frames, lower::LowerFrame);
+}
+
+impl bytecode::CodeHost for Local {
+    buffer!(BytecodeBuffer, bytecode_buffer, u8);
+}
+
+fn run<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(value) => value,
+        Poll::Pending => panic!("unexpected suspension"),
+    }
+}
+
+/// Compile with the original parser and lowerer. Run the original verifier a
+/// second time on each serialized form before retaining either form.
+#[test]
+fn capture() {
+    let dir = PathBuf::from(env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());
+    let policy = Policy::default();
+    let mut results = String::new();
+    let mut images = Vec::new();
+    for line in include_str!("cases.tsv").lines() {
+        let mut fields = line.split('\t');
+        let name = fields.next().unwrap();
+        let kind = fields.next().unwrap();
+        let source = fields.next().unwrap();
+        let _after = fields.next();
+        assert!(fields.next().is_none());
+        let options = CompileOptions {
+            goal: if kind == "module" {
+                Goal::Module
+            } else {
+                Goal::Script
+            },
+            strict: kind == "strict",
+        };
+        write!(results, "{name}\t").unwrap();
+        let mut budget = Budget::new(&policy);
+        let tree = match run(parser::parse(
+            &Local,
+            &mut budget,
+            source,
+            options.goal == Goal::Module,
+            options.strict,
+        )) {
+            Ok(tree) => tree,
+            Err(error) => {
+                writeln!(results, "parse {error:?}").unwrap();
+                continue;
+            }
+        };
+        let program = match run(lower::lower(
+            &Local,
+            &mut budget,
+            source,
+            options,
+            tree.nodes().unwrap(),
+        )) {
+            Ok(program) => program,
+            Err(error) => {
+                writeln!(results, "lower {error:?}").unwrap();
+                continue;
+            }
+        };
+        let mut budget = Budget::new(&policy);
+        let (retained, guard) = run(program.duplicate(&Local, &mut budget)).unwrap();
+        let mut size = None;
+        let mut lengths = [0; 2];
+        for (i, encoding) in [Encoding::Fixed, Encoding::Varint].into_iter().enumerate() {
+            let mut output = Output::new(encoding);
+            let mut encoder = Encoder::new(&Local, &mut output, &guard, ENVELOPE).unwrap();
+            retained.write_snapshot(&mut encoder).unwrap();
+            let cp = encoder.finish().unwrap();
+            if let Some(expected) = size {
+                assert_eq!(cp.bytes(), expected);
+            }
+            for &resource in Resource::ALL {
+                let expected = if matches!(resource, Resource::MemoryBytes | Resource::Fuel) {
+                    retained.byte_len()
+                } else {
+                    0
+                };
+                assert_eq!(cp.budget().used(resource), expected, "{resource:?}");
+            }
+            let mut input = output.input();
+            let (mut reader, mut loaded) =
+                Decoder::new(&Local, &mut input, &cp, &policy, ENVELOPE).unwrap();
+            let (copy, _memory) =
+                run(Program::read_snapshot(&Local, &mut loaded, &mut reader)).unwrap();
+            reader.finish().unwrap();
+            assert_eq!(copy.source(), Some(source));
+            assert_eq!(copy.options(), options);
+            assert_eq!(copy.verify_work(), program.verify_work());
+            size = Some(cp.bytes());
+            lengths[i] = output.bytes().len();
+            images.extend_from_slice(output.bytes());
+        }
+        writeln!(
+            results,
+            "ok\t{}\t{}\t{}\t{}\t{}\t{}",
+            size.unwrap(),
+            retained.byte_len(),
+            retained.verify_work(),
+            guard.used(Resource::Fuel),
+            lengths[0],
+            lengths[1],
+        )
+        .unwrap();
+    }
+    assert!(!images.is_empty(), "{results}");
+    fs::write(dir.join("images.bin"), &images).unwrap();
+    fs::write(dir.join("receipts.tsv"), &results).unwrap();
+}

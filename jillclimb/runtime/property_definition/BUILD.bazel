@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "property_definition",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb/runtime/access",
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/builtins/proxy_descriptor",
+        "//jillclimb/runtime/builtins/proxy_trap",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/descriptor_read",
+        "//jillclimb/runtime/descriptor_value",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/primitive",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+    ],
+)

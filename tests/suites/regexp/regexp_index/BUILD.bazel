@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "regexp_index_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_index",
+        "//jillclimb/runtime/policy",
+        "//tests/suites/heap_test_host",
+    ],
+)

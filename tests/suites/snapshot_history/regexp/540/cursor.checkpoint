@@ -1,0 +1,22 @@
+bytes	81305
+SourceBytes	0	1048576
+ParseWork	0	8388608
+CompileWork	0	8388608
+BytecodeBytes	0	16777216
+ImportBytes	0	16777216
+VerifyWork	0	16777216
+Fuel	453190	10000000
+MemoryBytes	356408	67108864
+Frames	0	1024
+Modules	0	1024
+Jobs	0	4096
+HostOperations	0	64
+SnapshotBytes	0	67108864
+SnapshotWork	0	16777216
+HeapSlot	72
+EnvironmentSlot	48
+JobSlot	40
+ProgramSlot	112
+Value	16
+SuspensionSlot	240
+BufferSlot	56

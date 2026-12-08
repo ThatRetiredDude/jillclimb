@@ -1,0 +1,1972 @@
+//! Asynchronous execution in an isolated realm with persistent resource accounting.
+#![no_std]
+
+use core::convert::Infallible;
+use core::error::Error;
+use core::fmt;
+use core::ops::ControlFlow;
+use core::pin::pin;
+
+use jillclimb_atomics_wait::NextTimeout;
+use jillclimb_bigint_store::{BigIntHost, BigInts};
+use jillclimb_bootstrap::Pristine;
+use jillclimb_buffers::{BindError, BufferHost, Buffers, SharedId};
+use jillclimb_builtin::BuiltinHost;
+use jillclimb_bytecode::{FunctionId, FunctionKind, Goal, Instruction, Program, Register};
+use jillclimb_call::{BuiltinStep, Call, ErrorKind};
+use jillclimb_collection::{CollectionHost, Collections};
+use jillclimb_cursor::Cursor;
+use jillclimb_environment::{EnvironmentHost, Environments, SnapshotLink};
+use jillclimb_extension::{ExtensionHost, ExtensionId, HostBinding, OrdinaryProperty};
+use jillclimb_frames::{Arguments, Stack, View};
+use jillclimb_functions::Invocation;
+use jillclimb_handler::Handler;
+use jillclimb_heap::{Heap, ObjectKind, ProxyKind};
+use jillclimb_intrinsic::{Builtin, JsonMethod};
+use jillclimb_jobs::{Job, JobHost, Jobs, Settlement};
+use jillclimb_lexical::Bindings;
+use jillclimb_module_graph::{
+    DynamicRequest, Evaluation, LinkError, ModuleKey, ModuleLoader, Plan, Root,
+};
+use jillclimb_module_jobs::{Dispatch, ModuleResult};
+use jillclimb_modules::Instance;
+use jillclimb_policy::{Budget, Capability, Fault, Limit, Policy, Resource};
+use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
+use jillclimb_realm_lease::{Changes, ReadLease, Retirement, WriteLease};
+use jillclimb_regexp_host::PatternHost;
+use jillclimb_shared_wait::{Agent, Delivery, Reason, WaitQueue};
+use jillclimb_snapshot::{
+    Checkpoint, Decoder, Encoder, MigrationError, Reader, RealmSchema, Section, SnapshotError,
+    SnapshotRecordError, SnapshotVersion, Writer,
+};
+use jillclimb_suspension::{SuspensionHost, Suspensions};
+use jillclimb_value::{BigIntId, ObjectId, RealmId, StringId, Value};
+use jillclimb_vm_call::{Activation, Async, CallArgs, Calls, Flow, Generator};
+use jillclimb_vm_dynamic::DynamicHost;
+use jillclimb_vm_flow::{Step, write};
+use jillclimb_vm_step::Action;
+
+pub use jillclimb_realm_lease::Lock;
+
+/// Execution services. Compiled programs never contain these capabilities.
+pub trait Runtime:
+    BuiltinHost
+    + ExtensionHost
+    + EnvironmentHost
+    + SuspensionHost<Activation>
+    + ProgramHost
+    + JobHost
+    + BigIntHost
+    + BufferHost
+    + DynamicHost
+    + CollectionHost
+{
+    type Lock<T: Send>: Lock<T> + Send + Sync;
+}
+
+/// One isolated guest instance. Cumulative execution charges survive calls.
+pub struct Realm<'h, H: Runtime> {
+    host: &'h H,
+    agent: Option<Agent<'h>>,
+    template: Option<&'h Pristine<H>>,
+    state: H::Lock<Option<State<H>>>,
+}
+
+impl<'h, H: Runtime> Realm<'h, H> {
+    pub fn new(host: &'h H, policy: &Policy) -> Self {
+        Self::with_state(host, State::new(policy))
+    }
+
+    fn with_state(host: &'h H, state: State<H>) -> Self {
+        Self {
+            host,
+            template: None,
+            agent: None,
+            state: H::Lock::occupied(Some(state)),
+        }
+    }
+
+    /// Copy pristine built-ins on first use. Storage, execution charges and
+    /// capabilities belong to this host and realm alone.
+    pub fn from_template(host: &'h H, policy: &Policy, template: &'h Pristine<H>) -> Self {
+        let mut realm = Self::new(host, policy);
+        realm.template = Some(template);
+        realm
+    }
+
+    /// Export an idle realm. Store the returned checkpoint separately from
+    /// untrusted guest data. Discard partial output after any error.
+    pub fn snapshot<W>(
+        &self,
+        writer: &mut W,
+    ) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>>
+    where
+        W: Writer,
+    {
+        let Some(lease) = ReadLease::new(&self.state) else {
+            return Err(SnapshotError::Busy);
+        };
+        let State {
+            budget,
+            heap,
+            environments,
+            programs,
+            jobs,
+            integers,
+            buffers,
+            suspensions,
+            collections,
+        } = lease.state().ok_or(Fault::InvalidState)?;
+        let schema = heap
+            .as_ref()
+            .map_or(RealmSchema::Standard, Heap::snapshot_schema);
+        let mut out = Encoder::realm(self.host, writer, budget, suspensions.len(), schema)?;
+        // An external registration cannot be duplicated by replaying
+        // guest records. Delivery or timeout must complete first.
+        if let Some(agent) = &self.agent {
+            out.work(agent.capacity())?;
+            if agent.occupied() {
+                return Err(SnapshotError::Busy);
+            }
+        }
+        out.flag(heap.as_ref().is_some_and(Heap::has_secondary))?;
+        programs.write_snapshot(&mut out)?;
+        integers.write_snapshot(&mut out)?;
+        buffers.write_snapshot(&mut out)?;
+        out.flag(heap.is_some())?;
+        if let Some(heap) = heap {
+            collections.write_snapshot(&mut out)?;
+            heap.write_snapshot(&mut out)?;
+            jillclimb_job_snapshot::write_snapshot(&mut out, heap, jobs)?;
+        } else if jobs.capacity() != 0 || buffers.count() != 0 {
+            return Err(Fault::InvalidState.into());
+        }
+        environments.write_snapshot(&mut out)?;
+        if !suspensions.is_empty() {
+            jillclimb_activation_snapshot::Links {
+                jobs,
+                heap: heap.as_ref().ok_or(Fault::InvalidState)?,
+                programs,
+                environments,
+                integers,
+            }
+            .write(&mut out, suspensions)?;
+        }
+        out.finish()
+    }
+
+    /// Bind host services explicitly and validate a guest snapshot in
+    /// isolation. Publish no realm until all sections and EOF are checked.
+    pub async fn restore<R>(
+        host: &'h H,
+        policy: &Policy,
+        checkpoint: &Checkpoint,
+        reader: &mut R,
+    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    where
+        H: PatternHost,
+        R: Reader,
+    {
+        let mut state = State::new(policy);
+        pin!(state.restore(host, policy, checkpoint, reader)).await?;
+        Ok(Self::with_state(host, state))
+    }
+
+    /// Inspect UTF-16 code units, including unpaired surrogates. The handle
+    /// must originate in this realm. Execution stays excluded during the read.
+    pub fn with_string<T>(
+        &self,
+        id: StringId,
+        read: impl FnOnce(&[u16]) -> T,
+    ) -> Result<T, ExecutionError<H::Error>> {
+        let Some(lease) = ReadLease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
+        let state = lease.state().ok_or(Fault::InvalidState)?;
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        Ok(read(heap.string(id)?))
+    }
+
+    /// Install a new binding on the global object or an ordinary object
+    /// from this realm. Existing own properties cannot be replaced.
+    pub async fn install(
+        &self,
+        parent: Option<ObjectId>,
+        name: &str,
+        binding: HostBinding,
+    ) -> Result<ObjectId, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
+        let object = pin!(jillclimb_extension::install(
+            self.host,
+            &mut state.budget,
+            heap,
+            parent,
+            name,
+            binding,
+        ))
+        .await?;
+        changes.mark();
+        changes.publish(self.host, &mut state.budget)?;
+        Ok(object)
+    }
+
+    /// Explicitly bind a host function or revoke all its aliases with
+    /// `None`. Use trusted object identities from this realm. Never take
+    /// the service or the identity to authorize from an untrusted snapshot.
+    pub fn bind_function(
+        &self,
+        object: ObjectId,
+        service: Option<ExtensionId>,
+    ) -> Result<(), ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
+        jillclimb_extension::bind(self.host, &mut state.budget, heap, object, service)?;
+        changes.mark();
+        changes.publish(self.host, &mut state.budget)?;
+        Ok(())
+    }
+
+    /// Authorize an isolated `SharedArrayBuffer` to use an existing
+    /// host block. All views observe the replacement. The isolated bytes
+    /// are discarded, never copied into another agent's memory. Only grant
+    /// known objects from this instance. This is a one-time operation.
+    pub fn bind_shared(&self, object: ObjectId, key: SharedId) -> Result<(), BindError<H::Error>> {
+        self.bind_shared_inner(object, key)
+            .map_err(|e| e.map_fault(Fault::widen))
+    }
+
+    fn bind_shared_inner(
+        &self,
+        object: ObjectId,
+        key: SharedId,
+    ) -> Result<(), BindError<Infallible>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(BindError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let heap = state.heap.as_ref().ok_or(BindError::WrongKind)?;
+        let id = jillclimb_shared_object::eligible(self.host, &mut state.budget, heap, object)?;
+        state.buffers.bind(self.host, &mut state.budget, id, key)?;
+        changes.mark();
+        changes
+            .publish_compact(self.host, &mut state.budget)
+            .map_err(jillclimb_policy::Stop::fault)?;
+        Ok(())
+    }
+
+    /// Opt this instance into one host cluster. Grants to shared blocks
+    /// are separate. Restore always requires fresh authorization. Enrollment
+    /// polls cancellation but cannot produce a host service error.
+    pub fn join_wait_queue(
+        &mut self,
+        queue: &'h WaitQueue<'h>,
+    ) -> Result<(), BindError<Infallible>> {
+        let agent = {
+            let Some(mut lease) = WriteLease::new(&self.state, self) else {
+                return Err(BindError::Busy);
+            };
+            let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+            state
+                .budget
+                .poll(self.host)
+                .map_err(jillclimb_policy::Stop::fault)?;
+            if self.agent.is_some() {
+                return Err(BindError::AlreadyBound);
+            }
+            let agent = Agent::join(self.host, &mut state.budget, queue)?;
+            state
+                .budget
+                .poll(self.host)
+                .map_err(jillclimb_policy::Stop::fault)?;
+            agent
+        };
+        self.agent = Some(agent);
+        Ok(())
+    }
+
+    /// Inspect a realm-local `BigInt` while execution is excluded. The callback
+    /// receives a negative flag and the magnitude, least significant word
+    /// first. Zero has no words and is never negative.
+    pub fn with_bigint<T>(
+        &self,
+        id: BigIntId,
+        read: impl FnOnce(bool, &[u32]) -> T,
+    ) -> Result<T, ExecutionError<H::Error>> {
+        let Some(lease) = ReadLease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
+        let state = lease.state().ok_or(Fault::InvalidState)?;
+        let integer = state.integers.get(id)?;
+        Ok(read(integer.negative(), integer.limbs()))
+    }
+
+    /// Inspect a realm-local ordinary object or guest function under the
+    /// current fuel allowance. Other object kinds return `None`. The
+    /// lookup never calls guest code or follows prototypes.
+    pub fn inspect_ordinary(
+        &self,
+        object: ObjectId,
+        key: &[u16],
+    ) -> Result<Option<OrdinaryProperty>, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        Ok(jillclimb_extension::inspect_ordinary(
+            self.host,
+            &mut state.budget,
+            heap,
+            &state.integers,
+            object,
+            key,
+        )?)
+    }
+
+    /// Inspect the head of the ready job queue without consuming it or
+    /// running guest code. An import still needs its loader. This excludes
+    /// dormant reactions, remote notifications and timers. Every observation
+    /// costs one unit of execution fuel, including an empty queue.
+    pub fn has_ready_job(&self) -> Result<bool, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let Some((state, _)) = lease.edit() else {
+            return Err(ExecutionError::Fault(Fault::InvalidState));
+        };
+        if let Err(stop) = state.budget.spend(self.host, Resource::Fuel, 1) {
+            return Err(ExecutionError::Fault(stop.fault()));
+        }
+        let ready = state.jobs.peek()?.is_some();
+        if let Err(stop) = state.budget.poll(self.host) {
+            return Err(ExecutionError::Fault(stop.fault()));
+        }
+        Ok(ready)
+    }
+
+    /// Check stored native promises for an unhandled rejection, including
+    /// detached promises and promises in secondary globals. This reports
+    /// current state without keeping history or running guest code.
+    /// A later handler or ready job can change the answer. Each heap slot
+    /// inspected costs one unit of execution fuel. No promise is marked
+    /// handled and no rejection reason escapes this observation.
+    pub fn has_unhandled_rejection(&self) -> Result<bool, ExecutionError<H::Error>> {
+        let mut found = false;
+        self.visit_rejections(|_| {
+            found = true;
+            ControlFlow::Break(())
+        })?;
+        Ok(found)
+    }
+
+    /// Identify a sole unhandled promise in this realm. This observation
+    /// has the same effects and per-slot cost as `has_unhandled_rejection`,
+    /// but continues up to the second rejection or the end of the heap.
+    /// Distinct promises can reject with the same reason.
+    pub fn unhandled_rejections(&self) -> Result<UnhandledRejections, ExecutionError<H::Error>> {
+        let mut result = UnhandledRejections::None;
+        self.visit_rejections(|id| {
+            if result == UnhandledRejections::None {
+                result = UnhandledRejections::One(id);
+                ControlFlow::Continue(())
+            } else {
+                result = UnhandledRejections::Multiple;
+                ControlFlow::Break(())
+            }
+        })?;
+        Ok(result)
+    }
+
+    fn visit_rejections(
+        &self,
+        visit: impl FnMut(ObjectId) -> ControlFlow<()>,
+    ) -> Result<(), ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let Some((state, _)) = lease.edit() else {
+            return Err(ExecutionError::Fault(Fault::InvalidState));
+        };
+        match state.visit_rejections(self.host, visit) {
+            Ok(()) => Ok(()),
+            Err(error) => Err(ExecutionError::Fault(error.widen())),
+        }
+    }
+
+    /// Classify an intrinsic error object by its internal slot and direct
+    /// prototype. Guest-controlled names and accessors are never read.
+    pub fn error_kind(&self, value: Value) -> Result<Option<ErrorKind>, ExecutionError<H::Error>> {
+        let Some(lease) = ReadLease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
+        let state = lease.state().ok_or(Fault::InvalidState)?;
+        let Value::Object(id) = value else {
+            return Ok(None);
+        };
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        if !matches!(heap.kind(id)?, ObjectKind::Error) {
+            return Ok(None);
+        }
+        let Some(proto) = heap.prototype(id)? else {
+            return Ok(None);
+        };
+        let realm = heap.realm_of(proto)?;
+        for kind in [
+            ErrorKind::Error,
+            ErrorKind::Type,
+            ErrorKind::Syntax,
+            ErrorKind::Range,
+            ErrorKind::Reference,
+            ErrorKind::Eval,
+            ErrorKind::Uri,
+        ] {
+            if proto == heap.intrinsic_in(realm, kind.prototype())? {
+                return Ok(Some(kind));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn heap<'a>(
+        &self,
+        budget: &mut Budget,
+        heap: &'a mut Option<Heap<H>>,
+    ) -> Result<&'a mut Heap<H>, Fault<H::Error>> {
+        if heap.is_none() {
+            *heap = Some(if let Some(template) = self.template {
+                pin!(template.instantiate(self.host, budget)).await?
+            } else {
+                pin!(jillclimb_bootstrap::initialize(self.host, budget)).await?
+            });
+        }
+        heap.as_mut().ok_or(Fault::InvalidState)
+    }
+
+    /// Decode UTF-8 JSON data using the original realm intrinsic. Invalid
+    /// UTF-8 and invalid JSON both produce guest syntax errors. The input is
+    /// data, never JavaScript source or a call to an overridable property.
+    pub async fn parse_json(&self, bytes: &[u8]) -> Result<Value, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let host = self.host;
+        state.budget.check(host)?;
+        if let Limit::Finite(limit) = state.budget.policy().limit(Resource::SourceBytes)
+            && bytes.len() > limit
+        {
+            return Err(Fault::Exhausted(Resource::SourceBytes).into());
+        }
+        let mut frame = state.budget.reserve(host, Resource::Frames, 1)?;
+        frame.charge(host, Resource::Fuel, bytes.len())?;
+        let heap = pin!(self.heap(&mut frame, &mut state.heap)).await?;
+        let step = if let Ok(text) = str::from_utf8(bytes) {
+            pin!(heap.reserve(host, &mut frame, 1, text.len())).await?;
+            let input = Value::String(heap.intern_str(host, &mut frame, text)?);
+            changes.mark();
+            pin!(jillclimb_builtin::dispatch(
+                host,
+                &mut frame,
+                heap,
+                Builtin::Json(JsonMethod::Parse),
+                Call {
+                    receiver: Value::Undefined,
+                    new_target: None,
+                    args: &[input],
+                },
+            ))
+            .await?
+        } else {
+            BuiltinStep::Error(ErrorKind::Syntax)
+        };
+        let result = match step {
+            BuiltinStep::Return(value) => Ok(value),
+            BuiltinStep::Throw(value) => Err(ExecutionError::Exception(value)),
+            BuiltinStep::Error(kind) => {
+                let value = pin!(jillclimb_bootstrap::guest_error(
+                    host, &mut frame, heap, kind
+                ))
+                .await?;
+                changes.mark();
+                Err(ExecutionError::Exception(value))
+            }
+        };
+        changes.publish(host, &mut frame)?;
+        result
+    }
+
+    /// Run verified instructions without consuming or reparsing the program.
+    /// Concurrent or recursive calls on this realm fail immediately.
+    /// For modules the result follows `execute_module`.
+    pub async fn execute<B>(&self, program: &Program<B>) -> Result<Value, ExecutionError<H::Error>>
+    where
+        B: AsRef<[u8]> + Sync,
+    {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        program.admit(self.host, &mut state.budget)?;
+        let root = program.borrowed().ok_or(Fault::Capacity)?;
+        let entry = match root.options().goal {
+            Goal::Eval => return Err(Fault::InvalidState.into()),
+            Goal::Script => Entry::Script(&root),
+            Goal::Module => {
+                jillclimb_modules::standalone(self.host, &mut state.budget, &root)?;
+                let code = pin!(jillclimb_modules::retain(
+                    self.host,
+                    &mut state.budget,
+                    &mut state.programs,
+                    &root
+                ))
+                .await?;
+                changes.mark();
+                let heap = pin!(self.heap(&mut state.budget, &mut state.heap)).await?;
+                let instance = pin!(Instance::instantiate(
+                    self.host,
+                    &mut state.budget,
+                    heap,
+                    &mut state.environments,
+                    &state.programs,
+                    code,
+                ))
+                .await?;
+                Entry::Module(instance)
+            }
+        };
+        let result = pin!(self.drive(state, entry, changes)).await;
+        state.finish(self.host, changes, result)
+    }
+
+    /// Link a fresh, explicitly authorized graph of source-text modules.
+    /// Identities are local to this call. A later call creates new bindings
+    /// and cannot replace modules captured by earlier evaluations.
+    /// A synchronous graph succeeds with undefined. An asynchronous graph
+    /// returns its evaluation promise. Advance jobs and check `promise_result`
+    /// for fulfillment or rejection, even when the job queue is empty.
+    pub async fn execute_module<B, L>(
+        &self,
+        root: ModuleKey,
+        programs: &[Program<B>],
+        loader: &L,
+    ) -> Result<Value, ModuleError<H::Error>>
+    where
+        B: AsRef<[u8]> + Sync,
+        L: ModuleLoader<Error = H::Error>,
+    {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy.into());
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let host = self.host;
+        let linked =
+            pin!(self.link_modules(state, Root::Entry(root), programs, loader, changes)).await;
+        let modules = match linked {
+            Ok(modules) => modules,
+            Err(LinkError::Guest(kind)) => {
+                state.budget.check(host)?;
+                return Err(ModuleError::Link(kind));
+            }
+            Err(LinkError::Fault(error)) => return Err(error.into()),
+        };
+        let result = pin!(self.evaluate_modules(state, modules, changes)).await;
+        Ok(state.finish(host, changes, result)?)
+    }
+
+    /// Both entry points use the same postorder, including abrupt completion
+    /// and release of the link scratch before publishing guest results.
+    async fn evaluate_modules<S>(
+        &self,
+        state: &mut State<H>,
+        mut modules: Evaluation<S>,
+        changes: &mut Changes,
+    ) -> Result<Value, ExecutionError<H::Error>>
+    where
+        S: AsRef<[jillclimb_module_graph::ModuleSlot]> + Send,
+    {
+        let mut result = Ok(Value::Undefined);
+        while let Some(instance) = modules.next_module(self.host, &mut state.budget)? {
+            result = pin!(self.drive(state, Entry::Module(instance), changes)).await;
+            if result.is_err() {
+                break;
+            }
+        }
+        modules.finish(&mut state.budget)?;
+        result
+    }
+
+    async fn link_modules<B, L>(
+        &self,
+        state: &mut State<H>,
+        root: Root,
+        programs: &[Program<B>],
+        loader: &L,
+        changes: &mut Changes,
+    ) -> Result<Evaluation<L::ModuleBuffer>, LinkError<H::Error>>
+    where
+        B: AsRef<[u8]> + Sync,
+        L: ModuleLoader<Error = H::Error>,
+    {
+        let host = self.host;
+        let (plan, mut memory) = pin!(Plan::prepare(
+            host,
+            &mut state.budget,
+            root,
+            programs,
+            loader
+        ))
+        .await?;
+        root.check(host)?;
+        changes.mark();
+        let heap = pin!(self.heap(&mut memory, &mut state.heap)).await?;
+        Ok(pin!(plan.instantiate(
+            host,
+            memory,
+            heap,
+            &mut state.environments,
+            &mut state.programs
+        ))
+        .await?)
+    }
+
+    /// Invoke a function in this realm. All supplied handles must belong to
+    /// this realm. The original program may already have been dropped.
+    pub async fn call(
+        &self,
+        callee: ObjectId,
+        receiver: Value,
+        args: &[Value],
+    ) -> Result<Value, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let host = self.host;
+        state.budget.check(host)?;
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        heap.kind(callee)?;
+        jillclimb_extension::check_inputs(
+            host,
+            &mut state.budget,
+            heap,
+            &state.integers,
+            receiver,
+            args,
+        )?;
+        let call = Invocation {
+            callee,
+            receiver,
+            new_target: None,
+            destination: None,
+        };
+        let result = pin!(self.drive(state, Entry::Call(call, args), changes)).await;
+        state.finish(host, changes, result)
+    }
+
+    /// Poll the earliest atomic timeout once, using the executing host's
+    /// UTC clock. Ties follow registration order. A due wait resolves to
+    /// "timed-out" and its reactions enter the usual Promise job queue.
+    pub async fn poll_timeout(&self) -> Result<Timeout, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let Some((state, changes)) = lease.edit() else {
+            return Err(ExecutionError::Fault(Fault::InvalidState));
+        };
+        let host = self.host;
+        if let Err(stop) = state.budget.poll(host) {
+            return Err(ExecutionError::Fault(stop.fault()));
+        }
+        loop {
+            let Some(heap) = state.heap.as_ref() else {
+                return Ok(Timeout::Idle);
+            };
+            let next = pin!(jillclimb_atomics_wait::poll(
+                host,
+                &mut state.budget,
+                heap,
+                self.agent.as_ref()
+            ))
+            .await?;
+            let promise = match next {
+                NextTimeout::Idle => return Ok(Timeout::Idle),
+                NextTimeout::PendingAt(at) => return Ok(Timeout::PendingAt(at)),
+                NextTimeout::Due(id) => id,
+            };
+            if pin!(self.deliver(state, changes, promise, Reason::Timeout)).await? {
+                return Ok(Timeout::Fired);
+            }
+            // A remote notification won during suspension. Its timer
+            // is no longer eligible. Look for the next deadline.
+        }
+    }
+
+    async fn deliver(
+        &self,
+        state: &mut State<H>,
+        changes: &mut Changes,
+        promise: ObjectId,
+        reason: Reason,
+    ) -> Result<bool, ExecutionError<H::Error>> {
+        let host = self.host;
+        let Some(heap) = state.heap.as_mut() else {
+            return Err(ExecutionError::Fault(Fault::InvalidState));
+        };
+        let text = jillclimb_atomics_wait::message(reason);
+        pin!(heap.reserve(host, &mut state.budget, 1, text.len())).await?;
+        let mut cx = jillclimb_atomics_wait::Context {
+            host,
+            budget: &mut state.budget,
+            heap,
+            buffers: &state.buffers,
+            agent: self.agent.as_ref(),
+        };
+        changes.mark();
+        let Some(callee) = pin!(cx.wake(promise, reason)).await? else {
+            changes.publish(host, cx.budget)?;
+            return Ok(false);
+        };
+        let message = cx.heap.intern_str(host, cx.budget, text)?;
+        let call = Invocation {
+            callee,
+            receiver: Value::Undefined,
+            new_target: None,
+            destination: None,
+        };
+        let args = [Value::String(message)];
+        let result = pin!(self.drive(state, Entry::Call(call, &args), changes)).await?;
+        if result != Value::Undefined {
+            return Err(Fault::InvalidState.into());
+        }
+        state.finish(host, changes, Ok(result)).map(|_| true)
+    }
+
+    /// Inspect a dynamic load only if it is at the head of the job queue.
+    /// The loader must still authorize the actual request when it runs.
+    pub fn pending_module<T>(
+        &self,
+        read: impl FnOnce(DynamicRequest<'_>) -> T,
+    ) -> Result<Option<T>, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+        state.budget.check(self.host)?;
+        let Some(import) = jillclimb_module_jobs::pending(&state.jobs)? else {
+            return Ok(None);
+        };
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        let request = jillclimb_module_jobs::request(self.host, &state.programs, heap, import)?;
+        let result = read(request);
+        state.budget.check(self.host)?;
+        Ok(Some(result))
+    }
+
+    /// Authorize and execute one dynamic load at the head of the FIFO.
+    /// Returns false if the next job is an ordinary reaction or absent.
+    /// Guest load and evaluation errors reject the original import promise.
+    pub async fn run_next_module_job<B, L>(
+        &self,
+        programs: &[Program<B>],
+        loader: &L,
+    ) -> Result<bool, ExecutionError<H::Error>>
+    where
+        B: AsRef<[u8]> + Sync,
+        L: ModuleLoader<Error = H::Error>,
+    {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
+        let host = self.host;
+        state.budget.check(host)?;
+        let Some(import) = jillclimb_module_jobs::pending(&state.jobs)? else {
+            return Ok(false);
+        };
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        let resolved = pin!(jillclimb_module_jobs::resolve(
+            host,
+            &mut state.budget,
+            &state.programs,
+            heap,
+            import,
+            programs,
+            loader
+        ))
+        .await?;
+        let action = match resolved {
+            Dispatch::Cached(result) => Dispatch::Cached(result),
+            Dispatch::Reject(kind) => Dispatch::Reject(kind),
+            Dispatch::Load(root) => {
+                match pin!(self.link_modules(state, Root::Import(root), programs, loader, changes))
+                    .await
+                {
+                    Ok(modules) => Dispatch::Load(modules),
+                    Err(LinkError::Guest(kind)) => Dispatch::Reject(kind),
+                    Err(LinkError::Fault(error)) => return Err(error.into()),
+                }
+            }
+        };
+        jillclimb_policy::require_dynamic_import(host)?;
+        changes.mark();
+        if state.jobs.pop(host, &mut state.budget)? != Some(Job::Import(import)) {
+            return Err(Fault::InvalidState.into());
+        }
+        let result = match action {
+            Dispatch::Cached(load) => {
+                let evaluation = state.environments.module_evaluation(load.code.0, || {
+                    state.budget.charge(host, Resource::Fuel, 1)
+                })?;
+                load.result.map(|namespace| ModuleResult {
+                    namespace,
+                    evaluation,
+                })
+            }
+            Dispatch::Reject(kind) => {
+                let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
+                Err(pin!(jillclimb_bootstrap::guest_error(
+                    host,
+                    &mut state.budget,
+                    heap,
+                    kind
+                ))
+                .await?)
+            }
+            Dispatch::Load(modules) => {
+                let namespace = modules.namespace().ok_or(Fault::InvalidState)?;
+                let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+                let ObjectKind::ModuleNamespace { program, .. } = heap.kind(namespace)? else {
+                    return Err(Fault::InvalidState.into());
+                };
+                let result = match pin!(self.evaluate_modules(state, modules, changes)).await {
+                    Ok(Value::Undefined) => Ok(ModuleResult {
+                        namespace,
+                        evaluation: None,
+                    }),
+                    Ok(Value::Object(id)) => Ok(ModuleResult {
+                        namespace,
+                        evaluation: Some(id),
+                    }),
+                    Ok(_) => return Err(Fault::Unsupported.into()),
+                    Err(ExecutionError::Exception(value)) => Err(value),
+                    Err(error) => return Err(error),
+                };
+                state.programs.record_load(
+                    host,
+                    &mut state.budget,
+                    CodeId(program),
+                    CodeId(import.referrer),
+                    import.specifier,
+                    result.map(|module| module.namespace),
+                )?;
+                result
+            }
+        };
+        let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
+        pin!(jillclimb_module_jobs::deliver(
+            host,
+            &mut state.budget,
+            heap,
+            &mut state.jobs,
+            import.promise,
+            result
+        ))
+        .await?;
+        changes.publish(host, &mut state.budget)?;
+        Ok(true)
+    }
+
+    /// Observe a realm-local Promise without invoking guest methods or
+    /// advancing any jobs. Pending returns None. Rejection returns the
+    /// original guest exception. An async module fulfills with undefined.
+    pub fn promise_result(
+        &self,
+        object: ObjectId,
+    ) -> Result<Option<Value>, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
+        state.budget.charge(self.host, Resource::Fuel, 1)?;
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        let ObjectKind::Promise(promise) = heap.kind(object)? else {
+            return Err(Fault::InvalidState.into());
+        };
+        state.budget.check(self.host)?;
+        match promise.result() {
+            None => Ok(None),
+            Some(Settlement::Fulfilled(value)) => Ok(Some(value)),
+            Some(Settlement::Rejected(reason)) => Err(ExecutionError::Exception(reason)),
+        }
+    }
+
+    /// Run one ready Promise job or, when none is ready, deliver one
+    /// remote notification. Returns false when neither is available.
+    /// The embedder chooses when to advance this realm's job queue.
+    pub async fn run_next_job(&self) -> Result<bool, ExecutionError<H::Error>> {
+        let Some(mut lease) = WriteLease::new(&self.state, self) else {
+            return Err(ExecutionError::Busy);
+        };
+        let Some((state, changes)) = lease.edit() else {
+            return Err(ExecutionError::Fault(Fault::InvalidState));
+        };
+        if let Err(stop) = state.budget.poll(self.host) {
+            return Err(ExecutionError::Fault(stop.fault()));
+        }
+        if state.jobs.ready() == 0 {
+            let Some(agent) = self.agent.as_ref() else {
+                return Ok(false);
+            };
+            let token = match pin!(agent.next(self.host, &mut state.budget, Delivery::Remote)).await
+            {
+                Ok(Some(token)) => token,
+                Ok(None) => return Ok(false),
+                Err(fault) => return Err(ExecutionError::Fault(fault.widen())),
+            };
+            return pin!(self.deliver(state, changes, ObjectId::new(token.get()), Reason::Notify))
+                .await;
+        }
+        if let Some(jillclimb_jobs::Queued {
+            job: Job::Import(_),
+            ..
+        }) = state.jobs.peek()?
+        {
+            return Err(Fault::MissingCapability(Capability::ModuleLoader).into());
+        }
+        let result = pin!(self.drive(state, Entry::Job, changes)).await;
+        state.finish(self.host, changes, result).map(|_| true)
+    }
+
+    async fn drive(
+        &self,
+        state: &mut State<H>,
+        entry: Entry<'_>,
+        changes: &mut Changes,
+    ) -> Result<Value, ExecutionError<H::Error>> {
+        let host = self.host;
+        let root = if let Entry::Script(program) = entry {
+            Some(program)
+        } else {
+            None
+        };
+        let memory = root.map_or(0, Program::byte_len);
+        let mut code = state.budget.reserve(host, Resource::MemoryBytes, memory)?;
+        let mut json = jillclimb_json_builtin::WorkScope::new(&mut code);
+        let (budget, work) = json.split();
+        let mut stores = Stores {
+            heap: &mut state.heap,
+            environments: &mut state.environments,
+            programs: &mut state.programs,
+            jobs: &mut state.jobs,
+            integers: &mut state.integers,
+            buffers: &mut state.buffers,
+            agent: self.agent.as_ref(),
+            collections: &mut state.collections,
+            json: work,
+        };
+        let mut stack = Stack::new(budget);
+        let mut staged = Pending::new();
+        let mut flow = pin!(entry.start(host, &mut stack, &mut stores, changes)).await?;
+        loop {
+            stack.budget().check(host)?;
+            // One pending dispatch result avoids duplicating large temporaries
+            // for each handler in an unoptimized native frame.
+            let next = match flow {
+                Flow::Run => pin!(self.guest(&mut stack, root, &mut stores, changes)).await,
+                Flow::Invoke(target, input) => {
+                    let mut calls = stores.calls(host)?;
+                    changes.mark();
+                    pin!(calls.start(&mut stack, target, CallArgs::from(&input))).await
+                }
+                Flow::Async(action) => {
+                    changes.mark();
+                    let mut functions = jillclimb_vm_async::Functions {
+                        host,
+                        heap: stores.heap.as_mut().ok_or(Fault::InvalidState)?,
+                        jobs: stores.jobs,
+                        programs: stores.programs,
+                        suspensions: &mut state.suspensions,
+                    };
+                    pin!(functions.run(&mut stack, action)).await
+                }
+                Flow::SuperCall(op) => {
+                    changes.mark();
+                    let mut calls = stores.calls(host)?;
+                    pin!(calls.derived(&mut stack, op)).await
+                }
+                Flow::Generator(action) => {
+                    changes.mark();
+                    let mut generators = jillclimb_vm_generator::Generators {
+                        host,
+                        heap: stores.heap.as_mut().ok_or(Fault::InvalidState)?,
+                        programs: stores.programs,
+                        suspensions: &mut state.suspensions,
+                    };
+                    pin!(generators.run(&mut stack, action)).await
+                }
+                Flow::Dynamic(call) => {
+                    let heap = stores.heap.as_mut().ok_or(Fault::InvalidState)?;
+                    changes.mark();
+                    let code = jillclimb_vm_call::DynamicCode {
+                        root,
+                        programs: stores.programs,
+                        staged: &mut staged,
+                    };
+                    pin!(call.run(host, &mut stack, heap, stores.environments, code)).await
+                }
+                Flow::Error(kind) => {
+                    let budget = stack.budget();
+                    let heap = pin!(self.heap(budget, stores.heap)).await?;
+                    changes.mark();
+                    let value =
+                        pin!(jillclimb_bootstrap::guest_error(host, budget, heap, kind)).await?;
+                    Ok(Flow::Complete(None, Err(value)))
+                }
+                Flow::Complete(dst, result) => {
+                    if stack.is_empty() {
+                        if !staged.is_empty() {
+                            return Err(Fault::InvalidState.into());
+                        }
+                        if let Some(heap) = stores.heap.as_mut() {
+                            heap.enter_realm(RealmId::PRIMARY)?;
+                        }
+                        let value = result.map_err(ExecutionError::Exception)?;
+                        if let Entry::Module(module) = entry {
+                            if !module.has_tla() {
+                                return Ok(Value::Undefined);
+                            }
+                            let Value::Object(promise) = value else {
+                                return Err(Fault::InvalidState.into());
+                            };
+                            stores.environments.start_module(
+                                host,
+                                stack.budget(),
+                                module.scope(),
+                                module.code().0,
+                                promise,
+                            )?;
+                        }
+                        return Ok(value);
+                    }
+                    let mut view = stack.top()?;
+                    if let Some(heap) = stores.heap.as_mut() {
+                        view.context.activate(heap, stores.environments)?;
+                    }
+                    if matches!(view.context, Activation::Native(_)) {
+                        let mut calls = stores.calls(host)?;
+                        pin!(calls.resume(&mut stack, result)).await
+                    } else if let Some(reason) =
+                        stores.complete_guest(host, root, &mut view, dst, result)?
+                    {
+                        finish_guest(host, &mut stack, &mut stores, Err(reason))
+                    } else {
+                        Ok(Flow::Run)
+                    }
+                }
+            };
+            flow = next?;
+        }
+    }
+    async fn guest(
+        &self,
+        stack: &mut Stack<'_, H, Activation>,
+        root: Option<&Program<&[u8]>>,
+        stores: &mut Stores<'_, H>,
+        changes: &mut Changes,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        let Stores {
+            programs,
+            heap,
+            environments,
+            integers,
+            buffers,
+            jobs,
+            ..
+        } = stores;
+        if let Some(heap) = heap.as_mut() {
+            stack.top()?.context.activate(heap, environments)?;
+        }
+        loop {
+            let View {
+                budget,
+                context,
+                registers: slots,
+                arguments,
+            } = stack.top()?;
+            let Activation::Guest(context) = context else {
+                return Err(Fault::InvalidState);
+            };
+            if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+                return Err(stop.fault());
+            }
+            let program = current(root, programs, context)?;
+            let instruction = program.instruction(context.pc).ok_or(Fault::InvalidState)?;
+            if !jillclimb_tail_call::keeps_scope_private(&instruction) {
+                environments.expose_call();
+            }
+            // Match the selected action directly to keep a second copy
+            // of this large result off the poll stack.
+            let action =
+                match Action::select(instruction, slots, arguments, &program, heap.as_ref()) {
+                    Ok(action) => action,
+                    Err(error) => return Err(error),
+                };
+            let step = match action {
+                Action::Direct(step) => step.into(),
+                Action::SuperCall(op) => return Ok(Flow::SuperCall(op)),
+                Action::ImportMeta(dst) => {
+                    let (Some(code), Some(heap)) = (context.code, heap.as_mut()) else {
+                        return Err(Fault::InvalidState);
+                    };
+                    changes.mark();
+                    match pin!(jillclimb_modules::import_meta(
+                        host, budget, heap, programs, code
+                    ))
+                    .await
+                    {
+                        Ok(value) => Step::Write(dst, value),
+                        Err(error) => return Err(error),
+                    }
+                }
+                Action::Park => return Ok(Flow::Generator(Generator::Park)),
+                Action::Await(value) => {
+                    if context.async_body.is_none() && context.generator.is_none() {
+                        return Err(Fault::InvalidState);
+                    }
+                    return Ok(Flow::Async(Async::Value(value)));
+                }
+                Action::Enter(scope) => {
+                    pin!(scope.enter(host, budget, environments, context, &program)).await?;
+                    changes.mark();
+                    Step::Next
+                }
+                Action::Leave => {
+                    context.leave(environments)?;
+                    Step::Next
+                }
+                Action::Heap(op) => {
+                    let heap = pin!(self.heap(budget, heap)).await?;
+                    changes.mark();
+                    // Closures, templates and allowed import calls share
+                    // the executing script's realm-local code identity.
+                    if context.code.is_none()
+                        && (matches!(
+                            instruction,
+                            Instruction::Closure { .. }
+                                | Instruction::NamedClosure { .. }
+                                | Instruction::DerivedClosure { .. }
+                                | Instruction::DefineMethod { .. }
+                                | Instruction::Template { .. }
+                        ) || (matches!(instruction, Instruction::ImportCall { .. })
+                            && host.allow_dynamic_import()))
+                    {
+                        let original = root.ok_or(Fault::InvalidState)?;
+                        context.code = Some(pin!(programs.retain(host, budget, original)).await?);
+                    }
+                    let program = current(root, programs, context)?;
+                    let bindings = Bindings {
+                        host,
+                        budget,
+                        heap,
+                        env: environments,
+                        scope: context.current,
+                    };
+                    // Forward large results here and at the call and suspension
+                    // exits below without extra copies on the native poll stack.
+                    let code = jillclimb_vm_step::Code {
+                        active: &program,
+                        retained: programs,
+                        context,
+                    };
+                    match pin!(op.run(bindings, code, arguments, integers, buffers, jobs)).await {
+                        Ok(step) => step,
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            if let Err(stop) = budget.poll(host) {
+                return Err(stop.fault());
+            }
+            // Only ordinary completions advance after a successful register
+            // write. Neither operation can produce a host error.
+            let written: Result<(), Fault<Infallible>> = match step {
+                Step::Next => Ok(()),
+                Step::Write(dst, value) => write(slots, dst, value),
+                Step::SaveReference(dst, name, target) => {
+                    jillclimb_reference_slot::write(slots, dst, name, target)
+                }
+                Step::Jump(target) => {
+                    context.pc = target;
+                    continue;
+                }
+                Step::Error(kind) => return Ok(Flow::Error(kind)),
+                Step::Throw(reason) => return Ok(Flow::Complete(None, Err(reason))),
+                Step::Return(value) => return finish_guest(host, stack, stores, Ok(value)),
+                Step::Call(target, args) => {
+                    return Flow::call(host, stack, heap.as_ref(), instruction, target, args);
+                }
+                Step::Suspend(dst, step) => {
+                    let realm = environments.realm(context.base)?;
+                    return pin!(jillclimb_vm_call::suspend(host, stack, realm, dst, step)).await;
+                }
+            };
+            if let Err(fault) = written {
+                return Err(fault.widen());
+            }
+            if let Err(fault) = context.advance() {
+                return Err(fault.widen());
+            }
+        }
+    }
+}
+
+/// Current unhandled native promises. The identity is local to the
+/// observing realm and a later handler can change the result.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnhandledRejections {
+    None,
+    One(ObjectId),
+    Multiple,
+}
+
+#[derive(Clone, Copy)]
+enum Entry<'a> {
+    Script(&'a Program<&'a [u8]>),
+    Module(Instance),
+    Call(Invocation, &'a [Value]),
+    Job,
+}
+
+impl Entry<'_> {
+    /// Keep initial frame setup separate from the dispatch loop.
+    async fn start<H>(
+        self,
+        host: &H,
+        stack: &mut Stack<'_, H, Activation>,
+        stores: &mut Stores<'_, H>,
+        changes: &mut Changes,
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: Runtime,
+    {
+        let (cursor, registers) = match self {
+            Self::Script(program) => (Cursor::script(), program.layout().registers),
+            Self::Module(instance) => {
+                let cursor = instance.cursor();
+                let registers = current(None, stores.programs, &cursor)?.layout().registers;
+                (cursor, registers)
+            }
+            Self::Call(target, args) => {
+                let mut calls = stores.calls(host)?;
+                changes.mark();
+                return pin!(calls.start(stack, target, CallArgs::Ready(Arguments::Values(args))))
+                    .await;
+            }
+            Self::Job => {
+                let mut calls = stores.calls(host)?;
+                changes.mark();
+                return pin!(calls.job(stack)).await;
+            }
+        };
+        let count = usize::try_from(registers).map_err(|_| Fault::Overflow)?;
+        pin!(stack.push(
+            host,
+            Activation::Guest(cursor),
+            count,
+            Arguments::Values(&[])
+        ))
+        .await?;
+        if matches!(self, Self::Module(module) if module.has_tla()) {
+            Ok(Flow::Async(Async::Start))
+        } else {
+            Ok(Flow::Run)
+        }
+    }
+}
+
+impl<H: Runtime> Retirement<State<H>> for Realm<'_, H> {
+    fn stopped(&self, state: &State<H>) -> bool {
+        self.agent.is_some() && state.budget.status::<Infallible>().is_err()
+    }
+
+    fn retire(&self) {
+        if let Some(agent) = &self.agent {
+            agent.retire();
+        }
+    }
+}
+
+struct State<H: Runtime> {
+    budget: Budget,
+    heap: Option<Heap<H>>,
+    environments: Environments<H>,
+    programs: Programs<H>,
+    jobs: Jobs<H>,
+    suspensions: Suspensions<H, Activation>,
+    integers: BigInts<H>,
+    buffers: Buffers<H>,
+    collections: Collections<H>,
+}
+
+impl<H: Runtime> State<H> {
+    fn new(policy: &Policy) -> Self {
+        Self {
+            budget: Budget::new(policy),
+            heap: None,
+            environments: Environments::new(),
+            programs: Programs::new(),
+            jobs: Jobs::new(),
+            suspensions: Suspensions::new(),
+            integers: BigInts::new(),
+            buffers: Buffers::new(),
+            collections: Collections::new(),
+        }
+    }
+
+    fn visit_rejections(
+        &mut self,
+        host: &H,
+        mut visit: impl FnMut(ObjectId) -> ControlFlow<()>,
+    ) -> Result<(), Fault<Infallible>> {
+        self.budget
+            .poll(host)
+            .map_err(jillclimb_policy::Stop::fault)?;
+        let Some(heap) = &self.heap else {
+            return Ok(());
+        };
+        for index in 0..heap.slot_count_compact()? {
+            self.budget
+                .spend(host, Resource::Fuel, 1)
+                .map_err(jillclimb_policy::Stop::fault)?;
+            if let Some(ObjectKind::Promise(promise)) = heap.object_at_compact(index)?
+                && !promise.handled()
+                && matches!(promise.result(), Some(Settlement::Rejected(_)))
+                && visit(ObjectId::new(index)).is_break()
+            {
+                break;
+            }
+        }
+        self.budget
+            .poll(host)
+            .map_err(jillclimb_policy::Stop::fault)
+    }
+
+    async fn restore<R>(
+        &mut self,
+        host: &H,
+        policy: &Policy,
+        checkpoint: &Checkpoint,
+        reader: &mut R,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: PatternHost,
+        R: Reader,
+    {
+        let (mut input, budget) = Decoder::realm(host, reader, checkpoint, policy)?;
+        self.budget = budget;
+        let from = input.origin().version();
+        if from < SnapshotVersion::V2 && input.expected(Resource::Modules) != 0 {
+            return Err(MigrationError::Incompatible {
+                section: Section::Programs,
+                from,
+            }
+            .into());
+        }
+        if from < SnapshotVersion::V9 && input.expected(Resource::Frames) != 0 {
+            return Err(MigrationError::Incompatible {
+                section: Section::Suspensions,
+                from,
+            }
+            .into());
+        }
+        // Older writers had only the primary realm. Reconcile even an
+        // absent grant request with the tables before publishing.
+        let secondary = from >= SnapshotVersion::V12 && input.flag()?;
+        if secondary {
+            Environments::authorize_secondary(host, &mut self.budget)?;
+        }
+        pin!(self.restore_heap(host, &mut input)).await?;
+        if secondary != self.heap.as_ref().is_some_and(Heap::has_secondary) {
+            return Err(SnapshotRecordError::RealmFlag.into());
+        }
+        pin!(self.restore_links(host, &mut input)).await?;
+        input.reconcile(&self.budget)?;
+        if input.origin().key().is_some()
+            && let Some(heap) = &mut self.heap
+        {
+            input.finish_with(|done| heap.upgrade_intl(done))?;
+        } else {
+            input.finish()?;
+        }
+        if secondary {
+            // Host storage and the reader's EOF check may revoke a grant.
+            Environments::authorize_secondary(host, &mut self.budget)?;
+        }
+        Ok(())
+    }
+
+    /// Stage the heap and its backing stores in a separate polling frame.
+    async fn restore_heap<R>(
+        &mut self,
+        host: &H,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        // Each new store starts empty on its introduction edge. Existing
+        // records are upgraded by their owners, then linked as usual.
+        let from = input.origin().version();
+        if from >= SnapshotVersion::V2 {
+            self.programs = pin!(Programs::read_snapshot(host, &mut self.budget, input)).await?;
+        }
+        let programs = &self.programs;
+        if from >= SnapshotVersion::V3 {
+            self.integers = pin!(BigInts::read_snapshot(host, &mut self.budget, input)).await?;
+        }
+        if from >= SnapshotVersion::V4 {
+            self.buffers = pin!(Buffers::read_snapshot(host, &mut self.budget, input)).await?;
+        }
+        let valid_bigint = |id| self.integers.contains(id);
+        if input.flag()? {
+            if from >= SnapshotVersion::V5 {
+                self.collections =
+                    pin!(Collections::read_snapshot(host, &mut self.budget, input)).await?;
+            }
+            let mut heap = pin!(Heap::stage_snapshot(
+                host,
+                &mut self.budget,
+                input,
+                |kind| {
+                    if jillclimb_buffer_snapshot::external(kind) {
+                        return Ok(true);
+                    }
+                    if let ObjectKind::Function {
+                        program, function, ..
+                    } = kind
+                    {
+                        programs.function(CodeId(program), FunctionId(function))?;
+                        Ok(true)
+                    } else if let ObjectKind::ModuleNamespace { program, .. } = kind {
+                        Ok(programs.borrowed(CodeId(program))?.options().goal == Goal::Module)
+                    } else if let ObjectKind::BigInt(id) = kind {
+                        Ok(valid_bigint(id))
+                    } else {
+                        Ok(matches!(
+                            kind,
+                            // Collection links require fallible reads in the
+                            // metered heap scan before publication.
+                            ObjectKind::Collection(_)
+                                | ObjectKind::CollectionIterator(_)
+                                | ObjectKind::Proxy { .. }
+                                | ObjectKind::Generator(_)
+                                | ObjectKind::AsyncGenerator(_)
+                                | ObjectKind::Await { .. }
+                                | ObjectKind::Promise(_)
+                                | ObjectKind::PromiseFunction(_)
+                                | ObjectKind::RegExp { .. }
+                        ))
+                    }
+                }
+            ))
+            .await?;
+            heap.check_staged_realm(input)?;
+            let timers = jillclimb_buffer_snapshot::validate(input, &heap, &self.buffers)?;
+            self.jobs = pin!(jillclimb_job_snapshot::read_snapshot(
+                host,
+                &mut self.budget,
+                input,
+                &mut heap,
+                timers,
+                valid_bigint,
+                |input, heap, id| jillclimb_vm_forward::is_constructor_with(
+                    heap,
+                    &self.programs,
+                    id,
+                    || { input.work(1) }
+                ),
+            ))
+            .await?;
+            self.heap = Some(heap);
+        } else if self.buffers.count() != 0 {
+            return Err(SnapshotError::Invalid);
+        } else if let Some(schema) = input.origin().schema() {
+            schema.check_heap(RealmSchema::Standard)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve forward references while the restored realm is still unpublished.
+    async fn restore_links<R>(
+        &mut self,
+        host: &H,
+        input: &mut Decoder<'_, H, R>,
+    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    where
+        H: PatternHost,
+        R: Reader,
+    {
+        let programs = &self.programs;
+        let heap = self.heap.as_ref();
+        jillclimb_modules::check_meta(input, programs, heap)?;
+        let valid_value = |value| match value {
+            Value::Undefined | Value::Null | Value::Boolean(_) | Value::Number(_) => Ok(true),
+            Value::Object(_) | Value::String(_) | Value::Symbol(_) => {
+                heap.ok_or(Fault::InvalidState)?.check_value(value)?;
+                Ok(true)
+            }
+            Value::BigInt(id) => Ok(self.integers.contains(id)),
+        };
+        jillclimb_modules::check_loads(input, programs, heap, valid_value)?;
+        let mut remaining_modules = input.expected(Resource::Modules);
+        self.environments = pin!(Environments::read_linked_snapshot(
+            host,
+            &mut self.budget,
+            input,
+            valid_value,
+            |input, id| {
+                let heap = heap.ok_or(SnapshotError::Invalid)?;
+                jillclimb_vm_forward::is_constructor_with(heap, programs, id, || input.work(1))
+            },
+            |link| match link {
+                SnapshotLink::Global { realm, scope } => {
+                    let heap = heap.ok_or(Fault::InvalidState)?;
+                    Ok(heap.global_scope(realm)? == scope.get())
+                }
+                SnapshotLink::Parameter { id, .. } => {
+                    heap.ok_or(Fault::InvalidState)?.parameter(id)?;
+                    Ok(true)
+                }
+                SnapshotLink::Module(module) => {
+                    if programs.borrowed(CodeId(module.program()))?.options().goal != Goal::Module {
+                        return Ok(false);
+                    }
+                    remaining_modules = remaining_modules
+                        .checked_sub(1)
+                        .ok_or(Fault::InvalidState)?;
+                    if let Some(id) = module.evaluation() {
+                        let heap = heap.ok_or(Fault::InvalidState)?;
+                        if heap.realm_of(id)? != RealmId::PRIMARY {
+                            return Ok(false);
+                        }
+                        let ObjectKind::Promise(promise) = heap.kind(id)? else {
+                            return Ok(false);
+                        };
+                        if let Some(Settlement::Fulfilled(value)) = promise.result() {
+                            return Ok(value == Value::Undefined);
+                        }
+                    }
+                    Ok(true)
+                }
+                SnapshotLink::PrivateName(id) => {
+                    let text = heap.ok_or(Fault::InvalidState)?.string(id)?;
+                    Ok(text.len() > 1 && text.first() == Some(&u16::from(b'#')))
+                }
+                SnapshotLink::Export { owner, id } => {
+                    let heap = heap.ok_or(Fault::InvalidState)?;
+                    Ok(heap.export_owner(id)? == owner.index())
+                }
+            },
+            |parent, id, binding| {
+                let ObjectKind::Function {
+                    program,
+                    function,
+                    environment,
+                    ..
+                } = heap.ok_or(Fault::InvalidState)?.kind(id)?
+                else {
+                    return Ok(false);
+                };
+                let meta = programs.function(CodeId(program), FunctionId(function))?;
+                if environment != parent.index() || meta.kind.is_arrow() {
+                    return Ok(false);
+                }
+                let Some(receiver) = binding.receiver() else {
+                    return Ok(
+                        meta.kind == FunctionKind::DerivedClass && binding.new_target.is_some()
+                    );
+                };
+                let object = matches!(receiver, Value::Object(_));
+                if binding.new_target.is_some() {
+                    Ok(meta.kind.is_constructor() && object)
+                } else {
+                    // OrdinaryCallBindThis always binds an object in sloppy code.
+                    Ok(!meta.kind.is_class() && (meta.strict || object))
+                }
+            },
+        ))
+        .await?;
+        if remaining_modules != 0 {
+            return Err(SnapshotError::Invalid);
+        }
+        self.environments.check_modules(input, |input, binding| {
+            jillclimb_modules::check_evaluation(input, programs, binding)
+        })?;
+        jillclimb_module_jobs::check_links(input, programs, &self.environments, &self.jobs, heap)?;
+        // Captures can refer forward to bindings decoded after the heap.
+        // Check scope IDs only after both tables exist, before publication.
+        if let Some(heap) = heap {
+            self.collections.validate(
+                input,
+                |owner, id| {
+                    Ok(matches!(heap.kind(owner)?, ObjectKind::Collection(found) if found == id))
+                },
+                valid_value,
+                |id| Ok(heap.symbol_key(id)?.is_none()),
+            )?;
+            jillclimb_arguments::check_snapshot(input, heap, &self.environments, programs)?;
+            jillclimb_template::check_snapshot(input, heap, programs)?;
+            let mut owners =
+                jillclimb_activation_snapshot::Coverage::new(input.expected(Resource::Frames));
+            for index in 0..heap.slot_count()? {
+                input.work(1)?;
+                if heap.has_secondary()
+                    && let Some((realm, scope)) = heap.global_at(index)?
+                {
+                    let global = self
+                        .environments
+                        .environment(scope)
+                        .map_err(SnapshotError::link)?;
+                    if !self.environments.is_global(global)?
+                        || self.environments.realm(global)? != realm
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+
+                if let Some((owner, id)) = heap.export_at(index)? {
+                    SnapshotError::require_link(self.environments.owns_export(owner, id))?;
+                }
+                if let Some(binding) = heap.private_at(index)? {
+                    jillclimb_vm_private::check_binding(
+                        binding,
+                        heap,
+                        &self.environments,
+                        programs,
+                    )
+                    .map_err(SnapshotError::link)?;
+                }
+                let kind = heap.object_at(index)?;
+                if let Some(kind) = kind {
+                    owners = owners.claim(kind).ok_or(SnapshotError::Invalid)?;
+                }
+                if let Some(ObjectKind::RegExp { source, flags, .. }) = kind {
+                    pin!(jillclimb_regexp_snapshot::check(
+                        host,
+                        &mut self.budget,
+                        input,
+                        heap.string(source)?,
+                        heap.string(flags)?,
+                    ))
+                    .await?;
+                }
+                if let Some(ObjectKind::Proxy {
+                    kind,
+                    slots: Some(slots),
+                }) = kind
+                {
+                    let constructor = jillclimb_vm_forward::is_constructor_with(
+                        heap,
+                        programs,
+                        slots.target,
+                        || input.work(1),
+                    )?;
+                    if constructor != (kind == ProxyKind::Constructor) {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+                // Two heap objects cannot share one collection brand.
+                if let Some(ObjectKind::Collection(id)) = kind
+                    && self.collections.snapshot_owner(id)?.index() != index
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                // A cursor can only capture an owner already present in
+                // the heap, even at both endpoints of its traversal.
+                if let Some(ObjectKind::CollectionIterator(cursor)) = kind
+                    && self.collections.snapshot_iterator_owner(cursor)?.index() >= index
+                {
+                    return Err(SnapshotError::Invalid);
+                }
+                if let Some(ObjectKind::Function {
+                    program,
+                    function,
+                    environment,
+                    home,
+                }) = kind
+                {
+                    let meta = programs
+                        .function(CodeId(program), FunctionId(function))
+                        .map_err(SnapshotError::link)?;
+                    if meta.kind.is_class() {
+                        if home.is_none_or(|id| id.index() <= index) {
+                            return Err(SnapshotError::Invalid);
+                        }
+                    } else if let Some(id) = home
+                        && (id.index() >= index
+                            || !(meta.kind.is_method() || meta.kind == FunctionKind::Initializer))
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                    let scope = self
+                        .environments
+                        .environment(environment)
+                        .map_err(SnapshotError::link)?;
+                    let realm = self.environments.realm(scope)?;
+                    if realm != heap.realm_of(ObjectId::new(index))?
+                        || (realm != RealmId::PRIMARY
+                            && programs.borrowed(CodeId(program))?.options().goal == Goal::Module)
+                    {
+                        return Err(SnapshotError::Invalid);
+                    }
+                }
+            }
+            if !owners.complete() {
+                return Err(SnapshotError::Invalid);
+            }
+            heap.check_fields(input, |field, ordinal| {
+                let code = programs.borrowed(CodeId(field.program))?;
+                Ok(jillclimb_vm_function::valid_field(
+                    &code,
+                    FunctionId(field.class),
+                    FunctionId(field.initializer),
+                    ordinal,
+                ))
+            })?;
+        }
+        if input.expected(Resource::Frames) != 0 {
+            let links = jillclimb_activation_snapshot::Links {
+                jobs: &self.jobs,
+                heap: heap.ok_or(SnapshotError::Invalid)?,
+                programs,
+                environments: &self.environments,
+                integers: &self.integers,
+            };
+            self.suspensions = pin!(links.read(host, &mut self.budget, input)).await?;
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        host: &H,
+        changes: &mut Changes,
+        result: Result<Value, ExecutionError<H::Error>>,
+    ) -> Result<Value, ExecutionError<H::Error>> {
+        // Destruction of any temporary host-owned buffers may signal
+        // cancellation. Check once more before exposing guest state.
+        if matches!(result, Ok(_) | Err(ExecutionError::Exception(_))) {
+            changes.publish(host, &mut self.budget)?;
+        }
+        result
+    }
+}
+
+/// The frame stack owns the budget during execution. All entries and
+/// callbacks share these same stores, with lazy heap initialization.
+struct Stores<'a, H: Runtime> {
+    heap: &'a mut Option<Heap<H>>,
+    environments: &'a mut Environments<H>,
+    programs: &'a mut Programs<H>,
+    jobs: &'a mut Jobs<H>,
+    integers: &'a mut BigInts<H>,
+    buffers: &'a mut Buffers<H>,
+    agent: Option<&'a Agent<'a>>,
+    collections: &'a mut Collections<H>,
+    json: &'a mut jillclimb_json_builtin::Work<H>,
+}
+
+impl<H: Runtime> Stores<'_, H> {
+    /// Advance a suspended instruction or transfer to its handler. An
+    /// uncaught exception must unwind this guest frame in the dispatch loop.
+    fn complete_guest(
+        &self,
+        host: &H,
+        root: Option<&Program<&[u8]>>,
+        view: &mut View<'_, Activation>,
+        dst: Option<Register>,
+        result: Result<Value, Value>,
+    ) -> Result<Option<Value>, Fault<H::Error>> {
+        let Activation::Guest(context) = view.context else {
+            return Err(Fault::InvalidState);
+        };
+        match result {
+            Ok(value) => {
+                if let Some(dst) = dst {
+                    write(view.registers, dst, value)?;
+                }
+                context.advance()?;
+            }
+            Err(value) => {
+                let program = current(root, self.programs, context)?;
+                let bounds = program
+                    .bounds(context.function)
+                    .ok_or(Fault::InvalidState)?;
+                let Some(handler) = Handler::find(host, view.budget, &program, bounds, context.pc)?
+                else {
+                    return Ok(Some(value));
+                };
+                context.unwind(host, view.budget, self.environments, handler.scopes)?;
+                write(view.registers, handler.dst, value)?;
+                context.pc = handler.target;
+            }
+        }
+        Ok(None)
+    }
+
+    fn calls<'a>(&'a mut self, host: &'a H) -> Result<Calls<'a, H>, Fault<H::Error>> {
+        Ok(Calls {
+            host,
+            heap: self.heap.as_mut().ok_or(Fault::InvalidState)?,
+            environments: self.environments,
+            programs: self.programs,
+            jobs: self.jobs,
+            integers: self.integers,
+            buffers: self.buffers,
+            agent: self.agent,
+            collections: self.collections,
+            json: self.json,
+        })
+    }
+}
+
+/// Result of one embedder-scheduled atomic timeout poll.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Timeout {
+    /// No timeout job exists. No clock service was requested.
+    Idle,
+    /// Earliest deadline in UTC milliseconds since the Unix epoch.
+    /// `i64::MAX` denotes a deadline beyond every supported clock value.
+    PendingAt(i64),
+    /// One wait expired. Run its reactions with `Realm::run_next_job`.
+    Fired,
+}
+
+/// Linking failures are separate from exceptions thrown during evaluation.
+#[derive(Debug)]
+pub enum ModuleError<E> {
+    Link(ErrorKind),
+    Execution(ExecutionError<E>),
+}
+
+impl<E> From<ExecutionError<E>> for ModuleError<E> {
+    fn from(value: ExecutionError<E>) -> Self {
+        Self::Execution(value)
+    }
+}
+
+impl<E> From<Fault<E>> for ModuleError<E> {
+    fn from(value: Fault<E>) -> Self {
+        Self::Execution(ExecutionError::Fault(value))
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for ModuleError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Link(kind) => write!(f, "module linking failed with {kind}"),
+            Self::Execution(error) => error.fmt(f),
+        }
+    }
+}
+
+impl<E: Error + 'static> Error for ModuleError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Link(_) => None,
+            Self::Execution(error) => Some(error),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ExecutionError<E> {
+    Busy,
+    Exception(Value),
+    Fault(Fault<E>),
+}
+
+impl<E> From<Fault<E>> for ExecutionError<E> {
+    fn from(error: Fault<E>) -> Self {
+        Self::Fault(error)
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for ExecutionError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Busy => f.write_str("realm already in use"),
+            Self::Exception(_) => f.write_str("uncaught JavaScript exception"),
+            Self::Fault(error) => error.fmt(f),
+        }
+    }
+}
+
+impl<E: Error + 'static> Error for ExecutionError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Fault(error) => Some(error),
+            Self::Busy | Self::Exception(_) => None,
+        }
+    }
+}
+
+fn current<'a, H>(
+    root: Option<&'a Program<&[u8]>>,
+    programs: &'a Programs<H>,
+    context: &Cursor,
+) -> Result<Program<&'a [u8]>, Fault<H::Error>>
+where
+    H: ProgramHost,
+{
+    if let Some(id) = context.code {
+        programs.borrowed(id)
+    } else {
+        root.and_then(Program::borrowed).ok_or(Fault::InvalidState)
+    }
+}
+
+/// Only an uncaught throw or a return completes an activation. Errors
+/// from [[Construct]] apply after the callee's handlers have left the stack.
+fn finish_guest<H>(
+    host: &H,
+    stack: &mut Stack<'_, H, Activation>,
+    stores: &mut Stores<'_, H>,
+    result: Result<Value, Value>,
+) -> Result<Flow, Fault<H::Error>>
+where
+    H: Runtime,
+{
+    let Activation::Guest(cursor) = *stack.top()?.context else {
+        return Err(Fault::InvalidState);
+    };
+    if cursor.async_body.is_some() {
+        return Ok(Flow::Async(Async::Finish(result)));
+    }
+    if cursor.generator.is_some() {
+        return Ok(Flow::Generator(Generator::Finish(result)));
+    }
+    stack.pop()?;
+    let value = match result {
+        Ok(value) => value,
+        Err(reason) => return Ok(Flow::Complete(None, Err(reason))),
+    };
+    match cursor.returned(host, stack.budget(), stores.environments, value)? {
+        Ok(value) => Ok(Flow::Complete(cursor.destination, Ok(value))),
+        Err(kind) => {
+            // [[Construct]] creates return errors after restoring the
+            // caller, which can be a foreign builtin or a super call.
+            let heap = stores.heap.as_mut().ok_or(Fault::InvalidState)?;
+            stack.top()?.context.activate(heap, stores.environments)?;
+            Ok(Flow::Error(kind))
+        }
+    }
+}

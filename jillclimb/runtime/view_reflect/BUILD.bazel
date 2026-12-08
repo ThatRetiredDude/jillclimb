@@ -1,0 +1,26 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "view_reflect",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/access",
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtins/reflect_builtin",
+        "//jillclimb/runtime/builtins/typed_index",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/descriptor_read",
+        "//jillclimb/runtime/descriptor_value",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/object_property",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/primitive",
+        "//jillclimb/runtime/property_definition",
+        "//jillclimb/runtime/value",
+        "//jillclimb/runtime/view_access",
+        "//jillclimb/runtime/view_reference",
+    ],
+)

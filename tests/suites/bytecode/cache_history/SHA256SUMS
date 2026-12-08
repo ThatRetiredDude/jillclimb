@@ -1,0 +1,51 @@
+# JC1 typed cache archives from bytecode versions 4-13.
+# The names below are full historical Git commit IDs with a .tsv suffix.
+# Each digest covers the exact UTF-8 records.tsv, including its final LF.
+#
+# To reproduce one file, use a clean checkout of that named commit with
+# the repository toolchain. Set suite to the absolute path of this directory.
+# These paths belong to the historical checkout.
+#
+#   pkg=jillclimb/bytecode/cache_history
+#   mkdir "$pkg"
+#   cp "$suite/producer.bazel.in" "$pkg/BUILD.bazel"
+#   cp "$suite/producer.rs.in" "$pkg/capture.rs"
+#   cp "$suite/cases.tsv" "$pkg/"
+#   bazel test --nocache_test_results "//$pkg:all"
+#   sha256sum "bazel-testlogs/$pkg/capture/test.outputs/records.tsv"
+#
+# The compiler-only producer also emits trace.tsv and observations.tsv.
+# Of 450 input attempts, 70 failed during parsing or lowering. Only the
+# 380 exported and re-imported caches are stored. Admission by an earlier
+# compiler makes no guarantee about that revision's VM or its build.
+#
+# Each headers.tsv group identifies the first writer of its version or
+# the last writer (suffix L) through 8499d243. Versions 5 and 12 had one
+# writer. First persisted typed cache is v4. The earlier retained-program
+# format has a separate history. JC1 is only the test transport.
+#
+# Every final column indexes a zero-based line of bodies.tsv. Replacing
+# that column with the named line reconstructs the original row. Only
+# byte-identical source and typed record suffixes are shared. The first
+# 13 fields, including version, are copied verbatim from each writer.
+#
+# cache_history_test reconstructs the original exports in test.outputs.
+# From that directory run sha256sum --check SHA256SUMS.
+732ec644646345d7a59feba3099990c5ada4f5951e9c965b5f045ca2e46e28f4  0f5387e721f9febe10b937b211013cc5c98c7278.tsv
+f7b17ff7ed146136895c3f2a34896bbedfb3789cc8e8b25249c5c11c698e4a69  cfee808db6e49032a3895d30903f8893fea47a0f.tsv
+7cdbe6f6f7386cc8895ab2a1752a916fa6ae7b88cdd1b9b01b17d8904dd84fda  1ef16a2c6f3024e2531ce63358f0e89182c5ed3a.tsv
+a09d7cc9c81a9aa837d96c9fbd7eb8f9785af731ad4aa8df9441d0de7b847c7e  a6fa1c3335ebec633017e2879ae83493b73fee0f.tsv
+a09d7cc9c81a9aa837d96c9fbd7eb8f9785af731ad4aa8df9441d0de7b847c7e  24b87a0f17d392dff1bd7a9c913562af5a82bd52.tsv
+058a1d08a62ad130ded0b82991b31ac97862a090f8c3152f35332581d4d020ef  2c2d0d444fa118328749a68f0db06fdb2bb87e6e.tsv
+6e6fdf4d5cd90af422894ceb40eed7e904638754f8c53e4d2808bc25b6c31ddd  44b84724cfb165f4f8c6308a1f991bf83ed19cef.tsv
+0797538d25aeb3f4a0b146fbe639248645f69c2fc4dfb8fd7e75063566dc2f68  7654b5e629837b3d5bc809db4312a91f1377434b.tsv
+0797538d25aeb3f4a0b146fbe639248645f69c2fc4dfb8fd7e75063566dc2f68  84de6febc5478fbff1e8548e5a4b12d1644d8c6e.tsv
+9336713a426b4034d9cb0969ac4a5920a168e17f22f79e0bf484e5fa4e8949d2  cfaca05b7cca79ebeb49c532a21df71a1689686c.tsv
+9336713a426b4034d9cb0969ac4a5920a168e17f22f79e0bf484e5fa4e8949d2  12b334666fe941f169373926f45d6587c8e54b3f.tsv
+cc9b8f91d966c5f92d23228e1dc64752a0ad8e888b7e63c71f9abcec442ed073  ca8fe1f36de9319c5129a9b2e4ae377da9604954.tsv
+cc9b8f91d966c5f92d23228e1dc64752a0ad8e888b7e63c71f9abcec442ed073  3173d8c06374eec9e35b2ebf6fdc6a02e4059bb8.tsv
+5c2b7eea41e9b008c423ffbf6fefb5cfa331166700500366130fa25bc76e2f5f  b10a6274976b6d308926f89d397d01ac096eaad5.tsv
+5c2b7eea41e9b008c423ffbf6fefb5cfa331166700500366130fa25bc76e2f5f  53072f0361b627f3c8aa8a336e55bb1a71a171e3.tsv
+fdbdc39fdfa96672812b1c1dc8eb51203eb3c972e060a9ba500474c9ce3020c0  c7a87619a7439c4fb8b43dbe00a78e3b9ac2a08f.tsv
+7bfbf1d31616e389bdedbf72d4f9fc3a6776da34e15389b03bf3816b5462b421  260020b6872b60fc9b0f0c2dd06d2cb4f3dc903e.tsv
+7bfbf1d31616e389bdedbf72d4f9fc3a6776da34e15389b03bf3816b5462b421  8499d24392a2f035ac209b8b877c45b38a6e8570.tsv

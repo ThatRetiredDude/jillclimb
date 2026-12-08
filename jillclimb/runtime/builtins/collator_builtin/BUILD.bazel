@@ -1,0 +1,29 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "collator_builtin",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/collator_builtin:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/collation",
+        "//jillclimb/runtime/builtins/collator_style",
+        "//jillclimb/runtime/builtins/format_object",
+        "//jillclimb/runtime/builtins/intl_available",
+        "//jillclimb/runtime/builtins/intl_option",
+        "//jillclimb/runtime/builtins/intl_record",
+        "//jillclimb/runtime/builtins/language_tag",
+        "//jillclimb/runtime/builtins/locale_list",
+        "//jillclimb/runtime/builtins/locale_request",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/constructor_prototype",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/utf16",
+        "//jillclimb/runtime/value",
+    ],
+)

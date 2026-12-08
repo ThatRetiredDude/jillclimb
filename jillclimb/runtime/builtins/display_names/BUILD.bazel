@@ -1,0 +1,32 @@
+load("//build:rust.bzl", "interpreter_library")
+
+genrule(
+    name = "tables",
+    srcs = [
+        "@cldr//:common/main/ar.xml",
+        "@cldr//:common/main/en.xml",
+        "@cldr//:common/main/es.xml",
+        "@cldr//:common/main/fr.xml",
+        "@cldr//:common/main/root.xml",
+    ],
+    outs = ["tables.in"],
+    cmd = "$(location //build/generators/display_names:generate) $(SRCS) > $@",
+    tools = ["//build/generators/display_names:generate"],
+)
+
+interpreter_library(
+    name = "display_names",
+    src = "lib.rs",
+    compile_data = [":tables"],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/display_names:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/canonical_tag",
+        "//jillclimb/runtime/builtins/display_style",
+        "//jillclimb/runtime/builtins/language_tag",
+        "//jillclimb/runtime/builtins/number_data",
+        "//jillclimb/runtime/builtins/number_unit",
+    ],
+)

@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "validation",
+    src = "lib.rs",
+    visibility = ["//jillclimb/runtime/bytecode:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/bytecode/flow",
+        "//jillclimb/runtime/bytecode/module_rows",
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/bytecode/region",
+        "//jillclimb/runtime/bytecode/sections",
+        "//jillclimb/runtime/policy",
+    ],
+)

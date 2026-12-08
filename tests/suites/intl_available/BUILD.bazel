@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "intl_available_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/intl_available",
+        "//jillclimb/runtime/builtins/number_locale",
+        "//jillclimb/runtime/builtins/plural_rules",
+    ],
+)

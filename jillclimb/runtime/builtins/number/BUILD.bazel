@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "number",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/conformance/fingerprint:__pkg__",
+        "//tests/suites/number:__pkg__",
+    ],
+    deps = ["//jillclimb/runtime/builtins/decimal"],
+)

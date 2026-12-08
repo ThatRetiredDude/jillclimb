@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "buffer_history_test",
+    src = "test.rs",
+    compile_data = [
+        "cases.tsv",
+        "versions.tsv",
+    ],
+    data = glob([
+        "*/*.checkpoint",
+        "*/*.fixed",
+        "*/*.varint",
+        "*/SHA256SUMS",
+    ]),
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/additional/sha256",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+        "//tests/suites/snapshot_history",
+    ],
+)

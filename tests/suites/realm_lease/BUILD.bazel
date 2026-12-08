@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "realm_lease_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/realm_lease",
+    ],
+)
+
+compile_fail_test(
+    name = "realm_lease_clients_test",
+    src = "clients_test.rs",
+    deps = ["//jillclimb/runtime/realm_lease"],
+)

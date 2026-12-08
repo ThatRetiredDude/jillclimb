@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "lower_member_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/compiler/lower",
+        "//jillclimb/runtime/bytecode",
+        "//tests/conformance/host",
+    ],
+)

@@ -1,0 +1,22 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "list_format_call",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/builtins/intl_option",
+        "//jillclimb/runtime/builtins/iterator_list",
+        "//jillclimb/runtime/builtins/iterator_record",
+        "//jillclimb/runtime/builtins/list_format",
+        "//jillclimb/runtime/builtins/list_style",
+        "//jillclimb/runtime/builtins/locale_list",
+        "//jillclimb/runtime/builtins/locale_request",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/constructor_prototype",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

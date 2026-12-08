@@ -1,0 +1,37 @@
+# Complete independent tests/jerry/regexp-*.js script family, Apache-2.0.
+# Exclude three entire files with sequences already scored in Test262.
+#   dotAll               built-ins/RegExp/dotall/with-dotall-unicode
+#   prototype-match-all  built-ins/RegExp/prototype/Symbol.matchAll/species-constructor
+#   routines             annexB/built-ins/RegExp/prototype/compile/pattern-regexp-immutable-lastindex
+# Other script families (including the V8 import array-species.js), modules,
+# es.next/ and fail/ are outside this profile.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_jerry",
+    files = {
+        "LICENSE": "5019bd25f4fb83ece833fe5621fe0f530aa502aadccfa5c93ddaeaebe34cf1e8",
+        "tests/jerry/regexp-accessors-descriptors.js": "46e4529a6d8bc277a6958e9517b3523fc3fe99efcf231b28249a18248a932065",
+        "tests/jerry/regexp-alternatives.js": "da41dc81c30dfbf5c9daf01a93abaf3e91fecb8dadfaaffe753981deb00243cc",
+        "tests/jerry/regexp-assertions.js": "838d7beb7abda4e7b47a60d1ca28b4fd485212f72514183ea2abec50505aa934",
+        "tests/jerry/regexp-backreference.js": "5eafa34393badd70d7af2e25d4ed80b9ef448bfe20eae955d2289b6d585c36ee",
+        "tests/jerry/regexp-backtrack.js": "cdff92c04b62763d9469da612819f266cfd10926bf8b713a9ecf12192ce80d3a",
+        "tests/jerry/regexp-capture-groups.js": "12045ae0051408750bed1770489b0ce4abba7d9429ee980c7499fd5857260073",
+        "tests/jerry/regexp-character-class.js": "6c0916e234346efe80ac642e5400b7a16c3b369287fb47fbe8849652b1df955d",
+        "tests/jerry/regexp-construct.js": "63dae269d5dce788aed0d353d71f0a23c16570cc1a7a732297137eed46603954",
+        "tests/jerry/regexp-flags.js": "853487f61b0e84c6569dfc600fab4f0103228801e041b7bffc762710f4e71325",
+        "tests/jerry/regexp-lastindex.js": "668df16def1037e926f25020342367f49b80b5831ceb7d6f317b23caa146f2e6",
+        "tests/jerry/regexp-literal.js": "ca9cc0c120c50d22dbf55ce0a8125c623bee05b7a7cdfbf84f9e9dff8bf3308b",
+        "tests/jerry/regexp-new-target.js": "408556e632f58d03585ee8e44fbcf5120379eb0ff33745ced0a6db71c7855683",
+        "tests/jerry/regexp-non-capture-groups.js": "44bb5e660ad4abd8b4b07f06e1ab0beca39600f9e67121cd4e1c8f25e192e208",
+        "tests/jerry/regexp-prototype-match.js": "a5a1f27ceabdc4594a13a825eac9689f190f8ffe4a8066d7c2c4b1e87f7b4d77",
+        "tests/jerry/regexp-prototype-source.js": "6af72f4d99b3767054813c04806a71be0f47c29621316bf146c14b5c170d7f40",
+        "tests/jerry/regexp-prototype-split.js": "6b34a886f90e4fc50939076ca38623c016441c44d7d9272617e94be238fdac1b",
+        "tests/jerry/regexp-prototype-test.js": "94b75f0112c2b2bcf7e933bc60bf0593c1bffefcbd3cd47513330eb23584c954",
+        "tests/jerry/regexp-simple-atom-and-iterations.js": "902e2b48e161c92d3c3ce06255d02b9e0ba5fec937fa2d631f87b79195562900",
+        "tests/jerry/regexp-unicode.js": "0900967e8af7bb8cbd6e30034e9325f0bc1c124759706c38ec54c0fa7ebb6a85",
+        "tests/jerry/regexp-web-compatibility.js": "e42fc686a7422d699f21a0d3c00087386da8b500a450ee663243116e56857326",
+    },
+    project = "jerryscript-project/jerryscript",
+    revision = "b7069350c2e52e7dc721dfb75f067147bd79b39b",
+)

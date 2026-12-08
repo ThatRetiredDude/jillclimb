@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "temporal_method",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__subpackages__"],
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/builtins/duration",
+        "//jillclimb/runtime/builtins/temporal",
+        "//jillclimb/runtime/builtins/temporal_display",
+        "//jillclimb/runtime/builtins/temporal_input",
+        "//jillclimb/runtime/builtins/temporal_object",
+        "//jillclimb/runtime/builtins/temporal_ops",
+        "//jillclimb/runtime/builtins/temporal_options",
+        "//jillclimb/runtime/builtins/temporal_read",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

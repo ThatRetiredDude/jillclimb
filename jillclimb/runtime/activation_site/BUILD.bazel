@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "activation_site",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/activation_site:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+    ],
+)

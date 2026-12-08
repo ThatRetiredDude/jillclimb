@@ -1,0 +1,1397 @@
+//! Exercise deferred module authority through the public API.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::collections::TryReserveError;
+use std::pin::pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::task::{Context, Poll, Waker};
+
+use jillclimb_host::{Local, run};
+use jillclimb_interpreter::{
+    Atom, Capability, Checkpoint, CompileOptions, DynamicRequest, ErrorKind, ExecutionError,
+    ExtensionHost, Fault, Goal, Host, Limit, ModuleKey, ModuleLoader, ModuleRequest,
+    ModuleResolution, ModuleSlot, Policy, Program, Realm, ReferrerId, Resource, SnapshotError,
+    SnapshotReader, SnapshotWriter, Value, compile, export_cache, import_cache,
+};
+use jillclimb_snapshot_examples::{Encoding, Output};
+
+macro_rules! storage {
+    (JobBuffer, job_buffer, $element:ty) => {
+        type JobBuffer = Vec<$element>;
+        async fn job_buffer(&self, count: usize) -> Result<Self::JobBuffer, Self::Error> {
+            pause(&self.pause_job).await;
+            jillclimb_host::storage(count)
+        }
+    };
+    ($buffer:ident, $request:ident, $element:ty) => {
+        jillclimb_host::implement_storage!($buffer, $request, $element);
+    };
+}
+
+struct Services {
+    pause_job: AtomicBool,
+    enabled: AtomicBool,
+    cancel: AtomicBool,
+    strings: bool,
+}
+
+impl Services {
+    fn new() -> Self {
+        Self {
+            pause_job: AtomicBool::new(false),
+            enabled: AtomicBool::new(true),
+            cancel: AtomicBool::new(false),
+            strings: false,
+        }
+    }
+}
+
+impl Host for Services {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        self.cancel.load(Relaxed)
+    }
+
+    fn allow_dynamic_import(&self) -> bool {
+        self.enabled.load(Relaxed)
+    }
+
+    fn allow_string_compilation(&self) -> bool {
+        self.strings
+    }
+}
+
+impl ExtensionHost for Services {}
+jillclimb_host::implement_storage!(Services => storage);
+
+#[derive(Default)]
+struct Loader {
+    calls: AtomicUsize,
+    referrer: Mutex<Option<ReferrerId>>,
+    links: AtomicUsize,
+    suspend_link: AtomicBool,
+    deny: AtomicBool,
+    suspend: AtomicBool,
+    fail: AtomicBool,
+}
+
+impl ModuleLoader for Loader {
+    type Error = TryReserveError;
+    type ModuleBuffer = Vec<ModuleSlot>;
+
+    async fn module_buffer(&self, slots: usize) -> Result<Self::ModuleBuffer, Self::Error> {
+        jillclimb_host::storage(slots)
+    }
+
+    async fn resolve(
+        &self,
+        _: ModuleKey,
+        request: ModuleRequest<'_>,
+    ) -> Result<ModuleResolution, Self::Error> {
+        self.links.fetch_add(1, Relaxed);
+        pause(&self.suspend_link).await;
+        let name = request.specifier().unwrap();
+        if name.clone().eq("self".encode_utf16()) {
+            Ok(ModuleResolution::Module(ModuleKey(0)))
+        } else if name.eq("leaf".encode_utf16()) {
+            Ok(ModuleResolution::Module(ModuleKey(1)))
+        } else {
+            Ok(ModuleResolution::Denied)
+        }
+    }
+
+    async fn resolve_dynamic(
+        &self,
+        request: DynamicRequest<'_>,
+    ) -> Result<ModuleResolution, Self::Error> {
+        self.calls.fetch_add(1, Relaxed);
+        *self.referrer.lock().unwrap() = request.referrer_id();
+        pause(&self.suspend).await;
+        if self.fail.load(Relaxed) {
+            return Err(Vec::<u64>::new().try_reserve_exact(usize::MAX).unwrap_err());
+        }
+        if self.deny.load(Relaxed) {
+            return Ok(ModuleResolution::Denied);
+        }
+        if request.specifier() == [0xd800]
+            || request.specifier().iter().copied().eq("dep".encode_utf16())
+        {
+            Ok(ModuleResolution::Module(ModuleKey(0)))
+        } else {
+            Ok(ModuleResolution::Rejected(ErrorKind::Syntax))
+        }
+    }
+}
+
+async fn pause(once: &AtomicBool) {
+    std::future::poll_fn(|cx| {
+        if once.swap(false, Relaxed) {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+}
+
+fn drain(realm: &Realm<'_, Services>, programs: &[Program<Vec<u8>>], loader: &Loader) {
+    for _ in 0..32 {
+        if !run(pin!(realm.run_next_module_job(programs, loader))).unwrap()
+            && !run(pin!(realm.run_next_job())).unwrap()
+        {
+            return;
+        }
+    }
+    panic!("job drain did not finish");
+}
+
+fn program(goal: Goal, source: &str) -> Program<Vec<u8>> {
+    run(pin!(compile(
+        &Local,
+        source,
+        CompileOptions {
+            goal,
+            strict: false
+        },
+        &Policy::default()
+    )))
+    .unwrap()
+}
+
+fn script(realm: &Realm<'_, Services>, source: &str) -> Value {
+    run(pin!(realm.execute(&program(Goal::Script, source)))).unwrap()
+}
+
+/// Only the oldest job can be inspected. Guest coercions run once, and
+/// dropping the caller's source and cache does not change its identity.
+#[test]
+fn pending_request_is_lazy_and_owned() {
+    let source = r"
+        let seen=0;
+        Promise.resolve().then(() => seen++);
+        let pending=import({ toString() { seen+=10; return '\ud800'; } },
+            { get with() { seen+=100; return {}; } });
+        seen;
+    ";
+    let code = program(Goal::Script, source);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::new();
+        let realm = Realm::new(&host, &policy);
+        let copy = run(import_cache(
+            &Local,
+            source,
+            code.options(),
+            &policy,
+            &mut export_cache(&code),
+        ))
+        .unwrap();
+        assert_eq!(
+            run(pin!(realm.execute(&copy))).unwrap(),
+            Value::Number(110.0)
+        );
+        drop(copy);
+        assert!(realm.pending_module(|_| ()).unwrap().is_none());
+        assert!(run(pin!(realm.run_next_job())).unwrap());
+        assert!(matches!(
+            run(pin!(realm.run_next_job())),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::ModuleLoader
+            )))
+        ));
+        assert_eq!(
+            realm
+                .pending_module(|request| {
+                    assert_eq!(request.specifier(), &[0xd800]);
+                    assert_eq!(request.referrer().source(), Some(source));
+                    assert!(matches!(
+                        realm.pending_module(|_| ()),
+                        Err(ExecutionError::Busy)
+                    ));
+                })
+                .unwrap(),
+            Some(())
+        );
+        assert_eq!(script(&realm, "seen"), Value::Number(111.0));
+    }
+}
+
+/// Identical module images have distinct referrers. Each repeated job
+/// presents the inspected identity again when asking for a fresh grant.
+#[test]
+fn referrer_identity() {
+    let imports = "import('dep'); import('dep')";
+    let registry = [
+        program(Goal::Module, "export const x = 1"),
+        program(Goal::Module, imports),
+        program(Goal::Module, imports),
+    ];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::new();
+        let realm = Realm::new(&host, &policy);
+        let loader = Loader::default();
+        let mut previous = None;
+        for key in [ModuleKey(1), ModuleKey(2)] {
+            run(pin!(realm.execute_module(key, &registry, &loader))).unwrap();
+            let id = realm
+                .pending_module(|request| request.referrer_id().unwrap())
+                .unwrap()
+                .unwrap();
+            assert_ne!(Some(id), previous);
+            for _ in 0..2 {
+                assert!(run(pin!(realm.run_next_module_job(&registry, &loader))).unwrap());
+                assert_eq!(*loader.referrer.lock().unwrap(), Some(id));
+            }
+            drain(&realm, &registry, &loader);
+            previous = Some(id);
+        }
+        assert_eq!(loader.calls.load(Relaxed), 4);
+    }
+}
+
+/// Restoring an import job preserves its place in the queue and demands
+/// fresh authority without consuming a denied request.
+#[test]
+fn restore_requires_a_fresh_grant() {
+    let policy = Policy::default();
+    let host = Services::new();
+    let realm = Realm::new(&host, &policy);
+    script(&realm, "import('dep')");
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let mut output = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut output).unwrap();
+        let other = Services::new();
+        other.enabled.store(false, Relaxed);
+        let restored = run(pin!(Realm::restore(
+            &other,
+            &policy,
+            &checkpoint,
+            &mut output.input()
+        )))
+        .unwrap();
+        assert!(matches!(
+            restored.pending_module(|_| panic!("missing grant")),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::ModuleLoader
+            )))
+        ));
+        other.enabled.store(true, Relaxed);
+        assert_eq!(
+            restored
+                .pending_module(|r| String::from_utf16(r.specifier()).unwrap())
+                .unwrap()
+                .as_deref(),
+            Some("dep")
+        );
+    }
+}
+
+/// Generated code keeps its defining script or module through restore,
+/// indirect eval and native forwarding. Identical Function bodies can
+/// therefore resolve the same name to different authorized modules.
+#[test]
+fn generated_referrers() {
+    let define = r#"
+        globalThis.loads = 0;
+        globalThis.a = eval('()=>import("dep")');
+        globalThis.b = Function('return import("dep")');
+        globalThis.nested = eval("()=>(0,eval)('()=>import(\"dep\")')");
+    "#;
+    let invoke = r#"
+        let values = [];
+        let other = Reflect.apply(Function, null, ['return import("dep")']);
+        a().then(v => values[0] = v);
+        b().then(v => values[1] = v);
+        nested()().then(v => values[2] = v);
+        other().then(v => values[3] = v);
+    "#;
+    let definitions = [program(Goal::Module, "loads++; export const n=111;")];
+    let callers = [program(Goal::Module, "loads+=10; export const n=222;")];
+    let host = Services {
+        strings: true,
+        ..Services::new()
+    };
+    for goal in [Goal::Script, Goal::Module] {
+        let original = program(goal, define);
+        for policy in [Policy::default(), Policy::permissive()] {
+            for encoding in [Encoding::Fixed, Encoding::Varint] {
+                let copy = run(import_cache(
+                    &Local,
+                    define,
+                    original.options(),
+                    &policy,
+                    &mut export_cache(&original),
+                ))
+                .unwrap();
+                let realm = Realm::new(&host, &policy);
+                run(pin!(realm.execute(&copy))).unwrap();
+                drop(copy);
+                let mut output = Output::new(encoding);
+                let checkpoint = realm.snapshot(&mut output).unwrap();
+                let restored = run(pin!(Realm::restore(
+                    &host,
+                    &policy,
+                    &checkpoint,
+                    &mut output.input()
+                )))
+                .unwrap();
+                for r in [&realm, &restored] {
+                    let loader = Loader::default();
+                    script(r, invoke);
+                    for index in 0..4 {
+                        let (source, expected, registry) = if index == 3 {
+                            (invoke, Goal::Script, &callers)
+                        } else {
+                            (define, goal, &definitions)
+                        };
+                        assert_eq!(
+                            r.pending_module(|request| {
+                                assert_eq!(
+                                    request.referrer().source(),
+                                    Some(source),
+                                    "goal={goal:?}, index={index}"
+                                );
+                                assert_eq!(request.referrer().options().goal, expected);
+                                assert!(
+                                    request.specifier().iter().copied().eq("dep".encode_utf16())
+                                );
+                            })
+                            .unwrap(),
+                            Some(())
+                        );
+                        assert!(run(pin!(r.run_next_module_job(registry, &loader))).unwrap());
+                    }
+                    drain(r, &[], &loader);
+                    assert_eq!(loader.calls.load(Relaxed), 4);
+                    assert_eq!(
+                        script(
+                            r,
+                            "
+                        loads===11 && values[0].n===111 && values[3].n===222 &&
+                        values[0]===values[1] && values[0]===values[2] && values[0]!==values[3]
+                    "
+                        ),
+                        Value::Boolean(true)
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A strict tail call may replace several native forwarding frames.
+/// Only the defining script may supply the generated function's referrer.
+#[test]
+fn tail_forwarding_preserves_the_defining_source() {
+    let host = Services {
+        strings: true,
+        ..Services::new()
+    };
+    let source = r#"
+        'use strict';
+        globalThis.make = f => Reflect.apply(f, null, ['return import("dep")']);
+    "#;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&host, &policy);
+        script(&realm, source);
+        script(&realm, "make(Function.bind(null))()");
+        assert_eq!(
+            realm
+                .pending_module(|request| request.referrer().source() == Some(source))
+                .unwrap(),
+            Some(true)
+        );
+    }
+}
+
+/// A Function constructed through the host with no active guest source
+/// cannot acquire an import referrer by generating another function.
+#[test]
+fn detached_generator_has_no_loader_authority() {
+    let host = Services {
+        strings: true,
+        ..Services::new()
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&host, &policy);
+        let Value::Object(ctor) = script(&realm, "Function") else {
+            panic!()
+        };
+        let body = script(&realm, r#""return Function('return import(\"dep\")')""#);
+        let Value::Object(first) = run(pin!(realm.call(ctor, Value::Undefined, &[body]))).unwrap()
+        else {
+            panic!()
+        };
+        let Value::Object(second) = run(pin!(realm.call(first, Value::Undefined, &[]))).unwrap()
+        else {
+            panic!()
+        };
+        assert!(matches!(
+            run(pin!(realm.call(second, Value::Undefined, &[]))),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::ModuleLoader
+            )))
+        ));
+    }
+}
+
+/// Queue admission charges every request, even an import whose promise
+/// has no handlers. Guest code cannot catch exhaustion.
+#[test]
+fn imports_exhaust_the_job_quota() {
+    let host = Services::new();
+    let code = program(
+        Goal::Script,
+        "try { import('a'); import('b'); } catch (e) {}",
+    );
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for limit in 0..=2 {
+            policy.set(Resource::Jobs, Limit::Finite(limit));
+            let realm = Realm::new(&host, &policy);
+            let result = run(pin!(realm.execute(&code)));
+            if limit < 2 {
+                assert!(matches!(
+                    result,
+                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Jobs)))
+                ));
+            } else {
+                result.unwrap();
+                assert!(
+                    realm
+                        .pending_module(|r| r.specifier() == [97])
+                        .unwrap()
+                        .unwrap()
+                );
+            }
+        }
+    }
+}
+
+/// Concurrent and sequential imports share the root namespace, including
+/// cyclic references, writable exports, and the dependency's single effect.
+#[test]
+fn repeated_loads_share_live_bindings() {
+    let programs = [
+        program(
+            Goal::Module,
+            "
+            import * as ns from 'self';
+            import {x} from 'leaf';
+            export const same=ns;
+            export let count=x;
+            export function advance() { return ++count; }
+        ",
+        ),
+        program(Goal::Module, "globalThis.effects++; export const x=40"),
+    ];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::new();
+        let realm = Realm::new(&host, &policy);
+        let loader = Loader::default();
+        script(
+            &realm,
+            "
+            globalThis.effects=0;
+            let a,b,c;
+            const load = s => import(s);
+            load('dep').then(m=>a=m);
+            load('de'+'p').then(m=>b=m);
+        ",
+        );
+        assert_eq!(loader.calls.load(Relaxed), 0);
+        drain(&realm, &programs, &loader);
+        assert_eq!(loader.calls.load(Relaxed), 2);
+        assert_eq!(loader.links.load(Relaxed), 2);
+        assert_eq!(
+            script(
+                &realm,
+                "effects===1 && a===b && a.same===a && a.advance()===41 && b.count===41"
+            ),
+            Value::Boolean(true)
+        );
+        script(&realm, "load('dep').then(m=>c=m)");
+        loader.deny.store(true, Relaxed);
+        assert!(matches!(
+            run(pin!(realm.run_next_module_job(&programs, &loader))),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::ModuleLoader
+            )))
+        ));
+        loader.deny.store(false, Relaxed);
+        let changed = [program(Goal::Module, "globalThis.effects=99")];
+        assert!(matches!(
+            run(pin!(realm.run_next_module_job(&changed, &loader))),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        drain(&realm, &programs, &loader);
+        assert_eq!(loader.calls.load(Relaxed), 5);
+        assert_eq!(loader.links.load(Relaxed), 2);
+        assert_eq!(
+            script(
+                &realm,
+                "c===a && c.advance()===42 && b.count===42 && effects===1"
+            ),
+            Value::Boolean(true)
+        );
+    }
+}
+
+/// The module's own reaction updates its live 'then' export before the
+/// evaluation reaction resolves the import promise with that namespace.
+#[test]
+fn namespace_then_assimilation() {
+    let host = Services::new();
+    let programs = [program(
+        Goal::Module,
+        "
+        trace += 'M';
+        export let then = resolve => resolve(1);
+        Promise.resolve().then(() => {
+            trace += 'A';
+            then = resolve => { trace += 'T'; resolve(2); };
+        });
+    ",
+    )];
+    let loader = Loader::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    script(
+        &realm,
+        r"let received, trace=''; import('\ud800').then(v => { trace+='D'; received=v; })",
+    );
+    assert!(run(pin!(realm.run_next_module_job(&programs, &loader))).unwrap());
+    assert_eq!(script(&realm, "received"), Value::Undefined);
+    let finished = "trace === 'MATD' && received === 2";
+    let target = Services::new();
+    target.enabled.store(false, Relaxed);
+    loop {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut output = Output::new(encoding);
+            let saved = realm.snapshot(&mut output).unwrap();
+            let replay = run(pin!(Realm::restore(
+                &target,
+                &policy,
+                &saved,
+                &mut output.input()
+            )))
+            .unwrap();
+            while run(pin!(replay.run_next_job())).unwrap() {}
+            assert_eq!(script(&replay, finished), Value::Boolean(true));
+        }
+        if !run(pin!(realm.run_next_job())).unwrap() {
+            break;
+        }
+    }
+    assert_eq!(script(&realm, finished), Value::Boolean(true));
+    assert_eq!(loader.calls.load(Relaxed), 1);
+}
+
+/// Guest load and link errors become rejections without evaluating a
+/// prefix. An evaluation throw is retained and reused by identity.
+#[test]
+fn guest_rejection_and_failed_evaluation() {
+    let host = Services::new();
+    let loader = Loader::default();
+    let realm = Realm::new(&host, &Policy::default());
+    let broken = [
+        program(
+            Goal::Module,
+            "import {missing} from 'leaf'; globalThis.effects++",
+        ),
+        program(Goal::Module, "export let other; globalThis.effects++"),
+    ];
+    script(
+        &realm,
+        "
+        globalThis.effects=0;
+        let a,b,load=s=>import(s);
+        load('syntax').catch(e=>a=e);
+        load('dep').catch(e=>b=e);
+    ",
+    );
+    drain(&realm, &broken, &loader);
+    assert_eq!(
+        script(
+            &realm,
+            "effects===0 && a instanceof SyntaxError && b instanceof SyntaxError"
+        ),
+        Value::Boolean(true)
+    );
+    let throws = [program(
+        Goal::Module,
+        "globalThis.effects++; throw { reason:7 }",
+    )];
+    script(
+        &realm,
+        "load('dep').catch(e=>a=e);load('dep').catch(e=>b=e)",
+    );
+    drain(&realm, &throws, &loader);
+    assert_eq!(
+        script(&realm, "effects===1 && a===b && b.reason===7"),
+        Value::Boolean(true)
+    );
+}
+
+/// Before linking, a failed, abandoned or revoked resolution leaves the
+/// original request intact. A suspended operation excludes host re-entry.
+#[test]
+fn suspended_resolver_reentry_and_retry() {
+    let programs = [program(Goal::Module, "export const n=1")];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::new();
+        let loader = Loader::default();
+        let realm = Realm::new(&host, &policy);
+        script(&realm, "let got; import('dep').then(m=>got=m.n)");
+        let mut cx = Context::from_waker(Waker::noop());
+        loader.fail.store(true, Relaxed);
+        assert!(matches!(
+            run(pin!(realm.run_next_module_job(&programs, &loader))),
+            Err(ExecutionError::Fault(Fault::Host(_)))
+        ));
+        loader.fail.store(false, Relaxed);
+        for revoke in [false, true] {
+            loader.suspend.store(true, Relaxed);
+            let mut future = pin!(realm.run_next_module_job(&programs, &loader));
+            assert!(future.as_mut().poll(&mut cx).is_pending());
+            assert!(matches!(
+                realm.pending_module(|_| ()),
+                Err(ExecutionError::Busy)
+            ));
+            if revoke {
+                host.enabled.store(false, Relaxed);
+                assert!(matches!(
+                    future.as_mut().poll(&mut cx),
+                    Poll::Ready(Err(ExecutionError::Fault(Fault::MissingCapability(
+                        Capability::ModuleLoader
+                    ))))
+                ));
+                host.enabled.store(true, Relaxed);
+            }
+        }
+        assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
+        drain(&realm, &programs, &loader);
+        assert_eq!(script(&realm, "got"), Value::Number(1.0));
+        script(&realm, "import('dep')");
+        loader.suspend.store(true, Relaxed);
+        let mut future = pin!(realm.run_next_module_job(&programs, &loader));
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        host.cancel.store(true, Relaxed);
+        assert!(matches!(
+            future.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ExecutionError::Fault(Fault::Cancelled)))
+        ));
+    }
+}
+
+/// Revoking a grant while resolving the first dependency prevents further
+/// resolver calls and preserves the pending load for authorized retry.
+#[test]
+fn live_grant_through_linking() {
+    let programs = [
+        program(Goal::Module, "import 'self'; export {x} from 'leaf'"),
+        program(Goal::Module, "export const x=42"),
+    ];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::new();
+        let loader = Loader::default();
+        let realm = Realm::new(&host, &policy);
+        script(&realm, "let got; import('dep').then(m=>got=m.x)");
+        loader.suspend_link.store(true, Relaxed);
+        let mut job = pin!(realm.run_next_module_job(&programs, &loader));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(job.as_mut().poll(&mut cx).is_pending());
+        host.enabled.store(false, Relaxed);
+        assert!(matches!(
+            job.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::ModuleLoader
+            ))))
+        ));
+        assert_eq!(loader.links.load(Relaxed), 1);
+        host.enabled.store(true, Relaxed);
+        drain(&realm, &programs, &loader);
+        assert_eq!(loader.links.load(Relaxed), 3);
+        assert_eq!(script(&realm, "got"), Value::Number(42.0));
+    }
+}
+
+/// Loading two reachable modules charges both before evaluating any
+/// body. Reuse at the exact limit does not retain a third module.
+#[test]
+fn module_limit_counts_reachable_programs() {
+    let records = [
+        program(Goal::Module, "export {x} from 'leaf'"),
+        program(Goal::Module, "export const x=42"),
+    ];
+    let host = Services::new();
+    let loader = Loader::default();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for count in 0..=2 {
+            policy.set(Resource::Modules, Limit::Finite(count));
+            let realm = Realm::new(&host, &policy);
+            script(
+                &realm,
+                "let got; import('dep'); import('dep').then(m=>got=m.x)",
+            );
+            if count < 2 {
+                assert!(matches!(
+                    run(pin!(realm.run_next_module_job(&records, &loader))),
+                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Modules)))
+                ));
+            } else {
+                drain(&realm, &records, &loader);
+                assert_eq!(script(&realm, "got"), Value::Number(42.0));
+            }
+        }
+    }
+}
+
+// Keep one pinned top-level future per native frame when stepping the FIFO.
+fn run_load(
+    realm: &Realm<'_, Services>,
+    programs: &[Program<Vec<u8>>],
+    loader: &Loader,
+) -> Result<bool, ExecutionError<TryReserveError>> {
+    run(pin!(realm.run_next_module_job(programs, loader)))
+}
+
+fn run_job(realm: &Realm<'_, Services>) -> Result<bool, ExecutionError<TryReserveError>> {
+    run(pin!(realm.run_next_job()))
+}
+
+fn compare(live: &Realm<'_, Services>, restored: &Realm<'_, Services>, encoding: Encoding) {
+    let mut left = Output::new(encoding);
+    let mut right = Output::new(encoding);
+    let a = live.snapshot(&mut left).unwrap();
+    let b = restored.snapshot(&mut right).unwrap();
+    assert_eq!(left.bytes(), right.bytes());
+    for &resource in Resource::ALL {
+        assert_eq!(a.budget().used(resource), b.budget().used(resource));
+    }
+}
+
+/// A pending load, a parked module and an atomic waiter share one restored
+/// FIFO. Notification cannot skip a denied load or duplicate evaluation.
+#[test]
+fn import_awaits_shared_notification() {
+    let programs = [program(
+        Goal::Module,
+        "log+='M'; export const result=await Atomics.waitAsync(view,0,0).value; log+='R';",
+    )];
+    for policy in [Policy::default(), Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let host = Services::new();
+            let live = Realm::new(&host, &policy);
+            script(
+                &live,
+                "var view=new Int32Array(new SharedArrayBuffer(4)), log='', first, second;
+                 import('dep').then(m=>{first=m; log+='A';});
+                 import('dep').then(m=>{second=m; log+='B';});
+                 Promise.resolve().then(()=>{log+='P';});",
+            );
+            let loader = Loader::default();
+            assert!(run_load(&live, &programs, &loader).unwrap());
+            let mut stream = Output::new(encoding);
+            let checkpoint = live.snapshot(&mut stream).unwrap();
+            let other = Services::new();
+            other.enabled.store(false, Relaxed);
+            let restored = run(pin!(Realm::restore(
+                &other,
+                &policy,
+                &checkpoint,
+                &mut stream.input()
+            )))
+            .unwrap();
+            for (instance, services) in [(&live, &host), (&restored, &other)] {
+                services.enabled.store(false, Relaxed);
+                assert_eq!(
+                    script(instance, "Atomics.notify(new Int32Array(view.buffer),0)"),
+                    Value::Number(1.0)
+                );
+                for result in [run_load(instance, &programs, &loader), run_job(instance)] {
+                    assert!(matches!(
+                        result,
+                        Err(ExecutionError::Fault(Fault::MissingCapability(
+                            Capability::ModuleLoader
+                        )))
+                    ));
+                }
+                services.enabled.store(true, Relaxed);
+                drain(instance, &programs, &loader);
+                assert_eq!(
+                    script(
+                        instance,
+                        "log==='MPRAB' && first===second && first.result==='ok'"
+                    ),
+                    Value::Boolean(true)
+                );
+            }
+            assert_eq!(loader.calls.load(Relaxed), 3);
+            compare(&live, &restored, encoding);
+        }
+    }
+}
+
+/// Pending and settled duplicates each require consent. They run one body
+/// and one internal reaction each, regardless of Promise.prototype.then.
+#[test]
+fn asynchronous_imports_share_one_evaluation() {
+    let programs = [program(
+        Goal::Module,
+        "globalThis.calls++; export const n=await new Promise(r=>{globalThis.wake=r;});",
+    )];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::new();
+        let loader = Loader::default();
+        let realm = Realm::new(&host, &policy);
+        let Value::Object(p) = script(
+            &realm,
+            "globalThis.calls=0; const get=()=>import('dep');
+             const p=get(),q=get(); let seen; p.then(m=>{seen=m.n;}); p",
+        ) else {
+            panic!("missing import promise")
+        };
+        let Value::Object(q) = script(&realm, "q") else {
+            panic!("missing second promise")
+        };
+        assert!(run_load(&realm, &programs, &loader).unwrap());
+        loader.deny.store(true, Relaxed);
+        assert!(matches!(
+            run_load(&realm, &programs, &loader),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::ModuleLoader
+            )))
+        ));
+        loader.deny.store(false, Relaxed);
+        script(&realm, "Promise.prototype.then=()=>{ throw 17; }");
+        assert!(run_load(&realm, &programs, &loader).unwrap());
+        assert!(!run_job(&realm).unwrap());
+        script(&realm, "wake(42)");
+        // Resume the body, then settle its top-level evaluation promise.
+        for _ in 0..2 {
+            assert!(run_job(&realm).unwrap());
+            assert_eq!(realm.promise_result(p).unwrap(), None);
+        }
+        assert!(run_job(&realm).unwrap());
+        let namespace = realm.promise_result(p).unwrap().unwrap();
+        assert!(matches!(namespace, Value::Object(_)));
+        assert_eq!(realm.promise_result(q).unwrap(), None);
+        assert!(run_job(&realm).unwrap());
+        assert_eq!(realm.promise_result(q).unwrap(), Some(namespace));
+        assert_eq!(script(&realm, "seen"), Value::Undefined);
+        assert!(run_job(&realm).unwrap());
+        assert_eq!(script(&realm, "seen"), Value::Number(42.0));
+        let Value::Object(third) = script(&realm, "get()") else {
+            panic!("missing third promise")
+        };
+        assert!(run_load(&realm, &programs, &loader).unwrap());
+        assert_eq!(realm.promise_result(third).unwrap(), None);
+        assert!(run_job(&realm).unwrap());
+        assert_eq!(realm.promise_result(third).unwrap(), Some(namespace));
+        assert_eq!(loader.calls.load(Relaxed), 4);
+        assert_eq!(script(&realm, "calls"), Value::Number(1.0));
+        assert!(!run_job(&realm).unwrap());
+    }
+}
+
+/// Read the live then export after earlier jobs. Its captured callable
+/// survives a change to the export before the separate thenable job.
+#[test]
+fn asynchronous_import_reads_live_then_once() {
+    let host = Services::new();
+    let loader = Loader::default();
+    let realm = Realm::new(&host, &Policy::default());
+    let programs = [program(
+        Goal::Module,
+        "export let then=r=>r(11); await 0;
+         Promise.resolve().then(()=>{then=r=>r(22);});
+         globalThis.change=()=>{then=r=>r(33);};",
+    )];
+    let Value::Object(p) = script(&realm, "import('dep')") else {
+        panic!("missing promise")
+    };
+    assert!(run_load(&realm, &programs, &loader).unwrap());
+    // Body, export update, top-level completion and namespace resolution.
+    for _ in 0..4 {
+        assert!(run_job(&realm).unwrap());
+        assert_eq!(realm.promise_result(p).unwrap(), None);
+    }
+    script(&realm, "change()");
+    assert!(run_job(&realm).unwrap());
+    assert_eq!(realm.promise_result(p).unwrap(), Some(Value::Number(22.0)));
+    assert!(!run_job(&realm).unwrap());
+}
+
+/// An unreachable await still marks a module asynchronous. Immediate and
+/// delayed throws preserve object identity on every authorized request.
+#[test]
+fn asynchronous_import_rejections() {
+    for body in [
+        "if(false) await 0; throw marker;",
+        "await Promise.reject(marker);",
+    ] {
+        let programs = [program(
+            Goal::Module,
+            &format!("globalThis.calls++; {body}"),
+        )];
+        let host = Services::new();
+        let loader = Loader::default();
+        let realm = Realm::new(&host, &Policy::default());
+        let reason = script(
+            &realm,
+            "globalThis.calls=0; const get=()=>import('dep'); globalThis.marker={}",
+        );
+        for _ in 0..2 {
+            let Value::Object(p) = script(&realm, "get()") else {
+                panic!("missing promise")
+            };
+            assert!(run_load(&realm, &programs, &loader).unwrap());
+            assert_eq!(realm.promise_result(p).unwrap(), None);
+            drain(&realm, &programs, &loader);
+            assert!(
+                matches!(realm.promise_result(p), Err(ExecutionError::Exception(v)) if v == reason)
+            );
+        }
+        assert_eq!(script(&realm, "calls"), Value::Number(1.0));
+    }
+}
+
+/// Both dormant imports become ready together. Original and tightened
+/// restore quotas bypass guest catch handlers and prevent partial delivery.
+#[test]
+fn asynchronous_import_quota() {
+    let programs = [program(
+        Goal::Module,
+        "try {await new Promise(r=>{globalThis.wake=r;});} catch(e){}",
+    )];
+    let host = Services::new();
+    let loader = Loader::default();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for count in [1, 2] {
+            policy.set(Resource::Jobs, Limit::Finite(count));
+            let realm = Realm::new(&host, &policy);
+            script(&realm, "const get=()=>import('dep')");
+            for _ in 0..2 {
+                script(&realm, "get()");
+                assert!(run_load(&realm, &programs, &loader).unwrap());
+            }
+            if count == 2 {
+                let mut tighter = policy.clone();
+                tighter.set(Resource::Jobs, Limit::Finite(1));
+                for encoding in [Encoding::Fixed, Encoding::Varint] {
+                    let mut out = Output::new(encoding);
+                    let checkpoint = realm.snapshot(&mut out).unwrap();
+                    let copy = run(pin!(Realm::restore(
+                        &host,
+                        &tighter,
+                        &checkpoint,
+                        &mut out.input()
+                    )))
+                    .unwrap();
+                    script(&copy, "wake()");
+                    assert!(run_job(&copy).unwrap());
+                    assert!(matches!(
+                        run_job(&copy),
+                        Err(ExecutionError::Fault(Fault::Exhausted(Resource::Jobs)))
+                    ));
+                }
+            }
+            script(&realm, "wake()");
+            assert!(run_job(&realm).unwrap());
+            let result = run_job(&realm);
+            if count == 1 {
+                assert!(matches!(
+                    result,
+                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Jobs)))
+                ));
+            } else {
+                assert!(result.unwrap());
+                for _ in 0..2 {
+                    assert!(run_job(&realm).unwrap());
+                }
+                assert!(!run_job(&realm).unwrap());
+            }
+        }
+    }
+}
+
+/// Restored imports can predate or postdate their evaluation promise.
+/// Each idle cut must yield the same next state without a new loader grant.
+#[test]
+fn asynchronous_import_snapshots() {
+    let host = Services::new();
+    let other = Services::new();
+    other.enabled.store(false, Relaxed);
+    let loader = Loader::default();
+    for tail in ["export const n=42;", "throw reason;"] {
+        let programs = [program(
+            Goal::Module,
+            &format!("globalThis.calls++; await new Promise(r=>{{globalThis.wake=r;}}); {tail}"),
+        )];
+        for policy in [Policy::default(), Policy::permissive()] {
+            for encoding in [Encoding::Fixed, Encoding::Varint] {
+                let realm = Realm::new(&host, &policy);
+                script(
+                    &realm,
+                    "globalThis.calls=0; globalThis.reason={};
+                     const get=()=>import('dep'); let a,b;
+                     const got=x=>{a=x;}; get().then(got,got);",
+                );
+                assert!(run_load(&realm, &programs, &loader).unwrap());
+                script(&realm, "const next=x=>{b=x;}; get().then(next,next);");
+                assert!(run_load(&realm, &programs, &loader).unwrap());
+                for turn in 0..7 {
+                    let mut out = Output::new(encoding);
+                    let checkpoint = realm.snapshot(&mut out).unwrap();
+                    let copy = run(pin!(Realm::restore(
+                        &other,
+                        &policy,
+                        &checkpoint,
+                        &mut out.input()
+                    )))
+                    .unwrap();
+                    for instance in [&realm, &copy] {
+                        if turn == 0 {
+                            assert!(!run_job(instance).unwrap());
+                            script(instance, "wake()");
+                        } else {
+                            assert!(run_job(instance).unwrap());
+                        }
+                    }
+                    compare(&realm, &copy, encoding);
+                }
+                assert!(!run_job(&realm).unwrap());
+                let condition = if tail.starts_with("throw") {
+                    "a===reason"
+                } else {
+                    "a.n===42"
+                };
+                assert_eq!(
+                    script(&realm, &format!("calls===1 && a===b && {condition}")),
+                    Value::Boolean(true)
+                );
+            }
+        }
+    }
+}
+
+/// A bridge needs exactly one matching promise and the evaluation and
+/// namespace of the same module, both before and after becoming ready.
+#[test]
+fn asynchronous_import_link_validation() {
+    use jillclimb_interpreter::SnapshotRecordError;
+    let host = Services::new();
+    let loader = Loader::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&host, &policy);
+        let Value::Object(a) = script(&realm, "import('dep')") else {
+            panic!("missing import")
+        };
+        let Value::Object(b) = script(&realm, r"import('\ud800')") else {
+            panic!("missing import")
+        };
+        for source in ["export const a=await 0;", "export const b=await 1;"] {
+            assert!(run_load(&realm, &[program(Goal::Module, source)], &loader).unwrap());
+        }
+        for ready in [false, true] {
+            if ready {
+                for _ in 0..4 {
+                    assert!(run_job(&realm).unwrap());
+                }
+            }
+            for encoding in [Encoding::Fixed, Encoding::Varint] {
+                let mut out = Output::new(encoding);
+                let checkpoint = realm.snapshot(&mut out).unwrap();
+                let mut input = out.input();
+                let mut tape = Vec::new();
+                while let Some(atom) = input.read().unwrap() {
+                    tape.push(atom);
+                }
+                // A dormant record inherits its source from the owning
+                // list. A ready one also encodes that source explicitly.
+                let owner = |id| {
+                    if ready {
+                        tape.windows(4)
+                            .rposition(|w| {
+                                matches!(w,
+                            [Atom::U8(4),Atom::U32(_),Atom::U32(x),Atom::U32(_)] if *x == id)
+                            })
+                            .unwrap()
+                            + 2
+                    } else {
+                        tape.windows(3)
+                            .rposition(|w| {
+                                matches!(w,
+                            [Atom::U8(4),Atom::U32(x),Atom::U32(_)] if *x == id)
+                            })
+                            .unwrap()
+                            + 1
+                    }
+                };
+                let p = owner(a.index());
+                let q = owner(b.index());
+                assert_ne!(tape[p + 1], tape[q + 1]);
+                let mut changes = vec![
+                    (p, tape[q]),
+                    (p + 1, tape[q + 1]),
+                    (p + 1, tape[p]),
+                    (p + 1, Atom::U32(u32::MAX)),
+                ];
+                if ready {
+                    changes.push((p - 1, tape[q - 1]));
+                    changes.push((p - 1, tape[p]));
+                }
+                for (index, replacement) in changes {
+                    let mut changed = Output::new(encoding);
+                    for (i, &atom) in tape.iter().enumerate() {
+                        changed
+                            .write(if i == index { replacement } else { atom })
+                            .unwrap();
+                    }
+                    let error = run(pin!(Realm::restore(
+                        &host,
+                        &policy,
+                        &checkpoint,
+                        &mut changed.input()
+                    )))
+                    .err()
+                    .unwrap();
+                    if replacement == Atom::U32(u32::MAX) {
+                        assert!(
+                            matches!(error, SnapshotError::Record(SnapshotRecordError::Reference)),
+                            "{index} {error:?}"
+                        );
+                    } else {
+                        // The object exists but the job and its owner disagree.
+                        assert!(matches!(error, SnapshotError::Invalid), "{index} {error:?}");
+                    }
+                }
+                let restored = run(pin!(Realm::restore(
+                    &host,
+                    &policy,
+                    &checkpoint,
+                    &mut out.input()
+                )))
+                .unwrap();
+                drain(&restored, &[], &loader);
+                let first = restored.promise_result(a).unwrap().unwrap();
+                let second = restored.promise_result(b).unwrap().unwrap();
+                assert_ne!(first, second);
+            }
+        }
+    }
+}
+
+/// Module evaluation, nested dependencies and thenable callbacks execute
+/// on the same bounded native stack as ordinary evaluation.
+#[test]
+fn bounded_module_stack() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            repeated_loads_share_live_bindings();
+            namespace_then_assimilation();
+            asynchronous_imports_share_one_evaluation();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+/// A pending queue reservation must still have a live dynamic grant
+/// when the import is published, including with all quotas disabled.
+#[test]
+fn live_grant_at_admission() {
+    let code = program(
+        Goal::Script,
+        "try { import('dep'); true } catch(e) { false }",
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::new();
+        let realm = Realm::new(&host, &policy);
+        host.pause_job.store(true, Relaxed);
+        let mut job = pin!(realm.execute(&code));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(job.as_mut().poll(&mut cx).is_pending());
+        host.enabled.store(false, Relaxed);
+        assert!(matches!(
+            job.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::ModuleLoader
+            ))))
+        ));
+    }
+}
+
+/// Restoring immediately before or after settlement preserves the exact
+/// guest outcome of a completed import and requires consent to reuse it.
+#[test]
+fn restored_evaluations_reuse_namespaces_and_thrown_values() {
+    let setup = r"
+        globalThis.effects = 0;
+        let status = '', results = [];
+        const load = () => import('dep').then(
+            value => { status += '+'; results.push(value); },
+            reason => { status += '-'; results.push(reason); });
+        load();
+    ";
+    for (body, status, check) in [
+        (
+            "export let n=42; export function inc(){n++}",
+            "++",
+            "first.inc(); second.n===43",
+        ),
+        ("throw -0", "--", "Object.is(first,-0)"),
+        ("throw NaN", "--", "Number.isNaN(first)"),
+        ("throw 1099511627776n", "--", "first===1099511627776n"),
+        ("throw { n:42 }", "--", "first.n===42"),
+        ("throw Symbol('reason')", "--", "typeof first==='symbol'"),
+    ] {
+        let registry = [program(Goal::Module, &format!("effects++; {body}"))];
+        for policy in [Policy::default(), Policy::permissive()] {
+            let host = Services::new();
+            let initial = Realm::new(&host, &policy);
+            script(&initial, setup);
+            let loader = Loader::default();
+            assert!(run(pin!(initial.run_next_module_job(&registry, &loader))).unwrap());
+            let mut limited = policy.clone();
+            limited.set(Resource::Modules, Limit::Finite(1));
+            for settled in [false, true] {
+                if settled {
+                    drain(&initial, &registry, &loader);
+                }
+                for encoding in [Encoding::Fixed, Encoding::Varint] {
+                    let mut out = Output::new(encoding);
+                    let saved = initial.snapshot(&mut out).unwrap();
+                    let target = Services::new();
+                    let restored = run(pin!(Realm::restore(
+                        &target,
+                        &limited,
+                        &saved,
+                        &mut out.input()
+                    )))
+                    .unwrap();
+                    let fresh = Loader::default();
+                    drain(&restored, &registry, &fresh);
+                    script(&restored, "load()");
+                    target.enabled.store(false, Relaxed);
+                    assert!(matches!(
+                        run(pin!(restored.run_next_module_job(&registry, &fresh))),
+                        Err(ExecutionError::Fault(Fault::MissingCapability(
+                            Capability::ModuleLoader
+                        )))
+                    ));
+                    assert_eq!(fresh.calls.load(Relaxed), 0);
+                    target.enabled.store(true, Relaxed);
+                    drain(&restored, &registry, &fresh);
+                    assert_eq!(fresh.calls.load(Relaxed), 1);
+                    let expect = format!(
+                        "let first = results[0], second = results[1];
+                         effects === 1 && status === '{status}' && Object.is(first,second)"
+                    );
+                    assert_eq!(script(&restored, &expect), Value::Boolean(true), "{body}");
+                    assert_eq!(script(&restored, check), Value::Boolean(true), "{body}");
+                }
+            }
+            assert_eq!(loader.calls.load(Relaxed), 1);
+        }
+    }
+}
+
+/// A settled dynamic root must retain its evaluation even after all jobs
+/// drain. Synchronous or bypassed roots must not acquire one on restore.
+#[test]
+fn settled_imports_require_their_evaluation_shape() {
+    use jillclimb_interpreter::SnapshotRecordError;
+    let host = Services::new();
+    let loader = Loader::default();
+    for (source, started, bypassed) in [
+        ("if(false) await 0; export let n=1;", true, false),
+        ("await 0; throw 13;", true, false),
+        ("export async function nested(){await 0;}", false, false),
+        ("import 'leaf'; await 0;", false, true),
+    ] {
+        let registry = [
+            program(Goal::Module, source),
+            program(Goal::Module, "throw 23;"),
+        ];
+        for policy in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&host, &policy);
+            let Value::Object(other) =
+                script(&realm, "var ticket=import('dep'); Promise.resolve()")
+            else {
+                panic!("missing fulfilled promise")
+            };
+            drain(&realm, &registry, &loader);
+            for codec in [Encoding::Fixed, Encoding::Varint] {
+                let mut data = Output::new(codec);
+                let checkpoint = realm.snapshot(&mut data).unwrap();
+                let copy = run(pin!(Realm::restore(
+                    &host,
+                    &policy,
+                    &checkpoint,
+                    &mut data.input()
+                )))
+                .unwrap();
+                compare(&realm, &copy, codec);
+                let mut reader = data.input();
+                let mut tape = Vec::new();
+                while let Some(atom) = reader.read().unwrap() {
+                    tape.push(atom);
+                }
+                // The imported root is followed by one more module scope
+                // when the registry's second module is a dependency.
+                let (pos, _) = tape
+                    .windows(5)
+                    .enumerate()
+                    .rev()
+                    .filter(|(_, w)| {
+                        matches!(
+                            **w,
+                            [
+                                Atom::U8(0),
+                                Atom::U32(0),
+                                Atom::U8(1),
+                                Atom::U32(_),
+                                Atom::U8(_)
+                            ]
+                        )
+                    })
+                    .nth(usize::from(bypassed))
+                    .unwrap();
+                assert_eq!(tape[pos + 4], Atom::U8(u8::from(started)), "{source}");
+                tape[pos + 4] = Atom::U8(u8::from(!started));
+                let size = if started {
+                    assert!(matches!(tape.remove(pos + 5), Atom::U32(_)));
+                    checkpoint.bytes() - 4
+                } else {
+                    tape.insert(pos + 5, Atom::U32(other.index()));
+                    checkpoint.bytes() + 4
+                };
+                let mut changed = Output::new(codec);
+                for atom in tape {
+                    changed.write(atom).unwrap();
+                }
+                // Bind the exact new logical size so the structural check
+                // cannot succeed by rejecting a size discrepancy instead.
+                let sized =
+                    Checkpoint::from_trusted_parts(&host, checkpoint.budget(), size).unwrap();
+                assert!(
+                    matches!(
+                        run(pin!(Realm::restore(
+                            &host,
+                            &policy,
+                            &sized,
+                            &mut changed.input()
+                        ))),
+                        Err(SnapshotError::Record(SnapshotRecordError::Reference))
+                    ),
+                    "{source}"
+                );
+            }
+        }
+    }
+}

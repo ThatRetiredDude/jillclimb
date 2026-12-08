@@ -1,0 +1,74 @@
+//! Construct typed values and invoke the stock record writer and reader.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use std::convert::Infallible;
+use std::fmt::Write;
+
+use policy::{Budget, Host, Policy};
+use snapshot::{Atom, Decoder, Encoder, Reader, Writer};
+
+const FRAME: u32 = 0x7265_6373;
+
+struct Local;
+
+impl Host for Local {
+    type Error = Infallible;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Default)]
+struct Tape {
+    fields: Vec<Atom>,
+    next: usize,
+}
+
+impl Writer for Tape {
+    type Error = Infallible;
+
+    fn write(&mut self, atom: Atom) -> Result<(), Self::Error> {
+        self.fields.push(atom);
+        Ok(())
+    }
+}
+
+impl Reader for Tape {
+    type Error = Infallible;
+
+    fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
+        let next = self.fields.get(self.next).copied();
+        self.next += 1;
+        Ok(next)
+    }
+}
+
+/// Each archived payload must round-trip on the historical writer itself.
+#[test]
+fn write_records() {
+    let mut records = String::new();
+    let policy = Policy::default();
+    let budget = Budget::new(&policy);
+    for value in cases() {
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&Local, &mut tape, &budget, FRAME).unwrap();
+        encode(&mut out, value);
+        let saved = out.finish().unwrap();
+        let (mut input, _) = Decoder::new(&Local, &mut tape, &saved, &policy, FRAME).unwrap();
+        assert_eq!(decode(&mut input), value);
+        input.finish().unwrap();
+        let (frame, fields) = tape.fields.split_first().unwrap();
+        assert_eq!(*frame, Atom::U32(FRAME));
+        for (index, atom) in fields.iter().enumerate() {
+            if index != 0 {
+                records.push(' ');
+            }
+            write!(&mut records, "{atom:?}").unwrap();
+        }
+        records.push('\n');
+    }
+    let dir = std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap();
+    std::fs::write(std::path::Path::new(&dir).join("records.txt"), records).unwrap();
+}

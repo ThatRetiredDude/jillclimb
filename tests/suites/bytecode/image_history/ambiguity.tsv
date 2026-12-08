@@ -1,0 +1,2 @@
+declare	script	        function f() {return 1} ; f()===1
+anonymous	script	var f = function  () {return 1} ; f()===1

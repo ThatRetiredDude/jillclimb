@@ -1,0 +1,9 @@
+load("//tests/conformance/additional:suite.bzl", "additional_suite")
+
+additional_suite(
+    name = "cldr",
+    src = "test.rs",
+    count = 5489,
+    digest = "8c85e7de1bbb08c03c6a6d58325e53fbd38b6cc7fcf45438e3e2b21cde99a8eb",
+    known_failures = [],
+)

@@ -1,0 +1,34 @@
+load("//build:rust.bzl", "host_test")
+
+# Both history tests exercise the same parameter programs. Rust resolves
+# include_str! from the generated source directory of the consuming crate.
+genrule(
+    name = "parameter_cases",
+    testonly = True,
+    srcs = ["//tests/suites/bytecode/image_history:parameters/cases.tsv"],
+    outs = ["parameters/cases.tsv"],
+    cmd = "cp $< $@",
+)
+
+host_test(
+    name = "cache_history_test",
+    src = "replay.rs",
+    compile_data = [
+        "SHA256SUMS",
+        "bodies.tsv",
+        "cases.tsv",
+        "headers.tsv",
+        "parameters/SHA256SUMS",
+        "parameters/bodies.tsv",
+        "parameters/headers.tsv",
+        ":parameter_cases",
+    ],
+    shard_count = 8,
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/bytecode/records",
+        "//tests/conformance/additional/sha256",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

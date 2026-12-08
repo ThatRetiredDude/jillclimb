@@ -1,0 +1,32 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "protocols",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)
+
+host_test(
+    name = "snapshot",
+    size = "small",
+    src = "snapshot.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "realms",
+    size = "small",
+    src = "realms.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
+)

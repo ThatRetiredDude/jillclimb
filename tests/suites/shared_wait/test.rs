@@ -1,0 +1,492 @@
+//! Shared waiter-list ordering, cancellation and stale identity controls.
+#![cfg(test)]
+#![forbid(unsafe_code)]
+
+use std::convert::Infallible;
+use std::num::NonZeroU32;
+use std::pin::pin;
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::task::{Context, Poll, Waker};
+use std::thread;
+
+use jillclimb_interpreter::{Budget, Fault, Host, Limit, Policy, Resource, WaitQueue, WaitSlot};
+use jillclimb_shared_wait::{Agent, Delivery, Reason, WaitBlock};
+
+#[derive(Default)]
+struct Runner(AtomicBool);
+
+impl Host for Runner {
+    type Error = Infallible;
+
+    fn cancelled(&self) -> bool {
+        self.0.load(SeqCst)
+    }
+}
+
+struct Registration {
+    owner: usize,
+    key: usize,
+    token: NonZeroU32,
+    selected: Option<(u32, Delivery)>,
+}
+
+fn token(n: u32) -> NonZeroU32 {
+    NonZeroU32::new(n).unwrap()
+}
+
+fn run<F>(future: F) -> F::Output
+where
+    F: Future,
+{
+    let mut future = pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(result) => return result,
+            Poll::Pending => thread::yield_now(),
+        }
+    }
+}
+
+/// A duplicate backing address or a recycled queue slot cannot inherit
+/// registrations. Mixed widths at the same byte use one FIFO list.
+#[test]
+fn block_identity_and_slot_reuse() {
+    let host = Runner::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut slots: [WaitSlot; 3] = Default::default();
+    let queue = WaitQueue::new(&mut slots);
+    let agent = Agent::join(&host, &mut budget, &queue).unwrap();
+    let peer = Agent::join(&host, &mut budget, &queue).unwrap();
+    let words = [AtomicU64::new(0)];
+    let block = WaitBlock::new(&queue, &words).unwrap();
+    let duplicate = WaitBlock::new(&queue, &words).unwrap();
+    for range in [1..5, 4..12, 8..12, 0..0, 2..4] {
+        assert!(block.at(range).is_none());
+    }
+    let double = || Ok(block.at(0..8).unwrap());
+    let low = || Ok(block.at(0..4).unwrap());
+    let high = || Ok(block.at(4..8).unwrap());
+    let same_address = || Ok(duplicate.at(0..8).unwrap());
+    assert!(run(agent.register(&host, &mut budget, low, 0, token(1))).unwrap());
+    let sleeper = run(peer.sleep(&host, &mut budget, double, 0))
+        .unwrap()
+        .unwrap();
+    assert!(run(peer.register(&host, &mut budget, double, 0, token(1))).unwrap());
+    assert_eq!(
+        run(agent.register(&host, &mut budget, low, 0, token(2))),
+        Err(Fault::Capacity)
+    );
+    assert_eq!(
+        run(agent.notify(&host, &mut budget, high, 3))
+            .unwrap()
+            .count,
+        0
+    );
+    assert_eq!(
+        run(agent.notify(&host, &mut budget, same_address, 3))
+            .unwrap()
+            .count,
+        0
+    );
+    let batch = run(agent.notify(&host, &mut budget, double, 2)).unwrap();
+    assert_eq!((batch.count, batch.local), (2, 1));
+    assert!(sleeper.signal().notified());
+    assert_eq!(
+        run(sleeper.finish(&host, &mut budget)).unwrap(),
+        Reason::Notify
+    );
+    assert_eq!(
+        run(agent.next(&host, &mut budget, Delivery::Local)).unwrap(),
+        Some(token(1))
+    );
+    assert!(
+        run(peer.next(&host, &mut budget, Delivery::Remote))
+            .unwrap()
+            .is_none()
+    );
+    assert!(run(agent.remove(&host, &mut budget, low, token(1), Reason::Notify)).unwrap());
+    assert_eq!(
+        run(agent.register(&host, &mut budget, low, 0, token(1))),
+        Err(Fault::InvalidState)
+    );
+    assert!(run(agent.register(&host, &mut budget, low, 0, token(2))).unwrap());
+    let batch = run(agent.notify(&host, &mut budget, low, 1)).unwrap();
+    assert_eq!((batch.count, batch.local), (1, 0));
+    assert_eq!(
+        run(peer.next(&host, &mut budget, Delivery::Remote)).unwrap(),
+        Some(token(1))
+    );
+    assert_eq!(
+        run(peer.remove(&host, &mut budget, high, token(1), Reason::Notify)),
+        Err(Fault::InvalidState)
+    );
+    assert!(peer.selected(&host, &mut budget, token(1)).unwrap());
+    drop(agent);
+    assert_eq!(
+        run(peer.notify(&host, &mut budget, low, 3)).unwrap().count,
+        0
+    );
+    assert!(run(peer.remove(&host, &mut budget, low, token(1), Reason::Notify)).unwrap());
+    assert!(!peer.occupied());
+}
+
+/// A notify racing an async timeout has exactly one winner. A selected
+/// waiter survives until delivery on its original agent.
+#[test]
+fn timeout_races_notify() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Runner::default();
+        let mut slots = [WaitSlot::default()];
+        let queue = WaitQueue::new(&mut slots);
+        let words = [AtomicU64::new(0)];
+        let block = WaitBlock::new(&queue, &words).unwrap();
+        let place = || Ok(block.at(0..4).unwrap());
+        let mut budget = Budget::new(&policy);
+        let a = Agent::join(&host, &mut budget, &queue).unwrap();
+        let b = Agent::join(&host, &mut budget, &queue).unwrap();
+        let sync = Barrier::new(2);
+        thread::scope(|scope| {
+            let remote = scope.spawn(|| {
+                let mut other = Budget::new(&policy);
+                let mut count = 0;
+                for _ in 1..=256 {
+                    sync.wait();
+                    count += run(b.notify(&host, &mut other, place, 1)).unwrap().count;
+                    sync.wait();
+                }
+                count
+            });
+            let mut timed_out = 0;
+            for n in 1..=256 {
+                assert!(run(a.register(&host, &mut budget, place, 0, token(n))).unwrap());
+                sync.wait();
+                if run(a.remove(&host, &mut budget, place, token(n), Reason::Timeout)).unwrap() {
+                    timed_out += 1;
+                } else {
+                    assert_eq!(
+                        run(a.next(&host, &mut budget, Delivery::Remote)).unwrap(),
+                        Some(token(n))
+                    );
+                    assert!(
+                        run(a.remove(&host, &mut budget, place, token(n), Reason::Notify)).unwrap()
+                    );
+                }
+                sync.wait();
+                assert!(!a.occupied());
+            }
+            assert_eq!(remote.join().unwrap() + timed_out, 256);
+        });
+    }
+}
+
+/// Foreign queues, changed values, cancelled and exhausted attempts
+/// cannot publish or inherit any waiter.
+#[test]
+fn failed_admission_and_drop() {
+    let host = Runner::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut slots = [WaitSlot::default()];
+    let queue = WaitQueue::new(&mut slots);
+    let other = WaitQueue::new(&mut []);
+    let agent = Agent::join(&host, &mut budget, &queue).unwrap();
+    let words = [AtomicU64::new(0)];
+    let block = WaitBlock::new(&queue, &words).unwrap();
+    let foreign = WaitBlock::new(&other, &words).unwrap();
+    let own = || Ok(block.at(0..4).unwrap());
+    let wrong = || Ok(foreign.at(0..4).unwrap());
+    assert_eq!(
+        run(agent.register(&host, &mut budget, wrong, 0, token(1))),
+        Err(Fault::InvalidState)
+    );
+    assert!(matches!(
+        run(agent.notify(&host, &mut budget, wrong, 1)),
+        Err(Fault::InvalidState)
+    ));
+    assert!(!run(agent.register(&host, &mut budget, own, 123, token(1))).unwrap());
+    assert!(
+        run(agent.sleep(&host, &mut budget, own, 123))
+            .unwrap()
+            .is_none()
+    );
+    let asleep = run(agent.sleep(&host, &mut budget, own, 0))
+        .unwrap()
+        .unwrap();
+    assert!(agent.occupied());
+    drop(asleep);
+    assert!(!agent.occupied());
+    let mut limits = Policy::permissive();
+    limits.set(Resource::Fuel, Limit::Finite(1));
+    assert_eq!(
+        run(agent.register(&host, &mut Budget::new(&limits), own, 0, token(1))),
+        Err(Fault::Exhausted(Resource::Fuel))
+    );
+    let cancel = || {
+        host.0.store(true, SeqCst);
+        own()
+    };
+    assert_eq!(
+        run(agent.register(&host, &mut budget, cancel, 0, token(1))),
+        Err(Fault::Cancelled)
+    );
+    assert!(!agent.occupied());
+}
+
+/// If a concurrent notify follows a store, the witness must see the store
+/// or be woken. A notification cannot pass between the witness and append.
+#[test]
+fn no_lost_wake_after_witness() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let runner = Runner::default();
+        let words = [AtomicU64::new(0)];
+        let mut slots = [WaitSlot::default()];
+        let q = WaitQueue::new(&mut slots);
+        let block = WaitBlock::new(&q, &words).unwrap();
+        let high = || Ok(block.at(4..8).unwrap());
+        let mut budget = Budget::new(&policy);
+        let a = Agent::join(&runner, &mut budget, &q).unwrap();
+        let b = Agent::join(&runner, &mut budget, &q).unwrap();
+        thread::scope(|scope| {
+            // Rendezvous channels let a failed assertion disconnect its peer.
+            let (start, round) = std::sync::mpsc::sync_channel::<u32>(0);
+            let (finish, count) = std::sync::mpsc::sync_channel(0);
+            let word = &words[0];
+            let host = &runner;
+            scope.spawn(move || {
+                let mut budget = Budget::new(&policy);
+                for i in round {
+                    if i % 2 == 0 {
+                        thread::yield_now();
+                    }
+                    word.store(u64::from(i) << 32, SeqCst);
+                    let batch = run(b.notify(host, &mut budget, high, 1)).unwrap();
+                    finish.send(batch.count).unwrap();
+                }
+            });
+            for i in 1..=1024 {
+                word.store(0, SeqCst);
+                start.send(i).unwrap();
+                if i % 2 == 1 {
+                    thread::yield_now();
+                }
+                let queued = run(a.register(host, &mut budget, high, 0, token(i))).unwrap();
+                assert_eq!(count.recv().unwrap(), u32::from(queued));
+                if queued {
+                    assert!(a.selected(host, &mut budget, token(i)).unwrap());
+                    assert!(
+                        run(a.remove(host, &mut budget, high, token(i), Reason::Notify)).unwrap()
+                    );
+                }
+            }
+        });
+    }
+}
+
+/// Queue slot reuse must preserve registration order, notify batch order,
+/// local versus remote routing and independent block and byte positions.
+#[test]
+fn model_fifo_batches() {
+    let host = Runner::default();
+    let mut budget = Budget::new(&Policy::default());
+    let words = [AtomicU64::new(0)];
+    let mut slots: [WaitSlot; 7] = Default::default();
+    let queue = WaitQueue::new(&mut slots);
+    let owners = [0; 3].map(|_| Agent::join(&host, &mut budget, &queue).unwrap());
+    let blocks = [0; 2].map(|_| WaitBlock::new(&queue, &words).unwrap());
+    let place = |key: usize, wide: bool| {
+        let start = key % 2 * 4;
+        let len = if wide && start == 0 { 8 } else { 4 };
+        Ok(blocks[key / 2].at(start..start + len).unwrap())
+    };
+    let mut pool = Vec::new();
+    let mut seed = 0x1b56_d23a_u32;
+    let mut roll = |n| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        usize::try_from(seed).unwrap() % n
+    };
+    for step in 1..=8192 {
+        let owner = roll(3);
+        let key = roll(4);
+        let wide = roll(2) != 0;
+        let fresh = || place(key, wide);
+        let agent = &owners[owner];
+        match roll(5) {
+            0 | 1 => {
+                let result = run(agent.register(&host, &mut budget, fresh, 0, token(step)));
+                if pool.len() == 7 {
+                    assert_eq!(result, Err(Fault::Capacity));
+                } else {
+                    assert_eq!(result, Ok(true));
+                    pool.push(Registration {
+                        owner,
+                        key,
+                        token: token(step),
+                        selected: None,
+                    });
+                }
+            }
+            2 => {
+                let limit = u32::try_from(roll(5)).unwrap();
+                let batch = run(agent.notify(&host, &mut budget, fresh, limit)).unwrap();
+                let mut count = 0;
+                let mut local = 0;
+                for entry in &mut pool {
+                    if entry.key == key && entry.selected.is_none() && count < limit {
+                        count += 1;
+                        let delivery = if entry.owner == owner {
+                            local += 1;
+                            Delivery::Local
+                        } else {
+                            Delivery::Remote
+                        };
+                        entry.selected = Some((step, delivery));
+                    }
+                }
+                assert_eq!((batch.count, batch.local), (count, local));
+            }
+            3 if !pool.is_empty() => {
+                let index = roll(pool.len());
+                let entry = &pool[index];
+                let ok = run(owners[entry.owner].remove(
+                    &host,
+                    &mut budget,
+                    || place(entry.key, wide),
+                    entry.token,
+                    Reason::Timeout,
+                ))
+                .unwrap();
+                assert_eq!(ok, entry.selected.is_none());
+                if ok {
+                    pool.remove(index);
+                }
+            }
+            _ => {
+                for delivery in [Delivery::Local, Delivery::Remote] {
+                    let next = run(agent.next(&host, &mut budget, delivery)).unwrap();
+                    let mut first = None;
+                    for (index, entry) in pool.iter().enumerate() {
+                        if let Some((when, kind)) = entry.selected
+                            && kind == delivery
+                            && entry.owner == owner
+                            && first.is_none_or(|(earlier, _)| when < earlier)
+                        {
+                            first = Some((when, index));
+                        }
+                    }
+                    if let Some((_, index)) = first {
+                        let entry = pool.remove(index);
+                        assert_eq!(next, Some(entry.token));
+                        assert!(
+                            run(agent.remove(
+                                &host,
+                                &mut budget,
+                                || place(entry.key, wide),
+                                entry.token,
+                                Reason::Notify
+                            ))
+                            .unwrap()
+                        );
+                    } else {
+                        assert_eq!(next, None);
+                    }
+                }
+            }
+        }
+        for (index, owner) in owners.iter().enumerate() {
+            assert_eq!(
+                owner.occupied(),
+                pool.iter().any(|entry| entry.owner == index)
+            );
+        }
+    }
+}
+
+/// Concurrent notifications may divide the FIFO only into whole
+/// prefixes, including when the two agents view different widths.
+#[test]
+fn concurrent_notifications_claim_whole_prefixes() {
+    let runner = Runner::default();
+    let words = [AtomicU64::new(0)];
+    let mut slots: [WaitSlot; 6] = Default::default();
+    let queue = WaitQueue::new(&mut slots);
+    let block = WaitBlock::new(&queue, &words).unwrap();
+    let wide = || Ok(block.at(0..8).unwrap());
+    let narrow = || Ok(block.at(0..4).unwrap());
+    let mut budget = Budget::new(&Policy::default());
+    let a = Agent::join(&runner, &mut budget, &queue).unwrap();
+    let b = Agent::join(&runner, &mut budget, &queue).unwrap();
+    thread::scope(|scope| {
+        let host = &runner;
+        let (start, round) = std::sync::mpsc::sync_channel::<u32>(0);
+        let (finish, count) = std::sync::mpsc::sync_channel(0);
+        scope.spawn(move || {
+            let mut budget = Budget::new(&Policy::default());
+            for i in round {
+                if i % 2 == 0 {
+                    thread::yield_now();
+                }
+                let batch = run(b.notify(host, &mut budget, narrow, 3)).unwrap();
+                assert_eq!(batch.local, 0);
+                finish.send(batch.count).unwrap();
+            }
+        });
+        for i in 0..514 {
+            let first = i * 6 + 1;
+            for j in 0..6 {
+                let place = if j % 2 == 0 { wide() } else { narrow() }.unwrap();
+                assert!(
+                    run(a.register(host, &mut budget, || Ok(place), 0, token(first + j))).unwrap()
+                );
+            }
+            let mut notify_here = || {
+                let batch = run(a.notify(host, &mut budget, wide, 3)).unwrap();
+                assert_eq!((batch.local, batch.count), (3, 3));
+            };
+            // Round zero orders local first and round one orders remote
+            // first. Neither order is required in the 512 racing rounds.
+            if i == 0 {
+                notify_here();
+            }
+            start.send(i).unwrap();
+            if i > 1 {
+                if i % 2 == 1 {
+                    thread::yield_now();
+                }
+                notify_here();
+            }
+            assert_eq!(count.recv().unwrap(), 3);
+            if i == 1 {
+                notify_here();
+            }
+            let mut take = |delivery| {
+                let mut selected = [0; 3];
+                for item in &mut selected {
+                    let current = run(a.next(host, &mut budget, delivery)).unwrap().unwrap();
+                    *item = current.get() - first;
+                    assert!(
+                        run(a.remove(host, &mut budget, narrow, current, Reason::Notify)).unwrap()
+                    );
+                }
+                assert!(run(a.next(host, &mut budget, delivery)).unwrap().is_none());
+                selected
+            };
+            let local = take(Delivery::Local);
+            let remote = take(Delivery::Remote);
+            let local_first = match i {
+                0 => true,
+                1 => false,
+                _ => local[0] == 0,
+            };
+            let ordered = if local_first {
+                [local, remote]
+            } else {
+                [remote, local]
+            };
+            assert_eq!(ordered, [[0, 1, 2], [3, 4, 5]]);
+            assert!(!a.occupied());
+        }
+    });
+}

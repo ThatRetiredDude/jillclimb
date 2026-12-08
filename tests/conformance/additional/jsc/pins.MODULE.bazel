@@ -1,0 +1,82 @@
+# Script-only WebKit JSC stress profile. From the non-recursive stress tree
+# 28f883348005676b18551214136510fa1ec5a992 take .js filenames containing
+# backref or destructur (case insensitive). Of 62, exclude eight whole files.
+#
+# JSC-specific hooks:
+#   $vm.createBuiltin: destructuring-assignment-require-object-coercible-symbol-private.js
+#   makeMasquerader: destructuring-assignment-require-object-coercible.js
+#   createGlobalObject: for-of-fast-{array,string}-close-fresh-realm-destructuring.js
+#   noInline: destructuring-rest-element.js, for-of-fast-string-destructuring.js,
+#             rest-parameter-is-destructuring.js
+# JIT requirement:
+#   regexp-lookbehind-jit-backreferences-unicode.js
+#
+# The two runDefault("--useRegExpJIT=false") files need no JIT. Files with
+# "jit" in the *name* and no JIT requirement still exercise language behavior.
+# Do not redistribute test bodies. The terms in Source/JavaScriptCore do
+# not establish the scope of any license covering the sibling JSTests tree.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "additional_jsc",
+    files = {
+        "JSTests/README.md": "d420185ca64808262910d09dffb3449b63b67e4dc9baf62f884c1e6a84320601",
+        "JSTests/stress/catch-destructuring-shadow-lexical-const-variable-global.js": "05b17b9d535dbeb772a01414f8fa82150356ec52a667d726bb258055d9830954",
+        "JSTests/stress/catch-destructuring-shadow-lexical-variable-class.js": "5909400b8a4124dd0f6279ab55b02356c3a99df1380fe014137cb797d36a35ab",
+        "JSTests/stress/catch-destructuring-shadow-lexical-variable-function.js": "621c76e0e58da2dce53ed64106e918086632a009b6f1392c5c088d9a9f018e3c",
+        "JSTests/stress/catch-destructuring-shadow-lexical-variable-global.js": "3bb7b4baab04c6b9b9c440cd81a3b4c31965bf7184598d916b43810703179d49",
+        "JSTests/stress/catch-destructuring-shadow-var-global.js": "3c1456bbec21d85b12424b3d42f3f8334c1cf5a6eebb96847ea8dda7632b7072",
+        "JSTests/stress/catch-parameter-destructuring.js": "58bae86bdf9622ea799bfb070fbf19f162bfd0f95a912249f4703a6e31ad503a",
+        "JSTests/stress/destructuring-array-class-static.js": "fd99ae9ec1e76cde08dbdde62de915f7739cad89b57844f3b9ebbe299600837c",
+        "JSTests/stress/destructuring-assignment-accepts-iterables.js": "0b8fcd865d6a3d2f535a2865a984fe3d62677fb25458afac49b68025a5f6170d",
+        "JSTests/stress/destructuring-assignment-require-object-coercible-params.js": "de9cd7896f351906b66f1404315e2261a0b3572b4ff2d99aaa052db5c5ea6c18",
+        "JSTests/stress/destructuring-assignment-syntax.js": "9e127a22f5205e77a527f1ccbab7fed2209edff535ec0aa3a9880ae7825e3b58",
+        "JSTests/stress/destructuring-class-in-constructor-exception.js": "20d51fdbae43938f40cc261e78088e1d36848ecc2429da2db65fa5cd3464325e",
+        "JSTests/stress/destructuring-evaluation-order-array-bracket-accessor-iterator-done.js": "695c10eefcadc4020205b0741ad4cbf45149ca40d7473fddde6cf1238f5318dc",
+        "JSTests/stress/destructuring-evaluation-order-array-bracket-accessor.js": "fe4a2938ac0ceee06bee8d3fda4c0147ed911f1a8ac72bf93695ca6e075e0367",
+        "JSTests/stress/destructuring-evaluation-order-array-dot-accessor-iterator-done.js": "3d23347312177fdfd2c2d2145ec2b8896715fcafba4f8dd98e0d2f5cbafc3e70",
+        "JSTests/stress/destructuring-evaluation-order-array-dot-accessor.js": "39b45bca2c66977d05579aa729c4d1b23f0258e3e492c6d777daafa9f37e7514",
+        "JSTests/stress/destructuring-evaluation-order-array-rest-element-iterator-done.js": "fa5a85238fd7ebd432788dccede653fce4c58741aa56bf0663e94fdfd38783ba",
+        "JSTests/stress/destructuring-evaluation-order-array-rest-element.js": "e74b6ccd6054fda899153ec5d46d5b3c4174b4fd739130f28c5feb2cbfd90441",
+        "JSTests/stress/destructuring-evaluation-order-object-bracket-accessor.js": "cc802fa25256f03b93d0de91ac8e291b9b7b9004f67a3b8fcea160619db3118d",
+        "JSTests/stress/destructuring-evaluation-order-object-dot-accessor.js": "91aeb05ef780a38abaad4f730faf600dfe7e95e584a37375b5ce1fb22be78f7e",
+        "JSTests/stress/destructuring-evaluation-order-object-rest-element.js": "c2f190afaa65cb9c8a8f08d77433804c7dc693d581ed522cd1d1b02ba8ff229c",
+        "JSTests/stress/destructuring-for-in-of.js": "dbccbf58a383bffb028e8d16129cb08ef4fb49f81715a467c3c0a752ddb2734b",
+        "JSTests/stress/destructuring-func-call-resolve.js": "3ba869f19179bfd3879aa1cb8a27deca106968aa5fe1217a879a5d34b4342fcf",
+        "JSTests/stress/destructuring-iterator-close-not-called-if-iterator-step-throws.js": "5a010573eb62a9ddee771d56c6a5a5778c99434663daa7319d5067b8749a4a3e",
+        "JSTests/stress/destructuring-map-or-set-without-storage.js": "5f5ef96f01e1e5a9aee963e5e88b0b977eb528b35e26805e8a7afdece150466e",
+        "JSTests/stress/destructuring-object-class-static.js": "3680a87dfe765d6497ea6577812ff9d430010ed8d3d368dbe3d3bc5fa499f9e7",
+        "JSTests/stress/destructuring-pattern-deep-recursion.js": "bcfcec988b51719d1cb0e01681181798840f4aa2e2a92a1dc871773fb7781d64",
+        "JSTests/stress/for-of-fast-array-close-destructuring.js": "17ce459771a00c73251a6213dc769a731aaf79e476cfb9120c0488c1564bdc9b",
+        "JSTests/stress/for-statement-head-destructuring-declaration-requires-initializer.js": "75a095eef70553c0ed92692202764a078345bea57d81213dd3d3e6076545abdd",
+        "JSTests/stress/obj-rest-destructuring-order.js": "f4ee65655519d07c67e661e5ea5e7ef0421c01e1df27dcd396047d323cd089fe",
+        "JSTests/stress/regexp-backref-inbounds.js": "5474f60c497a4ea65c7c43e4436bf584f41eaa645ac7276cf2775575001ff668",
+        "JSTests/stress/regexp-backreference-16bit-ignorecase-errorCodePoint.js": "4480a093bbbdf234370162f12f281aba7b8afbdbaa97222a6e52246d75659cc5",
+        "JSTests/stress/regexp-backreference-backtrack-interpreter.js": "f39822df877049309b6409cf9f6c930c15b8ac92cb4d71005ae5892ce3a1b4ef",
+        "JSTests/stress/regexp-backreference-dangling-surrogate.js": "2cb109ac84948f89924f41a2db24e335e6e73d23d835edb7c70990407e1e8a81",
+        "JSTests/stress/regexp-backreference-errorCodePoint-reorder.js": "45383a6021451fed9a63207c74e101d79070b2b2fb956f9f31af5f5489f71595",
+        "JSTests/stress/regexp-backreference-greedy-non-bmp-capture-restore-pos.js": "5db76556a89a4f822ab255d2bca4bf6cd90b3cddc46c6c8c07bd8d8f2b9775af",
+        "JSTests/stress/regexp-backreference-ignorecase-non-ascii-folding.js": "6128487c18ad68cca2121d44c1915f979b990f4aed2c2c0d6a85fdeed079a0c2",
+        "JSTests/stress/regexp-backreference-lone-trail-then-lone-lead.js": "3af6fac521798ce1b7cbc1a25a4b7dd3c847a133a950d86cbdc45a0d9f319d06",
+        "JSTests/stress/regexp-backreference-matchonly.js": "d2da3f29e768f55c6a1771114de594d2a37b7b97fa0570f1e719510d7c435726",
+        "JSTests/stress/regexp-backreference-surrogate-pos-corruption.js": "00d887948aa685e8d65ec4d741f979c08fdeb1e9bb939b5dca67d26bdef54172",
+        "JSTests/stress/regexp-backreference-unicode-offset.js": "c1ab011d7bab093f0327ac9ed360c01233591e2656c4b92bc143023be1005cf7",
+        "JSTests/stress/regexp-backreference-with-surrogate.js": "fdec79ec06a72c666baddf715d468ccf7094ab3c3dcf27c8af3df3f537c6f9af",
+        "JSTests/stress/regexp-lookbehind-greedy-backreference.js": "dab37d03ac0396075e81449e4a9b1abcc27c8058e5c4a3502eeb9d86c0991393",
+        "JSTests/stress/regexp-lookbehind-jit-backreferences.js": "42251a9784ad923dcaa4e24587d07ecc24d5b1c5b731f92f997d68ca1926494c",
+        "JSTests/stress/regexp-lookbehind-named-backreference-to-last-opened-group.js": "5b78c6b5c791e3cf8208d9282fbc4b436d060c6cad27e284d23c779188c4cb20",
+        "JSTests/stress/regexp-modifiers-16bit-backreference.js": "48b296f6f0c283785f29de57644f8f06985f8ffb632413800624ebd3a5a20fc9",
+        "JSTests/stress/regexp-non-greedy-backref-index-restore.js": "7444d0fecaa6ffa53d4655b62c291194de18492c301228bbd24d668a7ab56e15",
+        "JSTests/stress/regexp-noncapturing-group-backreference-count.js": "3850d6515792a111f939d36a16cdb90e1aaffb8e2160e515fbf8dcf942bbd20f",
+        "JSTests/stress/regexp-nongreedy-backref-insufficient-input.js": "78dba1f39249107e1ae85731acfaf5efe15135bf6cdba65723a76e799aa78268",
+        "JSTests/stress/regexp-nongreedy-backref-max-count.js": "fd6c01652d4b376999004a3507dc62eb4e877f48bfd01acfd086afea1ddb264a",
+        "JSTests/stress/regexp-nongreedy-backref-zero-width.js": "22f89ab1eb7a3448ad06dbbfc25d374dda0d6c69edc6416fa436e0357a6ac134",
+        "JSTests/stress/regexp-parencontext-multi-alt-backreference.js": "ce98f118e1c2c446a0fc795e398d7e3f5d32eb4d7422abb601c7fa74c7642056",
+        "JSTests/stress/replace-indexed-backreferences.js": "2ab655b2ae598452e41c906aa59dbb11d41eb41759ac9d217ba588cbcac50185",
+        "JSTests/stress/yarr-interpreter-lookbehind-backreferences.js": "6960ac21c8e6360a9c15d539e5a167e63d4cabf0dfdde1fa99f424f9537149f9",
+        "JSTests/stress/yarr-jit-backreference-partially-captured-subpattern.js": "68e982649101af49c96120f7460d124135141773c823b6c34edc619b0b94ec49",
+        "Source/JavaScriptCore/COPYING.LIB": "5094ecb9c9dcd0eadc34f3c11511d9b5535063032bc150164ecd1a5d5a445547",
+    },
+    project = "WebKit/WebKit",
+    revision = "f208a36082e5a3c17036d0d820007435d6beebb5",
+)

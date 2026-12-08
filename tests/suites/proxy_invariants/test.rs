@@ -1,0 +1,139 @@
+//! Observable Proxy descriptor checks through the public embedding API.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use jillclimb_host::{Local, run};
+use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
+
+fn check(source: &str) {
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// Get and define distinguish five target conflicts. Each creates a
+/// fresh intrinsic error without disclosing the key or coercing a value.
+#[test]
+fn descriptor_conflicts() {
+    check(
+        r"
+        const Type = TypeError, key = Symbol('private-key');
+        TypeError = null;
+        const poison = new Proxy({}, {get() {throw 1;}});
+        Object.defineProperty(Type.prototype, 'message', {get() {throw 2;}});
+        let previous;
+        function verify(target, update, get, define) {
+            const proxy = new Proxy(target, {
+                getOwnPropertyDescriptor() { return update; },
+                defineProperty() { return true; }
+            });
+            for (const op of ['getOwnPropertyDescriptor', 'defineProperty']) {
+                try {
+                    Reflect[op](proxy, key, update);
+                    return false;
+                } catch (e) {
+                    if (e === previous || Object.getPrototypeOf(e) !== Type.prototype)
+                        return false;
+                    previous = e;
+                    const d = Object.getOwnPropertyDescriptor(e, 'message');
+                    const reason = op === 'defineProperty' ? define : get;
+                    if (d.enumerable || !d.writable || !d.configurable ||
+                        !d.value.includes(op) || !d.value.includes(reason) ||
+                        d.value.includes('private-key')) return false;
+                }
+            }
+            return true;
+        }
+        const fixed = {value: poison, configurable: false};
+        const open = Object.defineProperty({}, key, {configurable: true});
+        const writable = Object.defineProperty({}, key, {writable: true});
+        const locked = Object.defineProperty({}, key, {value: -0});
+        verify(Object.preventExtensions({}), fixed, 'non-extensible', 'non-extensible') &&
+            verify({}, fixed, 'does not exist', 'does not already exist') &&
+            verify(open, fixed, 'configurable', 'already exists') &&
+            verify(writable, {writable: false}, 'non-writable', 'non-writable') &&
+            verify(locked, {value: +0}, 'invalid property', 'incompatible')
+        ",
+    );
+}
+
+/// Invalid trap results skip target reads. A descriptor getter cannot
+/// change the facts captured before conversion, even on a nested Proxy.
+#[test]
+fn descriptor_effects() {
+    check(
+        r"
+        const key = 'x', raw = {}, marker = {};
+        let log = '', result = 3;
+        const target = new Proxy(raw, {
+            getOwnPropertyDescriptor(t, k) { log += 'o'; return Reflect.getOwnPropertyDescriptor(t, k); },
+            isExtensible(t) { log += 'e'; return Reflect.isExtensible(t); }
+        });
+        const proxy = new Proxy(target, {
+            getOwnPropertyDescriptor() { log += 'g'; return result; },
+            defineProperty() { log += 'd'; return false; }
+        });
+        function rejected(reason, trace) {
+            log = '';
+            try { Reflect.getOwnPropertyDescriptor(proxy, key); }
+            catch (e) { return log === trace && e instanceof TypeError && e.message.includes(reason); }
+            return false;
+        }
+        if (Reflect.defineProperty(proxy, key, {}) || log !== 'd' ||
+            !rejected('object or undefined', 'g')) throw 1;
+        result = { get configurable() {
+            log += 'c';
+            Object.defineProperty(raw, key, {value: 1});
+            return false;
+        }, value: 1 };
+        if (!rejected('does not exist', 'goec')) throw 2;
+        result = undefined;
+        if (!rejected('non-configurable', 'go')) throw 3;
+        result = {get enumerable() { log += 'a'; throw marker; }};
+        log = '';
+        let caught;
+        try { Reflect.getOwnPropertyDescriptor(proxy, key); } catch (e) { caught = e; }
+        caught === marker && log === 'goea'
+        ",
+    );
+}
+
+/// Apply real trap effects before checking target restrictions. A
+/// successful freeze, matching NaNs and missing optional fields are legal.
+#[test]
+fn genuine_restrictions() {
+    check(
+        r"
+        const key = 'x', raw = {x: 1};
+        const proxy = new Proxy(raw, {
+            defineProperty(t, k, d) {
+                Reflect.defineProperty(t, k, d);
+                return true;
+            },
+            getOwnPropertyDescriptor(t, k) {
+                return Reflect.getOwnPropertyDescriptor(t, k);
+            }
+        });
+        if (!Reflect.defineProperty(proxy, key, {configurable: false, value: NaN}) ||
+            !Reflect.defineProperty(proxy, key, {writable: false}) ||
+            !Reflect.defineProperty(proxy, key, {value: NaN}) ||
+            !Reflect.defineProperty(proxy, key, {})) throw 1;
+        const d = Reflect.getOwnPropertyDescriptor(proxy, key);
+        const closed = Object.preventExtensions({x: 1});
+        const hiding = new Proxy(closed, {getOwnPropertyDescriptor() {}});
+        if (Reflect.getOwnPropertyDescriptor(hiding, 'missing') !== undefined) throw 2;
+        let rejected = false;
+        try { Reflect.getOwnPropertyDescriptor(hiding, key); }
+        catch (e) { rejected = e instanceof TypeError && e.message.includes('non-extensible'); }
+        rejected && Number.isNaN(d.value) && !d.configurable && !d.writable && d.enumerable
+        ",
+    );
+}
