@@ -116,10 +116,16 @@ impl<H: Host> Stack<H> {
         pc: usize,
         ins: Instruction,
     ) -> Result<(), Error> {
+        let control = view.control(pc)?;
         let (block, handler) = if let Immediate::Block(b) = ins.arg {
-            (b, None)
+            let handler = if ins.op == 6 {
+                control.otherwise.map(Handler::Legacy)
+            } else {
+                None
+            };
+            (b, handler)
         } else if let Immediate::Try(b, start, count) = ins.arg {
-            (b, Some((start, count)))
+            (b, Some(Handler::Table(start, count)))
         } else {
             return Err(Error::InvalidState);
         };
@@ -131,7 +137,6 @@ impl<H: Host> Stack<H> {
                 (p.len(), r.len())
             }
         };
-        let control = view.control(pc)?;
         if ins.op == 4 && self.values.pop()?.i32()? == 0 {
             let next = if let Some(alt) = control.otherwise {
                 add(alt, 1)?
@@ -196,10 +201,16 @@ pub struct Frame {
 }
 #[derive(Clone, Copy)]
 pub struct Label {
-    pub handler: Option<(usize, u32)>,
-    base: usize,
+    pub handler: Option<Handler>,
+    pub base: usize,
     arity: usize,
     branch: Destination,
+}
+#[derive(Clone, Copy)]
+pub enum Handler {
+    Table(usize, u32),
+    Legacy(usize),
+    Caught(usize),
 }
 #[derive(Clone, Copy)]
 enum Destination {

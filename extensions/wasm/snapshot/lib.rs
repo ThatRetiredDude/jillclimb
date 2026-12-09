@@ -12,7 +12,7 @@ use willclimb_interpreter::{
     SnapshotReader, SnapshotWriter, Store, Value, module,
 };
 
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// Fallible, in-memory storage for immutable modules. References must
 /// remain stable until the store is dropped. No I/O.

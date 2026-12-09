@@ -12,7 +12,7 @@ use willclimb_storage::Storage;
 pub use willclimb_module::Layout as CacheLayout;
 
 /// Bump when the cache format, accepted feature set or execution semantics change.
-pub const MODULE_VERSION: u32 = 1;
+pub const MODULE_VERSION: u32 = 2;
 
 /// The host encodes and decodes these fields. Bound transport and codec
 /// storage separately. No import bindings or execution credit travel

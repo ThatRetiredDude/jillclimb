@@ -109,7 +109,7 @@ impl<'a> Reader<'a> {
     }
     pub fn bounds(&mut self) -> Result<Bounds, Error> {
         let flags = self.byte()?;
-        if flags & !5 != 0 {
+        if flags & !7 != 0 || flags & 3 == 2 {
             return Err(Error::Malformed);
         }
         let min = self.u64()?;
@@ -119,6 +119,7 @@ impl<'a> Reader<'a> {
             None
         };
         Ok(Bounds {
+            shared: flags & 2 != 0,
             wide: flags & 4 != 0,
             min,
             max,
@@ -222,25 +223,29 @@ impl<'a> Reader<'a> {
     }
     pub fn instruction(&mut self) -> Result<Instruction, Error> {
         let b = self.byte()?;
-        let op = if matches!(b, 0xfb..=0xfd) {
+        let op = if matches!(b, 0xfb..=0xfe) {
             let ext = self.u32()?;
             let max = match b {
                 0xfb => 0x1e,
                 0xfc => 0x11,
+                0xfe => 0x4e,
                 _ => 0x113,
             };
             if ext > max {
                 return Err(Error::Malformed);
             }
-            (u32::from(b) << 8)
+            // Relaxed SIMD occupies 0xfe00..=0xfe13 in this flattened space.
+            let prefix = if b == 0xfe { 0xff } else { b };
+            (u32::from(prefix) << 8)
                 .checked_add(ext)
                 .ok_or(Error::Malformed)?
         } else {
             u32::from(b)
         };
         let arg = match op {
-            0x02..=0x04 => Immediate::Block(self.block()?),
-            0x08
+            0x02..=0x04 | 0x06 => Immediate::Block(self.block()?),
+            0x07..=0x09
+            | 0x18
             | 0x0c
             | 0x0d
             | 0x10
@@ -297,8 +302,11 @@ impl<'a> Reader<'a> {
                 }
                 Immediate::Try(bt, start, count)
             }
-            0x28..=0x3e | 0xfd00..=0xfd0b | 0xfd5c | 0xfd5d => self.memarg(false)?,
+            0x28..=0x3e | 0xfd00..=0xfd0b | 0xfd5c | 0xfd5d | 0xff00..=0xff02 | 0xff10..=0xff4e => {
+                self.memarg(false)?
+            }
             0xfd54..=0xfd5b => self.memarg(true)?,
+            0xff03 if self.byte()? == 0 => Immediate::None,
             0x41 => {
                 Immediate::I32(i32::try_from(self.leb(5, true)?).map_err(|_| Error::Malformed)?)
             }
@@ -349,6 +357,7 @@ impl<'a> Reader<'a> {
             | 0x0a
             | 0x0b
             | 0x0f
+            | 0x19
             | 0x1a
             | 0x1b
             | 0x45..=0xc4

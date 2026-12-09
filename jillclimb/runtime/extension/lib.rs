@@ -341,6 +341,24 @@ impl<H: ExtensionHost> HostCall<'_, H> {
         self.buffers.protect(id, active)
     }
 
+    /// Transfer bytes for a trusted extension that owns a fixed buffer.
+    /// Only realm-local storage may participate, including aliased prefixes.
+    pub fn sync_buffer(
+        &mut self,
+        index: usize,
+        shared: bool,
+        external: &mut [u8],
+        modified: Option<core::ops::Range<usize>>,
+    ) -> Result<(), Fault<H::Error>> {
+        let Some(&Value::Object(object)) = self.args.get(index) else {
+            return Err(Fault::InvalidState);
+        };
+        let ObjectKind::ArrayBuffer(id) = self.heap.kind(object)? else {
+            return Err(Fault::InvalidState);
+        };
+        self.buffers.sync(id, shared, external, modified)
+    }
+
     /// Writes require an explicitly supplied, mutable, local `ArrayBuffer`.
     pub fn bytes_mut(&mut self, index: usize) -> Result<Option<&mut [u8]>, Fault<H::Error>> {
         let Some(&Value::Object(object)) = self.args.get(index) else {

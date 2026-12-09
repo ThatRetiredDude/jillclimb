@@ -69,6 +69,66 @@ pub struct MemArg {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AtomicKind {
+    Notify,
+    Wait,
+    Load,
+    Store,
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Exchange,
+    CompareExchange,
+}
+
+/// Integer atomics repeat the same seven operand widths for each operation.
+pub struct Atomic {
+    pub kind: AtomicKind,
+    pub ty: ValType,
+    pub align: u32,
+}
+
+impl Atomic {
+    pub fn decode(op: u32) -> Option<Self> {
+        let (kind, shape) = match op {
+            0xff00 => (AtomicKind::Notify, 0),
+            0xff01 => (AtomicKind::Wait, 0),
+            0xff02 => (AtomicKind::Wait, 1),
+            0xff10..=0xff4e => {
+                let n = op.checked_sub(0xff10)?;
+                let kind = match n.checked_div(7)? {
+                    0 => AtomicKind::Load,
+                    1 => AtomicKind::Store,
+                    2 => AtomicKind::Add,
+                    3 => AtomicKind::Sub,
+                    4 => AtomicKind::And,
+                    5 => AtomicKind::Or,
+                    6 => AtomicKind::Xor,
+                    7 => AtomicKind::Exchange,
+                    _ => AtomicKind::CompareExchange,
+                };
+                (kind, n.checked_rem(7)?)
+            }
+            _ => return None,
+        };
+        let ty = if matches!(shape, 0 | 2 | 3) {
+            ValType::I32
+        } else {
+            ValType::I64
+        };
+        let align = match shape {
+            2 | 4 => 0,
+            3 | 5 => 1,
+            1 => 3,
+            _ => 2,
+        };
+        Some(Self { kind, ty, align })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Catch {
     pub tag: Option<u32>,
     pub target: u32,
@@ -168,6 +228,7 @@ pub struct Type {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Bounds {
+    pub shared: bool,
     pub wide: bool,
     pub min: u64,
     pub max: Option<u64>,

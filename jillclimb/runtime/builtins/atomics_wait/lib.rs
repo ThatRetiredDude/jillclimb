@@ -396,8 +396,19 @@ impl Notify {
             }
             Service::Isolated => {
                 let end = cx.heap.slot_count()?;
-                let Some(next) = address.buffer.index().checked_add(1) else {
-                    return Err(Fault::Overflow);
+                let ObjectKind::ArrayBuffer(id) = cx.heap.kind(address.buffer)? else {
+                    return Err(Fault::InvalidState);
+                };
+                // Growth can publish a new alias after the original buffer
+                // has already registered waiters.
+                let next = if cx.buffers.owner(id)? == id {
+                    address
+                        .buffer
+                        .index()
+                        .checked_add(1)
+                        .ok_or(Fault::Overflow)?
+                } else {
+                    0
                 };
                 if next > end {
                     return Err(Fault::InvalidState);

@@ -248,14 +248,17 @@ where
     fn top(&self) -> Result<Label<'a>, Error> {
         self.labels.slice().last().copied().ok_or(Error::Invalid)
     }
-    fn label(&self, index: u32) -> Result<Types<'a>, Error> {
+    fn enclosing(&self, index: u32) -> Result<Label<'a>, Error> {
         let labels = self.labels.slice();
         let i = labels
             .len()
             .checked_sub(size(index)?)
             .and_then(|i| i.checked_sub(1))
             .ok_or(Error::Invalid)?;
-        let label = labels.get(i).ok_or(Error::Invalid)?;
+        labels.get(i).copied().ok_or(Error::Invalid)
+    }
+    fn label(&self, index: u32) -> Result<Types<'a>, Error> {
+        let label = self.enclosing(index)?;
         Ok(if label.op == 3 {
             Types::Many(label.inputs)
         } else {
@@ -327,22 +330,22 @@ where
         self.labels.push(self.meter, label)?;
         self.push_all(inputs)
     }
-    fn finish(&mut self, otherwise: bool) -> Result<(), Error> {
+    fn finish(&mut self, arm: Option<(u32, &'a [ValType])>) -> Result<(), Error> {
         let l = self.top()?;
         self.need_all(l.outputs.slice())?;
         check(self.stack.slice().len() == l.height)?;
         self.initialized.truncate(l.initialized);
         self.labels.pop().ok_or(Error::Invalid)?;
-        if otherwise {
+        if let Some((op, inputs)) = arm {
             self.labels.push(
                 self.meter,
                 Label {
-                    op: 5,
+                    op,
                     dead: false,
                     ..l
                 },
             )?;
-            return self.push_all(l.inputs);
+            return self.push_all(inputs);
         }
         if l.op == 4 {
             // An omitted else arm passes through the block inputs.
@@ -503,14 +506,28 @@ where
         self.push(next)
     }
 
-    fn instruction(&mut self, i: Instruction) -> Result<(), Error> {
+    fn control(&mut self, i: Instruction) -> Result<(), Error> {
         let op = i.op;
         let view = self.view;
         match (op, i.arg) {
             (0, _) => self.diverge(),
             (1, _) => Ok(()),
-            (2..=4, Immediate::Block(bt)) => self.block(op, bt),
-            (5 | 0x0b, _) => self.finish(op == 5),
+            (2..=4 | 6, Immediate::Block(bt)) => self.block(op, bt),
+            (5, _) => self.finish(Some((op, self.top()?.inputs))),
+            (7, Immediate::U32(tag)) => {
+                self.finish(Some((op, view.signature(get(view.tags, tag)?)?.0)))
+            }
+            (9, Immediate::U32(depth)) => {
+                check(matches!(self.enclosing(depth)?.op, 7 | 0x19))?;
+                self.diverge()
+            }
+            (0x0b, _) => self.finish(None),
+            (0x18, Immediate::U32(depth)) => {
+                self.finish(None)?;
+                self.enclosing(depth)?;
+                Ok(())
+            }
+            (0x19, _) => self.finish(Some((op, &[]))),
             (8, Immediate::U32(tag)) => {
                 self.need_all(view.signature(get(view.tags, tag)?)?.0)?;
                 self.diverge()
@@ -534,6 +551,15 @@ where
                 self.need_all(self.results)?;
                 self.diverge()
             }
+            _ => Err(Error::Invalid),
+        }
+    }
+
+    fn instruction(&mut self, i: Instruction) -> Result<(), Error> {
+        let op = i.op;
+        let view = self.view;
+        match (op, i.arg) {
+            (0..=0x0f | 0x18 | 0x19, _) => self.control(i),
             (0x10..=0x15, arg) => self.call(op, arg),
             (0x1a, _) => {
                 self.pop()?;
@@ -583,6 +609,7 @@ where
                     _ => self.need_all(&[addr, e, addr]),
                 }
             }
+            (0xff03, _) => Ok(()),
             (_, Immediate::Mem(arg)) => self.memory(op, arg),
             (0x3f | 0x40 | 0xfc0b, Immediate::U32(i)) => {
                 let addr = get(view.memories, i)?.address();
@@ -793,6 +820,24 @@ where
         let m = get(self.view.memories, arg.memory)?;
         let addr = m.address();
         check(m.wide || u32::try_from(arg.offset).is_ok())?;
+        if let Some(atomic) = willclimb_types::Atomic::decode(op) {
+            use willclimb_types::AtomicKind;
+            check(arg.align == atomic.align)?;
+            let ty = atomic.ty;
+            return match atomic.kind {
+                AtomicKind::Wait => self.apply(&[addr, ty, ValType::I64], ValType::I32),
+                AtomicKind::Load => self.apply(&[addr], ty),
+                AtomicKind::Store => self.need_all(&[addr, ty]),
+                AtomicKind::CompareExchange => self.apply(&[addr, ty, ty], ty),
+                AtomicKind::Notify
+                | AtomicKind::Add
+                | AtomicKind::Sub
+                | AtomicKind::And
+                | AtomicKind::Or
+                | AtomicKind::Xor
+                | AtomicKind::Exchange => self.apply(&[addr, ty], ty),
+            };
+        }
         let natural = match op {
             0x2c | 0x2d | 0x30 | 0x31 | 0x3a | 0x3c | 0xfd07 | 0xfd54 | 0xfd58 => 0,
             0x2e | 0x2f | 0x32 | 0x33 | 0x3b | 0x3d | 0xfd08 | 0xfd55 | 0xfd59 => 1,

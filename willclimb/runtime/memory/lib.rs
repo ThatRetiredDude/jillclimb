@@ -4,10 +4,29 @@
 
 use core::ops::Range;
 
-use willclimb_types::{MemArg, Packed, ValType};
+use willclimb_types::{Atomic, AtomicKind, MemArg, Packed, ValType};
 use willclimb_value::{Trap, Value};
 
 pub const PAGE: usize = 65536;
+
+/// Contiguous envelope of writes since the last host synchronization.
+#[derive(Default)]
+pub struct Modified(Range<usize>);
+
+impl Modified {
+    pub fn include(&mut self, range: Range<usize>) {
+        if self.0.is_empty() {
+            self.0 = range;
+        } else if !range.is_empty() {
+            self.0.start = self.0.start.min(range.start);
+            self.0.end = self.0.end.max(range.end);
+        }
+    }
+
+    pub const fn range(&self) -> Range<usize> {
+        self.0.start..self.0.end
+    }
+}
 
 /// Addition here must not wrap, even if the guest uses 32-bit addresses.
 pub fn address(v: Value) -> Result<usize, Trap> {
@@ -55,22 +74,41 @@ fn copy(dst: &mut [u8], src: &[u8], n: usize) -> Result<(), Trap> {
     Ok(())
 }
 
+fn effective_address(base: Value, arg: MemArg) -> Result<usize, Trap> {
+    let offset = usize::try_from(arg.offset).map_err(|_| Trap::MemoryBounds)?;
+    address(base)?.checked_add(offset).ok_or(Trap::MemoryBounds)
+}
+
+pub fn notify_address(base: Value, arg: MemArg, len: usize) -> Result<usize, Trap> {
+    let addr = effective_address(base, arg)?;
+    if !addr.is_multiple_of(4) {
+        return Err(Trap::UnalignedAtomic);
+    }
+    range(addr, 4, len, Trap::MemoryBounds)?;
+    Ok(addr)
+}
+
 pub fn access(
     bytes: &mut [u8],
+    modified: &mut Modified,
     op: u32,
     arg: MemArg,
     mut pop: impl FnMut() -> Result<Value, Trap>,
 ) -> Result<Option<Value>, Trap> {
-    let rhs = if matches!(op,0x36..=0x3e|0xfd0b|0xfd54..=0xfd5b) {
+    let rhs = if matches!(op,0x36..=0x3e|0xfd0b|0xfd54..=0xfd5b|0xff01..=0xff02|0xff17..=0xff4e) {
         pop()?
     } else {
         Value::I32(0)
     };
-    let base = address(pop()?)?;
-    let offset = usize::try_from(arg.offset).map_err(|_| Trap::MemoryBounds)?;
-    let addr = base.checked_add(offset).ok_or(Trap::MemoryBounds)?;
+    let expected = if matches!(op, 0xff01 | 0xff02 | 0xff48..=0xff4e) {
+        pop()?
+    } else {
+        Value::I32(0)
+    };
+    let addr = effective_address(pop()?, arg)?;
     let m = bytes.get_mut(addr..).ok_or(Trap::MemoryBounds)?;
     let v = match op {
+        0xff00..=0xff4e => return atomic(op, addr, m, modified, expected, rhs),
         0x28 => Value::I32(i32::from_le_bytes(read(m)?)),
         0x29 => Value::I64(i64::from_le_bytes(read(m)?)),
         0x2a => Value::F32(u32::from_le_bytes(read(m)?)),
@@ -101,6 +139,7 @@ pub fn access(
                 Value::V128(v) => copy(m, &v, n)?,
                 Value::Ref(_) => return Err(Trap::InvalidState),
             }
+            modified.include(addr..addr.saturating_add(n));
             return Ok(None);
         }
         0xfd00 => Value::V128(read(m)?),
@@ -144,6 +183,7 @@ pub fn access(
                 .ok_or(Trap::InvalidState)?;
             if op >= 0xfd58 {
                 copy(m, lane, n)?;
+                modified.include(addr..addr.saturating_add(n));
                 return Ok(None);
             }
             copy(lane, m, n)?;
@@ -157,6 +197,58 @@ pub fn access(
         _ => return Err(Trap::InvalidState),
     };
     Ok(Some(v))
+}
+
+// The store is exclusively borrowed for the entire operation. There are no
+// other agents sharing storage. The embedder handles local notifications
+// and this agent has no permission to block.
+fn atomic(
+    op: u32,
+    addr: usize,
+    bytes: &mut [u8],
+    modified: &mut Modified,
+    expected: Value,
+    rhs: Value,
+) -> Result<Option<Value>, Trap> {
+    let spec = Atomic::decode(op).ok_or(Trap::InvalidState)?;
+    let n = 1usize.checked_shl(spec.align).ok_or(Trap::InvalidState)?;
+    if !addr.is_multiple_of(n) {
+        return Err(Trap::UnalignedAtomic);
+    }
+    let mut old = [0; 8];
+    copy(&mut old, bytes, n)?;
+    let lhs = u64::from_le_bytes(old);
+    let bits = |value: Value| match value {
+        Value::I32(x) => Ok(u64::from(x.cast_unsigned())),
+        Value::I64(x) => Ok(x.cast_unsigned()),
+        Value::V128(_) | Value::F32(_) | Value::F64(_) | Value::Ref(_) => Err(Trap::InvalidState),
+    };
+    let result = if spec.ty == ValType::I32 {
+        Value::I32(i32::from_le_bytes(read(&old)?))
+    } else {
+        Value::I64(lhs.cast_signed())
+    };
+    let rhs = bits(rhs)?;
+    let value = match spec.kind {
+        AtomicKind::Notify => return Err(Trap::InvalidState),
+        AtomicKind::Wait => return Err(Trap::BlockingWait),
+        AtomicKind::Load => return Ok(Some(result)),
+        AtomicKind::Store | AtomicKind::Exchange => rhs,
+        AtomicKind::Add => lhs.wrapping_add(rhs),
+        AtomicKind::Sub => lhs.wrapping_sub(rhs),
+        AtomicKind::And => lhs & rhs,
+        AtomicKind::Or => lhs | rhs,
+        AtomicKind::Xor => lhs ^ rhs,
+        AtomicKind::CompareExchange => {
+            if old.get(..n) != bits(expected)?.to_le_bytes().get(..n) {
+                return Ok(Some(result));
+            }
+            rhs
+        }
+    };
+    copy(bytes, &value.to_le_bytes(), n)?;
+    modified.include(addr..addr.saturating_add(n));
+    Ok((spec.kind != AtomicKind::Store).then_some(result))
 }
 
 pub const fn width(ty: Packed) -> Result<usize, Trap> {

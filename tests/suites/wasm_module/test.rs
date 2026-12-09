@@ -29,14 +29,25 @@ const EXAMPLE: &str = r#"(module
             array.len
         end))"#;
 
-/// This small seed stays below the oracle's implementation limits. Vary
+/// Small seeds stay below the oracle's implementation limits. Vary
 /// every byte, including sizes, indices, opcodes, immediates and delimiters.
 #[test]
 fn compare_all_single_byte_mutations() {
+    compare_mutations(EXAMPLE);
+    compare_mutations(
+        "(module (memory 1 2 shared)
+            (func (result i64) atomic.fence i32.const 0 i64.const 2 i64.atomic.rmw16.add_u))",
+    );
+    compare_mutations(
+        "(module (tag (param i32)) (func try try i32.const 1 throw 0 delegate 0
+            catch 0 drop catch_all rethrow 0 end))",
+    );
+}
+
+fn compare_mutations(example: &str) {
     let host = Local::default();
-    // wasmparser's WASM3 preset includes the separate threads proposal.
-    let features = WasmFeatures::WASM3.difference(WasmFeatures::THREADS);
-    let mut bytes = wat(EXAMPLE);
+    let features = WasmFeatures::WASM3.union(WasmFeatures::LEGACY_EXCEPTIONS);
+    let mut bytes = wat(example);
     parse(&host, &bytes, Limits::default()).unwrap();
     for i in 0..bytes.len() {
         let saved = bytes[i];

@@ -62,6 +62,13 @@ impl<'a, H: Modules> Bridge<'a, H> {
         }
     }
 
+    /// Metered work and live bytes after entry into a defined Wasm function.
+    pub fn usage(&self) -> Option<(usize, usize)> {
+        self.store
+            .entered_guest()
+            .then_some((self.store.spent(), self.store.live()))
+    }
+
     /// Take this snapshot and the JS realm snapshot between executions.
     pub fn snapshot(&self, writer: &mut impl SnapshotWriter) -> Result<Checkpoint, Error> {
         extension_snapshot::save(
@@ -358,6 +365,18 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 Ok(0.0)
             }
             Step::Call { key, .. } => Ok(f64::from(key)),
+            Step::Notify {
+                memory,
+                address,
+                count,
+            } => {
+                self.slot = Slot::Notify {
+                    memory,
+                    address,
+                    count,
+                };
+                Ok(-7.0)
+            }
         }
     }
 
@@ -365,6 +384,18 @@ impl<'a, H: Modules> Bridge<'a, H> {
         let values = match &self.slot {
             Slot::Single(v) => core::slice::from_ref(v),
             Slot::Stack => self.store.values()?,
+            Slot::Notify {
+                memory,
+                address,
+                count,
+            } => {
+                return match field {
+                    0 => number(*memory),
+                    1 => number(*address),
+                    2 => Ok(f64::from(*count)),
+                    _ => Err(Error::Argument),
+                };
+            }
             Slot::Exception(id) => self.store.exception_payload(*id)?.1,
         };
         let mut v = *values.get(i).ok_or(Error::Argument)?;
@@ -417,23 +448,25 @@ impl<'a, H: Modules> Bridge<'a, H> {
     {
         let m = Extern::Memory(at(call.arguments(), 1)?);
         match op {
-            29 => Ok(f64::from(u8::from(self.store.memory_type(m)?.wide))),
+            29 => {
+                let ty = self.store.memory_type(m)?;
+                Ok(f64::from(
+                    (u8::from(ty.wide) << 2) | (u8::from(ty.shared) << 1),
+                ))
+            }
             30 => number(self.store.memory(m)?.len() >> 16),
             31 => grown(self.store.memory_grow(m, at(call.arguments(), 2)?).await?),
             32 | 33 => {
                 let len = self.store.memory(m)?.len();
+                // Charge the logical transfer. A snapshot can discard the
+                // cached ranges without changing observable fuel usage.
                 self.store.charge(work_units(len)?, 0).await?;
-                if op == 32 {
-                    let source = call
-                        .bytes(2)
-                        .map_err(|_| Error::InvalidState)?
-                        .ok_or(Error::Argument)?;
-                    copy(self.store.memory_mut(m)?, source)
-                } else {
-                    call.protect_buffer(2, true)
-                        .map_err(|_| Error::InvalidState)?;
-                    copy(destination(call, 2)?, self.store.memory(m)?)
-                }
+                let shared = self.store.memory_type(m)?.shared;
+                self.store.sync_memory(m, |bytes, modified| {
+                    call.sync_buffer(2, shared, bytes, (op == 33).then_some(modified))
+                        .map_err(|_| Error::InvalidState)
+                })?;
+                Ok(0.0)
             }
             40 => number(self.store.memory_epoch(m)?),
             _ => Err(Error::Argument),
@@ -442,6 +475,11 @@ impl<'a, H: Modules> Bridge<'a, H> {
 }
 
 enum Slot {
+    Notify {
+        memory: usize,
+        address: usize,
+        count: u32,
+    },
     Stack,
     Single(Value),
     Exception(usize),

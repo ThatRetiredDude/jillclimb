@@ -8,13 +8,13 @@ use core::pin::pin;
 use climb_credit::{Policy, Resource};
 use willclimb_aggregate::{Context, Heap, Object};
 use willclimb_decode::{Reader, decode};
-use willclimb_memory::{PAGE, access, address, range, size, zero};
+use willclimb_memory::{Modified, PAGE, access, address, range, size, zero};
 use willclimb_module::Module;
 use willclimb_numeric::numeric;
 use willclimb_snapshot::{
     Checkpoint, Input, Output, Record, SNAPSHOT_VERSION, SnapshotReader, SnapshotWriter,
 };
-use willclimb_stack::Stack;
+use willclimb_stack::{Handler, Stack};
 use willclimb_task::{Error, Host, List, Task, add, ix, mul, sub};
 use willclimb_types::{
     Bounds, Composite, Global, HeapType, Immediate, Init, Instruction, Item, Mode, Packed, RefType,
@@ -48,13 +48,23 @@ impl Instance {
     }
 }
 
-/// The next action after executing until return or an imported host call.
+/// The next action after executing until return, an import or a notification.
 /// For Call and Return, the operands are available from `Store::values()`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Step {
     Return,
     Instance(Instance),
-    Call { key: u32, function: Extern },
+    Call {
+        key: u32,
+        function: Extern,
+    },
+    /// Wake up to count local asynchronous waiters at this byte address.
+    /// Resume with the number woken as an unsigned i32.
+    Notify {
+        memory: usize,
+        address: usize,
+        count: u32,
+    },
 }
 
 pub struct Store<'a, H: Host> {
@@ -110,6 +120,12 @@ impl<'a, H: Host> Store<'a, H> {
     pub const fn limit_growth(&mut self, pages: usize, elements: usize) {
         self.task.memory_pages = pages;
         self.task.table_elements = elements;
+    }
+
+    /// Only entering defined Wasm functions allocates frame slots. The store
+    /// retains them across invocations and snapshots, even when idle.
+    pub const fn entered_guest(&self) -> bool {
+        self.stack.frames.capacity() != 0
     }
 
     pub const fn spent(&self) -> usize {
@@ -390,6 +406,7 @@ impl<'a, H: Host> Store<'a, H> {
             copy_slice(Some(bytes.write()), Some(saved))?;
             self.bind(owner, item, self.memories.count())?;
             self.memories.put(Memory {
+                modified: Modified::default(),
                 bounds,
                 bytes,
                 epoch,
@@ -607,7 +624,10 @@ impl<'a, H: Host> Store<'a, H> {
     pub fn pending_call(&self) -> Result<Extern, Error> {
         self.check()?;
         let call = self.suspended.read().last().ok_or(Error::Argument)?;
-        Ok(Extern::Func(call.addr))
+        match call.operation {
+            Pending::Call(addr) => Ok(Extern::Func(addr)),
+            Pending::Notify(_) => Err(Error::Argument),
+        }
     }
 
     /// Instantiate a one-global module using a host-supplied initial value.
@@ -740,7 +760,24 @@ impl<'a, H: Host> Store<'a, H> {
     }
     pub fn memory_mut(&mut self, export: Extern) -> Result<&mut [u8], Error> {
         let i = self.memory_address(export)?;
-        Ok(self.memories.edit(i)?.bytes.write())
+        let memory = self.memories.edit(i)?;
+        memory.modified.include(0..memory.bytes.count());
+        Ok(memory.bytes.write())
+    }
+
+    /// Synchronize with a single external mirror. Its owner must perform
+    /// a full copy on creation, growth and restore. A failed transfer
+    /// retains the pending writes for retry.
+    pub fn sync_memory(
+        &mut self,
+        export: Extern,
+        transfer: impl FnOnce(&mut [u8], core::ops::Range<usize>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let i = self.memory_address(export)?;
+        let memory = self.memories.edit(i)?;
+        transfer(memory.bytes.write(), memory.modified.range())?;
+        memory.modified = Modified::default();
+        Ok(())
     }
     pub async fn memory_grow(&mut self, export: Extern, delta: usize) -> Result<Value, Error> {
         let i = self.memory_address(export)?;
@@ -1093,6 +1130,7 @@ impl<'a, H: Host> Store<'a, H> {
                 .push(
                     &mut self.task,
                     Memory {
+                        modified: Modified::default(),
                         bounds,
                         bytes,
                         epoch: 0,
@@ -1214,10 +1252,12 @@ impl<'a, H: Host> Store<'a, H> {
         src: usize,
         n: usize,
     ) -> Result<(), Error> {
-        let memory = self.memories.edit(addr)?.bytes.write();
+        let block = self.memories.edit(addr)?;
+        let memory = block.bytes.write();
         let from = range(src, n, bytes.len(), Trap::MemoryBounds)?;
         let to = range(dst, n, memory.len(), Trap::MemoryBounds)?;
         self.task.charge(n).await?;
+        block.modified.include(to.clone());
         copy_slice(memory.get_mut(to), bytes.get(from))
     }
 
@@ -1240,8 +1280,8 @@ impl<'a, H: Host> Store<'a, H> {
         self.values()
     }
 
-    /// Pause at each imported host call. The embedder may enter this store
-    /// again from that call, then resume the suspended calls in LIFO order.
+    /// Pause for imported calls and shared memory notifications. The embedder
+    /// can reenter from a call and resume suspended operations in LIFO order.
     pub async fn begin_invoke(&mut self, export: Extern, args: &[Value]) -> Result<Step, Error> {
         pin!(self.enter(export, args, true)).await
     }
@@ -1316,28 +1356,56 @@ impl<'a, H: Host> Store<'a, H> {
     }
 
     async fn reply(&mut self, c: Suspended, reply: Result<&[Value], Error>) -> Result<Step, Error> {
-        if let Err(Error::Exception(id)) = reply {
-            pin!(self.unwind(id)).await?;
-        } else {
-            let values = reply?;
-            let f = self.functions.get(c.addr)?;
-            let v = self.view(f.owner)?;
-            let (_, results) = v.signature(get(v.funcs, f.index)?.ty)?;
-            if results.len() != values.len() {
-                return Err(Error::Argument);
+        match (c.operation, reply) {
+            (Pending::Call(_), Err(Error::Exception(id))) => pin!(self.unwind(id)).await?,
+            (_, Err(error)) => return Err(error),
+            (Pending::Notify(limit), Ok([Value::I32(count)])) if count.cast_unsigned() <= limit => {
+                self.stack.values.put(Value::I32(*count))?;
             }
-            self.stack
-                .values
-                .room(&mut self.task, results.len())
-                .await?;
-            for (value, ty) in values.iter().zip(results) {
-                if !self.accept(f.owner, *value, *ty).await? {
+            (Pending::Notify(_), Ok(_)) => return Err(Error::Argument),
+            (Pending::Call(addr), Ok(values)) => {
+                let f = self.functions.get(addr)?;
+                let v = self.view(f.owner)?;
+                let (_, results) = v.signature(get(v.funcs, f.index)?.ty)?;
+                if results.len() != values.len() {
                     return Err(Error::Argument);
                 }
-                self.stack.values.put(*value)?;
+                self.stack
+                    .values
+                    .room(&mut self.task, results.len())
+                    .await?;
+                for (value, ty) in values.iter().zip(results) {
+                    if !self.accept(f.owner, *value, *ty).await? {
+                        return Err(Error::Argument);
+                    }
+                    self.stack.values.put(*value)?;
+                }
             }
         }
         pin!(self.run(None, c.instance, true)).await
+    }
+
+    async fn suspend(
+        &mut self,
+        operation: Pending,
+        instance: Option<Instance>,
+        start: usize,
+    ) -> Result<(), Error> {
+        self.suspended
+            .push(
+                &mut self.task,
+                Suspended {
+                    operation,
+                    instance,
+                    start,
+                    values: self.stack.values.count(),
+                    labels: self.stack.labels.count(),
+                    frames: self.stack.frames.count(),
+                },
+            )
+            .await?;
+        self.visible = start;
+        Ok(())
     }
 
     async fn call(
@@ -1363,20 +1431,7 @@ impl<'a, H: Host> Store<'a, H> {
             let start = sub(self.stack.values.count(), params.len())?;
             let out = self.stack.values.count();
             if stepping {
-                self.suspended
-                    .push(
-                        &mut self.task,
-                        Suspended {
-                            addr,
-                            instance,
-                            start,
-                            values: out,
-                            labels: self.stack.labels.count(),
-                            frames: self.stack.frames.count(),
-                        },
-                    )
-                    .await?;
-                self.visible = start;
+                self.suspend(Pending::Call(addr), instance, start).await?;
                 return Ok(Some(Step::Call {
                     key,
                     function: Extern::Func(addr),
@@ -1424,14 +1479,18 @@ impl<'a, H: Host> Store<'a, H> {
         {
             return Ok(step);
         }
+        pin!(self.drive(instance, stepping)).await
+    }
+
+    async fn drive(&mut self, instance: Option<Instance>, stepping: bool) -> Result<Step, Error> {
         let floor = self.floor();
         while self.stack.frames.count() > floor {
             let frame = self.stack.frame()?;
             self.task.charge(1).await?;
             let owner = frame.owner;
-            let v = self.view(owner)?;
+            let bytes = self.view(owner)?.bytes;
             // Charge variable-length immediates before scanning their vectors.
-            let mut header = Reader::new(v.bytes, frame.pc);
+            let mut header = Reader::new(bytes, frame.pc);
             let byte = header.byte()?;
             if byte == 0x0e || byte == 0x1f {
                 if byte == 0x1f {
@@ -1439,7 +1498,7 @@ impl<'a, H: Host> Store<'a, H> {
                 }
                 self.task.charge(ix(header.u32()?)?).await?;
             }
-            let ins = decode(v.bytes, frame.pc)?;
+            let ins = decode(bytes, frame.pc)?;
             self.stack.jump(ins.next)?;
             match (ins.op, ins.arg) {
                 (0x10..=0x15, _) => {
@@ -1449,7 +1508,7 @@ impl<'a, H: Host> Store<'a, H> {
                         return Ok(step);
                     }
                 }
-                (0..=0x0f | 0x1f | 0xd5 | 0xd6 | 0xfb18 | 0xfb19, _) => {
+                (0..=0x0f | 0x18 | 0x19 | 0x1f | 0xd5 | 0xd6 | 0xfb18 | 0xfb19, _) => {
                     pin!(self.control(frame, ins)).await?
                 }
                 (0x1a, _) => {
@@ -1487,10 +1546,21 @@ impl<'a, H: Host> Store<'a, H> {
                 (0x25 | 0x26 | 0x3f | 0x40 | 0xfc08..=0xfc11, _) => {
                     pin!(self.bulk(owner, ins)).await?
                 }
+                (0xff00, Immediate::Mem(arg)) => {
+                    if let Some(step) = pin!(self.notify(owner, arg, instance, stepping)).await? {
+                        return Ok(step);
+                    }
+                }
+                // An exclusive store executes one agent at a time.
+                (0xff03, _) => (),
                 (_, Immediate::Mem(arg)) => {
                     let addr = self.addr(owner, Item::Memory(arg.memory))?;
-                    let mem = self.memories.edit(addr)?.bytes.write();
-                    if let Some(v) = access(mem, ins.op, arg, || self.stack.values.take())? {
+                    let mem = self.memories.edit(addr)?;
+                    if let Some(v) =
+                        access(mem.bytes.write(), &mut mem.modified, ins.op, arg, || {
+                            self.stack.values.take()
+                        })?
+                    {
                         self.stack.values.put(v)?;
                     }
                 }
@@ -1499,6 +1569,33 @@ impl<'a, H: Host> Store<'a, H> {
         }
         self.task.check()?;
         Ok(instance.map_or(Step::Return, Step::Instance))
+    }
+
+    async fn notify(
+        &mut self,
+        owner: usize,
+        arg: willclimb_types::MemArg,
+        instance: Option<Instance>,
+        stepping: bool,
+    ) -> Result<Option<Step>, Error> {
+        let memory = self.addr(owner, Item::Memory(arg.memory))?;
+        let mem = self.memories.at(memory)?;
+        let count = self.stack.values.pop()?.i32()?.cast_unsigned();
+        let address =
+            willclimb_memory::notify_address(self.stack.values.pop()?, arg, mem.bytes.count())?;
+        if stepping && mem.bounds.shared && count != 0 {
+            self.task
+                .bound(Resource::HostOperations, add(self.suspended.count(), 1)?)?;
+            self.suspend(Pending::Notify(count), instance, self.stack.values.count())
+                .await?;
+            return Ok(Some(Step::Notify {
+                memory,
+                address,
+                count,
+            }));
+        }
+        self.stack.values.put(Value::I32(0))?;
+        Ok(None)
     }
 
     async fn control(
@@ -1511,11 +1608,18 @@ impl<'a, H: Host> Store<'a, H> {
         match (ins.op, ins.arg) {
             (0, _) => return Err(Trap::Unreachable.into()),
             (1, _) => (),
-            (2..=4 | 0x1f, _) => self.stack.block(&mut self.task, v, frame.pc, ins).await?,
-            (5, _) => self.stack.branch(&mut self.task, 0).await?,
+            (2..=4 | 6 | 0x1f, _) => self.stack.block(&mut self.task, v, frame.pc, ins).await?,
+            (5 | 7 | 0x19, _) => self.stack.branch(&mut self.task, 0).await?,
             (8, Immediate::U32(tag)) => pin!(self.throw(owner, Some(tag))).await?,
+            (9, Immediate::U32(depth)) => {
+                let i = sub(sub(self.stack.labels.count(), 1)?, ix(depth)?)?;
+                let Some(Handler::Caught(id)) = self.stack.labels.get(i)?.handler else {
+                    return Err(Error::InvalidState);
+                };
+                pin!(self.unwind(id)).await?;
+            }
             (0x0a, Immediate::None) => pin!(self.throw(owner, None)).await?,
-            (0x0b, _) => self.stack.end(&mut self.task).await?,
+            (0x0b | 0x18, _) => self.stack.end(&mut self.task).await?,
             (0x0c | 0x0d, Immediate::U32(idx)) => {
                 if ins.op == 0x0c || self.stack.values.pop()?.i32()? != 0 {
                     self.stack.branch(&mut self.task, ix(idx)?).await?;
@@ -1854,9 +1958,11 @@ impl<'a, H: Host> Store<'a, H> {
                 let i = idx;
                 if ins.op == 0xfc0b {
                     let addr = self.addr(owner, Item::Memory(i))?;
-                    let bytes = self.memories.edit(addr)?.bytes.write();
+                    let block = self.memories.edit(addr)?;
+                    let bytes = block.bytes.write();
                     let to = range(dst, n, bytes.len(), Trap::MemoryBounds)?;
                     self.task.charge(n).await?;
+                    block.modified.include(to.clone());
                     bytes
                         .get_mut(to)
                         .ok_or(Error::InvalidState)?
@@ -1898,6 +2004,10 @@ impl<'a, H: Host> Store<'a, H> {
                             Trap::MemoryBounds,
                         )
                         .await?;
+                        self.memories
+                            .edit(dst.0)?
+                            .modified
+                            .include(dst.1..add(dst.1, n)?);
                     }
                     _ => {
                         let dst = (self.addr(owner, Item::Table(a))?, dst);
@@ -1991,8 +2101,44 @@ impl<'a, H: Host> Store<'a, H> {
             let view = self.view(f.owner)?;
             while self.stack.labels.count() > f.labels {
                 self.task.charge(1).await?;
-                let Some((start, count)) = self.stack.labels.pop()?.handler else {
-                    continue;
+                let mut label = self.stack.labels.pop()?;
+                let (start, count) = match label.handler {
+                    Some(Handler::Table(start, count)) => (start, count),
+                    Some(Handler::Legacy(mut pc)) => {
+                        loop {
+                            self.task.charge(1).await?;
+                            let arm = Reader::new(view.bytes, pc).instruction()?;
+                            match (arm.op, arm.arg) {
+                                (0x18, Immediate::U32(depth)) => {
+                                    let n = sub(self.stack.labels.count(), ix(depth)?)?;
+                                    self.stack.labels.truncate(n);
+                                    break;
+                                }
+                                (7, Immediate::U32(tag)) => {
+                                    if self.addr(f.owner, Item::Tag(tag))? != ex.tag {
+                                        let Some(next) = view.control(pc)?.otherwise else {
+                                            break;
+                                        };
+                                        pc = next;
+                                        continue;
+                                    }
+                                }
+                                (0x19, Immediate::None) => {}
+                                _ => return Err(Error::InvalidState),
+                            }
+                            // The handler executes inside the try's branch
+                            // label and retains this exception for rethrow.
+                            self.stack.values.truncate(label.base);
+                            if arm.op == 7 {
+                                self.push_payload(ex).await?;
+                            }
+                            label.handler = Some(Handler::Caught(id));
+                            self.stack.labels.put(label)?;
+                            return self.stack.jump(arm.next);
+                        }
+                        continue;
+                    }
+                    Some(Handler::Caught(_)) | None => continue,
                 };
                 let mut reader = Reader::new(view.bytes, start);
                 for _ in 0..count {
@@ -2002,12 +2148,7 @@ impl<'a, H: Host> Store<'a, H> {
                         if self.addr(f.owner, Item::Tag(i))? != ex.tag {
                             continue;
                         }
-                        let values = ex.payload.slice(self.payloads.read())?;
-                        self.task.charge(values.len()).await?;
-                        self.stack.values.room(&mut self.task, values.len()).await?;
-                        for v in values {
-                            self.stack.values.put(*v)?;
-                        }
+                        self.push_payload(ex).await?;
                     }
                     if catch.reference {
                         self.stack
@@ -2022,6 +2163,16 @@ impl<'a, H: Host> Store<'a, H> {
             self.stack.values.truncate(f.base);
         }
         Err(Error::Exception(id))
+    }
+
+    async fn push_payload(&mut self, ex: Exception) -> Result<(), Error> {
+        let values = ex.payload.slice(self.payloads.read())?;
+        self.task.charge(values.len()).await?;
+        self.stack.values.room(&mut self.task, values.len()).await?;
+        for v in values {
+            self.stack.values.put(*v)?;
+        }
+        Ok(())
     }
 }
 
@@ -2076,8 +2227,14 @@ impl<'a> Linked<'a> {
     }
 }
 #[derive(Clone, Copy)]
+enum Pending {
+    Call(usize),
+    Notify(u32),
+}
+
+#[derive(Clone, Copy)]
 struct Suspended {
-    addr: usize,
+    operation: Pending,
     instance: Option<Instance>,
     start: usize,
     values: usize,
@@ -2103,6 +2260,7 @@ struct Tag {
     ty: u32,
 }
 struct Memory<H: Host> {
+    modified: Modified,
     epoch: usize,
     bounds: Bounds,
     bytes: List<H, u8>,
@@ -2171,6 +2329,7 @@ const fn defined(i: u32) -> ValType {
 }
 fn compatible(actual: Bounds, required: Bounds, count: usize) -> Result<bool, Error> {
     Ok(actual.wide == required.wide
+        && actual.shared == required.shared
         && count >= extent(required.min)?
         && required
             .max

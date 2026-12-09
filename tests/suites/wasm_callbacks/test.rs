@@ -215,3 +215,102 @@ fn kinds() {
     assert_eq!(run(s.exception(f, &[])).err(), err);
     assert_eq!(run(s.wrap_extern(Reference::I31(1))).err(), err);
 }
+
+/// Legacy handlers discard the interrupted operands, select by tag, and
+/// preserve payloads through delegation and rethrow across a call.
+#[test]
+fn legacy_handlers() {
+    let source = wat(r#"(module
+      (tag $a (param i32)) (tag $b)
+      (func $throw i32.const 41 throw $a)
+      (func (export "test") (result i32)
+        i32.const 1
+        try (result i32)
+          try
+            try
+              try
+                i32.const 99 call $throw drop
+              delegate 1
+            catch_all
+              unreachable
+            end
+          catch $b
+            unreachable
+          catch_all
+            block rethrow 1 end
+          end
+          unreachable
+        catch $a
+        catch_all
+          unreachable
+        end
+        i32.add)
+      (func (export "normal") (result i32)
+        try (result i32)
+          try (result i32)
+            i32.const 42 br 0
+          delegate 0
+        catch_all unreachable
+        end))"#);
+    let host = Local::default();
+    let module = parse(&host, &source, Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
+    for name in ["test", "normal"] {
+        let f = store.export(instance, name).unwrap();
+        assert_eq!(run(store.invoke(f, &[])).unwrap(), [Value::I32(42)]);
+    }
+}
+
+/// Rethrow takes identity from the addressed catch but unwinds from the
+/// current location. A nested handler can catch an import's exception again.
+#[test]
+fn rethrow_imported_exception() {
+    let bytes = wat(r#"(module
+      (import "" "" (func $call))
+      (tag $a (export "tag") (param i32))
+      (func (export "f") (result i32)
+        try (result i32)
+          call $call unreachable
+        catch $a
+          try (result i32)
+            rethrow 1
+          catch $a
+          end
+          i32.add
+        end))"#);
+    let host = Local::default();
+    let module = parse(&host, &bytes, Limits::default()).unwrap();
+    let mut store = Store::new(&host, Policy::default());
+    let instance = run(store.instantiate(&module, |_, _, _| Some(Extern::Host(1)))).unwrap();
+    let f = store.export(instance, "f").unwrap();
+    let tag = store.export(instance, "tag").unwrap();
+    let id = run(store.exception(tag, &[Value::I32(21)])).unwrap();
+    assert!(matches!(
+        run(store.begin_invoke(f, &[])),
+        Ok(Step::Call { key: 1, .. })
+    ));
+    assert_eq!(
+        run(store.resume(Err(Error::Exception(id)))),
+        Ok(Step::Return)
+    );
+    assert_eq!(store.values().unwrap(), [Value::I32(42)]);
+}
+
+/// Rethrow must identify a catch, delegate counts outside its own try
+/// and every arm must consume its inputs and leave the declared results.
+#[test]
+fn invalid_legacy_handlers() {
+    for body in [
+        "try rethrow 0 catch_all end",
+        "try catch_all block rethrow 0 end end",
+        "try delegate 1",
+        "try catch 0 end",
+        "try catch_all catch 0 drop end",
+        "try catch_all delegate 0",
+        "block catch_all end",
+    ] {
+        let bytes = wat(&format!("(module (tag (param i32)) (func {body}))"));
+        assert!(parse(&Local::default(), &bytes, Limits::default()).is_err());
+    }
+}

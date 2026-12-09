@@ -79,6 +79,8 @@ pub enum Trap {
     Unreachable,
     Null,
     MemoryBounds,
+    UnalignedAtomic,
+    BlockingWait,
     TableBounds,
     ArrayBounds,
     TypeMismatch,

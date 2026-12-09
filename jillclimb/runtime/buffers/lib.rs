@@ -217,6 +217,7 @@ impl<H: BufferHost> Buffers<H> {
                 return Err(Fault::InvalidState);
             };
             *slot = Slot::Fixed(Fixed {
+                mirrored: false,
                 first: length,
                 length,
                 last: new,
@@ -244,6 +245,7 @@ impl<H: BufferHost> Buffers<H> {
             .ok_or(Fault::Capacity)?;
         budget.release(Resource::MemoryBytes, source.len())?;
         prefix.copy_from_slice(source);
+        fixed.mirrored = false;
         fixed.length = length;
         fixed.last = new;
         fixed.data = entry.data.take();
@@ -454,6 +456,57 @@ impl<H: BufferHost> Buffers<H> {
         Ok(())
     }
 
+    /// Synchronize an extension-owned, fixed buffer with one external copy.
+    /// The owner supplies the modified range on return from the extension,
+    /// or None on entry. A new or restored buffer needs a complete copy.
+    pub fn sync(
+        &mut self,
+        id: BufferId,
+        shared: bool,
+        external: &mut [u8],
+        modified: Option<Range<usize>>,
+    ) -> Result<(), Fault<H::Error>> {
+        let owner = self.owner(id)?;
+        let (mirrored, data) = match self.slot_mut(owner)? {
+            Slot::Local(entry) => {
+                if shared || entry.shape.byte_length() != external.len() {
+                    return Err(Fault::InvalidState);
+                }
+                entry.shape = entry.shape.protect(true).map_err(|_| Fault::InvalidState)?;
+                (&mut entry.mirrored, &mut entry.data)
+            }
+            Slot::Fixed(base) => {
+                if !shared || id != base.last || base.length != external.len() {
+                    return Err(Fault::InvalidState);
+                }
+                // Mutable access through any older prefix invalidates this flag.
+                (&mut base.mirrored, &mut base.data)
+            }
+            Slot::Vacant | Slot::Prefix { .. } | Slot::Shared(_) | Slot::Escrow(_) => {
+                return Err(Fault::InvalidState);
+            }
+        };
+        let local = match data {
+            Some(data) => data.as_mut(),
+            None => &mut [],
+        };
+        if local.len() != external.len() {
+            return Err(Fault::Capacity);
+        }
+        match modified {
+            Some(range) if *mirrored => {
+                let from = external.get(range.clone()).ok_or(Fault::Capacity)?;
+                let to = local.get_mut(range).ok_or(Fault::Capacity)?;
+                to.copy_from_slice(from);
+            }
+            Some(_) => local.copy_from_slice(external),
+            None if !*mirrored => external.copy_from_slice(local),
+            None => (),
+        }
+        *mirrored = true;
+        Ok(())
+    }
+
     pub fn get_mut(&mut self, id: BufferId) -> Result<(Buffer, &mut [u8]), Fault<H::Error>> {
         if matches!(self.slot(id)?, Slot::Fixed(_) | Slot::Prefix { .. }) {
             let shape = self.get(id)?.0;
@@ -461,6 +514,7 @@ impl<H: BufferHost> Buffers<H> {
             let Slot::Fixed(base) = self.slot_mut(owner)? else {
                 return Err(Fault::InvalidState);
             };
+            base.mirrored = false;
             let bytes = match &mut base.data {
                 Some(data) => data.as_mut(),
                 None => &mut [],
@@ -667,6 +721,7 @@ impl<H: BufferHost> Buffers<H> {
             let slot = slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
             slot.0 = match first {
                 Some(first) => Slot::Fixed(Fixed {
+                    mirrored: false,
                     first,
                     length: shape.byte_length(),
                     last: id,
@@ -799,7 +854,11 @@ impl<H: BufferHost> Buffers<H> {
         } else {
             Some(pin!(memory.extend_storage(host, length, || host.buffer_bytes(length))).await?)
         };
-        Ok(Entry { shape, data })
+        Ok(Entry {
+            shape,
+            data,
+            mirrored: false,
+        })
     }
 }
 
@@ -941,6 +1000,7 @@ enum Slot<B> {
 }
 
 struct Fixed<B> {
+    mirrored: bool,
     first: usize,
     length: usize,
     last: BufferId,
@@ -989,6 +1049,7 @@ impl SharedToken {
 }
 
 struct Entry<B> {
+    mirrored: bool,
     shape: Buffer,
     data: Option<B>,
 }
@@ -1006,6 +1067,7 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Entry<B> {
     }
 
     fn bytes_mut<E>(&mut self) -> Result<&mut [u8], Fault<E>> {
+        self.mirrored = false;
         let bytes = match &mut self.data {
             Some(data) => data.as_mut(),
             None => &mut [],

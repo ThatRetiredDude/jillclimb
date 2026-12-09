@@ -11,6 +11,8 @@
   const { create, defineProperty, getPrototypeOf, setPrototypeOf, freeze, is } = Object;
   const { apply, construct } = Reflect;
   const { asIntN } = BigInt;
+  const { Int32Array } = globalThis;
+  const notify = Atomics.notify;
   const { fround, trunc } = Math;
   const { fromCodePoint } = String;
   const arrayPrototype = Array.prototype, join = arrayPrototype.join;
@@ -36,7 +38,7 @@
   const SIGNATURE = 16, CALL = 17, RESUME = 18, THROW = 19, SLOT = 20;
   const GLOBAL_TYPE = 21, GLOBAL_GET = 22, GLOBAL_SET = 23;
   const TABLE_TYPE = 24, TABLE_LENGTH = 25, TABLE_GROW = 26, TABLE_GET = 27, TABLE_SET = 28;
-  const MEMORY_WIDE = 29, MEMORY_PAGES = 30, MEMORY_GROW = 31;
+  const MEMORY_FLAGS = 29, MEMORY_PAGES = 30, MEMORY_GROW = 31;
   const MEMORY_IN = 32, MEMORY_OUT = 33, DETACH = 34;
   const LAST_EXN = 35, EXN_TAG = 36, EXN_READ = 37, EXN_NEW = 38;
   const GLOBAL_NEW = 39, MEMORY_GENERATION = 40, BUILTIN_TYPE = 41, ALIAS_SHARED = 42;
@@ -301,7 +303,7 @@
   function importAddress(id, i, value, builtin) {
     const kind = bridge(IMPORT_KIND, id, i);
     const r = getSlot(value);
-    if (r && r.kind === kind && !r.shared) return r.id;
+    if (r && r.kind === kind) return r.id;
     if (kind === FUNC && typeof value === "function") {
       const callback = callbacks.length;
       callbacks[callback] = {
@@ -474,6 +476,19 @@
       syncMemories(true);
       const status = apply(bridge, undefined, args);
       syncMemories(false);
+      if (status === -7) {
+        // Only an exposed shared buffer can have local waitAsync registrations.
+        const memory = cached[MEMORY + ":" + bridge(SLOT, 0, 0)];
+        const buffer = memory && getSlot(memory).buffer;
+        let count = 0;
+        if (buffer) {
+          const view = new Int32Array(buffer, bridge(SLOT, 0, 1), 1);
+          count = notify(view, 0, bridge(SLOT, 0, 2));
+        }
+        args = list(RESUME);
+        encode(args, I32, count);
+        continue;
+      }
       if (status <= 0) return check(status);
       try {
         args = callback(callbacks[status]);
@@ -492,7 +507,15 @@
   function exportedFunction(id) {
     const params = signature(SIGNATURE, FUNC, id, 0);
     const results = signature(SIGNATURE, FUNC, id, 1);
-    const fn = (...input) => {
+    // Zero-argument calls can share their immutable request even on reentry.
+    // Numeric results have a known slot representation.
+    const simple = params.length === 0 && results.length === 1 &&
+                   (results[0] === I32 || results[0] === F32 || results[0] === F64);
+    const request = simple ? list(CALL, id) : null;
+    const fn = simple ? () => {
+      run(request);
+      return bridge(SLOT, 0, 1);
+    } : (...input) => {
       checkSignature(params, results);
       const args = list(CALL, id);
       for (let i = 0; i < params.length; i++) {
@@ -513,7 +536,11 @@
     const r = record(object, kind, id);
     if (kind === GLOBAL) r.type = bridge(GLOBAL_TYPE, id);
     if (kind === TABLE) r.type = bridge(TABLE_TYPE, id);
-    if (kind === MEMORY) r.wide = bridge(MEMORY_WIDE, id);
+    if (kind === MEMORY) {
+      const flags = bridge(MEMORY_FLAGS, id);
+      r.wide = (flags & 4) !== 0;
+      r.shared = (flags & 2) !== 0;
+    }
     if (kind === TAG) r.params = signature(SIGNATURE, TAG, id, 0);
     return r;
   }
@@ -660,11 +687,11 @@
     }
     if (min > (kind === TABLE ? 10000000 : 262144)) throw new RangeError("Size exceeds JS limit");
     const body = kind === TABLE ? list(1, element) : list(1);
-    body[body.length] = (wide ? 4 : 0) | (max === undefined ? 0 : 1);
+    const flags = (wide ? 4 : 0) | (shared ? 2 : 0) | (max === undefined ? 0 : 1);
+    body[body.length] = flags;
     unsigned(body, min);
     if (max !== undefined) unsigned(body, max);
-    const module = definition(kind, element + ":" + wide + ":" + min + ":" + max, body);
-    return {module, shared};
+    return definition(kind, element + ":" + flags + ":" + min + ":" + max, body);
   }
   function tableWrite(op, r, x, value) {
     const n = index(x, r.type & WIDE);
@@ -678,7 +705,7 @@
     constructor(descriptor, value = undefined) {
       const type = valueType(object(descriptor).element);
       if (type !== FUNCREF && type !== EXTERN) throw new TypeError("Invalid element type");
-      const module = bounds(descriptor, TABLE, type).module;
+      const module = bounds(descriptor, TABLE, type);
       const args = list(TABLE_SET, 0, 0);
       encode(args, type, value === undefined ? defaultValue(type) : value);
       const id = allocate(module);
@@ -726,7 +753,7 @@
       r.buffer = buffer;
       r.generation = generation;
     }
-    if (!r.shared) check(bridge(MEMORY_OUT, r.id, r.buffer));
+    check(bridge(MEMORY_OUT, r.id, r.buffer));
   }
   function syncMemories(input) {
     for (let i = 0; i < memories.length; i++) {
@@ -737,14 +764,13 @@
   }
   class Memory {
     constructor(descriptor) {
-      const b = bounds(object(descriptor), MEMORY, 0);
-      bind(this, MEMORY, allocate(b.module)).shared = b.shared;
+      bind(this, MEMORY, allocate(bounds(object(descriptor), MEMORY, 0)));
     }
     get buffer() {
       const r = slot(this, MEMORY);
       if (!r.buffer) {
         refresh(r);
-        if (!r.shared) memories[memories.length] = r;
+        memories[memories.length] = r;
       }
       return r.buffer;
     }
@@ -752,7 +778,7 @@
       const r = slot(this, MEMORY);
       const amount = Number(index(delta, r.wide));
       if (amount > 262144 - bridge(MEMORY_PAGES, r.id)) throw new RangeError("Invalid memory size");
-      if (r.buffer && !r.shared) check(bridge(MEMORY_IN, r.id, r.buffer));
+      if (r.buffer) check(bridge(MEMORY_IN, r.id, r.buffer));
       const previous = check(bridge(MEMORY_GROW, r.id, amount));
       if (r.buffer) refresh(r);
       return r.wide ? BigInt(previous) : previous;

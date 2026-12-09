@@ -6,7 +6,7 @@ use climb_credit::{Limit, Policy, Resource};
 use willclimb_task::{Error, Host, List, Task, add};
 use willclimb_value::{Extern, Value};
 
-pub const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 /// Synchronous codecs operate on memory only. The embedder bounds encoded
 /// size and work, performs I/O separately and discards incomplete streams.

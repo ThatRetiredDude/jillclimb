@@ -6,7 +6,7 @@ use jillclimb_wasm_host::{Local, run, wat};
 use willclimb_aggregate::{Context, Heap};
 use willclimb_interpreter::module::{HeapType, Immediate, Instruction, MemArg, Packed, ValType};
 use willclimb_interpreter::{Error, Limits, Policy, Reference, Store, Trap, Value, parse};
-use willclimb_memory::{access, unpack, width};
+use willclimb_memory::{Modified, access, unpack, width};
 use willclimb_stack::Stack;
 use willclimb_task::{List, Task};
 
@@ -51,16 +51,20 @@ fn reference_storage() {
         lane: 0,
     };
     let mut bytes = [1; 16];
+    let mut modified = Modified::default();
     let mut values = [Value::Ref(Reference::I31(0)), Value::I32(0)].into_iter();
     assert_eq!(
-        access(&mut bytes, 0x36, mem, || Ok(values.next().unwrap())),
+        access(&mut bytes, &mut modified, 0x36, mem, || Ok(values
+            .next()
+            .unwrap())),
         Err(Trap::InvalidState)
     );
     assert_eq!(
-        access(&mut bytes, 0xff, mem, || Ok(Value::I32(0))),
+        access(&mut bytes, &mut modified, 0xff, mem, || Ok(Value::I32(0))),
         Err(Trap::InvalidState)
     );
     assert_eq!(bytes, [1; 16]);
+    assert!(modified.range().is_empty());
 }
 
 /// Reject malformed dispatch before publishing any new object.

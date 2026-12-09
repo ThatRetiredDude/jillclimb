@@ -494,6 +494,9 @@ where
         }
         let ty = r.reftype()?;
         let bounds = r.bounds()?;
+        if bounds.shared {
+            return Err(Error::Malformed);
+        }
         let init = if explicit {
             Some(self.expr(m, r, false)?)
         } else {
@@ -623,7 +626,17 @@ where
                 return Err(Error::Malformed);
             }
             match (instr.op, instr.arg) {
-                (2..=4 | 0x1f, _) => {
+                (2..=4 | 6 | 7 | 0x19 | 0x1f, _) => {
+                    // Legacy catches form a forward chain for exception lookup.
+                    // Each catch also links back to its predecessor until end.
+                    if matches!(instr.op, 7 | 0x19) {
+                        let (begin, ctrl) =
+                            self.controls.edit().get_mut(top).ok_or(Error::Malformed)?;
+                        if !matches!(r.bytes.get(*begin), Some(6 | 7)) {
+                            return Err(Error::Malformed);
+                        }
+                        ctrl.otherwise = Some(pc);
+                    }
                     let i = self.controls.slice().len();
                     self.controls.push(
                         m,
@@ -644,13 +657,31 @@ where
                         return Err(Error::Malformed);
                     }
                 }
+                (0x18, _) => {
+                    let (begin, ctrl) =
+                        self.controls.edit().get_mut(top).ok_or(Error::Malformed)?;
+                    if r.bytes.get(*begin) != Some(&6) {
+                        return Err(Error::Malformed);
+                    }
+                    ctrl.otherwise = Some(pc);
+                    top = ctrl.end;
+                    // The delegate and its immediate together terminate the try.
+                    ctrl.end = r.pos.checked_sub(1).ok_or(Error::Malformed)?;
+                }
                 (0x0b, _) => {
                     if top == usize::MAX {
                         return Ok(start);
                     }
-                    let (_, ctrl) = self.controls.edit().get_mut(top).ok_or(Error::Capacity)?;
-                    top = ctrl.end;
-                    ctrl.end = pc;
+                    loop {
+                        let (begin, ctrl) =
+                            self.controls.edit().get_mut(top).ok_or(Error::Capacity)?;
+                        top = ctrl.end;
+                        ctrl.end = pc;
+                        if !matches!(r.bytes.get(*begin), Some(7 | 0x19)) {
+                            break;
+                        }
+                        m.charge(1)?;
+                    }
                 }
                 (0xd2, Immediate::U32(i)) if !body => self.declare(i)?,
                 _ => {}
