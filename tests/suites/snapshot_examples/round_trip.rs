@@ -340,6 +340,65 @@ fn promise_reactions() {
     }
 }
 
+/// A REPL can close a turn with both a queued job and a dormant await.
+/// A later turn resolves the gate once. Restoring before and after that
+/// turn preserves the suspended locals, effect order and spent fuel.
+#[test]
+fn background_promise_between_turns() {
+    let policy = Policy::default();
+    let [start, resolve, inspect] = [
+        "let release, trace = '';
+         const gate = new Promise(resolve => { release = resolve; });
+         async function work(seed) {
+             trace += 'start';
+             const delta = await gate;
+             trace += '/wake';
+             return seed + delta;
+         }
+         work(40).then(n => { trace += '/' + n; });
+         Promise.resolve().then(() => { trace += '/queued'; });
+         trace === 'start'",
+        "release(2); release(99); trace === 'start/queued'",
+        "trace === 'start/queued/wake/42'",
+    ]
+    .map(|source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap());
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let restore = |realm: &Realm<'_, Local>| {
+            let mut data = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut data).unwrap();
+            assert_eq!(checkpoint.budget().used(Resource::Jobs), 1);
+            run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut data.input(),
+            ))
+            .unwrap()
+        };
+        let original = Realm::new(&Local, &policy);
+        assert_eq!(run(original.execute(&start)).unwrap(), Value::Boolean(true));
+        let dormant = restore(&original);
+        for realm in [&original, &dormant] {
+            assert!(run(realm.run_next_job()).unwrap());
+            assert!(!run(realm.run_next_job()).unwrap());
+            assert_eq!(run(realm.execute(&resolve)).unwrap(), Value::Boolean(true));
+        }
+        let ready = restore(&dormant);
+        drop(dormant);
+        let [live, restored] = [&original, &ready].map(|realm| {
+            assert!(run(realm.run_next_job()).unwrap());
+            assert!(run(realm.run_next_job()).unwrap());
+            assert!(!run(realm.run_next_job()).unwrap());
+            assert_eq!(run(realm.execute(&inspect)).unwrap(), Value::Boolean(true));
+            let mut data = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut data).unwrap();
+            (checkpoint.budget().used(Resource::Fuel), data)
+        });
+        assert_eq!(live.0, restored.0);
+        assert_eq!(live.1.bytes(), restored.1.bytes());
+    }
+}
+
 /// A queued callback from one retained program updates a constructor's
 /// private binding from another. All aliases observe the restored binding.
 #[test]

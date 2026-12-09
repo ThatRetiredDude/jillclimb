@@ -78,6 +78,25 @@ where
         self.len == 0
     }
 
+    /// Check for a snapshot blocker without copying cursors, reading
+    /// register windows or charging the guest for the scan.
+    pub fn any_context(
+        &self,
+        host: &H,
+        matches: impl Fn(&C) -> bool,
+    ) -> Result<bool, Fault<H::Error>> {
+        let slots = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
+        for slot in slots {
+            if host.cancelled() {
+                return Err(Fault::Cancelled);
+            }
+            if matches(&slot.0.as_ref().ok_or(Fault::InvalidState)?.context) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Snapshot access in deterministic table order.
     pub fn entry(&self, index: usize) -> Result<Saved<'_, C>, Fault<H::Error>> {
         if index >= self.len {

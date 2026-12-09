@@ -102,11 +102,7 @@ impl Role {
             {
                 return Err(Fault::InvalidState);
             }
-            if let Activation::Native(native) = context
-                && native.disposing()
-            {
-                // TODO(anp) Add an explicit successor to the suspension
-                // schema before exporting an asynchronous disposal cursor.
+            if context.disposing() {
                 return Err(Fault::Unsupported);
             }
             if context.callbacks().is_some() {

@@ -6,11 +6,13 @@ use std::convert::Infallible;
 
 use jillclimb_binary::ElementType;
 use jillclimb_buffer_snapshot::{external, validate};
-use jillclimb_buffers::{BufferId, Buffers};
+use jillclimb_buffers::{
+    BindError, BufferHost, BufferId, BufferSlot, Buffers, SharedId, SharedMemory, SharedToken,
+};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_jobs::{Deadline, Function, Promise, Waiter};
-use jillclimb_policy::{Budget, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Policy, Resource};
 use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_typed_array::{Buffer, DataView, TypedArray};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -98,7 +100,7 @@ impl State {
     fn save(&self) -> (Tape, Checkpoint) {
         let mut tape = Tape::default();
         let mut out = Encoder::new(&Local, &mut tape, &self.budget, 1).unwrap();
-        self.buffers.write_snapshot(&mut out).unwrap();
+        self.buffers.write_snapshot(&Local, &mut out).unwrap();
         self.heap.write_snapshot(&mut out).unwrap();
         let checkpoint = out.finish().unwrap();
         (tape, checkpoint)
@@ -397,6 +399,86 @@ fn wait_links() {
             }
         }
     }
+}
+
+/// Host-local keys and snapshot tokens confer no authority by default.
+#[test]
+fn escrow_requires_host_opt_in() {
+    for id in [0, u64::MAX] {
+        assert_eq!(Local.escrow_shared(SharedId::new(id)).unwrap(), None);
+        assert_eq!(Local.authorize_shared(SharedToken::new(id)).unwrap(), None);
+    }
+}
+
+/// A staged block exposes only the shape used for validation. Guest
+/// access, direct binding and saved local wait registrations are forbidden.
+#[test]
+fn staged_external_storage_is_inaccessible() {
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let shape = Buffer::shared(8, None).unwrap();
+    let bytes = SharedMemory::bytes::<Infallible>(shape, None).unwrap();
+    budget
+        .charge(
+            &Local,
+            Resource::MemoryBytes,
+            size_of::<BufferSlot<Vec<u8>>>() + bytes,
+        )
+        .unwrap();
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&Local, &mut tape, &budget, 1).unwrap();
+    out.size(1).unwrap();
+    shape.write_snapshot(&mut out).unwrap();
+    out.flag(true).unwrap();
+    out.u64(7).unwrap();
+    out.flag(false).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, mut live) = Decoder::new(&Local, &mut tape, &checkpoint, &policy, 1).unwrap();
+    let mut buffers = ready(Buffers::read_snapshot(&Local, &mut live, &mut input)).unwrap();
+    let id = BufferId::new(0);
+    assert!(matches!(
+        buffers.shape(&Local, id),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(buffers.get(id), Err(Fault::InvalidState)));
+    assert!(matches!(buffers.get_mut(id), Err(Fault::InvalidState)));
+    assert!(matches!(
+        buffers.read(&Local, id, 0..1, &mut [0]),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        buffers.shared_id::<Infallible>(&Local, id),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(buffers.bind(&Local, &mut budget, id, SharedId::new(7))),
+        Err(BindError::Fault(Fault::InvalidState))
+    ));
+    assert_eq!(buffers.snapshot_shape(id).unwrap(), (shape, true));
+    let mut heap = Heap::new();
+    ready(heap.reserve(&Local, &mut budget, 3, 0)).unwrap();
+    let mut create = |kind| heap.create_object(&Local, &mut budget, kind, None).unwrap();
+    let buffer = create(ObjectKind::ArrayBuffer(id));
+    let promise = create(ObjectKind::Ordinary);
+    let resolve = create(ObjectKind::PromiseFunction(Function::Resolve(
+        Promise::new(promise).1,
+    )));
+    assert_eq!(validate(&mut input, &heap, &buffers).unwrap(), 0);
+    let wait = Waiter {
+        buffer,
+        byte_offset: 0,
+        resolve,
+        deadline: None,
+    };
+    heap.set_kind(
+        promise,
+        ObjectKind::Promise(Promise::waiting(promise, wait).unwrap()),
+    )
+    .unwrap();
+    assert!(matches!(
+        validate(&mut input, &heap, &buffers),
+        Err(SnapshotError::Invalid)
+    ));
 }
 
 /// A queued timeout must be reachable from some valid clock sample, or

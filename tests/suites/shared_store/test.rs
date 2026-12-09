@@ -9,12 +9,12 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    BindError, Capability, CompileOptions, ExecutionError, Fault, Limit, ObjectHandle, Policy,
-    Program, Realm, Resource, SharedError, SharedId, SharedMemory, Value, WaitQueue, WaitSlot,
-    compile,
+    BindError, BindingError, Capability, CompileOptions, ExecutionError, Fault, Limit,
+    ObjectHandle, Policy, Program, Realm, Resource, SharedError, SharedId, SharedMemory,
+    SnapshotError, Value, WaitQueue, WaitSlot, compile,
 };
 use jillclimb_shared_probe::{Action, Probe, Purpose};
-use jillclimb_snapshot_examples::{Encoding, Output};
+use jillclimb_snapshot_examples::{Encoding, Input, Output};
 
 const KEY: SharedId = SharedId::new(0);
 
@@ -431,4 +431,162 @@ fn shared_wait_samples_after_conversion() {
             Err(ExecutionError::Fault(Fault::InvalidState))
         ));
     }
+}
+
+/// An escrowed snapshot keeps live shared identity across hosts and key
+/// aliases. Private bytes remain local. A resumed job sees intervening
+/// writes and growth while fixed-length views retain their original bounds.
+#[test]
+fn restore_reconnects_shared_views() {
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let mut words = [const { AtomicU64::new(0) }; 2];
+        let mut slots = jillclimb_host::storage::<WaitSlot>(3).unwrap();
+        let queue = WaitQueue::new(&mut slots);
+        let block = SharedMemory::new(&mut words, 8, Some(16))
+            .unwrap()
+            .with_waiters(&queue)
+            .unwrap();
+        let host = Probe::new(&block, &block).with_escrow();
+        let policy = Policy::default();
+        let original = Realm::new(&host, &policy);
+        let peer = Realm::new(&host, &policy);
+        let setup = "const b = new SharedArrayBuffer(8, {maxByteLength: 16});
+                     const a = new Int32Array(b), fixed = new Int32Array(b, 0, 2); b";
+        for realm in [&original, &peer] {
+            run(realm.bind_shared(object(realm, setup), SharedId::new(1))).unwrap();
+        }
+        let alias = object(
+            &original,
+            "const alias = new Int32Array(new SharedArrayBuffer(8, {maxByteLength: 16})); alias.buffer",
+        );
+        run(original.bind_shared(alias, KEY)).unwrap();
+        eval(
+            &original,
+            "const local = new Uint8Array([19]);
+             let observed = 0; a[0] = 111;
+             Promise.resolve().then(() => { observed = alias[0]; });",
+        );
+        let mut data = Output::new(encoding);
+        let saved = original.snapshot(&mut data).unwrap();
+        eval(&peer, "a[0] = 42");
+        let mut later = Output::new(encoding);
+        original.snapshot(&mut later).unwrap();
+        assert_eq!(data.bytes(), later.bytes());
+        drop(original);
+
+        eval(&peer, "b.grow(16); a[3] = 7");
+        let receiver = Probe::new(&block, &block).with_escrow();
+        let restored = run(Realm::restore(
+            &receiver,
+            &policy,
+            &saved,
+            &mut data.input(),
+        ))
+        .unwrap();
+        assert!(receiver.asked_to_authorize());
+        let again = restored.snapshot(&mut Output::new(encoding)).unwrap();
+        for &resource in Resource::ALL {
+            assert_eq!(saved.budget().used(resource), again.budget().used(resource));
+        }
+        assert!(run(restored.run_next_job()).unwrap());
+        assert!(!run(restored.run_next_job()).unwrap());
+        assert_eq!(
+            eval(
+                &restored,
+                "alias[3] += 1;
+                 observed === 42 && local[0] === 19 && fixed[0] === 42 &&
+                 a.length === 4 && fixed.length === 2 && a[3] === 8"
+            ),
+            Value::Boolean(true)
+        );
+        assert_eq!(eval(&peer, "a[3]"), Value::Number(8.0));
+    }
+}
+
+/// Invalid streams must fail before authorization. Denied access, a
+/// redirected key or a changed block shape cannot publish a realm or
+/// overwrite live words. The same checkpoint remains usable after denial.
+#[test]
+fn restore_requires_fresh_compatible_authority() {
+    let mut words = [AtomicU64::new(0)];
+    let mut spare = [AtomicU64::new(0)];
+    let mut wider = [AtomicU64::new(0)];
+    let block = SharedMemory::new(&mut words, 4, None).unwrap();
+    let other = SharedMemory::new(&mut spare, 4, None).unwrap();
+    let wrong = SharedMemory::new(&mut wider, 8, None).unwrap();
+    let host = Probe::new(&block, &other).with_escrow();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let id = object(
+        &realm,
+        "const v = new Int32Array(new SharedArrayBuffer(4)); v.buffer",
+    );
+    run(realm.bind_shared(id, KEY)).unwrap();
+    eval(&realm, "v[0] = 11");
+    let mut data = Output::new(Encoding::Fixed);
+    let saved = realm.snapshot(&mut data).unwrap();
+    let mut extra = data.bytes().to_vec();
+    extra.extend_from_slice(&[1, 0]);
+    assert!(matches!(
+        run(Realm::restore(
+            &host,
+            &policy,
+            &saved,
+            &mut Input::new(Encoding::Fixed, &extra)
+        )),
+        Err(SnapshotError::Trailing)
+    ));
+    assert!(!host.asked_to_authorize());
+    let mut tight = policy.clone();
+    let used = saved.budget().used(Resource::MemoryBytes);
+    tight.set(Resource::MemoryBytes, Limit::Finite(used - 1));
+    assert!(matches!(
+        run(Realm::restore(&host, &tight, &saved, &mut data.input())),
+        Err(SnapshotError::Fault(Fault::Exhausted(
+            Resource::MemoryBytes
+        )))
+    ));
+    assert!(!host.asked_to_authorize());
+    tight.set(Resource::MemoryBytes, Limit::Finite(used));
+    tight.set(Resource::Fuel, Limit::Finite(0));
+    let exact = run(Realm::restore(&host, &tight, &saved, &mut data.input())).unwrap();
+    drop(exact);
+    let denied = Probe::new(&block, &other);
+    let redirected = Probe::new(&block, &other).with_escrow();
+    redirected.retarget();
+    for receiver in [&denied, &redirected] {
+        assert!(matches!(
+            run(Realm::restore(receiver, &policy, &saved, &mut data.input())),
+            Err(SnapshotError::Fault(Fault::MissingCapability(
+                Capability::SharedMemory
+            )))
+        ));
+    }
+    let mut slots = jillclimb_host::storage::<WaitSlot>(1).unwrap();
+    let queue = WaitQueue::new(&mut slots);
+    let mut with_queue = [AtomicU64::new(0)];
+    let queued = SharedMemory::new(&mut with_queue, 4, None)
+        .unwrap()
+        .with_waiters(&queue)
+        .unwrap();
+    for block in [&wrong, &queued] {
+        let incompatible = Probe::new(block, &other).with_escrow();
+        assert!(matches!(
+            run(Realm::restore(
+                &incompatible,
+                &policy,
+                &saved,
+                &mut data.input()
+            )),
+            Err(SnapshotError::Fault(Fault::SharedBinding(
+                BindingError::Incompatible
+            )))
+        ));
+    }
+    let recovered = run(Realm::restore(&host, &policy, &saved, &mut data.input())).unwrap();
+    assert_eq!(eval(&recovered, "v[0]"), Value::Number(11.0));
+    drop(recovered);
+    drop(realm);
+    assert_eq!(spare[0].load(SeqCst), 0);
+    assert_eq!(wider[0].load(SeqCst), 0);
 }

@@ -528,7 +528,7 @@ fn snapshot_revives_shrunken_views() {
     buffers.detach(&host, &mut budget, second).unwrap();
     let mut tape = Tape::default();
     let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
-    buffers.write_snapshot(&mut out).unwrap();
+    buffers.write_snapshot(&host, &mut out).unwrap();
     array.write_snapshot(&mut out).unwrap();
     tracking.write_snapshot(&mut out).unwrap();
     detached.write_snapshot(&mut out).unwrap();
@@ -607,7 +607,7 @@ fn malformed_snapshot_unwinds_every_block() {
     }
     let mut tape = Tape::default();
     let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
-    buffers.write_snapshot(&mut out).unwrap();
+    buffers.write_snapshot(&host, &mut out).unwrap();
     let saved = out.finish().unwrap();
     let other = TestHost::default();
     for (field, corrupt) in [
@@ -701,7 +701,7 @@ fn restore_host_failures() {
         }
         let mut tape = Tape::default();
         let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
-        buffers.write_snapshot(&mut out).unwrap();
+        buffers.write_snapshot(&host, &mut out).unwrap();
         let saved = out.finish().unwrap();
         for (service, count) in [
             (Service::Slots, 2),
@@ -753,7 +753,7 @@ fn forged_capacities_are_rejected_before_reservation() {
         .unwrap();
     let mut tape = Tape::default();
     let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
-    buffers.write_snapshot(&mut out).unwrap();
+    buffers.write_snapshot(&host, &mut out).unwrap();
     out.u64(0).unwrap();
     out.u64(0).unwrap();
     let saved = out.finish().unwrap();
@@ -1026,7 +1026,7 @@ fn immutable_storage_survives_restore() {
         assert!(buffers.get(old).unwrap().0.is_detached());
         let mut tape = Tape::default();
         let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
-        buffers.write_snapshot(&mut out).unwrap();
+        buffers.write_snapshot(&host, &mut out).unwrap();
         let saved = out.finish().unwrap();
         let other = TestHost::default();
         let (mut input, mut live) = Decoder::new(&other, &mut tape, &saved, &policy, 1).unwrap();

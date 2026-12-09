@@ -6,12 +6,12 @@ use std::collections::TryReserveError;
 use std::future::{Future, poll_fn};
 use std::num::NonZeroUsize;
 use std::pin::{Pin, pin};
-use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Barrier};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_host::{Local, RealmSlot, poll, run};
+use jillclimb_host::{Local, RealmSlot, Wakes, poll, run};
 use jillclimb_interpreter::{
     Capability, CompileOptions, DynamicRequest, ExecutionError, ExtensionHost, ExtensionId, Fault,
     FuelPump, FuelState, Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleKey,
@@ -419,8 +419,8 @@ fn single_step_through_host_call_and_allocation() {
          n += pause(32); var b = new Uint8Array(4194304); b[0] = n; b[0]",
         Goal::Script,
     );
-    let wakes = std::sync::Arc::new(jillclimb_host::Wakes::default());
-    let waker = Waker::from(std::sync::Arc::clone(&wakes));
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
     let mut cx = Context::from_waker(&waker);
     let mut task = pin!(realm.execute(&script));
     let mut cpu = 0;
@@ -788,4 +788,146 @@ fn check_search(script: &Program<Vec<u8>>) {
         resumed.budget().used(Resource::Fuel),
         saved.budget().used(Resource::Fuel)
     );
+}
+
+/// One snapshot request follows a turn across CPU and host suspension.
+/// Release wakes the latest poller, and both the effect and image occur once.
+#[test]
+fn snapshot_after_suspended_turn() {
+    let host = Agent::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let realm = Realm::new(&host, &policy);
+    install(&realm);
+    let script = program(SCRIPT, Goal::Script);
+    let mut task = pin!(realm.execute(&script));
+    start(task.as_mut());
+
+    let mut output = Output::new(Encoding::Fixed);
+    let checkpoint = {
+        let mut save = pin!(realm.wait_snapshot(&mut output));
+        let first = Arc::new(Wakes::default());
+        let last = Arc::new(Wakes::default());
+        for wakes in [&first, &last] {
+            let waker = Waker::from(Arc::clone(wakes));
+            assert!(
+                save.as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+        }
+        let mut duplicate = Output::new(Encoding::Fixed);
+        assert!(matches!(
+            run(realm.wait_snapshot(&mut duplicate)),
+            Err(SnapshotError::Busy)
+        ));
+        assert!(duplicate.bytes().is_empty());
+        host.pump
+            .request()
+            .unwrap()
+            .grant(NonZeroUsize::new(1_000_000).unwrap())
+            .unwrap();
+        start(task.as_mut());
+        assert_eq!(last.0.load(SeqCst), 0);
+        assert_eq!(run(task).unwrap(), Value::Number(42.0));
+        assert_eq!(first.0.load(SeqCst), 0);
+        assert_eq!(last.0.load(SeqCst), 1);
+        thread::scope(|s| s.spawn(|| run(save)).join().unwrap()).unwrap()
+    };
+    let mut immediate = Output::new(Encoding::Fixed);
+    run(realm.wait_snapshot(&mut immediate)).unwrap();
+    assert_eq!(immediate.bytes(), output.bytes());
+    let restored = run(Realm::restore(
+        &host,
+        &Policy::default(),
+        &checkpoint,
+        &mut output.input(),
+    ))
+    .unwrap();
+    assert_eq!(
+        run(restored.execute(&program("count", Goal::Script))).unwrap(),
+        Value::Number(42.0)
+    );
+    assert_eq!(host.finished.load(SeqCst), 1);
+}
+
+/// Cancellation wakes only the registered waiter. Retirement during a
+/// later wait wakes it with a permanent error and leaves the writer empty.
+#[test]
+fn interrupt_snapshot_wait() {
+    let host = Agent::default();
+    let realm = Realm::new(&host, &Policy::default());
+    install(&realm);
+    let script = program(SCRIPT, Goal::Script);
+    let mut output = Output::new(Encoding::Fixed);
+    let wakes = Arc::new(Wakes::default());
+    let waker = Waker::from(Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let mut save = pin!(realm.wait_snapshot(&mut output));
+    {
+        let mut task = pin!(realm.execute(&script));
+        start(task.as_mut());
+        let mut withdrawn = Output::new(Encoding::Fixed);
+        {
+            let mut cancelled = pin!(realm.wait_snapshot(&mut withdrawn));
+            assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+            host.cancelled.store(true, SeqCst);
+            realm.wake_snapshot();
+            assert_eq!(wakes.0.load(SeqCst), 1);
+            assert!(matches!(
+                run(cancelled),
+                Err(SnapshotError::Fault(Fault::Cancelled))
+            ));
+        }
+        host.cancelled.store(false, SeqCst);
+        assert!(withdrawn.bytes().is_empty());
+        assert!(save.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(wakes.0.load(SeqCst), 2);
+    assert!(matches!(
+        run(save),
+        Err(SnapshotError::Fault(Fault::InvalidState))
+    ));
+}
+
+/// When a snapshot races a lease release, either the first poll captures
+/// the turn or the releasing thread wakes the registered executor.
+#[test]
+fn snapshot_registration_races_release() {
+    let script = program("6 * 7", Goal::Script);
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    for _ in 0..32 {
+        let host = Agent::default();
+        let realm = Realm::new(&host, &policy);
+        let mut task = pin!(realm.execute(&script));
+        assert!(poll(task.as_mut()).is_pending());
+        host.pump
+            .request()
+            .unwrap()
+            .grant(NonZeroUsize::new(1024).unwrap())
+            .unwrap();
+        let mut output = Output::new(Encoding::Fixed);
+        let mut save = pin!(realm.wait_snapshot(&mut output));
+        let wakes = Arc::new(Wakes::default());
+        let waker = Waker::from(Arc::clone(&wakes));
+        let gate = Barrier::new(2);
+        let result = thread::scope(|s| {
+            let runner = s.spawn(|| {
+                gate.wait();
+                run(task).unwrap()
+            });
+            gate.wait();
+            let result = save.as_mut().poll(&mut Context::from_waker(&waker));
+            assert_eq!(runner.join().unwrap(), Value::Number(42.0));
+            result
+        });
+        let saved = if let Poll::Ready(result) = result {
+            result.unwrap()
+        } else {
+            assert_eq!(wakes.0.load(SeqCst), 1);
+            run(save).unwrap()
+        };
+        assert!(saved.budget().used(Resource::Fuel) > 0);
+    }
 }

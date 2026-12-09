@@ -65,6 +65,22 @@ pub trait BufferHost: Host {
         None
     }
 
+    /// Look up the permanent token for a live, host-retained block. Every
+    /// alias must identify the same block. Never recycle tokens. The host
+    /// owns the registry and retention lifetime. This bounded lookup must
+    /// not perform I/O or change the registry.
+    fn escrow_shared(&self, _key: SharedId) -> Result<Option<SharedToken>, Self::Error> {
+        Ok(None)
+    }
+
+    /// Look up a local grant preauthorized for this authenticated snapshot.
+    /// Knowing a token alone must never confer authority. Prepare the
+    /// grants before restore. This bounded lookup must not perform I/O or
+    /// change the registry. Revoke subsequent accesses via `shared_memory`.
+    fn authorize_shared(&self, _token: SharedToken) -> Result<Option<SharedId>, Self::Error> {
+        Ok(None)
+    }
+
     fn buffer_slots(
         &self,
         count: usize,
@@ -151,7 +167,7 @@ impl<H: BufferHost> Buffers<H> {
         let entry = match slot {
             Slot::Local(entry) => entry,
             Slot::Shared(_) => return Err(BindError::AlreadyBound),
-            Slot::Vacant => return Err(Fault::InvalidState.into()),
+            Slot::Vacant | Slot::Escrow(_) => return Err(Fault::InvalidState.into()),
         };
         if !entry.shape.is_shared() {
             return Err(BindError::WrongKind);
@@ -263,7 +279,7 @@ impl<H: BufferHost> Buffers<H> {
                 Ok(entry.shape)
             }
             Slot::Shared(grant) => grant.resolve(host.shared_memory(grant.key()))?.shape(),
-            Slot::Vacant => Err(Fault::InvalidState),
+            Slot::Vacant | Slot::Escrow(_) => Err(Fault::InvalidState),
         }
     }
 
@@ -275,7 +291,7 @@ impl<H: BufferHost> Buffers<H> {
                 grant.resolve(host.shared_memory(grant.key()))?;
                 Ok(Some(grant.key()))
             }
-            Slot::Vacant => Err(Fault::InvalidState),
+            Slot::Vacant | Slot::Escrow(_) => Err(Fault::InvalidState),
         }
     }
 
@@ -347,7 +363,7 @@ impl<H: BufferHost> Buffers<H> {
         match self.slot(id)? {
             Slot::Local(entry) => Ok((entry.shape, entry.bytes()?)),
             Slot::Shared(_) => Err(Fault::Unsupported),
-            Slot::Vacant => Err(Fault::InvalidState),
+            Slot::Vacant | Slot::Escrow(_) => Err(Fault::InvalidState),
         }
     }
 
@@ -364,6 +380,7 @@ impl<H: BufferHost> Buffers<H> {
 
     pub fn write_snapshot<W>(
         &self,
+        host: &H,
         out: &mut Encoder<'_, H, W>,
     ) -> Result<(), SnapshotError<H::Error, W::Error>>
     where
@@ -372,10 +389,28 @@ impl<H: BufferHost> Buffers<H> {
         out.size(self.count)?;
         for index in 0..self.count {
             let id = BufferId(u32::try_from(index).map_err(|_| Fault::Overflow)?);
-            // TODO(anp) encode a rebinding marker when the snapshot schema
-            // supports external blocks. Never serialize a key or racing data.
+            if let Slot::Shared(grant) = self.slot(id)? {
+                out.check()?;
+                let key = grant.key();
+                let token = host.escrow_shared(key).map_err(Fault::Host)?;
+                out.check()?;
+                let token = token.ok_or(Fault::Unsupported)?;
+                let block = grant.resolve(host.shared_memory(key))?;
+                block.shape()?.write_snapshot(out)?;
+                out.flag(true)?;
+                out.u64(token.get())?;
+                let waiters = block.memory().waiter_capacity();
+                out.flag(waiters.is_some())?;
+                if let Some(capacity) = waiters {
+                    out.size(capacity)?;
+                }
+                continue;
+            }
             let (shape, bytes) = self.get(id)?;
             shape.write_snapshot(out)?;
+            if shape.is_shared() {
+                out.flag(false)?;
+            }
             for &byte in bytes {
                 out.u8(byte)?;
             }
@@ -421,6 +456,25 @@ impl<H: BufferHost> Buffers<H> {
             headers = headers
                 .checked_sub(Buffer::MIN_SNAPSHOT_BYTES)
                 .ok_or(Fault::Overflow)?;
+            if shape.is_shared() && input.flag()? {
+                let token = SharedToken::new(input.u64()?);
+                let waiters = if input.flag()? {
+                    Some(input.size()?)
+                } else {
+                    None
+                };
+                let bytes = SharedMemory::bytes(shape, waiters)?;
+                input.require_remaining(headers)?;
+                input.require_memory(&memory, bytes)?;
+                memory.grow(host, bytes)?;
+                let slot = slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
+                slot.0 = Slot::Escrow(Escrow {
+                    token,
+                    shape,
+                    waiters,
+                });
+                continue;
+            }
             input.require_remaining(
                 headers
                     .checked_add(shape.byte_length())
@@ -439,11 +493,62 @@ impl<H: BufferHost> Buffers<H> {
         Ok(Self { slots, count })
     }
 
+    /// Validate views against the saved length before contacting the host.
+    /// An escrowed block cannot back a saved local wait registration.
+    pub fn snapshot_shape(&self, id: BufferId) -> Result<(Buffer, bool), Fault<H::Error>> {
+        match self.slot(id)? {
+            Slot::Escrow(record) => Ok((record.shape, true)),
+            Slot::Local(entry) => {
+                entry.bytes()?;
+                Ok((entry.shape, false))
+            }
+            Slot::Shared(_) | Slot::Vacant => Err(Fault::InvalidState),
+        }
+    }
+
+    /// Finalize a staged restore only after validating all records, live
+    /// charges and EOF. Discard the entire staged instance on failure.
+    pub fn authorize_shared(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<(), Fault<H::Error>> {
+        for index in 0..self.count {
+            budget.check(host)?;
+            let id = BufferId(u32::try_from(index).map_err(|_| Fault::Overflow)?);
+            let slot = self.slot_mut(id)?;
+            if let Slot::Escrow(record) = slot {
+                let key = host.authorize_shared(record.token).map_err(Fault::Host)?;
+                budget.check(host)?;
+                let key = key.ok_or(Fault::MissingCapability(Capability::SharedMemory))?;
+                let memory = host.shared_memory(key);
+                budget.check(host)?;
+                let memory = memory.ok_or(Fault::MissingCapability(Capability::SharedMemory))?;
+                let token = host.escrow_shared(key).map_err(Fault::Host)?;
+                budget.check(host)?;
+                if token != Some(record.token) {
+                    return Err(Fault::MissingCapability(Capability::SharedMemory));
+                }
+                if memory.waiter_capacity() != record.waiters {
+                    return Err(Fault::SharedBinding(BindingError::Incompatible));
+                }
+                let (grant, _) =
+                    Grant::bind(key, memory, record.shape).map_err(|e| match e.reason() {
+                        Ok(reason) => Fault::SharedBinding(reason),
+                        Err(fault) => fault,
+                    })?;
+                grant.resolve(host.shared_memory(key))?;
+                *slot = Slot::Shared(grant);
+            }
+        }
+        budget.check(host)
+    }
+
     pub fn shared<'h, E>(&self, host: &'h H, id: BufferId) -> Result<Option<Block<'h>>, Fault<E>> {
         match self.slot(id)? {
             Slot::Local(_) => Ok(None),
             Slot::Shared(grant) => Ok(Some(grant.resolve(host.shared_memory(grant.key()))?)),
-            Slot::Vacant => Err(Fault::InvalidState),
+            Slot::Vacant | Slot::Escrow(_) => Err(Fault::InvalidState),
         }
     }
 
@@ -465,7 +570,7 @@ impl<H: BufferHost> Buffers<H> {
         let entry = match self.slot_mut(id)? {
             Slot::Local(entry) => entry,
             Slot::Shared(_) => return Err(Fault::Unsupported),
-            Slot::Vacant => return Err(Fault::InvalidState),
+            Slot::Vacant | Slot::Escrow(_) => return Err(Fault::InvalidState),
         };
         if entry.shape.is_immutable() {
             return Err(Fault::InvalidState);
@@ -632,6 +737,27 @@ enum Slot<B> {
     Vacant,
     Local(Entry<B>),
     Shared(Grant),
+    Escrow(Escrow),
+}
+
+struct Escrow {
+    token: SharedToken,
+    shape: Buffer,
+    waiters: Option<usize>,
+}
+
+/// Opaque snapshot identity for one external block. Carries no grant.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct SharedToken(u64);
+
+impl SharedToken {
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
 }
 
 struct Entry<B> {

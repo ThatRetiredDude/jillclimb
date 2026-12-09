@@ -684,6 +684,11 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
                 assert!(next_job(worker).unwrap());
                 assert!(!worker.has_ready_job().unwrap());
                 assert_eq!(worker.promise_result(root).unwrap(), Some(Value::Undefined));
+                // Missing escrow is final even when the caller is willing to wait.
+                assert!(matches!(
+                    run(worker.wait_snapshot(&mut Output::new(encoding))),
+                    Err(SnapshotError::Fault(Fault::Unsupported))
+                ));
                 assert!(matches!(
                     worker.snapshot(&mut Output::new(encoding)),
                     Err(SnapshotError::Fault(Fault::Unsupported))

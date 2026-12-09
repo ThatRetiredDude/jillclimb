@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Poll;
 
-use jillclimb_interpreter::{ExtensionHost, Host, SharedId, SharedMemory};
+use jillclimb_interpreter::{ExtensionHost, Host, SharedId, SharedMemory, SharedToken};
 
 macro_rules! storage {
     (BufferBytes, buffer_bytes, $element:ty) => {
@@ -27,6 +27,24 @@ macro_rules! storage {
                 2 => Some(self.second),
                 _ => None,
             }
+        }
+
+        fn escrow_shared(&self, key: SharedId) -> io::Result<Option<SharedToken>> {
+            if !self.escrow {
+                return Ok(None);
+            }
+            Ok(self.shared_memory(key).map(|block| {
+                SharedToken::new(if std::ptr::eq(block, self.first) {
+                    u64::MAX
+                } else {
+                    0
+                })
+            }))
+        }
+
+        fn authorize_shared(&self, token: SharedToken) -> io::Result<Option<SharedId>> {
+            self.asked.store(true, Ordering::SeqCst);
+            Ok((self.escrow && token.get() == u64::MAX).then_some(SharedId::new(0)))
         }
 
         async fn buffer_bytes(&self, count: usize) -> io::Result<Self::BufferBytes> {
@@ -57,6 +75,8 @@ pub struct Probe<'a> {
     retargeted: AtomicBool,
     cancel_lookup: AtomicBool,
     imports: bool,
+    escrow: bool,
+    asked: AtomicBool,
 }
 
 impl<'a> Probe<'a> {
@@ -70,7 +90,20 @@ impl<'a> Probe<'a> {
             retargeted: AtomicBool::new(false),
             cancel_lookup: AtomicBool::new(false),
             imports: false,
+            escrow: false,
+            asked: AtomicBool::new(false),
         }
+    }
+
+    /// Name the fixture blocks and authorize only the first for restore.
+    /// Restore maps both of its aliases to key zero.
+    pub const fn with_escrow(mut self) -> Self {
+        self.escrow = true;
+        self
+    }
+
+    pub fn asked_to_authorize(&self) -> bool {
+        self.asked.load(Ordering::SeqCst)
     }
 
     /// Permit queued dynamic requests. Each still needs a separate loader.

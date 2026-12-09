@@ -11,6 +11,7 @@ pub use jillclimb_bigint_store::BigIntHost;
 pub use jillclimb_bootstrap::Pristine;
 pub use jillclimb_buffers::{
     BindError, BindingError, BufferHost, BufferSlot, SharedError, SharedId, SharedMemory,
+    SharedToken,
 };
 pub use jillclimb_builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
 pub use jillclimb_bytecode as bytecode;

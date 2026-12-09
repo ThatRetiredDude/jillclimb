@@ -56,8 +56,11 @@ where
             let Some(ObjectKind::ArrayBuffer(id)) = heap.object_at(waiter.buffer.index())? else {
                 return Err(SnapshotError::Invalid);
             };
-            let shape = buffers.get(id)?.0;
-            if !shape.is_shared() || shape.byte_length().saturating_sub(waiter.byte_offset) < 4 {
+            let (shape, external) = buffers.snapshot_shape(id)?;
+            if external
+                || !shape.is_shared()
+                || shape.byte_length().saturating_sub(waiter.byte_offset) < 4
+            {
                 return Err(SnapshotError::Invalid);
             }
             let Some(ObjectKind::PromiseFunction(Function::Resolve(pair))) =
@@ -92,7 +95,7 @@ where
         let Some(ObjectKind::ArrayBuffer(id)) = heap.object_at(buffer.index())? else {
             return Err(SnapshotError::Invalid);
         };
-        let shape = buffers.get(id)?.0;
+        let (shape, _) = buffers.snapshot_shape(id)?;
         if let Some(ObjectKind::TypedArray { view, .. }) = kind
             && (!view.valid_for(shape)
                 || (!view.is_fixed_length(shape) && !heap.extensible(ObjectId::new(slot))?))

@@ -174,6 +174,7 @@ fn next_job(realm: &Realm<'_, Probe<'_>>) -> bool {
 
 /// A restored guest needs both grants. A racing store followed by notify
 /// must either win the comparison or deliver one reaction in the other agent.
+/// Snapshot waiters must wait for remote delivery even with host escrow.
 #[test]
 fn restored_witness_races_notification() {
     const STACK: usize = 128 * 1024;
@@ -220,7 +221,7 @@ fn exercise_witness(stack: usize) {
                 .unwrap()
                 .with_waiters(&queue)
                 .unwrap();
-            let host = Probe::new(&block, &spare);
+            let host = Probe::new(&block, &spare).with_escrow();
             let mut sender = Realm::new(&host, &policy);
             sender.join_wait_queue(&queue).unwrap();
             let Some(id) = drive(pin!(sender.execute_object(&prepare))).unwrap() else {
@@ -247,6 +248,11 @@ fn exercise_witness(stack: usize) {
             let mut distinct = restore(2);
             distinct.join_wait_queue(&queue).unwrap();
 
+            let react = |realm: &Realm<'_, Probe<'_>>| {
+                assert_eq!(try_eval(realm, &pending).unwrap(), Value::Boolean(true));
+                assert!(next_job(realm));
+                assert_eq!(try_eval(realm, &delivered).unwrap(), Value::Boolean(true));
+            };
             let complete = |queued| {
                 if queued {
                     assert!(matches!(
@@ -254,12 +260,7 @@ fn exercise_witness(stack: usize) {
                         Err(SnapshotError::Busy)
                     ));
                     assert!(next_job(&receiver));
-                    assert_eq!(try_eval(&receiver, &pending).unwrap(), Value::Boolean(true));
-                    assert!(next_job(&receiver));
-                    assert_eq!(
-                        try_eval(&receiver, &delivered).unwrap(),
-                        Value::Boolean(true)
-                    );
+                    react(&receiver);
                 } else {
                     assert_eq!(try_eval(&receiver, &changed).unwrap(), Value::Boolean(true));
                 }
@@ -278,8 +279,20 @@ fn exercise_witness(stack: usize) {
                 receiver.snapshot(&mut Output::new(encoding)),
                 Err(SnapshotError::Busy)
             ));
-            assert_eq!(try_eval(&sender, &notify).unwrap(), Value::Number(1.0));
-            complete(true);
+            let mut image = Output::new(encoding);
+            let checkpoint = {
+                let mut save = pin!(receiver.wait_snapshot(&mut image));
+                assert!(jillclimb_host::poll(save.as_mut()).is_pending());
+                assert_eq!(try_eval(&sender, &notify).unwrap(), Value::Number(1.0));
+                assert!(jillclimb_host::poll(save.as_mut()).is_pending());
+                assert!(next_job(&receiver));
+                run(save).unwrap()
+            };
+            let resumed = restore_realm(&host, &policy, &checkpoint, &image);
+            for realm in [&receiver, &resumed] {
+                react(realm);
+                assert!(!next_job(realm));
+            }
             assert_eq!(try_eval(&sender, &notify).unwrap(), Value::Number(0.0));
             assert_eq!(try_eval(&receiver, &wait).unwrap(), Value::Boolean(false));
             complete(false);

@@ -48,6 +48,17 @@ pub enum Activation {
 }
 
 impl Activation {
+    /// The current snapshot format cannot represent native cleanup.
+    pub const fn disposing(&self) -> bool {
+        matches!(
+            self,
+            Self::Native(Native {
+                resume: Some(Resume::Method(Method::DisposeAsync(_))),
+                ..
+            })
+        )
+    }
+
     /// The pending output of an awaited function or builtin. Async
     /// generator requests hold their capabilities in the request queue.
     pub const fn callbacks(&self) -> Option<Callbacks> {
@@ -137,10 +148,6 @@ impl Native {
             self.resume,
             Some(Resume::Forward(jillclimb_vm_forward::Resume::Forwarded))
         )
-    }
-
-    pub const fn disposing(&self) -> bool {
-        matches!(self.resume, Some(Resume::Method(Method::DisposeAsync(_))))
     }
 
     /// A parked Array factory has no parent register or new target.

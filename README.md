@@ -87,6 +87,57 @@ Allocation waits for the full reservation before calling the host. An
 impossible size, invalid buffer or physical allocation failure can still
 return a fault.
 
+## Snapshot a REPL
+
+After `execute` returns, a guest async function can still be waiting for
+a promise. Its locals, promise reactions and ready jobs belong to the realm
+and can be saved. A [REPL example](tests/suites/snapshot_examples/round_trip.rs)
+saves before resolving a promise in a later turn and again before running
+the queued reaction. Neither save advances the guest.
+
+`realm.snapshot(&mut writer)` tries once. To wait for a safe boundary, poll
+`realm.wait_snapshot(&mut writer)` alongside the application’s event loop.
+It saves on the first poll if possible. Otherwise it registers a waker and
+leaves the writer untouched until the realm is ready.
+
+| Blocker | What the host must keep doing |
+| --- | --- |
+| A top-level operation still holds the lease, including a job waiting on I/O or credit | Poll that operation and supply any required grants. |
+| [Native async disposal](tests/suites/async_dispose/script.rs) is suspended | Resolve the awaited work and drive the cleanup jobs. |
+| An [external atomic waiter](tests/suites/shared_wait/dispatch.rs) is registered | Deliver its notification or process its timeout. |
+
+The waiter never runs guest code. It can remain pending indefinitely.
+A wake requests another readiness check and does not reserve the next turn.
+Schedule the waiter before starting more work if the exact boundary matters.
+Only one request can wait per realm. Another returns `Busy`. Drop the
+future to withdraw it, or publish cancellation and call
+`realm.wake_snapshot()`. An export error such as missing escrow or codec
+failure is final for that request. Discard partial output.
+
+### Shared buffer escrow
+
+[Shared-buffer snapshots](tests/suites/shared_store/test.rs) reconnect to
+live host storage. Peer writes and growth since export remain visible.
+The snapshot includes an opaque `SharedToken`, the saved buffer shape and
+waiter capacity. It contains no external bytes or host grant. Local buffers
+still save their bytes.
+
+1. Before export, retain each block in a host registry. Every alias must
+   map to the same stable token through `BufferHost::escrow_shared`.
+   Never recycle a token or change which block it identifies.
+2. Authenticate the stream and checkpoint together. Scope the receiving
+   host's grants to the tenant and this checkpoint. Prepare any resources
+   and perform I/O before restore.
+3. After validating the stream, links, storage charges and end of input,
+   restore calls `BufferHost::authorize_shared` to obtain a local key.
+   It checks the reverse token mapping, shape, waiter capacity and live
+   grant before publishing the realm. Both registry lookups are bounded,
+   synchronous, fallible and deny by default. Token possession grants no
+   authority. Rejoin the wait queue explicitly if the new realm needs it.
+4. Keep the registry entry available for as long as the checkpoint may
+   be reopened. Keep the block alive for all live grants. The host controls
+   retention and cleanup, including after a failed export or restore.
+
 ## Embedder responsibilities
 
 - **Storage and isolation.** Implement `ParseHost` and `LowerHost` for
@@ -95,7 +146,9 @@ return a fault.
   the requested length. Keep program storage immutable. Interpreter and host
   futures are `Send`. An executor can [poll a suspended operation on another
   thread](tests/suites/threads/test.rs). The operation retains exclusive use
-  of the realm. Re-entry returns `Busy`.
+  of the realm. Re-entry returns `Busy`. Implement `Lock<T>::with` to
+  serialize short updates to the slot. The realm moves state and wakers
+  out of the lock before running operations or waking the executor.
 - **Object handles.** `install` and `execute_object` issue borrowed
   `ObjectHandle`s. Installing on a parent, rebinding a function, binding
   a shared block, `call_object` and `inspect_object` check the handle's
@@ -124,7 +177,8 @@ return a fault.
   write. [Join a wait queue](tests/suites/shared_wait/dispatch.rs) to share
   notifications. Synchronous waits require
   [host permission and scheduling](tests/suites/shared_wait/suspend.rs).
-  Bound blocks and pending external waits prevent snapshots.
+  Bound blocks require escrow for snapshots. External wait registrations
+  must be delivered or expired first.
 - **Budgets.** Start with `Policy::default()` for untrusted inputs. Set each
   [resource](jillclimb/runtime/policy/lib.rs) to `Limit::Finite(n)` or
   `Limit::Unlimited`. Resources other than execution and allocation credit
@@ -144,10 +198,7 @@ return a fault.
   the builder still verifies the entire image.
 - **Snapshots.** [Snapshot between evaluations](tests/suites/snapshot_examples/round_trip.rs)
   using a [host-selected encoding](tests/suites/snapshot_examples/lib.rs).
-  Snapshots can preserve live module namespaces and pending jobs. Suspended
-  async disposal, bound shared blocks and external waits can prevent export
-  even between turns. An active task, including one parked for credit, is
-  busy.
+  Snapshots can preserve live module namespaces and pending jobs.
   Discard partial output. Keep the checkpoint separate from the guest stream.
   Authenticate the pair outside Jillclimb and prevent rollback. Restore
   into a fresh realm under the tighter of saved and current limits. If

@@ -4,8 +4,10 @@
 use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
+use core::future::poll_fn;
 use core::ops::ControlFlow;
 use core::pin::pin;
+use core::task::Poll;
 
 use jillclimb_atomics_wait::NextTimeout;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
@@ -32,7 +34,7 @@ use jillclimb_module_jobs::{Dispatch, ModuleResult};
 use jillclimb_modules::Instance;
 use jillclimb_policy::{Budget, Capability, Fault, Limit, Policy, Resource};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
-use jillclimb_realm_lease::{Changes, ReadLease, Retirement, WriteLease};
+use jillclimb_realm_lease::{Changes, ReadLease, Retirement, Slot, SnapshotWait, WriteLease};
 use jillclimb_regexp_host::PatternHost;
 use jillclimb_shared_wait::{Agent, Delivery, Reason, WaitQueue};
 use jillclimb_snapshot::{
@@ -74,7 +76,7 @@ pub struct Realm<'h, H: Runtime> {
     agent: Option<Agent<'h>>,
     template: Option<&'h Pristine<H>>,
     restored_slots: u32,
-    state: H::Lock<Option<State<H>>>,
+    state: H::Lock<Slot<State<H>>>,
 }
 
 impl<'h, H: Runtime> Realm<'h, H> {
@@ -89,7 +91,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             template: None,
             agent: None,
             restored_slots: 0,
-            state: H::Lock::occupied(Some(state)),
+            state: H::Lock::occupied(Slot::new(state)),
         }
     }
 
@@ -113,6 +115,83 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let Some(lease) = ReadLease::new(&self.state) else {
             return Err(SnapshotError::Busy);
         };
+        let state = lease.state().ok_or(Fault::InvalidState)?;
+        match self.snapshot_blocker(state)? {
+            Some(SnapshotBlocker::ExternalWait) => Err(SnapshotError::Busy),
+            Some(SnapshotBlocker::Disposal) => Err(Fault::Unsupported.into()),
+            None => self.export(state, writer),
+        }
+    }
+
+    /// Save now, or wait for a turn boundary at which all continuations
+    /// can be serialized. The host must continue polling guest operations
+    /// and driving jobs, notifications and timers. This future never runs
+    /// guest code and never touches the writer while waiting.
+    ///
+    /// Only one waiter can register. A second returns `Busy`. Dropping
+    /// the future withdraws the request. Permanent errors are returned
+    /// without retrying an export or its host callbacks.
+    pub async fn wait_snapshot<W>(
+        &self,
+        writer: &mut W,
+    ) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>>
+    where
+        W: Writer + Send,
+    {
+        let wait = SnapshotWait::new(&self.state).ok_or(SnapshotError::Busy)?;
+        poll_fn(|cx| {
+            let lease = wait.acquire(cx.waker());
+            if self.host.cancelled() {
+                return Poll::Ready(Err(Fault::Cancelled.into()));
+            }
+            let Some(lease) = lease else {
+                return Poll::Pending;
+            };
+            let state = lease.state().ok_or(Fault::InvalidState)?;
+            if self.snapshot_blocker(state)?.is_some() {
+                return Poll::Pending;
+            }
+            Poll::Ready(self.export(state, writer))
+        })
+        .await
+    }
+
+    /// After publishing host cancellation, wake a parked snapshot waiter.
+    /// Ordinary lease releases notify the waiter automatically.
+    pub fn wake_snapshot(&self) {
+        Slot::wake(&self.state);
+    }
+
+    fn snapshot_blocker(
+        &self,
+        state: &State<H>,
+    ) -> Result<Option<SnapshotBlocker>, Fault<H::Error>> {
+        state.budget.status()?;
+        if self.host.cancelled() {
+            return Err(Fault::Cancelled);
+        }
+        // The external wait queue must deliver or expire its registration
+        // before a restored copy can safely assume responsibility.
+        if self.agent.as_ref().is_some_and(Agent::occupied) {
+            return Ok(Some(SnapshotBlocker::ExternalWait));
+        }
+        if state
+            .suspensions
+            .any_context(self.host, Activation::disposing)?
+        {
+            return Ok(Some(SnapshotBlocker::Disposal));
+        }
+        Ok(None)
+    }
+
+    fn export<W>(
+        &self,
+        state: &State<H>,
+        writer: &mut W,
+    ) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>>
+    where
+        W: Writer,
+    {
         let State {
             budget,
             heap,
@@ -123,20 +202,12 @@ impl<'h, H: Runtime> Realm<'h, H> {
             buffers,
             suspensions,
             collections,
-        } = lease.state().ok_or(Fault::InvalidState)?;
+        } = state;
         let mut out = Encoder::realm(self.host, writer, budget, suspensions.len())?;
-        // An external registration cannot be duplicated by replaying
-        // guest records. Delivery or timeout must complete first.
-        if let Some(agent) = &self.agent {
-            out.check()?;
-            if agent.occupied() {
-                return Err(SnapshotError::Busy);
-            }
-        }
         out.flag(heap.as_ref().is_some_and(Heap::has_secondary))?;
         programs.write_snapshot(&mut out)?;
         integers.write_snapshot(&mut out)?;
-        buffers.write_snapshot(&mut out)?;
+        buffers.write_snapshot(self.host, &mut out)?;
         out.flag(heap.is_some())?;
         if let Some(heap) = heap {
             collections.write_snapshot(&mut out)?;
@@ -1381,6 +1452,11 @@ impl PartialEq for ObjectHandle<'_> {
     }
 }
 
+enum SnapshotBlocker {
+    ExternalWait,
+    Disposal,
+}
+
 #[derive(Clone, Copy)]
 enum Entry<'a> {
     Script(&'a Program<&'a [u8]>),
@@ -1531,6 +1607,7 @@ impl<H: Runtime> State<H> {
             // Host storage and the reader's EOF check may revoke a grant.
             Environments::authorize_secondary(host, &mut self.budget)?;
         }
+        self.buffers.authorize_shared(host, &mut self.budget)?;
         Ok(())
     }
 
