@@ -9,53 +9,11 @@ use core::num::NonZeroUsize;
 use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
+use climb_credit::{Entries, checked_poll};
 use jillclimb_errors::BytecodeError;
 use jillclimb_shared_binding::BindingError;
 
-// Keep the inventory, finite defaults and exhaustive field access in sync.
-// New resources automatically participate in both presets and boundary tests.
-macro_rules! resources {
-    ($( $(#[$doc:meta])* $name:ident, $field:ident, $default:literal; )+) => {
-        /// Independently configurable quotas, identified by their units and scope.
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub enum Resource {
-            $( $(#[$doc])* $name, )+
-        }
-
-        impl Resource {
-            pub const ALL: &[Self] = &[$(Self::$name,)+];
-        }
-
-        #[derive(Clone, Debug, Eq, PartialEq)]
-        struct Entries<T> {
-            $($field: T,)+
-        }
-
-        impl<T: Copy> Entries<T> {
-            const fn uniform(value: T) -> Self {
-                Self { $($field: value,)+ }
-            }
-
-            const fn get(&self, resource: Resource) -> T {
-                match resource {
-                    $(Resource::$name => self.$field,)+
-                }
-            }
-
-            const fn set(&mut self, resource: Resource, value: T) {
-                match resource {
-                    $(Resource::$name => self.$field = value,)+
-                }
-            }
-        }
-
-        impl Default for Policy {
-            fn default() -> Self {
-                Self { limits: Entries { $($field: Limit::Finite($default),)+ } }
-            }
-        }
-    };
-}
+pub use climb_credit::{Limit, Policy, PumpError, Request, Resource};
 
 /// Services shared by all host interfaces.
 pub trait Host: Sync {
@@ -105,99 +63,6 @@ pub trait Host: Sync {
     /// realm. `None` denies the request. The host owns the random source.
     fn random_bits(&self) -> impl Future<Output = Result<Option<u64>, Self::Error>> + Send {
         ready(Ok(None))
-    }
-}
-
-/// Additional credit needed for the next stage of a running task.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Request {
-    pub resource: Resource,
-    pub minimum: NonZeroUsize,
-    pub maximum: NonZeroUsize,
-}
-
-/// A broken scheduling contract. Running out of credit is never an error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PumpError {
-    Busy,
-    Overflow,
-    InvalidState,
-}
-
-/// Initial execution credit and bounds on other resources.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Policy {
-    limits: Entries<Limit>,
-}
-
-impl Policy {
-    /// Trusted code only. Execution may never finish or may exhaust process resources.
-    pub const fn permissive() -> Self {
-        Self {
-            limits: Entries::uniform(Limit::Unlimited),
-        }
-    }
-
-    pub const fn set(&mut self, resource: Resource, limit: Limit) {
-        self.limits.set(resource, limit);
-    }
-
-    pub const fn limit(&self, resource: Resource) -> Limit {
-        self.limits.get(resource)
-    }
-}
-
-/// Ordered from most restrictive to least restrictive.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum Limit {
-    /// Initial credit for execution fuel and live realm bytes. For other
-    /// resources and standalone operations, an inclusive maximum.
-    Finite(usize),
-    /// Representation bounds, cancellation and capability checks still apply.
-    Unlimited,
-}
-
-resources! {
-    /// UTF-8 source bytes per compilation or cache import. Guest-initiated
-    /// compilations share a cumulative allowance over the realm lifetime.
-    SourceBytes, source_bytes, 1_048_576;
-    /// Scanner and parser work units per compilation or over all guest-initiated
-    /// compilations in a realm.
-    ParseWork, parse_work, 8_388_608;
-    /// Lowering and emission work units per compilation or over all guest-initiated
-    /// compilations in a realm.
-    CompileWork, compile_work, 8_388_608;
-    /// Program storage bytes per compilation or cache import. Guest-initiated
-    /// compilations share a cumulative allowance over the realm lifetime.
-    BytecodeBytes, bytecode_bytes, 16_777_216;
-    /// Logical input bytes per cache import, including its header.
-    ImportBytes, import_bytes, 16_777_216;
-    /// Structural verification work units per compilation or import. Guest-initiated
-    /// compilations share a cumulative allowance over the realm lifetime.
-    VerifyWork, verify_work, 16_777_216;
-    /// Dispatched instructions and metered builtin work units over the realm lifetime.
-    Fuel, fuel, 10_000_000;
-    /// Simultaneously reserved guest and scratch bytes per compilation, import or realm.
-    MemoryBytes, memory_bytes, 67_108_864;
-    /// Live guest stack frames per realm.
-    Frames, frames, 1024;
-    /// Retained modules per realm.
-    Modules, modules, 1024;
-    /// Ready jobs, async generator requests and pending atomic timeouts per realm.
-    Jobs, jobs, 4096;
-    /// Simultaneously outstanding host operations per compilation, import or realm.
-    HostOperations, host_operations, 64;
-    /// Snapshot bytes per export or restore.
-    SnapshotBytes, snapshot_bytes, 67_108_864;
-}
-
-impl Resource {
-    /// Live resources may be released. Cumulative work is never refunded.
-    pub const fn is_live(self) -> bool {
-        matches!(
-            self,
-            Self::MemoryBytes | Self::Frames | Self::Modules | Self::Jobs | Self::HostOperations
-        )
     }
 }
 
@@ -337,13 +202,8 @@ impl Budget {
                     minimum,
                     maximum
                 }));
-                poll_fn(|cx| {
-                    self.poll(host)?;
-                    let grant = future.as_mut().poll(cx);
-                    self.poll(host)?;
-                    grant.map(Ok)
-                })
-                .await?
+                poll_fn(|cx| checked_poll(|| self.poll(host), || future.as_mut().poll(cx).map(Ok)))
+                    .await?
             };
             self.poll(host)?;
             let grant = grant.map_err(|cause| {
@@ -546,10 +406,10 @@ impl Budget {
         let result = {
             let mut request = pin!(start());
             poll_fn(|cx| {
-                guard.check(host)?;
-                let result = request.as_mut().poll(cx);
-                guard.check(host)?;
-                result.map_err(Fault::Host)
+                checked_poll(
+                    || guard.check(host),
+                    || request.as_mut().poll(cx).map_err(Fault::Host),
+                )
             })
             .await
         };

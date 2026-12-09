@@ -1,8 +1,8 @@
 # jillclimb
 
-Implement current ECMA-262 and ECMA-402. Keep lasting project constraints
-here, external requirements beside the code they govern, and executable
-invariants in tests.
+Implement current ECMA-262, ECMA-402 and WebAssembly Core 3.0. Keep lasting
+project constraints here, external requirements beside the code they govern,
+and executable invariants in tests.
 
 ## Build
 
@@ -15,10 +15,12 @@ Use the project's Bazel rules for building Rust.
 * `//jillclimb`: interpreter libraries.
   * `//jillclimb/compiler`: parsers and bytecode emission.
   * `//jillclimb/runtime`: bytecode, interpreter, built-ins.
+* `//willclimb`: WebAssembly interpreter libraries.
+* `//lib/compiler` and `//lib/runtime`: libraries shared by both interpreters.
 * `//tests`
   * `//tests/conformance`: external conformance suites
   * `//tests/oracles`: Bazel config for downloading other JS runtimes.
-  * `//tests/suites`: jillclimb's own integration tests.
+  * `//tests/suites`: integration tests for both interpreters.
 
 ## Rust
 
@@ -44,12 +46,13 @@ Use the project's Bazel rules for building Rust.
   Match over failure states exhaustively whenever attempting internal recovery
   instead of returning to embedder.
 
-### Interpeter libraries
+### Interpreter libraries
 
-This section applies to all guidance underneath `//jillclimb`.
+Apply the same interpreter, architecture and testing rules throughout
+`//jillclimb`, `//willclimb`, `//lib/compiler` and `//lib/runtime`.
 
 The central interpreter libraries are designed to be relatively safe for
-in-process execution of arbitrary JS.
+in-process execution of arbitrary JS and WebAssembly.
 
 * All operations which may block on I/O must be represented as async.await.
 * Must be `#![no_std]`, only using `core` and first-party interpreter libraries.
@@ -72,7 +75,8 @@ Allowances for demo and test code:
 ### Bytecode
 
 * Compile JS source to owned, immutable, versioned bytecode which is suitable
-  for caching.
+  for caching. Preserve the original WebAssembly binary in an owned,
+  immutable, cacheable module with a typed view of its instructions.
 * Bump the version when the bytecode format or semantics change. Retain
   the exact source and compilation options for cache verification.
 
@@ -122,11 +126,11 @@ This guidance applies both to bytecode and interpreter snapshots.
 This guidance applies to tests committed to the source tree. Manual testing
 protocols are at agent discretion.
 
-* 100% compliance is required for the specifications jillclimb implements.
+* 100% compliance is required for the specifications either interpreter implements.
 * Prefer tests in this order
   1. Well known public conformance tests
-  2. Integration tests written in JS
-  3. Integration tests written in a combination of Rust and JS
+  2. Integration tests written in JS or WebAssembly
+  3. Integration tests written in a combination of Rust and guest code
   4. Unit tests
 * Where possible, also run integration tests against one or more test oracles.
 * Each test case should have a short (doc) comment naming the invariants

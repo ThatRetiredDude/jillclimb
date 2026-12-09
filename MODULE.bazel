@@ -21,6 +21,7 @@ register_toolchains("//build/toolchains:all", "@default_rust_toolchains//rustfmt
 register_toolchains("@llvm//toolchain:all")
 
 include("//tests/conformance:upstreams.MODULE.bazel")
+include("//tests/conformance/wasm:upstreams.MODULE.bazel")
 include("//jillclimb/runtime/builtins/time_zone:iana.MODULE.bazel")
 include("//build/generators/ucd:ucd.MODULE.bazel")
 include("//tests/oracles:engines.MODULE.bazel")

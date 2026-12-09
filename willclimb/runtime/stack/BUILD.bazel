@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "stack",
+    src = "lib.rs",
+    visibility = [
+        "//tests/suites/wasm_aggregate:__pkg__",
+        "//willclimb:__subpackages__",
+    ],
+    deps = [
+        "//lib/runtime/credit",
+        "//willclimb/module/types",
+        "//willclimb/module/view",
+        "//willclimb/runtime/memory",
+        "//willclimb/runtime/task",
+        "//willclimb/runtime/value",
+    ],
+)

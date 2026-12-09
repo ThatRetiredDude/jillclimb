@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "wasm_aggregate",
+    src = "test.rs",
+    deps = [
+        "//tests/suites/wasm_host",
+        "//willclimb",
+        "//willclimb/runtime/aggregate",
+        "//willclimb/runtime/memory",
+        "//willclimb/runtime/stack",
+        "//willclimb/runtime/task",
+    ],
+)

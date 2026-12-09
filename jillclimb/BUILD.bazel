@@ -21,7 +21,6 @@ interpreter_library(
         "//jillclimb/runtime/environment",
         "//jillclimb/runtime/extension",
         "//jillclimb/runtime/frames",
-        "//jillclimb/runtime/fuel_pump",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/module_graph",
@@ -33,5 +32,6 @@ interpreter_library(
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/vm",
         "//jillclimb/runtime/vm_call",
+        "//lib/runtime/fuel_pump",
     ],
 )

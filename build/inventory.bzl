@@ -16,13 +16,20 @@ def _crate(target):
         return target[rust_common.test_crate_info].crate
     return target[rust_common.crate_info]
 
+# Shared libraries cannot depend on an engine. Each engine can use itself
+# and the restricted shared libraries, but cannot pull in the other engine.
+INTERPRETERS = {"jillclimb": "jillclimb_", "willclimb": "willclimb_", "lib": "climb_"}
+
 def _check_core_paths(label, args, root, sysroot):
-    library = root + "/jillclimb/"
+    tree = label.package.split("/")[0]
+    libraries = {root + "/lib/" + part + "/": INTERPRETERS["lib"] for part in ["compiler", "runtime"]}
+    if tree != "lib":
+        libraries[root + "/" + tree + "/"] = INTERPRETERS[tree]
     profiler = root + "/build/toolchains/coverage"
     coverage = "-Cinstrument-coverage" in args
     for i, arg in enumerate(args):
         if arg.startswith("--extern"):
-            if not arg.startswith("--extern=jillclimb_") or not arg.split("=")[-1].startswith(library):
+            if not any([arg.startswith("--extern=" + prefix) and arg.split("=")[-1].startswith(path) for path, prefix in libraries.items()]):
                 fail("%s has an external interpreter dependency: %s" % (label, arg))
         elif arg == "-L":
             arg = args[i + 1]
@@ -31,7 +38,7 @@ def _check_core_paths(label, args, root, sysroot):
         elif arg.startswith("-L"):
             if coverage and arg in ["-Lcrate=" + profiler, "-Ldependency=" + profiler]:
                 continue
-            if not arg.startswith("-Ldependency=" + library):
+            if not any([arg.startswith("-Ldependency=" + path) for path in libraries]):
                 fail("%s has an unexpected interpreter search path: %s" % (label, arg))
         else:
             continue
@@ -42,7 +49,8 @@ def check_invocations(target, core_root = None):
     """Check the actions in the actual configuration, including Clippy and metadata builds."""
     crate = _crate(target)
     label = target.label
-    if not crate.name.startswith("jillclimb_") or crate.name.count("jillclimb_") != 1:
+    prefix = INTERPRETERS.get(label.package.split("/")[0], "jillclimb_")
+    if not crate.name.startswith(prefix) or crate.name.count(prefix) != 1:
         fail("%s has invalid crate name %s" % (label, crate.name))
     if crate.name.startswith("jillclimb_probe_") or crate.name == "jillclimb_typecheck_client":
         fail("%s uses a name reserved for compiler controls" % label)
@@ -113,13 +121,13 @@ def _finish_impl(name, visibility, children):
     for r in rules.values():
         rust = "crate_name" in r
         executable = r["kind"].endswith("_binary") or r["kind"] == "genrule" and r.get("executable", False)
-        if tree == "jillclimb" and executable:
+        if tree in INTERPRETERS and executable:
             fail("put build tools and generators under build/")
         if tree == "tests" and (rust or executable) and not r.get("testonly", False):
             fail("%s:%s must be testonly" % (package, r["name"]))
         if not rust:
             continue
-        if tree == "jillclimb":
+        if tree in INTERPRETERS:
             public = r["name"].removesuffix("_core_only")
             if r["kind"] != "rust_library" or rules.get(public, {}).get("kind") != "_boundary":
                 fail("interpreter libraries must use the core-only boundary")
@@ -180,8 +188,10 @@ def _test_impl(ctx):
         if name in crates:
             failures.append("%s and %s share crate name %s" % (crates[name], label, name))
         crates[name] = label
-    if crates.get("jillclimb_interpreter") != Label("//jillclimb"):
-        failures.append("expected public crate jillclimb_interpreter at //jillclimb")
+    for tree in ["jillclimb", "willclimb"]:
+        facade = INTERPRETERS[tree] + "interpreter"
+        if crates.get(facade) != Label("//" + tree):
+            failures.append("expected public crate %s at //%s" % (facade, tree))
     return [AnalysisTestResultInfo(
         success = not failures,
         message = "\n".join(failures) if failures else "%d unique first-party crate names" % len(crates),

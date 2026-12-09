@@ -9,7 +9,7 @@ use core::mem;
 use core::num::NonZeroUsize;
 use core::task::{Poll, Waker};
 
-use jillclimb_policy::{PumpError, Request};
+use climb_credit::{PumpError, Request};
 
 /// A private, inline slot for one pump. Serialize updates and run each
 /// closure exactly once. Construction and updates must not allocate.

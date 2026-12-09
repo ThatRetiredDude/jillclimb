@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "wasm_host",
+    src = "lib.rs",
+    visibility = ["//tests:__subpackages__"],
+    deps = [
+        "//willclimb",
+        "@wasm_test_wast//:wast",
+    ],
+)

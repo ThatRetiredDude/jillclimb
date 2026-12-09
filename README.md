@@ -3,6 +3,7 @@
 Jillclimb is an in-process ECMAScript interpreter for 64-bit hosts. The
 [`jillclimb_interpreter`](jillclimb/lib.rs) crate uses only `core` and first-party
 dependencies. Language and internationalization support are incomplete.
+[Willclimb](#willclimb) provides a separate WebAssembly interpreter.
 
 ## Run the Rust examples
 
@@ -23,6 +24,57 @@ bazel test --nocache_test_results \
   //tests/suites/shared_wait:shared_dispatch_test //tests/suites/shared_wait:shared_suspend_test \
   //tests/suites/snapshot_examples:round_trip //tests/suites/snapshot_examples:rebind
 ```
+
+## Willclimb
+
+[`//willclimb`](willclimb/lib.rs) is a standalone WebAssembly Core 3.0
+interpreter. It uses the same restricted Rust toolchain and host credit
+pump as Jillclimb. With the tools above installed, run
+
+```sh
+bazel build //willclimb
+bazel test -c opt --nocache_test_results //tests/conformance/wasm:core
+bazel test //tests/suites/willclimb:all //tests/suites/wasm_cache:all \
+  //tests/suites/wasm_snapshot:all //tests/suites/wasm_module:all
+```
+
+The [strict runner](tests/conformance/wasm/core.rs) runs all 260 scripts
+and 62,804 assertions in the [pinned core suite](https://github.com/WebAssembly/spec/tree/9b21aa82d4c0505884771e33b4dfa37405b63e88/test/core),
+both fresh and through the module cache. The cached run restores each
+store halfway through the script and again at the end. A test-only WAT
+parser checks 1,284 malformed text assertions. Willclimb decodes, validates and
+executes the binaries. The runner permits no skipped or expected failures.
+Proposal suites, JS bindings, WASI and the component model are outside this
+target.
+
+### Embed a Wasm module
+
+See [one module in two stores](tests/suites/willclimb/example.rs) and the
+[test host](tests/suites/wasm_host/lib.rs). The public crate is
+`willclimb_interpreter`.
+
+* Implement `Storage` for exclusive, stable, fallible in-memory buffers.
+  Only `reserve` may allocate. The host accounts for allocator overhead.
+  `parse` bounds work and storage with fresh `Limits`. A `Module` owns
+  its original binary and validated section and branch indices. The engine
+  interprets the binary through its typed view. Each store borrows the code.
+* Implement `Host` for asynchronous imports and credit requests. Resolve
+  each import to an explicitly granted host key or an export in the same
+  store. Handles and external reference IDs must stay with their store.
+  A store retains instances, objects and exceptions until dropped.
+* Instantiation and invocation take exclusive access to the store.
+  Resume the same future after granting fuel or live storage. A trap ends
+  the call and preserves completed writes. Dropping an unfinished operation
+  can retire the store. Bound the lifetime and cost of host operations.
+* [Cache import](willclimb/cache/lib.rs) checks the version, exact binary
+  and section counts. Counts guide reservations. Validation derives
+  executable metadata anew. The host chooses the encoding.
+* [Snapshot an idle store](tests/suites/wasm_snapshot/test.rs) with an
+  in-memory codec. Authenticate the stream and checkpoint together and
+  guard against rollback. Supply validated modules in allocation order
+  and reauthorize host functions on restore. The current format preserves
+  aliases, spent fuel and storage capacity. Restore checks the tighter
+  policy and does not repeat initializers or start functions.
 
 ## Compile once, run in separate realms
 
@@ -57,7 +109,7 @@ CPU fuel counts cumulative guest work. Storage counts live bytes, including
 both buffers during growth. Freeing a buffer returns its bytes. Starting
 with zero fuel parks the task before it enters guest code.
 
-Use one [`FuelPump`](jillclimb/runtime/fuel_pump/lib.rs) per independently
+Use one [`FuelPump`](lib/runtime/fuel_pump/lib.rs) per independently
 scheduled instance. Supply a `FuelLock` for its inline state and delegate
 `Host::refill` to `self.pump.refill(request)`. After polling the interpreter
 to `Pending`, the scheduler can fund the next step.

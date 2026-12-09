@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "cache",
+    src = "lib.rs",
+    visibility = ["//willclimb:__pkg__"],
+    deps = [
+        "//willclimb/module",
+        "//willclimb/storage",
+    ],
+)

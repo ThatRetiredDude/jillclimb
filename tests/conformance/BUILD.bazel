@@ -81,6 +81,7 @@ test_suite(
         ":promises",
         ":segmentation",
         ":test262",
+        "//tests/conformance/wasm:core",
     ],
     visibility = ["//conformance:__pkg__"],
 )

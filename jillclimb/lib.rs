@@ -7,6 +7,7 @@ use core::pin::pin;
 
 use jillclimb_parser::ParseError;
 
+pub use climb_fuel_pump::{FuelLock, FuelPump, FuelState, FuelTicket, GrantError};
 pub use jillclimb_bigint_store::BigIntHost;
 pub use jillclimb_bootstrap::Pristine;
 pub use jillclimb_buffers::{
@@ -30,7 +31,6 @@ pub use jillclimb_extension::{
     OrdinaryProperty, OwnValue, RealmSetup, SharedArgument, SharedRequest,
 };
 pub use jillclimb_frames::{Frame, FrameHost};
-pub use jillclimb_fuel_pump::{FuelLock, FuelPump, FuelState, FuelTicket, GrantError};
 pub use jillclimb_heap::{HeapHost, HeapSlot};
 pub use jillclimb_jobs::{JobHost, JobSlot};
 pub use jillclimb_lower::{LowerFrame, LowerHost};

@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "float",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/binary:__pkg__",
+        "//jillclimb/runtime/builtins/math:__pkg__",
+        "//willclimb/runtime/numeric:__subpackages__",
+    ],
+)
