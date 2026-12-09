@@ -1,167 +1,138 @@
-# Working on Jillclimb
+# jillclimb
 
 Implement current ECMA-262 and ECMA-402. Keep lasting project constraints
-here, external requirements beside the code they govern and executable
-invariants in tests. See the [README](README.md) for tested embedding examples.
+here, external requirements beside the code they govern, and executable
+invariants in tests.
 
-## Build and layout
+## Build
 
-Use mise and Bazel from the checkout root. Review the pinned configuration
-before trusting it. Keep the repository's sandbox, platform and lint checks.
-Run only trusted builds and native oracle probes.
+`mise` manages the project's tools. Builds and tests are driven by Bazel.
+Use the project's Bazel rules for building Rust.
 
-```sh
-mise trust
-mise install --locked
-export PATH="$(dirname "$(mise which bazel)"):$PATH"
-unset TMPDIR
-test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-mise run format
-bazel test //:crate_inventory_test //build:sandbox_test //conformance/embedder:embedder_test //oracles:smoke_test
-bazel build //...
-bazel test --nocache_test_results //...
-```
+## Source layout
 
-- Use [the shared Rust rules](build/rust.bzl). Keep libraries small, with one
-  module each and narrow, first-party dependencies. Give every first-party
-  Rust crate a unique name with exactly one `jillclimb_` prefix. Keep
-  `//jillclimb` as the stable entry label for `jillclimb_interpreter`.
-- Put host tools and generators in `build/`. Put the front end in
-  `jillclimb/compiler/` and execution and storage in `jillclimb/runtime/`,
-  including `builtins/` and `bytecode/`. Apply the restricted platform to
-  everything under `jillclimb/`, including any optional extensions.
-- Use the selected host platform and test-only targets under `tests/`.
-  Put upstream suites and their host in `tests/conformance/`, pinned engines
-  in `tests/oracles/` and first-party integration tests in `tests/suites/`.
-  Include every package in the crate inventory. Avoid duplicate test labels.
+* `//build`: host tools, code generators, Bazel macros and rules, etc.
+* `//jillclimb`: interpreter libraries.
+  * `//jillclimb/compiler`: parsers and bytecode emission.
+  * `//jillclimb/runtime`: bytecode, interpreter, built-ins.
+* `//tests`
+  * `//tests/conformance`: external conformance suites
+  * `//tests/oracles`: Bazel config for downloading other JS runtimes.
+  * `//tests/suites`: jillclimb's own integration tests.
 
-## Rust and safety
+## Rust
 
-- Use only `core` and first-party `#![no_std]` libraries in the interpreter.
-  Forbid `std`, `alloc`, unsafe code, FFI and implicit allocation. Host tools
-  and tests may use `std`. Use no third-party Rust dependencies.
-- Enforce `-Funsafe_code` on interpreter rustc and Clippy actions in every
-  configuration. Keep `#![forbid(unsafe_code)]` in host roots. Check effective
-  flags, names, toolchains and transitive dependencies. Reject lint caps and
-  forced warnings. Without a source attribute, verify that safe code compiles
-  and that unsafe declarations fail even with `allow` or `expect` overrides.
-  Test rejection of `std` and `alloc` imports separately.
-  Standalone compilation does not inherit Bazel flags.
-- Prevent panics with checked arithmetic and indexing. Wrap only for specified
-  modular operations. Use explicit metered stacks. Forbid native recursion,
-  including mutual calls, traversal and destruction. Keep the 8 KiB frame lint.
-  Measure linked frames and whole call chains separately on bounded stacks
-  with concrete host errors, buffers and futures, including polling and drop.
-- Order modules by documentation, imports, re-exports, constants, public
-  traits, primary types, helpers and tests. Keep impls beside their type,
-  constructors first, then inherent impls from most to least generic, then
-  trait impls. Put helper and error types after their users.
-- Prefer imperative control flow, nominal types, minimal visibility and one
-  implementation of each shared rule. Parse into types that encode established
-  invariants. Keep related operations with their owner. Mark partial work with
-  `TODO(anp)` and the condition for resolving it. Avoid unrelated churn.
-- Give distinct library failures small exhaustive error enums. Forward existing
-  errors where no new failure is possible. Match variants explicitly. Preserve
-  typed causes through the embedding API. Use `Display`, `core::error::Error`
-  and `source` without allocation or disclosure of guest data or host details.
+### General guidance
 
-## Compilation and execution
+* Module layout
+  * Module documentation
+  * Imports
+  * Re-exports
+  * Constants
+  * Public traits
+  * Primary types
+  * Helpers
+  * Tests (which should be `include!()`d from a separate file for better
+    incremental compilation)
+* Keep impls by their type. Put constructors first in impl blocks, then
+  inherent impls from most to least generic, then trait impls. Put helper
+  and error types after their users' impl blocks.
+* Prefer imperative control flow, nominal types, and minimal visibility.
+* Parse, don't validate. Parse into types that encode invariants.
+* Avoid unrelated churn when making changes.
+* Prefer granular exhaustive error enums. Use `thiserror` in demos and tests.
+  Match over failure states exhaustively whenever attempting internal recovery
+  instead of returning to embedder.
 
-- Compile once to owned, immutable, verified bytecode. Execute it asynchronously
-  by reference across independent instances without reparsing. Retain source
-  information required by the language. Keep linkage, grants, budgets and
-  mutable caches in the running instance.
-- Use instruction enums, distinct operand types and a private compact layout
-  for 64-bit processors. Allow for guaranteed tail-call dispatch. Avoid
-  speculative optimization. Separate untrusted records and builders from
-  executable values. Tie handles and leases to their owner, purpose and lifetime.
-- Bind cache compatibility to source identity, options, goal and bytecode
-  version. Meter import and verify all instructions, operands, control flow
-  and references before publication. Verification cannot authenticate a
-  compilation. The embedder controls cache provenance.
+### Interpeter libraries
 
-## Hosts and resources
+This section applies to all guidance underneath `//jillclimb`.
 
-- Give each capability its own provider type and narrow trait. Compose associated
-  providers and locks at the public runtime boundary. Lower-level operations
-  and crates must require only the services they use, with local typed errors.
-  Test standalone providers and their composition in a heterogeneous runtime.
-- Keep interpreter and extension futures `Send` without boxing. Require `Sync`
-  for shared references across suspension. Reject re-entry. Retain exclusive
-  instance ownership without holding locks across host callbacks or suspension.
-  Never block an executor thread.
-- Isolate guests in separate instances. Child realms share resources. Deny
-  ambient authority and nondeterminism. Require explicit grants for effects,
-  module loading, string compilation, shared memory, clocks and scheduling.
-  Validate host inputs, outputs, identities and grants after suspension.
-- Synchronize shared storage across agents and overlapping views. Make atomic
-  updates linearizable. Check cancellation and stage fallible work before
-  irreversible effects. Serialize wait registration with comparison and FIFO
-  notification. Resolve timeout, cancellation and wakeup races exactly once.
-- Use fallible, purpose-specific host storage for every allocation and growth,
-  including temporary state. Never expose a general allocator. Charge all live
-  storage. Check capacities and each changing view at use. Initialize before
-  reading. On failure, cancellation or drop, release reservations, preserve
-  the first cause and prevent partial publication. Retire interrupted instances
-  when their state cannot safely be reused.
-- Give every quota explicit units, scope, finite defaults and independent
-  finite or unlimited overrides. Zero is a real limit. The permissive preset
-  for trusted code disables every optional quota. Unlimited execution can run
-  forever or exhaust process resources. Both presets retain
-  cancellation, authority checks, verification and representation bounds.
-- Meter source, parsing, compilation, import, verification, execution fuel,
-  memory, guest frames, modules, jobs, host operations and snapshots. Keep
-  faults and exhaustion outside guest exception handling. Cache reuse,
-  suspension and restore must never replenish spent budgets or raise limits.
+The central interpreter libraries are designed to be relatively safe for
+in-process execution of arbitrary JS.
 
-## Persistence
+* All operations which may block on I/O must be represented as async.await.
+* Must be `#![no_std]`, only using `core` and first-party interpreter libraries.
+* Must build with `#![forbid(unsafe_code)]`. No FFI allowed.
+* Allocation, arithmetic, and indexing must all be fallible. No panics. Invalid
+  state should be made unrepresentable to the greatest degree possible. Errors
+  must be returned to embedder. Errors should be recoverable where possible.
+* Recursion is disallowed. Respect stack size limits as linted by clippy.
 
-- Use typed, format-neutral cache and snapshot interfaces. Snapshot only idle
-  instances under exclusive ownership. Restore into a fresh instance under
-  the tighter saved and current limits. Preserve aliases, closures, retained
-  code, module linkage, pending jobs and resource usage. Rebind capabilities
-  explicitly. Reject shared state without authority for rebinding or capture.
-- The embedder bounds codec work and authenticates the checkpoint, entire
-  payload and historical writer identity and layout together. Prevent rollback
-  outside the guest. Never infer authority from serialized data.
-- Version schemas and semantics separately from codecs. Declare historical
-  representations, supported forward steps and fallible upgrades beside each
-  owning type. Compose upgrades iteratively, including nested code. Check
-  references in their original domains. Meter work and storage. Reject unknown
-  versions, gaps, incompatible records and trailing input. Identify the failing
-  type and step. Never default missing fields, recompile or trust old verifier
-  results. Apply current validation before publishing any program or realm.
-- Record actual first writers, changes, gaps and reproducible hashed fixtures.
-  Exercise every adjacent step and every origin to current. Resume populated
-  fixtures with both codecs, export again and compare effects, identities and
-  remaining budgets with uninterrupted execution.
+### Demos and tests
+
+Allowances for demo and test code:
+
+* `std`, unsafe code, and dependencies from crates.io are allowed. Prefer
+  dependencies which are pure Rust.
+* Synchronous blocking I/O is allowed where appropriate.
+
+## Architecture
+
+### Bytecode
+
+* Compile JS source to owned, immutable, versioned bytecode which is suitable
+  for caching.
+* Bytecode format or semantic changes much be accompanied by a new version and
+  automatic migration logic whenever possible.
+* Retain source information required for future format migrations.
+
+### Interpreter
+
+* Interpret bytecode by-reference to allow for concurrent execution without
+  multiple copies.
+* Interpreter futures must be `Send` for compatibility with work-stealing
+  executors.
+* Interpreter operations much consume execution fuel and allocation budget.
+  Exhausting these budgets must be recoverable if the embedder decides to
+  allocate more.
+* Structure the interpreter to be sympathetic to 64-bit CPUs. Avoid
+  representations or abstractions that will make future optimizations harder.
+  For example, in the future it should be possible to migrate to guaranteed
+  tail calls.
+* Interpreter state must be snapshottable with a versioned protocol and
+  automatic migration from the most recent old version to the new. Clients
+  should be able to stack successive migrations to get fully up to date.
+  Snapshots can be collected in between any top-level execution.
+
+### Host capabilities
+
+* All side effects or nondeterminism the interpreter can perform are provided as
+  capabilities injected by the embedding host.
+* Use the "smallest" generic trait possible for a given capability to minimize
+  incremental build churn. Keep related responsibilities together, like
+  alloc/free.
+* Handle injected locks conservatively and never hold them across awaits.
+* All host capability traits must have fallible APIs for operations which may
+  reasonably allocate or perform I/O. I/O operations must also be async.await.
+* Prefer task specific allocation APIs over general-purpose allocation.
+
+### Persistence
+
+This guidance applies both to bytecode and interpreter snapshots.
+
+* Allow the embedder to choose the exact encoding of the snapshot state.
+* Snapshot contents must be versioned with automatic migration between
+  versions.
+* Restored instances must behave identically to an instance that was
+  never snapshotted.
 
 ## Testing
 
-- Prefer public integration tests. Give each new test a short doc comment
-  naming its invariant. Pair compile-fail clients with valid uses. Test every
-  quota at zero, at its boundary and beyond. Exercise malformed inputs, storage
-  refusal and changing capacity, suspension, cancellation, drop and retry
-  under both presets. Test cross-thread polling and races with isolated controls.
-- Preserve upstream pins, assertions and inventories. Run upstream scripts
-  only through the bounded interpreter. Keep expectations in the test host.
-  Check completion, error phases, jobs and detached rejections. Retain raw
-  observations. Count unsupported matches and legacy conflicts as failures.
-  Target full conformance in each suite and [supplemental profile](tests/conformance/additional/README.md).
-  Strict tests expose remaining known failures.
+This guidance applies to tests committed to the source tree. Manual testing
+protocols are at agent discretion.
 
-```sh
-bazel test --nocache_test_results --config=strict //conformance:all_suites
-bazel test --nocache_test_results //tests/conformance/additional:all_strict
-```
-
-- Use the pinned Node, Bun and QuickJS-NG engines only for trusted, bounded
-  comparisons. Seed inputs, host responses and schedules. Resolve disagreements
-  against the specification and keep minimized, replayable regressions.
-- Follow the [Bazel source coverage workflow](build/coverage/collect.rs) with
-  pinned Rust and matching LLVM tools. Link the profiler only in test hosts.
-  Include all binaries, subprocesses and shards. Audit every interpreter library,
-  including unmapped and unexecuted code. Report line counts and missed spans
-  by library and in aggregate, plus region, function and branch coverage where
-  supported. Require `covered * 100 > total * 99` over all executable lines.
-  Keep behavioral assertions and all safety checks enabled.
+* 100% compliance is required for the specifications jillclimb implements.
+* Prefer tests in this order
+  1. Well known public conformance tests
+  2. Integration tests written in JS
+  3. Integration tests written in a combination of Rust and JS
+  4. Unit tests
+* Where possible, also run integration tests against one or more test oracles.
+* Each test case should have a short (doc) comment naming the invariants
+  the test protects.
+* Test resource quotas at 0, max, and interesting values in between.
+* Use property and fuzz testing to cover "large" input spaces.
+* Exercise error recovery where feasible.
+* Use the project's coverage workflow to maintain >99% line and branch coverage
+  of interpreter libraries.
