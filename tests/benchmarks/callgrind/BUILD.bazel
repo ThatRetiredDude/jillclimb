@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "callgrind",
+    src = "lib.rs",
+    visibility = ["//tests/benchmarks:__pkg__"],
+    deps = ["//tests/benchmarks/callgrind/events"],
+)

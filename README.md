@@ -14,12 +14,15 @@ bazel run -c opt //bin -- -e '6 * 7'
 bazel run -c opt //bin -- --bounded --fuel 100000 script.js
 bazel run -c opt //bin -- --repl
 bazel test --config=benchmark //tests/benchmarks:all_suites
+bazel test --config=callgrind //tests/benchmarks:all_suites
 ```
 
 The shell starts with unlimited quotas for trusted input. Use `--bounded`
 for the finite host preset and `--help` for individual overrides. The
 pinned benchmarks use unlimited quotas and save per-case results under
-`bazel-testlogs/tests/benchmarks/`.
+`bazel-testlogs/tests/benchmarks/`. On Linux, the [Callgrind
+configuration](tests/benchmarks/README.md#count-instructions-on-linux)
+records machine instructions and call graphs for compilation and execution.
 
 ## Run the Rust examples
 

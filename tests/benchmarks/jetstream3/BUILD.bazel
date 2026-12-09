@@ -1,6 +1,6 @@
-load("//build:rust.bzl", "host_test")
+load("//tests/benchmarks:defs.bzl", "benchmark_test")
 
-host_test(
+benchmark_test(
     name = "jetstream3",
     size = "enormous",
     src = "test.rs",

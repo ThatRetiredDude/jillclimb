@@ -9,8 +9,9 @@ use jillclimb_benchmarks::Suite;
 /// A thrown, rejected, pending or wrong result must never look fast.
 #[test]
 fn only_successful_runs_have_execution_metrics() {
-    let mut suite = Suite::new("controls", 7);
-    suite.run("ready", &[], "", "Promise.resolve().then(() => true)");
+    let mut suite = Suite::new("controls", 8);
+    let ready = "Promise.resolve().then(() => true)";
+    suite.run("ready", &[], "", ready);
     for (name, source) in [
         ("syntax", "if ("),
         ("wrong", "false"),
@@ -21,15 +22,21 @@ fn only_successful_runs_have_execution_metrics() {
         suite.run(name, &[], "", source);
     }
     suite.run("thrown", &[], "", "throw 1");
+    suite.run("repeated", &[], "", ready);
 
     let dir = PathBuf::from(std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());
+    let profiling = std::env::var_os("JILLCLIMB_LOADER").is_some();
     let metrics = std::fs::read_to_string(dir.join("metrics.tsv")).unwrap();
-    assert_eq!(metrics.lines().count(), 8);
+    assert_eq!(metrics.lines().count(), 9);
     for row in metrics.lines().skip(1) {
         let fields: Vec<_> = row.split('\t').collect();
-        if fields[1] == "ready" {
+        if matches!(fields[1], "ready" | "repeated") {
             assert_eq!(fields[2], "PASS");
-            for number in &fields[4..8] {
+            if profiling {
+                assert_eq!(fields[4..6], ["", ""]);
+            }
+            let first = if profiling { 6 } else { 4 };
+            for number in &fields[first..8] {
                 number.parse::<u128>().unwrap();
             }
         } else {
@@ -37,6 +44,29 @@ fn only_successful_runs_have_execution_metrics() {
             assert_eq!(&fields[5..8], ["", "", ""]);
             assert!(!fields[8].is_empty());
         }
+    }
+    if profiling {
+        // Intervening failed cases must neither publish profiles nor change
+        // the machine instruction counts of the successful script.
+        let table = std::fs::read_to_string(dir.join("callgrind.tsv")).unwrap();
+        let mut rows = table.lines();
+        assert!(rows.next().unwrap().starts_with("suite\tcase\tphase\tIr"));
+        let mut counts = Vec::new();
+        for case in ["ready", "repeated"] {
+            for phase in ["compile", "execute"] {
+                let row: Vec<_> = rows.next().unwrap().split('\t').collect();
+                assert_eq!(row[..3], ["controls", case, phase]);
+                let ir: u64 = row[3].parse().unwrap();
+                assert!(ir > 0);
+                counts.push(ir);
+                assert!(dir.join(format!("profiles/{case}.{phase}.out")).is_file());
+            }
+        }
+        assert_eq!(counts[..2], counts[2..]);
+        assert!(rows.next().is_none());
+        assert_eq!(dir.join("profiles").read_dir().unwrap().count(), 4);
+    } else {
+        assert!(!dir.join("callgrind.tsv").exists());
     }
     let limits = std::fs::read_to_string(dir.join("limits.tsv")).unwrap();
     let mut rows = limits.lines();

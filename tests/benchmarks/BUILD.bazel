@@ -1,4 +1,19 @@
-load("//build:rust.bzl", "host_library", "host_test")
+load("//build:rust.bzl", "host_binary", "host_library")
+load(":defs.bzl", "benchmark_test")
+
+config_setting(
+    name = "profile",
+    define_values = {"jillclimb_callgrind": "true"},
+    visibility = ["//visibility:public"],
+)
+
+host_binary(
+    name = "sample",
+    src = "sample.rs",
+    tags = ["manual"],
+    visibility = ["//tests/benchmarks:__subpackages__"],
+    deps = [":benchmarks"],
+)
 
 host_library(
     name = "benchmarks",
@@ -6,6 +21,7 @@ host_library(
     visibility = ["//tests/benchmarks:__subpackages__"],
     deps = [
         "//jillclimb",
+        "//tests/benchmarks/callgrind",
         "//tests/conformance/embedder/services",
         "//tests/conformance/host",
     ],
@@ -21,7 +37,7 @@ test_suite(
     ],
 )
 
-host_test(
+benchmark_test(
     name = "runner_test",
     src = "test.rs",
     data = ["@benchmark_boa//:manifest.tsv"],

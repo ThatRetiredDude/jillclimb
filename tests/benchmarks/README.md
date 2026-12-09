@@ -29,6 +29,110 @@ bazel test --config=benchmark --test_env=BENCH_CASE=richards,deltablue //tests/b
 
 Copy the outputs before rerunning a label. When comparing revisions, alternate optimized builds on the same idle machine. Keep the revisions, build flags, limits and individual samples together. Compare per-case medians and inspect slow runs. Test duration includes setup and failures and is unsuitable for comparing engines.
 
+## Count instructions on Linux
+
+Use [Valgrind Callgrind](https://valgrind.org/docs/manual/cl-manual.html)
+to compare the number of machine instructions executed (`Ir`) on each
+workload. Time spent waiting for a CPU does not add instructions. The
+configurations use the same inputs, checks and unlimited policy as the
+wall-clock tests. They disable test result caching and build optimized
+code with source line information.
+
+Start with the small end-to-end test. It profiles the same asynchronous
+script twice and checks that both phases repeat exactly. A syntax error,
+failed check, guest exception, pending promise or rejection must produce
+no counters.
+
+```sh
+bazel test --config=callgrind //tests/benchmarks:runner_test
+bazel test --config=callgrind --test_env=BENCH_CASE=richards //tests/benchmarks/boa
+out=bazel-testlogs/tests/benchmarks/boa/boa/test.outputs
+cat "$out/callgrind.tsv"
+```
+
+To profile every case, run the following command. **Allow several days
+and tens of GiB of RAM.** Each local test runs serially by default.
+Increase `--local_test_jobs` only if the machine can hold several large
+realms at once. The Bazel timeout is seven days per large or enormous
+shard. Override it with `--test_timeout` if needed.
+
+```sh
+bazel test --config=callgrind //tests/benchmarks:all_suites
+root=bazel-testlogs/tests/benchmarks
+awk 'NR == 1 || FNR > 1' \
+  "$root"/boa/boa/test.outputs/callgrind.tsv \
+  "$root"/sunspider/sunspider/test.outputs/callgrind.tsv \
+  "$root"/jetstream3/jetstream3/shard_*_of_37/test.outputs/callgrind.tsv
+```
+
+Save the outputs before switching profiles or repeating a target. To
+check repeatability for one workload, use `--runs_per_test=2` and
+compare the two TSV files. For an independent Bazel action per case in
+one suite, set `--test_sharding_strategy=forced=N` with its case count.
+
+### Outputs and measurement boundaries
+
+- `callgrind.tsv` identifies each row by `suite`, `case` and `phase`.
+  A full passing run has 216 rows. `compile` includes verification.
+  `execute` includes fresh realm creation, guest setup, checks and
+  teardown, and draining ready jobs. Neither phase counts process startup,
+  reading fixtures, final host checks, writing reports or realm destruction.
+  Add both counts for a cold run.
+- `profiles/<case>.compile.out` and `profiles/<case>.execute.out`
+  contain the original Callgrind call graphs. Open them with KCachegrind
+  or, from the checkout root, run
+  `callgrind_annotate --threshold=100 --auto=no <file>` to list functions.
+  The default threshold can hide the hot functions beneath callers that
+  were already active when counting began. Use the program total. Adding
+  the caller costs would count the same work more than once. Paths and
+  process IDs in the raw files can differ across runs.
+- `metrics.tsv` retains verdicts, fuel, live bytes and adapter notes.
+  Both timing columns are empty during profiling. `limits.tsv` is unchanged.
+  Only validated cases with two complete, nonempty dumps contribute
+  counters. Filtered cases and empty shards contribute none.
+
+### Cache and branch simulation
+
+Use `--config=callgrind-cache` to collect the [simulated cache and branch
+events](https://valgrind.org/docs/manual/cg-manual.html) as well.
+
+```sh
+bazel test --config=callgrind-cache --test_env=BENCH_CASE=richards //tests/benchmarks/boa
+```
+
+The model uses 32 KiB, 8-way instruction and data caches and an 8 MiB,
+16-way last-level cache, all with 64-byte lines. The cache state carries
+over from compilation to execution within a case. The TSV uses
+Callgrind's event names.
+
+| Events | Meaning |
+| --- | --- |
+| `Ir`, `Dr`, `Dw` | Instructions, data reads and data writes |
+| `I1mr`, `D1mr`, `D1mw` | First-level misses for those three events |
+| `ILmr`, `DLmr`, `DLmw` | Last-level misses for those three events |
+| `Bc`, `Bcm`, `Bi`, `Bim` | Conditional branches and mispredictions, indirect branches and mispredictions |
+
+The miss counts depend on address layout and the simulated hardware.
+Use `Ir` for repeatability. Fewer instructions do not guarantee lower
+latency. Check the wall-clock configuration when evaluating a speedup.
+
+### Toolchain and reproducibility
+
+Bazel [fetches and verifies](callgrind/valgrind.bzl) Ubuntu Noble's
+x86-64 or ARM64 Valgrind 3.22.0 and glibc 2.39 packages. It extracts
+the ELF launcher, Callgrind, loader and runtime libraries without
+installing packages. No system Valgrind, debug packages or network
+access are needed at test time. The normal timing configuration does
+not use these tools.
+
+Each case starts a new single-threaded worker with fixed relative paths,
+a clean environment and a deterministic clock and random seed.
+The launcher checks library resolution, masks CPU-specific libc
+optimizations and disables Valgrind configuration files and debug
+downloads. Compare the same architecture, build flags, toolchain and
+event mode. Differences in generated code, CPU features or allocator
+behavior can still affect counts.
+
 ## Workloads
 
 | Label | Inventory | Work per case |
@@ -48,7 +152,7 @@ root=bazel-testlogs/tests/benchmarks
 awk 'NR == 1 || FNR > 1' \
   "$root"/boa/boa/test.outputs/metrics.tsv \
   "$root"/sunspider/sunspider/test.outputs/metrics.tsv \
-  "$root"/jetstream3/jetstream3/shard_*/test.outputs/metrics.tsv
+  "$root"/jetstream3/jetstream3/shard_*_of_37/test.outputs/metrics.tsv
 ```
 
 ## Output and limits

@@ -7,10 +7,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use jillclimb_callgrind::Profiler;
 use jillclimb_host::run;
 use jillclimb_interpreter::{
-    CompileError, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value,
-    compile,
+    CompileError, CompileOptions, ExecutionError, Fault, Limit, Policy, Program, Realm, Resource,
+    Value, compile,
 };
 use jillclimb_services::Services;
 
@@ -23,6 +24,7 @@ pub struct Suite {
     output: File,
     limits: File,
     policy: Policy,
+    profiler: Option<Profiler>,
     validated: usize,
     required: usize,
     shard: usize,
@@ -74,6 +76,7 @@ impl Suite {
             output,
             limits,
             policy: Policy::permissive(),
+            profiler: Profiler::from_env(&output_dir).expect("Callgrind setup failed"),
             validated: 0,
             required: 0,
             shard,
@@ -159,19 +162,23 @@ impl Suite {
         self.record_limits(name);
         let suite = &self.name;
         let size = source.len();
-        let mut compile_ns = None;
-        let result = measure(&source, &self.policy, &mut compile_ns);
+        let mut timing = Timing::default();
+        let result = match &mut self.profiler {
+            Some(profiler) => profiler
+                .run(suite, name, &source)
+                .map_err(|e| format!("profile: {e}").replace(['\n', '\r', '\t'], " ")),
+            None => measure(&source, &self.policy, Some(&mut timing)),
+        };
+        let elapsed = timing.compile_ns.map(|n| n.to_string()).unwrap_or_default();
         let row = match result {
-            Ok(sample) => {
+            Ok((fuel, live_bytes)) => {
                 self.validated += 1;
-                let elapsed = compile_ns.unwrap();
+                let execution = timing.execute_ns.map(|n| n.to_string()).unwrap_or_default();
                 format!(
-                    "{suite}\t{name}\tPASS\t{size}\t{elapsed}\t{}\t{}\t{}\t{note}",
-                    sample.execute_ns, sample.fuel, sample.live_bytes
+                    "{suite}\t{name}\tPASS\t{size}\t{elapsed}\t{execution}\t{fuel}\t{live_bytes}\t{note}"
                 )
             }
             Err(reason) => {
-                let elapsed = compile_ns.map(|n| n.to_string()).unwrap_or_default();
                 format!("{suite}\t{name}\tFAIL\t{size}\t{elapsed}\t\t\t\t{reason}")
             }
         };
@@ -230,28 +237,42 @@ impl Suite {
     }
 }
 
-struct Sample {
-    execute_ns: u128,
-    fuel: usize,
-    live_bytes: usize,
+#[derive(Default)]
+struct Timing {
+    compile_ns: Option<u128>,
+    execute_ns: Option<u128>,
 }
 
-fn measure(source: &str, policy: &Policy, compile_ns: &mut Option<u128>) -> Result<Sample, String> {
+/// Run the same checked sample in the profiler's worker without reading the wall clock.
+///
+/// # Errors
+/// Returns the phase and failure if the workload does not complete successfully.
+pub fn profile(source: &str) -> Result<(usize, usize), String> {
+    measure(source, &Policy::permissive(), None)
+}
+
+fn measure(
+    source: &str,
+    policy: &Policy,
+    mut timing: Option<&mut Timing>,
+) -> Result<(usize, usize), String> {
     // Date comparisons in validator.js require a contemporary reference time.
     const JAN_1_2020_UTC: i64 = 1_577_836_800_000;
     let host = Services::with_clock(JAN_1_2020_UTC);
-    let start = Instant::now();
-    let program = run(compile(&host, source, CompileOptions::default(), policy)).map_err(|e| {
+    let start = timing.as_ref().map(|_| Instant::now());
+    let program = profile_compile(&host, source, policy).map_err(|e| {
         assert!(!matches!(e, CompileError::Fault(Fault::Host(_))), "{e}");
         format!("compile: {e}")
     })?;
-    *compile_ns = Some(start.elapsed().as_nanos());
+    if let Some(t) = &mut timing {
+        t.compile_ns = start.map(|s| s.elapsed().as_nanos());
+    }
 
-    let start = Instant::now();
-    let realm = Realm::new(&host, policy);
-    let value = host.execute(&realm, &program).map_err(execution_error)?;
-    host.drain(&realm).map_err(execution_error)?;
-    let execute_ns = start.elapsed().as_nanos();
+    let start = timing.as_ref().map(|_| Instant::now());
+    let (realm, value) = profile_execute(&host, policy, &program).map_err(execution_error)?;
+    if let Some(t) = timing {
+        t.execute_ns = start.map(|s| s.elapsed().as_nanos());
+    }
 
     // Observing promises and scanning for detached rejections spend fuel.
     // Exclude those host checks from both time and resource measurements.
@@ -270,11 +291,31 @@ fn measure(source: &str, policy: &Policy, compile_ns: &mut Option<u128>) -> Resu
     if realm.has_unhandled_rejection().map_err(execution_error)? {
         return Err("unhandled rejection".into());
     }
-    Ok(Sample {
-        execute_ns,
-        fuel,
-        live_bytes,
-    })
+    Ok((fuel, live_bytes))
+}
+
+// Callgrind toggles collection on entry and return. Keep these two symbols
+// synchronous so their call trees include every poll, through verification
+// and the last ready job, but exclude final observation and teardown.
+#[inline(never)]
+fn profile_compile(
+    host: &Services<'_, '_>,
+    source: &str,
+    policy: &Policy,
+) -> Result<Program<Vec<u8>>, CompileError<TryReserveError>> {
+    run(compile(host, source, CompileOptions::default(), policy))
+}
+
+#[inline(never)]
+fn profile_execute<'h>(
+    host: &'h Services<'static, 'static>,
+    policy: &Policy,
+    program: &Program<Vec<u8>>,
+) -> Result<(Realm<'h, Services<'static, 'static>>, Value), ExecutionError<TryReserveError>> {
+    let realm = Realm::new(host, policy);
+    let value = host.execute(&realm, program)?;
+    host.drain(&realm)?;
+    Ok((realm, value))
 }
 
 fn execution_error(error: ExecutionError<TryReserveError>) -> String {
