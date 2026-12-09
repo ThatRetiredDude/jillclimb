@@ -771,10 +771,17 @@ where
                     .await?;
                 BuiltinStep::Return(Value::Object(object))
             }
+            // Resolved against the original argument list by extension::invoke.
+            HostResult::AliasLocalShared { .. } => return Err(Fault::InvalidState),
             HostResult::DetachArrayBuffer { buffer, key } => {
                 match self.views(stack.budget()).inputs().buffer(buffer) {
                     // Ordinary buffers have an empty [[ArrayBufferDetachKey]].
-                    Ok(backing) if key.is_none() && !backing.shape.is_shared() => {
+                    Ok(backing)
+                        if key.is_none()
+                            && !backing.shape.is_shared()
+                            && !backing.shape.is_protected()
+                            && !backing.shape.is_immutable() =>
+                    {
                         self.buffers.detach(self.host, stack.budget(), backing.id)?;
                         BuiltinStep::Return(Value::Undefined)
                     }

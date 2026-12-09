@@ -78,6 +78,8 @@ impl From<Trap> for Error {
 pub struct Task<'h, H> {
     pub host: &'h H,
     pub policy: Policy,
+    pub memory_pages: usize,
+    pub table_elements: usize,
     fuel: usize,
     restoring: Option<usize>,
     memory: usize,
@@ -89,6 +91,8 @@ impl<'h, H: Host> Task<'h, H> {
             policy,
             fuel: 0,
             restoring: None,
+            memory_pages: usize::MAX,
+            table_elements: usize::MAX,
             memory: 0,
         }
     }

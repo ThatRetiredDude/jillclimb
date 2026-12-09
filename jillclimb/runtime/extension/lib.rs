@@ -274,13 +274,13 @@ impl RealmSetup {
 
 type Bindings = &'static [(&'static str, HostBinding)];
 
-/// Read-only access during a host call. Retained handles are valid only
+/// Scoped access during a host call. Retained handles are valid only
 /// in the originating realm. The host must bound its own external work.
 pub struct HostCall<'a, H: ExtensionHost> {
     heap: &'a Heap<H>,
     integers: &'a BigInts<H>,
     host: &'a H,
-    buffers: &'a Buffers<H>,
+    buffers: &'a mut Buffers<H>,
     pending: &'a mut Option<SharedRequest>,
     receiver: Value,
     args: &'a [Value],
@@ -293,6 +293,67 @@ impl<H: ExtensionHost> HostCall<'_, H> {
 
     pub const fn arguments(&self) -> &[Value] {
         self.args
+    }
+
+    /// Borrow exactly the bytes of a direct, realm-local `BufferSource`.
+    /// Never follow proxies, consult properties or expose external storage.
+    pub fn bytes(&self, index: usize) -> Result<Option<&[u8]>, Fault<H::Error>> {
+        let Some(&Value::Object(object)) = self.args.get(index) else {
+            return Ok(None);
+        };
+        let kind = self.heap.kind(object)?;
+        let buffer = if let ObjectKind::TypedArray { buffer, .. }
+        | ObjectKind::DataView { buffer, .. } = kind
+        {
+            buffer
+        } else {
+            object
+        };
+        let ObjectKind::ArrayBuffer(id) = self.heap.kind(buffer)? else {
+            return Ok(None);
+        };
+        if self.buffers.shared_id(self.host, id)?.is_some() {
+            return Ok(None);
+        }
+        let (shape, bytes) = self.buffers.get(id)?;
+        if shape.is_detached() {
+            return Ok(Some(&[]));
+        }
+        let bounds = if let ObjectKind::TypedArray { view, .. } = kind {
+            view.bounds(shape)
+        } else if let ObjectKind::DataView { view, .. } = kind {
+            view.bounds(shape)
+        } else {
+            return Ok(Some(bytes));
+        };
+        Ok(bounds.ok().and_then(|r| bytes.get(r)))
+    }
+
+    /// Reserve or release the detach key of a direct fixed local buffer.
+    /// Only trusted services owning the buffer should release the key.
+    pub fn protect_buffer(&mut self, index: usize, active: bool) -> Result<(), Fault<H::Error>> {
+        let Some(&Value::Object(object)) = self.args.get(index) else {
+            return Err(Fault::InvalidState);
+        };
+        let ObjectKind::ArrayBuffer(id) = self.heap.kind(object)? else {
+            return Err(Fault::InvalidState);
+        };
+        self.buffers.protect(id, active)
+    }
+
+    /// Writes require an explicitly supplied, mutable, local `ArrayBuffer`.
+    pub fn bytes_mut(&mut self, index: usize) -> Result<Option<&mut [u8]>, Fault<H::Error>> {
+        let Some(&Value::Object(object)) = self.args.get(index) else {
+            return Ok(None);
+        };
+        let ObjectKind::ArrayBuffer(id) = self.heap.kind(object)? else {
+            return Ok(None);
+        };
+        if self.buffers.shape(self.host, id)?.is_shared() {
+            return Ok(None);
+        }
+        let (shape, bytes) = self.buffers.get_mut(id)?;
+        Ok((!shape.is_detached() && !shape.is_immutable()).then_some(bytes))
     }
 
     /// Inspect a direct shared buffer argument without following proxies or
@@ -341,6 +402,12 @@ pub enum HostResult {
     /// Bind one isolated shared array buffer argument to a live host grant.
     /// Return that object to the guest. No data is copied into other agents.
     BindShared(SharedRequest),
+    /// Group successive fixed, isolated shared buffers. Indices refer
+    /// only to direct arguments of the active call.
+    AliasLocalShared {
+        previous: Option<usize>,
+        next: usize,
+    },
     /// Detach an ordinary `ArrayBuffer` after the host call finishes.
     /// An absent key is distinct from a present `undefined`.
     DetachArrayBuffer {
@@ -502,7 +569,7 @@ pub async fn invoke<H>(
     budget: &mut Budget,
     heap: &Heap<H>,
     integers: &BigInts<H>,
-    buffers: &Buffers<H>,
+    buffers: &mut Buffers<H>,
     service: Option<ExtensionId>,
     call: Call<'_>,
 ) -> Result<HostResult, Fault<H::Error>>
@@ -538,6 +605,26 @@ where
             if pending != Some(request) {
                 return Err(Fault::SharedBinding(BindingError::WrongArgument));
             }
+        }
+        HostResult::AliasLocalShared { previous, next } => {
+            let buffer = |i: usize| {
+                let Some(&Value::Object(o)) = call.args.get(i) else {
+                    return Err(Fault::InvalidState);
+                };
+                let ObjectKind::ArrayBuffer(id) = heap.kind(o)? else {
+                    return Err(Fault::InvalidState);
+                };
+                Ok(id)
+            };
+            let previous = previous.map(buffer).transpose()?;
+            let next = buffer(next)?;
+            if let Some(id) = previous {
+                budget
+                    .charge_fuel(host, buffers.shape(host, id)?.byte_length())
+                    .await?;
+            }
+            buffers.bind_local_shared(budget, previous, next)?;
+            return Ok(HostResult::Return(Value::Undefined));
         }
         HostResult::EvaluateScript(source) => check_value(Value::String(source))?,
         HostResult::DetachArrayBuffer { buffer, key } => {

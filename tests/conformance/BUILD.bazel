@@ -82,6 +82,7 @@ test_suite(
         ":segmentation",
         ":test262",
         "//tests/conformance/wasm:core",
+        "//tests/conformance/wasm_js:api",
     ],
     visibility = ["//conformance:__pkg__"],
 )

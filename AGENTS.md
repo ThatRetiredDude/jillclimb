@@ -15,6 +15,7 @@ Use the project's Bazel rules for building Rust.
 * `//jillclimb`: interpreter libraries.
   * `//jillclimb/compiler`: parsers and bytecode emission.
   * `//jillclimb/runtime`: bytecode, interpreter, built-ins.
+* `//extensions`: Optional capabilities. Only this tree may depend on both engines.
 * `//willclimb`: WebAssembly interpreter libraries.
 * `//lib/compiler` and `//lib/runtime`: libraries shared by both interpreters.
 * `//tests`
@@ -49,7 +50,7 @@ Use the project's Bazel rules for building Rust.
 ### Interpreter libraries
 
 Apply the same interpreter, architecture and testing rules throughout
-`//jillclimb`, `//willclimb`, `//lib/compiler` and `//lib/runtime`.
+`//jillclimb`, `//willclimb`, `//extensions`, `//lib/compiler` and `//lib/runtime`.
 
 The central interpreter libraries are designed to be relatively safe for
 in-process execution of arbitrary JS and WebAssembly.

@@ -89,7 +89,7 @@ def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
     if tree == "lib" and not (native.package_name().startswith("lib/runtime/") or native.package_name().startswith("lib/compiler/")):
         fail("put shared interpreter libraries under lib/compiler or lib/runtime")
     if tree not in INTERPRETERS.keys() + ["build", "tests"] or (tree in INTERPRETERS) != (profile == "interpreter"):
-        fail("put interpreter libraries under jillclimb, willclimb or lib and host crates under tests or build")
+        fail("put interpreter libraries under jillclimb, willclimb, extensions or lib and host crates under tests or build")
     if "/" in src or not src.endswith(".rs"):
         fail("crate root must be a local Rust source file")
     if tree == "tests":

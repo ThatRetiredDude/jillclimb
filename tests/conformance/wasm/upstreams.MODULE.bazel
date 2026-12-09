@@ -6,6 +6,11 @@ http_archive(
     build_file_content = """
 exports_files(["LICENSE"])
 filegroup(
+    name = "js_api",
+    srcs = ["harness/testharness.js"] + glob(["js-api/**/*.js"]),
+    visibility = ["//visibility:public"],
+)
+filegroup(
     name = "core",
     srcs = glob(["core/**/*.wast"]),
     visibility = ["//visibility:public"],

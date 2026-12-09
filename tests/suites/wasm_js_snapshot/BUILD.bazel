@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "wasm_js_snapshot",
+    src = "test.rs",
+    deps = [
+        "//extensions/wasm",
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+        "//tests/suites/wasm_host",
+        "//tests/suites/wasm_js_host",
+        "//willclimb",
+    ],
+)

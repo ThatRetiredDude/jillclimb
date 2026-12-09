@@ -493,12 +493,27 @@ impl Notify {
                     let Some(ObjectKind::Promise(promise)) = cx.heap.object_at(slot)? else {
                         continue;
                     };
-                    if promise.waiter().is_some_and(|w| {
-                        w.buffer == address.buffer && w.byte_offset == address.byte_offset
-                    }) {
-                        self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
-                        return Ok(Some(ObjectId::new(slot)));
+                    let Some(waiter) = promise.waiter() else {
+                        continue;
+                    };
+                    if waiter.byte_offset != address.byte_offset {
+                        continue;
                     }
+                    // Two fixed SharedArrayBuffer objects may cover the
+                    // same local word after WebAssembly memory grows.
+                    if waiter.buffer != address.buffer {
+                        let ObjectKind::ArrayBuffer(left) = cx.heap.kind(waiter.buffer)? else {
+                            return Err(Fault::InvalidState);
+                        };
+                        let ObjectKind::ArrayBuffer(right) = cx.heap.kind(address.buffer)? else {
+                            return Err(Fault::InvalidState);
+                        };
+                        if cx.buffers.owner(left)? != cx.buffers.owner(right)? {
+                            continue;
+                        }
+                    }
+                    self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+                    return Ok(Some(ObjectId::new(slot)));
                 }
                 Ok(None)
             }

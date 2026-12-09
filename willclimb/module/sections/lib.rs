@@ -83,6 +83,9 @@ where
     pub const fn new(host: &'a H, available: Limits) -> Self {
         Self { host, available }
     }
+    pub const fn remaining(&self) -> Limits {
+        self.available
+    }
     pub fn charge(&mut self, n: usize) -> Result<(), Error> {
         if self.host.cancelled() {
             return Err(Error::Cancelled);
@@ -182,6 +185,9 @@ pub struct Image<H: Storage> {
     functions: usize,
     bodies: usize,
     pub multiple_supers: bool,
+    pub recursion_groups: usize,
+    pub max_fixed_array: u32,
+    pub max_body_bytes: usize,
 }
 
 impl<H> Image<H>
@@ -212,6 +218,9 @@ where
             functions: 0,
             bodies: 0,
             multiple_supers: false,
+            recursion_groups: 0,
+            max_fixed_array: 0,
+            max_body_bytes: 0,
         };
         m.charge(bytes.len())?;
         let mut r = Reader::new(bytes, 0);
@@ -251,6 +260,9 @@ where
                 12 => image.data_count = Some(s.u32()?),
                 _ => {
                     let count = s.length()?;
+                    if id == 1 {
+                        image.recursion_groups = count;
+                    }
                     if id == 3 {
                         image.functions = count;
                     }
@@ -502,6 +514,7 @@ where
     }
     fn body(&mut self, m: &mut Meter<'_, H>, r: &mut Reader<'_>, i: usize) -> Result<(), Error> {
         let mut s = r.section()?;
+        self.max_body_bytes = self.max_body_bytes.max(s.bytes.len().saturating_sub(s.pos));
         let locals = self.locals.span(&mut s)?;
         let mut total = 0u32;
         for _ in 0..locals.len {
@@ -598,6 +611,9 @@ where
             m.charge(1)?;
             let pc = r.pos;
             let instr = r.instruction()?;
+            if let (0xfb08, Immediate::Pair(_, n)) = (instr.op, instr.arg) {
+                self.max_fixed_array = self.max_fixed_array.max(n);
+            }
             // Every function that names a data segment needs the early count,
             // even if the code is unreachable or the data section is absent.
             if body

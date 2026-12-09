@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "wasm_js_host",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests:__subpackages__"],
+    deps = [
+        "//extensions/wasm",
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/wasm_host",
+        "//willclimb",
+    ],
+)

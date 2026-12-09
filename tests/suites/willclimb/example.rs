@@ -434,3 +434,34 @@ fn cancel_during_growth() {
     host.pump.wake();
     assert_eq!(poll(task.as_mut()), Poll::Ready(Err(Error::Cancelled)));
 }
+
+/// With one grant per unmet charge, memory growth after resume never
+/// re-enters the imported service or asks the adapter to repeat its work.
+#[test]
+fn stepped_credit() {
+    use willclimb_interpreter::Step;
+
+    let host = Local::default();
+    let module = parse(&host, &wat(CALL), Limits::default()).unwrap();
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    policy.set(Resource::MemoryBytes, Limit::Finite(0));
+    let mut store = Store::new(&host, policy);
+    let i = fund(
+        &host,
+        store.instantiate(&module, |_, _, _| Some(Extern::Host(1))),
+    )
+    .unwrap();
+    let f = store.export(i, "run").unwrap();
+    assert!(matches!(
+        fund(&host, store.begin_invoke(f, &[])),
+        Ok(Step::Call { key: 1, .. })
+    ));
+    assert_eq!(store.values().unwrap(), [Value::I32(41)]);
+    assert_eq!(
+        fund(&host, store.resume(Ok(&[Value::I32(41)]))),
+        Ok(Step::Return)
+    );
+    assert_eq!(store.values().unwrap(), [Value::I32(42)]);
+    assert_eq!(host.calls.load(SeqCst), 0);
+}

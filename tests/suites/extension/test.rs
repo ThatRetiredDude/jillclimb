@@ -261,7 +261,7 @@ fn installation_and_binding() {
 /// capability denial bypass guest exception handling.
 #[test]
 fn explicit_completions() {
-    let buffers = Buffers::new();
+    let mut buffers = Buffers::new();
     let integers = BigInts::new();
     let host = Services::default();
     let mut budget = Budget::new(&Policy::permissive());
@@ -284,7 +284,7 @@ fn explicit_completions() {
             &mut budget,
             &heap,
             &integers,
-            &buffers,
+            &mut buffers,
             Some(ExtensionId::new(1)),
             construct
         ))
@@ -297,7 +297,7 @@ fn explicit_completions() {
             &mut budget,
             &heap,
             &integers,
-            &buffers,
+            &mut buffers,
             None,
             call
         )),
@@ -310,7 +310,7 @@ fn explicit_completions() {
             &mut budget,
             &heap,
             &integers,
-            &buffers,
+            &mut buffers,
             Some(ExtensionId::new(i)),
             call,
         ))
@@ -333,7 +333,7 @@ fn explicit_completions() {
 /// call releases its reservation even with optional limits disabled.
 #[test]
 fn suspension_and_quota() {
-    let buffers = Buffers::new();
+    let mut buffers = Buffers::new();
     let integers = BigInts::new();
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
@@ -354,7 +354,7 @@ fn suspension_and_quota() {
                 &mut blocked,
                 &heap,
                 &integers,
-                &buffers,
+                &mut buffers,
                 service,
                 call
             )),
@@ -368,7 +368,7 @@ fn suspension_and_quota() {
                 &mut budget,
                 &heap,
                 &integers,
-                &buffers,
+                &mut buffers,
                 service,
                 call
             ));
@@ -387,7 +387,7 @@ fn suspension_and_quota() {
 /// Invalid arguments and receivers cannot reach a host callback.
 #[test]
 fn validate_before_effects() {
-    let buffers = Buffers::new();
+    let mut buffers = Buffers::new();
     let integers = BigInts::new();
     let host = Services::default();
     let mut budget = Budget::new(&Policy::permissive());
@@ -410,7 +410,7 @@ fn validate_before_effects() {
             &mut budget,
             &heap,
             &integers,
-            &buffers,
+            &mut buffers,
             Some(ExtensionId::new(2)),
             call,
         ))
@@ -424,7 +424,7 @@ fn validate_before_effects() {
 /// Each restored identity needs an explicit grant from the new host.
 #[test]
 fn snapshot_omits_authority() {
-    let buffers = Buffers::new();
+    let mut buffers = Buffers::new();
     let integers = BigInts::new();
     let old = Services::default();
     let limits = Policy::default();
@@ -499,7 +499,7 @@ fn snapshot_omits_authority() {
             &mut resumed,
             &restored,
             &integers,
-            &buffers,
+            &mut buffers,
             unbound,
             call
         )),
@@ -523,7 +523,7 @@ fn snapshot_omits_authority() {
             &mut resumed,
             &restored,
             &integers,
-            &buffers,
+            &mut buffers,
             grant,
             call
         ))

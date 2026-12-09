@@ -22,6 +22,16 @@ impl<H> Module<H>
 where
     H: Storage,
 {
+    // Embeddings may impose syntactic limits that do not apply to Core.
+    pub const fn recursion_groups(&self) -> usize {
+        self.image.recursion_groups
+    }
+    pub const fn max_body_bytes(&self) -> usize {
+        self.image.max_body_bytes
+    }
+    pub const fn max_fixed_array(&self) -> u32 {
+        self.image.max_fixed_array
+    }
     pub fn view(&self) -> View<'_> {
         self.image.view()
     }
@@ -36,12 +46,30 @@ pub fn parse_sized<H>(
 where
     H: Storage,
 {
+    let mut remaining = limits;
+    parse_metered(host, bytes, &mut remaining, layout)
+}
+
+/// Report the remaining allowance even when decoding or validation fails.
+pub fn parse_metered<H>(
+    host: &H,
+    bytes: &[u8],
+    remaining: &mut Limits,
+    layout: &Layout,
+) -> Result<Module<H>, Error>
+where
+    H: Storage,
+{
     if !layout.fits(bytes.len()) {
         return Err(Error::Capacity);
     }
-    let mut meter = Meter::new(host, limits);
-    let mut image = Image::read(&mut meter, bytes, layout)?;
-    willclimb_validation::validate(&mut meter, &mut image)?;
-    meter.charge(0)?;
-    Ok(Module { image })
+    let mut meter = Meter::new(host, *remaining);
+    let result = (|| {
+        let mut image = Image::read(&mut meter, bytes, layout)?;
+        willclimb_validation::validate(&mut meter, &mut image)?;
+        meter.charge(0)?;
+        Ok(Module { image })
+    })();
+    *remaining = meter.remaining();
+    result
 }

@@ -7,7 +7,7 @@ pub use climb_fuel_pump::{FuelLock, FuelPump, FuelState, FuelTicket, GrantError}
 pub use willclimb_cache::{
     CacheError, CacheImage, CacheLayout, MODULE_VERSION, export_cache, import_cache,
 };
-pub use willclimb_engine::{Instance, Store};
+pub use willclimb_engine::{Instance, Step, Store};
 pub use willclimb_module as module;
 pub use willclimb_module::{Error as ParseError, Limits, Module};
 pub use willclimb_snapshot::{

@@ -66,6 +66,25 @@ impl Buffer {
         })
     }
 
+    /// An embedding service owns the detach key of this fixed local block.
+    pub const fn protect(self, active: bool) -> Result<Self, Error> {
+        if !self.is_fixed_length() || !matches!(self.kind, Kind::Ordinary | Kind::Protected) {
+            return Err(Error::WrongKind);
+        }
+        Ok(Self {
+            kind: if active {
+                Kind::Protected
+            } else {
+                Kind::Ordinary
+            },
+            ..self
+        })
+    }
+
+    pub const fn is_protected(self) -> bool {
+        matches!(self.kind, Kind::Protected)
+    }
+
     pub const fn is_immutable(self) -> bool {
         matches!(self.kind, Kind::Immutable)
     }
@@ -128,7 +147,7 @@ impl Buffer {
     }
 
     pub const fn detached(self) -> Result<Self, Error> {
-        if self.is_shared() || self.is_immutable() {
+        if self.is_shared() || self.is_immutable() || self.is_protected() {
             return Err(Error::WrongKind);
         }
         Ok(Self {
@@ -151,6 +170,7 @@ impl Buffer {
             Kind::Shared => 1,
             Kind::Detached => 2,
             Kind::Immutable => 3,
+            Kind::Protected => 4,
         })?;
         out.size(self.length)?;
         out.flag(self.maximum.is_some())?;
@@ -174,11 +194,12 @@ impl Buffer {
             1 => Kind::Shared,
             2 => Kind::Detached,
             3 => Kind::Immutable,
+            4 => Kind::Protected,
             _ => return Err(SnapshotError::Invalid),
         };
         let length = input.size()?;
         let maximum = if input.flag()? {
-            if kind == Kind::Immutable {
+            if matches!(kind, Kind::Immutable | Kind::Protected) {
                 return Err(SnapshotError::Invalid);
             }
             Some(input.size()?)
@@ -194,7 +215,7 @@ impl Buffer {
         match self.kind {
             Kind::Ordinary => Ok(()),
             Kind::Detached => Err(Error::Detached),
-            Kind::Shared | Kind::Immutable => Err(Error::WrongKind),
+            Kind::Shared | Kind::Immutable | Kind::Protected => Err(Error::WrongKind),
         }
     }
 }
@@ -205,6 +226,7 @@ enum Kind {
     Shared,
     Detached,
     Immutable,
+    Protected,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

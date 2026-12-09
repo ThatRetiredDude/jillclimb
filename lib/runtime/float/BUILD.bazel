@@ -4,6 +4,7 @@ interpreter_library(
     name = "float",
     src = "lib.rs",
     visibility = [
+        "//extensions/wasm/operands:__pkg__",
         "//jillclimb/runtime/binary:__pkg__",
         "//jillclimb/runtime/builtins/math:__pkg__",
         "//willclimb/runtime/numeric:__subpackages__",

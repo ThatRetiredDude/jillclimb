@@ -6,7 +6,7 @@ use climb_credit::{Limit, Policy, Resource};
 use willclimb_task::{Error, Host, List, Task, add};
 use willclimb_value::{Extern, Value};
 
-pub const SNAPSHOT_VERSION: u32 = 1;
+pub const SNAPSHOT_VERSION: u32 = 2;
 
 /// Synchronous codecs operate on memory only. The embedder bounds encoded
 /// size and work, performs I/O separately and discards incomplete streams.
@@ -36,7 +36,7 @@ pub enum Record<'a> {
     Binding(Extern),
 }
 impl Record<'_> {
-    fn width(&self) -> Result<usize, Error> {
+    pub fn width(&self) -> Result<usize, Error> {
         match self {
             Self::Count(_) => Ok(8),
             Self::Value(_) => Ok(17),

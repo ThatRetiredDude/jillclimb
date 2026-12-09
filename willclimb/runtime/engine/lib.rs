@@ -42,9 +42,27 @@ macro_rules! capacities {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Instance(usize);
 
+impl Instance {
+    pub const fn index(self) -> usize {
+        self.0
+    }
+}
+
+/// The next action after executing until return or an imported host call.
+/// For Call and Return, the operands are available from `Store::values()`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Step {
+    Return,
+    Instance(Instance),
+    Call { key: u32, function: Extern },
+}
+
 pub struct Store<'a, H: Host> {
     task: Task<'a, H>,
     ready: bool,
+    suspended: List<H, Suspended>,
+    visible: usize,
+    retained: usize,
     modules: List<H, Linked<'a>>,
     addresses: List<H, usize>,
     functions: List<H, Function>,
@@ -67,6 +85,9 @@ impl<'a, H: Host> Store<'a, H> {
         Self {
             task: Task::new(host, policy),
             ready: true,
+            suspended: List::new(host),
+            visible: 0,
+            retained: 0,
             heap: Heap::new(host),
             stack: Stack::new(host),
             modules: List::new(host),
@@ -85,6 +106,12 @@ impl<'a, H: Host> Store<'a, H> {
             payloads: List::new(host),
         }
     }
+    /// Cap subsequent guest and host growth per memory and table.
+    pub const fn limit_growth(&mut self, pages: usize, elements: usize) {
+        self.task.memory_pages = pages;
+        self.task.table_elements = elements;
+    }
+
     pub const fn spent(&self) -> usize {
         self.task.spent()
     }
@@ -95,14 +122,42 @@ impl<'a, H: Host> Store<'a, H> {
         &self.task.policy
     }
 
+    /// Original code of each allocated instance in restore order.
+    pub fn sources(&self) -> impl ExactSizeIterator<Item = &'a [u8]> {
+        self.modules.read().iter().map(|linked| linked.view.bytes)
+    }
+
+    /// Portion of live storage supplied by an adapter through `charge`.
+    pub const fn retained(&self) -> usize {
+        self.retained
+    }
+    /// Meter work and storage retained by an adapter for the store's lifetime.
+    /// The adapter snapshots the corresponding objects alongside this store.
+    pub async fn charge(&mut self, fuel: u64, bytes: usize) -> Result<(), Error> {
+        self.check()?;
+        let retained = add(self.retained, bytes)?;
+        self.task.charge(extent(fuel)?).await?;
+        if bytes != 0 {
+            self.task.reserve(bytes).await?;
+        }
+        self.retained = retained;
+        Ok(())
+    }
+
     /// Capture one idle store. Authenticate the returned checkpoint and
     /// stream together. Code and host authority come from the restoring host.
     pub fn snapshot(&self, writer: &mut impl SnapshotWriter) -> Result<Checkpoint, Error> {
         self.check()?;
+        if self.suspended.count() != 0 {
+            return Err(Error::InvalidState);
+        }
         let mut out = Output::new(&self.task, writer);
         out.count(ix(SNAPSHOT_VERSION)?)?;
         out.count(self.modules.count())?;
         self.write_capacities(&mut out)?;
+        out.count(self.retained)?;
+        out.count(self.task.memory_pages)?;
+        out.count(self.task.table_elements)?;
         for owner in 0..self.modules.count() {
             self.write_instance(owner, &mut out)?;
         }
@@ -168,7 +223,9 @@ impl<'a, H: Host> Store<'a, H> {
         }
         for i in memories..v.memories.len() {
             let addr = self.addr(owner, Item::Memory(index(i)?))?;
-            out.put(Record::Bytes(self.memories.at(addr)?.bytes.read()))?;
+            let mem = self.memories.at(addr)?;
+            out.count(mem.epoch)?;
+            out.put(Record::Bytes(mem.bytes.read()))?;
         }
         for i in tables..v.tables.len() {
             let addr = self.addr(owner, Item::Table(index(i)?))?;
@@ -225,6 +282,10 @@ impl<'a, H: Host> Store<'a, H> {
         }
         store.task.bound(Resource::Modules, modules.len())?;
         pin!(store.read_capacities(&mut input)).await?;
+        store.retained = input.count()?;
+        store.task.memory_pages = input.count()?;
+        store.task.table_elements = input.count()?;
+        store.task.reserve(store.retained).await?;
         for module in modules {
             pin!(store.read_instance(module, &mut input, &mut authorize)).await?;
         }
@@ -254,6 +315,7 @@ impl<'a, H: Host> Store<'a, H> {
         stack.values,
         stack.frames,
         stack.labels,
+        suspended,
     );
 
     async fn read_instance(
@@ -320,13 +382,18 @@ impl<'a, H: Host> Store<'a, H> {
             if self.addr(owner, item)? != usize::MAX {
                 continue;
             }
+            let epoch = input.count()?;
             let saved = input.bytes()?;
             check_length(bounds, saved.len(), PAGE)?;
             let mut bytes = List::new(self.task.host);
             bytes.fill(&mut self.task, saved.len(), 0).await?;
             copy_slice(Some(bytes.write()), Some(saved))?;
             self.bind(owner, item, self.memories.count())?;
-            self.memories.put(Memory { bounds, bytes })?;
+            self.memories.put(Memory {
+                bounds,
+                bytes,
+                epoch,
+            })?;
         }
         for (i, t) in v.tables.iter().enumerate() {
             let item = Item::Table(index(i)?);
@@ -487,6 +554,17 @@ impl<'a, H: Host> Store<'a, H> {
             .iter()
             .find(|e| view.name(e.name) == Ok(name))?
             .item;
+        self.external(instance, item)
+    }
+    pub fn instance(&self, index: usize) -> Result<Instance, Error> {
+        self.check()?;
+        self.modules.read().get(index).ok_or(Error::Argument)?;
+        Ok(Instance(index))
+    }
+    pub fn export_at(&self, instance: Instance, i: usize) -> Option<Extern> {
+        self.external(instance, self.view(instance.0).ok()?.exports.get(i)?.item)
+    }
+    fn external(&self, instance: Instance, item: Item) -> Option<Extern> {
         let addr = self.addr(instance.0, item).ok()?;
         Some(match item {
             Item::Func(_) => Extern::Func(addr),
@@ -496,19 +574,203 @@ impl<'a, H: Host> Store<'a, H> {
             Item::Tag(_) => Extern::Tag(addr),
         })
     }
+    /// The defining module supplies the type index space of an external.
+    pub fn owner(&self, export: Extern) -> Result<View<'a>, Error> {
+        self.check()?;
+        let owner = match export {
+            Extern::Func(i) => self.functions.get(i)?.owner,
+            Extern::Global(i) => self.globals.get(i)?.owner,
+            Extern::Table(i) => self.tables.at(i)?.owner,
+            Extern::Tag(i) => self.tags.get(i)?.owner,
+            Extern::Host(_) | Extern::Memory(_) => return Err(Error::Argument),
+        };
+        self.view(owner)
+    }
+    pub fn function_index(&self, export: Extern) -> Result<u32, Error> {
+        self.check()?;
+        let Extern::Func(i) = export else {
+            return Err(Error::Argument);
+        };
+        Ok(self.functions.get(i)?.index)
+    }
+    pub fn signature(&self, export: Extern) -> Result<(&'a [ValType], &'a [ValType]), Error> {
+        let view = self.owner(export)?;
+        let ty = match export {
+            Extern::Func(i) => get(view.funcs, self.functions.get(i)?.index)?.ty,
+            Extern::Tag(i) => self.tags.get(i)?.ty,
+            Extern::Host(_) | Extern::Memory(_) | Extern::Table(_) | Extern::Global(_) => {
+                return Err(Error::Argument);
+            }
+        };
+        Ok(view.signature(ty)?)
+    }
+    pub fn pending_call(&self) -> Result<Extern, Error> {
+        self.check()?;
+        let call = self.suspended.read().last().ok_or(Error::Argument)?;
+        Ok(Extern::Func(call.addr))
+    }
+
+    /// Instantiate a one-global module using a host-supplied initial value.
+    /// Its module defines the type and participates in ordinary persistence.
+    pub async fn new_global(
+        &mut self,
+        module: &'a Module<H>,
+        value: Value,
+    ) -> Result<Extern, Error> {
+        let View {
+            globals: [_],
+            types: [],
+            imports: [],
+            funcs: [],
+            tables: [],
+            memories: [],
+            tags: [],
+            elements: [],
+            data: [],
+            ..
+        } = module.view()
+        else {
+            return Err(Error::Argument);
+        };
+        self.check()?;
+        self.ready = false;
+        let result = self.create_global(module, value).await;
+        self.finish(&result);
+        result
+    }
+
+    async fn create_global(
+        &mut self,
+        module: &'a Module<H>,
+        value: Value,
+    ) -> Result<Extern, Error> {
+        let owner = self.register(module).await?;
+        let ty = get(module.view().globals, 0)?;
+        if !self.accept(owner, value, ty.ty).await? {
+            self.addresses.pop()?;
+            self.modules.pop()?;
+            return Err(Error::Argument);
+        }
+        let addr = self.globals.count();
+        self.globals
+            .push(&mut self.task, Variable { owner, ty, value })
+            .await?;
+        self.bind(owner, Item::Global(0), addr)?;
+        Ok(Extern::Global(addr))
+    }
+    pub fn global_type(&self, export: Extern) -> Result<Global, Error> {
+        let i = self.global_address(export)?;
+        Ok(self.globals.get(i)?.ty)
+    }
+    pub async fn global_set(&mut self, export: Extern, value: Value) -> Result<(), Error> {
+        let i = self.global_address(export)?;
+        let var = self.globals.get(i)?;
+        if !var.ty.mutable {
+            return Err(Error::Argument);
+        }
+        self.task.charge(1).await?;
+        if !self.accept(var.owner, value, var.ty.ty).await? {
+            return Err(Error::Argument);
+        }
+        self.globals.edit(i)?.value = value;
+        Ok(())
+    }
     pub fn global(&self, export: Extern) -> Result<Value, Error> {
+        let i = self.global_address(export)?;
+        Ok(self.globals.get(i)?.value)
+    }
+    pub fn table_type(&self, export: Extern) -> Result<(RefType, Bounds, usize), Error> {
+        let i = self.table_address(export)?;
+        let t = self.tables.at(i)?;
+        Ok((t.ty, t.bounds, t.items.count()))
+    }
+    pub fn table_get(&self, export: Extern, slot: usize) -> Result<Value, Error> {
+        let i = self.table_address(export)?;
+        Ok(*self
+            .tables
+            .at(i)?
+            .items
+            .read()
+            .get(slot)
+            .ok_or(Trap::TableBounds)?)
+    }
+    pub async fn table_set(
+        &mut self,
+        export: Extern,
+        slot: usize,
+        value: Value,
+    ) -> Result<(), Error> {
+        let addr = self.table_value(export, value).await?;
+        *self
+            .tables
+            .edit(addr)?
+            .items
+            .write()
+            .get_mut(slot)
+            .ok_or(Trap::TableBounds)? = value;
+        Ok(())
+    }
+    pub async fn table_grow(
+        &mut self,
+        export: Extern,
+        delta: usize,
+        value: Value,
+    ) -> Result<Value, Error> {
+        let addr = self.table_value(export, value).await?;
+        let t = self.tables.edit(addr)?;
+        grow(&mut self.task, &mut t.items, t.bounds, delta, 1, value).await
+    }
+    async fn table_value(&mut self, export: Extern, value: Value) -> Result<usize, Error> {
+        let i = self.table_address(export)?;
+        self.task.charge(1).await?;
+        let t = self.tables.at(i)?;
+        if !self.accept(t.owner, value, ValType::Ref(t.ty)).await? {
+            return Err(Error::Argument);
+        }
+        Ok(i)
+    }
+    pub fn memory_type(&self, export: Extern) -> Result<Bounds, Error> {
+        let i = self.memory_address(export)?;
+        Ok(self.memories.at(i)?.bounds)
+    }
+    /// Successful growth invalidates external views even when the delta is zero.
+    pub fn memory_epoch(&self, export: Extern) -> Result<usize, Error> {
+        let i = self.memory_address(export)?;
+        Ok(self.memories.at(i)?.epoch)
+    }
+    pub fn memory_mut(&mut self, export: Extern) -> Result<&mut [u8], Error> {
+        let i = self.memory_address(export)?;
+        Ok(self.memories.edit(i)?.bytes.write())
+    }
+    pub async fn memory_grow(&mut self, export: Extern, delta: usize) -> Result<Value, Error> {
+        let i = self.memory_address(export)?;
+        self.task.charge(1).await?;
+        self.memories.edit(i)?.grow(&mut self.task, delta).await
+    }
+    pub fn memory(&self, export: Extern) -> Result<&[u8], Error> {
+        let i = self.memory_address(export)?;
+        Ok(self.memories.at(i)?.bytes.read())
+    }
+    fn global_address(&self, export: Extern) -> Result<usize, Error> {
         self.check()?;
         let Extern::Global(i) = export else {
             return Err(Error::Argument);
         };
-        Ok(self.globals.get(i)?.value)
+        Ok(i)
     }
-    pub fn memory(&self, export: Extern) -> Result<&[u8], Error> {
+    fn table_address(&self, export: Extern) -> Result<usize, Error> {
+        self.check()?;
+        let Extern::Table(i) = export else {
+            return Err(Error::Argument);
+        };
+        Ok(i)
+    }
+    fn memory_address(&self, export: Extern) -> Result<usize, Error> {
         self.check()?;
         let Extern::Memory(i) = export else {
             return Err(Error::Argument);
         };
-        Ok(self.memories.at(i)?.bytes.read())
+        Ok(i)
     }
     fn check(&self) -> Result<(), Error> {
         if !self.ready {
@@ -585,12 +847,51 @@ impl<'a, H: Host> Store<'a, H> {
         module: &'a Module<H>,
         resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
     ) -> Result<Instance, Error> {
+        let Step::Instance(i) = pin!(self.link(module, resolve, false)).await? else {
+            return Err(Error::InvalidState);
+        };
+        Ok(i)
+    }
+
+    /// Like instantiate, but return each imported host call in the start function.
+    pub async fn begin_instantiate(
+        &mut self,
+        module: &'a Module<H>,
+        resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
+    ) -> Result<Step, Error> {
+        pin!(self.link(module, resolve, true)).await
+    }
+
+    async fn link(
+        &mut self,
+        module: &'a Module<H>,
+        resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
+        stepping: bool,
+    ) -> Result<Step, Error> {
         self.check()?;
         self.ready = false;
-        let result = pin!(self.create(module, resolve)).await;
+        self.reset();
+        let result = pin!(self.create(module, resolve, stepping)).await;
         self.finish(&result);
         result
     }
+
+    // A nested entry owns only the suffix above the last suspended call.
+    fn reset(&mut self) {
+        if let Some(c) = self.suspended.read().last() {
+            self.stack.frames.truncate(c.frames);
+            self.stack.labels.truncate(c.labels);
+            self.stack.values.truncate(c.values);
+            self.visible = c.values;
+        } else {
+            self.stack.clear();
+            self.visible = 0;
+        }
+    }
+    fn floor(&self) -> usize {
+        self.suspended.read().last().map_or(0, |c| c.frames)
+    }
+
     fn finish<T>(&mut self, result: &Result<T, Error>) {
         self.ready = match result {
             Ok(_)
@@ -614,14 +915,15 @@ impl<'a, H: Host> Store<'a, H> {
             ) => false,
         };
         if result.is_err() {
-            self.stack.clear();
+            self.reset();
         }
     }
     async fn create(
         &mut self,
         module: &'a Module<H>,
         mut resolve: impl FnMut(&Self, &str, &str) -> Option<Extern> + Send,
-    ) -> Result<Instance, Error> {
+        stepping: bool,
+    ) -> Result<Step, Error> {
         let base = self.addresses.count();
         let types = self.identities.count();
         let funcs = self.functions.count();
@@ -649,10 +951,10 @@ impl<'a, H: Host> Store<'a, H> {
         pin!(self.initialize(owner)).await?;
         if let Some(start) = v.start {
             let addr = self.addr(owner, Item::Func(start))?;
-            pin!(self.run(addr)).await?;
+            return pin!(self.run(Some(addr), Some(Instance(owner)), stepping)).await;
         }
         self.task.check()?;
-        Ok(Instance(owner))
+        Ok(Step::Instance(Instance(owner)))
     }
     async fn register(&mut self, module: &'a Module<H>) -> Result<usize, Error> {
         let v = module.view();
@@ -660,7 +962,6 @@ impl<'a, H: Host> Store<'a, H> {
         self.task.bound(Resource::Modules, add(owner, 1)?)?;
         self.task.bound(Resource::BytecodeBytes, v.bytes.len())?;
         self.task.charge(v.bytes.len()).await?;
-        self.stack.clear();
         let base = self.addresses.count();
         let types = self.identities.count();
         let linked = Linked::new(&v, base, types, self.data.count(), self.elements.count())?;
@@ -789,7 +1090,14 @@ impl<'a, H: Host> Store<'a, H> {
             bytes.fill(&mut self.task, len, 0).await?;
             self.bind(owner, item, self.memories.count())?;
             self.memories
-                .push(&mut self.task, Memory { bounds, bytes })
+                .push(
+                    &mut self.task,
+                    Memory {
+                        bounds,
+                        bytes,
+                        epoch: 0,
+                    },
+                )
                 .await?;
         }
         self.allocate_values(owner).await
@@ -928,6 +1236,32 @@ impl<'a, H: Host> Store<'a, H> {
 
     /// Run one top-level call. Results borrow the reusable operand stack.
     pub async fn invoke(&mut self, export: Extern, args: &[Value]) -> Result<&[Value], Error> {
+        pin!(self.enter(export, args, false)).await?;
+        self.values()
+    }
+
+    /// Pause at each imported host call. The embedder may enter this store
+    /// again from that call, then resume the suspended calls in LIFO order.
+    pub async fn begin_invoke(&mut self, export: Extern, args: &[Value]) -> Result<Step, Error> {
+        pin!(self.enter(export, args, true)).await
+    }
+
+    /// Results or arguments of the last successful step, until the next entry.
+    pub fn values(&self) -> Result<&[Value], Error> {
+        self.check()?;
+        self.stack
+            .values
+            .read()
+            .get(self.visible..)
+            .ok_or(Error::InvalidState)
+    }
+
+    async fn enter(
+        &mut self,
+        export: Extern,
+        args: &[Value],
+        stepping: bool,
+    ) -> Result<Step, Error> {
         self.check()?;
         let Extern::Func(addr) = export else {
             return Err(Error::Argument);
@@ -940,11 +1274,10 @@ impl<'a, H: Host> Store<'a, H> {
             return Err(Error::Argument);
         }
         self.ready = false;
-        self.stack.clear();
-        let result = pin!(self.start(addr, f.owner, args, params)).await;
+        self.reset();
+        let result = pin!(self.start(addr, f.owner, args, params, stepping)).await;
         self.finish(&result);
-        result?;
-        Ok(self.stack.values.read())
+        result
     }
     async fn start(
         &mut self,
@@ -952,7 +1285,8 @@ impl<'a, H: Host> Store<'a, H> {
         owner: usize,
         args: &[Value],
         params: &[ValType],
-    ) -> Result<(), Error> {
+        stepping: bool,
+    ) -> Result<Step, Error> {
         self.task.charge(add(args.len(), 1)?).await?;
         self.stack.values.room(&mut self.task, args.len()).await?;
         for (arg, ty) in args.iter().zip(params) {
@@ -961,9 +1295,58 @@ impl<'a, H: Host> Store<'a, H> {
             }
             self.stack.values.put(*arg)?;
         }
-        pin!(self.run(addr)).await
+        pin!(self.run(Some(addr), None, stepping)).await
     }
-    async fn call(&mut self, addr: usize, tail: bool) -> Result<(), Error> {
+
+    /// Supply the most recent suspended call's results or throw into its
+    /// Wasm frames. Invalid results abort only this entry.
+    pub async fn resume(&mut self, reply: Result<&[Value], Error>) -> Result<Step, Error> {
+        self.check()?;
+        if self.suspended.count() == 0 {
+            return Err(Error::Argument);
+        }
+        self.ready = false;
+        self.reset();
+        let c = self.suspended.pop()?;
+        self.visible = self.suspended.read().last().map_or(0, |p| p.values);
+        self.stack.values.truncate(c.start);
+        let result = pin!(self.reply(c, reply)).await;
+        self.finish(&result);
+        result
+    }
+
+    async fn reply(&mut self, c: Suspended, reply: Result<&[Value], Error>) -> Result<Step, Error> {
+        if let Err(Error::Exception(id)) = reply {
+            pin!(self.unwind(id)).await?;
+        } else {
+            let values = reply?;
+            let f = self.functions.get(c.addr)?;
+            let v = self.view(f.owner)?;
+            let (_, results) = v.signature(get(v.funcs, f.index)?.ty)?;
+            if results.len() != values.len() {
+                return Err(Error::Argument);
+            }
+            self.stack
+                .values
+                .room(&mut self.task, results.len())
+                .await?;
+            for (value, ty) in values.iter().zip(results) {
+                if !self.accept(f.owner, *value, *ty).await? {
+                    return Err(Error::Argument);
+                }
+                self.stack.values.put(*value)?;
+            }
+        }
+        pin!(self.run(None, c.instance, true)).await
+    }
+
+    async fn call(
+        &mut self,
+        addr: usize,
+        tail: bool,
+        instance: Option<Instance>,
+        stepping: bool,
+    ) -> Result<Option<Step>, Error> {
         let f = self.functions.get(addr)?;
         let v = self.view(f.owner)?;
         let func = get(v.funcs, f.index)?;
@@ -972,12 +1355,33 @@ impl<'a, H: Host> Store<'a, H> {
             self.stack.tail(&mut self.task, params.len()).await?;
         }
         if let Some(key) = f.host {
-            self.task.bound(Resource::HostOperations, 1)?;
+            self.task
+                .bound(Resource::HostOperations, add(self.suspended.count(), 1)?)?;
             self.task
                 .charge(add(params.len(), add(results.len(), 1)?)?)
                 .await?;
             let start = sub(self.stack.values.count(), params.len())?;
             let out = self.stack.values.count();
+            if stepping {
+                self.suspended
+                    .push(
+                        &mut self.task,
+                        Suspended {
+                            addr,
+                            instance,
+                            start,
+                            values: out,
+                            labels: self.stack.labels.count(),
+                            frames: self.stack.frames.count(),
+                        },
+                    )
+                    .await?;
+                self.visible = start;
+                return Ok(Some(Step::Call {
+                    key,
+                    function: Extern::Func(addr),
+                }));
+            }
             self.stack
                 .values
                 .room(&mut self.task, results.len())
@@ -1001,14 +1405,28 @@ impl<'a, H: Host> Store<'a, H> {
                     return Err(Error::Argument);
                 }
             }
-            self.stack.keep(&mut self.task, start, results.len()).await
+            self.stack
+                .keep(&mut self.task, start, results.len())
+                .await?;
         } else {
-            self.stack.call(&mut self.task, f.owner, v, func).await
+            self.stack.call(&mut self.task, f.owner, v, func).await?;
         }
+        Ok(None)
     }
-    async fn run(&mut self, addr: usize) -> Result<(), Error> {
-        pin!(self.call(addr, false)).await?;
-        while let Some(frame) = self.stack.frames.read().last().copied() {
+    async fn run(
+        &mut self,
+        addr: Option<usize>,
+        instance: Option<Instance>,
+        stepping: bool,
+    ) -> Result<Step, Error> {
+        if let Some(addr) = addr
+            && let Some(step) = pin!(self.call(addr, false, instance, stepping)).await?
+        {
+            return Ok(step);
+        }
+        let floor = self.floor();
+        while self.stack.frames.count() > floor {
+            let frame = self.stack.frame()?;
             self.task.charge(1).await?;
             let owner = frame.owner;
             let v = self.view(owner)?;
@@ -1024,7 +1442,14 @@ impl<'a, H: Host> Store<'a, H> {
             let ins = decode(v.bytes, frame.pc)?;
             self.stack.jump(ins.next)?;
             match (ins.op, ins.arg) {
-                (0..=0x15 | 0x1f | 0xd5 | 0xd6 | 0xfb18 | 0xfb19, _) => {
+                (0x10..=0x15, _) => {
+                    let addr = self.callee(owner, ins).await?;
+                    let tail = matches!(ins.op, 0x12 | 0x13 | 0x15);
+                    if let Some(step) = pin!(self.call(addr, tail, instance, stepping)).await? {
+                        return Ok(step);
+                    }
+                }
+                (0..=0x0f | 0x1f | 0xd5 | 0xd6 | 0xfb18 | 0xfb19, _) => {
                     pin!(self.control(frame, ins)).await?
                 }
                 (0x1a, _) => {
@@ -1072,8 +1497,10 @@ impl<'a, H: Host> Store<'a, H> {
                 _ => pin!(self.operand(owner, ins)).await?,
             }
         }
-        self.task.check()
+        self.task.check()?;
+        Ok(instance.map_or(Step::Return, Step::Instance))
     }
+
     async fn control(
         &mut self,
         frame: willclimb_stack::Frame,
@@ -1111,10 +1538,6 @@ impl<'a, H: Host> Store<'a, H> {
             (0x0f, _) => {
                 let depth = sub(sub(self.stack.labels.count(), 1)?, frame.labels)?;
                 self.stack.branch(&mut self.task, depth).await?;
-            }
-            (0x10..=0x15, _) => {
-                let addr = self.callee(owner, ins).await?;
-                pin!(self.call(addr, matches!(ins.op, 0x12 | 0x13 | 0x15))).await?;
             }
             (0xd5 | 0xd6, Immediate::U32(idx)) => {
                 let v = self.stack.values.pop()?;
@@ -1241,15 +1664,7 @@ impl<'a, H: Host> Store<'a, H> {
                     Reference::Host(key) => Reference::Extern(key),
                     Reference::InternalExtern(i) => self.wrapped.get(i)?,
                     Reference::I31(_) | Reference::Struct(_) | Reference::Array(_) => {
-                        self.task.charge(self.wrapped.count()).await?;
-                        let i = if let Some(i) = self.wrapped.read().iter().position(|w| *w == r) {
-                            i
-                        } else {
-                            let i = self.wrapped.count();
-                            self.wrapped.push(&mut self.task, r).await?;
-                            i
-                        };
-                        Reference::InternalExtern(i)
+                        self.wrap(r).await?
                     }
                     Reference::Exn(_) | Reference::Func(_) => return Err(Error::InvalidState),
                 };
@@ -1286,6 +1701,32 @@ impl<'a, H: Host> Store<'a, H> {
         self.stack.values.push(&mut self.task, value).await
     }
 
+    pub fn internal_extern(&self, i: usize) -> Result<Reference, Error> {
+        self.check()?;
+        self.wrapped.get(i)
+    }
+    pub async fn wrap_extern(&mut self, r: Reference) -> Result<Reference, Error> {
+        self.check()?;
+        if self.modules.count() == 0
+            || !self
+                .accept(0, Value::Ref(r), ValType::reference(false, HeapType::Eq))
+                .await?
+        {
+            return Err(Error::Argument);
+        }
+        self.wrap(r).await
+    }
+    async fn wrap(&mut self, r: Reference) -> Result<Reference, Error> {
+        self.task.charge(self.wrapped.count()).await?;
+        let i = if let Some(i) = self.wrapped.read().iter().position(|w| *w == r) {
+            i
+        } else {
+            let i = self.wrapped.count();
+            self.wrapped.push(&mut self.task, r).await?;
+            i
+        };
+        Ok(Reference::InternalExtern(i))
+    }
     async fn accept(&mut self, owner: usize, value: Value, ty: ValType) -> Result<bool, Error> {
         let Value::Ref(r) = value else {
             return Ok(matches!(
@@ -1371,7 +1812,7 @@ impl<'a, H: Host> Store<'a, H> {
                 let mem = self.memories.edit(addr)?;
                 let val = if ins.op == 0x40 {
                     let count = address(self.stack.values.pop()?)?;
-                    grow(&mut self.task, &mut mem.bytes, mem.bounds, count, PAGE, 0).await?
+                    mem.grow(&mut self.task, count).await?
                 } else {
                     size(
                         mem.bytes
@@ -1479,6 +1920,37 @@ impl<'a, H: Host> Store<'a, H> {
         Ok(())
     }
 
+    pub fn exception_payload(&self, id: usize) -> Result<(Extern, &[Value]), Error> {
+        self.check()?;
+        let ex = self.exceptions.get(id)?;
+        Ok((Extern::Tag(ex.tag), ex.payload.slice(self.payloads.read())?))
+    }
+    pub async fn exception(&mut self, export: Extern, args: &[Value]) -> Result<usize, Error> {
+        self.check()?;
+        let Extern::Tag(tag) = export else {
+            return Err(Error::Argument);
+        };
+        let t = self.tags.get(tag)?;
+        let params = self.view(t.owner)?.signature(t.ty)?.0;
+        if args.len() != params.len() {
+            return Err(Error::Argument);
+        }
+        self.task.charge(add(args.len(), 1)?).await?;
+        for (v, ty) in args.iter().zip(params) {
+            if !self.accept(t.owner, *v, *ty).await? {
+                return Err(Error::Argument);
+            }
+        }
+        save_exception(
+            &mut self.task,
+            &mut self.exceptions,
+            &mut self.payloads,
+            tag,
+            args,
+        )
+        .await
+    }
+
     async fn throw(&mut self, owner: usize, tag: Option<u32>) -> Result<(), Error> {
         let id = if let Some(idx) = tag {
             let tag = self.addr(owner, Item::Tag(idx))?;
@@ -1492,22 +1964,15 @@ impl<'a, H: Host> Store<'a, H> {
                 .read()
                 .get(top..)
                 .ok_or(Error::InvalidState)?;
-            let start = self.payloads.count();
-            self.payloads.room(&mut self.task, len).await?;
-            for arg in args {
-                self.payloads.put(*arg)?;
-            }
+            let id = save_exception(
+                &mut self.task,
+                &mut self.exceptions,
+                &mut self.payloads,
+                tag,
+                args,
+            )
+            .await?;
             self.stack.values.truncate(top);
-            let id = self.exceptions.count();
-            self.exceptions
-                .push(
-                    &mut self.task,
-                    Exception {
-                        tag,
-                        payload: Span { start, len },
-                    },
-                )
-                .await?;
             id
         } else {
             let Reference::Exn(id) = self.stack.values.pop()?.reference()? else {
@@ -1515,8 +1980,14 @@ impl<'a, H: Host> Store<'a, H> {
             };
             id
         };
+        self.unwind(id).await
+    }
+
+    async fn unwind(&mut self, id: usize) -> Result<(), Error> {
         let ex = self.exceptions.get(id)?;
-        while let Some(f) = self.stack.frames.read().last().copied() {
+        let floor = self.floor();
+        while self.stack.frames.count() > floor {
+            let f = self.stack.frame()?;
             let view = self.view(f.owner)?;
             while self.stack.labels.count() > f.labels {
                 self.task.charge(1).await?;
@@ -1605,6 +2076,16 @@ impl<'a> Linked<'a> {
     }
 }
 #[derive(Clone, Copy)]
+struct Suspended {
+    addr: usize,
+    instance: Option<Instance>,
+    start: usize,
+    values: usize,
+    frames: usize,
+    labels: usize,
+}
+
+#[derive(Clone, Copy)]
 struct Function {
     owner: usize,
     index: u32,
@@ -1622,8 +2103,19 @@ struct Tag {
     ty: u32,
 }
 struct Memory<H: Host> {
+    epoch: usize,
     bounds: Bounds,
     bytes: List<H, u8>,
+}
+impl<H: Host> Memory<H> {
+    async fn grow(&mut self, task: &mut Task<'_, H>, delta: usize) -> Result<Value, Error> {
+        let next = add(self.epoch, 1)?;
+        let old = grow(task, &mut self.bytes, self.bounds, delta, PAGE, 0).await?;
+        if !matches!(old, Value::I32(-1) | Value::I64(-1)) {
+            self.epoch = next;
+        }
+        Ok(old)
+    }
 }
 struct Table<H: Host> {
     owner: usize,
@@ -1635,6 +2127,31 @@ struct Table<H: Host> {
 struct Exception {
     tag: usize,
     payload: Span,
+}
+
+async fn save_exception<H>(
+    task: &mut Task<'_, H>,
+    exceptions: &mut List<H, Exception>,
+    payloads: &mut List<H, Value>,
+    tag: usize,
+    args: &[Value],
+) -> Result<usize, Error>
+where
+    H: Host,
+{
+    let id = exceptions.count();
+    let start = payloads.count();
+    let len = args.len();
+    payloads.room(task, len).await?;
+    exceptions.room(task, 1).await?;
+    for arg in args {
+        payloads.put(*arg)?;
+    }
+    exceptions.put(Exception {
+        tag,
+        payload: Span { start, len },
+    })?;
+    Ok(id)
 }
 
 fn get<T>(slice: &[T], i: u32) -> Result<T, Error>
@@ -1712,7 +2229,12 @@ where
     } else {
         u64::from(u32::MAX)
     };
-    if next > extent(bounds.max.unwrap_or(max).min(max))? {
+    let ceiling = if unit == PAGE {
+        task.memory_pages
+    } else {
+        task.table_elements
+    };
+    if next > ceiling || next > extent(bounds.max.unwrap_or(max).min(max))? {
         return Ok(failure);
     }
     let Some(len) = next.checked_mul(unit) else {

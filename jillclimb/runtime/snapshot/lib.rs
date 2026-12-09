@@ -10,7 +10,7 @@ use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource, Stop};
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 /// The sole supported realm stream version.
-pub const SNAPSHOT_VERSION: u32 = 16;
+pub const SNAPSHOT_VERSION: u32 = 17;
 
 /// A codec must bound its own encoded size and work. Discard partial output
 /// unless export returns a checkpoint.

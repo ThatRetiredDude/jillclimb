@@ -18,13 +18,16 @@ def _crate(target):
 
 # Shared libraries cannot depend on an engine. Each engine can use itself
 # and the restricted shared libraries, but cannot pull in the other engine.
-INTERPRETERS = {"jillclimb": "jillclimb_", "willclimb": "willclimb_", "lib": "climb_"}
+INTERPRETERS = {"jillclimb": "jillclimb_", "willclimb": "willclimb_", "lib": "climb_", "extensions": "extension_"}
 
 def _check_core_paths(label, args, root, sysroot):
     tree = label.package.split("/")[0]
     libraries = {root + "/lib/" + part + "/": INTERPRETERS["lib"] for part in ["compiler", "runtime"]}
     if tree != "lib":
         libraries[root + "/" + tree + "/"] = INTERPRETERS[tree]
+    if tree == "extensions":
+        for engine in ["jillclimb", "willclimb"]:
+            libraries[root + "/" + engine + "/"] = INTERPRETERS[engine]
     profiler = root + "/build/toolchains/coverage"
     coverage = "-Cinstrument-coverage" in args
     for i, arg in enumerate(args):
@@ -38,7 +41,7 @@ def _check_core_paths(label, args, root, sysroot):
         elif arg.startswith("-L"):
             if coverage and arg in ["-Lcrate=" + profiler, "-Ldependency=" + profiler]:
                 continue
-            if not any([arg.startswith("-Ldependency=" + path) for path in libraries]):
+            if not any([(arg + "/").startswith("-Ldependency=" + path) for path in libraries]):
                 fail("%s has an unexpected interpreter search path: %s" % (label, arg))
         else:
             continue
