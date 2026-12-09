@@ -152,10 +152,10 @@ fn program(source: &str) -> Program<Vec<u8>> {
 }
 
 fn bind(realm: &Realm<'_, Schedule<'_>>, init: &Program<Vec<u8>>, key: u64) {
-    let Value::Object(buffer) = run(realm.execute(init)).unwrap() else {
+    let Some(buffer) = run(realm.execute_object(init)).unwrap() else {
         panic!("expected buffer")
     };
-    realm.bind_shared(buffer, SharedId::new(key)).unwrap();
+    jillclimb_host::run(realm.bind_shared(buffer, SharedId::new(key))).unwrap();
 }
 
 /// Only a prefix in the specified event order survives an interruption.

@@ -6,12 +6,9 @@ use core::future::Future;
 use core::num::{NonZeroU8, NonZeroU32};
 use core::pin::pin;
 
-use jillclimb_environment_schema::Prefix;
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
-use jillclimb_snapshot::{
-    Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Store, Writer,
-};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
 use jillclimb_value::{ExportId, ObjectId, ParameterId, PrivateId, RealmId, StringId, Value};
 
 /// Buffers must be exclusive and both views must expose the same storage.
@@ -366,7 +363,7 @@ impl<H: EnvironmentHost> Environments<H> {
         }
         let slots = self.slots.read()?;
         for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
-            input.work(1)?;
+            input.check()?;
             if let Some(binding) = slot.module() {
                 check(input, binding)?;
             }
@@ -539,7 +536,7 @@ impl<H: EnvironmentHost> Environments<H> {
         let sibling = self.nest_checked(host, budget, outer)?;
         let mut batch = self.declarations_since(sibling, saved)?;
         while let Some(id) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let b = *batch.env.binding(id)?;
             batch.append(b.name, b.kind, b.value)?;
             next = b.previous;
@@ -1186,7 +1183,7 @@ impl<H: EnvironmentHost> Environments<H> {
         }
         let slots = self.slots.read()?;
         for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
-            input.work(1)?;
+            input.check()?;
             let Record::Scope(Scope {
                 kind:
                     ScopeKind::Function(FunctionBinding {
@@ -1201,7 +1198,7 @@ impl<H: EnvironmentHost> Environments<H> {
             };
             let mut owner = None;
             while let Some(id) = head {
-                input.work(1)?;
+                input.check()?;
                 let b = self.binding(id).map_err(SnapshotError::link)?;
                 head = b.previous;
                 if let Some(Shared::Parameter(id)) = b.shared {
@@ -1353,8 +1350,8 @@ impl<H: EnvironmentHost> Environments<H> {
             return Err(SnapshotError::Invalid);
         }
         input.require_remaining(len.checked_mul(6).ok_or(SnapshotError::Invalid)?)?;
-        // Binding and scope IDs index the same ordered slots after migration.
-        input.require_store::<EnvironmentSlot>(budget, Store::Environment, capacity, capacity)?;
+        // Binding and scope IDs index the same ordered slots after restore.
+        input.require_store::<EnvironmentSlot>(budget, capacity)?;
         Ok((capacity, len))
     }
 
@@ -1373,7 +1370,6 @@ impl<H: EnvironmentHost> Environments<H> {
             None if input.flag()? => Prefix::Receiver,
             None => Prefix::Lexical,
         };
-        let prefix = prefix.upgrade(input.origin(), || input.work(1))?;
         let tag = prefix.tag();
         if tag == 16 {
             let realm = RealmId::new(owner);
@@ -1419,7 +1415,7 @@ impl<H: EnvironmentHost> Environments<H> {
             if links.largest_result.is_some_and(|last| last >= id.index()) {
                 let slots = self.slots.read()?;
                 for prior in slots.get(..self.len).ok_or(Fault::Capacity)? {
-                    input.work(1)?;
+                    input.check()?;
                     if prior.module().and_then(ModuleBinding::evaluation) == Some(id) {
                         return Err(SnapshotError::Invalid);
                     }
@@ -1448,7 +1444,7 @@ impl<H: EnvironmentHost> Environments<H> {
         if tag == 9 {
             SnapshotError::require_link((links.valid_link)(SnapshotLink::PrivateName(name)))?;
             let mut group = self.declarations(parent)?;
-            match group.private_with(name, || input.work(1)) {
+            match group.private_with(name, || input.check()) {
                 Ok(None) | Err(SnapshotError::Fault(Fault::InvalidState)) => {
                     return Err(SnapshotError::Invalid);
                 }
@@ -1488,7 +1484,7 @@ impl<H: EnvironmentHost> Environments<H> {
             None
         };
         let mut batch = self.declarations(parent)?;
-        match batch.create_with(name, kind, value, || input.work(1)) {
+        match batch.create_with(name, kind, value, || input.check()) {
             Ok(None) | Err(SnapshotError::Fault(Fault::InvalidState)) => {
                 return Err(SnapshotError::Invalid);
             }
@@ -1533,7 +1529,7 @@ impl<H: EnvironmentHost> Environments<H> {
         if id.index() <= links.largest_parameter {
             let prior = self.slots.read()?;
             for slot in prior.get(..self.len).ok_or(Fault::Capacity)? {
-                input.work(1)?;
+                input.check()?;
                 if matches!(slot.0, Record::Binding(b) if b.shared == Some(Shared::Parameter(id))) {
                     return Err(SnapshotError::Invalid);
                 }
@@ -1852,6 +1848,22 @@ enum Header {
     Global(RealmId),
     Scope(EnvironmentId, Prefix),
     Binding(BindingHeader),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Prefix {
+    Lexical,
+    Receiver,
+    Tagged(NonZeroU8),
+}
+
+impl Prefix {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Lexical | Self::Receiver => 0,
+            Self::Tagged(tag) => tag.get(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

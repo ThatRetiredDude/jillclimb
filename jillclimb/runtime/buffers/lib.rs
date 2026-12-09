@@ -15,8 +15,8 @@ use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource, S
 use jillclimb_shared_lane::Lane;
 use jillclimb_shared_memory::Grant;
 use jillclimb_shared_wait::WaitSignal;
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Store, Writer};
-use jillclimb_typed_array::{Buffer, BufferSchema, Transfer};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_typed_array::{Buffer, Transfer};
 
 pub use jillclimb_shared_memory::{
     BindError, BindingError, Block, Resized, SharedError, SharedId, SharedMemory,
@@ -114,7 +114,7 @@ impl<H: BufferHost> Buffers<H> {
                 .checked_add(1)
                 .and_then(usize::checked_next_power_of_two)
                 .ok_or(Fault::Overflow)?;
-            memory.charge(host, Resource::Fuel, capacity)?;
+            memory.charge_fuel(host, capacity).await?;
             let buffer =
                 pin!(memory.extend_storage(host, capacity, || host.buffer_slots(capacity))).await?;
             let mut slots = Storage::accepted(buffer, capacity);
@@ -123,7 +123,7 @@ impl<H: BufferHost> Buffers<H> {
         } else {
             None
         };
-        memory.charge(host, Resource::Fuel, shape.byte_length())?;
+        memory.charge_fuel(host, shape.byte_length()).await?;
         let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
         copy_and_zero(host, &mut memory, &[], entry.bytes_mut()?)?;
         Ok(Prepared {
@@ -139,14 +139,14 @@ impl<H: BufferHost> Buffers<H> {
     /// Replace an isolated shared buffer with an existing host block.
     /// Aliases keep their local identity. No bytes cross into the block.
     /// The caller excludes pending waits before binding.
-    pub fn bind(
+    pub async fn bind(
         &mut self,
         host: &H,
         budget: &mut Budget,
         id: BufferId,
         key: SharedId,
     ) -> Result<(), BindError<Infallible>> {
-        budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
+        budget.fuel(host, 1).await.map_err(Stop::fault)?;
         let slot = self.slot_mut(id)?;
         let entry = match slot {
             Slot::Local(entry) => entry,
@@ -161,6 +161,9 @@ impl<H: BufferHost> Buffers<H> {
             .shared_memory(key)
             .ok_or(Fault::MissingCapability(Capability::SharedMemory))?;
         let (grant, size) = Grant::bind(key, block, entry.shape)?;
+        budget.memory(host, size).await.map_err(Stop::fault)?;
+        // A host can revoke the backing while credit is pending.
+        grant.resolve(host.shared_memory(key))?;
         let mut memory = budget
             .reserve_live(host, Resource::MemoryBytes, size)
             .map_err(Stop::fault)?;
@@ -182,8 +185,15 @@ impl<H: BufferHost> Buffers<H> {
         shape: Buffer,
     ) -> Result<Resized, Fault<H::Error>> {
         budget.check(host)?;
-        if let Some(block) = self.shared(host, id)? {
-            return block.grow(host, budget, shape);
+        if matches!(self.slot(id)?, Slot::Shared(_)) {
+            loop {
+                budget.charge_fuel(host, 1).await?;
+                let block = self.shared(host, id)?.ok_or(Fault::InvalidState)?;
+                budget.check(host)?;
+                if let Some(result) = block.try_grow(shape)? {
+                    return Ok(result);
+                }
+            }
         }
         let original = self.get(id)?.0;
         let next = if original.is_shared() {
@@ -198,7 +208,7 @@ impl<H: BufferHost> Buffers<H> {
             return Ok(Resized::Complete);
         }
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
-        memory.charge(host, Resource::Fuel, shape.byte_length())?;
+        memory.charge_fuel(host, shape.byte_length()).await?;
         let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
         let old = self.entry_mut(id)?;
         copy_and_zero(host, &mut memory, old.bytes()?, entry.bytes_mut()?)?;
@@ -222,7 +232,7 @@ impl<H: BufferHost> Buffers<H> {
         if original.is_detached() || original.is_immutable() {
             return Err(Fault::InvalidState);
         }
-        budget.charge(host, Resource::Fuel, original.byte_length())?;
+        budget.charge_fuel(host, original.byte_length()).await?;
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
         let mut replacement = pin!(Self::allocate(host, &mut memory, original)).await?;
         let bytes = replacement.bytes_mut()?;
@@ -384,7 +394,6 @@ impl<H: BufferHost> Buffers<H> {
     where
         R: Reader,
     {
-        BufferSchema::at(input.origin())?;
         let count = input.size()?;
         let Some(last) = count.checked_sub(1) else {
             return Ok(Self::new());
@@ -397,13 +406,8 @@ impl<H: BufferHost> Buffers<H> {
             .ok_or(Fault::Overflow)?;
         input.require_remaining(headers)?;
         let capacity = count.checked_next_power_of_two().ok_or(Fault::Overflow)?;
-        input.require_store::<BufferSlot<H::BufferBytes>>(
-            budget,
-            Store::Buffers,
-            capacity,
-            capacity,
-        )?;
-        input.work(capacity)?;
+        input.require_store::<BufferSlot<H::BufferBytes>>(budget, capacity)?;
+        input.check()?;
         let (buffer, mut memory) =
             pin!(budget.storage(host, capacity, || host.buffer_slots(capacity))).await?;
         let mut slots = Storage::accepted(buffer, capacity);
@@ -422,7 +426,7 @@ impl<H: BufferHost> Buffers<H> {
                     .checked_add(shape.byte_length())
                     .ok_or(Fault::Overflow)?,
             )?;
-            input.require_bytes(&memory, shape.byte_length(), shape.byte_length())?;
+            input.require_memory(&memory, shape.byte_length())?;
             let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
             for byte in entry.bytes_mut()? {
                 *byte = input.u8()?;

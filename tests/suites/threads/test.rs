@@ -4,17 +4,19 @@
 
 use std::collections::TryReserveError;
 use std::future::{Future, poll_fn};
+use std::num::NonZeroUsize;
 use std::pin::{Pin, pin};
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_host::{Local, run};
+use jillclimb_host::{Local, RealmSlot, poll, run};
 use jillclimb_interpreter::{
     Capability, CompileOptions, DynamicRequest, ExecutionError, ExtensionHost, ExtensionId, Fault,
-    Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleKey, ModuleLoader, ModuleRequest,
-    ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource, SnapshotError, Value, compile,
+    FuelPump, FuelState, Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleKey,
+    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm,
+    Request, Resource, SnapshotError, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -24,6 +26,7 @@ const IMPORT: &str = "var count = 0; import('dep').then(m => count += m.step); c
 
 #[derive(Default)]
 struct Agent {
+    pump: FuelPump<RealmSlot<FuelState>>,
     cancelled: AtomicBool,
     allow_import: AtomicBool,
     resolutions: AtomicUsize,
@@ -34,6 +37,13 @@ struct Agent {
 
 impl Host for Agent {
     type Error = TryReserveError;
+
+    fn refill(
+        &self,
+        request: Request,
+    ) -> impl Future<Output = Result<NonZeroUsize, PumpError>> + Send {
+        self.pump.refill(request)
+    }
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(SeqCst)
@@ -323,8 +333,8 @@ fn transfer_during_iterator_close() {
     }
 }
 
-/// Changing the poller cannot replenish fuel. A budget one unit short
-/// produces a fuel fault after the extension resumes in either preset.
+/// A one-unit shortfall parks after the host effect. A new poller and
+/// an exact grant finish the same task without repeating the callback.
 #[test]
 fn transfer_preserves_fuel() {
     check_fuel(&program(SCRIPT, Goal::Script));
@@ -349,18 +359,123 @@ fn check_fuel(script: &Program<Vec<u8>>) {
             let mut execution = pin!(realm.execute(script));
             start(execution.as_mut());
             busy(&realm, script);
-            let result = run(execution);
-            assert_eq!(host.finished.load(SeqCst), 1);
-            if allowance == fuel {
-                assert_eq!(result.unwrap(), Value::Number(42.0));
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-                ));
+            if allowance < fuel {
+                assert!(poll(execution.as_mut()).is_pending());
+                let ticket = host.pump.request().unwrap();
+                assert_eq!(ticket.request().resource, Resource::Fuel);
+                assert_eq!(ticket.request().minimum.get(), 1);
+                busy(&realm, script);
+                assert_eq!(host.finished.load(SeqCst), 1);
+                ticket.grant(ticket.request().minimum).unwrap();
             }
+            assert_eq!(run(execution).unwrap(), Value::Number(42.0));
+            assert_eq!(host.started.load(SeqCst), 1);
+            assert_eq!(host.finished.load(SeqCst), 1);
+            let resumed = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+            assert_eq!(resumed.budget().used(Resource::Fuel), fuel);
         }
     }
+}
+
+/// CPU and live bytes can start at zero. Grants resume the same task
+/// independently and cannot buy work from the other account.
+#[test]
+fn execution_and_allocation_credit() {
+    let host = Agent::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    policy.set(Resource::MemoryBytes, Limit::Finite(0));
+    let realm = Realm::new(&host, &policy);
+    let script = program("let count = 41; ++count", Goal::Script);
+    let mut task = pin!(realm.execute(&script));
+    start(task.as_mut());
+    busy(&realm, &script);
+    let cpu = host.pump.request().unwrap();
+    assert_eq!(cpu.request().resource, Resource::Fuel);
+    cpu.grant(NonZeroUsize::new(10_000_000).unwrap()).unwrap();
+    assert!(poll(task.as_mut()).is_pending());
+    let bytes = host.pump.request().unwrap();
+    assert_eq!(bytes.request().resource, Resource::MemoryBytes);
+    assert!(cpu.grant(NonZeroUsize::MIN).is_err());
+    bytes
+        .grant(NonZeroUsize::new(64 * 1024 * 1024).unwrap())
+        .unwrap();
+    assert_eq!(run(task).unwrap(), Value::Number(42.0));
+    assert!(host.pump.request().is_none());
+}
+
+/// Repeated CPU and memory grants keep prior writes and a completed host
+/// call intact. Unfunded polls never wake the executor.
+#[test]
+fn single_step_through_host_call_and_allocation() {
+    let host = Agent::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    policy.set(Resource::MemoryBytes, Limit::Finite(4 * 1024 * 1024));
+    let realm = Realm::new(&host, &policy);
+    install(&realm);
+    let script = program(
+        "var n = 0; for (let i = 0; i < 10; ++i) ++n;
+         n += pause(32); var b = new Uint8Array(4194304); b[0] = n; b[0]",
+        Goal::Script,
+    );
+    let wakes = std::sync::Arc::new(jillclimb_host::Wakes::default());
+    let waker = Waker::from(std::sync::Arc::clone(&wakes));
+    let mut cx = Context::from_waker(&waker);
+    let mut task = pin!(realm.execute(&script));
+    let mut cpu = 0;
+    let mut allocated_after_call = false;
+    loop {
+        let before = wakes.0.load(SeqCst);
+        if let Poll::Ready(result) = task.as_mut().poll(&mut cx) {
+            assert_eq!(result.unwrap(), Value::Number(42.0));
+            break;
+        }
+        let Some(ticket) = host.pump.request() else {
+            assert_eq!(host.started.load(SeqCst), 1);
+            assert_eq!(host.finished.load(SeqCst), 0);
+            continue;
+        };
+        assert!(task.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(wakes.0.load(SeqCst), before);
+        let request = ticket.request();
+        match request.resource {
+            Resource::Fuel => cpu += 1,
+            Resource::MemoryBytes => allocated_after_call |= host.finished.load(SeqCst) == 1,
+            unexpected => panic!("unexpected grant for {unexpected:?}"),
+        }
+        ticket.grant(request.minimum).unwrap();
+        assert_eq!(wakes.0.load(SeqCst), before + 1);
+    }
+    assert!(cpu > 10 && allocated_after_call);
+    assert_eq!(host.started.load(SeqCst), 1);
+    assert_eq!(host.finished.load(SeqCst), 1);
+}
+
+/// A parked loop does not consume credit when polled again. Cancellation
+/// withdraws the request and never runs a guest catch or finally block.
+#[test]
+fn stop_a_parked_loop() {
+    let host = Agent::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(32));
+    let realm = Realm::new(&host, &policy);
+    let script = program("try { while (true) {} } finally { throw 1 }", Goal::Script);
+    let mut task = pin!(realm.execute(&script));
+    for _ in 0..3 {
+        start(task.as_mut());
+        let ticket = host.pump.request().unwrap();
+        assert!(poll(task.as_mut()).is_pending());
+        ticket.grant(ticket.request().minimum).unwrap();
+    }
+    assert!(poll(task.as_mut()).is_pending());
+    host.cancelled.store(true, SeqCst);
+    host.pump.wake();
+    assert!(matches!(
+        run(task),
+        Err(ExecutionError::Fault(Fault::Cancelled))
+    ));
+    assert!(host.pump.request().is_none());
 }
 
 /// While an outer next getter is suspended, a nested consumer must retain
@@ -608,4 +723,69 @@ fn cancel_transferred_import() {
             assert_eq!(host.resolutions.load(SeqCst), 1);
         }
     }
+}
+
+/// Repeated prefixes in direct, split and replacement searches span grants
+/// and threads without repeating comparisons, coercions or callbacks.
+#[test]
+fn transfer_during_string_search() {
+    for check in [
+        "s.indexOf(n) === 24",
+        "s.lastIndexOf(n, 23) === -1",
+        "s.split(n).length === 2",
+        "(needle + s).replaceAll(n, 'x') === expected",
+        "(needle + s).replaceAll(n, () => { ++calls; return 'x'; }) === expected && calls === 2",
+    ] {
+        let script = program(
+            &format!(
+                "var conversions = 0, calls = 0, needle = 'aaaaaaaab';
+                var s = 'a'.repeat(32) + 'b', expected = 'x' + 'a'.repeat(24) + 'x';
+                var n = {{ toString() {{ ++conversions; return needle; }} }};
+                {check} && conversions === 1"
+            ),
+            Goal::Script,
+        );
+        check_search(&script);
+    }
+}
+
+fn check_search(script: &Program<Vec<u8>>) {
+    let host = Agent::default();
+    let mut policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    assert_eq!(
+        run(pin!(realm.execute(script))).unwrap(),
+        Value::Boolean(true)
+    );
+    let saved = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let realm = Realm::new(&host, &policy);
+    let mut task = pin!(realm.execute(script));
+    let mut consecutive = 0;
+    let mut transferred = false;
+    loop {
+        if let Poll::Ready(result) = poll(task.as_mut()) {
+            assert_eq!(result.unwrap(), Value::Boolean(true));
+            break;
+        }
+        let ticket = host.pump.request().unwrap();
+        let request = ticket.request();
+        assert_eq!(request.resource, Resource::Fuel);
+        consecutive = if request.minimum.get() == 1 {
+            consecutive + 1
+        } else {
+            0
+        };
+        ticket.grant(request.minimum).unwrap();
+        if consecutive == 200 && !transferred {
+            start(task.as_mut());
+            transferred = true;
+        }
+    }
+    assert!(transferred);
+    let resumed = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+    assert_eq!(
+        resumed.budget().used(Resource::Fuel),
+        saved.budget().used(Resource::Fuel)
+    );
 }

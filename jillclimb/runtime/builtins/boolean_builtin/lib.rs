@@ -7,7 +7,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_constructor_prototype::Step;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{BooleanMethod, Intrinsic};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 /// Boolean data computed before looking up the new target's prototype.
@@ -129,7 +129,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     match result {
         Ok(value) => {
             let Some(id) = jillclimb_constructor_prototype::finish(

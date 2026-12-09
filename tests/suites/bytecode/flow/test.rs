@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
-    BinaryOp, Builder, BytecodeError, CodeHost, CodeMigrationError, CodeRecord, CodeStep,
-    CodeUpgrade, CompileOptions, Condition, Constant, Function, FunctionKind, Instruction, Layout,
-    PatternHost, PatternSlot, Program, Register, Sections, Target, Text, VerificationSlot,
+    BYTECODE_VERSION, BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition,
+    Constant, Function, FunctionKind, Instruction, Layout, PatternHost, PatternSlot, Program,
+    Register, Sections, Target, Text, VerificationSlot,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -774,7 +774,6 @@ fn metered_resume_depths() {
                 Resource::MemoryBytes,
                 BLOCK.len() * size_of::<VerificationSlot>(),
             ),
-            (Resource::SnapshotWork, 1 + BLOCK.len() * 2),
             (Resource::HostOperations, 1),
         ] {
             for limit in [units - 1, units, units + 1] {
@@ -844,68 +843,8 @@ fn metered_resume_depths() {
     }
 }
 
-/// A parked-frame check uses separate snapshot and storage budgets. A
-/// cancellation in scratch cleanup must leave the first terminal cause intact.
-#[test]
-fn resume_depth_exhaustion_precedes_cancellation_on_drop() {
-    for policy in [Policy::default(), Policy::permissive()] {
-        let host = Storage::default();
-        let mut original = Budget::new(&policy);
-        let program = ready(host.assemble(&mut original, &BLOCK, None)).unwrap();
-        let mut stream = Stream(Vec::new());
-        let checkpoint = Encoder::new(&host, &mut stream, &original, 1)
-            .unwrap()
-            .finish()
-            .unwrap();
-        let units = 1 + 2 * BLOCK.len();
-        for (mode, limit) in [
-            (Mode::CancelOnDrop, units - 1),
-            (Mode::CancelOnDrop, units),
-            (Mode::Normal, units),
-        ] {
-            *host.mode.lock().unwrap() = mode;
-            let mut ceiling = policy.clone();
-            ceiling.set(Resource::SnapshotWork, Limit::Finite(limit));
-            let mut reader = Input(stream.0.iter());
-            let (mut input, mut budget) =
-                Decoder::new(&host, &mut reader, &checkpoint, &ceiling, 1).unwrap();
-            let result = ready(program.snapshot_depth(&host, &mut budget, &mut input, Target(1)));
-            host.released(&budget);
-            if mode == Mode::CancelOnDrop {
-                assert!(host.cancelled.swap(false, Relaxed));
-                assert_eq!(budget.status::<Infallible>(), Err(Fault::Cancelled));
-                if limit < units {
-                    assert!(matches!(
-                        input.work(0),
-                        Err(SnapshotError::Fault(Fault::Exhausted(
-                            Resource::SnapshotWork
-                        )))
-                    ));
-                    assert!(
-                        matches!(
-                            result,
-                            Err(SnapshotError::Fault(Fault::Exhausted(
-                                Resource::SnapshotWork
-                            )))
-                        ),
-                        "{result:?}"
-                    );
-                } else {
-                    assert!(matches!(
-                        result,
-                        Err(SnapshotError::Fault(Fault::Cancelled))
-                    ));
-                }
-            } else {
-                assert_eq!(result.unwrap(), 1);
-                input.finish().unwrap();
-            }
-        }
-    }
-}
-
-/// An incorrect recorded cost is corrupt bytecode. A genuine host limit
-/// remains exhaustion. Neither failure publishes code or retains scratch.
+/// Rechecking saved code preserves guest work balances. An incorrect work
+/// claim is corrupt bytecode and never publishes code or retains scratch.
 #[test]
 fn recorded_verification_work_is_not_authority() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -951,181 +890,48 @@ fn recorded_verification_work_is_not_authority() {
             host.released(&budget);
             stream.0[at] = prior;
         }
-        for ceiling in [code.verify_work() - 1, code.verify_work()] {
-            let mut restricted = policy.clone();
-            restricted.set(Resource::VerifyWork, Limit::Finite(ceiling));
-            let mut input = Input(stream.0.iter());
-            let (mut decoder, mut budget) =
-                Decoder::new(&host, &mut input, &checkpoint, &restricted, 1).unwrap();
-            {
-                let restored = ready(Program::read_snapshot(&host, &mut budget, &mut decoder));
-                if ceiling < code.verify_work() {
-                    assert!(matches!(
-                        restored,
-                        Err(SnapshotError::Fault(Fault::Exhausted(Resource::VerifyWork)))
-                    ));
-                } else {
-                    let (image, _memory) = restored.unwrap();
-                    assert_eq!(image.verify_work(), code.verify_work());
-                    decoder.finish().unwrap();
-                }
-            }
-            host.released(&budget);
-        }
-    }
-}
-
-/// Pre-depth and pre-pattern images must attest the exact old verification
-/// cost and pay for the newly required checks under both current ceilings.
-#[test]
-fn historical_work_is_checked_at_its_original_phase() {
-    for policy in [Policy::default(), Policy::permissive()] {
-        let host = Storage::default();
-        for (version, declared) in [(2, 4), (3, 4), (4, 8), (10, 8)] {
-            let mut builder = Budget::new(&policy);
-            let image = if version < 4 {
-                ready(host.assemble(&mut builder, &BLOCK, None)).unwrap()
-            } else {
-                ready(host.literals(&mut builder, u16::from(b'z'), 1)).unwrap()
-            };
-            assert!(image.verify_work() > declared);
-            let mut saved = Budget::new(&policy);
-            let (code, memory) = ready(image.duplicate(&host, &mut saved)).unwrap();
-            memory.keep();
-            let mut stream = Stream(vec![]);
-            let mut out = Encoder::new(&host, &mut stream, &saved, 1).unwrap();
-            code.write_snapshot(&mut out).unwrap();
-            let checkpoint = out.finish().unwrap();
-            let current = stream.0.clone();
-            stream.0[1] = Atom::U32(version);
-            let cost = stream.0.len() - image.byte_len() - 1;
-            for wrong in [declared - 1, declared + 1] {
-                stream.0[cost] = Atom::U64(u64::try_from(wrong).unwrap());
-                let mut reader = Input(stream.0.iter());
-                let (mut input, mut budget) =
-                    Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
-                assert!(matches!(
-                    ready(Program::read_snapshot(&host, &mut budget, &mut input)),
-                    Err(SnapshotError::Fault(Fault::Bytecode(
-                        BytecodeError::WorkMismatch
-                    )))
-                ));
-                host.released(&budget);
-            }
-            stream.0[cost] = Atom::U64(u64::try_from(declared).unwrap());
-            let path = CodeUpgrade::image(version).unwrap();
-            // Both paths pay for the six scope scans. Version 2 also
-            // checks whether the original declaration roles are known.
-            let context = if version == 2 { 8 } else { 6 };
-            let required = image.verify_work()
-                + context * usize::try_from(image.layout().instructions).unwrap()
-                + image
-                    .layout()
-                    .migration_work(image.sections(), path)
-                    .unwrap();
-            for (resource, total) in [
-                (Resource::VerifyWork, required),
-                (Resource::SnapshotWork, stream.0.len() + required),
-            ] {
-                for limit in [total - 1, total, total + 1] {
-                    let mut ceiling = policy.clone();
-                    ceiling.set(resource, Limit::Finite(limit));
-                    let mut reader = Input(stream.0.iter());
-                    let (mut input, mut budget) =
-                        Decoder::new(&host, &mut reader, &checkpoint, &ceiling, 1).unwrap();
-                    {
-                        let result = ready(Program::read_snapshot(&host, &mut budget, &mut input));
-                        if limit < total {
-                            assert!(
-                                matches!(result, Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource)
-                            );
-                        } else {
-                            let (restored, memory) = result.unwrap();
-                            input.finish().unwrap();
-                            assert_eq!(memory.used(Resource::Fuel), saved.used(Resource::Fuel));
-                            assert_eq!(restored.verify_work(), code.verify_work());
-                            let mut again = Stream(vec![]);
-                            let mut out = Encoder::new(&host, &mut again, &memory, 1).unwrap();
-                            restored.write_snapshot(&mut out).unwrap();
-                            out.finish().unwrap();
-                            assert_eq!(again.0, current);
-                        }
-                    }
-                    host.released(&budget);
-                }
-            }
-        }
-    }
-}
-
-/// Historical packed bytes reject malformed padding or newer instructions
-/// at the original edge. Suspending and dropping added scope verification
-/// releases storage and prevents reuse of its unsettled work allowance.
-#[test]
-fn abandoned_and_invalid_old_images_do_not_publish_code() {
-    for policy in [Policy::default(), Policy::permissive()] {
-        let host = Storage::default();
-        let mut original = Budget::new(&policy);
-        let code = ready(host.assemble(&mut original, &BLOCK, None)).unwrap();
-        let mut stream = Stream(vec![]);
-        let mut out = Encoder::new(&host, &mut stream, &original, 1).unwrap();
-        code.write_snapshot(&mut out).unwrap();
-        let checkpoint = out.finish().unwrap();
-        let payload = stream.0.len() - code.byte_len();
-        stream.0[1] = Atom::U32(2);
-        stream.0[payload - 1] = Atom::U64(4);
-        for (position, replacement, cause) in [
-            (1, Atom::U32(1), CodeMigrationError::UnknownVersion),
-            (1, Atom::U32(u32::MAX), CodeMigrationError::FutureVersion),
-            (
-                payload + 2,
-                Atom::U8(1),
-                CodeStep::References.malformed(CodeRecord::Instruction),
-            ),
-            (
-                payload,
-                Atom::U8(86),
-                CodeStep::References.incompatible(CodeRecord::Instruction),
-            ),
-        ] {
-            let previous = std::mem::replace(&mut stream.0[position], replacement);
-            let mut reader = Input(stream.0.iter());
-            let (mut input, mut budget) =
-                Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
-            let error = ready(Program::read_snapshot(&host, &mut budget, &mut input))
-                .err()
-                .unwrap();
-            assert!(matches!(error, SnapshotError::CodeMigration(e) if e == cause));
-            assert_eq!(
-                std::error::Error::source(&error).unwrap().downcast_ref(),
-                Some(&cause)
-            );
-            assert_eq!(error.to_string(), cause.to_string());
-            host.released(&budget);
-            stream.0[position] = previous;
-        }
-        let mut reader = Input(stream.0.iter());
-        let (mut input, mut budget) =
-            Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
-        *host.mode.lock().unwrap() = Mode::Pause;
+        let mut restricted = policy.clone();
+        restricted.set(Resource::ImportBytes, Limit::Finite(0));
+        restricted.set(Resource::VerifyWork, Limit::Finite(0));
+        restricted.set(Resource::Fuel, Limit::Finite(original.used(Resource::Fuel)));
+        let mut input = Input(stream.0.iter());
+        let (mut decoder, mut budget) =
+            Decoder::new(&host, &mut input, &checkpoint, &restricted, 1).unwrap();
         {
-            let task = pin!(Program::read_snapshot(&host, &mut budget, &mut input));
-            assert!(
-                task.poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
+            let (image, memory) =
+                ready(Program::read_snapshot(&host, &mut budget, &mut decoder)).unwrap();
+            assert_eq!(image.verify_work(), code.verify_work());
+            for resource in [Resource::VerifyWork, Resource::ImportBytes, Resource::Fuel] {
+                assert_eq!(memory.used(resource), original.used(resource));
+                assert_eq!(memory.policy().limit(resource), restricted.limit(resource));
+            }
+            decoder.finish().unwrap();
         }
-        assert!(matches!(
-            input.finish(),
-            Err(SnapshotError::Fault(Fault::InvalidState))
-        ));
         host.released(&budget);
-        *host.mode.lock().unwrap() = Mode::Normal;
-        let mut reader = Input(stream.0.iter());
+    }
+}
+
+/// Reject a mismatched bytecode version without reading the image body.
+#[test]
+fn packed_version_is_exact() {
+    let host = Storage::default();
+    let policy = Policy::permissive();
+    let mut original = Budget::new(&policy);
+    let code = ready(host.assemble(&mut original, &BLOCK, None)).unwrap();
+    let mut stream = Stream(vec![]);
+    let mut out = Encoder::new(&host, &mut stream, &original, 1).unwrap();
+    code.write_snapshot(&mut out).unwrap();
+    let checkpoint = out.finish().unwrap();
+    assert_eq!(stream.0[1], Atom::U32(BYTECODE_VERSION));
+    for version in [0, BYTECODE_VERSION - 1, BYTECODE_VERSION + 1, u32::MAX] {
+        stream.0[1] = Atom::U32(version);
+        let mut reader = Input(stream.0[..2].iter());
         let (mut input, mut budget) =
             Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
-        drop(ready(Program::read_snapshot(&host, &mut budget, &mut input)).unwrap());
-        input.finish().unwrap();
+        assert!(matches!(
+            ready(Program::read_snapshot(&host, &mut budget, &mut input)),
+            Err(SnapshotError::Version)
+        ));
         host.released(&budget);
     }
 }

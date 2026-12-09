@@ -127,7 +127,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if !handles(method) {
         return Err(Fault::InvalidState);
     }

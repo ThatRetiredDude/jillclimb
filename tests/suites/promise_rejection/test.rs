@@ -176,42 +176,31 @@ fn identity_and_exclusion() {
     );
 }
 
-/// Restarting work does not refill execution fuel. Replaying at exactly
-/// the measured cost succeeds and a single unit short is terminal.
+/// Passive host scans can find the sole rejection even after the
+/// guest has used its entire initial grant. They leave usage unchanged.
 #[test]
-fn scan_cost_is_part_of_the_realm_budget() {
-    let code = program("let p = Promise.reject(7);");
-    for policy in [Policy::default(), Policy::permissive()] {
+fn scans_preserve_guest_credit() {
+    let code = program("let p = Promise.reject(7); let trailing = {}; p");
+    for mut policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         execute(&realm, &code).unwrap();
-        let fuel = || {
-            realm
-                .snapshot(&mut Output::new(Encoding::Fixed))
-                .unwrap()
-                .budget()
-                .used(Resource::Fuel)
+        let spent = realm
+            .snapshot(&mut Output::new(Encoding::Fixed))
+            .unwrap()
+            .budget()
+            .used(Resource::Fuel);
+        policy.set(Resource::Fuel, Limit::Finite(spent));
+        let replay = Realm::new(&Local, &policy);
+        let Value::Object(id) = execute(&replay, &code).unwrap() else {
+            panic!("expected promise");
         };
-        let before = fuel();
-        assert!(realm.has_unhandled_rejection().unwrap());
-        let exact = fuel();
-        assert!(exact > before);
-        for allowance in [before, exact - 1, exact] {
-            let mut replay = policy.clone();
-            replay.set(Resource::Fuel, Limit::Finite(allowance));
-            let realm = Realm::new(&Local, &replay);
-            execute(&realm, &code).unwrap();
-            if allowance == exact {
-                assert!(realm.has_unhandled_rejection().unwrap());
-            }
-            assert!(matches!(
-                realm.has_unhandled_rejection(),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
-            assert!(matches!(
-                advance(&realm),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
-        }
+        assert!(replay.has_unhandled_rejection().unwrap());
+        assert_eq!(
+            replay.unhandled_rejections().unwrap(),
+            UnhandledRejections::One(id)
+        );
+        let after = replay.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+        assert_eq!(after.budget().used(Resource::Fuel), spent);
     }
 }
 
@@ -377,50 +366,6 @@ fn second_rejection_requires_a_checked_view() {
     }
 }
 
-/// Certifying a sole rejection costs fuel through the end of the heap.
-/// Stopping even one slot early cannot certify a partial count.
-#[test]
-fn sole_rejection_requires_a_complete_budget() {
-    let code = program("let p = Promise.reject(1); let trailing = {}; p");
-    for policy in [Policy::default(), Policy::permissive()] {
-        let realm = Realm::new(&Local, &policy);
-        let Value::Object(id) = execute(&realm, &code).unwrap() else {
-            panic!("expected promise");
-        };
-        assert_eq!(
-            realm.unhandled_rejections().unwrap(),
-            UnhandledRejections::One(id)
-        );
-        let exact = realm
-            .snapshot(&mut Output::new(Encoding::Fixed))
-            .unwrap()
-            .budget()
-            .used(Resource::Fuel);
-        for allowance in [exact - 1, exact] {
-            let mut replay = policy.clone();
-            replay.set(Resource::Fuel, Limit::Finite(allowance));
-            let realm = Realm::new(&Local, &replay);
-            let Value::Object(id) = execute(&realm, &code).unwrap() else {
-                panic!("expected promise");
-            };
-            if allowance == exact {
-                assert_eq!(
-                    realm.unhandled_rejections().unwrap(),
-                    UnhandledRejections::One(id)
-                );
-            }
-            assert!(matches!(
-                realm.unhandled_rejections(),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
-            assert!(matches!(
-                realm.has_unhandled_rejection(),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
-        }
-    }
-}
-
 /// A stopped guest write cannot publish a partial promise or report a
 /// clean scan. A fresh realm on the same host is still usable.
 #[test]
@@ -535,27 +480,18 @@ fn ready_import_still_requires_authority() {
     );
 }
 
-/// Empty and nonempty observations each spend exactly one unit. A short
+/// Passive observations consume no execution credit. A short
 /// queue view can retry. Cancellation on the final read remains latched.
 #[test]
-fn passive_queue_checks_are_metered_and_cancellable() {
+fn passive_queue_checks_are_free_and_cancellable() {
     let submit = program("Promise.resolve().then(() => 7)");
     for preset in [Policy::default(), Policy::permissive()] {
         for units in [0, 1] {
             let mut policy = preset.clone();
             policy.set(Resource::Fuel, Limit::Finite(units));
             let realm = Realm::new(&Local, &policy);
-            if units == 1 {
-                assert!(!realm.has_ready_job().unwrap());
-            }
-            assert!(matches!(
-                realm.has_ready_job(),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
-            assert!(matches!(
-                advance(&realm),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
+            assert!(!realm.has_ready_job().unwrap());
+            assert!(!advance(&realm).unwrap());
         }
         let host = Probe::default();
         let realm = Realm::new(&host, &preset);
@@ -577,7 +513,7 @@ fn passive_queue_checks_are_metered_and_cancellable() {
         ));
         controls.short_at.store(0, Ordering::Relaxed);
         assert!(realm.has_ready_job().unwrap());
-        assert_eq!(spent() - before, 2);
+        assert_eq!(spent(), before);
         controls.reads.store(0, Ordering::Relaxed);
         controls.cancel_at.store(1, Ordering::Relaxed);
         assert!(matches!(

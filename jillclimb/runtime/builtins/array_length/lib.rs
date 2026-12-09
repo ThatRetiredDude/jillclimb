@@ -7,7 +7,7 @@ use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, Value};
 
@@ -71,7 +71,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(reason) => {

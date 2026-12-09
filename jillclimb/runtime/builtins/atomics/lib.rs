@@ -227,7 +227,7 @@ impl Access {
             }
             // A competing write invalidated the sample. Discard the
             // provisional result and retry without repeating guest effects.
-            state.budget.charge(host, Resource::Fuel, 1)?;
+            state.budget.charge_fuel(host, 1).await?;
         }
     }
 

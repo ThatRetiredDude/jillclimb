@@ -15,7 +15,7 @@ use jillclimb_iterator_record::Record;
 use jillclimb_list_format::Output;
 use jillclimb_list_style::{Format, Locale, Style, Type};
 use jillclimb_locale_request::Goal;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE: WorkStep<Resume> =
@@ -168,7 +168,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if method == ListFormatMethod::Constructor {
         let Some(target) = call.new_target else {
             return Ok(TYPE);
@@ -227,7 +227,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if !registers.is_empty() && !matches!(next.0, Next::Collect(..)) {

@@ -46,7 +46,7 @@ impl Resume {
                 pin!(plan.selected(views, step)).await
             }
             Phase::Created { minimum, exemplar } => {
-                views.budget.charge(views.host, Resource::Fuel, 1)?;
+                views.budget.charge_fuel(views.host, 1).await?;
                 let value = match result {
                     Ok(value) => value,
                     Err(error) => {

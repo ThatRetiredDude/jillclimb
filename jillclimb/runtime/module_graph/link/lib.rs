@@ -8,7 +8,7 @@ use jillclimb_bytecode::ModuleEntry;
 use jillclimb_environment::{BindingId, BindingKind, EnvironmentHost, Environments};
 use jillclimb_heap::{Heap, HeapHost, NamespaceTarget};
 use jillclimb_lexical::intern_name;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_resolver::{Resolution, Search};
 use jillclimb_table::{Binding, ModuleKey, Name, Position, Table};
 use jillclimb_value::{ExportId, ObjectId, Value};
@@ -34,7 +34,7 @@ where
         let node = self.table.node(key)?;
         let scope = node.instance.ok_or(Fault::InvalidState)?.scope();
         for index in 0..node.entries {
-            self.budget.charge(host, Resource::Fuel, 1)?;
+            self.budget.charge_fuel(host, 1).await?;
             let at = Position { key, index };
             let (ModuleEntry::Import { local, .. } | ModuleEntry::ImportNamespace { local }) =
                 self.table.entry(at)?
@@ -129,7 +129,7 @@ where
         let owner = self.table.node(key)?.namespace.ok_or(Fault::InvalidState)?;
         let mut next = search.names(self.table, self.budget, key)?;
         while let Some(at) = next {
-            self.budget.charge(host, Resource::Fuel, 1)?;
+            self.budget.charge_fuel(host, 1).await?;
             next = self.table.row(at)?.next_name;
             let name = self.table.exported(at)?.ok_or(Fault::InvalidState)?;
             let target = match search.resolve(self.table, self.budget, key, name)? {
@@ -176,7 +176,7 @@ where
     };
     let mut next = Some(first);
     while let Some(key) = next {
-        linker.budget.charge(host, Resource::Fuel, 1)?;
+        linker.budget.charge_fuel(host, 1).await?;
         next = linker.table.node(key)?.next;
         pin!(linker.imports(key)).await?;
     }
@@ -186,7 +186,7 @@ where
         None
     };
     while let Some(key) = linker.pending {
-        linker.budget.charge(host, Resource::Fuel, 1)?;
+        linker.budget.charge_fuel(host, 1).await?;
         linker.pending = linker.table.node(key)?.pending_namespace;
         pin!(linker.populate(&mut search, key)).await?;
     }

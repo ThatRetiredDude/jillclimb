@@ -7,7 +7,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{Intrinsic, RegExpLegacyMethod};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_history::Field;
 use jillclimb_regexp_steps::Op;
 use jillclimb_value::Value;
@@ -28,7 +28,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let constructor = heap.intrinsic(Intrinsic::RegExp)?;
     if !call.receiver.same_value(Value::Object(constructor)) {
         return Ok(CallStep::Complete(TYPE_ERROR));

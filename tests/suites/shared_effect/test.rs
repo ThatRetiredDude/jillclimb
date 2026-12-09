@@ -446,7 +446,10 @@ fn restored_grants(initial: i32, order: ResumeOrder) {
                 ));
 
                 let restored = restore();
-                restored.bind_function(callback, Some(JOIN)).unwrap();
+                let restored_callback = restored.trusted_restored_object(callback).unwrap();
+                restored
+                    .bind_function(restored_callback, Some(JOIN))
+                    .unwrap();
                 check(&restored, "xor = true; cells[0] === 73");
                 let pair = {
                     let mut a = pin!(original.execute(&step));
@@ -657,20 +660,19 @@ fn restored_module_needs_a_fresh_grant_and_remaining_fuel() {
             check(&peer, UNCHANGED);
 
             let mut limit = policy.clone();
-            // Rebinding and observing the queue each spend one unit.
-            let fuel = saved.budget().used(Resource::Fuel).checked_add(2).unwrap();
+            // Host rebinding and queue inspection need no guest credit.
+            let fuel = saved.budget().used(Resource::Fuel);
             limit.set(Resource::Fuel, Limit::Finite(fuel));
             let limited = restore(&limit);
-            limited.bind_function(callback, Some(JOIN)).unwrap();
+            let limited_callback = limited.trusted_restored_object(callback).unwrap();
+            limited.bind_function(limited_callback, Some(JOIN)).unwrap();
             assert!(limited.has_ready_job().unwrap());
-            assert!(matches!(
-                next_job(&limited),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
+            assert!(jillclimb_host::poll(pin!(limited.run_next_job())).is_pending());
             check(&peer, UNCHANGED);
 
             let granted = restore(policy);
-            granted.bind_function(callback, Some(JOIN)).unwrap();
+            let granted_callback = granted.trusted_restored_object(callback).unwrap();
+            granted.bind_function(granted_callback, Some(JOIN)).unwrap();
             for worker in [&original, &granted] {
                 assert_eq!(worker.promise_result(root).unwrap(), None);
                 assert!(worker.has_ready_job().unwrap());

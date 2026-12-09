@@ -4,6 +4,22 @@
 use core::cmp::Ordering;
 use core::convert::Infallible;
 use core::fmt;
+use core::future::Future;
+use core::pin::pin;
+
+/// Admit the next arithmetic step before it changes the provisional result.
+pub trait Work<E> {
+    fn step(&mut self) -> impl Future<Output = Result<(), E>> + Send;
+}
+
+impl<E, F> Work<E> for F
+where
+    F: FnMut() -> Result<(), E> + Send,
+{
+    async fn step(&mut self) -> Result<(), E> {
+        self()
+    }
+}
 
 /// A borrowed sign and little-endian magnitude in base 2³².
 ///
@@ -87,6 +103,22 @@ impl<'a> BigInt<'a> {
         })
     }
 
+    /// Trim a computed magnitude without losing the scan position on suspension.
+    pub async fn normalize<E>(
+        negative: bool,
+        mut limbs: &'a [u32],
+        tick: &mut impl Work<E>,
+    ) -> Result<Self, Error<E>> {
+        while let Some((0, tail)) = limbs.split_last() {
+            tick.step().await.map_err(Error::Interrupted)?;
+            limbs = tail;
+        }
+        Ok(Self {
+            negative: negative && !limbs.is_empty(),
+            limbs,
+        })
+    }
+
     pub const fn negative(self) -> bool {
         self.negative
     }
@@ -115,16 +147,12 @@ impl<'a> BigInt<'a> {
     }
 
     /// Compare borrowed canonical values. Only the caller's work meter can fail.
-    pub fn compare<E>(
-        self,
-        other: Self,
-        tick: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Ordering, E> {
-        tick()?;
+    pub async fn compare<E>(self, other: Self, tick: &mut impl Work<E>) -> Result<Ordering, E> {
+        tick.step().await?;
         if self.negative != other.negative {
             return Ok(other.negative.cmp(&self.negative));
         }
-        let order = compare(self.limbs, other.limbs, tick)?;
+        let order = pin!(compare(self.limbs, other.limbs, tick)).await?;
         Ok(if self.negative {
             order.reverse()
         } else {
@@ -133,15 +161,15 @@ impl<'a> BigInt<'a> {
     }
 
     /// Copy into the initialized prefix of a reservation.
-    pub fn copy_into<'b, E>(
+    pub async fn copy_into<'b, E>(
         self,
         buffer: &'b mut [u32],
-        tick: &mut impl FnMut() -> Result<(), E>,
+        tick: &mut impl Work<E>,
     ) -> Result<BigInt<'b>, Error<E>> {
-        tick().map_err(Error::Interrupted)?;
+        tick.step().await.map_err(Error::Interrupted)?;
         let limbs = buffer.get_mut(..self.limbs.len()).ok_or(Error::Capacity)?;
         for (dest, src) in limbs.iter_mut().zip(self.limbs) {
-            tick().map_err(Error::Interrupted)?;
+            tick.step().await.map_err(Error::Interrupted)?;
             *dest = *src;
         }
         Ok(BigInt {
@@ -174,22 +202,22 @@ impl Arithmetic {
 
     /// Initialize a result at the start of `buffer`. The host must discard
     /// the buffer on error and commit only the returned prefix on success.
-    pub fn apply<'a, E>(
+    pub async fn apply<'a, E>(
         self,
         left: BigInt<'_>,
         right: BigInt<'_>,
         buffer: &'a mut [u32],
-        tick: &mut impl FnMut() -> Result<(), E>,
+        tick: &mut impl Work<E>,
     ) -> Result<BigInt<'a>, Error<E>> {
-        tick().map_err(Error::Interrupted)?;
+        tick.step().await.map_err(Error::Interrupted)?;
         let size = self.required(left, right)?;
         let buffer = buffer.get_mut(..size).ok_or(Error::Capacity)?;
         match self {
-            Self::Add => add(left, right, buffer, tick),
-            Self::Subtract => add(left, right.negated(), buffer, tick),
-            Self::Multiply => multiply(left, right, buffer, tick),
+            Self::Add => pin!(add(left, right, buffer, tick)).await,
+            Self::Subtract => pin!(add(left, right.negated(), buffer, tick)).await,
+            Self::Multiply => pin!(multiply(left, right, buffer, tick)).await,
             Self::Divide | Self::Remainder => {
-                divide(left, right, self == Self::Divide, buffer, tick)
+                pin!(divide(left, right, self == Self::Divide, buffer, tick)).await
             }
         }
     }
@@ -285,20 +313,20 @@ impl<'a> Power<'a> {
         self.minimum
     }
 
-    pub fn apply<'b, E>(
+    pub async fn apply<'b, E>(
         &self,
         buffer: &'b mut [u32],
-        tick: &mut impl FnMut() -> Result<(), E>,
+        tick: &mut impl Work<E>,
     ) -> Result<BigInt<'b>, Error<E>> {
-        tick().map_err(Error::Interrupted)?;
+        tick.step().await.map_err(Error::Interrupted)?;
         let buffer = buffer.get_mut(..self.capacity).ok_or(Error::Capacity)?;
         if self.exponent == 1 {
-            return self.base.copy_into(buffer, tick);
+            return self.base.copy_into(buffer, tick).await;
         }
         let (result, scratch) = buffer
             .split_at_mut_checked(self.capacity >> 1)
             .ok_or(Error::Capacity)?;
-        let mut len = self.base.copy_into(result, tick)?.limbs.len();
+        let mut len = self.base.copy_into(result, tick).await?.limbs.len();
         // Start with the leading 1 and consume each remaining exponent
         // bit by squaring, then multiplying by the base if the bit is set.
         let top = self.exponent.checked_ilog2().ok_or(Error::SizeOverflow)?;
@@ -307,11 +335,11 @@ impl<'a> Power<'a> {
                 negative: false,
                 limbs: result.get(..len).ok_or(Error::Capacity)?,
             };
-            let square = Arithmetic::Multiply.apply(current, current, scratch, tick)?;
+            let square = pin!(Arithmetic::Multiply.apply(current, current, scratch, tick)).await?;
             let next = if self.exponent.unbounded_shr(bit) & 1 != 0 {
-                Arithmetic::Multiply.apply(square, self.base, result, tick)?
+                pin!(Arithmetic::Multiply.apply(square, self.base, result, tick)).await?
             } else {
-                square.copy_into(result, tick)?
+                square.copy_into(result, tick).await?
             };
             len = next.limbs.len();
         }
@@ -366,21 +394,24 @@ impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
     }
 }
 
-fn add<'a, 'b, E>(
+async fn add<'a, 'b, E>(
     mut left: BigInt<'b>,
     mut right: BigInt<'b>,
     buffer: &'a mut [u32],
-    tick: &mut impl FnMut() -> Result<(), E>,
+    tick: &mut impl Work<E>,
 ) -> Result<BigInt<'a>, Error<E>> {
     let opposite = left.negative != right.negative;
     if opposite
-        && compare(left.limbs, right.limbs, tick).map_err(Error::Interrupted)? == Ordering::Less
+        && pin!(compare(left.limbs, right.limbs, tick))
+            .await
+            .map_err(Error::Interrupted)?
+            == Ordering::Less
     {
         core::mem::swap(&mut left, &mut right);
     }
     let mut carry = false;
     for (index, dest) in buffer.iter_mut().enumerate() {
-        tick().map_err(Error::Interrupted)?;
+        tick.step().await.map_err(Error::Interrupted)?;
         let a = left.limb(index);
         let b = right.limb(index);
         (*dest, carry) = if opposite {
@@ -389,57 +420,62 @@ fn add<'a, 'b, E>(
             a.carrying_add(b, carry)
         };
     }
-    BigInt::finish(left.negative, buffer, tick)
+    pin!(BigInt::normalize(left.negative, buffer, tick)).await
 }
 
-fn zero<E>(buffer: &mut [u32], tick: &mut impl FnMut() -> Result<(), E>) -> Result<(), Error<E>> {
+async fn zero<E>(buffer: &mut [u32], tick: &mut impl Work<E>) -> Result<(), Error<E>> {
     for limb in buffer {
-        tick().map_err(Error::Interrupted)?;
+        tick.step().await.map_err(Error::Interrupted)?;
         *limb = 0;
     }
     Ok(())
 }
 
-fn multiply<'a, E>(
+async fn multiply<'a, E>(
     left: BigInt<'_>,
     right: BigInt<'_>,
     buffer: &'a mut [u32],
-    tick: &mut impl FnMut() -> Result<(), E>,
+    tick: &mut impl Work<E>,
 ) -> Result<BigInt<'a>, Error<E>> {
     if left.limbs.is_empty() || right.limbs.is_empty() {
         return Ok(BigInt::ZERO);
     }
-    zero(buffer, tick)?;
+    pin!(zero(buffer, tick)).await?;
     for (index, a) in left.limbs.iter().enumerate() {
         let row = buffer.get_mut(index..).ok_or(Error::Capacity)?;
         let mut carry = 0;
         for (dest, b) in row.iter_mut().zip(right.limbs) {
-            tick().map_err(Error::Interrupted)?;
+            tick.step().await.map_err(Error::Interrupted)?;
             (*dest, carry) = a.carrying_mul_add(*b, *dest, carry);
         }
         *row.get_mut(right.limbs.len()).ok_or(Error::Capacity)? = carry;
     }
-    BigInt::finish(left.negative != right.negative, buffer, tick)
+    pin!(BigInt::normalize(
+        left.negative != right.negative,
+        buffer,
+        tick
+    ))
+    .await
 }
 
-fn divide<'a, E>(
+async fn divide<'a, E>(
     left: BigInt<'_>,
     right: BigInt<'_>,
     want_quotient: bool,
     buffer: &'a mut [u32],
-    tick: &mut impl FnMut() -> Result<(), E>,
+    tick: &mut impl Work<E>,
 ) -> Result<BigInt<'a>, Error<E>> {
     if left.limbs.len() < right.limbs.len() {
         if want_quotient {
             return Ok(BigInt::ZERO);
         }
-        return left.copy_into(buffer, tick);
+        return left.copy_into(buffer, tick).await;
     }
     let quotient_len = if want_quotient { left.limbs.len() } else { 0 };
     let (quotient, remainder) = buffer
         .split_at_mut_checked(quotient_len)
         .ok_or(Error::Capacity)?;
-    zero(remainder, tick)?;
+    pin!(zero(remainder, tick)).await?;
     for (index, &limb) in left.limbs.iter().enumerate().rev() {
         let mut dividend = limb;
         let mut result = 0;
@@ -450,18 +486,20 @@ fn divide<'a, E>(
             let mut carry = dividend & 0x8000_0000 != 0;
             dividend <<= 1;
             for digit in &mut *remainder {
-                tick().map_err(Error::Interrupted)?;
+                tick.step().await.map_err(Error::Interrupted)?;
                 (*digit, carry) = digit.carrying_add(*digit, carry);
             }
             result <<= 1;
             if carry
-                || compare(remainder, right.limbs, tick).map_err(Error::Interrupted)?
+                || pin!(compare(remainder, right.limbs, tick))
+                    .await
+                    .map_err(Error::Interrupted)?
                     != Ordering::Less
             {
                 result |= 1;
                 let mut borrow = false;
                 for (digit, divisor) in remainder.iter_mut().zip(right.limbs) {
-                    tick().map_err(Error::Interrupted)?;
+                    tick.step().await.map_err(Error::Interrupted)?;
                     (*digit, borrow) = digit.borrowing_sub(*divisor, borrow);
                 }
             }
@@ -471,22 +509,23 @@ fn divide<'a, E>(
         }
     }
     if want_quotient {
-        BigInt::finish(left.negative != right.negative, quotient, tick)
+        pin!(BigInt::normalize(
+            left.negative != right.negative,
+            quotient,
+            tick
+        ))
+        .await
     } else {
-        BigInt::finish(left.negative, remainder, tick)
+        pin!(BigInt::normalize(left.negative, remainder, tick)).await
     }
 }
 
-fn compare<E>(
-    lhs: &[u32],
-    rhs: &[u32],
-    tick: &mut impl FnMut() -> Result<(), E>,
-) -> Result<Ordering, E> {
+async fn compare<E>(lhs: &[u32], rhs: &[u32], tick: &mut impl Work<E>) -> Result<Ordering, E> {
     if lhs.len() != rhs.len() {
         return Ok(lhs.len().cmp(&rhs.len()));
     }
     for (left, right) in lhs.iter().zip(rhs).rev() {
-        tick()?;
+        tick.step().await?;
         if left != right {
             return Ok(left.cmp(right));
         }

@@ -9,7 +9,7 @@ use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{StringId, Value};
 
@@ -186,7 +186,7 @@ pub async fn list<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     heap.check_value(locales)?;
     if matches!(locales, Value::Undefined) {
         return Ok(ListStep::Length {
@@ -254,7 +254,7 @@ async fn scan<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     // Both traps retain this receiver. Has resumes at the current
     // index, while Get and conversion resume at the following index.
     let (object, index, length) = match &mut cursor.0 {
@@ -275,7 +275,7 @@ where
         } => (object, index, *length),
     };
     while *index < length {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let mut digits = [0; 20];
         let key = jillclimb_heap::index_units(*index, &mut digits).ok_or(Fault::Overflow)?;
         let present = if let Some(result) = checked.take() {
@@ -322,7 +322,7 @@ pub async fn reply<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if let Err(thrown) = result {

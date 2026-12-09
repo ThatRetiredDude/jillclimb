@@ -65,7 +65,7 @@ where
         R: Reader,
     {
         for pc in self.pcs.clone() {
-            input.work(1)?;
+            input.check()?;
             let Some(producer) = self.access(pc)? else {
                 continue;
             };
@@ -80,7 +80,7 @@ where
                 if expected.len() == units.len() {
                     let mut same = true;
                     for (a, b) in expected.zip(units) {
-                        input.work(1)?;
+                        input.check()?;
                         if a != *b {
                             same = false;
                             break;
@@ -170,7 +170,7 @@ where
     };
     let mut first = count;
     for pc in region.pcs.clone() {
-        input.work(1)?;
+        input.check()?;
         if let Some(producer) = region.access(pc)? {
             first = first.min(producer.first().0);
         }
@@ -180,7 +180,7 @@ where
         .split_at_checked(usize::try_from(first).map_err(|_| SnapshotError::Invalid)?)
         .ok_or(SnapshotError::Invalid)?;
     for (ordinal, &value) in (first..count).zip(private) {
-        input.work(1)?;
+        input.check()?;
         let slot = match value {
             Value::Undefined => continue,
             Value::String(id) => Slot::Name(heap.string(id)?),
@@ -204,7 +204,7 @@ where
                     value,
                 )?;
                 for frame in 0..earlier.len() {
-                    input.work(1)?;
+                    input.check()?;
                     distinct(input, earlier.entry(frame)?.registers, value)?;
                 }
                 match heap.for_in(ForInId(id.index())) {
@@ -235,7 +235,7 @@ where
     R: Reader,
 {
     for &value in values {
-        input.work(1)?;
+        input.check()?;
         if value == token {
             return Err(SnapshotError::Invalid);
         }

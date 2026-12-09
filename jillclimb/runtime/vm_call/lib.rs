@@ -25,7 +25,7 @@ use jillclimb_intrinsic::{
     Intrinsic,
 };
 use jillclimb_jobs::{Callbacks, JobHost, Jobs, Resumption};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
 use jillclimb_shared_wait::Agent;
 use jillclimb_value::{ObjectId, RealmId, Value};
@@ -733,7 +733,7 @@ where
         + CollectionHost,
 {
     /// Apply the checked response after releasing the host operation.
-    fn host_result(
+    async fn host_result(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
         result: HostResult,
@@ -753,13 +753,15 @@ where
             }
             HostResult::BindShared(request) => {
                 let view = stack.top()?;
-                let object = request.apply(
-                    self.host,
-                    view.budget,
-                    self.heap,
-                    self.buffers,
-                    view.arguments,
-                )?;
+                let object = request
+                    .apply(
+                        self.host,
+                        view.budget,
+                        self.heap,
+                        self.buffers,
+                        view.arguments,
+                    )
+                    .await?;
                 BuiltinStep::Return(Value::Object(object))
             }
             HostResult::DetachArrayBuffer { buffer, key } => {
@@ -797,7 +799,7 @@ where
         args: CallArgs<'_>,
     ) -> Result<Flow, Fault<H::Error>> {
         let host = self.host;
-        stack.budget().charge(host, Resource::Fuel, 1)?;
+        stack.budget().charge_fuel(host, 1).await?;
         // Internal reactions enter here too. resume_await verifies the
         // Promise job caller before resuming a private handler.
         let kind = self
@@ -1261,7 +1263,7 @@ where
                 call
             ))
             .await?;
-            return self.host_result(stack, response);
+            return pin!(self.host_result(stack, response)).await;
         } else if let Some(method) = jillclimb_numeric_call::resolve(self.heap, kind)? {
             jillclimb_builtin::check_call(host, view.budget, self.heap, call)?;
             invoke!(
@@ -1480,7 +1482,7 @@ where
                 jillclimb_view_reference::resume(&mut self.views(view.budget), next, result)
             ),
             Resume::Name { typeof_name } => {
-                view.budget.charge(host, Resource::Fuel, 1)?;
+                view.budget.charge_fuel(host, 1).await?;
                 match result {
                     Err(value) => return complete(host, stack, BuiltinStep::Throw(value)),
                     Ok(value) if typeof_name => invoke!(
@@ -1749,7 +1751,7 @@ where
                 return Err(Fault::InvalidState);
             };
             let call = native.call(view.arguments)?;
-            view.budget.charge(host, Resource::Fuel, 1)?;
+            view.budget.charge_fuel(host, 1).await?;
             let context = jillclimb_builtin_work::Context {
                 host,
                 integers: self.integers,

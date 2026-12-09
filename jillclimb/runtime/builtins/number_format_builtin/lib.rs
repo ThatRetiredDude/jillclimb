@@ -103,7 +103,7 @@ impl<'a> Endpoint<'a> {
         digits.checked_add(workspace).ok_or(Fault::Overflow)
     }
 
-    fn localized<'b, H>(
+    async fn localized<'b, H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -122,7 +122,10 @@ impl<'a> Endpoint<'a> {
                 let (spelling, output) = scratch
                     .split_at_mut_checked(capacity)
                     .ok_or(Fault::Capacity)?;
-                let text = jillclimb_bigint_format::decimal(host, budget, value, spelling)?;
+                let text = pin!(jillclimb_bigint_format::decimal(
+                    host, budget, value, spelling
+                ))
+                .await?;
                 let digits = if value.negative() {
                     text.strip_prefix(&[u16::from(b'-')])
                         .ok_or(Fault::InvalidState)?
@@ -302,13 +305,17 @@ where
         .ok_or(Fault::Capacity)?;
     let mut first = [0; WIDTH];
     let mut last = [0; WIDTH];
-    let Some(start) = start.localized(host, &mut guard, heap, options, &mut first, left)? else {
+    let Some(start) =
+        pin!(start.localized(host, &mut guard, heap, options, &mut first, left)).await?
+    else {
         release(storage, &mut guard)?;
         return Ok(TYPE_ERROR);
     };
     let other;
     let pattern = if let Some(end) = end {
-        let Some(value) = end.localized(host, &mut guard, heap, options, &mut last, right)? else {
+        let Some(value) =
+            pin!(end.localized(host, &mut guard, heap, options, &mut last, right)).await?
+        else {
             release(storage, &mut guard)?;
             return Ok(TYPE_ERROR);
         };

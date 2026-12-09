@@ -9,7 +9,7 @@ use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, WorkStep
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, Value};
 
@@ -197,7 +197,7 @@ impl Walk {
         H: HeapHost,
     {
         loop {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             action = match action {
                 Action::Read(returned) => {
                     if self.source.index == self.source.length.get() {
@@ -414,7 +414,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
@@ -446,7 +446,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let slots = match resume.0 {
         Phase::Walk(walk, _) => walk.slots,
         Phase::Length(..) | Phase::Depth(..) | Phase::Species(..) => 0,

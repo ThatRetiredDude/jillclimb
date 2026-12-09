@@ -12,7 +12,7 @@ use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::ArrayMethod;
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_to_object::to_object;
 use jillclimb_value::{ObjectId, Value};
@@ -268,7 +268,7 @@ impl Reverse {
         H: HeapHost,
     {
         while self.lower < self.upper {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             // Each pair reads the lower property and then the upper.
             // Even a deletion occurs in that order after both reads.
             let (index, value) = if let Stage::StoreLower(lower) = self.stage {

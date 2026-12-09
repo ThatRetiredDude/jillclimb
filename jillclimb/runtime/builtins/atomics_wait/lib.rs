@@ -485,7 +485,7 @@ impl Notify {
                 limit,
             } => {
                 while self.count < *limit && *next < *end {
-                    if let Err(stop) = cx.budget.spend(cx.host, Resource::Fuel, 1) {
+                    if let Err(stop) = cx.budget.fuel(cx.host, 1).await {
                         return Err(stop.fault());
                     }
                     let slot = *next;
@@ -532,7 +532,7 @@ where
     }
     let mut next = None;
     for slot in 0..heap.slot_count()? {
-        if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+        if let Err(stop) = budget.fuel(host, 1).await {
             return Err(stop.fault());
         }
         let Some(ObjectKind::Promise(promise)) = heap.object_at(slot)? else {
@@ -545,7 +545,7 @@ where
             let Some(token) = NonZeroU32::new(slot) else {
                 return Err(Fault::InvalidState);
             };
-            match agent.selected(host, budget, token) {
+            match agent.selected(host, budget, token).await {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(fault) => return Err(fault.widen()),
@@ -680,7 +680,7 @@ where
     H: HeapHost + BufferHost,
 {
     loop {
-        if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+        if let Err(stop) = budget.fuel(host, 1).await {
             return Err(stop.fault());
         }
         if let Err(fault) = recheck() {

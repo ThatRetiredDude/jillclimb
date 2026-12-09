@@ -9,7 +9,7 @@ use jillclimb_date_pattern::{Buffer, Pattern};
 use jillclimb_date_style::{Language, Options};
 use jillclimb_heap::{Heap, HeapHost, copy};
 use jillclimb_intl_record::{Data, Parts, Size, Source};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::Value;
 
 /// Endpoints have passed the appropriate Date or Temporal checks.
@@ -31,7 +31,7 @@ impl<T: Copy + Into<Moment>> Request<T> {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let (start, end) = match self {
             Self::Parts(time) => (time, None),
             Self::Range(start, end) | Self::RangeParts(start, end) => (start, Some(end)),

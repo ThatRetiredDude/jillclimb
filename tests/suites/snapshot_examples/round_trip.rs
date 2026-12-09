@@ -49,19 +49,24 @@ fn snapshots_resume_in_isolation() {
             after.budget().used(Resource::Fuel)
         );
 
-        let mut stricter = Policy::permissive();
-        stricter.set(Resource::Fuel, Limit::Finite(spent));
-        let restricted = run(Realm::restore(
-            &host,
-            &stricter,
-            &checkpoint,
-            &mut output.input(),
-        ))
-        .unwrap();
-        assert!(matches!(
-            run(restricted.execute(&program)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        for limit in [0, spent - 1, spent] {
+            let mut stricter = Policy::permissive();
+            stricter.set(Resource::Fuel, Limit::Finite(limit));
+            let restricted = run(Realm::restore(
+                &host,
+                &stricter,
+                &checkpoint,
+                &mut output.input(),
+            ))
+            .unwrap();
+            let saved = restricted.snapshot(&mut Output::new(encoding)).unwrap();
+            assert_eq!(saved.budget().used(Resource::Fuel), spent);
+            assert_eq!(
+                saved.budget().policy().limit(Resource::Fuel),
+                Limit::Finite(spent)
+            );
+            assert!(jillclimb_host::poll(restricted.execute(&program)).is_pending());
+        }
         let (_, truncated) = output.bytes().split_last().unwrap();
         assert!(matches!(
             run(Realm::restore(
@@ -356,17 +361,34 @@ fn closure_jobs_across_programs() {
         );
         let mut output = Output::new(encoding);
         let checkpoint = original.snapshot(&mut output).unwrap();
-        for resource in [
-            Resource::SourceBytes,
-            Resource::BytecodeBytes,
-            Resource::VerifyWork,
-        ] {
+        for resource in [Resource::SourceBytes, Resource::BytecodeBytes] {
             let mut stricter = Policy::permissive();
             stricter.set(resource, Limit::Finite(0));
             assert!(matches!(
                 run(Realm::restore(&Local,&stricter,&checkpoint,&mut output.input())),
                 Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource
             ));
+        }
+        // Reopening both saved images needs no additional guest work credit.
+        let mut tighter = policy.clone();
+        for resource in [Resource::ImportBytes, Resource::VerifyWork, Resource::Fuel] {
+            tighter.set(resource, Limit::Finite(checkpoint.budget().used(resource)));
+        }
+        let restored_at_limit = run(Realm::restore(
+            &Local,
+            &tighter,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        let at_limit = restored_at_limit
+            .snapshot(&mut Output::new(encoding))
+            .unwrap();
+        for &resource in Resource::ALL {
+            assert_eq!(
+                at_limit.budget().used(resource),
+                checkpoint.budget().used(resource)
+            );
         }
         let restored = run(Realm::restore(
             &Local,

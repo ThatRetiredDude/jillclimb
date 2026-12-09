@@ -6,16 +6,11 @@ use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
 
-use jillclimb_code_history::CodeMigrationError;
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource, Stop};
-use jillclimb_snapshot_layout::Ledger;
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
-pub use jillclimb_snapshot_layout::{LayoutError, Store, WriterLayout};
-pub use jillclimb_snapshot_schema::{
-    MigrationError, MigrationIssue, RealmSchema, RecordStep, Section, SnapshotAnchor,
-    SnapshotOrigin, SnapshotRevision, SnapshotVersion,
-};
+/// The sole supported realm stream version.
+pub const SNAPSHOT_VERSION: u32 = 15;
 
 /// A codec must bound its own encoded size and work. Discard partial output
 /// unless export returns a checkpoint.
@@ -40,8 +35,6 @@ pub trait Reader: Send {
 pub struct Checkpoint {
     budget: Budget,
     bytes: usize,
-    origin: SnapshotOrigin,
-    layout: WriterLayout,
 }
 
 impl Checkpoint {
@@ -52,20 +45,6 @@ impl Checkpoint {
         host: &H,
         budget: &Budget,
         bytes: usize,
-    ) -> Result<Self, Fault<H::Error>>
-    where
-        H: Host,
-    {
-        Self::from_live_parts(host, budget, bytes, RealmSchema::Standard)
-    }
-
-    /// Recover a live schema and all counters from trusted metadata bound
-    /// to the complete image. Guest fields cannot select this schema.
-    pub fn from_live_parts<H>(
-        host: &H,
-        budget: &Budget,
-        bytes: usize,
-        schema: RealmSchema,
     ) -> Result<Self, Fault<H::Error>>
     where
         H: Host,
@@ -81,48 +60,7 @@ impl Checkpoint {
         Ok(Self {
             budget: saved,
             bytes,
-            origin: SnapshotOrigin::live(schema),
-            layout: WriterLayout::empty(),
         })
-    }
-
-    /// Recover authenticated historical metadata. The embedder binds the
-    /// writer, its Rust element widths, the policy and the complete image.
-    /// Never derive these authorizations from the guest stream.
-    pub fn from_historical_parts<H>(
-        host: &H,
-        budget: &Budget,
-        bytes: usize,
-        origin: SnapshotOrigin,
-        layout: WriterLayout,
-    ) -> Result<Self, SnapshotError<H::Error, Infallible>>
-    where
-        H: Host,
-    {
-        let key = origin.key().ok_or(MigrationError::UnknownWriter)?;
-        match key.anchor() {
-            SnapshotAnchor::Original => {}
-            // TODO(anp) Admit additional writers only once all section readers
-            // use the qualified history and check the corresponding layouts.
-            SnapshotAnchor::Realms
-            | SnapshotAnchor::Threaded
-            | SnapshotAnchor::Stack
-            | SnapshotAnchor::Integrated => {
-                return Err(MigrationError::Incompatible {
-                    section: Section::Realm,
-                    from: key.version(),
-                }
-                .into());
-            }
-        }
-        let mut saved = Self::from_trusted_parts(host, budget, bytes)?;
-        saved.origin = origin;
-        saved.layout = layout;
-        Ok(saved)
-    }
-
-    pub const fn origin(&self) -> SnapshotOrigin {
-        self.origin
     }
 
     /// Includes cumulative consumption. Live resources are charged again
@@ -163,7 +101,6 @@ pub struct Encoder<'a, H, W> {
     writer: &'a mut W,
     live: &'a Budget,
     meter: Budget,
-    schema: RealmSchema,
 }
 
 impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
@@ -185,36 +122,6 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         version: u32,
         parked: usize,
     ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
-        Self::open(host, writer, live, parked, RealmSchema::Standard, version)
-    }
-
-    /// Frame a realm with the same typed schema that will be bound
-    /// to the resulting checkpoint.
-    pub fn realm(
-        host: &'a H,
-        writer: &'a mut W,
-        live: &'a Budget,
-        parked: usize,
-        schema: RealmSchema,
-    ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
-        Self::open(
-            host,
-            writer,
-            live,
-            parked,
-            schema,
-            schema.version().number(),
-        )
-    }
-
-    fn open(
-        host: &'a H,
-        writer: &'a mut W,
-        live: &'a Budget,
-        parked: usize,
-        schema: RealmSchema,
-        version: u32,
-    ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
         live.status()?;
         if live.used(Resource::Frames) != parked || live.used(Resource::HostOperations) != 0 {
             return Err(SnapshotError::Busy);
@@ -224,36 +131,33 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
             writer,
             meter: Budget::new(live.policy()),
             live,
-            schema,
         };
         stream.u32(version)?;
         Ok(stream)
     }
 
-    pub const fn schema(&self) -> RealmSchema {
-        self.schema
+    /// Frame a complete realm using the current snapshot version.
+    pub fn realm(
+        host: &'a H,
+        writer: &'a mut W,
+        live: &'a Budget,
+        parked: usize,
+    ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
+        Self::with_suspensions(host, writer, live, SNAPSHOT_VERSION, parked)
     }
 
     pub fn finish(mut self) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>> {
         self.meter.check(self.host)?;
         let bytes = self.meter.used(Resource::SnapshotBytes);
-        Ok(Checkpoint::from_live_parts(
-            self.host,
-            self.live,
-            bytes,
-            self.schema,
-        )?)
+        Ok(Checkpoint::from_trusted_parts(self.host, self.live, bytes)?)
     }
 
-    /// Charge traversal that does not emit fields.
-    pub fn work(&mut self, units: usize) -> Result<(), SnapshotError<H::Error, W::Error>> {
-        self.meter
-            .charge(self.host, Resource::SnapshotWork, units)?;
+    pub fn check(&mut self) -> Result<(), SnapshotError<H::Error, W::Error>> {
+        self.meter.poll(self.host)?;
         Ok(())
     }
 
     fn write(&mut self, atom: Atom) -> Result<(), SnapshotError<H::Error, W::Error>> {
-        self.work(1)?;
         self.meter
             .charge(self.host, Resource::SnapshotBytes, atom.width())?;
         self.writer.write(atom).map_err(SnapshotError::Codec)
@@ -309,52 +213,12 @@ pub struct Decoder<'a, H, R> {
     meter: Budget,
     remaining: usize,
     checkpoint: &'a Checkpoint,
-    memory: Ledger<'a>,
 }
 
 impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     /// The returned budget belongs to the new, still isolated instance.
     /// Check the complete logical size before reading or reserving storage.
     pub fn new(
-        host: &'a H,
-        reader: &'a mut R,
-        checkpoint: &'a Checkpoint,
-        ceiling: &Policy,
-        version: u32,
-    ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
-        if let Some(schema @ RealmSchema::RelocatedIntl) = checkpoint.origin.schema() {
-            return Err(schema
-                .error(Section::Realm, MigrationIssue::WriterMismatch)
-                .into());
-        }
-        if checkpoint.origin.writer().is_some() {
-            return Err(MigrationError::Incompatible {
-                section: Section::Realm,
-                from: checkpoint.origin.version(),
-            }
-            .into());
-        }
-        Self::open(host, reader, checkpoint, ceiling, version)
-    }
-
-    /// Admit the exact realm schema authorized by the checkpoint. Section
-    /// readers still have to upgrade and validate every historical record.
-    pub fn realm(
-        host: &'a H,
-        reader: &'a mut R,
-        checkpoint: &'a Checkpoint,
-        ceiling: &Policy,
-    ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
-        Self::open(
-            host,
-            reader,
-            checkpoint,
-            ceiling,
-            checkpoint.origin.version().number(),
-        )
-    }
-
-    fn open(
         host: &'a H,
         reader: &'a mut R,
         checkpoint: &'a Checkpoint,
@@ -370,10 +234,6 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             meter,
             remaining: checkpoint.bytes,
             checkpoint,
-            memory: Ledger::new(
-                &checkpoint.layout,
-                checkpoint.budget.used(Resource::MemoryBytes),
-            ),
         };
         match stream.fields(|fields| fields.check_header(version)) {
             Ok(()) => Ok((stream, budget)),
@@ -381,25 +241,18 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         }
     }
 
-    pub fn finish(mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.fields(Fields::check_end)
+    /// Require the current realm version before restoring any sections.
+    pub fn realm(
+        host: &'a H,
+        reader: &'a mut R,
+        checkpoint: &'a Checkpoint,
+        ceiling: &Policy,
+    ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
+        Self::new(host, reader, checkpoint, ceiling, SNAPSHOT_VERSION)
     }
 
-    /// Keep the original work meter live while installing derived links
-    /// after the guest stream and all old references have been checked.
-    pub fn finish_with(
-        mut self,
-        install: impl FnOnce(Completion<'_, H>) -> Result<(), SnapshotError<H::Error, R::Error>>,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.fields(Fields::check_end)?;
-        let result = install(Completion {
-            origin: self.origin(),
-            traversal: self.traversal(),
-        });
-        self.meter.status()?;
-        result?;
-        self.meter.check(self.host)?;
-        Ok(())
+    pub fn finish(mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.fields(Fields::check_end)
     }
 
     /// Check minimum payload lengths before requesting host buffers.
@@ -419,11 +272,6 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         self.checkpoint.budget.used(resource)
     }
 
-    /// Layout authorized by the embedder, independent of custom framing.
-    pub const fn origin(&self) -> SnapshotOrigin {
-        self.checkpoint.origin()
-    }
-
     /// Bound untrusted retained capacities by the original allocation, even
     /// when the host disables optional quotas. The realm must still reserve
     /// actual storage under the new policy.
@@ -432,19 +280,6 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         budget: &Budget,
         additional: usize,
     ) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        if let Some(at) = self.origin().writer() {
-            // A section must identify historical storage explicitly using
-            // require_store or require_bytes. Unported readers fail closed.
-            if additional == 0 {
-                return Ok(());
-            }
-            return Err(MigrationError::Record {
-                section: Section::Realm,
-                at,
-                issue: MigrationIssue::Schema,
-            }
-            .into());
-        }
         let total = budget
             .used(Resource::MemoryBytes)
             .checked_add(additional)
@@ -455,94 +290,34 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         Ok(())
     }
 
-    /// Preflight typed retained storage before the host is asked to supply it.
-    /// Only a checked local upgrade may derive a different receiving capacity.
+    /// Preflight a typed store before requesting its backing buffer.
     pub fn require_store<T>(
-        &mut self,
+        &self,
         budget: &Budget,
-        store: Store,
-        old_count: usize,
-        new_count: usize,
+        count: usize,
     ) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.require_store_with_bytes::<T>(budget, store, old_count, new_count, 0)
-    }
-
-    /// Check a typed store and an unchanged byte extent before allocating
-    /// either. Historical accounting admits both extents or neither.
-    /// The caller must still reserve both buffers under the live budget.
-    pub fn require_store_with_bytes<T>(
-        &mut self,
-        budget: &Budget,
-        store: Store,
-        old_count: usize,
-        new_count: usize,
-        fixed_bytes: usize,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        if let Some(at) = self.origin().writer() {
-            self.work(if fixed_bytes == 0 { 1 } else { 2 })?;
-            self.memory
-                .store_with_bytes::<T>(store, old_count, new_count, fixed_bytes)
-                .map_err(|cause| MigrationError::Layout { at, cause })?;
-        } else {
-            if old_count != new_count {
-                return Err(SnapshotRecordError::Usage(Resource::MemoryBytes).into());
-            }
-            let bytes = new_count
-                .checked_mul(size_of::<T>())
-                .and_then(|n| n.checked_add(fixed_bytes))
-                .ok_or(SnapshotRecordError::Size)?;
-            self.require_memory(budget, bytes)?;
-        }
-        Ok(())
-    }
-
-    /// Preflight packed data with host-independent element widths.
-    pub fn require_bytes(
-        &mut self,
-        budget: &Budget,
-        original: usize,
-        current: usize,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        if let Some(at) = self.origin().writer() {
-            self.work(1)?;
-            self.memory
-                .bytes(original, current)
-                .map_err(|cause| MigrationError::Layout { at, cause })?;
-        } else {
-            if original != current {
-                return Err(SnapshotRecordError::Usage(Resource::MemoryBytes).into());
-            }
-            self.require_memory(budget, current)?;
-        }
-        Ok(())
+        let bytes = count
+            .checked_mul(size_of::<T>())
+            .ok_or(SnapshotRecordError::Size)?;
+        self.require_memory(budget, bytes)
     }
 
     /// Compare every live and cumulative resource before exposing a realm.
-    /// Only retained memory can change when local representations change.
-    pub fn reconcile(&mut self, budget: &Budget) -> Result<(), SnapshotError<H::Error, R::Error>> {
+    pub fn reconcile(&self, budget: &Budget) -> Result<(), SnapshotError<H::Error, R::Error>> {
         for &resource in Resource::ALL {
-            let actual = budget.used(resource);
-            if resource == Resource::MemoryBytes
-                && let Some(at) = self.origin().writer()
-            {
-                self.work(1)?;
-                self.memory
-                    .reconcile(actual)
-                    .map_err(|cause| MigrationError::Layout { at, cause })?;
-            } else if actual != self.expected(resource) {
+            if budget.used(resource) != self.expected(resource) {
                 return Err(SnapshotRecordError::Usage(resource).into());
             }
         }
         Ok(())
     }
 
-    /// Charge work such as checking references and traversing chains.
-    pub fn work(&mut self, units: usize) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.traversal().spend(units)?;
+    pub fn check(&mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
+        self.meter.poll(self.host)?;
         Ok(())
     }
 
-    /// Lend only the work meter to synchronous validation.
+    /// Let synchronous validation check cancellation without codec payloads.
     pub const fn traversal(&mut self) -> Traversal<'_, H> {
         Traversal {
             host: self.host,
@@ -558,17 +333,6 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         cleanup.map_err(Stop::fault)
     }
 
-    /// Borrow the remaining traversal allowance for a verifier with its
-    /// own work meter. The verifier must cap work before doing it.
-    pub fn defer_work(&mut self) -> Result<DeferredWork<'_, H>, Fault<H::Error>> {
-        self.meter.check(self.host)?;
-        Ok(DeferredWork {
-            meter: &mut self.meter,
-            host: self.host,
-            complete: false,
-        })
-    }
-
     /// Decode one record without carrying host or codec payloads through
     /// its nested field readers. The first codec failure stays here until
     /// the record returns, even if a callback ignores the failure.
@@ -577,7 +341,6 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         read: impl FnOnce(&mut Fields<'s, H, R>) -> Result<T, FieldError>,
     ) -> Result<T, SnapshotError<H::Error, R::Error>> {
         let mut fields = Fields {
-            origin: self.origin(),
             reader: self.reader,
             remaining: &mut self.remaining,
             traversal: Traversal {
@@ -624,10 +387,9 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     }
 }
 
-/// A single synchronous read borrows the stream and its work meter.
+/// A single synchronous read borrows the framed stream and its cancellation state.
 /// Nested parsers borrow this view even when the codec error is large.
 pub struct Fields<'a, H, R: Reader> {
-    origin: SnapshotOrigin,
     reader: &'a mut R,
     remaining: &'a mut usize,
     traversal: Traversal<'a, H>,
@@ -635,34 +397,8 @@ pub struct Fields<'a, H, R: Reader> {
 }
 
 impl<H: Host, R: Reader> Fields<'_, H, R> {
-    pub const fn origin(&self) -> SnapshotOrigin {
-        self.origin
-    }
-
-    pub fn work(&mut self, units: usize) -> Result<(), FieldError> {
-        self.traversal.spend(units)?;
-        Ok(())
-    }
-
     fn check_header(&mut self, version: u32) -> Result<(), FieldError> {
-        let header = self.u32()?;
-        let origin = self.origin();
-        if origin.writer().is_some() {
-            origin.check_header(header)?;
-            let mut from = origin.version();
-            while from != SnapshotOrigin::CURRENT.version() {
-                self.work(1)?;
-                from = from.next().ok_or(MigrationError::Incompatible {
-                    section: Section::Realm,
-                    from,
-                })?;
-            }
-        } else if header != version {
-            if let Some(schema @ RealmSchema::RelocatedIntl) = origin.schema() {
-                return Err(schema
-                    .error(Section::Realm, MigrationIssue::WriterMismatch)
-                    .into());
-            }
+        if self.u32()? != version {
             return Err(SnapshotError::Version);
         }
         Ok(())
@@ -694,7 +430,7 @@ impl<H: Host, R: Reader> Fields<'_, H, R> {
     }
 
     fn read(&mut self) -> Result<Atom, FieldError> {
-        self.work(1)?;
+        self.traversal.check()?;
         if *self.remaining == 0 {
             return Err(SnapshotError::Incomplete);
         }
@@ -768,7 +504,6 @@ pub type FieldError = SnapshotError<Infallible, ()>;
 impl FieldError {
     const fn widen<H, C>(self) -> SnapshotError<H, C> {
         match self {
-            Self::CodeMigration(error) => SnapshotError::CodeMigration(error),
             Self::Busy => SnapshotError::Busy,
             Self::Version => SnapshotError::Version,
             Self::Incomplete => SnapshotError::Incomplete,
@@ -776,7 +511,6 @@ impl FieldError {
             Self::Invalid => SnapshotError::Invalid,
             Self::Unbound => SnapshotError::Unbound,
             Self::Record(error) => SnapshotError::Record(error),
-            Self::Migration(error) => SnapshotError::Migration(error),
             Self::Fault(fault) => SnapshotError::Fault(fault.widen()),
             // Only a callback fabricating a codec failure has no stored cause.
             Self::Codec(()) => SnapshotError::Fault(Fault::InvalidState),
@@ -784,76 +518,20 @@ impl FieldError {
     }
 }
 
-/// Proof that the decoder checked its exact length and codec EOF. It
-/// does not authenticate the image or prove application-specific links.
-pub struct Completion<'a, H> {
-    origin: SnapshotOrigin,
-    traversal: Traversal<'a, H>,
-}
-
-impl<'a, H> Completion<'a, H> {
-    pub const fn origin(&self) -> SnapshotOrigin {
-        self.origin
-    }
-
-    pub const fn into_traversal(self) -> Traversal<'a, H> {
-        self.traversal
-    }
-}
-
-/// Synchronous scans can spend work and poll cancellation without
-/// carrying codec or host error payloads in their stack frames.
+/// Synchronous scans can poll cancellation without host or codec error payloads.
 pub struct Traversal<'a, H> {
     host: &'a H,
     meter: &'a mut Budget,
 }
 
 impl<H: Host> Traversal<'_, H> {
-    pub fn spend(&mut self, units: usize) -> Result<(), Stop> {
-        self.meter.spend(self.host, Resource::SnapshotWork, units)
-    }
-}
-
-/// The decoder cannot advance while separately metered verification is
-/// pending. Abandoning an unsettled charge invalidates this stream.
-pub struct DeferredWork<'a, H> {
-    meter: &'a mut Budget,
-    host: &'a H,
-    complete: bool,
-}
-
-impl<H: Host> DeferredWork<'_, H> {
-    pub fn remaining(&self) -> Result<Limit, Fault<H::Error>> {
-        let resource = Resource::SnapshotWork;
-        match self.meter.policy().limit(resource) {
-            Limit::Unlimited => Ok(Limit::Unlimited),
-            Limit::Finite(limit) => Ok(Limit::Finite(
-                limit
-                    .checked_sub(self.meter.used(resource))
-                    .ok_or(Fault::InvalidState)?,
-            )),
-        }
-    }
-
-    pub fn complete(mut self, units: usize) -> Result<(), Fault<H::Error>> {
-        self.meter
-            .charge(self.host, Resource::SnapshotWork, units)?;
-        self.complete = true;
-        Ok(())
-    }
-}
-
-impl<H> Drop for DeferredWork<'_, H> {
-    fn drop(&mut self) {
-        if !self.complete {
-            self.meter.invalidate();
-        }
+    pub fn check(&mut self) -> Result<(), Stop> {
+        self.meter.poll(self.host)
     }
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum SnapshotError<E, C> {
-    CodeMigration(CodeMigrationError),
     Busy,
     Version,
     Incomplete,
@@ -861,21 +539,11 @@ pub enum SnapshotError<E, C> {
     Invalid,
     Unbound,
     Record(SnapshotRecordError),
-    Migration(MigrationError),
     Fault(Fault<E>),
     Codec(C),
 }
 
 impl<E, C> SnapshotError<E, C> {
-    /// Report the failed historical step without exposing guest data.
-    /// Current records keep their ordinary invalid-input verdict.
-    pub fn malformed(step: Option<RecordStep>) -> Self {
-        match step {
-            Some(step) => step.error(MigrationIssue::Malformed).into(),
-            None => Self::Invalid,
-        }
-    }
-
     /// Require a reference to have the expected role in a provisional store.
     /// Keep a refusal or shortened storage view distinct from an invalid link.
     pub fn require_link(valid: Result<bool, Fault<E>>) -> Result<(), Self> {
@@ -904,12 +572,6 @@ impl<E, C> SnapshotError<E, C> {
     }
 }
 
-impl<E, C> From<CodeMigrationError> for SnapshotError<E, C> {
-    fn from(error: CodeMigrationError) -> Self {
-        Self::CodeMigration(error)
-    }
-}
-
 impl<E, C> From<Stop> for SnapshotError<E, C> {
     fn from(stop: Stop) -> Self {
         Self::Fault(stop.fault())
@@ -928,16 +590,9 @@ impl<E, C> From<SnapshotRecordError> for SnapshotError<E, C> {
     }
 }
 
-impl<E, C> From<MigrationError> for SnapshotError<E, C> {
-    fn from(error: MigrationError) -> Self {
-        Self::Migration(error)
-    }
-}
-
 impl<E, C> fmt::Display for SnapshotError<E, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::CodeMigration(error) => error.fmt(f),
             Self::Busy => f.write_str("instance is busy"),
             Self::Version => f.write_str("incompatible snapshot version"),
             Self::Incomplete => f.write_str("incomplete snapshot"),
@@ -945,7 +600,6 @@ impl<E, C> fmt::Display for SnapshotError<E, C> {
             Self::Invalid => f.write_str("invalid snapshot data"),
             Self::Unbound => f.write_str("unbound snapshot capability"),
             Self::Record(record) => record.fmt(f),
-            Self::Migration(error) => error.fmt(f),
             Self::Fault(fault) => fault.fmt(f),
             Self::Codec(_) => f.write_str("snapshot codec failure"),
         }
@@ -955,11 +609,9 @@ impl<E, C> fmt::Display for SnapshotError<E, C> {
 impl<E: Error + 'static, C: Error + 'static> Error for SnapshotError<E, C> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::CodeMigration(error) => Some(error),
             Self::Codec(e) => Some(e),
             Self::Fault(e) => Some(e),
             Self::Record(e) => Some(e),
-            Self::Migration(e) => Some(e),
             Self::Busy
             | Self::Version
             | Self::Incomplete
@@ -1008,10 +660,13 @@ where
 {
     let mut policy = Policy::permissive();
     for &resource in Resource::ALL {
-        policy.set(
-            resource,
-            old.policy().limit(resource).min(ceiling.limit(resource)),
-        );
+        let mut limit = old.policy().limit(resource).min(ceiling.limit(resource));
+        if resource == Resource::Fuel {
+            // A stricter host may leave the guest no credit. Keep its spent
+            // fuel so the next dispatch can park and request a refill.
+            limit = limit.max(Limit::Finite(old.used(resource)));
+        }
+        policy.set(resource, limit);
     }
     let mut budget = Budget::new(&policy);
     for &resource in Resource::ALL {

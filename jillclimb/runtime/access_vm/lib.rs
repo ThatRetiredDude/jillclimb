@@ -261,7 +261,10 @@ impl Reference {
         let mut batch = heap.batch();
         let name = match spelling {
             Spelling::Integer(integer) => {
-                jillclimb_bigint_format::format_in(host, budget, &mut batch, integer, 10)
+                pin!(jillclimb_bigint_format::format_in(
+                    host, budget, &mut batch, integer, 10
+                ))
+                .await
             }
             Spelling::Inline(name) => batch.intern(host, budget, name),
         }?;
@@ -574,7 +577,7 @@ pub async fn resume_resolved<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(reason) => {

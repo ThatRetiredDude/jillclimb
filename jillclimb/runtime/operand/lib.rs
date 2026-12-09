@@ -12,7 +12,7 @@ use jillclimb_bytecode::{BinaryOp, UnaryOp};
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 
@@ -136,7 +136,7 @@ where
             Ok(step.map_resume(|next| Resume(Continuation::Instance(next))))
         }
         Continuation::Has => {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let result = match result {
                 Ok(value @ Value::Boolean(_)) => BuiltinStep::Return(value),
                 Ok(_) => return Err(Fault::InvalidState),
@@ -249,7 +249,7 @@ async fn membership<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if let Some(key) = PropertyKey::from_value(value) {
         return jillclimb_proxy_trap::has_key(host, budget, heap, object, key);
     }
@@ -260,7 +260,14 @@ where
         let size = jillclimb_bigint_format::capacity(n, 10)?;
         pin!(heap.reserve(host, budget, 1, size)).await?;
         let mut scratch = heap.batch();
-        let id = jillclimb_bigint_format::format_in(host, budget, &mut scratch, n, 10)?;
+        let id = pin!(jillclimb_bigint_format::format_in(
+            host,
+            budget,
+            &mut scratch,
+            n,
+            10
+        ))
+        .await?;
         return jillclimb_proxy_trap::has_staged(host, budget, scratch, object, id);
     }
     if matches!(value, Value::Object(_)) {

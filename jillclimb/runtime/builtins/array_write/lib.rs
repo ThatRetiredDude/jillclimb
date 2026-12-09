@@ -96,7 +96,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let index = Length::new(index).ok_or(Fault::Overflow)?;
     let kind = heap.kind(object)?;
     if matches!(kind, ObjectKind::Proxy { slots: None, .. }) {
@@ -256,7 +256,7 @@ pub async fn define<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let mut digits = [0; 20];
     let units = index_units(index, &mut digits).ok_or(Fault::InvalidState)?;
     let name = heap.find(host, budget, units)?;
@@ -282,7 +282,7 @@ async fn assign_length<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if let ObjectKind::Array { writable, .. } = heap.kind(object)? {
         // OrdinarySet checks writability before ArraySetLength.
         if !writable {
@@ -338,7 +338,7 @@ async fn assign<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let name = heap.find(host, budget, units)?;
     let selected = if let Some(id) = name {
         jillclimb_access::select(host, budget, heap, object, PropertyKey::String(id))?

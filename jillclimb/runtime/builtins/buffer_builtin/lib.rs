@@ -13,7 +13,7 @@ use jillclimb_intrinsic::{
     ArrayBufferMethod as Method, Builtin, Intrinsic, SharedArrayBufferMethod as Shared,
 };
 use jillclimb_length::Length;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_typed_array::{Buffer, Transfer};
 use jillclimb_value::{ObjectId, Value};
@@ -266,7 +266,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BufferHost,
 {
-    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    state.budget.charge_fuel(state.host, 1).await?;
     let action = plan(state, method, call);
     pin!(advance(state, action)).await
 }
@@ -279,7 +279,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + BufferHost,
 {
-    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    state.budget.charge_fuel(state.host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(error) => {

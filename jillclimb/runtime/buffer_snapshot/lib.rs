@@ -32,7 +32,7 @@ where
     let mut owners = 0usize;
     let mut timers = 0usize;
     for slot in 0..heap.slot_count()? {
-        input.work(1)?;
+        input.check()?;
         let kind = heap.object_at(slot)?;
         if let Some(ObjectKind::ArrayBuffer(id)) = kind {
             if owners >= buffers.count() || usize::try_from(id.index()).ok() != Some(owners) {
@@ -46,7 +46,7 @@ where
             // Promise decoding checks alignment and publication order.
             // A wait must link to a live shared word and its own first
             // resolving function, never to an arbitrary callable.
-            input.work(2)?;
+            input.check()?;
             if waiter.buffer.index() >= slot
                 || waiter.resolve.index() <= slot
                 || waiter.resolve.index() >= heap.slot_count()?
@@ -72,7 +72,7 @@ where
             // The shared buffer may come from any realm. The intrinsic
             // resolver is created alongside the promise and enters its realm.
             if heap.has_secondary() {
-                input.work(2)?;
+                input.check()?;
                 if heap.realm_of(promise)? != heap.realm_of(waiter.resolve)? {
                     return Err(SnapshotError::Invalid);
                 }

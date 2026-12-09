@@ -15,7 +15,7 @@ use std::task::{Context, Poll, Waker};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Capability, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault,
-    Host, HostBinding, HostCall, HostResult, Limit, ObjectId, Policy, Realm, Resource, Runtime,
+    Host, HostBinding, HostCall, HostResult, Limit, ObjectHandle, Policy, Realm, Resource, Runtime,
     StringId, Value, compile, export_cache, import_cache,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -83,14 +83,12 @@ struct Recorder {
 }
 
 impl Recorder {
-    fn realm(&self, policy: &Policy) -> (Realm<'_, Self>, ObjectId) {
-        let realm = Realm::new(self, policy);
+    fn install_probe<'r>(realm: &'r Realm<'_, Self>) -> ObjectHandle<'r> {
         let binding = HostBinding::Function {
             arity: 2,
             service: PROBE,
         };
-        let id = run(realm.install(None, "probe", binding)).unwrap();
-        (realm, id)
+        run(realm.install(None, "probe", binding)).unwrap()
     }
 
     /// Each host call suspends once. All other services complete immediately.
@@ -561,7 +559,8 @@ fn observe(source: &str, strict: bool, grant_probe: bool) -> String {
         return completion(&realm, run(realm.execute(&program)));
     }
     let host = Recorder::default();
-    let (realm, _) = host.realm(&policy);
+    let realm = Realm::new(&host, &policy);
+    Recorder::install_probe(&realm);
     let outcome = completion(&realm, host.drive(realm.execute(&program)));
     host.trace.lock().unwrap().events.push(outcome);
     if let Err(error) = host.drain(&realm) {
@@ -573,7 +572,7 @@ fn observe(source: &str, strict: bool, grant_probe: bool) -> String {
 fn resume_jobs(
     host: &Recorder,
     realm: &Realm<'_, Recorder>,
-    probe: ObjectId,
+    probe: ObjectHandle<'_>,
     source: &str,
 ) -> Vec<u32> {
     let calls = host.trace.lock().unwrap().calls;
@@ -586,8 +585,7 @@ fn resume_jobs(
         (checkpoint, output)
     });
 
-    // Both sides incur the cost of the same explicit grant.
-    realm.bind_function(probe, Some(PROBE)).unwrap();
+    // Only the restored instance needs a fresh service grant.
     let jobs = host.drain(realm).unwrap();
     let mut expected = Output::new(Encoding::Fixed);
     let complete = realm.snapshot(&mut expected).unwrap();
@@ -600,7 +598,7 @@ fn resume_jobs(
             &mut output.input(),
         ))
         .unwrap();
-        let result = denied.drive(unbound.call(probe, Value::Undefined, &[]));
+        let result = denied.drive(unbound.call(probe.id(), Value::Undefined, &[]));
         assert!(
             matches!(
                 result,
@@ -623,6 +621,7 @@ fn resume_jobs(
             &mut output.input(),
         ))
         .unwrap();
+        let probe = restored.trusted_restored_object(probe.id()).unwrap();
         restored.bind_function(probe, Some(PROBE)).unwrap();
         assert_eq!(resumed.drain(&restored).unwrap(), jobs, "{source}");
         assert_eq!(
@@ -917,7 +916,8 @@ fn check_restores(seed: u32, sources: &[String], prefix_count: u32, filename: &s
             drop(restricted);
             policy.set(Resource::SourceBytes, Limit::Finite(source.len()));
             let host = Recorder::default();
-            let (realm, probe) = host.realm(&policy);
+            let realm = Realm::new(&host, &policy);
+            let probe = Recorder::install_probe(&realm);
             let outcome = completion(&realm, host.drive(realm.execute(&program)));
             host.trace.lock().unwrap().events.push(outcome);
             drop(program);

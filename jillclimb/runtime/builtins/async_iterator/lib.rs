@@ -9,7 +9,7 @@ use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{AsyncIteratorMethod, Builtin, Intrinsic, IteratorField};
 use jillclimb_iterator_record::Closing;
 use jillclimb_jobs::{Function, JobHost, Jobs, Reactions, Settlement};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_promise_objects::{Capability, Functions};
 use jillclimb_value::{ObjectId, Value};
 
@@ -55,7 +55,7 @@ impl Operation {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let invalid = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
         if call.new_target.is_some() {
             return Ok(invalid);
@@ -136,7 +136,7 @@ impl Resume {
     where
         H: HeapHost + JobHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let mut cx = Context { host, budget, heap };
         let (cap, stage) = match self.0 {
             Next::Settled(promise) => {
@@ -357,7 +357,7 @@ impl<H: HeapHost> Context<'_, H> {
         mut step: CallStep<()>,
     ) -> Result<Step, Fault<H::Error>> {
         loop {
-            self.budget.charge(self.host, Resource::Fuel, 1)?;
+            self.budget.charge_fuel(self.host, 1).await?;
             let value = match step {
                 CallStep::Complete(BuiltinStep::Return(value)) => value,
                 CallStep::Complete(BuiltinStep::Throw(reason)) => {

@@ -140,7 +140,7 @@ impl Array {
         H: HeapHost,
     {
         for &value in excluded {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             if PropertyKey::from_value(value).is_none() {
                 return Err(Fault::InvalidState);
             }
@@ -151,7 +151,7 @@ impl Array {
         let (budget, heap) = scope.parts();
         'keys: while let Some(key) = self.next(host, budget, heap)? {
             for &exclude in excluded {
-                budget.charge(host, Resource::Fuel, 1)?;
+                budget.charge_fuel(host, 1).await?;
                 if PropertyKey::from_value(exclude) == Some(key) {
                     continue 'keys;
                 }

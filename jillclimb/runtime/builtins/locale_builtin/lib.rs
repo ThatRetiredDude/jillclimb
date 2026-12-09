@@ -97,7 +97,7 @@ where
         step: &mut Step,
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
         let result = loop {
-            self.budget.charge(self.host, Resource::Fuel, 1)?;
+            self.budget.charge_fuel(self.host, 1).await?;
             let supplied = match step {
                 Step::Ready(supplied) => *supplied,
                 Step::Invoke(call) => {
@@ -278,7 +278,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let mut context = Context { host, budget, heap };
     if let (LocaleMethod::Constructor, Some(target)) = (method, call.new_target) {
         let tag = call.arg(0);
@@ -328,7 +328,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {

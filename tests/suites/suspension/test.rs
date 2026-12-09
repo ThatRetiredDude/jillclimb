@@ -387,8 +387,8 @@ fn cancelled_view() {
     }
 }
 
-/// Snapshot import rejects duplicate owners and charges live frames and
-/// snapshot work. Removing the middle entry cannot change guest identities.
+/// Restore rejects duplicate owners and accounts for live frames and storage.
+/// Removing the middle entry cannot change guest identities.
 #[test]
 fn restore() {
     let host = Storage::default();
@@ -412,7 +412,6 @@ fn restore() {
     assert_eq!(budget.used(Resource::Frames), 0);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
     for resource in [
-        Resource::SnapshotWork,
         Resource::Frames,
         Resource::MemoryBytes,
         Resource::HostOperations,
@@ -482,7 +481,7 @@ async fn decode(
         input,
         &FrameCheck::Owner,
         |input, _, saved| {
-            input.work(1)?;
+            input.check()?;
             let expected = image(saved.owner);
             if expected.arguments != saved.arguments || expected.registers != saved.registers {
                 return Err(SnapshotError::Invalid);

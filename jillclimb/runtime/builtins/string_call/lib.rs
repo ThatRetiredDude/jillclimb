@@ -10,7 +10,7 @@ use jillclimb_constructor_prototype::Step as Prototype;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{Intrinsic, StringMethod};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_string_builtin::Wrapper;
 use jillclimb_value::Value;
@@ -356,7 +356,7 @@ pub async fn resume_work<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     match resume.0 {
@@ -467,7 +467,7 @@ where
     H: HeapHost,
 {
     loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let (value, hint) = match state.stage {
             Stage::Subject => (state.receiver, Hint::String),
             Stage::FirstString => (state.args[0], Hint::String),
@@ -597,7 +597,7 @@ where
         .await?;
         return Ok(WorkStep::Run(CallStep::Complete(step)));
     }
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     heap.check_value(state.receiver)?;
     let Some(source) = Text::new(state.receiver)? else {
         return Ok(TYPE);

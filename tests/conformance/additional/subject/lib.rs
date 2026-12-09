@@ -515,13 +515,31 @@ impl std::error::Error for Error {
 struct Services {
     grants: Grants,
     capture: Mutex<Capture>,
+    cancelled: std::sync::atomic::AtomicBool,
 }
 
 impl Host for Services {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        false
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Record why the external suite stops the task instead of supplying
+    /// another grant. Only explicit first-party tests limit CPU credit.
+    fn refill(
+        &self,
+        request: jillclimb_interpreter::Request,
+    ) -> impl Future<Output = Result<std::num::NonZeroUsize, jillclimb_interpreter::PumpError>> + Send
+    {
+        self.capture
+            .lock()
+            .unwrap()
+            .fault
+            .get_or_insert(Error::Quota(request.resource));
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        std::future::pending()
     }
 
     fn allow_string_compilation(&self) -> bool {

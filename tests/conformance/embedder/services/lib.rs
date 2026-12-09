@@ -90,6 +90,7 @@ pub struct Services<'a, 'b> {
     clock: AtomicI64,
     random: AtomicU64,
     secondary_realms: AtomicBool,
+    cancelled: AtomicBool,
     module_requests: AtomicBool,
 }
 
@@ -223,7 +224,7 @@ impl<'a, 'b> Services<'a, 'b> {
         for &(name, binding) in GROUP {
             let id = pin!(realm.install(Some(object), name, binding)).await?;
             if matches!(binding, HostBinding::Global) {
-                global = Some(id);
+                global = Some(id.id());
             }
         }
         let agent = pin!(realm.install(Some(object), "agent", HostBinding::Object)).await?;
@@ -290,7 +291,22 @@ impl Host for Services<'_, '_> {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.agent.as_ref().is_some_and(Agent::cancelled)
+        self.cancelled.load(Ordering::Acquire) || self.agent.as_ref().is_some_and(Agent::cancelled)
+    }
+
+    /// Terminate this case if it needs more memory. Preserve the reason
+    /// in the host report even though the interpreter observes cancellation.
+    fn refill(
+        &self,
+        request: jillclimb_interpreter::Request,
+    ) -> impl Future<Output = Result<std::num::NonZeroUsize, jillclimb_interpreter::PumpError>> + Send
+    {
+        self.fault
+            .lock()
+            .unwrap()
+            .get_or_insert(Fault::Exhausted(request.resource));
+        self.cancelled.store(true, Ordering::Release);
+        std::future::pending()
     }
 
     /// Tests may invoke eval or a function constructor. Their source uses

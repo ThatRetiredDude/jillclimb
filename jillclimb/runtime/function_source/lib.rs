@@ -24,7 +24,7 @@ pub async fn to_string<H>(
 where
     H: HeapHost + ProgramHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(object) = receiver else {
         return Ok(TYPE_ERROR);
     };

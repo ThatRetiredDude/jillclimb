@@ -11,7 +11,7 @@ use jillclimb_intrinsic::{ArrayMethod, Intrinsic, WellKnownSymbol};
 use jillclimb_iterator_record::{Await, Progress, Record};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -51,7 +51,7 @@ where
     }
 
     pub async fn begin(&mut self, method: ArrayMethod) -> Result<Step, Fault<H::Error>> {
-        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        self.budget.charge_fuel(self.host, 1).await?;
         if self.call.new_target.is_some() {
             return Ok(Step::Complete(TYPE_ERROR));
         }
@@ -117,7 +117,7 @@ where
         resume: Resume,
         result: Result<Value, Value>,
     ) -> Result<Operation, Fault<H::Error>> {
-        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        self.budget.charge_fuel(self.host, 1).await?;
         let (Ok(value) | Err(value)) = result;
         self.heap.check_value(value)?;
         if result.is_err() && !matches!(resume.0, Phase::Iterate(..)) {
@@ -347,7 +347,7 @@ where
         mut item: Item,
     ) -> Result<Operation, Fault<H::Error>> {
         loop {
-            self.budget.charge(self.host, Resource::Fuel, 1)?;
+            self.budget.charge_fuel(self.host, 1).await?;
             let index = cursor.index.get();
             if let Item::Next = item {
                 item = match cursor.input {

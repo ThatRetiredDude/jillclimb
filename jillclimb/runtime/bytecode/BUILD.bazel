@@ -10,8 +10,6 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/builtins/regexp/regexp_host",
-        "//jillclimb/runtime/bytecode/code_history",
-        "//jillclimb/runtime/bytecode/context_upgrade",
         "//jillclimb/runtime/bytecode/errors",
         "//jillclimb/runtime/bytecode/flow",
         "//jillclimb/runtime/bytecode/image_snapshot",

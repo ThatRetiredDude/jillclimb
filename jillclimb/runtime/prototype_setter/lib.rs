@@ -10,7 +10,7 @@ use jillclimb_descriptor_value::Definition;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{Builtin, ErrorMethod, IteratorMethod, Key, ReflectMethod};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::Descriptor;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -59,7 +59,7 @@ impl Resume {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let value = match result {
             Ok(value) => value,
             Err(thrown) => return Ok(Complete(Throw(thrown))),
@@ -124,7 +124,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let definition = setter.builtin().definition();
     let receiver = if let Value::Object(id) = call.receiver
         && id != heap.intrinsic(definition.owner)?

@@ -509,7 +509,7 @@ pub async fn invoke<H>(
 where
     H: ExtensionHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(HostResult::Error(ErrorKind::Type));
     }

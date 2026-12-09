@@ -7,7 +7,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::Value;
 
@@ -48,7 +48,7 @@ impl Options {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let Some(target) = &mut self.0 else {
             return Ok(Step::Ready(None));
         };
@@ -121,7 +121,7 @@ pub async fn convert<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     heap.check_value(value)?;
     let step = match kind {
         Kind::Raw => return Ok(Step::Ready(Some(value))),
@@ -153,7 +153,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => {

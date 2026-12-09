@@ -444,7 +444,7 @@ where
     if matches!(call.receiver, Value::Undefined | Value::Null) {
         return Ok(TYPE_ERROR);
     }
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Some(input) = Text::new(call.receiver)? else {
         return Ok(TYPE_ERROR);
     };
@@ -468,7 +468,7 @@ where
     budget.check(host)?;
     let source = input.units(heap.strings()?)?;
     let form = if let Some(arg) = form {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let Some(name) = Text::new(arg)? else {
             return Ok(TYPE_ERROR);
         };

@@ -14,7 +14,7 @@ use jillclimb_date_style::Options;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intl_legacy::{Access, Formatter, Request as Legacy};
 use jillclimb_intrinsic::{DateTimeFormatMethod, Intrinsic};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_temporal_object::Instance;
 use jillclimb_value::{ObjectId, Value};
@@ -197,7 +197,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if method == DateTimeFormatMethod::Constructor {
         let target = match call.new_target {
             Some(target) => target,
@@ -285,7 +285,7 @@ pub async fn invoke<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE);
     }
@@ -311,7 +311,7 @@ pub async fn locale<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = call.receiver else {
         return Ok(TYPE);
     };
@@ -353,7 +353,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),

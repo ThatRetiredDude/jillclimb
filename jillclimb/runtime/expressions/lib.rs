@@ -7,7 +7,7 @@ use jillclimb_bytecode::{BinaryOp, UnaryOp};
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_coerce::{Text, ascii_string, compare_strings, to_boolean, to_number};
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::Value;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -163,7 +163,7 @@ async fn concatenate<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 2)?;
+    budget.charge_fuel(host, 2).await?;
     let a = Text::new(left)?.ok_or(Fault::InvalidState)?;
     let b = Text::new(right)?.ok_or(Fault::InvalidState)?;
     let strings = heap.strings()?;

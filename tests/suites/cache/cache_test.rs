@@ -10,9 +10,8 @@ use std::sync::Mutex;
 use jillclimb_cache::import_with_budget;
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::bytecode::{
-    BYTECODE_VERSION, BytecodeError, CodeMigrationError, CodeRecord, CodeStep, CodeUpgrade,
-    Constant, ConstantId, Cursor, Declaration, Function, FunctionId, FunctionKind, Instruction,
-    Layout, ModuleEntry, Register, Sections, Target, Text,
+    BYTECODE_VERSION, BytecodeError, Constant, ConstantId, Cursor, Declaration, Function,
+    FunctionId, FunctionKind, Instruction, Layout, ModuleEntry, Register, Sections, Target, Text,
 };
 use jillclimb_interpreter::{
     Budget, CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, Capability,
@@ -150,10 +149,14 @@ fn isolated_reuse() {
         let mut restricted = Policy::permissive();
         restricted.set(resource, Limit::Finite(0));
         let realm = Realm::new(&Local, &restricted);
-        assert!(matches!(
-            run(realm.execute(&imported)),
-            Err(ExecutionError::Fault(Fault::Exhausted(which))) if which == resource
-        ));
+        if matches!(resource, Resource::Fuel | Resource::MemoryBytes) {
+            assert!(jillclimb_host::poll(realm.execute(&imported)).is_pending());
+        } else {
+            assert!(matches!(
+                run(realm.execute(&imported)),
+                Err(ExecutionError::Fault(Fault::Exhausted(which))) if which == resource
+            ));
+        }
     }
 }
 
@@ -334,11 +337,13 @@ fn module_records() {
 fn compatibility() {
     let h = header("1");
     let mut changed = h;
-    changed.version = BYTECODE_VERSION + 1;
-    assert_eq!(
-        reject("1", &[CacheRecord::Header(changed)]),
-        CacheError::Migration(CodeMigrationError::FutureVersion)
-    );
+    for version in [0, BYTECODE_VERSION - 1, BYTECODE_VERSION + 1, u32::MAX] {
+        changed.version = version;
+        let error = reject("1", &[CacheRecord::Header(changed)]);
+        assert_eq!(error, CacheError::Version);
+        assert!(error.source().is_none());
+        assert_eq!(error.to_string(), "incompatible bytecode version");
+    }
     changed = h;
     changed.options.goal = Goal::Module;
     assert_eq!(
@@ -772,12 +777,10 @@ fn invalid_call_target() {
     );
 }
 
-/// A hand-built earlier cache preserves its binary64 payload and pays for
-/// each schema edge, then executes and exports only under current rules.
+/// Import preserves binary64 payloads and charges the full verification cost.
 #[test]
-fn historical_records_preserve_bits_and_charge_work() {
+fn negative_zero_and_verification_cost() {
     let mut h = header("-0");
-    h.version = 4;
     h.layout.constants = 1;
     h.layout.instructions = 2;
     let records = [
@@ -790,11 +793,8 @@ fn historical_records_preserve_bits_and_charge_work() {
         }),
         RETURN,
     ];
-    // One header, two source bytes, four structural units and four
-    // records per edge. Source bytes are unchanged across these edges.
-    // Bytecode 14 had no writer. The script-scope step also inspects
-    // both instructions, separately from reusable verification.
-    let work = 7 + 4 * CodeUpgrade::cache(4).unwrap().steps().len() + 6 * 2;
+    // One header, two source bytes and four structural units.
+    let work = 7;
     for policy in [Policy::default(), Policy::permissive()] {
         for limit in [0, work - 1, work, work + 1] {
             let mut limited = policy.clone();
@@ -822,7 +822,7 @@ fn historical_records_preserve_bits_and_charge_work() {
             assert_eq!(budget.used(Resource::VerifyWork), work);
             let mut stream = export_cache(&program);
             let Some(CacheRecord::Header(current)) = stream.next_record().unwrap() else {
-                panic!("missing migrated header");
+                panic!("missing cache header");
             };
             assert_eq!(current.version, BYTECODE_VERSION);
             let realm = Realm::new(&Local, &limited);
@@ -832,34 +832,6 @@ fn historical_records_preserve_bits_and_charge_work() {
             assert_eq!(value.to_bits(), (-0.0f64).to_bits());
         }
     }
-}
-
-/// An old tag cannot authorize newer instructions, even at unreachable
-/// sites. Errors carry the exact edge independently of the stream codec.
-#[test]
-fn mixed_versions_are_rejected() {
-    let mut h = header("");
-    for version in [0, 1, 2, 3] {
-        h.version = version;
-        assert_eq!(
-            reject("", &[CacheRecord::Header(h), RETURN]),
-            CacheError::Migration(CodeMigrationError::UnknownVersion)
-        );
-    }
-    h.version = 12;
-    h.layout.instructions = 2;
-    let error = reject(
-        "",
-        &[
-            CacheRecord::Header(h),
-            RETURN,
-            CacheRecord::Instruction(Instruction::InvalidAssignmentTarget),
-        ],
-    );
-    let cause = CodeStep::AssignmentTargets.incompatible(CodeRecord::Instruction);
-    assert_eq!(error, CacheError::Migration(cause));
-    assert_eq!(error.source().unwrap().downcast_ref(), Some(&cause));
-    assert_eq!(error.to_string(), cause.to_string());
 }
 
 /// Script stores are tied to the declaration and immediately preceding

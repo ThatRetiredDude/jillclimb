@@ -116,9 +116,9 @@ async fn double(
     table
         .create(host, budget, 2, |table, dest, budget| {
             let one = table.get(BigIntId::new(1)).map_err(Error::Interrupted)?;
-            Arithmetic::Add.apply(one, one, dest, &mut || {
+            finish(Arithmetic::Add.apply(one, one, dest, &mut || {
                 budget.charge(host, Resource::Fuel, 1)
-            })
+            }))
         })
         .await
 }
@@ -417,36 +417,34 @@ fn reject_forged_snapshot() {
     assert_eq!(host.calls.load(Relaxed), calls);
 }
 
-/// Restoring distinct signs requires one comparison after reading all
-/// fields. Charge snapshot work and preserve the live realm's fuel.
+/// Restoring distinct signs checks the exact memory limit and preserves fuel.
 #[test]
 fn restore_quota() {
     let (host, mut budget, mut table) = populated(&Policy::permissive());
     finish(table.intern(&host, &mut budget, BigInt::NEG_ONE)).unwrap();
     let (stream, checkpoint) = save(&host, &budget, &table);
-    for (resource, bound) in [
-        (Resource::MemoryBytes, 16),
-        (Resource::SnapshotWork, stream.0.len() + 1),
-    ] {
-        for limit in [bound - 1, bound] {
-            let mut policy = Policy::permissive();
-            policy.set(resource, Limit::Finite(limit));
-            let mut copy = stream.clone();
-            let (mut input, mut restored) =
-                Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
-            let result = finish(BigInts::read_snapshot(&host, &mut restored, &mut input));
-            if limit < bound {
-                assert!(
-                    matches!(result,Err(SnapshotError::Fault(Fault::Exhausted(actual))) if actual == resource)
-                );
-                assert_eq!(restored.used(Resource::MemoryBytes), 0);
-            } else {
-                result.unwrap();
-                input.finish().unwrap();
-                assert_eq!(restored.used(Resource::MemoryBytes), 16);
-            }
-            assert_eq!(restored.used(Resource::Fuel), budget.used(Resource::Fuel));
+    let bound = 16;
+    for limit in [0, bound - 1, bound] {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::MemoryBytes, Limit::Finite(limit));
+        let mut copy = stream.clone();
+        let (mut input, mut restored) =
+            Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
+        let result = finish(BigInts::read_snapshot(&host, &mut restored, &mut input));
+        if limit < bound {
+            assert!(matches!(
+                result,
+                Err(SnapshotError::Fault(Fault::Exhausted(
+                    Resource::MemoryBytes
+                )))
+            ));
+            assert_eq!(restored.used(Resource::MemoryBytes), 0);
+        } else {
+            result.unwrap();
+            input.finish().unwrap();
+            assert_eq!(restored.used(Resource::MemoryBytes), 16);
         }
+        assert_eq!(restored.used(Resource::Fuel), budget.used(Resource::Fuel));
     }
 }
 

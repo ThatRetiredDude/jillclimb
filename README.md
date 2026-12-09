@@ -21,8 +21,7 @@ bazel test --nocache_test_results \
   //tests/suites/bytecode:bytecode_test //tests/suites/threads:threads_test \
   //tests/suites/shared_store:shared_store_test //tests/suites/shared_effect:shared_effect_test \
   //tests/suites/shared_wait:shared_dispatch_test //tests/suites/shared_wait:shared_suspend_test \
-  //tests/suites/snapshot_examples:round_trip //tests/suites/snapshot_examples:rebind \
-  //tests/suites/snapshot_history/realms:realm_history_test
+  //tests/suites/snapshot_examples:round_trip //tests/suites/snapshot_examples:rebind
 ```
 
 ## Compile once, run in separate realms
@@ -41,16 +40,52 @@ let mut restricted = Policy::permissive();
 restricted.set(Resource::Fuel, Limit::Finite(0));
 let second = Realm::new(&Local, &restricted);
 assert_eq!(run(first.execute(&program)).unwrap(), Value::Number(7.0));
-assert!(matches!(
-    run(second.execute(&program)),
-    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-));
+let mut task = std::pin::pin!(second.execute(&program));
+let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+assert!(task.as_mut().poll(&mut cx).is_pending());
 ```
 
 The [test host](tests/conformance/host/lib.rs) shows each storage request. `Local`
 enables guest string compilation and never cancels. Its `run` helper panics
 on suspension. For an async host, pin and poll futures with an executor that
 handles wakeups. Handle guest exceptions separately from interpreter faults.
+
+## Schedule an interpreter task
+
+Every realm treats finite `Fuel` and `MemoryBytes` as initial credit.
+CPU fuel counts cumulative guest work. Storage counts live bytes, including
+both buffers during growth. Freeing a buffer returns its bytes. Starting
+with zero fuel parks the task before it enters guest code.
+
+Use one [`FuelPump`](jillclimb/runtime/fuel_pump/lib.rs) per independently
+scheduled instance. Supply a `FuelLock` for its inline state and delegate
+`Host::refill` to `self.pump.refill(request)`. After polling the interpreter
+to `Pending`, the scheduler can fund the next step.
+
+```rust
+if let Some(ticket) = host.pump.request() {
+    let request = ticket.request();
+    ticket.grant(request.minimum)?;
+}
+```
+
+Choose the grant by `request.resource`. Larger grants amortize wakeups.
+Partial grants keep the task asleep until it has enough credit. Each grant
+invalidates the old ticket. Withhold credit to leave the future parked
+indefinitely. The default `Host::refill` never supplies credit. Other host
+operations can also return `Pending` without requesting credit.
+
+Resume the **same future**. It retains the instruction, temporary storage,
+realm lease and completed host effects. To stop, drop the future or set
+`Host::cancelled` and call `pump.wake()`. Dropping an unfinished operation
+can retire the realm and cannot undo external effects.
+See the [cross-thread execution tests](tests/suites/threads/test.rs).
+
+Scheduling is cooperative. Synchronous helpers can run past their credit
+until the next suspension point. Fuel does not set a wall-clock deadline.
+Allocation waits for the full reservation before calling the host. An
+impossible size, invalid buffer or physical allocation failure can still
+return a fault.
 
 ## Embedder responsibilities
 
@@ -60,8 +95,13 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   the requested length. Keep program storage immutable. Interpreter and host
   futures are `Send`. An executor can [poll a suspended operation on another
   thread](tests/suites/threads/test.rs). The operation retains exclusive use
-  of the realm. Re-entry returns `Busy`. Keep guest handles in their
-  originating realm.
+  of the realm. Re-entry returns `Busy`.
+- **Object handles.** `install` and `execute_object` issue borrowed
+  `ObjectHandle`s. Installing on a parent, rebinding a function, binding
+  a shared block, `call_object` and `inspect_object` check the handle's
+  owner. Keep raw `Value`s, including arguments, receivers, exceptions and
+  promise results, in their originating instance. Slot numbers alone
+  cannot distinguish two instances.
 - **Authority and scheduling.** Clock, randomness and guest string compilation
   require host opt-in. Grant only the [extensions](tests/suites/extension/integration/test.rs)
   the guest may use. Drive [promise jobs](tests/suites/host/functions.rs)
@@ -76,8 +116,7 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   If it returns `Ok(false)`, call `Realm::run_next_job`.
   `ModuleLoader::resolve_dynamic` must authorize each load, even for
   repeated requests or after restore. Keep referrer IDs local to the running
-  instance and registry. Matching source text cannot supply a missing
-  referrer for legacy code.
+  instance and registry.
 - **Sharing.** Agents are isolated by default. [Bind a shared buffer](tests/suites/shared_store/test.rs)
   with `Realm::bind_shared` or [authorize attachment during a host call](tests/suites/shared_effect/test.rs).
   Attachment replaces the local bytes and preserves aliases. Never redirect a
@@ -88,15 +127,16 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   Bound blocks and pending external waits prevent snapshots.
 - **Budgets.** Start with `Policy::default()` for untrusted inputs. Set each
   [resource](jillclimb/runtime/policy/lib.rs) to `Limit::Finite(n)` or
-  `Limit::Unlimited`. Zero permits no usage. Guest code cannot catch
-  exhaustion. Top-level compilation and cache import each get a fresh budget.
+  `Limit::Unlimited`. Resources other than execution and allocation credit
+  retain hard quotas. Top-level compilation and cache import each get a
+  fresh, bounded budget.
   A realm keeps its spent fuel across calls, suspension and restore.
   `Policy::permissive()` disables all optional quotas. Use it only for
   trusted code, which can then run forever or exhaust process resources.
   Verification, cancellation and capability checks still apply.
 - **Caches.** [Export and import](tests/suites/cache/cache_test.rs) use typed
   records. Import checks the exact source, options and script or module goal.
-  It upgrades supported older records and verifies every program under the
+  It accepts only the current version and verifies every program under the
   caller's import budget. Authenticate cache entries. Structural verification
   cannot prove that the instructions implement the source.
   For [hand-built bytecode](tests/suites/bytecode/bytecode_test.rs), resolve
@@ -104,15 +144,22 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   the builder still verifies the entire image.
 - **Snapshots.** [Snapshot between evaluations](tests/suites/snapshot_examples/round_trip.rs)
   using a [host-selected encoding](tests/suites/snapshot_examples/lib.rs).
-  Snapshots can preserve live module namespaces and pending jobs.
+  Snapshots can preserve live module namespaces and pending jobs. Suspended
+  async disposal, bound shared blocks and external waits can prevent export
+  even between turns. An active task, including one parked for credit, is
+  busy.
   Discard partial output. Keep the checkpoint separate from the guest stream.
   Authenticate the pair outside Jillclimb and prevent rollback. Restore
-  into a fresh realm under the tighter of saved and current limits. Host
-  functions start unbound. [Rebind by trusted identity](tests/suites/snapshot_examples/rebind.rs)
-  with `Realm::bind_function` only if every alias may use the service.
-  For [historical upgrades](tests/suites/snapshot_history/realms/test.rs),
-  authenticate the writer revision and storage widths along with the pair.
-  Replay of initialized heaps from older writers is incomplete.
+  into a fresh realm under the tighter of saved and current limits. If
+  the fuel limit is below the spent amount, restore preserves the count
+  and leaves zero credit. Host functions start unbound. Save the trusted
+  handle's `id()` alongside the authenticated checkpoint. Recover a new
+  handle through `trusted_restored_object` and
+  [rebind](tests/suites/snapshot_examples/rebind.rs) only if every alias
+  may use the service. Never let a guest choose the slot to authorize.
+  Save and restore use the same format version. Other versions are refused.
+  Snapshot processing checks cancellation, framing, sizes and links without
+  charging execution fuel.
 
 ## Limits
 

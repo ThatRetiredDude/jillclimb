@@ -330,31 +330,30 @@ fn malformed_links() {
     }
 }
 
-/// A custom constructor can return an earlier object. Verifying a bound
-/// constructor consumes snapshot work at each hop, including the target.
+/// A bound constructor can return an earlier object. Restore accepts the
+/// exact snapshot byte limit and rejects smaller ceilings.
 #[test]
-fn constructor_work() {
+fn bound_constructor_byte_limit() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut case = Case::new(&policy);
         case.receiver = case.mapper;
         case.target = case.items;
         let args = [Value::Object(case.items)];
         let (cp, fields) = case.write(&case.native(case.indexed(false)));
-        for (resource, bound) in [
-            (Resource::SnapshotWork, fields.0.len() + 2),
-            (Resource::SnapshotBytes, cp.bytes()),
-        ] {
-            for limit in 0..=bound {
-                let mut ceiling = policy.clone();
-                ceiling.set(resource, Limit::Finite(limit));
-                let result = case.read(&cp, fields.clone(), &ceiling, &args);
-                if limit == bound {
-                    result.unwrap();
-                } else {
-                    assert!(
-                        matches!(result, Err(SnapshotError::Fault(Fault::Exhausted(hit))) if hit == resource)
-                    );
-                }
+        let bound = cp.bytes();
+        for limit in 0..=bound {
+            let mut ceiling = policy.clone();
+            ceiling.set(Resource::SnapshotBytes, Limit::Finite(limit));
+            let result = case.read(&cp, fields.clone(), &ceiling, &args);
+            if limit == bound {
+                result.unwrap();
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(SnapshotError::Fault(Fault::Exhausted(
+                        Resource::SnapshotBytes
+                    )))
+                ));
             }
         }
     }

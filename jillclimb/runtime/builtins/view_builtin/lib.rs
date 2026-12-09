@@ -11,7 +11,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{ArrayMethod, Builtin, TypedArrayMethod};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_typed_create::Creation;
 use jillclimb_typed_index::Index;
 use jillclimb_typed_write::Update;
@@ -57,7 +57,7 @@ pub async fn call<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let mut state = Views {
         host,
         budget,

@@ -143,10 +143,10 @@ fn race(case: &Case, policy: &Policy, second_key: u64) -> History {
     let hosts = [Probe::new(&first, &second), Probe::new(&first, &second)];
     let realms = hosts.each_ref().map(|host| Realm::new(host, policy));
     for (i, key) in [0, second_key].into_iter().enumerate() {
-        let Value::Object(buffer) = run(realms[i].execute(&setup)).unwrap() else {
+        let Some(buffer) = run(realms[i].execute_object(&setup)).unwrap() else {
             panic!("expected shared buffer")
         };
-        realms[i].bind_shared(buffer, SharedId::new(key)).unwrap();
+        jillclimb_host::run(realms[i].bind_shared(buffer, SharedId::new(key))).unwrap();
         run(realms[i].execute(&init)).unwrap();
         hosts[i].arm(Purpose::BigInt, Action::Pause);
     }

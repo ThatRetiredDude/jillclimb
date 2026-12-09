@@ -17,8 +17,7 @@ use jillclimb_bytecode::{
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_programs::{CodeId, Load, Pending, ProgramHost, ProgramSlot, Programs};
 use jillclimb_snapshot::{
-    Atom, Checkpoint, Decoder, Encoder, LayoutError, MigrationError, MigrationIssue, Reader,
-    Section, SnapshotError, SnapshotOrigin, SnapshotRecordError, Store, Writer, WriterLayout,
+    Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
 };
 use jillclimb_value::{ObjectId, StringId, Value};
 
@@ -506,11 +505,7 @@ fn restore(
     policy: &Policy,
 ) -> Result<(Programs<Storage>, Budget), SnapshotError<TryReserveError, Infallible>> {
     let mut input = Input(atoms.iter());
-    let (mut decoder, mut budget) = if checkpoint.origin().writer().is_some() {
-        Decoder::realm(host, &mut input, checkpoint, policy)?
-    } else {
-        Decoder::new(host, &mut input, checkpoint, policy, 7)?
-    };
+    let (mut decoder, mut budget) = Decoder::new(host, &mut input, checkpoint, policy, 7)?;
     let result = ready(Programs::read_snapshot(host, &mut budget, &mut decoder));
     assert_eq!(budget.used(Resource::HostOperations), 0);
     if result.is_err() {
@@ -521,217 +516,6 @@ fn restore(
     decoder.reconcile(&budget)?;
     decoder.finish()?;
     Ok((programs, budget))
-}
-
-// Hand-authored program sections for testing crossings and forged records.
-// Both small programs below use only v2 records with unchanged verifier cost.
-// The mock producer uses a narrower program slot than the receiving host.
-fn old_section(
-    host: &Storage,
-    policy: &Policy,
-    writer: u16,
-    version: u32,
-    goal: Goal,
-) -> (Vec<Atom>, Checkpoint) {
-    let origin = SnapshotOrigin::historical(writer).unwrap();
-    let code = if goal == Goal::Module {
-        module()
-    } else {
-        code_with_goal(goal)
-    };
-    let width = if writer < 800 { 112 } else { 120 };
-    let mut widths = WriterLayout::empty();
-    widths.set(Store::Programs, width);
-    let mut budget = Budget::new(policy);
-    budget
-        .charge(host, Resource::MemoryBytes, width + code.byte_len())
-        .unwrap();
-    budget.charge(host, Resource::Fuel, 18).unwrap();
-    if writer >= 432 && goal == Goal::Module {
-        budget.charge(host, Resource::Modules, 1).unwrap();
-    }
-    let mut stream = Stream::default();
-    let mut encoder = Encoder::new(host, &mut stream, &budget, origin.version().number()).unwrap();
-    encoder.u32(1).unwrap();
-    encoder.u32(1).unwrap();
-    code.write_snapshot(&mut encoder).unwrap();
-    if writer >= 800 && goal == Goal::Module {
-        encoder.flag(true).unwrap();
-        encoder.u32(42).unwrap();
-    }
-    let receipt = encoder.finish().unwrap();
-    let checkpoint =
-        Checkpoint::from_historical_parts(host, &budget, receipt.bytes(), origin, widths).unwrap();
-    stream.0[3] = Atom::U32(version);
-    (stream.0, checkpoint)
-}
-
-/// Upgrade the actual program-table boundaries independently of nested
-/// code versions. Re-export preserves metadata and spent fuel.
-#[test]
-fn old_program_sections() {
-    let host = Storage::default();
-    let id = CodeId(0);
-    for policy in [Policy::default(), Policy::permissive()] {
-        for (writer, version, goal) in [
-            (314, 2, Goal::Script),
-            (370, 2, Goal::Eval),
-            (431, 2, Goal::Script),
-            (432, 2, Goal::Module),
-            (799, 7, Goal::Module),
-            (800, 7, Goal::Module),
-            (1306, 13, Goal::Eval),
-            (1325, 13, Goal::Module),
-        ] {
-            let (atoms, checkpoint) = old_section(&host, &policy, writer, version, goal);
-            let (table, budget) = restore(&host, &atoms, &checkpoint, &policy).unwrap();
-            let (current, receipt) = save(&table, &budget);
-            assert_eq!(receipt.origin(), SnapshotOrigin::CURRENT);
-            let again = restore(&host, &current, &receipt, &policy).unwrap();
-            for (mut table, budget) in [(table, budget), again] {
-                // Detached historical code never acquires a loader identity,
-                // including after a second export in the current format.
-                assert_eq!(table.source_of(id).unwrap(), None);
-                let code = table.borrowed(id).unwrap();
-                assert_eq!(code.options().goal, goal);
-                assert_eq!(budget.used(Resource::Fuel), 18);
-                assert_eq!(
-                    budget.used(Resource::Modules),
-                    usize::from(goal == Goal::Module)
-                );
-                assert_eq!(
-                    budget.used(Resource::MemoryBytes),
-                    size_of::<ProgramSlot<View<u8>>>() + code.byte_len()
-                );
-                if goal == Goal::Module {
-                    assert_eq!(code.sections().module_entries, 2);
-                    assert!(table.module(id).unwrap().result.is_none());
-                    let meta = *table.import_meta(id).unwrap();
-                    assert_eq!(meta, (writer >= 800).then_some(ObjectId::new(42)));
-                }
-            }
-        }
-    }
-}
-
-/// Historical claims cannot activate newer goals, count unrecorded modules
-/// or select a different code writer. Failure releases the private table.
-#[test]
-fn forged_old_sections() {
-    let host = Storage::default();
-    for policy in [Policy::default(), Policy::permissive()] {
-        let (atoms, saved) = old_section(&host, &policy, 369, 2, Goal::Eval);
-        assert_eq!(
-            restore(&host, &atoms, &saved, &policy).err().unwrap(),
-            SnapshotError::CodeMigration(
-                jillclimb_bytecode::CodeStep::References
-                    .incompatible(jillclimb_bytecode::CodeRecord::Goal)
-            )
-        );
-        let (atoms, saved) = old_section(&host, &policy, 431, 2, Goal::Module);
-        assert_eq!(
-            restore(&host, &atoms, &saved, &policy).err().unwrap(),
-            SnapshotError::Migration(MigrationError::Record {
-                section: Section::Programs,
-                at: 432,
-                issue: MigrationIssue::WriterMismatch,
-            })
-        );
-        let (mut atoms, saved) = old_section(&host, &policy, 432, 2, Goal::Module);
-        atoms[3] = Atom::U32(3);
-        assert_eq!(
-            restore(&host, &atoms, &saved, &policy).err().unwrap(),
-            SnapshotError::CodeMigration(jillclimb_bytecode::CodeMigrationError::WriterMismatch)
-        );
-        atoms[3] = Atom::U32(2);
-        let missing = Checkpoint::from_historical_parts(
-            &host,
-            saved.budget(),
-            saved.bytes(),
-            saved.origin(),
-            WriterLayout::empty(),
-        )
-        .unwrap();
-        *host.slots.lock().unwrap() = Mode::Refuse;
-        assert_eq!(
-            restore(&host, &atoms, &missing, &policy).err().unwrap(),
-            SnapshotError::Migration(MigrationError::Layout {
-                at: 432,
-                cause: LayoutError::MissingWidth(Store::Programs)
-            })
-        );
-        *host.slots.lock().unwrap() = Mode::Success;
-        restore(&host, &atoms, &saved, &policy).unwrap();
-    }
-}
-
-/// Both ceilings include the real upgrade cost. Dropping a suspended
-/// nested allocation releases the table, module and host operation.
-#[test]
-fn historical_table_limits_and_drop() {
-    let host = Storage::default();
-    let code = module();
-    for policy in [Policy::default(), Policy::permissive()] {
-        let (atoms, saved) = old_section(&host, &policy, 799, 7, Goal::Module);
-        let path = jillclimb_bytecode::CodeUpgrade::image(7).unwrap();
-        // Header, one constant, two module entries and an instruction.
-        // The 13→15 transition also inspects all instruction roles.
-        let verify = code.verify_work() + 5 * path.steps().len() + 6;
-        let mut realm_edges = 0;
-        let mut version = saved.origin().version();
-        while let Some(next) = version.next() {
-            realm_edges += 1;
-            version = next;
-        }
-        // Two local slot upgrades, one capacity unit and three ledger
-        // operations (table, packed bytes and final reconciliation).
-        let traversal = atoms.len() + code.source_len() + verify + realm_edges + 2 + 1 + 3;
-        for (resource, required) in [
-            (Resource::Modules, 1),
-            (
-                Resource::MemoryBytes,
-                size_of::<ProgramSlot<View<u8>>>() + code.byte_len(),
-            ),
-            (Resource::VerifyWork, verify),
-            (Resource::SnapshotWork, traversal),
-        ] {
-            for quota in [0, required - 1, required, required + 1] {
-                let mut ceiling = policy.clone();
-                ceiling.set(resource, Limit::Finite(quota));
-                let result = restore(&host, &atoms, &saved, &ceiling);
-                if quota < required {
-                    assert_eq!(
-                        result.err().unwrap(),
-                        SnapshotError::Fault(Fault::Exhausted(resource))
-                    );
-                } else {
-                    let (_, restored) = result.unwrap();
-                    assert_eq!(restored.used(Resource::Fuel), 18);
-                }
-            }
-        }
-        *host.code.lock().unwrap() = Mode::Pending;
-        let mut input = Input(atoms.iter());
-        let (mut decoder, mut budget) = Decoder::realm(&host, &mut input, &saved, &policy).unwrap();
-        {
-            let pending = pin!(Programs::read_snapshot(&host, &mut budget, &mut decoder));
-            assert!(
-                pending
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-        }
-        for resource in [
-            Resource::Modules,
-            Resource::MemoryBytes,
-            Resource::HostOperations,
-        ] {
-            assert_eq!(budget.used(resource), 0);
-        }
-        assert_eq!(budget.used(Resource::Fuel), 18);
-        *host.code.lock().unwrap() = Mode::Success;
-        restore(&host, &atoms, &saved, &policy).unwrap();
-    }
 }
 
 fn module() -> Program<View<u8>> {
@@ -1252,12 +1036,13 @@ fn load_limits_and_storage() {
     }
 }
 
-/// A tighter policy applies independently to every code image. Snapshot
-/// verification consumes its own bounded work and preserves spent fuel.
+/// Restore enforces size limits even when import and verification allowances
+/// are zero. It preserves work and fuel already spent by the guest.
 #[test]
 fn snapshot_limits() {
     let host = Storage::default();
-    let policy = Policy::permissive();
+    let mut policy = Policy::permissive();
+    policy.set(Resource::ImportBytes, Limit::Finite(0));
     let mut budget = Budget::new(&policy);
     let mut programs = Programs::new();
     let code = code();
@@ -1265,18 +1050,19 @@ fn snapshot_limits() {
         ready(programs.retain(&host, &mut budget, &code)).unwrap();
     }
     let (atoms, saved) = save(&programs, &budget);
+    policy.set(Resource::VerifyWork, Limit::Finite(0));
+    policy.set(Resource::Fuel, Limit::Finite(budget.used(Resource::Fuel)));
+    let (table, restored) = restore(&host, &atoms, &saved, &policy).unwrap();
+    assert_eq!(table.borrowed(CodeId(1)).unwrap().source(), code.source());
+    for resource in [Resource::VerifyWork, Resource::ImportBytes, Resource::Fuel] {
+        assert_eq!(restored.used(resource), budget.used(resource));
+        assert_eq!(restored.policy().limit(resource), policy.limit(resource));
+    }
     for (resource, limit) in [
-        (Resource::VerifyWork, code.verify_work()),
         (Resource::BytecodeBytes, code.byte_len()),
-        (Resource::ImportBytes, code.byte_len()),
         (Resource::SourceBytes, code.source_len()),
         (Resource::MemoryBytes, budget.used(Resource::MemoryBytes)),
-        (Resource::Fuel, budget.used(Resource::Fuel)),
         (Resource::SnapshotBytes, saved.bytes()),
-        (
-            Resource::SnapshotWork,
-            atoms.len() + 2 * (1 + code.verify_work() + code.source_len()),
-        ),
         (Resource::HostOperations, 1),
     ] {
         let mut policy = policy.clone();
@@ -1514,35 +1300,10 @@ fn pending_growth_faults() {
     }
 }
 
-/// Treating a modern prefix as old code must fail before the image
-/// request. A wrong old layout cannot consume it or reserve a slot.
+/// Reject a mismatched version in a later image before requesting its buffer.
+/// The failure releases all earlier reservations and allows a clean retry.
 #[test]
-fn historical_origin_cannot_consume_current_slot_tags() {
-    let host = Storage::default();
-    for policy in [Policy::default(), Policy::permissive()] {
-        let (mut atoms, saved) = old_section(&host, &policy, 1325, 13, Goal::Script);
-        *host.code.lock().unwrap() = Mode::Refuse;
-        atoms[3] = Atom::U8(0);
-        assert_eq!(
-            restore(&host, &atoms, &saved, &policy).err().unwrap(),
-            SnapshotError::Record(SnapshotRecordError::FieldType)
-        );
-        atoms[3] = Atom::U32(jillclimb_bytecode::BYTECODE_VERSION);
-        assert_eq!(
-            restore(&host, &atoms, &saved, &policy).err().unwrap(),
-            SnapshotError::CodeMigration(jillclimb_bytecode::CodeMigrationError::WriterMismatch)
-        );
-        *host.code.lock().unwrap() = Mode::Success;
-        atoms[3] = Atom::U32(13);
-        let (table, _) = restore(&host, &atoms, &saved, &policy).unwrap();
-        assert_eq!(table.source_of(CodeId(0)).unwrap(), None);
-    }
-}
-
-/// A supported standalone version cannot select a different writer in
-/// a current realm. A late mismatch releases all earlier reservations.
-#[test]
-fn retained_versions_require_the_checkpoint_writer() {
+fn retained_program_versions_must_match() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
@@ -1553,14 +1314,12 @@ fn retained_versions_require_the_checkpoint_writer() {
         let (mut atoms, saved) = save(&programs, &budget);
         // Skip the origin byte to change only the second nested version.
         let second = 4 + (atoms.len() - 3) / 2;
-        atoms[second] = Atom::U32(12);
+        atoms[second] = Atom::U32(jillclimb_bytecode::BYTECODE_VERSION - 1);
         host.skip_code.store(1, Relaxed);
         *host.code.lock().unwrap() = Mode::Refuse;
         assert!(matches!(
             restore(&host, &atoms, &saved, &policy),
-            Err(SnapshotError::CodeMigration(
-                jillclimb_bytecode::CodeMigrationError::WriterMismatch
-            ))
+            Err(SnapshotError::Version)
         ));
         assert_eq!(host.skip_code.load(Relaxed), 0);
         atoms[second] = Atom::U32(jillclimb_bytecode::BYTECODE_VERSION);

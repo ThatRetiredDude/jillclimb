@@ -10,7 +10,7 @@ use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, index_units};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_property::Descriptor;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
@@ -146,7 +146,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let last = LAST_INDEX.map(u16::from);
     let index = b"index".map(u16::from);
     let groups = b"groups".map(u16::from);
@@ -211,7 +211,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),

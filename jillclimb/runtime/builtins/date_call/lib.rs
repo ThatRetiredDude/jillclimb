@@ -12,7 +12,7 @@ use jillclimb_date_fields::{Fields, Update};
 use jillclimb_date_string::parse;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_to_object::to_object;
 use jillclimb_value::{ObjectId, Value};
@@ -142,7 +142,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => {

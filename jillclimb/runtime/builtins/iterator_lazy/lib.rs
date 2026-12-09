@@ -12,7 +12,7 @@ use jillclimb_iterator_argument::{Callback, Count, Role};
 use jillclimb_iterator_record::{Progress, Protocol, Record};
 use jillclimb_iterator_result::Resumption;
 use jillclimb_iterator_state::{Cursor, Operation, State};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, Value};
 
@@ -37,7 +37,7 @@ impl Resume {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         self.realms.activate(heap)?;
         let mut cx = Context {
             host,
@@ -440,7 +440,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(iterator) = call.receiver else {
         return Ok(Step::Complete(TYPE_ERROR));
     };

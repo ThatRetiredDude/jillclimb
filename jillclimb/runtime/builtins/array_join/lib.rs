@@ -15,7 +15,7 @@ use jillclimb_intrinsic::{ArrayMethod, TypedArrayMethod};
 use jillclimb_join_text::empty;
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
@@ -99,7 +99,7 @@ impl Join {
         while self.index < self.length {
             let budget = &mut *views.budget;
             let heap = &mut *views.heap;
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             input = match input {
                 Input::Read => {
                     let step = pin!(self.read(views)).await?;
@@ -247,7 +247,7 @@ pub async fn begin_typed<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    views.budget.charge(views.host, Resource::Fuel, 1)?;
+    views.budget.charge_fuel(views.host, 1).await?;
     if !handles_typed(method) {
         return Err(Fault::Unsupported);
     }
@@ -287,7 +287,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
@@ -341,7 +341,7 @@ where
     let host = views.host;
     let budget = &mut *views.budget;
     let heap = &mut *views.heap;
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let expected = if let Phase::Collect(state, _) = resume.0 {
         state.length
     } else {

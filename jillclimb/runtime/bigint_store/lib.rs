@@ -7,7 +7,7 @@ use core::iter;
 use core::mem::size_of_val;
 use core::pin::pin;
 
-use jillclimb_bigint::{BigInt, Error};
+use jillclimb_bigint::{BigInt, Error, Work};
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::BigIntId;
@@ -190,13 +190,12 @@ impl<H: BigIntHost> BigInts<H> {
         budget: &'a mut Budget,
         value: BigInt<'_>,
     ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let existing = if value.limbs().is_empty() {
             Some(BigIntId::new(0))
         } else {
-            self.find(self.last, value, &mut || {
-                budget.charge(host, Resource::Fuel, 1)
-            })?
+            self.find(self.last, value, &mut Fuel::new(host, budget))
+                .await?
         };
         if let Some(id) = existing {
             return Ok(Prepared {
@@ -231,7 +230,7 @@ impl<H: BigIntHost> BigInts<H> {
             .chain(limbs)
             .chain(value.limbs())
         {
-            guard.charge(host, Resource::Fuel, 1)?;
+            guard.charge_fuel(host, 1).await?;
             *target.next().ok_or(Fault::Capacity)? = *source;
         }
         if replacement.as_ref().len() != size {
@@ -337,7 +336,8 @@ impl<H: BigIntHost> BigInts<H> {
         for index in 2..=last {
             let value = store.get(BigIntId::new(index))?;
             if store
-                .find(index.saturating_sub(1), value, &mut || input.work(1))?
+                .find(index.saturating_sub(1), value, &mut || input.check())
+                .await?
                 .is_some()
             {
                 return Err(SnapshotError::Invalid);
@@ -348,18 +348,18 @@ impl<H: BigIntHost> BigInts<H> {
         Ok(store)
     }
 
-    fn find<E>(
+    async fn find<E>(
         &self,
         last: u32,
         value: BigInt<'_>,
-        tick: &mut impl FnMut() -> Result<(), E>,
+        tick: &mut impl Work<E>,
     ) -> Result<Option<BigIntId>, E>
     where
         E: From<Fault<H::Error>>,
     {
         for index in 1..=last {
             let id = BigIntId::new(index);
-            if self.get(id)?.compare(value, tick)? == Ordering::Equal {
+            if self.get(id)?.compare(value, tick).await? == Ordering::Equal {
                 return Ok(Some(id));
             }
         }
@@ -489,6 +489,32 @@ impl<'a> View<'a> {
             return Err(Fault::InvalidState);
         }
         BigInt::new(last & 1 != 0, magnitude).ok_or(Fault::InvalidState)
+    }
+}
+
+/// One running operation's fuel meter. Each step can park before changing
+/// a limb without replaying a partially completed calculation.
+pub struct Fuel<'a, H> {
+    host: &'a H,
+    budget: &'a mut Budget,
+}
+
+impl<'a, H> Fuel<'a, H> {
+    pub const fn new(host: &'a H, budget: &'a mut Budget) -> Self {
+        Self { host, budget }
+    }
+}
+
+impl<H: Host> Work<Fault<H::Error>> for Fuel<'_, H> {
+    async fn step(&mut self) -> Result<(), Fault<H::Error>> {
+        if !self
+            .budget
+            .try_fuel(self.host)
+            .map_err(jillclimb_policy::Stop::fault)?
+        {
+            self.budget.charge_fuel(self.host, 1).await?;
+        }
+        Ok(())
     }
 }
 

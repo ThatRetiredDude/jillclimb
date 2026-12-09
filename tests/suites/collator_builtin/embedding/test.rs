@@ -6,8 +6,8 @@ use std::thread;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, ErrorKind, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value,
-    compile, export_cache, import_cache,
+    CompileOptions, ErrorKind, ExecutionError, Limit, Policy, Realm, Resource, Value, compile,
+    export_cache, import_cache,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -748,10 +748,7 @@ fn restored_comparator() {
             &mut output.input(),
         ))
         .unwrap();
-        assert!(matches!(
-            run(restricted.execute(&after)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        assert!(jillclimb_host::poll(restricted.execute(&after)).is_pending());
     }
 }
 
@@ -795,10 +792,7 @@ fn cached_comparison_fuel() {
             for remaining in [used - 512, used - 1] {
                 preset.set(Resource::Fuel, Limit::Finite(remaining));
                 let short = Realm::new(&Local, &preset);
-                assert!(matches!(
-                    run(short.execute(code)),
-                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-                ));
+                assert!(jillclimb_host::poll(short.execute(code)).is_pending());
             }
         }
     }

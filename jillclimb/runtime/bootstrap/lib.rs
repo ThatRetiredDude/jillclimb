@@ -245,21 +245,19 @@ const UNSCOPABLES: &[&str] = &[
 ];
 
 /// An immutable initial object graph with no guest code or bound capabilities.
-/// Construction has its own budget. Each receiving realm pays for an
-/// independent copy, subject to its current policy and cancellation.
+/// Construction and each independent copy require storage credit and
+/// honor cancellation. Neither spends guest execution fuel.
 pub struct Pristine<H: HeapHost> {
     heap: Heap<H>,
-    fuel: usize,
 }
 
 impl<H: HeapHost> Pristine<H> {
     pub async fn new(host: &H, policy: &Policy) -> Result<Self, Fault<H::Error>> {
         let mut budget = Budget::new(policy);
-        let heap = pin!(initialize(host, &mut budget)).await?;
-        Ok(Self {
-            heap,
-            fuel: budget.used(Resource::Fuel),
-        })
+        budget.start_execution();
+        let mut setup = budget.host_setup();
+        let heap = pin!(initialize(host, setup.budget())).await?;
+        Ok(Self { heap })
     }
 
     /// Copy only the original heap. Never transfer the template's policy.
@@ -268,16 +266,8 @@ impl<H: HeapHost> Pristine<H> {
         host: &H,
         budget: &mut Budget,
     ) -> Result<Heap<H>, Fault<H::Error>> {
-        let memory = budget.used(Resource::MemoryBytes);
-        let fuel = budget.used(Resource::Fuel);
-        let heap = pin!(self.heap.duplicate(host, budget)).await?;
-        // Count at least the work of fresh initialization, even on a cache hit.
-        let result = if let Some(copied) = budget.used(Resource::Fuel).checked_sub(fuel) {
-            budget.charge(host, Resource::Fuel, self.fuel.saturating_sub(copied))
-        } else {
-            Err(Fault::InvalidState)
-        };
-        publish(heap, budget, memory, result)
+        let mut setup = budget.host_setup();
+        pin!(self.heap.duplicate(host, setup.budget())).await
     }
 }
 
@@ -730,20 +720,7 @@ where
     pin!(heap.reserve(host, budget, capacity.slots, capacity.units)).await?;
     let result =
         Installer::new(host, budget, &mut heap).and_then(|mut installer| installer.populate());
-    publish(heap, budget, before, result)
-}
-
-// Both paths own a private heap after their last await. On synchronous
-// failure, release only those allocations while retaining all charges for work.
-fn publish<H>(
-    heap: Heap<H>,
-    budget: &mut Budget,
-    before: usize,
-    result: Result<(), Fault<H::Error>>,
-) -> Result<Heap<H>, Fault<H::Error>>
-where
-    H: HeapHost,
-{
+    // The unpublished heap owns only storage acquired since entry.
     if let Err(error) = result {
         let reserved = budget
             .used(Resource::MemoryBytes)

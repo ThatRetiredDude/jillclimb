@@ -8,7 +8,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, Strings};
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
 use jillclimb_regexp::Pattern;
 use jillclimb_regexp_exec::{MatchFrame, MatchHost, MatchStack};
 use jillclimb_regexp_history::{History, Tracking};
@@ -84,7 +84,7 @@ impl Instance {
             }
             let mut named = false;
             for i in 1..=pattern.captures() {
-                live.charge(host, Resource::Fuel, 1)?;
+                live.charge_fuel(host, 1).await?;
                 if pattern.name(i).is_some() {
                     named = true;
                     break;
@@ -102,7 +102,8 @@ impl Instance {
             let mut pass = replacement.start(heap.strings()?)?;
             let size = loop {
                 let frames = stack.frames(host, &mut live)?;
-                match pass.run(host, &mut live, frames, None, &mut history, 0)? {
+                match pass.run(host, &mut live, frames, None, &mut history, None)? {
+                    Progress::Refill => live.enter(host).await?,
                     Progress::Grow(need) => {
                         pin!(stack.grow(host, &mut live, need)).await?;
                     }
@@ -135,21 +136,19 @@ impl Instance {
             if size.matches != 0 || !matches!(args.subject, Value::String(_)) {
                 pin!(heap.reserve(host, &mut live, 1, size.len)).await?;
             }
+            // The synchronous string writer repeats the deterministic search.
+            // Pay for exactly the measured matcher work before entering it.
+            if size.matches != 0 {
+                live.charge_fuel(host, size.steps).await?;
+            }
             let mut batch = heap.batch();
             let result = if size.matches != 0 {
                 let frames = stack.frames(host, &mut live)?;
                 batch.create_string(host, &mut live, size.len, |strings, output, budget| {
                     let mut pass = replacement.start(strings)?;
-                    match pass.run(
-                        host,
-                        budget,
-                        frames,
-                        Some(output),
-                        &mut history,
-                        size.matches,
-                    )? {
+                    match pass.run(host, budget, frames, Some(output), &mut history, Some(size))? {
                         Progress::Done(actual) if actual == size => Ok(size.len),
-                        Progress::Done(_) => Err(Fault::InvalidState),
+                        Progress::Done(_) | Progress::Refill => Err(Fault::InvalidState),
                         Progress::Grow(_) => Err(Fault::Capacity),
                     }
                 })?
@@ -258,7 +257,7 @@ impl Pass<'_> {
         frames: &mut [MatchFrame],
         mut output: Option<&mut [u16]>,
         history: &mut Option<History>,
-        total: usize,
+        prepaid: Option<Size>,
     ) -> Result<Progress, Fault<H::Error>>
     where
         H: Host,
@@ -266,22 +265,35 @@ impl Pass<'_> {
         let replacement = self.replacement;
         let flags = replacement.pattern.flags();
         loop {
+            let steps = &mut self.result.steps;
             let matched = match self
                 .matcher
-                .run(frames, || budget.charge(host, Resource::Fuel, 1))
+                .advance(frames, || {
+                    if let Some(size) = prepaid {
+                        budget.check(host)?;
+                        if *steps >= size.steps {
+                            return Err(Fault::InvalidState);
+                        }
+                    } else if !budget.try_fuel(host).map_err(Stop::fault)? {
+                        return Ok(false);
+                    }
+                    *steps = steps.checked_add(1).ok_or(Fault::Overflow)?;
+                    Ok(true)
+                })
                 .map_err(fault)?
             {
-                Outcome::NeedSpace(need) => return Ok(Progress::Grow(need)),
-                Outcome::NoMatch => {
+                None => return Ok(Progress::Refill),
+                Some(Outcome::NeedSpace(need)) => return Ok(Progress::Grow(need)),
+                Some(Outcome::NoMatch) => {
                     self.result.next = 0;
                     break;
                 }
-                Outcome::Matched(m) => m,
+                Some(Outcome::Matched(m)) => m,
             };
             self.result.matches = self.result.matches.checked_add(1).ok_or(Fault::Overflow)?;
             let whole = matched.capture(0).ok_or(Fault::InvalidState)?;
             self.result.last_match = u32::try_from(whole.start).map_err(|_| Fault::Overflow)?;
-            if self.result.matches == total {
+            if prepaid.is_some_and(|size| self.result.matches == size.matches) {
                 *history = replacement.tracking.matched(
                     host,
                     budget,
@@ -350,6 +362,7 @@ impl Pass<'_> {
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 struct Size {
+    steps: usize,
     matches: usize,
     last_match: u32,
     len: usize,
@@ -379,6 +392,7 @@ impl Size {
 }
 
 enum Progress {
+    Refill,
     Grow(usize),
     Done(Size),
 }
@@ -425,7 +439,7 @@ pub async fn call<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = call.receiver else {
         return Ok(TYPE_ERROR);
     };

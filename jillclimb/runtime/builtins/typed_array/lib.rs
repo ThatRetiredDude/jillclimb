@@ -8,10 +8,7 @@ use core::ops::Range;
 
 use jillclimb_binary::ElementType;
 use jillclimb_policy::Host;
-use jillclimb_snapshot::{
-    Decoder, Encoder, MigrationError, MigrationIssue, Reader, Section, SnapshotAnchor,
-    SnapshotError, SnapshotOrigin, SnapshotVersion, Writer,
-};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 
 // ToIndex and CreateByteDataBlock impose this limit independently of quotas.
 const MAX_BYTE_LENGTH: usize = 9_007_199_254_740_991;
@@ -172,8 +169,7 @@ impl Buffer {
         H: Host,
         R: Reader,
     {
-        let origin = input.origin();
-        let kind = match BufferSchema::read_tag(input)? {
+        let kind = match input.u8()? {
             0 => Kind::Ordinary,
             1 => Kind::Shared,
             2 => Kind::Detached,
@@ -183,14 +179,13 @@ impl Buffer {
         let length = input.size()?;
         let maximum = if input.flag()? {
             if kind == Kind::Immutable {
-                return Err(invalid_layout(origin, MigrationIssue::Malformed));
+                return Err(SnapshotError::Invalid);
             }
             Some(input.size()?)
         } else {
             None
         };
-        let mut shape = Self::new(length, maximum)
-            .map_err(|_| invalid_layout(origin, MigrationIssue::Malformed))?;
+        let mut shape = Self::new(length, maximum).map_err(|_| SnapshotError::Invalid)?;
         shape.kind = kind;
         Ok(shape)
     }
@@ -200,80 +195,6 @@ impl Buffer {
             Kind::Ordinary => Ok(()),
             Kind::Detached => Err(Error::Detached),
             Kind::Shared | Kind::Immutable => Err(Error::WrongKind),
-        }
-    }
-}
-
-/// The realm buffer section began at writer 543. Both generations
-/// use the same length, optional maximum, bytes and view layouts.
-/// Detached records retain their old length but have no byte payload.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum BufferSchema {
-    Original,
-    Immutable,
-}
-
-impl BufferSchema {
-    pub const fn at(origin: SnapshotOrigin) -> Result<Self, MigrationError> {
-        let Some(key) = origin.key() else {
-            let from = origin.version();
-            if !matches!(from, SnapshotVersion::V13 | SnapshotVersion::V14) {
-                return Err(MigrationError::Incompatible {
-                    section: Section::Buffers,
-                    from,
-                });
-            }
-            return Ok(Self::Immutable);
-        };
-        // Ordinals belong to the authenticated first-parent history.
-        // Recognizing this section does not authorize a realm checkpoint.
-        if key.is_module_history() {
-            return Ok(Self::Immutable);
-        }
-        let at = key.ordinal();
-        match (key.anchor(), at) {
-            (SnapshotAnchor::Original, 543..=1157) | (SnapshotAnchor::Stack, 743..=746) => {
-                Ok(Self::Original)
-            }
-            (SnapshotAnchor::Original, 1158..=1325)
-            | (SnapshotAnchor::Realms, 1316..=1465)
-            | (SnapshotAnchor::Threaded, 1326..=1377)
-            | (SnapshotAnchor::Integrated, 1326..=1463) => Ok(Self::Immutable),
-            _ => Err(MigrationError::Record {
-                section: Section::Buffers,
-                at,
-                issue: MigrationIssue::Schema,
-            }),
-        }
-    }
-
-    // Inclusive last tag and the only admissible upgrade. Every old
-    // tag and field kept its meaning at the introduction of tag 3.
-    const fn step(self) -> (u8, Option<Self>) {
-        match self {
-            Self::Original => (2, Some(Self::Immutable)),
-            Self::Immutable => (3, None),
-        }
-    }
-
-    fn read_tag<H, R>(
-        input: &mut Decoder<'_, H, R>,
-    ) -> Result<u8, SnapshotError<H::Error, R::Error>>
-    where
-        H: Host,
-        R: Reader,
-    {
-        let origin = input.origin();
-        let mut schema = Self::at(origin)?;
-        let tag = input.u8()?;
-        loop {
-            let (last, next) = schema.step();
-            if tag > last {
-                return Err(invalid_layout(origin, MigrationIssue::WriterMismatch));
-            }
-            let Some(next) = next else { return Ok(tag) };
-            input.work(1)?;
-            schema = next;
         }
     }
 }
@@ -406,19 +327,15 @@ impl TypedArray {
         H: Host,
         R: Reader,
     {
-        let origin = input.origin();
-        BufferSchema::at(origin)?;
         let tag = usize::from(input.u8()?);
-        let element = *ELEMENTS
-            .get(tag)
-            .ok_or_else(|| invalid_layout(origin, MigrationIssue::Malformed))?;
+        let element = *ELEMENTS.get(tag).ok_or(SnapshotError::Invalid)?;
         let view = DataView::read_snapshot(input)?;
         if !view.offset.is_multiple_of(element.size())
             || view
                 .end
                 .is_some_and(|end| !end.is_multiple_of(element.size()))
         {
-            return Err(invalid_layout(origin, MigrationIssue::Malformed));
+            return Err(SnapshotError::Invalid);
         }
         Ok(Self { element, view })
     }
@@ -522,8 +439,6 @@ impl DataView {
         H: Host,
         R: Reader,
     {
-        let origin = input.origin();
-        BufferSchema::at(origin)?;
         let offset = input.size()?;
         let end = if input.flag()? {
             Some(input.size()?)
@@ -532,7 +447,7 @@ impl DataView {
         };
         if offset > MAX_BYTE_LENGTH || end.is_some_and(|end| end < offset || end > MAX_BYTE_LENGTH)
         {
-            return Err(invalid_layout(origin, MigrationIssue::Malformed));
+            return Err(SnapshotError::Invalid);
         }
         Ok(Self { offset, end })
     }
@@ -580,15 +495,3 @@ impl fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-fn invalid_layout<E, C>(origin: SnapshotOrigin, issue: MigrationIssue) -> SnapshotError<E, C> {
-    match origin.writer() {
-        Some(at) => MigrationError::Record {
-            section: Section::Buffers,
-            at,
-            issue,
-        }
-        .into(),
-        None => SnapshotError::Invalid,
-    }
-}

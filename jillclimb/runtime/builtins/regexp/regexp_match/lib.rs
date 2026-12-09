@@ -17,6 +17,7 @@ pub struct Matcher<'a> {
     height: usize,
     pending: Option<Entry>,
     candidate: Option<Candidate>,
+    scan: Option<Scan>,
 }
 
 impl<'a> Matcher<'a> {
@@ -39,6 +40,7 @@ impl<'a> Matcher<'a> {
             height: 0,
             pending: None,
             candidate: None,
+            scan: None,
         }
     }
 
@@ -50,8 +52,19 @@ impl<'a> Matcher<'a> {
         scratch: &'w mut [Frame],
         mut step: impl FnMut() -> Result<(), E>,
     ) -> Result<Outcome<'w>, Error<E>> {
+        self.advance(scratch, || step().map(|()| true))?
+            .ok_or(Error::InvalidState)
+    }
+
+    /// Refusing a unit pauses immediately before that transition. Keep the
+    /// matcher and scratch intact and grant more work to continue the search.
+    pub fn advance<'w, E>(
+        &mut self,
+        scratch: &'w mut [Frame],
+        mut step: impl FnMut() -> Result<bool, E>,
+    ) -> Result<Option<Outcome<'w>>, Error<E>> {
         let result = self.drive(scratch, &mut step);
-        if !matches!(result, Ok(Outcome::NeedSpace(_))) {
+        if !matches!(result, Ok(None | Some(Outcome::NeedSpace(_)))) {
             self.state.action = Action::Done;
         }
         result
@@ -60,8 +73,8 @@ impl<'a> Matcher<'a> {
     fn drive<'w, E>(
         &mut self,
         scratch: &'w mut [Frame],
-        step: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Outcome<'w>, Error<E>> {
+        step: &mut impl FnMut() -> Result<bool, E>,
+    ) -> Result<Option<Outcome<'w>>, Error<E>> {
         if matches!(self.state.action, Action::Done) {
             return Err(Error::InvalidState);
         }
@@ -71,41 +84,59 @@ impl<'a> Matcher<'a> {
         let count = usize::try_from(self.pattern.captures()).map_err(|_| Error::Overflow)?;
         loop {
             if self.height > scratch.len() {
-                return Ok(Outcome::NeedSpace(self.height));
+                return Ok(Some(Outcome::NeedSpace(self.height)));
             }
             if let Some(entry) = self.pending.take() {
                 *scratch
                     .get_mut(index(self.height)?)
                     .ok_or(Error::InvalidState)? = Frame(entry);
             }
-            step().map_err(Error::Work)?;
+            if !step().map_err(Error::Work)? {
+                return Ok(None);
+            }
             self.state.action = match self.state.action {
                 Action::Search => {
                     if self.start > self.input.len() {
-                        return Ok(Outcome::NoMatch);
+                        return Ok(Some(Outcome::NoMatch));
                     }
                     self.height = count;
                     Action::Init
                 }
-                Action::Init => {
-                    for slot in scratch.get_mut(..count).ok_or(Error::InvalidState)? {
-                        step().map_err(Error::Work)?;
-                        *slot = Frame(Entry::Group(None));
+                Action::Init if count == 0 => Action::Visit(self.pattern.root()),
+                Action::Init => Action::InitGroup(count),
+                Action::InitGroup(left) => {
+                    let i = index(left)?;
+                    *scratch.get_mut(i).ok_or(Error::InvalidState)? = Frame(Entry::Group(None));
+                    if i == 0 {
+                        Action::Visit(self.pattern.root())
+                    } else {
+                        Action::InitGroup(i)
                     }
-                    Action::Visit(self.pattern.root())
                 }
-                Action::Visit(id) => self.visit(id, scratch, step)?,
+                Action::Visit(id) => self.visit(id, scratch)?,
+                Action::Named(name, flags, number) => {
+                    if self.pattern.name(number) == Some(name)
+                        && let Some(span) = *group(scratch, number)?
+                    {
+                        self.reference(Some(span), flags)?
+                    } else if number < self.pattern.captures() {
+                        Action::Named(name, flags, number.checked_add(1).ok_or(Error::Overflow)?)
+                    } else {
+                        Action::Resume
+                    }
+                }
+                Action::Scan => self.scan()?,
                 Action::Resume if self.state.continuation == 0 => {
-                    return Ok(Outcome::Matched(Match {
+                    return Ok(Some(Outcome::Matched(Match {
                         whole: self.start..self.state.at,
                         groups: scratch.get(..count).ok_or(Error::InvalidState)?,
-                    }));
+                    })));
                 }
                 Action::Resume => self.resume(scratch)?,
                 Action::Backtrack if self.state.choice == 0 => {
                     let flags = self.pattern.flags();
                     if flags.sticky() || self.start == self.input.len() {
-                        return Ok(Outcome::NoMatch);
+                        return Ok(Some(Outcome::NoMatch));
                     }
                     let (_, next) = Direction::Forward
                         .read(self.input, self.start, flags)
@@ -150,7 +181,7 @@ impl<'a> Matcher<'a> {
                     });
                     Action::Test(id)
                 }
-                Action::Test(id) => self.test(id, step)?,
+                Action::Test(id) => self.test(id)?,
                 Action::Truth(value) => self.truth(scratch, value)?,
                 Action::Done => return Err(Error::InvalidState),
             };
@@ -296,12 +327,7 @@ impl<'a> Matcher<'a> {
         })
     }
 
-    fn visit<E>(
-        &mut self,
-        id: Id,
-        scratch: &mut [Frame],
-        step: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Action, Error<E>> {
+    fn visit<E>(&mut self, id: Id, scratch: &mut [Frame]) -> Result<Action, Error<E>> {
         let at = self.state.at;
         let direction = self.state.direction;
         let node = self.pattern.node(id).ok_or(Error::InvalidState)?;
@@ -334,7 +360,17 @@ impl<'a> Matcher<'a> {
                         self.pattern.node(body).ok_or(Error::InvalidState)?,
                     )
                 {
-                    self.greedy(atom, min, max, step)?
+                    if max == Some(0) {
+                        Action::require(min == 0)
+                    } else {
+                        self.scanning(Scan::Greedy {
+                            atom,
+                            min,
+                            max,
+                            count: 0,
+                            stop: at,
+                        })
+                    }
                 } else {
                     Action::Repeat(id, 0)
                 }
@@ -358,22 +394,8 @@ impl<'a> Matcher<'a> {
                     },
                 )
             }
-            Node::Backref(number, flags) => {
-                self.reference(*group(scratch, number)?, flags, step)?
-            }
-            Node::NamedBackref(name, flags) => {
-                let mut found = None;
-                for number in 1..=self.pattern.captures() {
-                    step().map_err(Error::Work)?;
-                    if self.pattern.name(number) == Some(name)
-                        && let Some(span) = *group(scratch, number)?
-                    {
-                        found = Some(span);
-                        break;
-                    }
-                }
-                self.reference(found, flags, step)?
-            }
+            Node::Backref(number, flags) => self.reference(*group(scratch, number)?, flags)?,
+            Node::NamedBackref(name, flags) => Action::Named(name, flags, 1),
             Node::Start(flags) => Action::require(
                 at == 0
                     || (flags.multiline()
@@ -414,37 +436,98 @@ impl<'a> Matcher<'a> {
         })
     }
 
-    /// A character consumes exactly one input element and has no side effects.
-    /// Remember the first legal end so a single choice can visit all remaining
-    /// ends in reverse order, even for a mixture of one- and two-unit elements.
-    fn greedy<E>(
-        &mut self,
-        atom: Character,
-        min: u64,
-        max: Option<u64>,
-        step: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Action, Error<E>> {
-        let flags = atom.flags();
-        let mut stop = self.state.at;
-        let mut count = 0_u64;
-        while Some(count) != max {
-            step().map_err(Error::Work)?;
-            let Some((cp, to)) = self.state.direction.read(self.input, self.state.at, flags) else {
-                break;
-            };
-            if !atom.matches(cp) {
-                break;
+    const fn scanning(&mut self, scan: Scan) -> Action {
+        self.scan = Some(scan);
+        Action::Scan
+    }
+
+    // Scans cannot backtrack or push a continuation midway through a
+    // character. Keeping them here avoids enlarging every choice frame.
+    fn scan<E>(&mut self) -> Result<Action, Error<E>> {
+        match self.scan.take().ok_or(Error::InvalidState)? {
+            Scan::Greedy {
+                atom,
+                min,
+                max,
+                mut count,
+                mut stop,
+            } => {
+                let flags = atom.flags();
+                if let Some((cp, to)) = self.state.direction.read(self.input, self.state.at, flags)
+                    && atom.matches(cp)
+                {
+                    self.state.at = to;
+                    count = count.checked_add(1).ok_or(Error::Overflow)?;
+                    if count == min {
+                        stop = to;
+                    }
+                    if Some(count) != max {
+                        return Ok(self.scanning(Scan::Greedy {
+                            atom,
+                            min,
+                            max,
+                            count,
+                            stop,
+                        }));
+                    }
+                }
+                if count < min {
+                    return Ok(Action::Backtrack);
+                }
+                // One choice visits all legal ends, including across surrogate pairs.
+                self.endpoints(flags, stop)
             }
-            self.state.at = to;
-            count = count.checked_add(1).ok_or(Error::Overflow)?;
-            if count == min {
-                stop = to;
+            Scan::Reference { span, flags, at } => {
+                let captured = self
+                    .input
+                    .get(span.start..span.end)
+                    .ok_or(Error::InvalidState)?;
+                let direction = self.state.direction;
+                let (cp, to) = direction
+                    .read(captured, at, flags)
+                    .ok_or(Error::InvalidState)?;
+                let next = self.consume(flags, |other| {
+                    canonicalize(flags, cp) == canonicalize(flags, other)
+                });
+                if matches!(next, Action::Backtrack) || to == 0 || to == captured.len() {
+                    return Ok(next);
+                }
+                Ok(self.scanning(Scan::Reference {
+                    span,
+                    flags,
+                    at: to,
+                }))
+            }
+            Scan::String { name, index, at } => {
+                let letters = self.pattern.letters(name).ok_or(Error::InvalidState)?;
+                let expected = letters
+                    .get(index)
+                    .and_then(jillclimb_regexp::Slot::letter)
+                    .ok_or(Error::InvalidState)?;
+                let candidate = self.candidate.ok_or(Error::InvalidState)?;
+                let span = Span::between(self.state.at, candidate.to);
+                let text = self
+                    .input
+                    .get(span.start..span.end)
+                    .ok_or(Error::InvalidState)?;
+                let flags = candidate.flags;
+                let Some((cp, to)) = Direction::Forward.read(text, at, flags) else {
+                    return Ok(Action::Truth(false));
+                };
+                if canonicalize(flags, cp) != canonicalize(flags, expected) {
+                    return Ok(Action::Truth(false));
+                }
+                let index = index.checked_add(1).ok_or(Error::Overflow)?;
+                if index == letters.len() {
+                    return Ok(Action::Truth(to == text.len()));
+                }
+                Ok(self.scanning(Scan::String {
+                    name,
+                    index,
+                    at: to,
+                }))
             }
         }
-        if count < min {
-            return Ok(Action::Backtrack);
-        }
-        self.endpoints(flags, stop)
     }
 
     fn endpoints<E>(&mut self, flags: Flags, stop: usize) -> Result<Action, Error<E>> {
@@ -465,12 +548,7 @@ impl<'a> Matcher<'a> {
         }
     }
 
-    fn reference<E>(
-        &mut self,
-        span: Option<Span>,
-        flags: Flags,
-        step: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Action, Error<E>> {
+    fn reference<E>(&mut self, span: Option<Span>, flags: Flags) -> Result<Action, Error<E>> {
         let Some(span) = span else {
             return Ok(Action::Resume);
         };
@@ -478,33 +556,20 @@ impl<'a> Matcher<'a> {
             .input
             .get(span.start..span.end)
             .ok_or(Error::InvalidState)?;
-        let direction = self.state.direction;
-        let mut at = match direction {
+        if captured.is_empty() {
+            return Ok(Action::Resume);
+        }
+        let at = match self.state.direction {
             Direction::Forward => 0,
             Direction::Backward => captured.len(),
         };
-        while let Some((cp, to)) = direction.read(captured, at, flags) {
-            step().map_err(Error::Work)?;
-            if matches!(
-                self.consume(flags, |other| canonicalize(flags, cp)
-                    == canonicalize(flags, other)),
-                Action::Backtrack
-            ) {
-                return Ok(Action::Backtrack);
-            }
-            at = to;
-        }
-        Ok(Action::Resume)
+        Ok(self.scanning(Scan::Reference { span, flags, at }))
     }
 
     // A /v class can denote strings (including the empty string). Test
     // membership on whole candidate spans, longest first. For a fixed
     // boundary this order agrees in code points and code units.
-    fn test<E>(
-        &mut self,
-        id: Id,
-        step: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Action, Error<E>> {
+    fn test<E>(&mut self, id: Id) -> Result<Action, Error<E>> {
         let candidate = self.candidate.ok_or(Error::InvalidState)?;
         let span = Span::between(self.state.at, candidate.to);
         let text = self
@@ -542,19 +607,14 @@ impl<'a> Matcher<'a> {
             }
             Set::String(name) => {
                 let letters = self.pattern.letters(name).ok_or(Error::InvalidState)?;
-                let mut at = 0;
-                for slot in letters {
-                    step().map_err(Error::Work)?;
-                    let expected = slot.letter().ok_or(Error::InvalidState)?;
-                    let Some((cp, to)) = Direction::Forward.read(text, at, flags) else {
-                        return Ok(Action::Truth(false));
-                    };
-                    if canonicalize(flags, cp) != canonicalize(flags, expected) {
-                        return Ok(Action::Truth(false));
-                    }
-                    at = to;
+                if !letters.is_empty() {
+                    return Ok(self.scanning(Scan::String {
+                        name,
+                        index: 0,
+                        at: 0,
+                    }));
                 }
-                at == text.len()
+                text.is_empty()
             }
         };
         Ok(Action::Truth(matched))
@@ -713,6 +773,9 @@ impl State {
 enum Action {
     Search,
     Init,
+    InitGroup(usize),
+    Named(Id, Flags, u32),
+    Scan,
     Visit(Id),
     Resume,
     Backtrack,
@@ -735,6 +798,26 @@ impl Action {
             Self::Backtrack
         }
     }
+}
+
+enum Scan {
+    Greedy {
+        atom: Character,
+        min: u64,
+        max: Option<u64>,
+        count: u64,
+        stop: usize,
+    },
+    Reference {
+        span: Span,
+        flags: Flags,
+        at: usize,
+    },
+    String {
+        name: Id,
+        index: usize,
+        at: usize,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]

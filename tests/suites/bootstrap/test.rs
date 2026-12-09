@@ -340,13 +340,13 @@ fn failed_initialization() {
     assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
-/// Instantiation keeps guest writes local and charges the same startup cost as a fresh realm.
+/// Instantiation keeps writes local and reserves the same storage as a fresh realm.
 #[test]
 fn isolated_copies() {
     let pristine = ready(Pristine::new(&Local, &Policy::permissive())).unwrap();
     let policy = Policy::default();
     let mut fresh = Budget::new(&policy);
-    let _normal = ready(initialize(&Local, &mut fresh)).unwrap();
+    let _normal = ready(initialize(&Local, fresh.host_setup().budget())).unwrap();
     let mut a = Budget::new(&policy);
     let mut b = Budget::new(&policy);
     let mut one = ready(pristine.instantiate(&Local, &mut a)).unwrap();
@@ -370,21 +370,24 @@ fn template_quotas() {
     let pristine = ready(Pristine::new(&Local, &Policy::permissive())).unwrap();
     let mut reference = Budget::new(&Policy::default());
     let _heap = ready(pristine.instantiate(&Local, &mut reference)).unwrap();
-    for resource in [Resource::MemoryBytes, Resource::Fuel] {
-        let cost = reference.used(resource);
-        let mut policy = Policy::permissive();
-        policy.set(resource, Limit::Finite(cost));
-        let mut exact = Budget::new(&policy);
-        let _exact_heap = ready(pristine.instantiate(&Local, &mut exact)).unwrap();
-        let mut short = Budget::new(&policy);
-        short.charge(&Local, resource, 1).unwrap();
-        let original_memory = short.used(Resource::MemoryBytes);
-        assert!(
-            matches!(ready(pristine.instantiate(&Local, &mut short)),Err(Fault::Exhausted(which)) if which==resource)
-        );
-        assert_eq!(short.used(Resource::MemoryBytes), original_memory);
-        assert_eq!(short.used(Resource::HostOperations), 0);
-    }
+    let bytes = Resource::MemoryBytes;
+    let cost = reference.used(bytes);
+    let mut policy = Policy::permissive();
+    policy.set(bytes, Limit::Finite(cost));
+    policy.set(Resource::Fuel, Limit::Finite(1));
+    let mut exact = Budget::new(&policy);
+    exact.charge(&Local, Resource::Fuel, 1).unwrap();
+    let _exact_heap = ready(pristine.instantiate(&Local, &mut exact)).unwrap();
+    assert_eq!(exact.used(Resource::Fuel), 1);
+    let mut short = Budget::new(&policy);
+    short.charge(&Local, bytes, 1).unwrap();
+    assert!(matches!(
+        ready(pristine.instantiate(&Local, &mut short)),
+        Err(Fault::Exhausted(Resource::MemoryBytes))
+    ));
+    assert_eq!(short.used(bytes), 1);
+    assert_eq!(short.used(Resource::Fuel), 0);
+    assert_eq!(short.used(Resource::HostOperations), 0);
 }
 
 /// Collection iterators and Set keys initially alias the original method objects.

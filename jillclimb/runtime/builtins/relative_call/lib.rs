@@ -100,7 +100,7 @@ where
     H: HeapHost,
 {
     async fn run(mut self) -> Result<CallStep<Resume>, Fault<H::Error>> {
-        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        self.budget.charge_fuel(self.host, 1).await?;
         let answer = loop {
             match self.state {
                 State::Start(method) => self.start(method)?,

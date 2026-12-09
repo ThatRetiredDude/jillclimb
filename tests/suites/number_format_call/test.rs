@@ -373,10 +373,7 @@ fn snapshot_selection() {
             Limit::Finite(saved.budget().used(Resource::Fuel)),
         );
         let limited = run(Realm::restore(&Local, &strict, &saved, &mut output.input())).unwrap();
-        assert!(matches!(
-            run(limited.execute(&later)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        assert!(jillclimb_host::poll(limited.execute(&later)).is_pending());
     }
 }
 

@@ -9,7 +9,7 @@ use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, Strings};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Stop};
 use jillclimb_property::Descriptor;
 use jillclimb_strings::Search;
 use jillclimb_value::{PropertyKey, Value};
@@ -21,7 +21,7 @@ struct Split {
 }
 
 impl Split {
-    fn range<H>(
+    async fn range<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
@@ -35,7 +35,7 @@ impl Split {
         if self.remaining == 0 {
             return Ok(None);
         }
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         self.remaining = self.remaining.checked_sub(1).ok_or(Fault::InvalidState)?;
         let source = input.units(strings)?;
         let start = self.next;
@@ -49,12 +49,16 @@ impl Split {
                 return Ok(Some(start..self.next));
             }
             let position = i64::try_from(start).map_err(|_| Fault::Overflow)?;
-            if let Some(pos) = jillclimb_strings::Text::new(source).search(
+            if let Some(pos) = pin!(jillclimb_strings::Text::new(source).find(
                 Search::IndexOf,
                 needle,
                 position,
-                || budget.charge(host, Resource::Fuel, 1),
-            )? {
+                host,
+                budget
+            ))
+            .await
+            .map_err(Stop::fault)?
+            {
                 self.next = pos.checked_add(needle.len()).ok_or(Fault::Overflow)?;
                 return Ok(Some(start..pos));
             }
@@ -73,7 +77,7 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() || matches!(call.receiver, Value::Undefined | Value::Null) {
         return Ok(BuiltinStep::Error(ErrorKind::Type));
     }
@@ -106,7 +110,7 @@ where
     let limit = if matches!(limit, Value::Undefined) {
         u32::MAX
     } else {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let Some(number) = jillclimb_coerce::to_number(host, budget, heap, limit)? else {
             return Ok(BuiltinStep::Error(ErrorKind::Type));
         };
@@ -114,7 +118,7 @@ where
     };
     // ToString(separator) precedes even the zero-limit return.
     let separator = if let Some(separator) = separator {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let Some(text) = Text::new(separator)? else {
             return Ok(BuiltinStep::Error(ErrorKind::Type));
         };
@@ -131,7 +135,9 @@ where
     let mut units = 0usize;
     let mut count = 0usize;
     let strings = heap.strings()?;
-    while let Some(range) = scan.range(host, budget, strings, &input, separator.as_ref())? {
+    while let Some(range) =
+        pin!(scan.range(host, budget, strings, &input, separator.as_ref())).await?
+    {
         let mut buf = [0; 20];
         let key = jillclimb_heap::index_units(count, &mut buf).ok_or(Fault::Overflow)?;
         units = units.checked_add(range.len()).ok_or(Fault::Overflow)?;
@@ -156,8 +162,8 @@ where
         Some(prototype),
     )?;
     for index in 0..count {
-        let range = split
-            .range(host, budget, batch.strings()?, &input, separator.as_ref())?
+        let range = pin!(split.range(host, budget, batch.strings()?, &input, separator.as_ref()))
+            .await?
             .ok_or(Fault::InvalidState)?;
         let element = batch.create_string(host, budget, range.len(), |strings, dest, budget| {
             let source = input

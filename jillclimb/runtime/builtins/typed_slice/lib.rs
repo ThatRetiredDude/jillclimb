@@ -12,7 +12,7 @@ use jillclimb_call::{Call, CallStep, ErrorKind};
 use jillclimb_heap::{HeapHost, ObjectKind};
 use jillclimb_intrinsic::TypedArrayMethod;
 use jillclimb_length::Length;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_typed_species::Request;
 use jillclimb_value::{ObjectId, Value};
@@ -45,7 +45,7 @@ impl Method {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        views.budget.charge(views.host, Resource::Fuel, 1)?;
+        views.budget.charge_fuel(views.host, 1).await?;
         let Value::Object(source) = call.receiver else {
             return Ok(TYPE_ERROR);
         };
@@ -134,7 +134,7 @@ impl Capture {
         H: HeapHost + BufferHost + BigIntHost,
     {
         let (first, end) = loop {
-            views.budget.charge(views.host, Resource::Fuel, 1)?;
+            views.budget.charge_fuel(views.host, 1).await?;
             let Complete(Return(value)) = step else {
                 return Ok(step.map_resume(|next| Resume(Phase::Bound(self, first, next))));
             };

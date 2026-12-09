@@ -131,10 +131,10 @@ fn setup(realm: &Realm<'_, Probe<'_>>) {
             "var c = new Int32Array(new SharedArrayBuffer(8)); c.buffer",
         ),
     ] {
-        let Value::Object(id) = eval(realm, source) else {
+        let Some(id) = drive(pin!(realm.execute_object(&script(source)))).unwrap() else {
             panic!("expected buffer")
         };
-        realm.bind_shared(id, SharedId::new(key)).unwrap();
+        jillclimb_host::run(realm.bind_shared(id, SharedId::new(key))).unwrap();
     }
 }
 
@@ -223,15 +223,16 @@ fn exercise_witness(stack: usize) {
             let host = Probe::new(&block, &spare);
             let mut sender = Realm::new(&host, &policy);
             sender.join_wait_queue(&queue).unwrap();
-            let Value::Object(id) = try_eval(&sender, &prepare).unwrap() else {
+            let Some(id) = drive(pin!(sender.execute_object(&prepare))).unwrap() else {
                 panic!("expected the buffer from the trusted script");
             };
             let mut snapshot = Output::new(encoding);
             let cp = sender.snapshot(&mut snapshot).unwrap();
-            sender.bind_shared(id, SharedId::new(0)).unwrap();
+            jillclimb_host::run(sender.bind_shared(id, SharedId::new(0))).unwrap();
             let restore = |key| {
                 let realm = restore_realm(&host, &policy, &cp, &snapshot);
-                realm.bind_shared(id, SharedId::new(key)).unwrap();
+                let buffer = realm.trusted_restored_object(id.id()).unwrap();
+                jillclimb_host::run(realm.bind_shared(buffer, SharedId::new(key))).unwrap();
                 realm
             };
             let denied = restore(1);
@@ -557,16 +558,19 @@ fn restored_import_waits_on_its_own_grant() {
             let fresh = Probe::new(&right, &left).with_imports();
             let loader = Loader::default();
             let mut live = Realm::new(&original, &policy);
-            let Value::Object(buffer) = try_eval(&live, &prepare).unwrap() else {
+            let Some(buffer) = drive(pin!(live.execute_object(&prepare))).unwrap() else {
                 panic!("expected the buffer from the trusted script");
             };
             assert!(module_job(&live, &modules, &loader).unwrap());
             let mut output = Output::new(encoding);
             let checkpoint = live.snapshot(&mut output).unwrap();
             let mut restored = restore_realm(&fresh, &policy, &checkpoint, &output);
-            for realm in [&mut live, &mut restored] {
+            let restored_buffer = restored.trusted_restored_object(buffer.id()).unwrap();
+            for (realm, buffer) in [(&live, buffer), (&restored, restored_buffer)] {
                 assert_eq!(eval(realm, "trace === 'P'"), Value::Boolean(true));
-                realm.bind_shared(buffer, SharedId::new(0)).unwrap();
+                jillclimb_host::run(realm.bind_shared(buffer, SharedId::new(0))).unwrap();
+            }
+            for realm in [&mut live, &mut restored] {
                 realm.join_wait_queue(&queue).unwrap();
                 assert!(module_job(realm, &modules, &loader).unwrap());
                 assert_eq!(eval(realm, "release()"), Value::Undefined);

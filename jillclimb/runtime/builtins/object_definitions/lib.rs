@@ -13,7 +13,7 @@ use jillclimb_heap::{Heap, HeapHost, Keys, ObjectKind, snapshot_keys};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_key_list::Array;
 use jillclimb_key_scope::KeyScope;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::Kind;
 use jillclimb_proxy_trap::reflect;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -435,7 +435,7 @@ where
     async move {
         let mut scope = scope?;
         let (budget, heap) = scope.parts();
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let (Ok(value) | Err(value)) = result;
         heap.check_value(value)?;
         if result.is_err() {

@@ -60,7 +60,7 @@ impl Subject {
         let mut slots = usize::from(word.inline().is_some());
         let mut units = word.inline().map_or(0, <[u16]>::len);
         for i in 0..count {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             if let Some(text) = Capture::read(pairs, i)?.text()?
                 && let Some(inline) = text.inline()
             {
@@ -75,7 +75,7 @@ impl Subject {
         *matched = Value::String(word.intern(host, budget, &mut batch)?);
         *output = *matched;
         for i in 0..count {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let arg = if let Some(text) = Capture::read(pairs, i)?.text()? {
                 Value::String(text.intern(host, budget, &mut batch)?)
             } else {

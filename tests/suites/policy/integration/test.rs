@@ -92,13 +92,19 @@ fn execution_limits() {
     ] {
         let minimum = boundary(resource, |policy| {
             let realm = Realm::new(&Local, policy);
-            match run(realm.execute(&program)) {
+            let std::task::Poll::Ready(result) = jillclimb_host::poll(realm.execute(&program))
+            else {
+                assert!(matches!(resource, Resource::Fuel | Resource::MemoryBytes));
+                return false;
+            };
+            match result {
                 Ok(value) => {
                     assert_eq!(value, Value::Number(7.0));
                     true
                 }
                 Err(ExecutionError::Fault(Fault::Exhausted(exhausted))) => {
                     assert_eq!(exhausted, resource);
+                    assert!(!matches!(resource, Resource::Fuel | Resource::MemoryBytes));
                     false
                 }
                 Err(error) => panic!("unexpected execution failure: {error}"),
@@ -111,10 +117,7 @@ fn execution_limits() {
             let realm = Realm::new(&Local, &restricted(resource, minimum));
             assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
             for _ in 0..2 {
-                assert!(matches!(
-                    run(realm.execute(&program)),
-                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-                ));
+                assert!(jillclimb_host::poll(realm.execute(&program)).is_pending());
             }
         }
     }

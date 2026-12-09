@@ -28,7 +28,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
@@ -112,7 +112,7 @@ where
     let mut single = None;
     let mut input = op.transform(units);
     loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         match input.next_chunk() {
             Ok(Some(chunk)) => {
                 size = size.checked_add(chunk.len()).ok_or(Fault::Overflow)?;

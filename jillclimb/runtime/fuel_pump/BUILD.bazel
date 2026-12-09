@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "fuel_pump",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__pkg__"],
+    deps = ["//jillclimb/runtime/policy"],
+)

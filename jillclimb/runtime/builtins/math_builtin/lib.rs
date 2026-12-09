@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::MathMethod;
-use jillclimb_policy::{Budget, Capability, Fault, Resource};
+use jillclimb_policy::{Budget, Capability, Fault};
 use jillclimb_value::Value;
 
 /// A pending numeric conversion and the preceding arguments' results.
@@ -75,7 +75,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
@@ -149,7 +149,7 @@ where
                         return Ok(number(aggregate.result()));
                     };
                     // Convert even after NaN or infinity fixes the result.
-                    budget.charge(host, Resource::Fuel, 1)?;
+                    budget.charge_fuel(host, 1).await?;
                     arg
                 }
             };

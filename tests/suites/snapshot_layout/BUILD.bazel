@@ -1,7 +1,0 @@
-load("//build:rust.bzl", "host_test")
-
-host_test(
-    name = "layout_test",
-    src = "test.rs",
-    deps = ["//jillclimb/runtime/snapshot_layout"],
-)

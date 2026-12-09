@@ -4,10 +4,11 @@
 use std::collections::TryReserveError;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::Mutex;
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Wake, Waker};
 
-use jillclimb_interpreter::{Host, Limit, Lock, Policy, Resource};
+use jillclimb_interpreter::{FuelLock, FuelState, Host, Limit, Lock, Policy, Resource};
 
 /// Share fallible, exclusively owned storage between test hosts. Each host
 /// provides its own capabilities and cancellation policy. The optional
@@ -182,6 +183,27 @@ impl<T> Lock<T> for RealmSlot<T> {
     }
 }
 
+impl FuelLock for RealmSlot<FuelState> {
+    fn new(state: FuelState) -> Self {
+        Self::occupied(state)
+    }
+
+    fn with<T>(&self, edit: impl FnOnce(&mut FuelState) -> T) -> T {
+        let mut slot = self.0.lock().expect("poisoned fuel slot");
+        edit(slot.as_mut().expect("missing fuel slot"))
+    }
+}
+
+/// Observe notifications issued to an executor by a suspended operation.
+#[derive(Default)]
+pub struct Wakes(pub AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
 /// Let public suites finish long-running assertions while keeping the default
 /// memory, compilation and other limits. Bazel bounds test duration.
 pub fn conformance_policy() -> Policy {
@@ -198,14 +220,19 @@ pub fn run<F>(future: F) -> F::Output
 where
     F: Future,
 {
-    let mut future = pin!(future);
-    match future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
+    match poll(pin!(future)) {
         Poll::Ready(output) => output,
         Poll::Pending => panic!("unexpected suspension with local host"),
     }
+}
+
+/// Poll once with the local executor. Pass a pinned borrow to retain
+/// a parked task, or transfer ownership to cancel it on suspension.
+pub fn poll<F>(future: F) -> Poll<F::Output>
+where
+    F: Future,
+{
+    pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }
 
 /// Allocate exactly the requested number of initialized slots in test hosts.

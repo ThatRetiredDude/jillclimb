@@ -9,7 +9,7 @@ use jillclimb_call::{Arguments, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, Integrity};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_key_list::Array;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Change, Kind, Partial};
 use jillclimb_proxy_trap::reflect;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -200,7 +200,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {

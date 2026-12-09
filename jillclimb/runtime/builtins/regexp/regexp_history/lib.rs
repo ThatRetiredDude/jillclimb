@@ -89,7 +89,7 @@ pub async fn get<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let history = heap.regexp_history()?;
     if field == Field::Input
         && let Some(id) = history.input_override()
@@ -153,7 +153,7 @@ pub async fn set_input<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let input = Text::new(primitive)?.ok_or(Fault::InvalidState)?;
     if let Some(inline) = input.inline() {
         pin!(heap.reserve(host, budget, 1, inline.len())).await?;

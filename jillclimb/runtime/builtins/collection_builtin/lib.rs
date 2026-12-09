@@ -389,7 +389,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + CollectionHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     match resume.0 {
         Stage::Weak(r) => pin!(r.resume(host, budget, heap, call, result))
             .await

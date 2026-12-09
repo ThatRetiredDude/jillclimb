@@ -92,7 +92,7 @@ impl Edit {
         H: HeapHost,
     {
         loop {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let len = self.length.get();
             let (target, action) = match self.next {
                 Next::First { shift } => {
@@ -244,7 +244,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(reason) => return Ok(Step::Complete(BuiltinStep::Throw(reason))),

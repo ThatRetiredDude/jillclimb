@@ -10,9 +10,8 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
-    Atom, Checkpoint, Decoder, Encoder, LayoutError, MigrationError, MigrationIssue, Reader,
-    RealmSchema, Section, SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotVersion,
-    Store, Writer, WriterLayout,
+    Atom, Checkpoint, Decoder, Encoder, Reader, SNAPSHOT_VERSION, SnapshotError,
+    SnapshotRecordError, Writer,
 };
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
@@ -67,37 +66,21 @@ impl Reader for Refuse {
     }
 }
 
-/// A section decoder cannot authorize an extension using a caller-chosen
-/// version, even if the numeric base version of the section agrees.
+/// A mismatched realm version must fail before any section is consumed.
 #[test]
-fn realm_variants_require_a_realm_decoder() {
+fn require_current_version() {
     let host = TestHost::default();
     let policy = Policy::default();
     let budget = Budget::new(&policy);
-    let schema = RealmSchema::RelocatedIntl;
-    let saved = Checkpoint::from_live_parts(&host, &budget, 8, schema).unwrap();
-    let expected = MigrationError::Live {
-        schema,
-        section: Section::Realm,
-        issue: MigrationIssue::WriterMismatch,
-    };
-    assert_ne!(saved.origin(), SnapshotOrigin::CURRENT);
-    assert_eq!(
-        saved.origin().check_header(13),
-        Err(MigrationError::HeaderMismatch {
-            expected: SnapshotVersion::V14
-        }),
-    );
-    saved.origin().check_header(14).unwrap();
-    assert!(matches!(
-        Decoder::new(&host, &mut Refuse, &saved, &policy, 14),
-        Err(SnapshotError::Migration(error)) if error == expected
-    ));
-    assert!(expected.source().is_none());
-    assert_eq!(
-        expected.to_string(),
-        "snapshot RelocatedIntl Realm has a record inconsistent with the authorized writer"
-    );
+    let saved = Checkpoint::from_trusted_parts(&host, &budget, 5).unwrap();
+    for version in [0, SNAPSHOT_VERSION - 1, SNAPSHOT_VERSION + 1, u32::MAX] {
+        let mut fields = Fields([Atom::U32(version), Atom::U8(42)].into());
+        assert!(matches!(
+            Decoder::realm(&host, &mut fields, &saved, &policy),
+            Err(SnapshotError::Version)
+        ));
+        assert_eq!(fields.0, [Atom::U8(42)]);
+    }
 }
 
 /// Field types preserve signed zero, UTF-16 code units and handle identities.
@@ -129,8 +112,6 @@ fn round_trip() {
     }
     let checkpoint = out.finish().unwrap();
     let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
-    assert_eq!(checkpoint.origin(), SnapshotOrigin::CURRENT);
-    assert_eq!(input.origin(), checkpoint.origin());
     assert_eq!(input.u16().unwrap(), 0xdfff);
     assert!(input.flag().unwrap());
     assert_eq!(input.size().unwrap(), values.len());
@@ -147,7 +128,7 @@ fn round_trip() {
 }
 
 /// The saved ceilings and cumulative usage survive a more permissive host.
-/// A stricter override must accommodate spent work before the codec runs.
+/// A lower fuel limit preserves the spent count with zero remaining credit.
 #[test]
 fn authority_stays_outside_the_stream() {
     let host = TestHost::default();
@@ -169,10 +150,12 @@ fn authority_stays_outside_the_stream() {
 
     let mut stricter = Policy::permissive();
     stricter.set(Resource::Fuel, Limit::Finite(8));
-    assert!(matches!(
-        Decoder::new(&host, &mut tape, &checkpoint, &stricter, VERSION),
-        Err(SnapshotError::Fault(Fault::Exhausted(Resource::Fuel)))
-    ));
+    let mut limited = tape.clone();
+    let (input, state) =
+        Decoder::new(&host, &mut limited, &checkpoint, &stricter, VERSION).unwrap();
+    assert_eq!(state.used(Resource::Fuel), 9);
+    assert_eq!(state.policy().limit(Resource::Fuel), Limit::Finite(9));
+    input.finish().unwrap();
     let (input, mut state) = Decoder::new(
         &host,
         &mut tape,
@@ -216,47 +199,44 @@ fn authority_stays_outside_the_stream() {
     ));
 }
 
-/// Inclusive work and byte ceilings apply to each operation, even with other
+/// Inclusive byte ceilings apply to each operation, even with other
 /// quotas disabled. Refused exports do not consume realm fuel.
 #[test]
 fn inclusive_quotas() {
     let host = TestHost::default();
-    for (resource, needed) in [(Resource::SnapshotBytes, 6), (Resource::SnapshotWork, 3)] {
-        let mut policy = Policy::permissive();
-        policy.set(resource, Limit::Finite(needed));
-        let budget = Budget::new(&policy);
-        let mut tape = Fields::default();
-        let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
-        out.work(1).unwrap();
-        out.u16(1).unwrap();
-        let checkpoint = out.finish().unwrap();
-        let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
-        input.work(1).unwrap();
-        input.u16().unwrap();
-        input.finish().unwrap();
+    let resource = Resource::SnapshotBytes;
+    let needed = 6;
+    let mut policy = Policy::permissive();
+    policy.set(resource, Limit::Finite(needed));
+    let budget = Budget::new(&policy);
+    let mut tape = Fields::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+    out.u16(1).unwrap();
+    let checkpoint = out.finish().unwrap();
+    let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
+    input.u16().unwrap();
+    input.finish().unwrap();
 
-        let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
-        out.work(1).unwrap();
-        out.u16(1).unwrap();
-        assert_eq!(
-            out.u8(1),
-            Err(SnapshotError::Fault(Fault::Exhausted(resource)))
-        );
-        assert_eq!(
-            out.finish().unwrap_err(),
-            SnapshotError::Fault(Fault::Exhausted(resource))
-        );
-        assert_eq!(budget.used(Resource::Fuel), 0);
+    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
+    out.u16(1).unwrap();
+    assert_eq!(
+        out.u8(1),
+        Err(SnapshotError::Fault(Fault::Exhausted(resource)))
+    );
+    assert_eq!(
+        out.finish().unwrap_err(),
+        SnapshotError::Fault(Fault::Exhausted(resource))
+    );
+    assert_eq!(budget.used(Resource::Fuel), 0);
 
-        policy.set(resource, Limit::Finite(0));
-        assert!(
-            matches!(Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION),
+    policy.set(resource, Limit::Finite(0));
+    assert!(
+        matches!(Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION),
             Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource)
-        );
-        let zero = Budget::new(&policy);
-        assert!(matches!(Encoder::new(&host, &mut tape, &zero, VERSION),
+    );
+    let zero = Budget::new(&policy);
+    assert!(matches!(Encoder::new(&host, &mut tape, &zero, VERSION),
             Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource));
-    }
 }
 
 /// Corrupt type tags, unknown versions, incomplete fields and trailing data
@@ -407,67 +387,7 @@ fn parked_frames() {
     input.finish().unwrap();
 }
 
-/// A migration failure retains its type through the public error chain
-/// without disclosing a guest-supplied header.
-#[test]
-fn migration_cause() {
-    let origin = SnapshotOrigin::historical(313).unwrap();
-    let cause = origin.check_header(u32::MAX).unwrap_err();
-    let error: SnapshotError<Infallible, Infallible> = cause.into();
-    assert_eq!(error, SnapshotError::Migration(cause));
-    assert_eq!(error.to_string(), "expected snapshot V1");
-    assert_eq!(
-        error.source().unwrap().downcast_ref::<MigrationError>(),
-        Some(&cause)
-    );
-}
-
-/// The authenticated writer comes from the embedder. A custom codec
-/// cannot reinterpret historical authority by choosing its own header.
-#[test]
-fn custom_envelopes_reject_history() {
-    let host = TestHost::default();
-    let origin = SnapshotOrigin::historical(595).unwrap();
-    for policy in [Policy::default(), Policy::permissive()] {
-        let mut saved = Budget::new(&policy);
-        saved.charge(&host, Resource::Fuel, 453_689).unwrap();
-        assert!(matches!(
-            Checkpoint::from_historical_parts(
-                &host,
-                &saved,
-                4,
-                SnapshotOrigin::CURRENT,
-                WriterLayout::empty()
-            ),
-            Err(SnapshotError::Migration(MigrationError::UnknownWriter))
-        ));
-        host.0.store(true, Relaxed);
-        assert!(matches!(
-            Checkpoint::from_historical_parts(&host, &saved, 4, origin, WriterLayout::empty()),
-            Err(SnapshotError::Fault(Fault::Cancelled))
-        ));
-        host.0.store(false, Relaxed);
-        let checkpoint =
-            Checkpoint::from_historical_parts(&host, &saved, 4, origin, WriterLayout::empty())
-                .unwrap();
-        assert_eq!(checkpoint.budget().used(Resource::Fuel), 453_689);
-        for version in [4, SnapshotOrigin::CURRENT.version().number()] {
-            let mut input = Fields::default();
-            input.0.push_back(Atom::U32(version));
-            assert!(matches!(
-                Decoder::new(&host, &mut input, &checkpoint, &policy, version),
-                Err(SnapshotError::Migration(MigrationError::Incompatible {
-                    section: Section::Realm,
-                    from: SnapshotVersion::V4,
-                }))
-            ));
-            assert_eq!(input.0.len(), 1);
-        }
-    }
-}
-
-/// A current decoder permits no migration of capacities. Checked size
-/// arithmetic, saved memory and every live counter still constrain restore.
+/// Checked size arithmetic and saved usage constrain restored allocations.
 #[test]
 fn current_store_boundaries() {
     let host = TestHost::default();
@@ -479,278 +399,27 @@ fn current_store_boundaries() {
         .unwrap()
         .finish()
         .unwrap();
-    let (mut input, mut restored) =
+    let (input, mut restored) =
         Decoder::new(&host, &mut fields, &checkpoint, &policy, VERSION).unwrap();
     let invalid = SnapshotError::Record(SnapshotRecordError::Usage(Resource::MemoryBytes));
     assert_eq!(
-        input
-            .require_store::<u32>(&restored, Store::Heap, 3, 3)
-            .unwrap_err(),
+        input.require_store::<u32>(&restored, 3).unwrap_err(),
         invalid
     );
     assert_eq!(
-        input
-            .require_store::<u32>(&restored, Store::Heap, 1, 2)
-            .unwrap_err(),
-        invalid
-    );
-    assert_eq!(input.require_bytes(&restored, 7, 8).unwrap_err(), invalid);
-    assert_eq!(
-        input
-            .require_store_with_bytes::<u32>(&restored, Store::Heap, 1, 1, 5)
-            .unwrap_err(),
-        invalid
-    );
-    assert_eq!(
-        input.require_store_with_bytes::<u32>(&restored, Store::Heap, 1, 1, usize::MAX),
-        Err(SnapshotError::Record(SnapshotRecordError::Size))
-    );
-    assert_eq!(
-        input.require_store::<u32>(&restored, Store::Heap, usize::MAX, usize::MAX),
+        input.require_store::<u32>(&restored, usize::MAX),
         Err(SnapshotError::Record(SnapshotRecordError::Size))
     );
     assert_eq!(input.reconcile(&restored).unwrap_err(), invalid);
-    input
-        .require_store::<u32>(&restored, Store::Heap, 1, 1)
-        .unwrap();
+    input.require_store::<u32>(&restored, 1).unwrap();
     restored.charge(&host, Resource::MemoryBytes, 4).unwrap();
-    input.require_bytes(&restored, 4, 4).unwrap();
+    assert_eq!(input.require_memory(&restored, 5).unwrap_err(), invalid);
+    assert_eq!(
+        input.require_memory(&restored, usize::MAX),
+        Err(SnapshotError::Record(SnapshotRecordError::Size))
+    );
+    input.require_memory(&restored, 4).unwrap();
     restored.charge(&host, Resource::MemoryBytes, 4).unwrap();
     input.reconcile(&restored).unwrap();
     input.finish().unwrap();
-}
-
-/// A synthetic historical header exercises storage accounting alone. An
-/// excessive combined size consumes work but leaves the ledger intact.
-#[test]
-fn historical_companion_bytes() {
-    let host = TestHost::default();
-    let origin = SnapshotOrigin::historical(595).unwrap();
-    let mut header_work = 1;
-    let mut version = origin.version();
-    while let Some(next) = version.next() {
-        header_work += 1;
-        version = next;
-    }
-    for policy in [Policy::default(), Policy::permissive()] {
-        let mut saved = Budget::new(&policy);
-        saved.charge(&host, Resource::MemoryBytes, 14).unwrap();
-        let mut layout = WriterLayout::empty();
-        layout.set(Store::Heap, 5);
-        let checkpoint =
-            Checkpoint::from_historical_parts(&host, &saved, 4, origin, layout).unwrap();
-        let mut ceiling = policy.clone();
-        // Two extents per attempt and one final reconciliation.
-        ceiling.set(Resource::SnapshotWork, Limit::Finite(header_work + 5));
-        let mut tape = Fields([Atom::U32(4)].into());
-        let (mut input, mut budget) =
-            Decoder::realm(&host, &mut tape, &checkpoint, &ceiling).unwrap();
-        assert_eq!(
-            input.require_store_with_bytes::<u64>(&budget, Store::Heap, 2, 2, 5),
-            Err(SnapshotError::Migration(MigrationError::Layout {
-                at: 595,
-                cause: LayoutError::SourceExtent,
-            }))
-        );
-        input
-            .require_store_with_bytes::<u64>(&budget, Store::Heap, 2, 2, 4)
-            .unwrap();
-        assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        budget.charge(&host, Resource::MemoryBytes, 20).unwrap();
-        input.reconcile(&budget).unwrap();
-        let work = input.defer_work().unwrap();
-        assert_eq!(work.remaining(), Ok(Limit::Finite(0)));
-        work.complete(0).unwrap();
-        input.finish().unwrap();
-    }
-}
-
-/// A memory migration error retains the failing writer and local cause
-/// through the public error without exposing data from the guest stream.
-#[test]
-fn layout_error_chain() {
-    let cause = LayoutError::MissingWidth(Store::Heap);
-    let error: SnapshotError<Infallible, Infallible> =
-        MigrationError::Layout { at: 595, cause }.into();
-    let step = error.source().unwrap();
-    assert!(step.is::<MigrationError>());
-    assert_eq!(
-        step.source().unwrap().downcast_ref::<LayoutError>(),
-        Some(&cause)
-    );
-    assert_eq!(
-        error.to_string(),
-        "snapshot storage at writer 595: missing historical Heap width"
-    );
-}
-
-/// Historical admission charges the header and every real upgrade before
-/// the caller can read a child record. A codec never selects the origin.
-#[test]
-fn bounded_history() {
-    let host = TestHost::default();
-    let saved = Budget::new(&Policy::permissive());
-    // Header plus edges through 1, 2, 3, 4, 5, 8, 9, 11, 12 and 13.
-    // Explicit costs detect missing or repeated charges at each origin.
-    for (writer, required) in [
-        (266, 10),
-        (315, 9),
-        (454, 8),
-        (595, 7),
-        (796, 6),
-        (800, 5),
-        (1175, 4),
-        (1325, 3),
-    ] {
-        let origin = SnapshotOrigin::historical(writer).unwrap();
-        let expected = origin.version();
-        let cp = Checkpoint::from_historical_parts(&host, &saved, 4, origin, WriterLayout::empty())
-            .unwrap();
-        for limit in 0..=required + 1 {
-            let mut policy = Policy::permissive();
-            policy.set(Resource::SnapshotWork, Limit::Finite(limit));
-            let mut tape = Fields([Atom::U32(expected.number())].into());
-            let result = Decoder::realm(&host, &mut tape, &cp, &policy);
-            if limit >= required {
-                let (input, budget) = result.unwrap();
-                assert_eq!(input.origin(), origin);
-                assert_eq!(
-                    budget.policy().limit(Resource::SnapshotWork),
-                    Limit::Finite(limit)
-                );
-                input.finish().unwrap();
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(SnapshotError::Fault(Fault::Exhausted(
-                        Resource::SnapshotWork
-                    )))
-                ));
-                assert_eq!(tape.0.len(), usize::from(limit == 0));
-            }
-        }
-        for header in (0..=14).chain([u32::MAX]) {
-            if header == expected.number() {
-                continue;
-            }
-            let mut tape = Fields([Atom::U32(header), Atom::U8(1)].into());
-            let error = Decoder::realm(&host, &mut tape, &cp, saved.policy())
-                .err()
-                .unwrap();
-            assert_eq!(
-                error,
-                SnapshotError::Migration(MigrationError::HeaderMismatch { expected })
-            );
-            assert_eq!(tape.0, [Atom::U8(1)]);
-        }
-    }
-}
-
-/// A nested verifier can spend only what remains on this stream. Failed
-/// or dropped verification cannot resume with the same uncharged balance.
-#[test]
-fn nested_verification_reserves_remaining_snapshot_work() {
-    let host = TestHost::default();
-    for mut policy in [Policy::default(), Policy::permissive()] {
-        let budget = Budget::new(&policy);
-        let mut tape = Fields::default();
-        let checkpoint = Encoder::new(&host, &mut tape, &budget, VERSION)
-            .unwrap()
-            .finish()
-            .unwrap();
-        policy.set(Resource::SnapshotWork, Limit::Finite(4));
-        for units in [0, 3, 4] {
-            let mut copy = tape.clone();
-            let (mut input, _) =
-                Decoder::new(&host, &mut copy, &checkpoint, &policy, VERSION).unwrap();
-            let verification = input.defer_work().unwrap();
-            assert_eq!(verification.remaining().unwrap(), Limit::Finite(3));
-            let result = verification.complete(units);
-            if units <= 3 {
-                result.unwrap();
-                input.work(3 - units).unwrap();
-                input.finish().unwrap();
-            } else {
-                assert_eq!(result, Err(Fault::Exhausted(Resource::SnapshotWork)));
-                assert_eq!(
-                    input.finish(),
-                    Err(SnapshotError::Fault(Fault::Exhausted(
-                        Resource::SnapshotWork
-                    )))
-                );
-            }
-        }
-        let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
-        drop(input.defer_work().unwrap());
-        assert_eq!(
-            input.finish(),
-            Err(SnapshotError::Fault(Fault::InvalidState))
-        );
-    }
-}
-
-/// Final installation is unavailable until the exact stream is consumed.
-#[test]
-fn completion_requires_exact_end_of_input() {
-    let host = TestHost::default();
-    let policy = Policy::permissive();
-    let budget = Budget::new(&policy);
-    let mut tape = Fields::default();
-    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
-    out.u8(19).unwrap();
-    let saved = out.finish().unwrap();
-    let mut copy = tape.clone();
-    let (input, _) = Decoder::new(&host, &mut copy, &saved, &policy, VERSION).unwrap();
-    assert_eq!(
-        input.finish_with(|_| panic!("unread payload")),
-        Err(SnapshotError::Incomplete)
-    );
-    tape.write(Atom::U8(77)).unwrap();
-    let (mut input, _) = Decoder::new(&host, &mut tape, &saved, &policy, VERSION).unwrap();
-    assert_eq!(input.u8().unwrap(), 19);
-    assert_eq!(
-        input.finish_with(|_| panic!("trailing field")),
-        Err(SnapshotError::Trailing)
-    );
-}
-
-/// Completion retains the spent meter. An ignored stop still takes
-/// precedence over a later cancellation or callback error.
-#[test]
-fn completion_keeps_the_first_terminal_error() {
-    let host = TestHost::default();
-    for mut policy in [Policy::default(), Policy::permissive()] {
-        let budget = Budget::new(&policy);
-        let mut tape = Fields::default();
-        let saved = Encoder::new(&host, &mut tape, &budget, VERSION)
-            .unwrap()
-            .finish()
-            .unwrap();
-        policy.set(Resource::SnapshotWork, Limit::Finite(3));
-        for (spend, cancel, expected) in [
-            (2, false, Ok(())),
-            (2, true, Err(SnapshotError::Fault(Fault::Cancelled))),
-            (
-                3,
-                true,
-                Err(SnapshotError::Fault(Fault::Exhausted(
-                    Resource::SnapshotWork,
-                ))),
-            ),
-        ] {
-            let mut fields = tape.clone();
-            let (input, _) = Decoder::new(&host, &mut fields, &saved, &policy, VERSION).unwrap();
-            let result = input.finish_with(|done| {
-                assert_eq!(done.origin(), saved.origin());
-                let charged = done.into_traversal().spend(spend);
-                host.0.store(cancel, Relaxed);
-                if charged.is_err() {
-                    return Err(SnapshotError::Invalid);
-                }
-                Ok(())
-            });
-            host.0.store(false, Relaxed);
-            assert_eq!(result, expected);
-        }
-    }
 }

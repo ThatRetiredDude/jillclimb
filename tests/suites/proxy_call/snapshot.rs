@@ -173,6 +173,8 @@ fn host_trap_requires_rebinding() {
             ));
             let allowed = restore();
             let service = Some(ExtensionId::new(13));
+            let proxy = allowed.trusted_restored_object(proxy).unwrap();
+            let function = allowed.trusted_restored_object(function.id()).unwrap();
             assert!(matches!(
                 allowed.bind_function(proxy, service),
                 Err(ExecutionError::Fault(Fault::InvalidState))

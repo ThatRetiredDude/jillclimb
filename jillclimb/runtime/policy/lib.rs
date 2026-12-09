@@ -4,7 +4,8 @@
 use core::convert::Infallible;
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
-use core::future::{Future, poll_fn, ready};
+use core::future::{Future, pending, poll_fn, ready};
+use core::num::NonZeroUsize;
 use core::ops::{Deref, DerefMut};
 use core::pin::pin;
 
@@ -64,6 +65,16 @@ pub trait Host: Sync {
     /// requesting cancellation so the interpreter can observe it.
     fn cancelled(&self) -> bool;
 
+    /// Wait for CPU or memory credit from the scheduler. The future owns
+    /// the request until granted or dropped. Park without self-waking and
+    /// arrange for cancellation to wake a parked task.
+    fn refill(
+        &self,
+        _request: Request,
+    ) -> impl Future<Output = Result<NonZeroUsize, PumpError>> + Send {
+        pending()
+    }
+
     /// Opt into guest-initiated string compilation in the executing realm.
     /// This authority is independent of resource limits and never serialized.
     fn allow_string_compilation(&self) -> bool {
@@ -97,7 +108,23 @@ pub trait Host: Sync {
     }
 }
 
-/// Authority supplied by the embedder. The default bounds all resources.
+/// Additional credit needed for the next stage of a running task.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Request {
+    pub resource: Resource,
+    pub minimum: NonZeroUsize,
+    pub maximum: NonZeroUsize,
+}
+
+/// A broken scheduling contract. Running out of credit is never an error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PumpError {
+    Busy,
+    Overflow,
+    InvalidState,
+}
+
+/// Initial execution credit and bounds on other resources.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Policy {
     limits: Entries<Limit>,
@@ -123,7 +150,8 @@ impl Policy {
 /// Ordered from most restrictive to least restrictive.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Limit {
-    /// Inclusive maximum. A limit of zero permits no usage.
+    /// Initial credit for execution fuel and live realm bytes. For other
+    /// resources and standalone operations, an inclusive maximum.
     Finite(usize),
     /// Representation bounds, cancellation and capability checks still apply.
     Unlimited,
@@ -142,7 +170,7 @@ resources! {
     /// Program storage bytes per compilation or cache import. Guest-initiated
     /// compilations share a cumulative allowance over the realm lifetime.
     BytecodeBytes, bytecode_bytes, 16_777_216;
-    /// Input bytes per cache import or packed bytes per snapshot code image.
+    /// Logical input bytes per cache import, including its header.
     ImportBytes, import_bytes, 16_777_216;
     /// Structural verification work units per compilation or import. Guest-initiated
     /// compilations share a cumulative allowance over the realm lifetime.
@@ -161,8 +189,6 @@ resources! {
     HostOperations, host_operations, 64;
     /// Snapshot bytes per export or restore.
     SnapshotBytes, snapshot_bytes, 67_108_864;
-    /// Snapshot traversal and validation work units per export or restore.
-    SnapshotWork, snapshot_work, 16_777_216;
 }
 
 impl Resource {
@@ -182,6 +208,7 @@ pub struct Budget {
     used: Entries<usize>,
     reserved: Entries<usize>,
     stopped: Option<Stop>,
+    executing: bool,
 }
 
 impl Budget {
@@ -191,7 +218,146 @@ impl Budget {
             used: Entries::uniform(0),
             reserved: Entries::uniform(0),
             stopped: None,
+            executing: false,
         }
+    }
+
+    /// The realm owns its continuation. Standalone codecs and synchronous
+    /// checked primitives have no task to suspend.
+    pub const fn start_execution(&mut self) {
+        self.executing = true;
+    }
+
+    /// Isolate the CPU cost of primary realm setup without detaching live
+    /// storage charges or cancellation. Never run guest code in this scope.
+    pub const fn host_setup(&mut self) -> HostSetup<'_> {
+        let limit = self.policy.limit(Resource::Fuel);
+        let spent = self.used(Resource::Fuel);
+        self.policy.set(Resource::Fuel, Limit::Unlimited);
+        self.used.set(Resource::Fuel, 0);
+        HostSetup {
+            budget: self,
+            limit,
+            spent,
+        }
+    }
+
+    /// Gate entry before allocating frames or changing guest state. Actual
+    /// instruction charges are made by the dispatch loop.
+    pub async fn enter<H>(&mut self, host: &H) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        pin!(self.admit_fuel(host, 1)).await.map_err(Stop::fault)
+    }
+
+    /// In a running task, wait for enough credit to finish a synchronous
+    /// stage. The stage must still charge for the work it actually does.
+    pub async fn admit_fuel<H>(&mut self, host: &H, amount: usize) -> Result<(), Stop>
+    where
+        H: Host,
+    {
+        if self.needs(Resource::Fuel, amount) {
+            pin!(self.wait(host, Resource::Fuel, amount)).await?;
+        }
+        self.poll(host)
+    }
+
+    /// Charge one transition of a resumable synchronous algorithm. If it
+    /// needs a grant, preserve its cursor and await `enter` before retrying.
+    pub fn try_fuel<H>(&mut self, host: &H) -> Result<bool, Stop>
+    where
+        H: Host,
+    {
+        if self.needs(Resource::Fuel, 1) {
+            self.poll(host)?;
+            return Ok(false);
+        }
+        self.spend(host, Resource::Fuel, 1)?;
+        Ok(true)
+    }
+
+    /// Settle synchronous work and preflight the next instruction or stage.
+    /// No work is replayed if the scheduler parks the current future.
+    pub async fn fuel<H>(&mut self, host: &H, amount: usize) -> Result<(), Stop>
+    where
+        H: Host,
+    {
+        if self.needs(Resource::Fuel, amount) {
+            pin!(self.wait(host, Resource::Fuel, amount)).await?;
+        }
+        self.spend(host, Resource::Fuel, amount)
+    }
+
+    pub async fn charge_fuel<H>(&mut self, host: &H, amount: usize) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        pin!(self.fuel(host, amount)).await.map_err(Stop::fault)
+    }
+
+    /// Check peak admission before reserving bytes or starting an allocator.
+    pub async fn memory<H>(&mut self, host: &H, amount: usize) -> Result<(), Stop>
+    where
+        H: Host,
+    {
+        if self.needs(Resource::Fuel, 0) {
+            pin!(self.wait(host, Resource::Fuel, 0)).await?;
+        }
+        if self.needs(Resource::MemoryBytes, amount) {
+            pin!(self.wait(host, Resource::MemoryBytes, amount)).await?;
+        }
+        Ok(())
+    }
+
+    const fn needs(&self, resource: Resource, amount: usize) -> bool {
+        self.executing
+            && matches!(self.policy.limit(resource), Limit::Finite(limit)
+                if self.used(resource).saturating_add(amount) > limit)
+    }
+
+    async fn wait<H>(&mut self, host: &H, resource: Resource, amount: usize) -> Result<(), Stop>
+    where
+        H: Host,
+    {
+        let target = self
+            .used(resource)
+            .checked_add(amount)
+            .ok_or_else(|| self.latch(Stop::Overflow))?;
+        while let Limit::Finite(limit) = self.policy.limit(resource) {
+            let Some(minimum) = NonZeroUsize::new(target.saturating_sub(limit)) else {
+                break;
+            };
+            self.poll(host)?;
+            let grant = {
+                let maximum = NonZeroUsize::new(usize::MAX.saturating_sub(limit))
+                    .ok_or_else(|| self.latch(Stop::Overflow))?;
+                let mut future = pin!(host.refill(Request {
+                    resource,
+                    minimum,
+                    maximum
+                }));
+                poll_fn(|cx| {
+                    self.poll(host)?;
+                    let grant = future.as_mut().poll(cx);
+                    self.poll(host)?;
+                    grant.map(Ok)
+                })
+                .await?
+            };
+            self.poll(host)?;
+            let grant = grant.map_err(|cause| {
+                self.latch(match cause {
+                    PumpError::Busy | PumpError::InvalidState => Stop::InvalidState,
+                    PumpError::Overflow => Stop::Overflow,
+                })
+            })?;
+            let next = limit
+                .checked_add(grant.get())
+                .ok_or_else(|| self.latch(Stop::Overflow))?;
+            self.policy.set(resource, Limit::Finite(next));
+        }
+        Ok(())
     }
 
     pub const fn policy(&self) -> &Policy {
@@ -296,7 +462,12 @@ impl Budget {
                 }
             }
         }
-        check(required).map_err(|stop| self.stop(stop))?;
+        // Storage will wait for the minimum replacement to fit.
+        if let Err(stop) = check(required)
+            && !(self.executing && stop == Stop::Exhausted(Resource::MemoryBytes))
+        {
+            return Err(self.stop(stop));
+        }
         Ok(required)
     }
 
@@ -366,6 +537,11 @@ impl Budget {
         H: Host,
         F: Future<Output = Result<T, H::Error>> + Send,
     {
+        if self.needs(Resource::Fuel, 0) {
+            pin!(self.wait(host, Resource::Fuel, 0))
+                .await
+                .map_err(Stop::fault)?;
+        }
         let mut guard = self.reserve(host, Resource::HostOperations, 1)?;
         let result = {
             let mut request = pin!(start());
@@ -401,6 +577,7 @@ impl Budget {
         B: AsRef<[T]> + AsMut<[T]>,
     {
         let bytes = storage_bytes::<T>(slots).map_err(|stop| self.stop(stop))?;
+        pin!(self.memory(host, bytes)).await.map_err(Stop::fault)?;
         let mut guard = self.reserve(host, Resource::MemoryBytes, bytes)?;
         let mut buffer = pin!(guard.host_call(host, start)).await?;
         let read = buffer.as_ref();
@@ -438,6 +615,14 @@ impl Budget {
         H: Host,
     {
         self.poll(host)?;
+        // Synchronous helpers run to the next resumable boundary. Preserve
+        // their full cost there, even if one indivisible step crossed it.
+        if self.executing && resource == Resource::Fuel {
+            return self
+                .used(resource)
+                .checked_add(amount)
+                .ok_or_else(|| self.latch(Stop::Overflow));
+        }
         self.after_charge(resource, amount)
             .map_err(|stop| self.latch(stop))
     }
@@ -461,6 +646,27 @@ impl Budget {
 
     fn stop<E>(&mut self, stop: Stop) -> Fault<E> {
         self.latch(stop).fault()
+    }
+}
+
+/// Restore the guest CPU allowance even when an allocation future is dropped.
+#[must_use]
+pub struct HostSetup<'a> {
+    budget: &'a mut Budget,
+    limit: Limit,
+    spent: usize,
+}
+
+impl HostSetup<'_> {
+    pub const fn budget(&mut self) -> &mut Budget {
+        self.budget
+    }
+}
+
+impl Drop for HostSetup<'_> {
+    fn drop(&mut self) {
+        self.budget.policy.set(Resource::Fuel, self.limit);
+        self.budget.used.set(Resource::Fuel, self.spent);
     }
 }
 

@@ -245,10 +245,7 @@ fn snapshot_roundtrip() {
             &mut output.input(),
         ))
         .unwrap();
-        assert!(matches!(
-            run(realm.execute(&later)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        assert!(jillclimb_host::poll(realm.execute(&later)).is_pending());
     }
 }
 
@@ -497,10 +494,9 @@ fn metered_constructor_realm() {
             );
         }
         for cap in [early, supplied, walked - 1] {
-            assert!(matches!(
-                run(restore(Limit::Finite(cap)).execute(&fallback)),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
+            assert!(
+                jillclimb_host::poll(restore(Limit::Finite(cap)).execute(&fallback)).is_pending()
+            );
         }
     }
 }

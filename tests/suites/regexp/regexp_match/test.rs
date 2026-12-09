@@ -465,3 +465,45 @@ fn negated_character_runs() {
         Some(vec![Some(5..5), Some(0..2), Some(2..5)])
     );
 }
+
+/// Pausing before every unit, including inside variable-length scans, preserves
+/// every capture and the exact amount of work across growth and backtracking.
+#[test]
+fn one_transition_at_a_time() {
+    for (source, flags, text) in [
+        (r"^(a+)+$", "", "aaaaaab"),
+        (r"^(?<x>a+)\k<x>$", "", "aaaa"),
+        (r"(?<=\1(a{2}))b", "", "aaaab"),
+        (r"([\q{🐛a|🐛}])\1", "v", "🐛a🐛a"),
+    ] {
+        let mut slots = Vec::new();
+        let re = pattern(source, flags, &mut slots);
+        let input = units(text);
+        let expected = run(re, &input, 0, 256);
+        let mut matcher = Matcher::new(re, &input, 0);
+        let mut frames = Vec::new();
+        let mut charged = 0;
+        let mut credit = false;
+        let found = loop {
+            let step = || {
+                let paid = std::mem::take(&mut credit);
+                charged += usize::from(paid);
+                assert!(charged <= expected.1);
+                Ok::<_, Infallible>(paid)
+            };
+            match matcher.advance(&mut frames, step).unwrap() {
+                None => credit = true,
+                Some(Outcome::NeedSpace(n)) => frames.resize(n, Frame::default()),
+                Some(Outcome::Matched(m)) => {
+                    break Some(
+                        (0..=re.captures())
+                            .map(|n| m.capture(n))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                Some(Outcome::NoMatch) => break None,
+            }
+        };
+        assert_eq!((found, charged), expected, "{source}");
+    }
+}

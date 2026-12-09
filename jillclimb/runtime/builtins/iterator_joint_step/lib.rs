@@ -39,7 +39,7 @@ impl Resume {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let mut helper = self.helper;
         helper.realms.activate(heap)?;
         let action = match self.next {
@@ -481,7 +481,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = call.receiver else {
         return Err(Fault::InvalidState);
     };

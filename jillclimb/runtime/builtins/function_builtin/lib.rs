@@ -278,7 +278,7 @@ pub async fn bind<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(target) = call.receiver else {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     };
@@ -328,7 +328,7 @@ pub async fn resume_bind<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.receiver != Value::Object(resume.target) || call.new_target.is_some() {
         return Err(Fault::InvalidState);
     }

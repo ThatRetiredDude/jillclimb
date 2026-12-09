@@ -447,10 +447,7 @@ fn prototype_fallback_fuel() {
             Ok(Value::Object(_))
         ));
         let realm = Realm::new(&Local, &policy);
-        assert!(matches!(
-            run(realm.execute(&fallback)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        assert!(jillclimb_host::poll(realm.execute(&fallback)).is_pending());
         assert!(matches!(
             run(realm.execute(&direct)),
             Err(ExecutionError::Fault(Fault::InvalidState))

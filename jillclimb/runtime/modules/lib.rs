@@ -54,7 +54,7 @@ impl Instance {
         let count = program.sections().module_entries;
         let mut slots = 1_usize;
         for index in 0..count {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             if matches!(
                 program.module_entry(ModuleEntryId(index)),
                 Some(ModuleEntry::Binding { .. } | ModuleEntry::Function { .. })
@@ -66,7 +66,7 @@ impl Instance {
         let scope = environments.nest_module(host, budget, code.0)?;
         let mut batch = environments.declarations(scope)?;
         for index in 0..count {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let entry = program
                 .module_entry(ModuleEntryId(index))
                 .ok_or(Fault::InvalidState)?;
@@ -183,7 +183,7 @@ where
         } else {
             let mut last = 0;
             for &name in Intrinsic::ALL {
-                input.work(1)?;
+                input.check()?;
                 last = last.max(heap.intrinsic(name)?.index());
             }
             roots = Some(last);
@@ -250,7 +250,7 @@ where
             started
                 == has_top_level_await(
                     &module.program,
-                    || input.work(1),
+                    || input.check(),
                     || SnapshotError::link(Fault::InvalidState),
                 )?
         }
@@ -293,6 +293,9 @@ where
     if program.options().goal != Goal::Module {
         return Err(Fault::InvalidState);
     }
+    pin!(budget.memory(host, program.byte_len()))
+        .await
+        .map_err(jillclimb_policy::Stop::fault)?;
     let mut input = budget.reserve(host, Resource::MemoryBytes, program.byte_len())?;
     pin!(programs.retain(host, &mut input, program)).await
 }

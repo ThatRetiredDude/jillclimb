@@ -171,7 +171,7 @@ pub async fn to_string<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Some(text) = Text::new(value)? else {
         return Ok(None);
     };

@@ -9,7 +9,7 @@ use jillclimb_coerce::{Text, to_number};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::StringMethod;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_string_builtin::Codes;
 use jillclimb_value::Value;
@@ -114,7 +114,7 @@ impl Parts {
             return Err(Fault::Capacity);
         }
         while self.next < self.count {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let mut value = if let Some(value) = received.take() {
                 value
             } else {
@@ -192,7 +192,7 @@ impl Output {
         H: HeapHost,
     {
         for &arg in call.args {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             if matches!(arg, Value::Object(_))
                 || (matches!(self, Self::Concat(_)) && matches!(arg, Value::BigInt(_)))
             {
@@ -267,7 +267,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE);
     }
@@ -317,7 +317,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if matches!(resume.0, Pending::Prepare(_)) && !matches!(result, Ok(Value::Undefined)) {
         return Err(Fault::InvalidState);
     }

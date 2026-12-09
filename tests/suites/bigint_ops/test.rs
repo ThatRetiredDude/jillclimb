@@ -39,6 +39,43 @@ impl BigIntHost for Runtime {
     }
 }
 
+/// Park once before granting a single unit. No grants can mask a later
+/// operation that runs ahead of its credit or repeats completed work.
+struct OneUnit;
+
+impl Host for OneUnit {
+    type Error = fmt::Error;
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    async fn refill(
+        &self,
+        request: jillclimb_policy::Request,
+    ) -> Result<std::num::NonZeroUsize, jillclimb_policy::PumpError> {
+        assert_eq!(request.resource, Resource::Fuel);
+        let mut ready = false;
+        std::future::poll_fn(|cx| {
+            if ready {
+                Poll::Ready(Ok(std::num::NonZeroUsize::MIN))
+            } else {
+                ready = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}
+
+impl BigIntHost for OneUnit {
+    type BigIntBuffer = Vec<u32>;
+
+    async fn bigint_buffer(&self, count: usize) -> Result<Vec<u32>, fmt::Error> {
+        Runtime.bigint_buffer(count).await
+    }
+}
+
 fn finish<F>(future: F) -> F::Output
 where
     F: Future,
@@ -644,5 +681,68 @@ fn high_words_control_truthiness_and_shift_bounds() {
         assert!(!store.contains(BigIntId::new(2)));
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
         assert_eq!(budget.used(Resource::HostOperations), 0);
+    }
+}
+
+fn funded<F>(future: F, grants: &mut usize) -> F::Output
+where
+    F: Future + Send,
+{
+    assert!(size_of_val(&future) <= 8192);
+    let mut task = pin!(future);
+    loop {
+        match task.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(result) => return result,
+            Poll::Pending => *grants += 1,
+        }
+    }
+}
+
+/// Every charged arithmetic and parsing step can park. Digits, carries,
+/// quotient bits and interned identities survive exactly as in a funded run.
+#[test]
+fn single_unit_grants() {
+    let input: Vec<u16> = "  -123456789012345678901234567890  "
+        .encode_utf16()
+        .collect();
+    let compute = |limit| {
+        let mut policy = Policy::default();
+        policy.set(Resource::Fuel, limit);
+        let mut budget = Budget::new(&policy);
+        budget.start_execution();
+        let mut store = BigInts::new();
+        let mut grants = 0;
+        let a = funded(
+            from_string(&OneUnit, &mut budget, &mut store, &input),
+            &mut grants,
+        )
+        .unwrap()
+        .unwrap();
+        let b = funded(store.intern64(&OneUnit, &mut budget, 5, false), &mut grants).unwrap();
+        let mut operate = |op, left, right| {
+            let step = funded(
+                binary(&OneUnit, &mut budget, &mut store, op, left, right),
+                &mut grants,
+            )
+            .unwrap();
+            returned(step)
+        };
+        let square = operate(BinaryOp::Multiply, a, a);
+        assert_eq!(operate(BinaryOp::Divide, square, a), a);
+        assert_eq!(operate(BinaryOp::Remainder, square, a), BigIntId::new(0));
+        let power = operate(BinaryOp::Exponentiate, a, b);
+        let shifted = operate(BinaryOp::LeftShift, power, b);
+        assert_eq!(operate(BinaryOp::RightShift, shifted, b), power);
+        let result = store.get(power).unwrap();
+        assert!(result.negative());
+        (result.limbs().to_vec(), budget.used(Resource::Fuel), grants)
+    };
+    let (value, spent, grants) = compute(jillclimb_policy::Limit::Unlimited);
+    assert_eq!(grants, 0);
+    for credit in [0, spent / 2, spent] {
+        let (sliced, charged, grants) = compute(jillclimb_policy::Limit::Finite(credit));
+        assert_eq!(sliced, value);
+        assert_eq!(charged, spent);
+        assert_eq!(grants, spent - credit);
     }
 }

@@ -195,7 +195,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let work = if let Role::Constructor { prototype, .. } = Builtin::Error(method).definition().role
     {
         // The VM routes AggregateError through its metered frame window.
@@ -239,7 +239,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),
@@ -260,7 +260,7 @@ pub async fn prepare_aggregate<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let work = if let Some((resume, value)) = previous {
         resume.received(value)?
     } else {
@@ -280,7 +280,7 @@ where
     H: HeapHost,
 {
     let step = loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         work = match work {
             Work::Prototype(default, flavor, previous) => {
                 let prototype = match (call.new_target, previous) {

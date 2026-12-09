@@ -20,17 +20,17 @@ where
     H: PatternHost,
     R: Reader,
 {
-    input.work(flags.len())?;
+    input.check()?;
     let flags = Flags::parse(flags).ok_or(SnapshotError::Invalid)?;
     let extent = PatternExtent::for_units(source.len()).map_err(Fault::widen)?;
     let count = extent.slots();
-    input.work(count)?;
+    input.check()?;
     let (mut buffer, mut guard) =
         pin!(budget.storage(host, count, move || host.regexp_pattern(count))).await?;
     let slots = buffer.as_mut();
     guard.check(host)?;
     let slots = extent.view(slots).map_err(Fault::widen)?;
-    let result = match jillclimb_regexp::parse(source, flags, slots, || input.work(1)) {
+    let result = match jillclimb_regexp::parse(source, flags, slots, || input.check()) {
         Ok(_) => Ok(()),
         Err(Error::Syntax(_) | Error::InvalidState) => Err(SnapshotError::Invalid),
         Err(Error::Work(e)) => Err(e),

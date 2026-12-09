@@ -59,7 +59,7 @@ impl<'a> PatternSource<'a> {
         let count = PatternExtent::for_units(self.units.len())
             .map_err(Fault::widen)?
             .slots();
-        budget.charge(host, Resource::Fuel, count)?;
+        budget.charge_fuel(host, count).await?;
         pin!(budget.storage(host, count, || host.regexp_pattern(count))).await
     }
 

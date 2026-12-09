@@ -11,7 +11,7 @@ use jillclimb_heap::{HeapHost, ObjectKind};
 use jillclimb_intrinsic::TypedArrayMethod;
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_typed_items::{Items, Source};
 use jillclimb_typed_write::{Edit, Update};
@@ -48,7 +48,7 @@ impl Method {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        views.budget.charge(views.host, Resource::Fuel, 1)?;
+        views.budget.charge_fuel(views.host, 1).await?;
         let Value::Object(object) = call.receiver else {
             return Ok(TYPE);
         };

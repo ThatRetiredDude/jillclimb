@@ -297,7 +297,7 @@ impl Instance {
                 0,
                 |_| false,
                 |input, heap, id| {
-                    input.work(1)?;
+                    input.check()?;
                     Ok(matches!(heap.kind(id)?,ObjectKind::Builtin(b) if b.is_constructor()))
                 }
             ));

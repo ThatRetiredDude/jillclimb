@@ -73,9 +73,8 @@ Allowances for demo and test code:
 
 * Compile JS source to owned, immutable, versioned bytecode which is suitable
   for caching.
-* Bytecode format or semantic changes much be accompanied by a new version and
-  automatic migration logic whenever possible.
-* Retain source information required for future format migrations.
+* Bump the version when the bytecode format or semantics change. Retain
+  the exact source and compilation options for cache verification.
 
 ### Interpreter
 
@@ -83,17 +82,16 @@ Allowances for demo and test code:
   multiple copies.
 * Interpreter futures must be `Send` for compatibility with work-stealing
   executors.
-* Interpreter operations much consume execution fuel and allocation budget.
-  Exhausting these budgets must be recoverable if the embedder decides to
-  allocate more.
+* Meter guest-controlled work and live storage separately. Insufficient
+  execution or allocation credit parks the task until the host supplies
+  more or cancels it. Preserve completed effects across suspension.
 * Structure the interpreter to be sympathetic to 64-bit CPUs. Avoid
   representations or abstractions that will make future optimizations harder.
   For example, in the future it should be possible to migrate to guaranteed
   tail calls.
-* Interpreter state must be snapshottable with a versioned protocol and
-  automatic migration from the most recent old version to the new. Clients
-  should be able to stack successive migrations to get fully up to date.
-  Snapshots can be collected in between any top-level execution.
+* Interpreter state must be snapshottable between top-level executions.
+  Save and restore must preserve spent guest fuel without charging for
+  snapshot processing.
 
 ### Host capabilities
 
@@ -114,8 +112,8 @@ Allowances for demo and test code:
 This guidance applies both to bytecode and interpreter snapshots.
 
 * Allow the embedder to choose the exact encoding of the snapshot state.
-* Snapshot contents must be versioned with automatic migration between
-  versions.
+* Version each format. Accept only the current version and test round
+  trips within that version. Reject incompatible versions explicitly.
 * Restored instances must behave identically to an instance that was
   never snapshotted.
 
