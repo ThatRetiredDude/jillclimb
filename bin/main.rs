@@ -20,6 +20,7 @@ const PRINT: ExtensionId = ExtensionId::new(1);
 struct Shell {
     policy: Policy,
     options: CompileOptions,
+    exhausted: std::sync::OnceLock<Resource>,
     allow_eval: bool,
     quiet: bool,
 }
@@ -99,6 +100,7 @@ impl Shell {
                 strict: args.get_flag("strict"),
                 goal: if module { Goal::Module } else { Goal::Script },
             },
+            exhausted: std::sync::OnceLock::new(),
             allow_eval: args.get_flag("allow-eval"),
             quiet: args.get_flag("quiet"),
         };
@@ -273,7 +275,18 @@ impl Host for Shell {
     type Error = io::Error;
 
     fn cancelled(&self) -> bool {
-        false
+        self.exhausted.get().is_some()
+    }
+
+    // CLI quotas are hard ceilings. Cancel the parked turn and report the
+    // denied resource to the caller instead of waiting for a scheduler.
+    fn refill(
+        &self,
+        request: jillclimb_interpreter::Request,
+    ) -> impl Future<Output = Result<std::num::NonZeroUsize, jillclimb_interpreter::PumpError>> + Send
+    {
+        self.exhausted.get_or_init(|| request.resource);
+        std::future::pending()
     }
 
     fn allow_string_compilation(&self) -> bool {
@@ -366,7 +379,11 @@ fn bigint(negative: bool, limbs: &[u32]) -> String {
 
 fn main() -> Result<()> {
     let (shell, input) = Shell::parse();
-    tokio::runtime::Builder::new_current_thread()
+    let result = tokio::runtime::Builder::new_current_thread()
         .build()?
-        .block_on(shell.run(input))
+        .block_on(shell.run(input));
+    if let Some(&resource) = shell.exhausted.get() {
+        bail!(Fault::<io::Error>::Exhausted(resource));
+    }
+    result
 }

@@ -140,22 +140,16 @@ macro_rules! implement_storage {
     };
 }
 
-/// Lock only long enough to move state out or back. Callbacks and suspended
-/// evaluations leave the slot empty so re-entry returns Busy on any thread.
-pub struct RealmSlot<T>(Mutex<Option<T>>);
+/// The interpreter never holds this lock across a callback or suspension.
+pub struct RealmSlot<T>(Mutex<T>);
 
 impl<T> Lock<T> for RealmSlot<T> {
     fn occupied(value: T) -> Self {
-        Self(Mutex::new(Some(value)))
+        Self(Mutex::new(value))
     }
 
-    fn acquire(&self) -> Option<T> {
-        self.0.lock().expect("poisoned realm slot").take()
-    }
-
-    fn release(&self, value: T) {
-        let previous = self.0.lock().expect("poisoned realm slot").replace(value);
-        assert!(previous.is_none(), "realm slot already occupied");
+    fn with<R>(&self, edit: impl FnOnce(&mut T) -> R) -> R {
+        edit(&mut self.0.lock().expect("poisoned realm slot"))
     }
 }
 
