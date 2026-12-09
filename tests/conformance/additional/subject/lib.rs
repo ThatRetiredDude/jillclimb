@@ -60,6 +60,14 @@ impl Subject {
         Self::initialize(policy)
     }
 
+    /// Select a finite source budget for a quota test without restricting
+    /// the inputs of the public conformance suites.
+    pub fn with_source_bytes(bytes: usize) -> Result<Self, Error> {
+        let mut policy = conformance_policy();
+        policy.set(Resource::SourceBytes, Limit::Finite(bytes));
+        Self::initialize(policy)
+    }
+
     fn initialize(policy: Policy) -> Result<Self, Error> {
         let template = run(Pristine::new(&Services::default(), &policy))?;
         Ok(Self { policy, template })

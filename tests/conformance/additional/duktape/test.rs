@@ -290,7 +290,8 @@ fn negative_controls() -> Result<()> {
     assert!(matches!(stress.evaluate(&subject), Outcome::Mismatch(_)));
     stress.source = "eval('1')".into();
     assert!(matches!(stress.evaluate(&subject), Outcome::Unsupported(_)));
-    stress.source = " ".repeat(1_048_577);
-    assert!(matches!(stress.evaluate(&subject), Outcome::Quota(_)));
+    let limited = Subject::with_source_bytes(4096)?;
+    stress.source = " ".repeat(4097);
+    assert!(matches!(stress.evaluate(&limited), Outcome::Quota(_)));
     Ok(())
 }

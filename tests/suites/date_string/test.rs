@@ -41,6 +41,35 @@ fn parses_iso() {
     }
 }
 
+/// Slash dates use month/day/four-digit year and the space-delimited local clock.
+#[test]
+fn parses_month_first() {
+    for (input, iso) in [
+        ("1/1/2007 1:11:11", "2007-01-01T01:11:11Z"),
+        ("2/9/0099", "0099-02-09"),
+        ("12/31/1969 24:00", "1970"),
+        ("02/29/2000 01:02:03.4+02:00", "2000-02-28T23:02:03.400Z"),
+    ] {
+        assert_eq!(millis(input), Some(millis(iso).unwrap()), "{input}");
+    }
+    for input in [
+        "13/1/1970",
+        "0/1/1970",
+        "1/0/1970",
+        "1/32/1970",
+        "1970/1/1",
+        "1/1/70",
+        "1/1970",
+        "1/1/19700",
+        "1/1/1970T00:00",
+        "1/1/1970 1:60",
+        "1/1/1970 24:01",
+        "1/1/1970 1:11:11x",
+    ] {
+        assert_eq!(millis(input), None, "{input}");
+    }
+}
+
 /// `TimeClip` applies to the resulting instant, including at both limits.
 #[test]
 fn expanded_year_limits() {

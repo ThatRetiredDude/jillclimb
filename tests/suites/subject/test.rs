@@ -141,7 +141,7 @@ fn phases() {
         Err(Error::Throw(None, _))
     ));
     assert!(matches!(
-        engine.script(&" ".repeat(1_048_577)),
+        Subject::with_source_bytes(4).unwrap().script("false"),
         Err(Error::Quota(Resource::SourceBytes))
     ));
 }
@@ -721,7 +721,7 @@ fn failed_prelude() {
     assert!(matches!(run.result, Err(Error::Setup(_))), "{run:?}");
 }
 
-/// Long conformance assertions keep the default source limit and capability checks.
+/// Long conformance assertions and sources still respect capability checks.
 /// An explicit zero fuel budget still refuses setup.
 #[test]
 fn profile_fuel() {
@@ -739,7 +739,7 @@ fn profile_fuel() {
         Err(Error::Denied(Capability::StringCompilation))
     ));
     assert!(matches!(
-        subject.script(&" ".repeat(1_048_577)),
-        Err(Error::Quota(Resource::SourceBytes))
+        subject.script(&format!("{}3", " ".repeat(1 << 20))),
+        Ok(Observed::Number(3.0))
     ));
 }

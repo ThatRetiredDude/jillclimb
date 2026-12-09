@@ -159,6 +159,10 @@ fn install(realm: &Realm<'_, Agent>) {
 
 fn busy(realm: &Realm<'_, Agent>, script: &Program<Vec<u8>>) {
     assert!(matches!(
+        realm.used(Resource::Fuel),
+        Err(ExecutionError::Busy)
+    ));
+    assert!(matches!(
         run(pin!(realm.execute(script))),
         Err(ExecutionError::Busy)
     ));

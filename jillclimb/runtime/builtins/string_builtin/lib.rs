@@ -346,6 +346,9 @@ impl<H: HeapHost> Context<'_, H> {
         if range.start == 0 && range.end == source.units(self.heap.strings()?)?.len() {
             return Ok(Action::Build(Product::Spelling(source)));
         }
+        if source.inline().is_none() {
+            return Ok(Action::Build(Product::Slice(source, range)));
+        }
         Ok(Action::make(range.len(), Contents::Part(source, range)))
     }
 
@@ -508,6 +511,15 @@ impl<H: HeapHost> Context<'_, H> {
 
     fn finish(&mut self, product: Product, args: &[Value]) -> Result<Value, Fault<H::Error>> {
         match product {
+            Product::Slice(text, range) => {
+                let id = text.intern(self.host, self.budget, self.heap)?;
+                Ok(Value::String(self.heap.intern_slice(
+                    self.host,
+                    self.budget,
+                    id,
+                    range,
+                )?))
+            }
             Product::String(length, contents) => {
                 let id = self.heap.create_string(
                     self.host,
@@ -603,6 +615,7 @@ impl Action {
 
 enum Product {
     String(usize, Contents),
+    Slice(Spelling, Range<usize>),
     Spelling(Spelling),
     Iterator(Spelling),
     Next {
@@ -617,6 +630,7 @@ impl Product {
     fn storage(&self) -> (usize, usize) {
         match self {
             Self::String(length, _) => (1, *length),
+            Self::Slice(..) => (1, 0),
             Self::Spelling(text) => text.inline().map_or((0, 0), |units| (1, units.len())),
             Self::Iterator(text) => text.inline().map_or((1, 0), |units| (2, units.len())),
             Self::Next { point: None, .. } => (

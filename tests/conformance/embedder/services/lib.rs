@@ -94,6 +94,14 @@ pub struct Services<'a, 'b> {
 }
 
 impl<'a, 'b> Services<'a, 'b> {
+    /// Start the deterministic clock at the fixture's reference time.
+    pub fn with_clock(millis: i64) -> Self {
+        Self {
+            clock: AtomicI64::new(millis),
+            ..Self::default()
+        }
+    }
+
     fn clustered(agent: Agent<'a, 'b>) -> Self {
         Self {
             agent: Some(agent),

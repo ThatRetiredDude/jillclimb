@@ -676,7 +676,8 @@ fn restored_function_scope() {
     let original = Realm::new(&Local, &policy);
     let program = run(compile(
         &Local,
-        "(function() { const arrow = () => 1; return function() { return arrow; }; })()",
+        // The first invocation must escape so its scope survives a return.
+        "(function() { let arrow; return function() { return arrow ??= () => this; }; })()",
         CompileOptions::default(),
         &policy,
     ))

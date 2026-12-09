@@ -8,14 +8,17 @@ invariants in tests.
 
 `mise` manages the project's tools. Builds and tests are driven by Bazel.
 Use the project's Bazel rules for building Rust.
+Declare and pin all Rust dependencies directly in Starlark.
 
 ## Source layout
 
+* `//bin`: engine shell.
 * `//build`: host tools, code generators, Bazel macros and rules, etc.
 * `//jillclimb`: interpreter libraries.
   * `//jillclimb/compiler`: parsers and bytecode emission.
   * `//jillclimb/runtime`: bytecode, interpreter, built-ins.
 * `//tests`
+  * `//tests/benchmarks`: interpreter performance suites.
   * `//tests/conformance`: external conformance suites
   * `//tests/oracles`: Bazel config for downloading other JS runtimes.
   * `//tests/suites`: jillclimb's own integration tests.

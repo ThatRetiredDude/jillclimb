@@ -172,6 +172,17 @@ impl<'h, H: Runtime> Realm<'h, H> {
         Ok(Self::with_state(host, state))
     }
 
+    /// Read an idle realm's current charge without spending fuel. Live
+    /// resources report current reservations, cumulative resources report
+    /// all work charged so far.
+    pub fn used(&self, resource: Resource) -> Result<usize, ExecutionError<H::Error>> {
+        let Some(lease) = ReadLease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
+        let state = lease.state().ok_or(Fault::InvalidState)?;
+        Ok(state.budget.used(resource))
+    }
+
     /// Inspect UTF-16 code units, including unpaired surrogates. The handle
     /// must originate in this realm. Execution stays excluded during the read.
     pub fn with_string<T>(
@@ -1110,7 +1121,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
             let program = current(root, programs, context)?;
             let instruction = program.instruction(context.pc).ok_or(Fault::InvalidState)?;
             if !jillclimb_tail_call::keeps_scope_private(&instruction) {
-                environments.expose_call();
+                if jillclimb_tail_call::local_until_return(&instruction) {
+                    environments.expose_call();
+                } else {
+                    environments.retain_scopes();
+                }
             }
             // Match the selected action directly to keep a second copy
             // of this large result off the poll stack.
@@ -1960,7 +1975,14 @@ where
         Err(reason) => return Ok(Flow::Complete(None, Err(reason))),
     };
     match cursor.returned(host, stack.budget(), stores.environments, value)? {
-        Ok(value) => Ok(Flow::Complete(cursor.destination, Ok(value))),
+        Ok(value) => {
+            if cursor.function.is_some() {
+                stores
+                    .environments
+                    .leave_call(host, stack.budget(), cursor.base)?;
+            }
+            Ok(Flow::Complete(cursor.destination, Ok(value)))
+        }
         Err(kind) => {
             // [[Construct]] creates return errors after restoring the
             // caller, which can be a foreign builtin or a super call.

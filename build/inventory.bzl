@@ -124,7 +124,7 @@ def _finish_impl(name, visibility, children):
             if r["kind"] != "rust_library" or rules.get(public, {}).get("kind") != "_boundary":
                 fail("interpreter libraries must use the core-only boundary")
             core.append(":" + public)
-        elif tree in ["build", "tests"]:
+        elif tree in ["bin", "build", "tests"]:
             host.append(":" + r["name"])
         else:
             fail("unexpected Rust crate in //%s" % package)

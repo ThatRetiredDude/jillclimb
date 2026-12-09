@@ -120,28 +120,46 @@ fn execution_limits() {
     }
 }
 
-/// A source larger than the untrusted default can run under the trusted
-/// preset. Re-enabling just that quota rejects even the compiled artifact.
+/// The former one-MiB cutoff applies only when the host explicitly requests
+/// it. Admission checks the realm's policy even for an already compiled script.
 #[test]
-fn trusted_large_source() {
-    let limit = default_limit(Resource::SourceBytes);
+fn large_source() {
+    let limit = 1 << 20;
     let mut source = " ".repeat(limit);
     source.push_str(SCRIPT);
     let options = CompileOptions::default();
+    let capped = restricted(Resource::SourceBytes, limit);
     assert!(matches!(
-        run(compile(&Local, &source, options, &Policy::default())),
+        run(compile(&Local, &source, options, &capped)),
         Err(CompileError::Fault(Fault::Exhausted(Resource::SourceBytes)))
     ));
-    let trusted = Policy::permissive();
-    let program = run(compile(&Local, &source, options, &trusted)).unwrap();
-    drop(source);
-    let realm = Realm::new(&Local, &trusted);
-    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
-    let limited = Realm::new(&Local, &restricted(Resource::SourceBytes, limit));
-    assert!(matches!(
-        run(limited.execute(&program)),
-        Err(ExecutionError::Fault(Fault::Exhausted(
-            Resource::SourceBytes
-        )))
-    ));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let program = run(compile(&Local, &source, options, &policy)).unwrap();
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
+        let limited = Realm::new(&Local, &capped);
+        assert!(matches!(
+            run(limited.execute(&program)),
+            Err(ExecutionError::Fault(Fault::Exhausted(
+                Resource::SourceBytes
+            )))
+        ));
+    }
+}
+
+/// Reading usage is free, reports cumulative fuel and excludes released frames.
+#[test]
+fn idle_usage() {
+    let policy = Policy::bounded();
+    let program = run(compile(&Local, SCRIPT, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    let mut spent = 0;
+    for _ in 0..2 {
+        assert_eq!(realm.used(Resource::Fuel).unwrap(), spent);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
+        let fuel = realm.used(Resource::Fuel).unwrap();
+        assert!(fuel > spent);
+        assert_eq!(realm.used(Resource::Frames).unwrap(), 0);
+        spent = fuel;
+    }
 }

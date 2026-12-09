@@ -20,6 +20,11 @@ register_toolchains("//build/toolchains:all", "@default_rust_toolchains//rustfmt
 
 register_toolchains("@llvm//toolchain:all")
 
+shell_deps = use_repo_rule("//bin:deps.bzl", "shell_deps")
+
+shell_deps(name = "shell_deps")
+
+include("//tests/benchmarks:pins.MODULE.bazel")
 include("//tests/conformance:upstreams.MODULE.bazel")
 include("//jillclimb/runtime/builtins/time_zone:iana.MODULE.bazel")
 include("//build/generators/ucd:ucd.MODULE.bazel")

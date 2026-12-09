@@ -1,0 +1,372 @@
+//! Run scripts in a local realm with explicit quotas and no ambient guest I/O.
+#![forbid(unsafe_code)]
+
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+use std::pin::pin;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Arg, ArgAction, Command, value_parser};
+use jillclimb_interpreter::{
+    BigInt, BigIntId, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId,
+    Fault, Goal, Host, HostBinding, HostCall, HostResult, Limit, Policy, Realm, Resource, StringId,
+    Value, compile,
+};
+use jillclimb_local_storage::implement_storage;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+
+const PRINT: ExtensionId = ExtensionId::new(1);
+
+struct Shell {
+    policy: Policy,
+    options: CompileOptions,
+    allow_eval: bool,
+    quiet: bool,
+}
+
+impl Shell {
+    fn parse() -> (Self, Input) {
+        let mut cmd = Command::new("jillclimb")
+            .about("Run JavaScript in Jillclimb. With no input argument, read stdin or start a REPL on a terminal.")
+            .after_help("Only run trusted code without limits. Each quota accepts an inclusive count (including 0) or 'unlimited'.")
+            .arg(Arg::new("file")
+                .value_name("FILE")
+                .help("Read a UTF-8 file, or - for stdin")
+                .value_parser(value_parser!(PathBuf)))
+            .arg(Arg::new("eval").short('e').long("eval")
+                .value_name("CODE").allow_hyphen_values(true)
+                .help("Run a string").conflicts_with("file"))
+            .arg(Arg::new("repl").short('i').long("repl")
+                .action(ArgAction::SetTrue).conflicts_with_all(["file", "eval", "module"])
+                .help("Read one script per line in the same realm"))
+            .arg(Arg::new("module").long("module").action(ArgAction::SetTrue)
+                .help("Run a standalone module without a module loader"))
+            .arg(Arg::new("strict").long("strict").action(ArgAction::SetTrue)
+                .help("Compile in strict mode"))
+            .arg(Arg::new("allow-eval").long("allow-eval").action(ArgAction::SetTrue)
+                .help("Allow guest string compilation via eval and Function"))
+            .arg(Arg::new("quiet").short('q').long("quiet").action(ArgAction::SetTrue)
+                .help("Suppress the completion value. print and console.log still write to stdout"))
+            .arg(Arg::new("bounded").long("bounded").action(ArgAction::SetTrue)
+                .help("Start with the bounded policy instead of unlimited quotas"));
+        let bounded = Policy::bounded();
+        for &resource in Resource::ALL {
+            let mut help = resource.description().to_owned();
+            if let Limit::Finite(n) = bounded.limit(resource) {
+                help.push_str(&format!(" [bounded: {n}]"));
+            }
+            cmd = cmd.arg(
+                Arg::new(resource.name())
+                    .long(resource.name().replace('_', "-"))
+                    .value_name("LIMIT")
+                    .help_heading("Resource limits")
+                    .help(help)
+                    .value_parser(parse_limit),
+            );
+        }
+        let mut args = cmd.get_matches();
+        let mut policy = if args.get_flag("bounded") {
+            bounded
+        } else {
+            Policy::permissive()
+        };
+        for &resource in Resource::ALL {
+            if let Some(&limit) = args.get_one::<Limit>(resource.name()) {
+                policy.set(resource, limit);
+            }
+        }
+        let module = args.get_flag("module");
+        let input = if let Some(source) = args.remove_one("eval") {
+            Input::Code(source)
+        } else if let Some(mut path) = args.remove_one::<PathBuf>("file") {
+            if path.as_os_str() == "-" {
+                Input::Stdin
+            } else {
+                // Bazel starts the binary in its runfiles directory.
+                if let Some(cwd) = std::env::var_os("BUILD_WORKING_DIRECTORY") {
+                    path = PathBuf::from(cwd).join(path);
+                }
+                Input::File(path)
+            }
+        } else if args.get_flag("repl") || (!module && io::stdin().is_terminal()) {
+            Input::Repl
+        } else {
+            Input::Stdin
+        };
+        let shell = Self {
+            policy,
+            options: CompileOptions {
+                strict: args.get_flag("strict"),
+                goal: if module { Goal::Module } else { Goal::Script },
+            },
+            allow_eval: args.get_flag("allow-eval"),
+            quiet: args.get_flag("quiet"),
+        };
+        (shell, input)
+    }
+
+    async fn run(&self, input: Input) -> Result<()> {
+        let realm = Realm::new(self, &self.policy);
+        let print = HostBinding::Function {
+            service: PRINT,
+            arity: 1,
+        };
+        realm.install(None, "print", print).await?;
+        let console = realm.install(None, "console", HostBinding::Object).await?;
+        realm.install(Some(console), "log", print).await?;
+
+        let source = match input {
+            Input::Code(source) => source,
+            Input::File(path) => {
+                let file = tokio::fs::File::open(&path)
+                    .await
+                    .with_context(|| format!("cannot open {}", path.display()))?;
+                self.read(file).await?
+            }
+            Input::Stdin => self.read(tokio::io::stdin()).await?,
+            Input::Repl => return self.repl(&realm).await,
+        };
+        let value = self.evaluate(&realm, &source).await?;
+        if realm.has_unhandled_rejection()? {
+            bail!("unhandled promise rejection");
+        }
+        self.show(&realm, value).await?;
+        Ok(())
+    }
+
+    fn source_limit(&self) -> (Resource, usize) {
+        // The parser charges both quotas for each byte before scanning.
+        let mut limit = (Resource::SourceBytes, usize::MAX);
+        for resource in [Resource::SourceBytes, Resource::ParseWork] {
+            if let Limit::Finite(n) = self.policy.limit(resource)
+                && n < limit.1
+            {
+                limit = (resource, n);
+            }
+        }
+        limit
+    }
+
+    async fn read(&self, input: impl AsyncRead + Unpin) -> Result<String> {
+        // Read one extra byte to distinguish EOF from a truncated script.
+        let mut source = Vec::new();
+        let (resource, limit) = self.source_limit();
+        input
+            .take((limit as u64).saturating_add(1))
+            .read_to_end(&mut source)
+            .await?;
+        ensure!(
+            source.len() <= limit,
+            Fault::<io::Error>::Exhausted(resource)
+        );
+        Ok(String::from_utf8(source)?)
+    }
+
+    async fn repl(&self, realm: &Realm<'_, Self>) -> Result<()> {
+        let interactive = io::stdin().is_terminal();
+        let mut input = BufReader::new(tokio::io::stdin());
+        let mut bytes = Vec::new();
+        // A line may end with CRLF. Do not count the delimiter as guest source.
+        let (resource, limit) = self.source_limit();
+        let line_limit = (limit as u64).saturating_add(2);
+        loop {
+            if interactive {
+                let mut out = tokio::io::stdout();
+                out.write_all(b"> ").await?;
+                out.flush().await?;
+            }
+            bytes.clear();
+            if (&mut input)
+                .take(line_limit)
+                .read_until(b'\n', &mut bytes)
+                .await?
+                == 0
+            {
+                break;
+            }
+            if bytes.last() == Some(&b'\n') {
+                bytes.pop();
+                if bytes.last() == Some(&b'\r') {
+                    bytes.pop();
+                }
+            }
+            ensure!(
+                bytes.len() <= limit,
+                Fault::<io::Error>::Exhausted(resource)
+            );
+            let source = std::str::from_utf8(&bytes)?;
+            match source.trim() {
+                ".exit" => break,
+                "" => continue,
+                _ => {}
+            }
+            let value = match self.evaluate(realm, source).await {
+                Ok(value) => value,
+                Err(error) => {
+                    // Only guest errors leave the realm suitable for another turn.
+                    if !matches!(
+                        error.downcast_ref(),
+                        Some(CompileError::<io::Error>::Syntax { .. })
+                    ) && !matches!(
+                        error.downcast_ref(),
+                        Some(ExecutionError::<io::Error>::Exception(_))
+                    ) {
+                        return Err(error);
+                    }
+                    eprintln!("{error}");
+                    Value::Undefined
+                }
+            };
+            if realm.has_unhandled_rejection()? {
+                eprintln!("unhandled promise rejection");
+            }
+            self.show(realm, value).await?;
+        }
+        Ok(())
+    }
+
+    async fn evaluate(&self, realm: &Realm<'_, Self>, source: &str) -> Result<Value> {
+        let program = pin!(compile(self, source, self.options, &self.policy)).await?;
+        let result = pin!(realm.execute(&program)).await;
+        if let Err(error @ (ExecutionError::Fault(_) | ExecutionError::Busy)) = result {
+            return Err(error.into());
+        }
+        while pin!(realm.run_next_job()).await? {}
+        let value = match result {
+            Err(error @ ExecutionError::Exception(thrown)) => {
+                if let Some(kind) = realm.error_kind(thrown)? {
+                    return Err(anyhow::Error::new(error).context(format!("uncaught {kind}")));
+                }
+                return Err(error.into());
+            }
+            other => other?,
+        };
+        match (self.options.goal, value) {
+            (Goal::Module, Value::Object(promise)) => realm
+                .promise_result(promise)?
+                .context("module evaluation is still pending"),
+            _ => Ok(value),
+        }
+    }
+
+    async fn show(&self, realm: &Realm<'_, Self>, value: Value) -> io::Result<()> {
+        if !self.quiet && value != Value::Undefined {
+            let text = display(
+                value,
+                |id| {
+                    realm
+                        .with_string(id, String::from_utf16_lossy)
+                        .map_err(io::Error::other)
+                },
+                |id| realm.with_bigint(id, bigint).map_err(io::Error::other),
+            )?;
+            let mut out = tokio::io::stdout();
+            out.write_all(text.as_bytes()).await?;
+            out.write_all(b"\n").await?;
+            out.flush().await?;
+        }
+        Ok(())
+    }
+}
+
+impl Host for Shell {
+    type Error = io::Error;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    fn allow_string_compilation(&self) -> bool {
+        self.allow_eval
+    }
+}
+
+implement_storage!(Shell);
+
+impl ExtensionHost for Shell {
+    async fn extension(
+        &self,
+        service: ExtensionId,
+        call: HostCall<'_, Self>,
+    ) -> io::Result<Option<HostResult>> {
+        if service != PRINT {
+            return Ok(None);
+        }
+        let mut out = BufWriter::new(tokio::io::stdout());
+        for (index, &value) in call.arguments().iter().enumerate() {
+            let text = display(
+                value,
+                |id| {
+                    Ok(String::from_utf16_lossy(
+                        call.string(id).map_err(io::Error::other)?,
+                    ))
+                },
+                |id| {
+                    let n = call.bigint(id).map_err(io::Error::other)?;
+                    Ok(bigint(n.negative(), n.limbs()))
+                },
+            )?;
+            if index != 0 {
+                out.write_all(b" ").await?;
+            }
+            out.write_all(text.as_bytes()).await?;
+        }
+        out.write_all(b"\n").await?;
+        out.flush().await?;
+        Ok(Some(HostResult::Return(Value::Undefined)))
+    }
+}
+
+enum Input {
+    Code(String),
+    File(PathBuf),
+    Stdin,
+    Repl,
+}
+
+fn parse_limit(s: &str) -> Result<Limit, &'static str> {
+    if s == "unlimited" {
+        return Ok(Limit::Unlimited);
+    }
+    s.parse()
+        .map(Limit::Finite)
+        .map_err(|_| "expected a nonnegative integer or unlimited")
+}
+
+fn display(
+    value: Value,
+    string: impl FnOnce(StringId) -> io::Result<String>,
+    integer: impl FnOnce(BigIntId) -> io::Result<String>,
+) -> io::Result<String> {
+    Ok(match value {
+        Value::Undefined => "undefined".into(),
+        Value::Null => "null".into(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Number(f64::INFINITY) => "Infinity".into(),
+        Value::Number(f64::NEG_INFINITY) => "-Infinity".into(),
+        Value::Number(n) => n.to_string(),
+        Value::String(id) => return string(id),
+        Value::BigInt(id) => return integer(id),
+        Value::Object(_) => "[object]".into(),
+        Value::Symbol(_) => "[symbol]".into(),
+    })
+}
+
+fn bigint(negative: bool, limbs: &[u32]) -> String {
+    if let Some(n) = BigInt::new(negative, limbs).and_then(BigInt::as_i128) {
+        return format!("{n}n");
+    }
+    let mut text = String::from(if negative { "-0x" } else { "0x" });
+    for word in limbs.iter().rev() {
+        text.push_str(&format!("{word:08x}"));
+    }
+    text.push('n');
+    text
+}
+
+fn main() -> Result<()> {
+    let (shell, input) = Shell::parse();
+    tokio::runtime::Builder::new_current_thread()
+        .build()?
+        .block_on(shell.run(input))
+}

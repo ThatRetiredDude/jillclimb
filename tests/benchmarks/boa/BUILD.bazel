@@ -1,0 +1,19 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "boa",
+    size = "large",
+    src = "test.rs",
+    args = ["--nocapture"],
+    data = [
+        "@benchmark_boa//:files",
+        "@benchmark_boa//:manifest.tsv",
+    ],
+    env = {"MANIFEST": "$(rootpath @benchmark_boa//:manifest.tsv)"},
+    tags = [
+        "benchmark",
+        "manual",
+    ],
+    visibility = ["//tests/benchmarks:__pkg__"],
+    deps = ["//tests/benchmarks"],
+)

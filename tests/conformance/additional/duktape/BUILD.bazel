@@ -2,9 +2,9 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 
 additional_suite(
     name = "duktape",
-    src = "test.rs",
     # Unoptimized JSON stress tests can approach the large test timeout.
     size = "enormous",
+    src = "test.rs",
     count = 46,
     digest = "cb0ee15bd327aad3266713710f9389c77e62cd288eec65a16c4fc619482f1f22",
     known_failures = [
@@ -12,12 +12,10 @@ additional_suite(
         "tests/ecmascript/bi-json/test-bi-json-dec-reclimit.js",
         "tests/ecmascript/bi-json/test-bi-json-dec-reviver-array-rec.js",
         "tests/ecmascript/bi-json/test-bi-json-dec-reviver-object-rec.js",
-        "tests/ecmascript/bi-json/test-bi-json-dec-string.js",
         "tests/ecmascript/bi-json/test-bi-json-enc-escaping.js",
         "tests/ecmascript/bi-json/test-bi-json-enc-proplist-large.js",
         "tests/ecmascript/bi-json/test-bi-json-enc-reclimit.js",
         "tests/ecmascript/bi-json/test-bi-json-enc-slowpath-loopdetect.js",
-        "tests/ecmascript/bi-json/test-bi-json-enc-string.js",
         "tests/ecmascript/bi-json/test-bi-json-enc-u2028-u2029.js",
     ],
 )

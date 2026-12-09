@@ -135,6 +135,28 @@ impl Input<'_> {
                 complete = true;
             }
         }
+        self.time_on(year, month, day, complete, spaced)
+    }
+
+    /// A legacy month/day/year form. Require all four year digits so there
+    /// is no pivot year, and use the same local clock as space-delimited dates.
+    fn month_first(mut self) -> Option<Time> {
+        let month = self.component(12, true)?;
+        self.require("/")?;
+        let day = self.component(31, true)?;
+        self.require("/")?;
+        let year = self.year(4, false)?;
+        self.time_on(year, month, day, true, true)
+    }
+
+    fn time_on(
+        mut self,
+        year: f64,
+        month: u32,
+        day: u32,
+        complete: bool,
+        spaced: bool,
+    ) -> Option<Time> {
         if month == 0 || day == 0 || (spaced && !complete) {
             return None;
         }
@@ -321,6 +343,7 @@ pub fn parse(units: &[u16]) -> Option<Time> {
     }
     let input = Input(units);
     match u8::try_from(*units.first()?).ok()? {
+        b'0'..=b'9' if units.contains(&u16::from(b'/')) => input.month_first(),
         b'+' | b'-' | b'0'..=b'9' => input.year_first(),
         _ => input.named(),
     }

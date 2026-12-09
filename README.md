@@ -4,6 +4,23 @@ Jillclimb is an in-process ECMAScript interpreter for 64-bit hosts. The
 [`jillclimb_interpreter`](jillclimb/lib.rs) crate uses only `core` and first-party
 dependencies. Language and internationalization support are incomplete.
 
+## Run JavaScript and benchmarks
+
+After setting up the toolchain below, run the [shell](bin/README.md) or the
+[benchmark suites](tests/benchmarks/README.md) from the checkout root.
+
+```sh
+bazel run -c opt //bin -- -e '6 * 7'
+bazel run -c opt //bin -- --bounded --fuel 100000 script.js
+bazel run -c opt //bin -- --repl
+bazel test --config=benchmark //tests/benchmarks:all_suites
+```
+
+The shell starts with unlimited quotas for trusted input. Use `--bounded`
+for the finite host preset and `--help` for individual overrides. The
+pinned benchmarks use unlimited quotas and save per-case results under
+`bazel-testlogs/tests/benchmarks/`.
+
 ## Run the Rust examples
 
 With mise installed, run these commands from the checkout root.
@@ -47,8 +64,9 @@ assert!(matches!(
 ));
 ```
 
-The [test host](tests/conformance/host/lib.rs) shows each storage request. `Local`
-enables guest string compilation and never cancels. Its `run` helper panics
+The [test host](tests/conformance/host/lib.rs) and the shell share a
+[storage implementation](bin/local_storage/lib.rs). `Local` enables guest
+string compilation and never cancels. Its `run` helper panics
 on suspension. For an async host, pin and poll futures with an executor that
 handles wakeups. Handle guest exceptions separately from interpreter faults.
 
@@ -86,11 +104,14 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   notifications. Synchronous waits require
   [host permission and scheduling](tests/suites/shared_wait/suspend.rs).
   Bound blocks and pending external waits prevent snapshots.
-- **Budgets.** Start with `Policy::default()` for untrusted inputs. Set each
-  [resource](jillclimb/runtime/policy/lib.rs) to `Limit::Finite(n)` or
+- **Budgets.** Start with `Policy::bounded()` (the library default) for
+  untrusted inputs. Set each [resource](jillclimb/runtime/policy/lib.rs) to `Limit::Finite(n)` or
   `Limit::Unlimited`. Zero permits no usage. Guest code cannot catch
   exhaustion. Top-level compilation and cache import each get a fresh budget.
   A realm keeps its spent fuel across calls, suspension and restore.
+  Read cumulative charges and live reservations with `Realm::used` while
+  the realm is idle. Source offsets fit in 32 bits. Parsing also charges
+  work for each input byte.
   `Policy::permissive()` disables all optional quotas. Use it only for
   trusted code, which can then run forever or exhaust process resources.
   Verification, cancellation and capability checks still apply.
@@ -112,6 +133,9 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   with `Realm::bind_function` only if every alias may use the service.
   For [historical upgrades](tests/suites/snapshot_history/realms/test.rs),
   authenticate the writer revision and storage widths along with the pair.
+  Current readers accept both flat strings and shared substrings, and
+  both compact and indexed BigInt tables. Older readers may reject the
+  new substring and indexed-table records.
   Replay of initialized heaps from older writers is incomplete.
 
 ## Limits

@@ -729,6 +729,47 @@ impl<H: HeapHost> Heap<H> {
         Ok(id)
     }
 
+    /// Intern a substring in one reserved slot. Immutable units can be
+    /// shared even when slicing a view of another string.
+    pub fn intern_slice(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        source: StringId,
+        range: Range<usize>,
+    ) -> Result<StringId, Fault<H::Error>> {
+        budget.charge(host, Resource::Fuel, 1)?;
+        let strings = self.strings()?;
+        let text = strings
+            .get(source)
+            .and_then(|units| units.get(range.clone()))
+            .ok_or(Fault::InvalidState)?;
+        if text.is_empty() {
+            return self.intern(host, budget, &[]);
+        }
+        let placement = strings
+            .find_by::<H::Error, _>(None, text, |n| budget.charge(host, Resource::Fuel, n))?;
+        let index = match placement {
+            Placement::Existing(id) => return Ok(id),
+            Placement::Vacant(index) => index,
+        };
+        let Entry::String { start, .. } = self.slot(source.index())? else {
+            return Err(Fault::InvalidState);
+        };
+        let entry = Entry::String {
+            start: start
+                .checked_add(encode(range.start)?)
+                .ok_or(Fault::Overflow)?,
+            end: start
+                .checked_add(encode(range.end)?)
+                .ok_or(Fault::Overflow)?,
+            index,
+        };
+        let id = StringId::new(self.push(host, budget, entry)?);
+        self.cursor.last_string = Some(id);
+        Ok(id)
+    }
+
     pub fn intern(
         &mut self,
         host: &H,
@@ -2489,7 +2530,19 @@ impl<H: HeapHost> Heap<H> {
             return Err(Fault::InvalidState);
         };
         if length < old {
-            return self.truncate(host, budget, id, length, writable);
+            // Array.prototype.pop deletes the last own index before setting
+            // length. A one-element shrink across a hole needs no scan of
+            // earlier properties or tombstones.
+            let hole = length.checked_add(1) == Some(old)
+                && match self.find_index(host, budget, length)? {
+                    None => true,
+                    Some(key) => self
+                        .locate(host, budget, id, object, PropertyKey::String(key))?
+                        .is_none(),
+                };
+            if !hole {
+                return self.truncate(host, budget, id, length, writable);
+            }
         }
         self.transition(host, budget, id, |_| {
             Ok(ObjectKind::Array { length, writable })
@@ -3019,6 +3072,9 @@ impl<H: HeapHost> Heap<H> {
                 Entry::RegExpTail(tail) => Record::RegExpTail(tail),
                 Entry::DurationTail(fields) => Record::DurationTail(fields),
                 Entry::JointItem(item) => Record::JointItem(item),
+                Entry::String { start, end, .. } if start < last_end && end <= last_end => {
+                    Record::StringView { start, end }
+                }
                 Entry::String { start, end, .. } => {
                     let append = start < last_end;
                     last_end = end;
@@ -3263,6 +3319,9 @@ impl<H: HeapHost> Heap<H> {
                     let append = matches!(record, Record::StringAppend { .. });
                     self.read_string(input, slot, end, unit_count, append)?
                 }
+                Record::StringView { start, end } => {
+                    self.read_string_view(input, slot, start, end)?
+                }
                 Record::Template {
                     program,
                     target,
@@ -3417,6 +3476,32 @@ impl<H: HeapHost> Heap<H> {
         self.cursor.schema =
             HeapSlot::relocated(self.slots()?, self.cursor.schema, slot, owner, description)?;
         Ok(())
+    }
+
+    fn read_string_view<R>(
+        &mut self,
+        input: &mut Decoder<'_, H, R>,
+        slot: u32,
+        start: u32,
+        end: u32,
+    ) -> Result<Entry, SnapshotError<H::Error, R::Error>>
+    where
+        R: Reader,
+    {
+        let strings = self.strings()?;
+        let text = strings
+            .units
+            .get(offset(start)?..offset(end)?)
+            .filter(|text| text.len() > 1)
+            .ok_or(SnapshotError::Invalid)?;
+        let Placement::Vacant(index) = strings
+            .find_snapshot(None, text, &mut input.traversal())
+            .map_err(Fault::widen)?
+        else {
+            return Err(SnapshotError::Invalid);
+        };
+        self.cursor.last_string = Some(StringId::new(slot));
+        Ok(Entry::String { start, end, index })
     }
 
     fn read_string<R>(
@@ -6950,8 +7035,10 @@ impl Property {
         while let Some(index) = next {
             work()?;
             let p = Self::at::<E>(slots, owner, index)?;
-            if p.key == key && p.descriptor.is_some() {
-                return Ok(Some((index, p)));
+            if p.key == key {
+                // Both define and snapshot import allow a new record for
+                // a key only after its last record has been deleted.
+                return Ok(p.descriptor.map(|_| (index, p)));
             }
             next = p.links.next::<E>(key, p.key, p.previous)?;
         }

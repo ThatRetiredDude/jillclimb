@@ -13,6 +13,7 @@ pub struct Matcher<'a> {
     pattern: Pattern<'a>,
     input: &'a [u16],
     start: usize,
+    anchored: Option<bool>,
     state: State,
     height: usize,
     pending: Option<Entry>,
@@ -35,6 +36,7 @@ impl<'a> Matcher<'a> {
             pattern,
             input,
             start,
+            anchored: None,
             state: State::new(start),
             height: 0,
             pending: None,
@@ -67,6 +69,28 @@ impl<'a> Matcher<'a> {
         }
         if scratch.len() < self.height {
             return Err(Error::Capacity);
+        }
+        // An exact one-unit pattern needs no captures, continuations or
+        // backtracking. Meter each candidate even when no unit matches.
+        if let Some(Node::Literal(point, flags)) = self.pattern.node(self.pattern.root())
+            && !flags.ignore_case()
+            && !flags.full_unicode()
+            && !self.pattern.flags().sticky()
+        {
+            step().map_err(Error::Work)?;
+            let mut at = self.start;
+            while let Some(&unit) = self.input.get(at) {
+                step().map_err(Error::Work)?;
+                let end = at.checked_add(1).ok_or(Error::Overflow)?;
+                if u32::from(unit) == point {
+                    return Ok(Outcome::Matched(Match {
+                        whole: at..end,
+                        groups: &[],
+                    }));
+                }
+                at = end;
+            }
+            return Ok(Outcome::NoMatch);
         }
         let count = usize::try_from(self.pattern.captures()).map_err(|_| Error::Overflow)?;
         loop {
@@ -104,7 +128,10 @@ impl<'a> Matcher<'a> {
                 Action::Resume => self.resume(scratch)?,
                 Action::Backtrack if self.state.choice == 0 => {
                     let flags = self.pattern.flags();
-                    if flags.sticky() || self.start == self.input.len() {
+                    if flags.sticky()
+                        || self.anchored == Some(true)
+                        || self.start == self.input.len()
+                    {
                         return Ok(Outcome::NoMatch);
                     }
                     let (_, next) = Direction::Forward
@@ -305,6 +332,12 @@ impl<'a> Matcher<'a> {
         let at = self.state.at;
         let direction = self.state.direction;
         let node = self.pattern.node(id).ok_or(Error::InvalidState)?;
+        // A mandatory leading ^ without multiline cannot succeed on retry.
+        // Sequence and capture preserve this requirement; a choice, repeat
+        // or lookaround can make the assertion optional or change its position.
+        if self.anchored.is_none() && !matches!(node, Node::Sequence(..) | Node::Capture(..)) {
+            self.anchored = Some(matches!(node, Node::Start(flags) if !flags.multiline()));
+        }
         Ok(match node {
             Node::Empty => Action::Resume,
             Node::Sequence(left, right) => {

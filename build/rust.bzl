@@ -86,8 +86,8 @@ LC_ALL=C awk '
 
 def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
     tree = native.package_name().split("/")[0]
-    if tree not in ["jillclimb", "build", "tests"] or (tree == "jillclimb") != (profile == "interpreter"):
-        fail("put interpreter libraries under jillclimb and host crates under tests or build")
+    if tree not in ["jillclimb", "bin", "build", "tests"] or (tree == "jillclimb") != (profile == "interpreter"):
+        fail("put interpreter libraries under jillclimb and host crates under bin, build or tests")
     if "/" in src or not src.endswith(".rs"):
         fail("crate root must be a local Rust source file")
     if tree == "tests":

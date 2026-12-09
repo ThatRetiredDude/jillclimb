@@ -32,6 +32,7 @@ pub struct Environments<H: EnvironmentHost> {
     len: usize,
     parameters: u32,
     private_call: Option<PrivateCall>,
+    retained: usize,
 }
 
 impl<H: EnvironmentHost> Environments<H> {
@@ -47,6 +48,7 @@ impl<H: EnvironmentHost> Environments<H> {
             len: 0,
             parameters: 0,
             private_call: None,
+            retained: 0,
         }
     }
 
@@ -179,6 +181,58 @@ impl<H: EnvironmentHost> Environments<H> {
     /// a scope or retain a continuation. A snapshot never supplies this proof.
     pub const fn expose_call(&mut self) {
         self.private_call = None;
+    }
+
+    /// Protect the published prefix before any scope can escape its
+    /// activation. Restored records never carry a proof of privacy.
+    pub const fn retain_scopes(&mut self) {
+        self.expose_call();
+        self.retained = self.len;
+    }
+
+    /// After popping a synchronous frame, reuse its unexposed suffix.
+    /// Nested calls can introduce declarations on older scopes, so verify
+    /// ownership and reject shared cells before moving the cursor.
+    pub fn leave_call(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        base: EnvironmentId,
+    ) -> Result<(), Fault<H::Error>> {
+        let first = self.position(base.index())?;
+        if first < self.retained {
+            return Ok(());
+        }
+        let suffix = self
+            .slots
+            .read()?
+            .get(first..self.len)
+            .ok_or(Fault::Capacity)?;
+        for slot in suffix {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let private = match &slot.0 {
+                Record::Scope(scope) => {
+                    scope.outer.is_some()
+                        && matches!(
+                            scope.kind,
+                            ScopeKind::Lexical | ScopeKind::Function(_) | ScopeKind::Catch
+                        )
+                }
+                Record::Binding(binding) => {
+                    binding.owner.index() >= base.index()
+                        && binding.shared.is_none()
+                        && matches!(binding.kind, BindingKind::Mutable | BindingKind::Immutable)
+                }
+                Record::Vacant | Record::Private { .. } => false,
+            };
+            if !private {
+                return Ok(());
+            }
+        }
+        budget.check(host)?;
+        self.expose_call();
+        self.len = first;
+        Ok(())
     }
 
     /// The VM has installed a new, strict synchronous guest activation.
@@ -617,6 +671,45 @@ impl<H: EnvironmentHost> Environments<H> {
                 return Ok(Some(index));
             }
             next = binding.previous;
+            let Some(first) = binding.ordered_from else {
+                continue;
+            };
+            if Some(first) == next {
+                continue;
+            }
+            work()?;
+            let initial = self.binding(first)?;
+            next = initial.previous;
+            if name.index() <= initial.name.index() {
+                if initial.name == name && (include_deleted || !initial.deleted()) {
+                    return Ok(Some(first));
+                }
+                continue;
+            }
+            if name.index() >= binding.name.index() {
+                continue;
+            }
+            let mut low = first.index();
+            let mut high = index.index();
+            loop {
+                let mid = low.midpoint(high);
+                if mid == low {
+                    break;
+                }
+                work()?;
+                let candidate = BindingId(NonZeroU32::new(mid).ok_or(Fault::InvalidState)?);
+                let binding = self.binding(candidate)?;
+                match binding.name.index().cmp(&name.index()) {
+                    core::cmp::Ordering::Less => low = mid,
+                    core::cmp::Ordering::Greater => high = mid,
+                    core::cmp::Ordering::Equal => {
+                        if include_deleted || !binding.deleted() {
+                            return Ok(Some(candidate));
+                        }
+                        break;
+                    }
+                }
+            }
         }
         Ok(None)
     }
@@ -1337,6 +1430,7 @@ impl<H: EnvironmentHost> Environments<H> {
         }
         guard.check(host)?;
         guard.keep();
+        env.retain_scopes();
         Ok(env)
     }
 
@@ -1716,10 +1810,24 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         value: Option<Value>,
     ) -> Result<BindingId, Fault<H::Error>> {
         let mut chain = self.chain(kind);
+        // New names are interned in encounter order. Consecutive records
+        // with increasing name IDs form a searchable range. Derive this
+        // hint on append (including restore) without editing older records,
+        // so discarded declarations cannot affect lookup or rollback.
+        let mut ordered_from = None;
+        if let Some(last) = chain.head
+            && usize::try_from(last.index()).ok() == Some(self.env.len)
+        {
+            let latest = self.env.binding(last)?;
+            if latest.name.index() < name.index() {
+                ordered_from = Some(latest.ordered_from.unwrap_or(last));
+            }
+        }
         let (index, len) = self.env.stage(Record::Binding(Binding {
             owner: chain.scope,
             shared: None,
             previous: chain.head,
+            ordered_from,
             name,
             kind,
             value,
@@ -2156,6 +2264,7 @@ struct Binding {
     owner: EnvironmentId,
     shared: Option<Shared>,
     previous: Option<BindingId>,
+    ordered_from: Option<BindingId>,
     name: StringId,
     kind: BindingKind,
     value: Option<Value>,

@@ -5324,6 +5324,30 @@ fn cancel_private_elements() {
     }
 }
 
+/// Radix links preserve decimal keys across collisions without a linear
+/// walk through a thousand-entry bucket for every array lookup.
+#[test]
+fn large_decimal_key_index() {
+    const COUNT: usize = 1 << 17;
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, COUNT, 6 * COUNT)).unwrap();
+    for i in 0..u32::try_from(COUNT).unwrap() {
+        heap.intern_index(&host, &mut budget, i).unwrap();
+    }
+    let before = budget.used(Resource::Fuel);
+    for i in (0..u32::try_from(COUNT).unwrap()).rev() {
+        let id = heap.find_index(&host, &mut budget, i).unwrap().unwrap();
+        assert!(
+            i.to_string()
+                .encode_utf16()
+                .eq(heap.string(id).unwrap().iter().copied())
+        );
+    }
+    assert!(budget.used(Resource::Fuel) - before < 48 * COUNT);
+}
+
 /// Restore derives string search links from logical records and rejects
 /// nonadjacent duplicates. All subsequent lookups charge the same work.
 #[test]
@@ -5380,6 +5404,76 @@ fn restore_string_prefixes() {
     let duplicated = [1, 2, 3, 1, 2, 3];
     check_image(&[string(2), append(3), string(6)], &duplicated, false);
     check_image(&[string(3), string(5), append(6)], &duplicated, false);
+}
+
+/// A restored view names a unique multi-unit string within published storage.
+/// Only views ending at the physical watermark can take an appended suffix.
+#[test]
+fn restore_string_views() {
+    let string = |end| Record::String { end };
+    let view = |start, end| Record::StringView { start, end };
+    let append = |end| Record::StringAppend { end };
+    let units = [65, 0xd800, 0xdc00, 66, 67, 68];
+    check_image(&[string(4), view(1, 3), string(6)], &units, true);
+    check_image(&[string(4), view(2, 4), append(6)], &units, true);
+    check_image(&[string(4), view(1, 3), append(6)], &units, false);
+    check_image(&[view(0, 2), string(6)], &units, false);
+    check_image(&[string(4), view(3, 5), string(6)], &units, false);
+    for (start, end) in [(4, 3), (2, 2), (1, 2), (0, 6), (1, u32::MAX)] {
+        check_image(&[string(6), view(start, end)], &units, false);
+    }
+    check_image(&[string(4), view(0, 2), view(2, 4)], &[1, 2, 1, 2], false);
+}
+
+/// Nested slices share storage, preserve UTF-16 boundaries and intern by
+/// content. An interrupted slice cannot publish an index entry.
+#[test]
+fn intern_string_views() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let units = [65, 0xd800, 0xdc00, 66];
+        finish(heap.reserve(&host, &mut budget, 4, units.len())).unwrap();
+        let source = heap.intern(&host, &mut budget, &units).unwrap();
+        assert_eq!(
+            heap.intern_slice(&host, &mut budget, source, 3..5),
+            Err(Fault::InvalidState)
+        );
+        let mut attempt = Budget::new(&policy);
+        host.cancel_on_write.store(true, Relaxed);
+        assert_eq!(
+            heap.intern_slice(&host, &mut attempt, source, 1..4),
+            Err(Fault::Cancelled)
+        );
+        host.cancelled.store(false, Relaxed);
+        assert_eq!(heap.slot_count(), Ok(1));
+        assert_eq!(heap.find(&host, &mut budget, &units[1..]), Ok(None));
+        let view = heap.intern_slice(&host, &mut budget, source, 1..4).unwrap();
+        let nested = heap.intern_slice(&host, &mut budget, view, 1..3).unwrap();
+        let single = heap.intern_slice(&host, &mut budget, view, 0..1).unwrap();
+        let empty = heap.intern_slice(&host, &mut budget, single, 1..1).unwrap();
+        assert_eq!(heap.slot_count(), Ok(4));
+        let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let mut restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        input.finish().unwrap();
+        for (range, id) in [
+            (0..4, source),
+            (1..4, view),
+            (2..4, nested),
+            (1..2, single),
+            (0..0, empty),
+        ] {
+            assert_eq!(restored.string(id).unwrap(), &units[range.clone()]);
+            assert_eq!(
+                restored.intern_slice(&host, &mut resumed, source, range),
+                Ok(id)
+            );
+        }
+        assert_eq!(restored.slot_count(), Ok(4));
+    }
 }
 
 /// Cancelling after the suffix is written leaves the earlier value

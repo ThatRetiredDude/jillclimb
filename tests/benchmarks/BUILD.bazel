@@ -1,0 +1,30 @@
+load("//build:rust.bzl", "host_library", "host_test")
+
+host_library(
+    name = "benchmarks",
+    src = "lib.rs",
+    visibility = ["//tests/benchmarks:__subpackages__"],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/embedder/services",
+        "//tests/conformance/host",
+    ],
+)
+
+test_suite(
+    name = "all_suites",
+    tags = ["manual"],
+    tests = [
+        "//tests/benchmarks/boa",
+        "//tests/benchmarks/jetstream3",
+        "//tests/benchmarks/sunspider",
+    ],
+)
+
+host_test(
+    name = "runner_test",
+    src = "test.rs",
+    data = ["@benchmark_boa//:manifest.tsv"],
+    env = {"MANIFEST": "$(rootpath @benchmark_boa//:manifest.tsv)"},
+    deps = [":benchmarks"],
+)

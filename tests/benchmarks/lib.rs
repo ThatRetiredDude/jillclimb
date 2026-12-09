@@ -1,0 +1,289 @@
+//! Fixed-work measurements on the deterministic test host.
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, TryReserveError};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use jillclimb_host::run;
+use jillclimb_interpreter::{
+    CompileError, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value,
+    compile,
+};
+use jillclimb_services::Services;
+
+pub struct Suite {
+    name: String,
+    count: usize,
+    fixtures: BTreeMap<String, PathBuf>,
+    cases: BTreeSet<String>,
+    selected: Option<BTreeSet<String>>,
+    output: File,
+    limits: File,
+    policy: Policy,
+    validated: usize,
+    required: usize,
+    shard: usize,
+    shards: usize,
+}
+
+impl Suite {
+    /// Create the per-case reports and read the primary fixture inventory.
+    ///
+    /// # Panics
+    /// The Bazel environment, primary manifest or output directory is invalid.
+    pub fn new(name: &str, count: usize) -> Self {
+        let output_dir = PathBuf::from(std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());
+        let mut output = File::create(output_dir.join("metrics.tsv")).unwrap();
+        writeln!(
+            output,
+            "suite\tcase\tstatus\tsource_bytes\tcompile_ns\texecute_ns\tfuel\tlive_bytes\tdetail"
+        )
+        .unwrap();
+        let mut limits = File::create(output_dir.join("limits.tsv")).unwrap();
+        write!(limits, "case").unwrap();
+        for resource in Resource::ALL {
+            write!(limits, "\t{}", resource.name()).unwrap();
+        }
+        writeln!(limits).unwrap();
+        let (shard, shards) = match std::env::var_os("TEST_SHARD_STATUS_FILE") {
+            Some(path) => {
+                let index = std::env::var("TEST_SHARD_INDEX").unwrap().parse().unwrap();
+                let total = std::env::var("TEST_TOTAL_SHARDS").unwrap().parse().unwrap();
+                assert!(index < total && total <= count);
+                File::create(path).unwrap();
+                (index, total)
+            }
+            None => (0, 1),
+        };
+        let mut suite = Self {
+            name: name.to_owned(),
+            count,
+            fixtures: BTreeMap::new(),
+            cases: BTreeSet::new(),
+            selected: std::env::var_os("BENCH_CASE").map(|value| {
+                value
+                    .to_str()
+                    .unwrap()
+                    .split(',')
+                    .map(str::to_owned)
+                    .collect()
+            }),
+            output,
+            limits,
+            policy: Policy::permissive(),
+            validated: 0,
+            required: 0,
+            shard,
+            shards,
+        };
+        suite.add_manifest(std::env::var_os("MANIFEST").unwrap());
+        suite
+    }
+
+    /// Register a pinned fixture set.
+    ///
+    /// # Panics
+    /// The manifest is unreadable, malformed or repeats an existing path.
+    pub fn add_manifest(&mut self, manifest: impl AsRef<Path>) {
+        let manifest = manifest.as_ref();
+        let root = manifest.parent().unwrap();
+        for row in std::fs::read_to_string(manifest).unwrap().lines() {
+            let (path, _) = row.split_once('\t').unwrap();
+            assert!(
+                self.fixtures
+                    .insert(path.to_owned(), root.join(path))
+                    .is_none(),
+                "duplicate {path}"
+            );
+        }
+    }
+
+    /// Read an inert UTF-8 fixture selected from a pinned manifest.
+    ///
+    /// # Panics
+    /// The file is absent, unreadable or not in the inventory.
+    pub fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(&self.fixtures[path]).expect("could not read fixture")
+    }
+
+    /// Read a binary asset from a pinned manifest.
+    ///
+    /// # Panics
+    /// The file is absent, unreadable or not in the inventory.
+    pub fn read_bytes(&self, path: &str) -> Vec<u8> {
+        std::fs::read(&self.fixtures[path]).expect("could not read fixture")
+    }
+
+    pub fn is_selected(&self, case: &str) -> bool {
+        self.cases.len() % self.shards == self.shard
+            && self
+                .selected
+                .as_ref()
+                .is_none_or(|names| names.contains(case))
+    }
+
+    /// Record measurements or a failure for one fixed workload.
+    ///
+    /// # Panics
+    /// Case names repeat or host storage or file I/O fails.
+    pub fn run(&mut self, name: &str, files: &[&str], prefix: &str, suffix: &str) {
+        self.run_with_note(name, files, prefix, suffix, "");
+    }
+
+    /// Record a measurement and identify an adaptation in the results.
+    ///
+    /// # Panics
+    /// Case names repeat or host storage or file I/O fails.
+    pub fn run_with_note(
+        &mut self,
+        name: &str,
+        files: &[&str],
+        prefix: &str,
+        suffix: &str,
+        note: &str,
+    ) {
+        if !self.select(name) {
+            return;
+        }
+        let mut source = String::from(prefix);
+        for path in files {
+            source.push('\n');
+            source.push_str(&self.read(path));
+        }
+        source.push('\n');
+        source.push_str(suffix);
+
+        self.record_limits(name);
+        let suite = &self.name;
+        let size = source.len();
+        let mut compile_ns = None;
+        let result = measure(&source, &self.policy, &mut compile_ns);
+        let row = match result {
+            Ok(sample) => {
+                self.validated += 1;
+                let elapsed = compile_ns.unwrap();
+                format!(
+                    "{suite}\t{name}\tPASS\t{size}\t{elapsed}\t{}\t{}\t{}\t{note}",
+                    sample.execute_ns, sample.fuel, sample.live_bytes
+                )
+            }
+            Err(reason) => {
+                let elapsed = compile_ns.map(|n| n.to_string()).unwrap_or_default();
+                format!("{suite}\t{name}\tFAIL\t{size}\t{elapsed}\t\t\t\t{reason}")
+            }
+        };
+        writeln!(self.output, "{row}").unwrap();
+        println!("{row}");
+    }
+
+    /// Check coverage against the declared inventory and verdicts.
+    ///
+    /// # Panics
+    /// The inventory or selection is invalid, or the required results are missing.
+    pub fn finish(self) {
+        assert_eq!(self.cases.len(), self.count, "incomplete inventory");
+        if let Some(selected) = self.selected {
+            for name in &selected {
+                assert!(self.cases.contains(name), "unknown case {name}");
+            }
+        } else {
+            assert!(self.required > 0, "empty benchmark shard");
+        }
+        println!(
+            "{}: {} of {} validated",
+            self.name, self.validated, self.required
+        );
+        assert_eq!(
+            self.validated, self.required,
+            "missing results in metrics.tsv"
+        );
+    }
+
+    fn select(&mut self, name: &str) -> bool {
+        let in_shard = self.cases.len() % self.shards == self.shard;
+        let selected = self.is_selected(name);
+        assert!(self.cases.insert(name.to_owned()), "duplicate {name}");
+        if !in_shard {
+            return false;
+        }
+        if !selected {
+            writeln!(self.output, "{}\t{name}\tFILTERED\t\t\t\t\t\t", self.name).unwrap();
+            return false;
+        }
+        self.required += 1;
+        true
+    }
+
+    fn record_limits(&mut self, name: &str) {
+        write!(self.limits, "{name}").unwrap();
+        for &resource in Resource::ALL {
+            match self.policy.limit(resource) {
+                Limit::Finite(n) => write!(self.limits, "\t{n}"),
+                Limit::Unlimited => write!(self.limits, "\tunlimited"),
+            }
+            .unwrap();
+        }
+        writeln!(self.limits).unwrap();
+    }
+}
+
+struct Sample {
+    execute_ns: u128,
+    fuel: usize,
+    live_bytes: usize,
+}
+
+fn measure(source: &str, policy: &Policy, compile_ns: &mut Option<u128>) -> Result<Sample, String> {
+    // Date comparisons in validator.js require a contemporary reference time.
+    const JAN_1_2020_UTC: i64 = 1_577_836_800_000;
+    let host = Services::with_clock(JAN_1_2020_UTC);
+    let start = Instant::now();
+    let program = run(compile(&host, source, CompileOptions::default(), policy)).map_err(|e| {
+        assert!(!matches!(e, CompileError::Fault(Fault::Host(_))), "{e}");
+        format!("compile: {e}")
+    })?;
+    *compile_ns = Some(start.elapsed().as_nanos());
+
+    let start = Instant::now();
+    let realm = Realm::new(&host, policy);
+    let value = host.execute(&realm, &program).map_err(execution_error)?;
+    host.drain(&realm).map_err(execution_error)?;
+    let execute_ns = start.elapsed().as_nanos();
+
+    // Observing promises and scanning for detached rejections spend fuel.
+    // Exclude those host checks from both time and resource measurements.
+    let fuel = realm.used(Resource::Fuel).unwrap();
+    let live_bytes = realm.used(Resource::MemoryBytes).unwrap();
+    let completed = match value {
+        Value::Object(id) => realm.promise_result(id).map_err(execution_error)?,
+        other => Some(other),
+    };
+    match completed {
+        None => return Err("pending promise".into()),
+        Some(Value::Boolean(true)) => {}
+        Some(Value::Boolean(false)) => return Err("failed result check".into()),
+        Some(_) => return Err("missing completion signal".into()),
+    }
+    if realm.has_unhandled_rejection().map_err(execution_error)? {
+        return Err("unhandled rejection".into());
+    }
+    Ok(Sample {
+        execute_ns,
+        fuel,
+        live_bytes,
+    })
+}
+
+fn execution_error(error: ExecutionError<TryReserveError>) -> String {
+    assert!(
+        !matches!(
+            error,
+            ExecutionError::Busy | ExecutionError::Fault(Fault::Host(_))
+        ),
+        "{error}"
+    );
+    format!("execute: {error}")
+}

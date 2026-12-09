@@ -2134,6 +2134,72 @@ fn eval_variable_destinations() {
     }
 }
 
+/// Ordered declaration runs support logarithmic lookup across gaps,
+/// scope changes and out-of-order additions, without reviving deleted names.
+#[test]
+fn ordered_names() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 69)).unwrap();
+    let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    let child = env.nest_checked(&host, &mut budget, scope).unwrap();
+    let mut group = env
+        .eval_declarations(&host, &mut budget, child, scope)
+        .unwrap();
+    let mut ids = Vec::new();
+    for index in 0..64 {
+        let name = StringId::new(2 * index);
+        ids.push(
+            group
+                .create(
+                    &host,
+                    &mut budget,
+                    name,
+                    BindingKind::EvalVar,
+                    Some(Value::Null),
+                )
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    group.commit(&host, &mut budget).unwrap();
+    for (index, id) in ids.iter().enumerate() {
+        let name = StringId::new(2 * u32::try_from(index).unwrap());
+        let fuel = budget.used(Resource::Fuel);
+        assert_eq!(env.own(&host, &mut budget, scope, name), Ok(Some(*id)));
+        assert!(budget.used(Resource::Fuel) - fuel <= 9);
+        let gap = StringId::new(name.index() + 1);
+        assert_eq!(env.own(&host, &mut budget, scope, gap), Ok(None));
+    }
+    let middle = StringId::new(64);
+    assert!(env.delete(&host, &mut budget, ids[32]).unwrap());
+    assert_eq!(env.own(&host, &mut budget, scope, middle), Ok(None));
+    assert!(
+        env.known_binding(&host, &mut budget, scope, middle)
+            .unwrap()
+    );
+    env.create(&host, &mut budget, child, X, BindingKind::Mutable)
+        .unwrap();
+    env.create(
+        &host,
+        &mut budget,
+        scope,
+        StringId::new(128),
+        BindingKind::Mutable,
+    )
+    .unwrap();
+    let replacement = env
+        .create(&host, &mut budget, scope, middle, BindingKind::Mutable)
+        .unwrap();
+    assert_ne!(replacement, ids[32]);
+    assert_eq!(
+        env.own(&host, &mut budget, scope, middle),
+        Ok(Some(replacement))
+    );
+    assert_eq!(env.own(&host, &mut budget, scope, X), Ok(Some(ids[0])));
+}
+
 /// Deleting and recreating a captured eval variable preserves all later
 /// IDs in a snapshot. Deleted cells cannot be aliased or revived.
 #[test]

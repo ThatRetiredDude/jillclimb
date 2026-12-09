@@ -104,6 +104,44 @@ fn blocked_shrink() {
     );
 }
 
+/// Popping a reused index needs no walk over the history of earlier
+/// deletions. A live, non-configurable index still blocks the same shrink.
+#[test]
+fn shrink_over_deleted_index() {
+    let mut data = Data::new(&Policy::default());
+    let heap = &mut data.heap;
+    let budget = &mut data.budget;
+    let id = data.id;
+    let index = data.keys[5];
+    let last = u32::MAX - 1;
+    ready(heap.reserve(&Local, budget, 33, 0)).unwrap();
+    assert_eq!(heap.delete(&Local, budget, id, index), Ok(true));
+    let mut cost = None;
+    for _ in 0..32 {
+        // Put the newest matching record at the head each time.
+        let value = Descriptor::data(Value::Null);
+        assert_eq!(
+            heap.define(&Local, budget, id, index, value.into()),
+            Ok(true)
+        );
+        assert_eq!(heap.delete(&Local, budget, id, index), Ok(true));
+        let start = budget.used(Resource::Fuel);
+        assert_eq!(heap.set_array_length(&Local, budget, id, last), Ok(true));
+        let spent = budget.used(Resource::Fuel) - start;
+        assert_eq!(spent, *cost.get_or_insert(spent));
+    }
+    let blocker = Descriptor {
+        configurable: false,
+        ..Descriptor::data(Value::Null)
+    };
+    assert_eq!(
+        heap.define(&Local, budget, id, index, blocker.into()),
+        Ok(true)
+    );
+    assert_eq!(heap.set_array_length(&Local, budget, id, last), Ok(false));
+    assert_eq!(data.live(), [true; 7]);
+}
+
 /// Exhaustion before publication must preserve even deletable indices,
 /// including on the path where a guest length change would be rejected.
 #[test]

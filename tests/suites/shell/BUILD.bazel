@@ -1,0 +1,9 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "shell_test",
+    src = "test.rs",
+    data = ["//bin:jillclimb"],
+    env = {"JILLCLIMB": "$(rootpath //bin:jillclimb)"},
+    deps = ["//jillclimb"],
+)

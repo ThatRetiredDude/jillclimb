@@ -39,6 +39,13 @@ test --test_env=USER=sandbox
 test --test_output=errors
 test:strict --test_env=JILLCLIMB_STRICT=1
 
+# Preserve fresh samples and avoid competing local benchmark processes.
+test:benchmark --compilation_mode=opt
+test:benchmark --nocache_test_results
+test:benchmark --local_test_jobs=1
+# WSL compiles its standard library and runs all 285 tests in one realm.
+test:benchmark --test_timeout=-1,-1,-1,14400
+
 # Source instrumentation is independent of the uninstrumented grading profiles.
 build:source_coverage --features=jillclimb_source_coverage
 test:source_coverage --run_under=//build/coverage:launch

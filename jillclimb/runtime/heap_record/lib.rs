@@ -34,6 +34,7 @@ pub use jillclimb_private_element::Member as PrivateMember;
 const INTL_SYMBOL: u8 = 92;
 const STRING: u8 = 1;
 const STRING_APPEND: u8 = 106;
+const STRING_VIEW: u8 = 107;
 const COLLATOR_LOCALE: u8 = 0x80;
 
 // English retains the original kind and style tokens. Only other locales
@@ -69,6 +70,11 @@ pub enum Record {
     },
     /// Share the start of the preceding physical string.
     StringAppend {
+        end: u32,
+    },
+    /// Reuse published units without advancing the physical cursor.
+    StringView {
+        start: u32,
         end: u32,
     },
     Symbol(Option<StringId>),
@@ -212,6 +218,7 @@ impl Record {
             Self::JointItem(item) => item.write(out),
             Self::String { end } => write_words(out, STRING, [end]),
             Self::StringAppend { end } => write_words(out, STRING_APPEND, [end]),
+            Self::StringView { start, end } => write_words(out, STRING_VIEW, [start, end]),
             Self::IntlSymbol { owner, description } => {
                 jillclimb_realm_roots::IntlRoot::at(SnapshotOrigin::live(out.schema()))
                     .appended_symbol()?;
@@ -310,6 +317,12 @@ impl Record {
             28 => read_as(input, JointItem::read, Self::JointItem),
             STRING => read_as(input, Decoder::u32, |end| Self::String { end }),
             STRING_APPEND => read_as(input, Decoder::u32, |end| Self::StringAppend { end }),
+            STRING_VIEW if input.origin().writer().is_none() => {
+                read_pair(input, Decoder::u32, |start, end| Self::StringView {
+                    start,
+                    end,
+                })
+            }
             2 => read_as(input, read_index, |name| {
                 Self::Symbol(name.map(StringId::new))
             }),

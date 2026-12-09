@@ -14,15 +14,29 @@ use jillclimb_shared_binding::BindingError;
 // Keep the inventory, finite defaults and exhaustive field access in sync.
 // New resources automatically participate in both presets and boundary tests.
 macro_rules! resources {
-    ($( $(#[$doc:meta])* $name:ident, $field:ident, $default:literal; )+) => {
+    ($( $(#[doc = $doc:literal])+ $name:ident, $field:ident, $bounded:expr; )+) => {
         /// Independently configurable quotas, identified by their units and scope.
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         pub enum Resource {
-            $( $(#[$doc])* $name, )+
+            $( $(#[doc = $doc])+ $name, )+
         }
 
         impl Resource {
             pub const ALL: &[Self] = &[$(Self::$name,)+];
+
+            /// Name for host configuration and reports.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$name => stringify!($field),)+
+                }
+            }
+
+            /// Units and lifetime of the quota, for host interfaces.
+            pub const fn description(self) -> &'static str {
+                match self {
+                    $(Self::$name => concat!($($doc),+).trim_ascii_start(),)+
+                }
+            }
         }
 
         #[derive(Clone, Debug, Eq, PartialEq)]
@@ -48,9 +62,10 @@ macro_rules! resources {
             }
         }
 
-        impl Default for Policy {
-            fn default() -> Self {
-                Self { limits: Entries { $($field: Limit::Finite($default),)+ } }
+        impl Policy {
+            /// Finite host policy for untrusted inputs. Each quota is independent.
+            pub fn bounded() -> Self {
+                Self { limits: Entries { $($field: Limit::Finite($bounded),)+ } }
             }
         }
     };
@@ -97,7 +112,7 @@ pub trait Host: Sync {
     }
 }
 
-/// Authority supplied by the embedder. The default bounds all resources.
+/// Resource limits supplied by the embedder. The default is [`Self::bounded`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Policy {
     limits: Entries<Limit>,
@@ -120,6 +135,12 @@ impl Policy {
     }
 }
 
+impl Default for Policy {
+    fn default() -> Self {
+        Self::bounded()
+    }
+}
+
 /// Ordered from most restrictive to least restrictive.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Limit {
@@ -132,7 +153,8 @@ pub enum Limit {
 resources! {
     /// UTF-8 source bytes per compilation or cache import. Guest-initiated
     /// compilations share a cumulative allowance over the realm lifetime.
-    SourceBytes, source_bytes, 1_048_576;
+    // Source offsets are u32. Parsing and retaining source also consume work and storage.
+    SourceBytes, source_bytes, usize::try_from(u32::MAX).unwrap_or(usize::MAX);
     /// Scanner and parser work units per compilation or over all guest-initiated
     /// compilations in a realm.
     ParseWork, parse_work, 8_388_608;

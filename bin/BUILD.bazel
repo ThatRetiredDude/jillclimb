@@ -1,0 +1,20 @@
+load("//build:rust.bzl", "host_binary")
+
+alias(
+    name = "bin",
+    actual = ":jillclimb",
+    visibility = ["//visibility:public"],
+)
+
+host_binary(
+    name = "jillclimb",
+    src = "main.rs",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//bin/local_storage",
+        "//jillclimb",
+        "@shell_deps//:anyhow",
+        "@shell_deps//:clap",
+        "@shell_deps//:tokio",
+    ],
+)

@@ -1,0 +1,3 @@
+include("//tests/benchmarks/boa:pins.MODULE.bazel")
+include("//tests/benchmarks/jetstream3:pins.MODULE.bazel")
+include("//tests/benchmarks/sunspider:pins.MODULE.bazel")

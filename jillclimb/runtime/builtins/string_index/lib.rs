@@ -9,10 +9,13 @@ use jillclimb_policy::Fault;
 use jillclimb_value::StringId;
 
 const DEPTH: usize = 10;
+const RADIX: usize = 7;
+const STRIDE: usize = 3;
 
-/// For each bucket bit, retain the newest older string whose bucket first
-/// differs at that bit, starting with the low bit. The final link is the
-/// previous string in the same bucket. A link encodes a slot index plus one.
+/// The first seven links distinguish opposite branches of the radix tree.
+/// Within a branch, the other links lead to the nearest predecessors that
+/// share 7, 10, 13 and 16 bits. This keeps large arrays of decimal keys
+/// from forming long collision chains without increasing the heap slot size.
 #[derive(Clone, Copy)]
 pub struct Index {
     hash: u32,
@@ -67,26 +70,29 @@ impl Index {
             let diff = hash ^ older.hash;
             let folded = diff ^ (diff >> (2 * DEPTH));
             let bits = folded ^ (folded >> DEPTH);
-            let bit = usize::try_from(bits.trailing_zeros())
-                .map_err(|_| Fault::Overflow)?
-                .min(DEPTH);
-            let inherited = older.links.get(shared..bit).ok_or(Fault::InvalidState)?;
-            for (dst, src) in root
-                .links
-                .get_mut(shared..bit)
-                .ok_or(Fault::InvalidState)?
-                .iter_mut()
-                .zip(inherited)
-            {
+            let common = usize::try_from(bits.trailing_zeros()).map_err(|_| Fault::Overflow)?;
+            let radix = common.min(RADIX);
+            let branch = shared.min(RADIX)..radix;
+            let inherited = older.links.get(branch.clone()).ok_or(Fault::InvalidState)?;
+            let target = root.links.get_mut(branch).ok_or(Fault::InvalidState)?;
+            for (dst, src) in target.iter_mut().zip(inherited) {
                 *dst = *src;
             }
-            let link = root.links.get_mut(bit).ok_or(Fault::InvalidState)?;
-            // On a bucket collision retain only the newest predecessor.
-            if link.is_none() {
-                *link = NonZeroU32::new(id.index().checked_add(1).ok_or(Fault::Overflow)?);
-            }
-            shared = bit.checked_add(1).ok_or(Fault::Overflow)?.min(DEPTH);
-            next = match *older.links.get(bit).ok_or(Fault::InvalidState)? {
+            // Every older match also shares these complete groups of bits.
+            // A partial group cannot exclude any of its other branches.
+            let groups = common
+                .saturating_sub(RADIX)
+                .checked_div(STRIDE)
+                .ok_or(Fault::InvalidState)?;
+            let level = radix.saturating_add(groups).min(DEPTH);
+            let end = level.checked_add(1).ok_or(Fault::Overflow)?;
+            let encoded = NonZeroU32::new(id.index().checked_add(1).ok_or(Fault::Overflow)?);
+            root.links
+                .get_mut(shared.max(radix)..end)
+                .ok_or(Fault::InvalidState)?
+                .fill(encoded);
+            shared = end;
+            next = match *older.links.get(level).ok_or(Fault::InvalidState)? {
                 Some(encoded) => {
                     let index = encoded.get().checked_sub(1).ok_or(Fault::InvalidState)?;
                     if index >= id.index() {

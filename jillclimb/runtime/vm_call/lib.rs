@@ -1076,6 +1076,8 @@ where
         pin!(entry.enter(host, stack, Activation::Guest(context), registers, args)).await?;
         if jillclimb_tail_call::eligible(&meta) && new_target.is_none() {
             self.private_call(stack, previous)?;
+        } else if meta.kind.is_async() || meta.kind.is_generator() {
+            self.environments.retain_scopes();
         } else {
             self.environments.expose_call();
         }
