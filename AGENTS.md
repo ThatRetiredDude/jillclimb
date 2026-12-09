@@ -97,6 +97,8 @@ Allowances for demo and test code:
 
 ### Host capabilities
 
+* The host must be able to control all resource bounds without arbitrary limits
+  in the runtime.
 * All side effects or nondeterminism the interpreter can perform are provided as
   capabilities injected by the embedding host.
 * Use the "smallest" generic trait possible for a given capability to minimize
