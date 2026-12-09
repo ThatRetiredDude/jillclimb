@@ -126,5 +126,8 @@ lint cannot bound an entire call chain.
 
 Module loading, async state and locale coverage have gaps. A successful
 default conformance run allows [known failures](tests/conformance/known_failures.bzl)
-and establishes neither full conformance nor security. See
+and establishes neither full conformance nor security. Conformance workers
+use unlimited execution fuel and keep the other quotas. Use
+`bazel test -c opt //tests/conformance:all_suites` for long-running cases.
+Bazel still enforces a timeout on each shard. See
 [AGENTS.md](AGENTS.md) for interpreter and testing requirements.

@@ -125,7 +125,6 @@ impl Range {
                 }
                 (Mode::Dense | Mode::DenseReverse, None) => return Err(Fault::InvalidState),
             };
-            holes = Holes::default();
             if let Some(step) = pin!(jillclimb_array_write::begin(
                 host,
                 budget,
@@ -141,6 +140,20 @@ impl Range {
                     index,
                     request: Request::Write(r),
                 })));
+            }
+            if value.is_none()
+                && self.mode == Mode::MoveBackward
+                && self.source == self.target
+                && from < to
+            {
+                // After a synchronous delete, both remaining ranges lie
+                // below `to`. Skip only where *both* the read and deletion
+                // fall in a gap on the receiver and its prototype chain.
+                let live = holes.skip(host, budget, heap, self.source, self.from..to, true)?;
+                let skip = from.saturating_sub(live.end);
+                index = index.checked_add(skip).ok_or(Fault::Overflow)?;
+            } else {
+                holes = Holes::default();
             }
         }
         Ok(None)

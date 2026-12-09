@@ -7,7 +7,8 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint_ops::{
-    Operand, binary, compare, constant, from_number, from_string, to_number, truncate, unary,
+    Operand, binary, compare, constant, from_number, from_string, to_number, truncate,
+    truncate_string, unary,
 };
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bytecode::{BinaryOp, UnaryOp};
@@ -496,6 +497,55 @@ fn rejected_constants_preserve_the_integer_table() {
         let second = finish(constant(&Runtime, &mut budget, &mut store, 1u32..3)).unwrap();
         assert_eq!(second.index(), 2);
         assert_eq!(store.get(second).unwrap().limbs(), [1, 2]);
+    }
+}
+
+/// Every string conversion must pay for the whole limb buffer before
+/// calling the host, even when the first digit is invalid.
+#[test]
+fn string_scratch_requires_fuel_before_allocation() {
+    // The last unit requires a 1025th limb, which Runtime refuses.
+    let text = vec![u16::from(b'z'); 8 * 1024 + 1];
+    let mut store = BigInts::new();
+    for fuel in [0, 1024, 1025, usize::MAX] {
+        let mut policy = Policy::default();
+        policy.set(Resource::Fuel, jillclimb_policy::Limit::Finite(fuel));
+        let expected = if fuel < 1025 {
+            Fault::Exhausted(Resource::Fuel)
+        } else {
+            Fault::Host(fmt::Error)
+        };
+        let mut budget = Budget::new(&policy);
+        let rhs = Operand::String(&text);
+        let result = finish(compare(
+            &Runtime,
+            &mut budget,
+            &store,
+            BigIntId::new(0),
+            rhs,
+        ));
+        assert_eq!(result.unwrap_err(), expected);
+        assert_eq!(
+            budget.used(Resource::Fuel),
+            if fuel < 1025 { 0 } else { 1025 }
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::HostOperations), 0);
+
+        let mut budget = Budget::new(&policy);
+        let result = finish(from_string(&Runtime, &mut budget, &mut store, &text));
+        assert_eq!(result.unwrap_err(), expected);
+
+        let mut budget = Budget::new(&policy);
+        let result = finish(truncate_string(
+            &Runtime,
+            &mut budget,
+            &mut store,
+            &text,
+            8,
+            false,
+        ));
+        assert_eq!(result.unwrap_err(), expected);
     }
 }
 

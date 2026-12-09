@@ -32,6 +32,9 @@ def suite(name, src, count, digest, paths = {}, data = [], compile_data = [], kn
         deps = ["//tests/conformance/harness"] + (["//tests/conformance/support"] if name == "test262" else []),
         env = env,
         size = "large" if count > 100000 else "medium",
+        # Unoptimized workers can spend minutes per shard building Unicode
+        # character sets now that execution fuel is unlimited.
+        timeout = "eternal" if name == "test262" else None,
         # Each ordered test action runs four interpreter processes.
         tags = ["cpu:4"] if shards else None,
         # Ordered::sharded verifies this count and audits every ID on each shard.

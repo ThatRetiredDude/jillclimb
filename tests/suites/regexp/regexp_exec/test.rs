@@ -406,7 +406,9 @@ fn replacement_peak() {
             for (extra, expected) in [
                 (9 * frame - 1, None),
                 (9 * frame, Some(5)),
-                (12 * frame - 1, Some(5)),
+                (10 * frame - 1, Some(5)),
+                (10 * frame, Some(6)),
+                (12 * frame - 1, Some(6)),
                 (12 * frame, Some(8)),
             ] {
                 policy.set(Resource::MemoryBytes, Limit::Finite(previous + extra));

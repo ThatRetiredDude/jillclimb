@@ -8,7 +8,6 @@ additional_suite(
     known_failures = [
         "test/hermes/bigint-binary-exponentiate.js",
         "test/hermes/bigint-prototype-tolocalestring.js",
-        "test/hermes/bigint-tonumber.js",
         "test/hermes/for-of-close-1.js",
         "test/hermes/regress-bigint-trunc.js",
     ],

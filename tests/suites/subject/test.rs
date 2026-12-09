@@ -721,20 +721,19 @@ fn failed_prelude() {
     assert!(matches!(run.result, Err(Error::Setup(_))), "{run:?}");
 }
 
-/// Larger reviewed profiles still have a finite fuel ceiling and unchanged
-/// source limits and capabilities. Zero is a real limit during setup.
+/// Long conformance assertions keep the default source limit and capability checks.
+/// An explicit zero fuel budget still refuses setup.
 #[test]
 fn profile_fuel() {
     assert!(matches!(
         Subject::with_fuel(0),
         Err(Error::Quota(Resource::Fuel))
     ));
-    assert!(matches!(
-        Subject::with_fuel(50_000_001),
-        Err(Error::Setup(_))
-    ));
-    let subject = Subject::with_fuel(50_000_000).unwrap();
-    assert!(matches!(subject.script("1+2"), Ok(Observed::Number(3.0))));
+    let subject = Subject::new().unwrap();
+    let long = "const a = 'x'.repeat(300000), b = a + 'b';
+        for (let i = 0; i < 200; ++i) if (!(a < b)) throw 1;
+        3;";
+    assert!(matches!(subject.script(long), Ok(Observed::Number(3.0))));
     assert!(matches!(
         subject.script("eval('1')"),
         Err(Error::Denied(Capability::StringCompilation))

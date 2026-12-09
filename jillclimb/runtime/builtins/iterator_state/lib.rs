@@ -6,8 +6,8 @@ use core::ops::Range;
 
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{
-    Decoder, Encoder, MigrationError, MigrationIssue, Reader, RecordStep, Section, SnapshotAnchor,
-    SnapshotError, SnapshotOrigin, Writer,
+    Decoder, Encoder, FieldError, Fields, MigrationError, MigrationIssue, Reader, RecordStep,
+    Section, SnapshotAnchor, SnapshotError, SnapshotOrigin, Writer,
 };
 use jillclimb_value::ObjectId;
 
@@ -166,6 +166,14 @@ impl State {
         H: Host,
         R: Reader,
     {
+        input.fields(Self::read_fields)
+    }
+
+    fn read_fields<H, R>(input: &mut Fields<'_, H, R>) -> Result<Self, FieldError>
+    where
+        H: Host,
+        R: Reader,
+    {
         let schema = Self::writer_step(input.origin())?;
         let tag = input.u8()?;
         if let Some(source) = schema
@@ -263,12 +271,10 @@ pub enum Operation {
 }
 
 impl Operation {
-    // Keep per-field error temporaries out of State::read when hosts
-    // or codecs use large inline errors.
     fn read<H, R>(
-        input: &mut Decoder<'_, H, R>,
+        input: &mut Fields<'_, H, R>,
         schema: Option<RecordStep>,
-    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    ) -> Result<Self, FieldError>
     where
         H: Host,
         R: Reader,
@@ -365,9 +371,9 @@ impl Buffered {
     }
 
     fn read<H, R>(
-        input: &mut Decoder<'_, H, R>,
+        input: &mut Fields<'_, H, R>,
         schema: Option<RecordStep>,
-    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    ) -> Result<Self, FieldError>
     where
         H: Host,
         R: Reader,
@@ -425,7 +431,7 @@ struct Captured {
 }
 
 impl Captured {
-    fn read<H, R>(input: &mut Decoder<'_, H, R>) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    fn read<H, R>(input: &mut Fields<'_, H, R>) -> Result<Self, FieldError>
     where
         H: Host,
         R: Reader,

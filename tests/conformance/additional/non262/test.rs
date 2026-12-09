@@ -8,10 +8,6 @@ use std::fs;
 use jillclimb_observations::{Outcome, Result, text};
 use jillclimb_subject::{Grants, Observed, Subject};
 
-// Each fresh realm gets the same finite fuel ceiling. The unmodified
-// Unicode 17 script constructs 5,988 regular expressions. No case retries.
-const FUEL: usize = 50_000_000;
-
 // shell.js uses SameValue on the array length and each indexed element.
 // Match metadata outside the indexed elements is deliberately irrelevant.
 // The only reportCompare calls here are completion sentinels. Refuse any
@@ -158,7 +154,7 @@ fn profile() -> Result<()> {
         let source = fs::read_to_string(root.join(name))?;
         cases.push((name.to_owned(), (source, checks)));
     }
-    let subject = Subject::with_fuel(FUEL)?;
+    let subject = Subject::new()?;
     jillclimb_observations::run(cases, |(source, checks)| checks.run(&subject, &source))
 }
 
@@ -166,7 +162,7 @@ fn profile() -> Result<()> {
 /// reporting. Neither a skipped assertion nor a matching print is enough.
 #[test]
 fn shell_controls() -> Result<()> {
-    let subject = Subject::with_fuel(FUEL)?;
+    let subject = Subject::new()?;
     let checks = Checks {
         assertions: 2,
         output: FINISH,

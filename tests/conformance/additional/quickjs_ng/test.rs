@@ -8,7 +8,6 @@ use std::fs;
 use jillclimb_observations::Outcome;
 use jillclimb_subject::{Error, ErrorKind, Grants, Observed, Session, Subject};
 
-const FUEL: usize = 20_000_000;
 const HELPER: &str = "function assert(actual, expected, message) {";
 const FAILURE: &str = "assertion failed: got |0|, expected |1| (end of replay)";
 
@@ -145,7 +144,7 @@ fn profile() -> jillclimb_observations::Result<()> {
         let source = fs::read_to_string(root.join(name))?;
         cases.push((format!("tests/{name}"), (goal, source, checks)));
     }
-    let engine = Subject::with_fuel(FUEL)?;
+    let engine = Subject::new()?;
     jillclimb_observations::run(cases, |(goal, source, checks)| {
         goal.observe(&engine, &source, checks)
     })
@@ -155,7 +154,7 @@ fn profile() -> jillclimb_observations::Result<()> {
 /// failing an original assertion must never earn a pass.
 #[test]
 fn script_controls() -> jillclimb_observations::Result<()> {
-    let engine = Subject::with_fuel(FUEL)?;
+    let engine = Subject::new()?;
     let upstream =
         fs::read_to_string(jillclimb_observations::upstream()?.join("tests/test_loop.js"))?;
     let (helper, _) = upstream
@@ -185,7 +184,7 @@ fn script_controls() -> jillclimb_observations::Result<()> {
 /// linking. The same source cannot pass as a script or with a missing import.
 #[test]
 fn module_controls() -> jillclimb_observations::Result<()> {
-    let engine = Subject::with_fuel(FUEL)?;
+    let engine = Subject::new()?;
     let helper = fs::read_to_string(jillclimb_observations::upstream()?.join("tests/assert.js"))?;
     let goal = Goal::Module {
         helper: &helper,

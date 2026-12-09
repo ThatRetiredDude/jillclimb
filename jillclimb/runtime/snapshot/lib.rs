@@ -363,7 +363,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
         let budget = inherit(host, &checkpoint.budget, ceiling)?;
         let mut meter = Budget::new(budget.policy());
-        meter.charge(host, Resource::SnapshotBytes, checkpoint.bytes)?;
+        meter.spend(host, Resource::SnapshotBytes, checkpoint.bytes)?;
         let mut stream = Self {
             host,
             reader,
@@ -375,36 +375,14 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
                 checkpoint.budget.used(Resource::MemoryBytes),
             ),
         };
-        stream.check_header(version)?;
-        Ok((stream, budget))
-    }
-
-    fn check_header(&mut self, version: u32) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        let header = self.u32()?;
-        let origin = self.origin();
-        if origin.writer().is_some() {
-            origin.check_header(header)?;
-            let mut from = origin.version();
-            while from != SnapshotOrigin::CURRENT.version() {
-                self.work(1)?;
-                from = from.next().ok_or(MigrationError::Incompatible {
-                    section: Section::Realm,
-                    from,
-                })?;
-            }
-        } else if header != version {
-            if let Some(schema @ RealmSchema::RelocatedIntl) = origin.schema() {
-                return Err(schema
-                    .error(Section::Realm, MigrationIssue::WriterMismatch)
-                    .into());
-            }
-            return Err(SnapshotError::Version);
+        match stream.fields(|fields| fields.check_header(version)) {
+            Ok(()) => Ok((stream, budget)),
+            Err(error) => Err(error),
         }
-        Ok(())
     }
 
     pub fn finish(mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.check_end()
+        self.fields(Fields::check_end)
     }
 
     /// Keep the original work meter live while installing derived links
@@ -413,25 +391,13 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         mut self,
         install: impl FnOnce(Completion<'_, H>) -> Result<(), SnapshotError<H::Error, R::Error>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.check_end()?;
+        self.fields(Fields::check_end)?;
         let result = install(Completion {
             origin: self.origin(),
             traversal: self.traversal(),
         });
         self.meter.status()?;
         result?;
-        self.meter.check(self.host)?;
-        Ok(())
-    }
-
-    fn check_end(&mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.meter.check(self.host)?;
-        if self.remaining != 0 {
-            return Err(SnapshotError::Incomplete);
-        }
-        if self.reader.read().map_err(SnapshotError::Codec)?.is_some() {
-            return Err(SnapshotError::Trailing);
-        }
         self.meter.check(self.host)?;
         Ok(())
     }
@@ -572,7 +538,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
 
     /// Charge work such as checking references and traversing chains.
     pub fn work(&mut self, units: usize) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.traversal().spend(units).map_err(Stop::fault)?;
+        self.traversal().spend(units)?;
         Ok(())
     }
 
@@ -603,50 +569,172 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         })
     }
 
-    fn read(&mut self) -> Result<Atom, SnapshotError<H::Error, R::Error>> {
+    /// Decode one record without carrying host or codec payloads through
+    /// its nested field readers. The first codec failure stays here until
+    /// the record returns, even if a callback ignores the failure.
+    pub fn fields<'s, T>(
+        &'s mut self,
+        read: impl FnOnce(&mut Fields<'s, H, R>) -> Result<T, FieldError>,
+    ) -> Result<T, SnapshotError<H::Error, R::Error>> {
+        let mut fields = Fields {
+            origin: self.origin(),
+            reader: self.reader,
+            remaining: &mut self.remaining,
+            traversal: Traversal {
+                host: self.host,
+                meter: &mut self.meter,
+            },
+            codec: None,
+        };
+        let result = read(&mut fields);
+        if let Some(error) = fields.codec {
+            return Err(SnapshotError::Codec(error));
+        }
+        result.map_err(FieldError::widen)
+    }
+
+    pub fn u8(&mut self) -> Result<u8, SnapshotError<H::Error, R::Error>> {
+        self.fields(Fields::u8)
+    }
+
+    pub fn u16(&mut self) -> Result<u16, SnapshotError<H::Error, R::Error>> {
+        self.fields(Fields::u16)
+    }
+
+    pub fn u32(&mut self) -> Result<u32, SnapshotError<H::Error, R::Error>> {
+        self.fields(Fields::u32)
+    }
+
+    pub fn u64(&mut self) -> Result<u64, SnapshotError<H::Error, R::Error>> {
+        self.fields(Fields::u64)
+    }
+
+    pub fn flag(&mut self) -> Result<bool, SnapshotError<H::Error, R::Error>> {
+        self.fields(Fields::flag)
+    }
+
+    pub fn size(&mut self) -> Result<usize, SnapshotError<H::Error, R::Error>> {
+        self.fields(Fields::size)
+    }
+
+    /// Handles returned here are unresolved. Check their bounds and slot
+    /// kinds before making the restored instance available to the embedder.
+    pub fn value(&mut self) -> Result<Value, SnapshotError<H::Error, R::Error>> {
+        self.fields(Fields::value)
+    }
+}
+
+/// A single synchronous read borrows the stream and its work meter.
+/// Nested parsers borrow this view even when the codec error is large.
+pub struct Fields<'a, H, R: Reader> {
+    origin: SnapshotOrigin,
+    reader: &'a mut R,
+    remaining: &'a mut usize,
+    traversal: Traversal<'a, H>,
+    codec: Option<R::Error>,
+}
+
+impl<H: Host, R: Reader> Fields<'_, H, R> {
+    pub const fn origin(&self) -> SnapshotOrigin {
+        self.origin
+    }
+
+    pub fn work(&mut self, units: usize) -> Result<(), FieldError> {
+        self.traversal.spend(units)?;
+        Ok(())
+    }
+
+    fn check_header(&mut self, version: u32) -> Result<(), FieldError> {
+        let header = self.u32()?;
+        let origin = self.origin();
+        if origin.writer().is_some() {
+            origin.check_header(header)?;
+            let mut from = origin.version();
+            while from != SnapshotOrigin::CURRENT.version() {
+                self.work(1)?;
+                from = from.next().ok_or(MigrationError::Incompatible {
+                    section: Section::Realm,
+                    from,
+                })?;
+            }
+        } else if header != version {
+            if let Some(schema @ RealmSchema::RelocatedIntl) = origin.schema() {
+                return Err(schema
+                    .error(Section::Realm, MigrationIssue::WriterMismatch)
+                    .into());
+            }
+            return Err(SnapshotError::Version);
+        }
+        Ok(())
+    }
+
+    fn check_end(&mut self) -> Result<(), FieldError> {
+        self.traversal.meter.poll(self.traversal.host)?;
+        if *self.remaining != 0 {
+            return Err(SnapshotError::Incomplete);
+        }
+        if self.next_atom()?.is_some() {
+            return Err(SnapshotError::Trailing);
+        }
+        self.traversal.meter.poll(self.traversal.host)?;
+        Ok(())
+    }
+
+    fn next_atom(&mut self) -> Result<Option<Atom>, FieldError> {
+        if self.codec.is_some() {
+            return Err(SnapshotError::Codec(()));
+        }
+        match self.reader.read() {
+            Ok(atom) => Ok(atom),
+            Err(error) => {
+                self.codec = Some(error);
+                Err(SnapshotError::Codec(()))
+            }
+        }
+    }
+
+    fn read(&mut self) -> Result<Atom, FieldError> {
         self.work(1)?;
-        self.require_remaining(1)?;
-        let atom = self
-            .reader
-            .read()
-            .map_err(SnapshotError::Codec)?
-            .ok_or(SnapshotError::Incomplete)?;
-        self.remaining = self
+        if *self.remaining == 0 {
+            return Err(SnapshotError::Incomplete);
+        }
+        let atom = self.next_atom()?.ok_or(SnapshotError::Incomplete)?;
+        *self.remaining = self
             .remaining
             .checked_sub(atom.width())
             .ok_or(SnapshotError::Incomplete)?;
         Ok(atom)
     }
 
-    pub fn u8(&mut self) -> Result<u8, SnapshotError<H::Error, R::Error>> {
+    pub fn u8(&mut self) -> Result<u8, FieldError> {
         let Atom::U8(n) = self.read()? else {
             return Err(SnapshotRecordError::FieldType.into());
         };
         Ok(n)
     }
 
-    pub fn u16(&mut self) -> Result<u16, SnapshotError<H::Error, R::Error>> {
+    pub fn u16(&mut self) -> Result<u16, FieldError> {
         let Atom::U16(n) = self.read()? else {
             return Err(SnapshotRecordError::FieldType.into());
         };
         Ok(n)
     }
 
-    pub fn u32(&mut self) -> Result<u32, SnapshotError<H::Error, R::Error>> {
+    pub fn u32(&mut self) -> Result<u32, FieldError> {
         let Atom::U32(n) = self.read()? else {
             return Err(SnapshotRecordError::FieldType.into());
         };
         Ok(n)
     }
 
-    pub fn u64(&mut self) -> Result<u64, SnapshotError<H::Error, R::Error>> {
+    pub fn u64(&mut self) -> Result<u64, FieldError> {
         let Atom::U64(n) = self.read()? else {
             return Err(SnapshotRecordError::FieldType.into());
         };
         Ok(n)
     }
 
-    pub fn flag(&mut self) -> Result<bool, SnapshotError<H::Error, R::Error>> {
+    pub fn flag(&mut self) -> Result<bool, FieldError> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
@@ -654,13 +742,11 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         }
     }
 
-    pub fn size(&mut self) -> Result<usize, SnapshotError<H::Error, R::Error>> {
+    fn size(&mut self) -> Result<usize, FieldError> {
         usize::try_from(self.u64()?).map_err(|_| SnapshotRecordError::Size.into())
     }
 
-    /// Handles returned here are unresolved. Check their bounds and slot
-    /// kinds before making the restored instance available to the embedder.
-    pub fn value(&mut self) -> Result<Value, SnapshotError<H::Error, R::Error>> {
+    fn value(&mut self) -> Result<Value, FieldError> {
         match self.u8()? {
             0 => Ok(Value::Undefined),
             1 => Ok(Value::Null),
@@ -672,6 +758,28 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             7 => Ok(Value::Symbol(SymbolId::new(self.u32()?))),
             8 => Ok(Value::BigInt(BigIntId::new(self.u32()?))),
             _ => Err(SnapshotRecordError::ValueTag.into()),
+        }
+    }
+}
+
+/// Codec failures carry their original payload in the enclosing decoder call.
+pub type FieldError = SnapshotError<Infallible, ()>;
+
+impl FieldError {
+    const fn widen<H, C>(self) -> SnapshotError<H, C> {
+        match self {
+            Self::CodeMigration(error) => SnapshotError::CodeMigration(error),
+            Self::Busy => SnapshotError::Busy,
+            Self::Version => SnapshotError::Version,
+            Self::Incomplete => SnapshotError::Incomplete,
+            Self::Trailing => SnapshotError::Trailing,
+            Self::Invalid => SnapshotError::Invalid,
+            Self::Unbound => SnapshotError::Unbound,
+            Self::Record(error) => SnapshotError::Record(error),
+            Self::Migration(error) => SnapshotError::Migration(error),
+            Self::Fault(fault) => SnapshotError::Fault(fault.widen()),
+            // Only a callback fabricating a codec failure has no stored cause.
+            Self::Codec(()) => SnapshotError::Fault(Fault::InvalidState),
         }
     }
 }
@@ -802,6 +910,12 @@ impl<E, C> From<CodeMigrationError> for SnapshotError<E, C> {
     }
 }
 
+impl<E, C> From<Stop> for SnapshotError<E, C> {
+    fn from(stop: Stop) -> Self {
+        Self::Fault(stop.fault())
+    }
+}
+
 impl<E, C> From<Fault<E>> for SnapshotError<E, C> {
     fn from(fault: Fault<E>) -> Self {
         Self::Fault(fault)
@@ -888,7 +1002,7 @@ impl fmt::Display for SnapshotRecordError {
 
 impl Error for SnapshotRecordError {}
 
-fn inherit<H>(host: &H, old: &Budget, ceiling: &Policy) -> Result<Budget, Fault<H::Error>>
+fn inherit<H>(host: &H, old: &Budget, ceiling: &Policy) -> Result<Budget, Stop>
 where
     H: Host,
 {
@@ -902,7 +1016,7 @@ where
     let mut budget = Budget::new(&policy);
     for &resource in Resource::ALL {
         if !resource.is_live() {
-            budget.charge(host, resource, old.used(resource))?;
+            budget.spend(host, resource, old.used(resource))?;
         }
     }
     Ok(budget)

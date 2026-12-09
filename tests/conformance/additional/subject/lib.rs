@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use jillclimb_fixtures::Fixtures;
-use jillclimb_host::run;
+use jillclimb_host::{conformance_policy, run};
 use jillclimb_interpreter::{
     ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostCall, HostResult, Limit,
     ModuleError, Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile, parse,
@@ -21,7 +21,6 @@ pub use jillclimb_interpreter::{
 const WRITE: ExtensionId = ExtensionId::new(0);
 const ASSERT: ExtensionId = ExtensionId::new(1);
 const MAX_OUTPUT_UNITS: usize = 1 << 20;
-const MAX_PROFILE_FUEL: usize = 50_000_000;
 
 // Convert each argument in the guest, including observable object coercions.
 // Some shells emit a complete line and others publish each argument.
@@ -43,28 +42,19 @@ const PRINTER: &str = r#"
 /// Immutable, verified code can be reused across fresh sessions.
 pub type Code = Program<Vec<u8>>;
 
-/// Share only pristine intrinsics. All interpreter quotas are finite.
+/// Share only pristine intrinsics.
 pub struct Subject {
     policy: Policy,
     template: Pristine<Services>,
 }
 
 impl Subject {
-    /// Use the interpreter's finite untrusted-input defaults.
     pub fn new() -> Result<Self, Error> {
-        Self::initialize(Policy::default())
+        Self::initialize(conformance_policy())
     }
 
-    /// Set a fixed per-realm instruction and metered work limit for an
-    /// entire profile. Do not retry a failed case under a larger budget.
-    /// The host accepts at most 50 million units. All other limits and
-    /// authorities remain unchanged.
+    /// Exercise finite instruction budgets in first-party quota tests.
     pub fn with_fuel(fuel: usize) -> Result<Self, Error> {
-        if fuel > MAX_PROFILE_FUEL {
-            return Err(Error::Setup(
-                "profile fuel exceeds test host maximum".into(),
-            ));
-        }
         let mut policy = Policy::default();
         policy.set(Resource::Fuel, Limit::Finite(fuel));
         Self::initialize(policy)
@@ -103,7 +93,7 @@ impl Subject {
     }
 
     /// Execute one case or bounded sequence. At the final checkpoint, check
-    /// native Promise rejections and runnable jobs using the remaining fuel.
+    /// native Promise rejections and runnable jobs.
     /// Neither check runs jobs. Preserve the transcript even after an abort.
     pub fn run<T>(
         &self,
@@ -456,8 +446,7 @@ pub enum Error {
     Quota(Resource),
     OutputLimit,
     Assertion,
-    /// Reserved for an external per-case timeout. This deterministic
-    /// host uses finite fuel. A Bazel timeout invalidates the entire shard.
+    /// Reserved for an external per-case timeout. A Bazel timeout invalidates the entire shard.
     Timeout,
     Fault(Fault<TryReserveError>),
     Setup(String),

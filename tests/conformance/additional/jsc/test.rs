@@ -8,8 +8,6 @@ use std::fs;
 use jillclimb_observations::{Outcome, Result, Sha256, run, text, upstream};
 use jillclimb_subject::{Grants, Observed, Subject};
 
-// Fixed across scripts and controls. Some upstream loops run a million iterations.
-const FUEL: usize = 50_000_000;
 const MANIFEST: &str = "8bc7f0e5f1193d79ccf1b41dc29960cca5fe4fae02f3efe10014f06318e831cf";
 
 // Tools/Scripts/run-jsc-stress-tests, NoJIT. At the pinned revision
@@ -156,14 +154,14 @@ fn stress() -> Result<()> {
             cases.push((path.to_owned(), script));
         }
     }
-    let subject = Subject::with_fuel(FUEL)?;
+    let subject = Subject::new()?;
     run(cases, |script| script.observe(&subject))
 }
 
 /// An uncaught assertion, wrong diagnostic or print cannot pass by completion.
 #[test]
 fn exceptions_and_diagnostics() -> Result<()> {
-    let subject = Subject::with_fuel(FUEL)?;
+    let subject = Subject::new()?;
     let check = |source: &str| {
         let mut script = Script::new("", source.to_owned());
         script.grants.print = true;
@@ -185,7 +183,7 @@ fn exceptions_and_diagnostics() -> Result<()> {
 /// A skipped loop or check must be distinguishable from successful execution.
 #[test]
 fn progress() -> Result<()> {
-    let subject = Subject::with_fuel(FUEL)?;
+    let subject = Subject::new()?;
     let check = |source: &str| {
         let mut script = Script::new("", source.to_owned());
         script.progress = Some("completed === 100");

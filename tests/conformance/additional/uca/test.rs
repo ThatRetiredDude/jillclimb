@@ -13,7 +13,8 @@ use std::collections::TryReserveError;
 use std::fs;
 use std::path::Path;
 
-use jillclimb_interpreter::{Budget, Ducet, Fault, Host, Policy};
+use jillclimb_host::conformance_policy;
+use jillclimb_interpreter::{Budget, Ducet, Fault, Host};
 use jillclimb_observations::{Outcome, Sha256};
 
 const ROWS: usize = 212_066;
@@ -85,7 +86,7 @@ impl Host for Local {
 type Comparison = Result<Ordering, Fault<TryReserveError>>;
 
 fn compare(mode: Ducet, left: &[u16], right: &[u16]) -> Comparison {
-    let mut budget = Budget::new(&Policy::default());
+    let mut budget = Budget::new(&conformance_policy());
     let len = Ducet::capacity(&Local, &mut budget, left, right)?;
     let mut scratch = Vec::new();
     scratch.try_reserve_exact(len).map_err(Fault::Host)?;

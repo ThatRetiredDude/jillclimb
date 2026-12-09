@@ -3,8 +3,8 @@
 
 use jillclimb_policy::Host;
 use jillclimb_snapshot::{
-    Decoder, Encoder, MigrationError, MigrationIssue, Reader, RecordStep, Section, SnapshotAnchor,
-    SnapshotError, SnapshotOrigin, Writer,
+    Decoder, Encoder, FieldError, Fields, MigrationError, MigrationIssue, Reader, RecordStep,
+    Section, SnapshotAnchor, SnapshotError, SnapshotOrigin, Writer,
 };
 use jillclimb_temporal::{Calendar, Date, DateTime, Instant, Slots, Temporal, Time, Zone};
 
@@ -92,6 +92,14 @@ where
     H: Host,
     R: Reader,
 {
+    input.fields(read_fields)
+}
+
+fn read_fields<H, R>(input: &mut Fields<'_, H, R>) -> Result<Temporal, FieldError>
+where
+    H: Host,
+    R: Reader,
+{
     let schema = writer_step(input.origin())?;
     if let Some(source) = schema {
         // Pay each edge before reading the slot. Its tokens must still
@@ -134,9 +142,9 @@ where
 }
 
 fn date_time<H, R>(
-    input: &mut Decoder<'_, H, R>,
+    input: &mut Fields<'_, H, R>,
     schema: Option<RecordStep>,
-) -> Result<DateTime, SnapshotError<H::Error, R::Error>>
+) -> Result<DateTime, FieldError>
 where
     H: Host,
     R: Reader,
@@ -147,10 +155,7 @@ where
     })
 }
 
-fn time<H, R>(
-    input: &mut Decoder<'_, H, R>,
-    schema: Option<RecordStep>,
-) -> Result<Time, SnapshotError<H::Error, R::Error>>
+fn time<H, R>(input: &mut Fields<'_, H, R>, schema: Option<RecordStep>) -> Result<Time, FieldError>
 where
     H: Host,
     R: Reader,
@@ -160,9 +165,9 @@ where
 }
 
 fn calendar<H, R>(
-    input: &mut Decoder<'_, H, R>,
+    input: &mut Fields<'_, H, R>,
     schema: Option<RecordStep>,
-) -> Result<Calendar, SnapshotError<H::Error, R::Error>>
+) -> Result<Calendar, FieldError>
 where
     H: Host,
     R: Reader,
@@ -182,10 +187,7 @@ where
     Calendar::from_token(token).ok_or_else(|| SnapshotError::malformed(schema))
 }
 
-fn zone<H, R>(
-    input: &mut Decoder<'_, H, R>,
-    schema: Option<RecordStep>,
-) -> Result<Zone, SnapshotError<H::Error, R::Error>>
+fn zone<H, R>(input: &mut Fields<'_, H, R>, schema: Option<RecordStep>) -> Result<Zone, FieldError>
 where
     H: Host,
     R: Reader,

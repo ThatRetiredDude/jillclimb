@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_interpreter::{Host, Lock};
+use jillclimb_interpreter::{Host, Limit, Lock, Policy, Resource};
 
 /// Share fallible, exclusively owned storage between test hosts. Each host
 /// provides its own capabilities and cancellation policy. The optional
@@ -180,6 +180,14 @@ impl<T> Lock<T> for RealmSlot<T> {
         let previous = self.0.lock().expect("poisoned realm slot").replace(value);
         assert!(previous.is_none(), "realm slot already occupied");
     }
+}
+
+/// Let public suites finish long-running assertions while keeping the default
+/// memory, compilation and other limits. Bazel bounds test duration.
+pub fn conformance_policy() -> Policy {
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Unlimited);
+    policy
 }
 
 /// Drive a computation whose host services promise immediate completion.

@@ -9,7 +9,7 @@ use jillclimb_bigint_bits::{Bitwise, Shift, Width};
 use jillclimb_bigint_store::{BigIntHost, BigInts, Prepared};
 use jillclimb_bytecode::{BinaryOp, UnaryOp};
 use jillclimb_call::{BuiltinStep, ErrorKind};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Reservation, Resource};
 use jillclimb_value::{BigIntId, Value};
 
 /// The three primitive cases that can be compared mathematically with an
@@ -171,9 +171,7 @@ pub async fn from_string_with<H, T>(
 where
     H: BigIntHost,
 {
-    let size = jillclimb_bigint_convert::parse_capacity(units.len());
-    let (mut scratch, mut guard) =
-        pin!(budget.storage(host, size, || host.bigint_buffer(size))).await?;
+    let (mut scratch, mut guard) = pin!(parse_storage(host, budget, units.len())).await?;
     let Some(value) = parse(host, &mut guard, units, scratch.as_mut())? else {
         return Ok(None);
     };
@@ -274,16 +272,28 @@ pub async fn truncate_string<H>(
 where
     H: BigIntHost,
 {
-    let size = jillclimb_bigint_convert::parse_capacity(units.len());
-    let (mut scratch, mut guard) = budget
-        .storage(host, size, || host.bigint_buffer(size))
-        .await?;
+    let (mut scratch, mut guard) = pin!(parse_storage(host, budget, units.len())).await?;
     let Some(value) = parse(host, &mut guard, units, scratch.as_mut())? else {
         return Ok(None);
     };
     Ok(Some(
         truncate(host, &mut guard, store, value, bits, signed).await?,
     ))
+}
+
+/// The host initializes the whole buffer even if parsing rejects the first
+/// digit. Charge that work separately from the temporary memory reservation.
+async fn parse_storage<'a, H>(
+    host: &H,
+    budget: &'a mut Budget,
+    units: usize,
+) -> Result<(H::BigIntBuffer, Reservation<'a>), Fault<H::Error>>
+where
+    H: BigIntHost,
+{
+    let size = jillclimb_bigint_convert::parse_capacity(units);
+    budget.charge(host, Resource::Fuel, size)?;
+    pin!(budget.storage(host, size, || host.bigint_buffer(size))).await
 }
 
 fn parse<'a, H>(
@@ -325,10 +335,7 @@ where
         Operand::BigInt(id) => Ok(Some(lhs.compare(store.get(id)?, &mut tick)?)),
         Operand::Number(number) => jillclimb_bigint_convert::compare_number(lhs, number, &mut tick),
         Operand::String(units) => {
-            let size = jillclimb_bigint_convert::parse_capacity(units.len());
-            let (mut scratch, mut guard) = budget
-                .storage(host, size, || host.bigint_buffer(size))
-                .await?;
+            let (mut scratch, mut guard) = pin!(parse_storage(host, budget, units.len())).await?;
             let Some(rhs) = parse(host, &mut guard, units, scratch.as_mut())? else {
                 return Ok(None);
             };

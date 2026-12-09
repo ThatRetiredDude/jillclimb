@@ -527,6 +527,33 @@ fn growth_falls_back_to_exact_capacity() {
     );
 }
 
+/// When doubling is too expensive, growth uses at least half the
+/// affordable spare capacity without exceeding the peak or spending it.
+#[test]
+fn growth_uses_available_headroom() {
+    let host = TestHost(false);
+    let current = 128usize;
+    let required = current + 1;
+    for spare in 0..current {
+        let available = required + spare;
+        let bytes = Resource::MemoryBytes;
+        let peak = (current + available) * size_of::<u16>();
+        let mut policy = Policy::default();
+        policy.set(bytes, Limit::Finite(peak));
+        let mut budget = Budget::new(&policy);
+        let live = current * size_of::<u16>();
+        budget.charge(&host, bytes, live).unwrap();
+        let capacity = budget
+            .growth::<u16, Infallible>(current, required, usize::MAX)
+            .unwrap();
+        assert!((required + spare.div_ceil(2)..=available).contains(&capacity));
+        assert_eq!(budget.used(bytes), live);
+        budget
+            .charge(&host, bytes, capacity * size_of::<u16>())
+            .unwrap();
+    }
+}
+
 /// Even a permissive resource policy leaves nondeterministic services disabled.
 #[test]
 fn no_ambient_services() {

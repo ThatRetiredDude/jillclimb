@@ -264,9 +264,10 @@ impl Budget {
     }
 
     /// Plan replacement of a buffer whose current storage is already charged.
-    /// Double capacity when both the representation and peak memory budget
-    /// allow it. Otherwise try exactly the required number of slots. This
-    /// does not reserve bytes. Call [`Self::storage`] before using the size.
+    /// Try doubling capacity. If peak memory is tight, halve the spare
+    /// capacity until it fits to avoid copying the buffer on every append.
+    /// Representation limits still fall back to the exact requirement.
+    /// Call [`Self::storage`] to reserve the bytes before using the size.
     pub fn growth<T, E>(
         &mut self,
         current: usize,
@@ -281,12 +282,19 @@ impl Budget {
             return Ok(current);
         }
         let check = |slots| self.after_charge(Resource::MemoryBytes, storage_bytes::<T>(slots)?);
-        if let Some(doubled) = current.checked_mul(2)
-            && doubled > required
-            && doubled <= bound
-            && check(doubled).is_ok()
+        if let Some(mut capacity) = current.checked_mul(2)
+            && capacity <= bound
         {
-            return Ok(doubled);
+            while capacity > required {
+                match check(capacity) {
+                    Ok(_) => return Ok(capacity),
+                    Err(Stop::Exhausted(Resource::MemoryBytes)) => {
+                        capacity = required.midpoint(capacity);
+                    }
+                    Err(Stop::Overflow) => break,
+                    Err(stop) => return Err(self.stop(stop)),
+                }
+            }
         }
         check(required).map_err(|stop| self.stop(stop))?;
         Ok(required)

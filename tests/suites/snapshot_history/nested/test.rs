@@ -15,7 +15,7 @@ use jillclimb_snapshot::{
     Section, SnapshotAnchor, SnapshotError, SnapshotOrigin, SnapshotRecordError, Writer,
     WriterLayout,
 };
-use jillclimb_snapshot_examples::{Encoding, Output};
+use jillclimb_snapshot_examples::{Encoding, Input, Output};
 use jillclimb_snapshot_history::record_fields;
 
 const ENCODINGS: [Encoding; 2] = [Encoding::Fixed, Encoding::Varint];
@@ -326,33 +326,41 @@ fn iterator_domains() {
     }
 }
 
-/// Large inline host errors must preserve the distinction between missing
-/// and mistyped operands at every field of both historical helper layouts.
+/// Every historical helper and Temporal layout must fit a small stack
+/// with large inline host errors and distinguish missing and mistyped fields.
 #[test]
-fn iterator_fields_with_wide_errors() {
+fn fields_with_wide_errors() {
     thread::Builder::new()
         .stack_size(128 * 1024)
         .spawn(|| {
-            let host = Control::<128>::at(usize::MAX);
-            for &(writer, _, fixtures) in ITERATOR {
-                for fields in fixtures.lines().map(record_fields) {
-                    for encoding in ENCODINGS {
-                        for policy in [Policy::default(), Policy::permissive()] {
-                            let check = |prefix: &[Atom]| {
-                                Image::new(Kind::Helper, writer, prefix, encoding)
-                                    .check(&host, &policy)
-                            };
-                            let mut prefix = Vec::new();
-                            for &field in &fields {
-                                assert!(matches!(check(&prefix), Err(SnapshotError::Incomplete)));
-                                prefix.push(U16(0));
-                                assert!(matches!(
-                                    check(&prefix),
-                                    Err(SnapshotError::Record(SnapshotRecordError::FieldType))
-                                ));
-                                *prefix.last_mut().unwrap() = field;
+            let host = Control::<1024>::at(usize::MAX);
+            for (kind, versions) in [(Kind::Helper, ITERATOR), (Kind::Temporal, TEMPORAL)] {
+                for &(writer, _, fixtures) in versions {
+                    for fields in fixtures.lines().map(record_fields) {
+                        for encoding in ENCODINGS {
+                            for policy in [Policy::default(), Policy::permissive()] {
+                                let check = |prefix: &[Atom]| {
+                                    Image::new(kind, writer, prefix, encoding).check(&host, &policy)
+                                };
+                                let mut prefix = Vec::new();
+                                for &field in &fields {
+                                    assert!(matches!(
+                                        check(&prefix),
+                                        Err(SnapshotError::Incomplete)
+                                    ));
+                                    prefix.push(if matches!(field, U16(_)) {
+                                        U8(0)
+                                    } else {
+                                        U16(0)
+                                    });
+                                    assert!(matches!(
+                                        check(&prefix),
+                                        Err(SnapshotError::Record(SnapshotRecordError::FieldType))
+                                    ));
+                                    *prefix.last_mut().unwrap() = field;
+                                }
+                                check(&prefix).unwrap();
                             }
-                            check(&prefix).unwrap();
                         }
                     }
                 }
@@ -361,6 +369,35 @@ fn iterator_fields_with_wide_errors() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// A partially encoded operand must return the original codec error even
+/// deep in a record. Reopening the intact image must still succeed.
+#[test]
+fn partial_field_preserves_codec_error() {
+    let host = Control::<1024>::at(usize::MAX);
+    let policy = Policy::default();
+    for encoding in ENCODINGS {
+        for (kind, versions) in [(Kind::Helper, ITERATOR), (Kind::Temporal, TEMPORAL)] {
+            for &(writer, _, fixtures) in versions {
+                for fields in fixtures.lines().map(record_fields) {
+                    let image = Image::new(kind, writer, &fields, encoding);
+                    let (_, partial) = image.encoded.bytes().split_last().unwrap();
+                    let mut reader = Input::new(encoding, partial);
+                    let (mut stream, _) =
+                        Decoder::realm(&host, &mut reader, &image.checkpoint, &policy).unwrap();
+                    let error = match kind {
+                        Kind::Helper => State::read(&mut stream).unwrap_err(),
+                        Kind::Temporal => jillclimb_temporal_record::read(&mut stream).unwrap_err(),
+                    };
+                    assert!(
+                        matches!(error, SnapshotError::Codec(error) if error.kind() == io::ErrorKind::UnexpectedEof)
+                    );
+                    image.check(&host, &policy).unwrap();
+                }
+            }
+        }
+    }
 }
 
 /// Each adjacent upgrade costs one unit in addition to the header and

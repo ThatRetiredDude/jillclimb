@@ -6,7 +6,7 @@ use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 
 use jillclimb_fixtures::Fixtures;
-use jillclimb_host::{Local, run};
+use jillclimb_host::{Local, conformance_policy, run};
 use jillclimb_interpreter::{
     CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, ModuleError,
     ObjectId, Policy, Pristine, Program, Realm, Resource, UnhandledRejections, Value, compile,
@@ -352,7 +352,7 @@ fn main() -> io::Result<()> {
 
 /// Each request is a little-endian u32 byte count followed by an opaque payload.
 fn run_cases(mut ordinal: u64, stride: u64) -> io::Result<()> {
-    let policy = Policy::default();
+    let policy = conformance_policy();
     let template = run(Pristine::new(&Services::default(), &policy)).map_err(io::Error::other)?;
     let mut helpers = Helpers::new(&policy);
     let mut input = io::stdin().lock();
@@ -702,7 +702,6 @@ fn promises(realm: &Realm<'_, Services>, policy: &Policy, source: &str) -> Reply
 
 /// The guest harness orders equal-deadline timers. Drain the realm's
 /// FIFO to quiescence before each timer and after the final hooks.
-/// Every iteration consumes the original realm's finite execution fuel.
 fn drive_timers(
     realm: &Realm<'_, Services>,
     step: &Program<Vec<u8>>,

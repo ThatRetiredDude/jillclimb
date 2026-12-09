@@ -8,8 +8,8 @@ Use the [repository toolchain](../../../AGENTS.md) from a clean checkout. Keep t
 
 ```sh
 git rev-parse HEAD HEAD^{tree}
-bazel test --nocache_test_results //tests/conformance/additional:all_suites
-bazel test --nocache_test_results //tests/conformance/additional:all_strict
+bazel test -c opt --nocache_test_results //tests/conformance/additional:all_suites
+bazel test -c opt --nocache_test_results //tests/conformance/additional:all_strict
 ```
 
 For a single profile, use its package label and the explicit strict target. Both run the same host executable. Strict verdicts preserve the script or module goal and the source’s language mode. `--config=strict` also enables strict verdicts on the normal labels.
@@ -58,7 +58,7 @@ The linked manifests pin upstream revisions, file digests and notices. See each 
 | 23 | [`instant_addition`](instant_addition/pins.MODULE.bazel) | 10,472 | TC39 Temporal polyfill instant arithmetic snapshots |
 | 24 | [`moment`](moment/pins.MODULE.bazel) | 431,870 | Moment Timezone 2026f local fields and offsets by zone |
 
-Run original JavaScript only in the bounded interpreter. The [shared host](subject/lib.rs) limits guest work and exposes only the requested test services. Shell directives and downloaded harness sources have no authority to run host commands. Use the [host verdicts](observations/lib.rs) for accounting.
+Run original JavaScript only in the interpreter. The [conformance policy](../host/lib.rs) allows unlimited execution fuel and retains every other default quota. Bazel enforces test timeouts. The [shared host](subject/lib.rs) exposes only the requested test services. Shell directives and downloaded harness sources have no authority to run host commands. Use the [host verdicts](observations/lib.rs) for accounting.
 
 - [SpiderMonkey](non262/pins.MODULE.bazel) and [JavaScriptCore](jsc/pins.MODULE.bazel) fetch originals for local testing. Keep the sources out of the checkout and evidence archives while redistribution rights are unresolved.
 - [TestFloat](../../../build/testfloat/BUILD.bazel) documents the separate offline generator and frozen output hashes. The guest performs its own arithmetic. IEEE exception flags have no JavaScript equivalent.
