@@ -8,7 +8,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::to_boolean;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, RegExpMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_get::immediate;
 use jillclimb_regexp_host::PatternHost;
 use jillclimb_regexp_slots::Target;
@@ -125,7 +125,7 @@ impl Construction {
         H: HeapHost + PatternHost,
     {
         loop {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             match next {
                 Next::Identity(id) => {
                     return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(id))));
@@ -390,7 +390,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + PatternHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let mut state = Construction {
         source: call.arg(0),
         flags: call.arg(1),
@@ -436,7 +436,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + PatternHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(v) => v,
         Err(e) => return Ok(CallStep::Complete(BuiltinStep::Throw(e))),

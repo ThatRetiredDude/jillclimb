@@ -49,19 +49,24 @@ fn snapshots_resume_in_isolation() {
             after.budget().used(Resource::Fuel)
         );
 
-        let mut stricter = Policy::permissive();
-        stricter.set(Resource::Fuel, Limit::Finite(spent));
-        let restricted = run(Realm::restore(
-            &host,
-            &stricter,
-            &checkpoint,
-            &mut output.input(),
-        ))
-        .unwrap();
-        assert!(matches!(
-            run(restricted.execute(&program)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        for limit in [0, spent - 1, spent] {
+            let mut stricter = Policy::permissive();
+            stricter.set(Resource::Fuel, Limit::Finite(limit));
+            let restricted = run(Realm::restore(
+                &host,
+                &stricter,
+                &checkpoint,
+                &mut output.input(),
+            ))
+            .unwrap();
+            let saved = restricted.snapshot(&mut Output::new(encoding)).unwrap();
+            assert_eq!(saved.budget().used(Resource::Fuel), spent);
+            assert_eq!(
+                saved.budget().policy().limit(Resource::Fuel),
+                Limit::Finite(spent)
+            );
+            assert!(jillclimb_host::poll(restricted.execute(&program)).is_pending());
+        }
         let (_, truncated) = output.bytes().split_last().unwrap();
         assert!(matches!(
             run(Realm::restore(
@@ -335,6 +340,65 @@ fn promise_reactions() {
     }
 }
 
+/// A REPL can close a turn with both a queued job and a dormant await.
+/// A later turn resolves the gate once. Restoring before and after that
+/// turn preserves the suspended locals, effect order and spent fuel.
+#[test]
+fn background_promise_between_turns() {
+    let policy = Policy::default();
+    let [start, resolve, inspect] = [
+        "let release, trace = '';
+         const gate = new Promise(resolve => { release = resolve; });
+         async function work(seed) {
+             trace += 'start';
+             const delta = await gate;
+             trace += '/wake';
+             return seed + delta;
+         }
+         work(40).then(n => { trace += '/' + n; });
+         Promise.resolve().then(() => { trace += '/queued'; });
+         trace === 'start'",
+        "release(2); release(99); trace === 'start/queued'",
+        "trace === 'start/queued/wake/42'",
+    ]
+    .map(|source| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap());
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let restore = |realm: &Realm<'_, Local>| {
+            let mut data = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut data).unwrap();
+            assert_eq!(checkpoint.budget().used(Resource::Jobs), 1);
+            run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut data.input(),
+            ))
+            .unwrap()
+        };
+        let original = Realm::new(&Local, &policy);
+        assert_eq!(run(original.execute(&start)).unwrap(), Value::Boolean(true));
+        let dormant = restore(&original);
+        for realm in [&original, &dormant] {
+            assert!(run(realm.run_next_job()).unwrap());
+            assert!(!run(realm.run_next_job()).unwrap());
+            assert_eq!(run(realm.execute(&resolve)).unwrap(), Value::Boolean(true));
+        }
+        let ready = restore(&dormant);
+        drop(dormant);
+        let [live, restored] = [&original, &ready].map(|realm| {
+            assert!(run(realm.run_next_job()).unwrap());
+            assert!(run(realm.run_next_job()).unwrap());
+            assert!(!run(realm.run_next_job()).unwrap());
+            assert_eq!(run(realm.execute(&inspect)).unwrap(), Value::Boolean(true));
+            let mut data = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut data).unwrap();
+            (checkpoint.budget().used(Resource::Fuel), data)
+        });
+        assert_eq!(live.0, restored.0);
+        assert_eq!(live.1.bytes(), restored.1.bytes());
+    }
+}
+
 /// A queued callback from one retained program updates a constructor's
 /// private binding from another. All aliases observe the restored binding.
 #[test]
@@ -356,17 +420,34 @@ fn closure_jobs_across_programs() {
         );
         let mut output = Output::new(encoding);
         let checkpoint = original.snapshot(&mut output).unwrap();
-        for resource in [
-            Resource::SourceBytes,
-            Resource::BytecodeBytes,
-            Resource::VerifyWork,
-        ] {
+        for resource in [Resource::SourceBytes, Resource::BytecodeBytes] {
             let mut stricter = Policy::permissive();
             stricter.set(resource, Limit::Finite(0));
             assert!(matches!(
                 run(Realm::restore(&Local,&stricter,&checkpoint,&mut output.input())),
                 Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource
             ));
+        }
+        // Reopening both saved images needs no additional guest work credit.
+        let mut tighter = policy.clone();
+        for resource in [Resource::ImportBytes, Resource::VerifyWork, Resource::Fuel] {
+            tighter.set(resource, Limit::Finite(checkpoint.budget().used(resource)));
+        }
+        let restored_at_limit = run(Realm::restore(
+            &Local,
+            &tighter,
+            &checkpoint,
+            &mut output.input(),
+        ))
+        .unwrap();
+        let at_limit = restored_at_limit
+            .snapshot(&mut Output::new(encoding))
+            .unwrap();
+        for &resource in Resource::ALL {
+            assert_eq!(
+                at_limit.budget().used(resource),
+                checkpoint.budget().used(resource)
+            );
         }
         let restored = run(Realm::restore(
             &Local,

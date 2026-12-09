@@ -6,8 +6,8 @@ use std::convert::Infallible;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
+    Atom, CompileOptions, Limit, Policy, Realm, Resource, SnapshotError, SnapshotReader,
+    SnapshotRecordError, SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -100,10 +100,7 @@ fn resume_collections() {
             &mut out.input(),
         ))
         .unwrap();
-        assert!(matches!(
-            run(limited.run_next_job()),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        assert!(jillclimb_host::poll(limited.run_next_job()).is_pending());
     }
 }
 

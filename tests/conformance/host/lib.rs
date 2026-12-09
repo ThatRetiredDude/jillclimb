@@ -4,7 +4,9 @@
 use std::collections::TryReserveError;
 use std::future::Future;
 use std::pin::pin;
-use std::task::{Context, Poll, Waker};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::task::{Context, Poll, Wake, Waker};
 
 use jillclimb_interpreter::{Host, Limit, Policy, Resource};
 
@@ -30,6 +32,16 @@ impl jillclimb_interpreter::ExtensionHost for Local {}
 
 implement_storage!(Local);
 
+/// Observe notifications issued to an executor by a suspended operation.
+#[derive(Default)]
+pub struct Wakes(pub AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, SeqCst);
+    }
+}
+
 /// Let public suites finish long-running assertions while keeping the default
 /// memory, compilation and other limits. Bazel bounds test duration.
 pub fn conformance_policy() -> Policy {
@@ -46,12 +58,17 @@ pub fn run<F>(future: F) -> F::Output
 where
     F: Future,
 {
-    let mut future = pin!(future);
-    match future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
+    match poll(pin!(future)) {
         Poll::Ready(output) => output,
         Poll::Pending => panic!("unexpected suspension with local host"),
     }
+}
+
+/// Poll once with the local executor. Pass a pinned borrow to retain
+/// a parked task, or transfer ownership to cancel it on suspension.
+pub fn poll<F>(future: F) -> Poll<F::Output>
+where
+    F: Future,
+{
+    pin!(future).poll(&mut Context::from_waker(Waker::noop()))
 }

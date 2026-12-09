@@ -9,10 +9,7 @@ use core::pin::pin;
 use jillclimb_bytecode::{CodeHost, Function, FunctionId, Goal, Program};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
-use jillclimb_snapshot::{
-    Decoder, Encoder, MigrationError, MigrationIssue, Reader, Section, SnapshotAnchor,
-    SnapshotError, SnapshotOrigin, SnapshotRecordError, SnapshotVersion, Store, Writer,
-};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
 use jillclimb_value::{ObjectId, StringId, Value};
 
 /// Return exclusively owned, initialized slots. Both slice views must expose
@@ -244,7 +241,7 @@ impl<H: ProgramHost> Programs<H> {
         let index = usize::try_from(self.count).map_err(|_| Fault::Overflow)?;
         if size <= self.slots.capacity() {
             let target = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             *target = ProgramSlot::new(code, origin);
             self.count = count;
             return Ok(id);
@@ -255,7 +252,7 @@ impl<H: ProgramHost> Programs<H> {
             size,
             bound,
         )?;
-        budget.charge(host, Resource::Fuel, capacity)?;
+        budget.charge_fuel(host, capacity).await?;
         let (buffer, mut memory) =
             pin!(budget.storage(host, capacity, || host.program_buffer(capacity))).await?;
         let mut slots = Storage::accepted(buffer, capacity);
@@ -312,11 +309,11 @@ impl<H: ProgramHost> Programs<H> {
         }
         let mut slots = self.occupied()?;
         while let Some((last, prior)) = slots.split_last() {
-            input.work(1)?;
+            input.check()?;
             if let Some(meta) = last.meta {
                 check(input, meta)?;
                 for earlier in prior {
-                    input.work(1)?;
+                    input.check()?;
                     if earlier.meta == Some(meta) {
                         return Err(SnapshotError::Invalid);
                     }
@@ -341,7 +338,7 @@ impl<H: ProgramHost> Programs<H> {
         }
         let slots = self.occupied()?;
         for (index, slot) in slots.iter().enumerate() {
-            input.work(1)?;
+            input.check()?;
             if let Some(history) = slot.load {
                 let code = CodeId(u32::try_from(index).map_err(|_| SnapshotError::Invalid)?);
                 Origin::require_source(history.referrer, slots).map_err(SnapshotError::link)?;
@@ -408,7 +405,6 @@ impl<H: ProgramHost> Programs<H> {
         R: Reader,
     {
         let mut expected = decoder.expected(Resource::Modules);
-        let schema = SlotSchema::for_origin(decoder.origin(), expected)?;
         let count = decoder.u32()?;
         let size = usize::try_from(count).map_err(|_| SnapshotError::Invalid)?;
         let capacity = usize::try_from(decoder.u32()?).map_err(|_| SnapshotError::Invalid)?;
@@ -425,17 +421,12 @@ impl<H: ProgramHost> Programs<H> {
             budget.check(host)?;
             return Ok(Self::new());
         }
-        decoder.require_store::<ProgramSlot<H::BytecodeBuffer>>(
-            budget,
-            Store::Programs,
-            capacity,
-            capacity,
-        )?;
+        decoder.require_store::<ProgramSlot<H::BytecodeBuffer>>(budget, capacity)?;
         decoder.require_remaining(
             size.checked_mul(size_of::<u32>())
                 .ok_or(SnapshotError::Invalid)?,
         )?;
-        decoder.work(capacity)?;
+        decoder.check()?;
         let mut modules = budget.reserve(host, Resource::Modules, expected)?;
         let (buffer, mut memory) =
             pin!(modules.storage(host, capacity, || host.program_buffer(capacity))).await?;
@@ -451,22 +442,30 @@ impl<H: ProgramHost> Programs<H> {
                 .split_at_mut_checked(index)
                 .ok_or(Fault::Capacity)?;
             let slot = rest.first_mut().ok_or(Fault::Capacity)?;
-            let origin = schema.read_origin(decoder)?;
-            let (code, guard) =
-                pin!(Program::read_retained_snapshot(host, &mut memory, decoder)).await?;
+            let origin = match decoder.u8()? {
+                0 => Origin::Source,
+                1 => Origin::Detached,
+                2 => Origin::Inherited(CodeId(decoder.u32()?)),
+                _ => return Err(SnapshotRecordError::Reference.into()),
+            };
+            let (code, guard) = pin!(Program::read_snapshot(host, &mut memory, decoder)).await?;
             let id = CodeId(u32::try_from(index).map_err(|_| SnapshotRecordError::Size)?);
             let goal = code.options().goal;
             origin
                 .resolve(id, goal, prior)
                 .map_err(SnapshotError::link)?;
             let module = goal == Goal::Module;
-            let meta = schema.read_meta(decoder, module)?;
+            let meta = if module && decoder.flag()? {
+                Some(ObjectId::new(decoder.u32()?))
+            } else {
+                None
+            };
             let mut load = None;
             if module {
                 expected = expected
                     .checked_sub(1)
                     .ok_or(SnapshotRecordError::Usage(Resource::Modules))?;
-                if matches!(schema, SlotSchema::Referrers) && decoder.flag()? {
+                if decoder.flag()? {
                     load = Some(History::read(decoder, id, origin, prior)?);
                 }
             }
@@ -736,118 +735,10 @@ impl History {
             .check_root(id, origin, Goal::Module)
             .map_err(SnapshotError::link)?;
         Origin::require_source(referrer, prior).map_err(SnapshotError::link)?;
-        if Self::find(prior, referrer, specifier, || input.work(1))?.is_some() {
+        if Self::find(prior, referrer, specifier, || input.check())?.is_some() {
             return Err(SnapshotError::Invalid);
         }
         Ok(history)
-    }
-}
-
-/// The code ID is always the row index. Module accounting began within
-/// realm v2, module metadata in v8 and load history in v13.
-#[derive(Clone, Copy)]
-enum SlotSchema {
-    Scripts,
-    Modules,
-    ImportMeta,
-    Referrers,
-}
-
-impl SlotSchema {
-    const UNCOUNTED: MigrationError = MigrationError::Record {
-        section: Section::Programs,
-        at: 432,
-        issue: MigrationIssue::WriterMismatch,
-    };
-
-    const fn for_origin(origin: SnapshotOrigin, modules: usize) -> Result<Self, MigrationError> {
-        use SnapshotVersion::{V1, V2, V3, V4, V5, V8, V9, V11, V12, V13, V14};
-
-        match origin.version() {
-            V1 => Err(MigrationError::Incompatible {
-                section: Section::Programs,
-                from: V1,
-            }),
-            V2 => {
-                let Some(writer) = origin.key() else {
-                    return Err(MigrationError::UnknownWriter);
-                };
-                match (writer.anchor(), writer.ordinal()) {
-                    (SnapshotAnchor::Original, 314..=431) => {
-                        if modules != 0 {
-                            return Err(Self::UNCOUNTED);
-                        }
-                        Ok(Self::Scripts)
-                    }
-                    (SnapshotAnchor::Original, 432..=450) => Ok(Self::Modules),
-                    _ => Err(MigrationError::UnknownWriter),
-                }
-            }
-            V3 | V4 | V5 => Ok(Self::Modules),
-            V8 | V9 | V11 | V12 => Ok(Self::ImportMeta),
-            V13 | V14 => Ok(Self::Referrers),
-        }
-    }
-
-    /// Through v12, the first atom of a slot is its bytecode version.
-    /// These writers did not grant dynamic imports. Preserve the code ID
-    /// and static metadata without inventing a referrer or a previous load.
-    fn read_origin<H, R>(
-        self,
-        decoder: &mut Decoder<'_, H, R>,
-    ) -> Result<Origin, SnapshotError<H::Error, R::Error>>
-    where
-        H: Host,
-        R: Reader,
-    {
-        match self {
-            Self::Scripts | Self::Modules | Self::ImportMeta => Ok(Origin::Detached),
-            Self::Referrers => match decoder.u8()? {
-                0 => Ok(Origin::Source),
-                1 => Ok(Origin::Detached),
-                2 => Ok(Origin::Inherited(CodeId(decoder.u32()?))),
-                _ => Err(SnapshotRecordError::Reference.into()),
-            },
-        }
-    }
-
-    fn read_meta<H, R>(
-        mut self,
-        decoder: &mut Decoder<'_, H, R>,
-        module: bool,
-    ) -> Result<Option<ObjectId>, SnapshotError<H::Error, R::Error>>
-    where
-        H: Host,
-        R: Reader,
-    {
-        let meta =
-            if matches!(self, Self::ImportMeta | Self::Referrers) && module && decoder.flag()? {
-                Some(ObjectId::new(decoder.u32()?))
-            } else {
-                None
-            };
-        loop {
-            self = match self {
-                Self::Scripts => {
-                    decoder.work(1)?;
-                    if module {
-                        return Err(Self::UNCOUNTED.into());
-                    }
-                    Self::Modules
-                }
-                Self::Modules => {
-                    // Before v8 no module could have initialized an
-                    // import.meta object. Preserve this uninitialized state.
-                    decoder.work(1)?;
-                    Self::ImportMeta
-                }
-                Self::ImportMeta => {
-                    decoder.work(1)?;
-                    Self::Referrers
-                }
-                Self::Referrers => return Ok(meta),
-            };
-        }
     }
 }
 

@@ -465,7 +465,7 @@ impl<H: CollectionHost> Collections<H> {
                     } else {
                         Some(input.value()?)
                     };
-                    let found = self.search(id, key, || input.work(1))?;
+                    let found = self.search(id, key, || input.check())?;
                     if found.value().is_some() {
                         return Err(SnapshotError::Invalid);
                     }
@@ -495,7 +495,7 @@ impl<H: CollectionHost> Collections<H> {
         R: Reader,
     {
         for position in 0..self.used {
-            input.work(1)?;
+            input.check()?;
             let index = u32::try_from(position).map_err(|_| Fault::Overflow)?;
             match self.slot(index)? {
                 Slot::Table(t) => {

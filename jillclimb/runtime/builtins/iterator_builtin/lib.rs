@@ -8,7 +8,7 @@ use jillclimb_constructor_prototype::Step as Prototype;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, IteratorMethod};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: Step = Step::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -36,7 +36,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if method == IteratorMethod::Constructor {
         return pin!(constructor(host, budget, heap, call.new_target)).await;
     }
@@ -128,7 +128,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     match next.0 {
         Next::Lazy(next) => {
             let step = pin!(next.resume(host, budget, heap, result)).await?;

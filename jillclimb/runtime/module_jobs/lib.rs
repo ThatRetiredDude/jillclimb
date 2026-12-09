@@ -238,7 +238,7 @@ where
             return Err(SnapshotError::Invalid);
         };
         SnapshotError::require_link(programs.owns_namespace(CodeId(program), namespace))?;
-        if environments.module_evaluation(program, || input.work(1))? != expected {
+        if environments.module_evaluation(program, || input.check())? != expected {
             return Err(SnapshotError::Invalid);
         }
         Ok(())

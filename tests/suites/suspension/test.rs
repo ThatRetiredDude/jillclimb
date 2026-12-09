@@ -343,6 +343,34 @@ fn failed_requests() {
     }
 }
 
+/// Snapshot preflight borrows only the slot table and can stop between
+/// two parked frames without charging fuel or consuming either frame.
+#[test]
+fn inspect_parked_contexts() {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut store = Suspensions::new();
+    for owner in [FIRST, SECOND] {
+        run(store.restore(&host, &mut budget, image(owner))).unwrap();
+    }
+    let before = host.state.views.load(SeqCst);
+    assert!(
+        store
+            .any_context(&host, |&id| id == SECOND.index())
+            .unwrap()
+    );
+    assert_eq!(host.state.views.load(SeqCst), before + 1);
+    assert!(matches!(
+        store.any_context(&host, |_| {
+            host.state.cancelled.store(true, SeqCst);
+            false
+        }),
+        Err(Fault::Cancelled)
+    ));
+    assert_eq!(store.len(), 2);
+    assert_eq!(budget.used(Resource::Fuel), 0);
+}
+
 /// Cancellation from any stable host slice view leaves the caller and
 /// original snapshot entry intact with all live capacity accounted for.
 #[test]
@@ -387,8 +415,8 @@ fn cancelled_view() {
     }
 }
 
-/// Snapshot import rejects duplicate owners and charges live frames and
-/// snapshot work. Removing the middle entry cannot change guest identities.
+/// Restore rejects duplicate owners and accounts for live frames and storage.
+/// Removing the middle entry cannot change guest identities.
 #[test]
 fn restore() {
     let host = Storage::default();
@@ -412,7 +440,6 @@ fn restore() {
     assert_eq!(budget.used(Resource::Frames), 0);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
     for resource in [
-        Resource::SnapshotWork,
         Resource::Frames,
         Resource::MemoryBytes,
         Resource::HostOperations,
@@ -482,7 +509,7 @@ async fn decode(
         input,
         &FrameCheck::Owner,
         |input, _, saved| {
-            input.work(1)?;
+            input.check()?;
             let expected = image(saved.owner);
             if expected.arguments != saved.arguments || expected.registers != saved.registers {
                 return Err(SnapshotError::Invalid);

@@ -10,7 +10,7 @@ use jillclimb_collection::{
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_iterator_record::{Progress, Record};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -85,7 +85,7 @@ impl Resume {
     where
         H: HeapHost + CollectionHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let task = self.task;
         let value = match result {
             Ok(value) => value,

@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "numeric",
+    src = "lib.rs",
+    visibility = [
+        "//tests/suites/wasm_numeric:__pkg__",
+        "//willclimb:__subpackages__",
+    ],
+    deps = [
+        "//lib/runtime/float",
+        "//willclimb/runtime/numeric/real",
+        "//willclimb/runtime/numeric/simd",
+        "//willclimb/runtime/value",
+    ],
+)

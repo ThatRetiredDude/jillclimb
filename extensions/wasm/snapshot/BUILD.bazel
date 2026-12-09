@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "snapshot",
+    src = "lib.rs",
+    visibility = ["//extensions/wasm:__pkg__"],
+    deps = [
+        "//jillclimb",
+        "//willclimb",
+    ],
+)

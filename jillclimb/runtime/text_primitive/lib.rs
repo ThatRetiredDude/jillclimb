@@ -10,7 +10,7 @@ use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, CallStep};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{BigIntMethod, Builtin, Intrinsic};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::Value;
 
@@ -68,7 +68,7 @@ where
             converted(host, budget, heap, step)
         }
         Phase::Integer => {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             match result {
                 Ok(value @ Value::String(_)) => Ok(Complete(Return(value))),
                 Err(thrown) => Ok(Complete(Throw(thrown))),

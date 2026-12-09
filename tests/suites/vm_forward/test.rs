@@ -3,13 +3,13 @@
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    CompileOptions, Fault, Limit, Policy, Realm, Resource, Value, compile,
 };
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::Budget;
 use jillclimb_programs::Programs;
 
-/// Constructor checks follow private targets. Snapshot readers can meter
+/// Constructor checks follow private targets. Snapshot readers can cancel
 /// every hop independently of evaluation fuel, including the final target.
 #[test]
 fn constructor_work() {
@@ -34,15 +34,10 @@ fn constructor_work() {
         );
         let mut remaining = 1000_u32;
         let result = jillclimb_vm_forward::is_constructor_with(&heap, &programs, id, || {
-            remaining = remaining
-                .checked_sub(1)
-                .ok_or(Fault::Exhausted(Resource::SnapshotWork))?;
+            remaining = remaining.checked_sub(1).ok_or(Fault::Cancelled)?;
             Ok(())
         });
-        assert!(matches!(
-            result,
-            Err(Fault::Exhausted(Resource::SnapshotWork))
-        ));
+        assert!(matches!(result, Err(Fault::Cancelled)));
         assert_eq!(remaining, 0);
     }
 }
@@ -141,14 +136,9 @@ fn hostile_length() {
     .unwrap();
     let mut trusted = Policy::permissive();
     trusted.set(Resource::MemoryBytes, Limit::Finite(16 * 1024 * 1024));
-    for (policy, expected) in [
-        (Policy::default(), Resource::Fuel),
-        (trusted, Resource::MemoryBytes),
-    ] {
+    for policy in [Policy::default(), trusted] {
         let realm = Realm::new(&Local, &policy);
-        assert!(
-            matches!(run(realm.execute(&program)), Err(ExecutionError::Fault(Fault::Exhausted(r))) if r==expected)
-        );
+        assert!(jillclimb_host::poll(realm.execute(&program)).is_pending());
     }
 }
 

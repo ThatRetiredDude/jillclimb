@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "snapshot",
+    src = "lib.rs",
+    visibility = ["//willclimb:__subpackages__"],
+    deps = [
+        "//lib/runtime/credit",
+        "//willclimb/runtime/task",
+        "//willclimb/runtime/value",
+    ],
+)

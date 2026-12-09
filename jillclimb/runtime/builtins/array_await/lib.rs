@@ -113,11 +113,11 @@ where
     .ok_or(SnapshotError::Invalid)?;
 
     // Only a custom constructor can return an arbitrary existing object.
-    // Bound chains cost one snapshot work unit per hop, just as in the VM.
+    // Check cancellation at every hop through a bound chain.
     let realm = heap.realm_of(callee)?;
     let custom = if let Value::Object(id) = receiver {
         id != heap.intrinsic_in(realm, Intrinsic::Array)?
-            && jillclimb_vm_forward::is_constructor_with(heap, programs, id, || input.work(1))?
+            && jillclimb_vm_forward::is_constructor_with(heap, programs, id, || input.check())?
     } else {
         false
     };

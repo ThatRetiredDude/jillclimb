@@ -346,7 +346,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = receiver else {
         return Ok(CallStep::Complete(TYPE_ERROR));
     };
@@ -370,7 +370,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),
@@ -415,7 +415,7 @@ where
     H: HeapHost,
 {
     loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let mut part = match input {
             Input::Value(value) => Part::Primitive(value),
             Input::Read(id, method) => {

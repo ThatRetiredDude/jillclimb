@@ -8,7 +8,7 @@ use core::pin::pin;
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::HeapHost;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_temporal_object::Context;
 use jillclimb_value::{ObjectId, Value};
@@ -46,7 +46,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    cx.budget.charge(cx.host, Resource::Fuel, 1)?;
+    cx.budget.charge_fuel(cx.host, 1).await?;
     let (object, name, cast) = match request {
         Request::Property(id, key, cast) => (id, key, cast),
         Request::String(id) => {

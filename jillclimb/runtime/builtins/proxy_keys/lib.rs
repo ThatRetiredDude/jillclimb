@@ -11,7 +11,7 @@ use jillclimb_heap::{Heap, HeapHost, KeyBuilder, Keys, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_key_list::{Array, List};
 use jillclimb_key_scope::KeyScope;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_proxy_trap::{Method, reflect};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -276,7 +276,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let step = pin!(jillclimb_proxy_trap::lookup(
         host,
         budget,
@@ -307,7 +307,7 @@ where
     async move {
         let mut scope = scope?;
         let (budget, heap) = scope.parts();
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let value = match result {
             Ok(value) => value,
             Err(error) => {

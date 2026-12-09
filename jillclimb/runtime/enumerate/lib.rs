@@ -511,7 +511,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(iterator) = enumerator else {
         return Err(Fault::InvalidState);
     };
@@ -569,7 +569,7 @@ where
     async move {
         let mut scope = scope?;
         let (budget, heap) = scope.parts();
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let initial = state.scan.initial;
         if heap.for_in(initial.iterator)? != initial.state {
             return Err(Fault::InvalidState);

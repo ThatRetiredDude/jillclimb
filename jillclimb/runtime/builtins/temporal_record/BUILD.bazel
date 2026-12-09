@@ -5,7 +5,7 @@ interpreter_library(
     src = "lib.rs",
     visibility = [
         "//jillclimb:__subpackages__",
-        "//tests/suites/snapshot_history/nested:__pkg__",
+        "//tests/suites/snapshot:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/builtins/temporal",

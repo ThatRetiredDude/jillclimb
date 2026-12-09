@@ -1,0 +1,274 @@
+//! Save the module catalog in JavaScript handle order, then the Wasm store.
+//! Capture both interpreters together between top-level executions.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::mem::size_of;
+use core::pin::pin;
+
+use jillclimb_interpreter::{ExecutionError, ExtensionId, ObjectId, Realm, Runtime};
+use willclimb_interpreter::{
+    self as wasm, Buffer, Error, Host, Limit, Limits, Module, ParseError, Policy, Record, Resource,
+    SnapshotReader, SnapshotWriter, Store, Value, module,
+};
+
+pub const SNAPSHOT_VERSION: u32 = 1;
+
+/// Fallible, in-memory storage for immutable modules. References must
+/// remain stable until the store is dropped. No I/O.
+pub trait Modules: Host + Sized {
+    fn retain(&self, module: Module<Self>) -> Result<&Module<Self>, Error>;
+}
+
+/// Authenticate this header, its record stream and the associated JS
+/// checkpoint and stream together. The JS heap owns callback identities,
+/// externrefs and the latest bytes of exposed memory buffers.
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    pub version: u32,
+    pub store: wasm::Checkpoint,
+    pub binding: ObjectId,
+    pub limits: Limits,
+    pub capacity: usize,
+    pub modules: usize,
+    pub instances: usize,
+    pub bytes: usize,
+}
+impl Checkpoint {
+    /// Grant this service only to the private function from the exact paired
+    /// JS snapshot. The caller must authenticate the pair before restoring.
+    pub fn trusted_rebind<J>(
+        &self,
+        realm: &Realm<'_, J>,
+        service: ExtensionId,
+    ) -> Result<(), ExecutionError<J::Error>>
+    where
+        J: Runtime,
+    {
+        realm.bind_function(realm.trusted_restored_object(self.binding)?, Some(service))
+    }
+}
+
+struct Output<'a, W> {
+    writer: &'a mut W,
+    bytes: usize,
+    limit: Limit,
+}
+impl<W: SnapshotWriter> SnapshotWriter for Output<'_, W> {
+    fn write(&mut self, record: Record<'_>) -> Result<(), Error> {
+        self.bytes = self
+            .bytes
+            .checked_add(record.width()?)
+            .ok_or(Error::Overflow)?;
+        if self.limit < Limit::Finite(self.bytes) {
+            return Err(Error::Limit(Resource::SnapshotBytes));
+        }
+        self.writer.write(record)
+    }
+}
+
+pub struct Restored<'a, H: Modules> {
+    pub store: Store<'a, H>,
+    pub modules: H::Buffer<&'a Module<H>>,
+    pub limits: Limits,
+}
+
+pub fn save<H>(
+    store: &Store<'_, H>,
+    modules: &[&Module<H>],
+    binding: ObjectId,
+    capacity: usize,
+    limits: Limits,
+    writer: &mut impl SnapshotWriter,
+) -> Result<Checkpoint, Error>
+where
+    H: Modules,
+{
+    let mut out = Output {
+        writer,
+        bytes: 0,
+        limit: store.policy().limit(Resource::SnapshotBytes),
+    };
+    for m in modules {
+        out.write(Record::Bytes(m.view().bytes))?;
+    }
+    let sources = store.sources();
+    let instances = sources.len();
+    let mut work = allowance(store.policy(), Resource::VerifyWork);
+    for bytes in sources {
+        // Identity lookup avoids comparing arbitrarily large binaries.
+        let mut id = None;
+        for (i, m) in modules.iter().enumerate() {
+            work = work
+                .checked_sub(1)
+                .ok_or(Error::Limit(Resource::VerifyWork))?;
+            if core::ptr::eq(bytes, m.view().bytes) {
+                id = Some(i);
+                break;
+            }
+        }
+        out.write(Record::Count(id.ok_or(Error::InvalidState)?))?;
+    }
+    Ok(Checkpoint {
+        version: SNAPSHOT_VERSION,
+        store: store.snapshot(&mut out)?,
+        modules: modules.len(),
+        instances,
+        capacity,
+        limits,
+        binding,
+        bytes: out.bytes,
+    })
+}
+
+pub async fn restore<'a, H>(
+    host: &'a H,
+    mut policy: Policy,
+    mut limits: Limits,
+    saved: &Checkpoint,
+    reader: &mut impl SnapshotReader,
+) -> Result<Restored<'a, H>, Error>
+where
+    H: Modules,
+{
+    if saved.version != SNAPSHOT_VERSION || saved.store.version != wasm::SNAPSHOT_VERSION {
+        return Err(Error::SnapshotVersion);
+    }
+    for &r in Resource::ALL {
+        policy.set(r, policy.limit(r).min(saved.store.policy.limit(r)));
+    }
+    for (r, n) in [
+        (Resource::Modules, saved.instances),
+        (Resource::SnapshotBytes, saved.bytes),
+        (Resource::Fuel, saved.store.fuel),
+        (Resource::MemoryBytes, saved.store.memory),
+    ] {
+        if policy.limit(r) < Limit::Finite(n) {
+            return Err(Error::Limit(r));
+        }
+    }
+    limits.bytes = limits.bytes.min(saved.limits.bytes);
+    limits.work = limits.work.min(saved.limits.work);
+    let mut prefix = saved
+        .bytes
+        .checked_sub(saved.store.bytes)
+        .ok_or(Error::SnapshotIdentity)?;
+    let records = saved
+        .modules
+        .checked_add(saved.instances)
+        .ok_or(Error::Overflow)?;
+    if records
+        .checked_mul(8)
+        .is_none_or(|n| n > prefix || n > saved.store.memory)
+    {
+        return Err(Error::SnapshotIdentity);
+    }
+    let mut retained = saved
+        .capacity
+        .checked_mul(size_of::<Value>())
+        .ok_or(Error::Overflow)?;
+    let mut modules = host.buffer();
+    modules.reserve(saved.modules)?;
+    let mut work = allowance(&policy, Resource::VerifyWork);
+    for _ in 0..saved.modules {
+        let Record::Bytes(bytes) = next(host, reader, &mut prefix)? else {
+            return Err(Error::SnapshotIdentity);
+        };
+        let budget = Limits {
+            work: limits.work.min(work),
+            bytes: limits.bytes,
+        };
+        let mut remaining = budget;
+        let m = module::parse_metered(host, bytes, &mut remaining, &module::Layout::default())
+            .map_err(parse_error)?;
+        work = work
+            .checked_sub(
+                budget
+                    .work
+                    .checked_sub(remaining.work)
+                    .ok_or(Error::InvalidState)?,
+            )
+            .ok_or(Error::InvalidState)?;
+        retained = retained
+            .checked_add(module_size::<H>(budget, remaining)?)
+            .ok_or(Error::Overflow)?;
+        if retained > saved.store.memory {
+            return Err(Error::SnapshotIdentity);
+        }
+        modules.push(host.retain(m)?)?;
+    }
+    let mut ordered = host.buffer();
+    ordered.reserve(saved.instances)?;
+    for _ in 0..saved.instances {
+        let Record::Count(id) = next(host, reader, &mut prefix)? else {
+            return Err(Error::SnapshotIdentity);
+        };
+        ordered.push(*modules.as_ref().get(id).ok_or(Error::SnapshotIdentity)?)?;
+    }
+    if prefix != 0 {
+        return Err(Error::SnapshotIdentity);
+    }
+    // Store host keys address only guest callbacks in the paired JS heap.
+    // The JS service remains revoked until the embedder explicitly rebinds.
+    let store = pin!(Store::restore(
+        host,
+        policy,
+        &saved.store,
+        ordered.as_ref(),
+        reader,
+        |_, _, _, key| Some(key)
+    ))
+    .await?;
+    if retained != store.retained() {
+        return Err(Error::SnapshotIdentity);
+    }
+    Ok(Restored {
+        store,
+        modules,
+        limits,
+    })
+}
+
+pub fn module_size<H>(budget: Limits, remaining: Limits) -> Result<usize, Error>
+where
+    H: Modules,
+{
+    budget
+        .bytes
+        .checked_sub(remaining.bytes)
+        .and_then(|n| n.checked_add(size_of::<Module<H>>()))
+        .and_then(|n| n.checked_add(size_of::<&Module<H>>()))
+        .ok_or(Error::Overflow)
+}
+
+const fn allowance(policy: &Policy, resource: Resource) -> usize {
+    match policy.limit(resource) {
+        Limit::Finite(n) => n,
+        Limit::Unlimited => usize::MAX,
+    }
+}
+
+fn next<'s>(
+    host: &impl Host,
+    reader: &'s mut impl SnapshotReader,
+    left: &mut usize,
+) -> Result<Record<'s>, Error> {
+    if host.cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let record = reader.read()?.ok_or(Error::SnapshotIdentity)?;
+    *left = left
+        .checked_sub(record.width()?)
+        .ok_or(Error::SnapshotIdentity)?;
+    Ok(record)
+}
+
+const fn parse_error(e: ParseError) -> Error {
+    match e {
+        ParseError::Invalid | ParseError::Malformed => Error::SnapshotIdentity,
+        ParseError::Allocation => Error::Allocation,
+        ParseError::Capacity => Error::Overflow,
+        ParseError::Limit => Error::Limit(Resource::VerifyWork),
+        ParseError::Cancelled => Error::Cancelled,
+    }
+}

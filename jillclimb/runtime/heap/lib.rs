@@ -17,12 +17,8 @@ use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_private_element::{Link, Member};
 use jillclimb_property::{Change, Descriptor, Kind, Partial, array_index};
 use jillclimb_property_index::Links;
-use jillclimb_realm_roots::{Extension, IntlRoot};
 use jillclimb_segment::Segments;
-use jillclimb_snapshot::{
-    Completion, Decoder, Encoder, MigrationError, MigrationIssue, Reader, RealmSchema, Section,
-    SnapshotError, SnapshotOrigin, Traversal, Writer,
-};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Traversal, Writer};
 use jillclimb_string_index::{Index, Placement};
 use jillclimb_value::{
     ExportId, ObjectId, ParameterId, PrivateId, PropertyKey, RealmId, StringId, SymbolId, Value,
@@ -119,7 +115,6 @@ impl<H: HeapHost> Heap<H> {
             work: Work::new(),
             cursor: Cursor {
                 realm: RealmId::PRIMARY,
-                schema: RealmSchema::Standard,
                 last_global: None,
                 slots: 0,
                 replacements: 0,
@@ -475,9 +470,6 @@ impl<H: HeapHost> Heap<H> {
         let slot = self.slot(id.index())?;
         if let Entry::Symbol(description) = slot {
             return Ok(Symbol::Unique(description));
-        }
-        if let Entry::IntlSymbol { description, .. } = slot {
-            return Ok(Symbol::Unique(Some(description)));
         }
         if let Entry::RegisteredSymbol(key) = slot {
             return Ok(Symbol::Registered(key));
@@ -990,7 +982,7 @@ impl<H: HeapHost> Heap<H> {
     {
         let mut next = self.cursor.last_field;
         while let Some(index) = next {
-            input.work(1)?;
+            input.check()?;
             let link = self.field_link(index)?;
             SnapshotError::require_link(accepts(
                 self.member_functions(
@@ -1580,7 +1572,7 @@ impl<H: HeapHost> Heap<H> {
         class: ObjectId,
         receiver: ObjectId,
     ) -> Result<bool, Fault<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         self.writable(offset(receiver.index())?)?;
         let origin = self.object(class)?;
         if !matches!(origin.kind, ObjectKind::Function { .. }) {
@@ -2975,11 +2967,6 @@ impl<H: HeapHost> Heap<H> {
 }
 
 impl<H: HeapHost> Heap<H> {
-    /// Only a migrated primary root needs the reciprocal-symbol schema.
-    pub const fn snapshot_schema(&self) -> RealmSchema {
-        self.cursor.schema
-    }
-
     /// Retain allocation sizes for identical future growth and metering, but
     /// never export unpublished slots, units, or internal chain links.
     pub fn write_snapshot<W>(
@@ -2992,12 +2979,6 @@ impl<H: HeapHost> Heap<H> {
         if self.floor.is_some() || self.has_work() {
             return Err(SnapshotError::Busy);
         }
-        if self.snapshot_schema() != out.schema() {
-            return Err(out
-                .schema()
-                .error(Section::IntlFallback, MigrationIssue::WriterMismatch)
-                .into());
-        }
         out.u32(encode(self.slots.capacity())?)?;
         out.u32(encode(self.units.capacity())?)?;
         out.u32(encode(self.cursor.slots)?)?;
@@ -3006,7 +2987,6 @@ impl<H: HeapHost> Heap<H> {
             out.u16(unit)?;
         }
         let mut last_end = 0;
-        let mut observed = RealmSchema::Standard;
         let slots = self.slots()?;
         for (index, slot) in slots.iter().enumerate() {
             let record = match slot.0 {
@@ -3056,16 +3036,7 @@ impl<H: HeapHost> Heap<H> {
                     target: site.target,
                     cooked: value,
                 },
-                Entry::Root(root) => {
-                    if self.snapshot_schema() == RealmSchema::RelocatedIntl
-                        && index < const { Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() }
-                    {
-                        out.work(1)?;
-                        IntlRoot::Relocated
-                            .check_primary(index, root.ok_or(SnapshotError::Invalid)?)?;
-                    }
-                    Record::Root(root)
-                }
+                Entry::Root(root) => Record::Root(root),
                 Entry::Realm(scope) => Record::Realm(scope),
                 Entry::BoundArgument(value) => Record::BoundArgument(value),
                 Entry::RegExpHead(head) => Record::RegExpHead(head),
@@ -3085,12 +3056,6 @@ impl<H: HeapHost> Heap<H> {
                     }
                 }
                 Entry::Symbol(id) => Record::Symbol(id),
-                Entry::IntlSymbol { owner, description } => {
-                    out.work(1)?;
-                    observed =
-                        HeapSlot::relocated(slots, observed, encode(index)?, owner, description)?;
-                    Record::IntlSymbol { owner, description }
-                }
                 Entry::RegisteredSymbol(name) => Record::RegisteredSymbol(name),
                 Entry::Resource { root, action, .. } => Record::Resource { root, action },
                 Entry::Object(obj) => Record::Object {
@@ -3110,7 +3075,6 @@ impl<H: HeapHost> Heap<H> {
             };
             record.write(out)?;
         }
-        out.schema().check_heap(observed)?;
         Ok(())
     }
 
@@ -3227,13 +3191,6 @@ impl<H: HeapHost> Heap<H> {
         R: Reader,
     {
         let linked = validate.is_some();
-        if !linked && Record::primary_layout(input.origin()) {
-            return Err(MigrationError::Incompatible {
-                section: Section::Realm,
-                from: input.origin().version(),
-            }
-            .into());
-        }
         let external = |kind| match validate {
             Some(check) => SnapshotError::require_link(check(kind)),
             None => Err(SnapshotError::Invalid),
@@ -3254,7 +3211,7 @@ impl<H: HeapHost> Heap<H> {
                     target,
                 } => self.read_namespace(input, owner, name, target)?,
                 Record::Argument(item) => {
-                    input.work(1)?;
+                    input.check()?;
                     if let Some((_, value)) = item {
                         check_bigint(value, &external)?;
                     }
@@ -3266,7 +3223,7 @@ impl<H: HeapHost> Heap<H> {
                 Record::JointItem(item) => {
                     check_bigint(item.padding, &external)?;
                     let owner = capture.ok_or(SnapshotError::Invalid)?;
-                    self.check_joint_item(owner, item, || input.work(1))?;
+                    self.check_joint_item(owner, item, || input.check())?;
                     Entry::JointItem(item)
                 }
                 Record::BoundArgument(value) => {
@@ -3280,7 +3237,7 @@ impl<H: HeapHost> Heap<H> {
                     Entry::BoundArgument(value)
                 }
                 Record::ClassField(field) => {
-                    let link = self.prepare_field(field, || input.work(1))?;
+                    let link = self.prepare_field(field, || input.check())?;
                     self.cursor.last_field = Some(slot);
                     Entry::ClassField(link)
                 }
@@ -3336,7 +3293,7 @@ impl<H: HeapHost> Heap<H> {
                             .last_template
                             .is_some_and(|prev| prev >= cooked.index())
                         || self
-                            .find_template(site, self.realm_of(cooked)?, || input.work(1))?
+                            .find_template(site, self.realm_of(cooked)?, || input.check())?
                             .is_some()
                     {
                         return Err(SnapshotError::Invalid);
@@ -3354,12 +3311,8 @@ impl<H: HeapHost> Heap<H> {
                     }
                     Entry::Symbol(id)
                 }
-                Record::IntlSymbol { owner, description } => {
-                    self.accept_intl_symbol(input, linked, slot, owner, description)?;
-                    Entry::IntlSymbol { owner, description }
-                }
                 Record::RegisteredSymbol(id) => {
-                    if self.lookup_registered(id, || input.work(1))?.is_some() {
+                    if self.lookup_registered(id, || input.check())?.is_some() {
                         return Err(SnapshotError::Invalid);
                     }
                     Entry::RegisteredSymbol(id)
@@ -3417,9 +3370,6 @@ impl<H: HeapHost> Heap<H> {
         if self.cursor.units != unit_count {
             return Err(SnapshotError::Invalid);
         }
-        if let Some(schema) = input.origin().schema() {
-            schema.check_heap(self.snapshot_schema())?;
-        }
         self.check_slots(input, &external)
     }
 
@@ -3453,28 +3403,6 @@ impl<H: HeapHost> Heap<H> {
             self.set_kind(root, ObjectKind::DisposableStack(Stack::Original(list)))?;
         }
         self.push(host, budget, entry)?;
-        Ok(())
-    }
-
-    fn accept_intl_symbol<R>(
-        &mut self,
-        input: &mut Decoder<'_, H, R>,
-        linked: bool,
-        slot: u32,
-        owner: ObjectId,
-        description: StringId,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>>
-    where
-        R: Reader,
-    {
-        if !linked {
-            return Err(RealmSchema::RelocatedIntl
-                .error(Section::IntlFallback, MigrationIssue::WriterMismatch)
-                .into());
-        }
-        input.work(1)?;
-        self.cursor.schema =
-            HeapSlot::relocated(self.slots()?, self.cursor.schema, slot, owner, description)?;
         Ok(())
     }
 
@@ -3561,11 +3489,11 @@ impl<H: HeapHost> Heap<H> {
         let mut installed_end = 0;
         let mut realm = RealmId::PRIMARY;
         for (index, slot) in self.slots()?.iter().enumerate() {
-            input.work(1)?;
+            input.check()?;
             match slot.0 {
                 Entry::Realm(_) => {
                     realm = RealmId::new(encode(index.checked_add(1).ok_or(Fault::Overflow)?)?);
-                    self.check_intrinsics(&mut input.traversal(), realm, IntlRoot::Current)?;
+                    self.check_intrinsics(&mut input.traversal(), realm)?;
                 }
                 Entry::Root(Some(id)) => self.check_root(input, realm, index, id)?,
                 Entry::Export {
@@ -3580,7 +3508,7 @@ impl<H: HeapHost> Heap<H> {
                     if self.intrinsic_in(self.realm_of(ctor)?, Intrinsic::RegExp)? != ctor {
                         return Err(SnapshotError::Invalid);
                     }
-                    input.work(11)?;
+                    input.check()?;
                     if !self
                         .history_of(ctor)?
                         .valid(|id| self.string(id).map(<[u16]>::len))?
@@ -3659,7 +3587,6 @@ impl<H: HeapHost> Heap<H> {
                 | Entry::JointItem(_)
                 | Entry::String { .. }
                 | Entry::Symbol(_)
-                | Entry::IntlSymbol { .. }
                 | Entry::RegisteredSymbol(_)
                 | Entry::Resource { .. }
                 | Entry::Property(_) => {}
@@ -3752,7 +3679,7 @@ impl<H: HeapHost> Heap<H> {
             return Ok(());
         }
         for slot in self.slots()? {
-            input.work(1)?;
+            input.check()?;
             if let Entry::Object(Object {
                 kind: ObjectKind::ModuleNamespace { program: id, .. },
                 ..
@@ -3783,12 +3710,12 @@ impl<H: HeapHost> Heap<H> {
         self.namespace_value(target)?;
         let text = self.string(name)?;
         for scalar in char::decode_utf16(text.iter().copied()) {
-            input.work(1)?;
+            input.check()?;
             scalar.map_err(|_| SnapshotError::Invalid)?;
         }
         if let Some(head) = exports {
             let first = self.namespace_entry(owner, head)?;
-            if !jillclimb_namespace::precedes(text, self.string(first.name)?, || input.work(1))? {
+            if !jillclimb_namespace::precedes(text, self.string(first.name)?, || input.check())? {
                 return Err(SnapshotError::Invalid);
             }
         }
@@ -3895,7 +3822,7 @@ impl<H: HeapHost> Heap<H> {
         link.check(owner, index)?;
         let mut next = previous;
         while let Some(id) = next {
-            input.work(1)?;
+            input.check()?;
             let prior = self.private_entry(id.get())?;
             prior.check(owner, id)?;
             next = prior.previous;
@@ -3951,7 +3878,7 @@ impl<H: HeapHost> Heap<H> {
         let mut next = self.object(class)?.private;
         let mut end = start;
         while let Some(index) = next {
-            input.work(1)?;
+            input.check()?;
             let source = self.private_entry(index.get())?;
             source.check(class, index)?;
             next = source.previous;
@@ -3995,7 +3922,7 @@ impl<H: HeapHost> Heap<H> {
         let mut next = head;
         let mut adjacent = head;
         while let Some(previous) = next {
-            input.work(1)?;
+            input.check()?;
             let key = self.for_in_key(owner, previous, list)?;
             if key.name == name {
                 return Err(SnapshotError::Invalid);
@@ -4031,7 +3958,7 @@ impl<H: HeapHost> Heap<H> {
     {
         let mut next = self.cursor.last_template;
         while let Some(slot) = next {
-            input.work(1)?;
+            input.check()?;
             let Entry::Template {
                 site,
                 value: cooked,
@@ -4119,7 +4046,7 @@ impl<H: HeapHost> Heap<H> {
     where
         R: Reader,
     {
-        input.work(1)?;
+        input.check()?;
         let slot = next.ok_or(SnapshotError::Invalid)?;
         let Entry::Property(row) = self.slot(slot)? else {
             return Err(SnapshotError::Invalid);
@@ -4154,22 +4081,6 @@ impl<H: HeapHost> Heap<H> {
     /// A realm with an initialized heap must have every bootstrap root
     /// and its immutable internal brand, even when guest code has changed
     /// the root object's ordinary properties or prototype.
-    pub fn check_staged_realm<R>(
-        &self,
-        input: &mut Decoder<'_, H, R>,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>>
-    where
-        R: Reader,
-    {
-        let root = if Record::primary_layout(input.origin()) {
-            IntlRoot::at(input.origin())
-        } else {
-            IntlRoot::at(SnapshotOrigin::live(self.snapshot_schema()))
-        };
-        self.check_realm_with(&mut input.traversal(), root)
-    }
-
-    /// Verify all primary intrinsic roles after migration.
     pub fn check_realm<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
@@ -4177,14 +4088,12 @@ impl<H: HeapHost> Heap<H> {
     where
         R: Reader,
     {
-        let root = IntlRoot::at(SnapshotOrigin::live(self.snapshot_schema()));
-        self.check_realm_with(&mut input.traversal(), root)
+        self.check_realm_with(&mut input.traversal())
     }
 
     fn check_realm_with<C>(
         &self,
         work: &mut Traversal<'_, H>,
-        intl: IntlRoot,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         let strings = self.strings()?;
         for field in IteratorField::METHODS
@@ -4199,24 +4108,22 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         for &symbol in WellKnownSymbol::ALL {
-            work.spend(1).map_err(Stop::fault)?;
+            work.check().map_err(Stop::fault)?;
             self.well_known(symbol).map_err(SnapshotError::link)?;
         }
-        self.check_intrinsics(work, RealmId::PRIMARY, intl)
+        self.check_intrinsics(work, RealmId::PRIMARY)
     }
 
     fn check_intrinsics<C>(
         &self,
         work: &mut Traversal<'_, H>,
         realm: RealmId,
-        intl: IntlRoot,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         for &name in Intrinsic::ALL {
-            work.spend(1).map_err(Stop::fault)?;
+            work.check().map_err(Stop::fault)?;
             let id = self
                 .intrinsic_in(realm, name)
                 .map_err(SnapshotError::link)?;
-            intl.check_primary(name.index(), id.index())?;
             let kind = self.kind(id)?;
             let valid = if name == Intrinsic::ArrayPrototype {
                 matches!(kind, ObjectKind::Array { .. })
@@ -4227,15 +4134,7 @@ impl<H: HeapHost> Heap<H> {
             } else if name == Intrinsic::NumberPrototype {
                 matches!(kind,ObjectKind::Number(n) if n.to_bits()==0)
             } else if name == Intrinsic::Intl {
-                match intl {
-                    IntlRoot::Ordinary(_) => matches!(kind, ObjectKind::Ordinary),
-                    IntlRoot::Adjacent(_) | IntlRoot::Current => {
-                        matches!(kind, ObjectKind::Intl { fallback } if fallback.index().checked_add(1) == Some(id.index()))
-                    }
-                    IntlRoot::Relocated => {
-                        matches!(kind, ObjectKind::Intl { fallback } if fallback.index() > id.index())
-                    }
-                }
+                matches!(kind, ObjectKind::Intl { fallback } if fallback.index().checked_add(1) == Some(id.index()))
             } else if let ObjectKind::Builtin(b) = kind {
                 b.original() == Some(name)
                     && (name != Intrinsic::ThrowTypeError || !self.extensible(id)?)
@@ -4247,7 +4146,7 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         for &builtin in Builtin::ALL {
-            work.spend(1).map_err(Stop::fault)?;
+            work.check().map_err(Stop::fault)?;
             let Some(name) = builtin.original() else {
                 continue;
             };
@@ -4269,13 +4168,6 @@ impl<H: HeapHost> Heap<H> {
         R: Reader,
     {
         let first = offset(realm.index())?;
-        if realm == RealmId::PRIMARY
-            && (Record::primary_layout(input.origin())
-                || self.snapshot_schema() == RealmSchema::RelocatedIntl)
-        {
-            input.work(1)?;
-            IntlRoot::at(input.origin()).check_primary(index, id)?;
-        }
         // Owner equality separates different tables. Within this fixed-size
         // table every original object and well-known symbol must be distinct.
         for slot in self
@@ -4283,7 +4175,7 @@ impl<H: HeapHost> Heap<H> {
             .get(first..index)
             .ok_or(SnapshotError::Invalid)?
         {
-            input.work(1)?;
+            input.check()?;
             if matches!(slot.0,Entry::Root(Some(prior)) if prior==id) {
                 return Err(SnapshotError::Invalid);
             }
@@ -4348,7 +4240,7 @@ impl<H: HeapHost> Heap<H> {
         let mut remaining = self.cursor.slots;
         let mut next = object.prototype;
         while let Some(parent) = next {
-            input.work(1)?;
+            input.check()?;
             remaining = remaining.checked_sub(1).ok_or(SnapshotError::Invalid)?;
             next = self.object(parent)?.prototype;
             if parent.index() < index {
@@ -4618,7 +4510,7 @@ impl<H: HeapHost> Heap<H> {
     {
         let mut index = head;
         while index > floor {
-            input.work(1)?;
+            input.check()?;
             let Entry::Argument { count, item } = self.slot(index)? else {
                 return Ok(false);
             };
@@ -4656,7 +4548,7 @@ impl<H: HeapHost> Heap<H> {
         } else if joint.state == GeneratorState::SuspendedYield {
             let mut live = false;
             for i in 0..joint.count {
-                input.work(1)?;
+                input.check()?;
                 if !self.joint_item(ObjectId::new(index), i)?.done {
                     live = true;
                     break;
@@ -4696,7 +4588,7 @@ impl<H: HeapHost> Heap<H> {
         let cursor = Segments::from_slots(self.string(locale)?, self.string(granularity)?)
             .ok_or(SnapshotError::Invalid)?;
         cursor
-            .at_boundary(self.string(text)?, index, || input.work(1))?
+            .at_boundary(self.string(text)?, index, || input.check())?
             .ok_or(SnapshotError::Invalid)?;
 
         Ok(())
@@ -4711,7 +4603,7 @@ impl<H: HeapHost> Heap<H> {
         R: Reader,
     {
         let text = self.string(id)?;
-        match jillclimb_canonical_tag::is_canonical(text, || input.work(1)) {
+        match jillclimb_canonical_tag::is_canonical(text, || input.check()) {
             Ok(true) => {}
             Ok(false) => return Err(SnapshotError::Invalid),
             Err(jillclimb_canonical_tag::Error::Step(error)) => return Err(error),
@@ -4746,7 +4638,7 @@ impl<H: HeapHost> Heap<H> {
         }
         let mut next = object.last;
         while let Some(slot) = next {
-            input.work(1)?;
+            input.check()?;
             let Entry::Property(property) = self.slot(slot)? else {
                 return Err(SnapshotError::Invalid);
             };
@@ -4797,7 +4689,7 @@ impl<H: HeapHost> Heap<H> {
     {
         let mut next = object.last;
         while let Some(index) = next {
-            input.work(1)?;
+            input.check()?;
             let Entry::Property(property) = self.slot(index)? else {
                 return Err(SnapshotError::Invalid);
             };
@@ -4817,78 +4709,6 @@ impl<H: HeapHost> Heap<H> {
         Err(SnapshotError::Invalid)
     }
 
-    /// Upgrade a historical original Intl object in place. The realm
-    /// reader must first check all old handles in their original domains
-    /// and reserve room for the private symbol and its string description.
-    pub fn upgrade_intl<C>(
-        &mut self,
-        done: Completion<'_, H>,
-    ) -> Result<(), SnapshotError<H::Error, C>> {
-        if !Record::primary_layout(done.origin()) {
-            return Ok(());
-        }
-        let IntlRoot::Ordinary(at) = IntlRoot::at(done.origin()) else {
-            return Err(SnapshotError::Invalid);
-        };
-        let mut work = done.into_traversal();
-        if let Err(stop) = work.spend(1) {
-            return Err(SnapshotError::Fault(stop.fault()));
-        }
-        if self.floor.is_some() || self.has_work() || self.cursor.replacements != 0 {
-            return Err(SnapshotError::Busy);
-        }
-        let malformed = MigrationError::Record {
-            section: Section::IntlFallback,
-            at,
-            issue: MigrationIssue::Malformed,
-        };
-        if self.realm() != RealmId::PRIMARY || self.has_secondary() {
-            return Err(malformed.into());
-        }
-        let schema = self.snapshot_schema().relocate()?;
-        let root = root_index(RealmId::PRIMARY, Intrinsic::Intl)?;
-        let slots: &mut [HeapSlot] = self.slots.write()?;
-        let (slots, free) = slots
-            .split_at_mut_checked(self.cursor.slots)
-            .ok_or(Fault::Capacity)?;
-        let units: &mut [u16] = self.units.write()?;
-        let (units, tail) = units
-            .split_at_mut_checked(self.cursor.units)
-            .ok_or(Fault::Capacity)?;
-        let Some(HeapSlot(Entry::Root(Some(id)))) = slots.get(root) else {
-            return Err(malformed.into());
-        };
-        IntlRoot::Ordinary(at).check_primary(root, *id)?;
-        let owner = ObjectId::new(*id);
-        let mut text = [0; INTL_FALLBACK.len()];
-        for (unit, byte) in text.iter_mut().zip(INTL_FALLBACK.bytes()) {
-            *unit = u16::from(byte);
-        }
-        let strings = Strings {
-            slots,
-            units,
-            last: self.cursor.last_string,
-        };
-        let place = strings
-            .find_snapshot(None, &text, &mut work)
-            .map_err(Fault::widen)?;
-        let Some(HeapSlot(Entry::Object(original))) = slots.get_mut(offset(owner.index())?) else {
-            return Err(malformed.into());
-        };
-        if original.realm != RealmId::PRIMARY || original.kind != ObjectKind::Ordinary {
-            return Err(malformed.into());
-        }
-        let fallback = self
-            .cursor
-            .append_intl(&mut work, owner, &place, &text, free, tail)
-            .map_err(Fault::widen)?;
-        original.kind = ObjectKind::Intl { fallback };
-        self.check_intl_fallback(&mut work, owner.index(), RealmId::PRIMARY, fallback)?;
-        self.check_realm_with(&mut work, IntlRoot::Relocated)?;
-        self.cursor.schema = schema;
-        Ok(())
-    }
-
     fn check_intl_fallback<C>(
         &self,
         work: &mut Traversal<'_, H>,
@@ -4900,35 +4720,19 @@ impl<H: HeapHost> Heap<H> {
         if self.intrinsic_in(realm, Intrinsic::Intl)? != original {
             return Err(SnapshotError::Invalid);
         }
-        // Fresh realms require adjacency. An upgraded primary realm
-        // retains its object index and owns a later reciprocal slot.
-        let slot = self.slot(fallback.index())?;
-        let description = if fallback.index().checked_add(1) == Some(index) {
-            let Entry::Symbol(Some(id)) = slot else {
-                return Err(SnapshotError::Invalid);
-            };
-            id
-        } else {
-            let Entry::IntlSymbol { owner, description } = slot else {
-                return Err(SnapshotError::Invalid);
-            };
-            if realm != RealmId::PRIMARY || owner != original || index >= fallback.index() {
-                return Err(SnapshotError::Invalid);
-            }
-            description
+        if fallback.index().checked_add(1) != Some(index) {
+            return Err(SnapshotError::Invalid);
+        }
+        let Entry::Symbol(Some(description)) = self.slot(fallback.index())? else {
+            return Err(SnapshotError::Invalid);
         };
-        work.spend(INTL_FALLBACK.len()).map_err(Stop::fault)?;
+        work.check().map_err(Stop::fault)?;
         if !self
             .string(description)?
             .iter()
             .copied()
             .eq(INTL_FALLBACK.encode_utf16())
         {
-            if matches!(slot, Entry::IntlSymbol { .. }) {
-                return Err(RealmSchema::RelocatedIntl
-                    .error(Section::IntlFallback, MigrationIssue::Malformed)
-                    .into());
-            }
             return Err(SnapshotError::Invalid);
         }
         Ok(())
@@ -4992,7 +4796,7 @@ impl<H: HeapHost> Heap<H> {
         {
             return Err(SnapshotError::Invalid);
         }
-        jillclimb_json::raw(self.string(text)?, || input.work(1)).map_err(|e| match e {
+        jillclimb_json::raw(self.string(text)?, || input.check()).map_err(|e| match e {
             jillclimb_json::ParseError::Syntax(_) => SnapshotError::Invalid,
             jillclimb_json::ParseError::Interrupted(e) => e,
             jillclimb_json::ParseError::Capacity => Fault::Capacity.into(),
@@ -5036,10 +4840,10 @@ impl<H: HeapHost> Heap<H> {
             }
         }
         let slots = self.slots()?;
-        if Property::search(slots, owner, object.last, key, || input.work(1))?.is_some() {
+        if Property::search(slots, owner, object.last, key, || input.check())?.is_some() {
             return Err(SnapshotError::Invalid);
         }
-        Property::links(slots, owner, object.last, key, || input.work(1))
+        Property::links(slots, owner, object.last, key, || input.check())
     }
 }
 
@@ -5052,39 +4856,6 @@ impl<H: HeapHost> Default for Heap<H> {
 /// Opaque typed storage for one heap record.
 #[derive(Clone, Copy, Default)]
 pub struct HeapSlot(Entry);
-
-impl HeapSlot {
-    /// A marker must be unique and follow both its primary Intl owner
-    /// and its string. Check the same reciprocal links in each live view.
-    fn relocated(
-        slots: &[Self],
-        observed: RealmSchema,
-        slot: u32,
-        owner: ObjectId,
-        description: StringId,
-    ) -> Result<RealmSchema, MigrationError> {
-        let schema = RealmSchema::RelocatedIntl;
-        let malformed = schema.error(Section::IntlFallback, MigrationIssue::Malformed);
-        let target = usize::try_from(owner.index()).map_err(|_| malformed)?;
-        let name = usize::try_from(description.index()).map_err(|_| malformed)?;
-        if observed != RealmSchema::Standard
-            || owner.index() >= slot
-            || description.index() >= slot
-            || !matches!(slots.get(Intrinsic::Intl.index()), Some(Self(Entry::Root(Some(id)))) if *id == owner.index())
-            || !matches!(slots.get(name), Some(Self(Entry::String { .. })))
-        {
-            return Err(malformed);
-        }
-        let Some(Self(Entry::Object(object))) = slots.get(target) else {
-            return Err(malformed);
-        };
-        let fallback = SymbolId::new(slot);
-        if object.realm != RealmId::PRIMARY || object.kind != (ObjectKind::Intl { fallback }) {
-            return Err(malformed);
-        }
-        Ok(schema)
-    }
-}
 
 /// Original argument index and function scope for a parameter binding.
 pub struct ParameterSite {
@@ -5255,7 +5026,7 @@ impl KeyBuilder {
         let mut replacement = pin!(heap.work.grow(host, &mut guard, used)).await?;
         let dest = replacement.as_mut().unwrap_or(&mut heap.work.slots);
         let slot = dest.write()?.get_mut(self.0.next).ok_or(Fault::Capacity)?;
-        guard.charge(host, Resource::Fuel, 1)?;
+        guard.charge_fuel(host, 1).await?;
         slot.0 = Entry::Pending(key, None);
         heap.work.replace(&mut guard, replacement, used)?;
         self.0.next = used;
@@ -5610,7 +5381,7 @@ impl<'a> Strings<'a> {
     where
         H: Host,
     {
-        self.find_by::<Infallible, _>(prefix, text, |n| work.spend(n).map_err(Stop::fault))
+        self.find_by::<Infallible, _>(prefix, text, |_| work.check().map_err(Stop::fault))
     }
 
     fn find_by<E, F>(
@@ -6418,7 +6189,6 @@ impl<H: HeapHost> DerefMut for GlobalBatch<'_, H> {
 #[derive(Clone, Copy)]
 struct Cursor {
     realm: RealmId,
-    schema: RealmSchema,
     last_global: Option<NonZeroU32>,
     slots: usize,
     replacements: usize,
@@ -6427,61 +6197,6 @@ struct Cursor {
     last_string: Option<StringId>,
     last_template: Option<u32>,
     last_field: Option<u32>,
-}
-
-impl Cursor {
-    // Keep publication separate from the string index traversal. Each
-    // fallible read can require a temporary the size of the host error.
-    fn append_intl<H>(
-        &mut self,
-        work: &mut Traversal<'_, H>,
-        owner: ObjectId,
-        place: &Placement,
-        text: &[u16; INTL_FALLBACK.len()],
-        free: &mut [HeapSlot],
-        tail: &mut [u16],
-    ) -> Result<SymbolId, Fault<Infallible>>
-    where
-        H: Host,
-    {
-        let mut next = *self;
-        let extra = usize::from(matches!(place, Placement::Vacant(_)));
-        let symbol_slot = next.slots.checked_add(extra).ok_or(Fault::Overflow)?;
-        let fallback = SymbolId::new(encode(symbol_slot)?);
-        next.slots = symbol_slot.checked_add(1).ok_or(Fault::Overflow)?;
-
-        // Keep both checked mutable views through publication. All
-        // fallible operations, including cancellation, precede mutation.
-        let (description, symbol) = match *place {
-            Placement::Existing(id) => {
-                let symbol = free.first_mut().ok_or(Fault::Capacity)?;
-                work.spend(1).map_err(Stop::fault)?;
-                (id, symbol)
-            }
-            Placement::Vacant(index) => {
-                let [string, symbol, ..] = free else {
-                    return Err(Fault::Capacity);
-                };
-                let dest = tail.get_mut(..text.len()).ok_or(Fault::Capacity)?;
-                let id = StringId::new(encode(self.slots)?);
-                next.units = next.units.checked_add(text.len()).ok_or(Fault::Overflow)?;
-                next.last_string = Some(id);
-                let entry = Entry::String {
-                    start: encode(self.units)?,
-                    end: encode(next.units)?,
-                    index,
-                };
-                work.spend(text.len()).map_err(Stop::fault)?;
-                work.spend(2).map_err(Stop::fault)?;
-                dest.copy_from_slice(text);
-                string.0 = entry;
-                (id, symbol)
-            }
-        };
-        symbol.0 = Entry::IntlSymbol { owner, description };
-        *self = next;
-        Ok(fallback)
-    }
 }
 
 /// Handle to a private, immutable argument list in one heap.
@@ -6531,10 +6246,6 @@ enum Entry {
         index: Index,
     },
     Symbol(Option<StringId>),
-    IntlSymbol {
-        owner: ObjectId,
-        description: StringId,
-    },
     RegisteredSymbol(StringId),
     Resource {
         root: ObjectId,
@@ -6738,81 +6449,16 @@ impl HeapHeader {
             .and_then(|n| n.checked_add(slot_count))
             .ok_or(SnapshotError::Invalid)?;
         input.require_remaining(minimum)?;
-        let mut header = Self {
+        let header = Self {
             slots,
             units,
             slot_count,
             unit_count,
         };
-        let mut bytes = byte_size(slots, units)?;
-        if Record::primary_layout(input.origin()) {
-            header.reserve_primary(budget, input)?;
-            bytes = byte_size(header.slots, header.units)?;
-        } else {
-            input.require_memory(budget, bytes)?;
-        }
+        let bytes = byte_size(slots, units)?;
+        input.require_memory(budget, bytes)?;
         budget.growth::<u8, _>(0, bytes, usize::MAX)?;
         Ok(header)
-    }
-
-    fn reserve_primary<H, R>(
-        &mut self,
-        budget: &Budget,
-        input: &mut Decoder<'_, H, R>,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>>
-    where
-        H: Host,
-        R: Reader,
-    {
-        input.work(Extension::WORK)?;
-        if Extension::plan(input.origin(), encode(self.slot_count)?)?.is_some()
-            || Builtin::ALL.len() != 892
-        {
-            return Err(MigrationError::Incompatible {
-                section: Section::Intrinsics,
-                from: input.origin().version(),
-            }
-            .into());
-        }
-        let expanded = self.expanded().map_err(Fault::widen)?;
-        input.require_store_with_bytes::<HeapSlot>(
-            budget,
-            jillclimb_snapshot::Store::Heap,
-            self.slots,
-            expanded.slots,
-            byte_size(0, self.units)?,
-        )?;
-        if expanded.units > self.units {
-            let extra = expanded
-                .units
-                .checked_sub(self.units)
-                .ok_or(Fault::Overflow)?;
-            input.require_bytes(budget, 0, byte_size(0, extra)?)?;
-        }
-        *self = expanded;
-        Ok(())
-    }
-
-    // Reserve for a fresh symbol and its possible description. No new
-    // handle becomes addressable until all original references are checked.
-    fn expanded(&self) -> Result<Self, Fault<Infallible>> {
-        let slots = self
-            .slots
-            .max(self.slot_count.checked_add(2).ok_or(Fault::Overflow)?);
-        let units = self.units.max(
-            self.unit_count
-                .checked_add(INTL_FALLBACK.len())
-                .ok_or(Fault::Overflow)?,
-        );
-        if encode(slots)? > jillclimb_string_unit::BASE {
-            return Err(Fault::Overflow);
-        }
-        encode(units)?;
-        Ok(Self {
-            slots,
-            units,
-            ..*self
-        })
     }
 }
 
@@ -7166,7 +6812,7 @@ where
         return Err(Fault::InvalidState);
     }
     for &value in excluded {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         if !matches!(value, Value::String(_) | Value::Symbol(_)) {
             return Err(Fault::InvalidState);
         }
@@ -7192,7 +6838,7 @@ where
         let value = key.value();
         let mut skip = false;
         for &other in excluded {
-            guard.charge(host, Resource::Fuel, 1)?;
+            guard.charge_fuel(host, 1).await?;
             if value.same_value(other) {
                 skip = true;
                 break;
@@ -7206,7 +6852,7 @@ where
         }
         let dest = replacement.as_mut().unwrap_or(&mut batch.work.slots);
         let slot = dest.write()?.get_mut(used).ok_or(Fault::Capacity)?;
-        guard.charge(host, Resource::Fuel, 1)?;
+        guard.charge_fuel(host, 1).await?;
         slot.0 = Entry::Pending(key, None);
         used = used.checked_add(1).ok_or(Fault::Overflow)?;
     }

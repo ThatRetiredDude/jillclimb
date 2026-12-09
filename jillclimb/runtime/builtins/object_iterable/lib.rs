@@ -8,7 +8,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, ObjectMethod};
 use jillclimb_iterable_entries::{Cursor, Entry, Mode, Progress};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -155,7 +155,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let items = call.arg(0);
     if call.new_target.is_some() || matches!(items, Value::Null | Value::Undefined) {
         return Ok(TYPE_ERROR);

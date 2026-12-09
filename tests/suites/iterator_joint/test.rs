@@ -688,10 +688,7 @@ fn replay(before: &str, after: &str) {
                 &mut snapshot.input(),
             ))
             .unwrap();
-            assert!(matches!(
-                run(short.execute(&resume)),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
+            assert!(jillclimb_host::poll(short.execute(&resume)).is_pending());
         }
     }
 }

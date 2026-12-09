@@ -1,0 +1,203 @@
+//! The JS heap and Wasm store must come from a single authenticated capture.
+#![forbid(unsafe_code)]
+#![cfg(test)]
+
+use extension_wasm::{Bridge, Checkpoint};
+use jillclimb_host::{Local, conformance_policy, run};
+use jillclimb_interpreter::{CompileOptions, Realm, Value, compile};
+use jillclimb_snapshot_examples::{Encoding, Output};
+use jillclimb_wasm_host::{Reader, Saved, Stream, wat};
+use jillclimb_wasm_js_host::{Javascript, SERVICE, Wasm};
+use willclimb_interpreter::{Error, Limit, Limits, Resource};
+
+const MODULE: &str = r#"(module
+    (import "js" "effect" (func $effect (param i32) (result i32)))
+    (memory (export "mem") 1)
+    (func $start (drop (call $effect (i32.const 0))))
+    (start $start)
+    (func (export "plus") (result i32)
+      (call $effect (i32.load8_u (i32.const 9)))))"#;
+
+fn capture(host: &Javascript<'_>) -> (Checkpoint, Stream) {
+    let mut stream = Stream::default();
+    let checkpoint = host
+        .bridge
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .snapshot(&mut stream)
+        .unwrap();
+    (checkpoint, stream)
+}
+
+/// Restoring code never reruns start, and keeps the JS callback, externref
+/// identity, uninstantiated code, pending writes and shared waiters intact.
+#[test]
+fn paired_restore() {
+    let policy = conformance_policy();
+    let limits = Limits::default();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), limits);
+    let realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let bytes = wat(MODULE);
+    let setup = format!(
+        r#"
+        var W = WebAssembly, calls = 0, obj = {{}};
+        var mod = new W.Module(new Uint8Array({bytes:?}));
+        var bindings = {{js:{{effect(v) {{ calls++; return v + calls; }}}}}};
+        var inst = new W.Instance(mod, bindings);
+        var glob = new W.Global({{value:"externref"}}, obj);
+        var unused = new W.Module(new Uint8Array([0,97,115,109,1,0,0,0]));
+        var array = new Uint8Array(inst.exports.mem.buffer);
+        var shared = new W.Memory({{shared:true,initial:1,maximum:3}});
+        var before = new Int32Array(shared.buffer);
+        var wait = Atomics.waitAsync(before, 0, 0);
+        shared.grow(1);
+        var after = new Int32Array(shared.buffer);
+        after[1] = 42;
+        array[9] = 40;
+    "#
+    );
+    let code = run(compile(&Local, &setup, CompileOptions::default(), &policy)).unwrap();
+    run(realm.execute(&code)).unwrap();
+    let mut output = Output::new(Encoding::Fixed);
+    let js_saved = realm.snapshot(&mut output).unwrap();
+    let (saved, stream) = capture(&js);
+
+    let fresh = Wasm::default();
+    let host = Javascript::new(&fresh, policy.clone(), limits);
+    let bridge = run(Bridge::restore(
+        &fresh,
+        policy.clone(),
+        limits,
+        &saved,
+        &mut Reader(&stream.0),
+    ))
+    .unwrap();
+    *host.bridge.lock().unwrap() = Some(bridge);
+    let resumed = run(Realm::restore(
+        &host,
+        &policy,
+        &js_saved,
+        &mut output.input(),
+    ))
+    .unwrap();
+    assert!(saved.trusted_rebind(&realm, SERVICE).is_err());
+    saved.trusted_rebind(&resumed, SERVICE).unwrap();
+    let (copy, _) = capture(&host);
+    assert_eq!(saved.store, copy.store);
+    let read = r#"
+        if (glob.value !== obj || calls !== 1) throw 1;
+        new W.Instance(unused);
+        if (inst.exports.mem.buffer !== array.buffer) throw 2;
+        if (!wait.async || before[1] !== 42 || Atomics.notify(after, 0) !== 1) throw 3;
+        inst.exports.plus()
+    "#;
+    let check = run(compile(&Local, read, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(run(realm.execute(&check)).unwrap(), Value::Number(42.0));
+    assert_eq!(run(resumed.execute(&check)).unwrap(), Value::Number(42.0));
+    assert_eq!(capture(&js).0.store, capture(&host).0.store);
+}
+
+/// Version mismatch, a forged catalog and inadequate resources fail before
+/// callers can regrant any host service.
+#[test]
+fn invalid_pair() {
+    let policy = conformance_policy();
+    let limits = Limits::default();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), limits);
+    let _realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let (saved, stream) = capture(&js);
+    let check = |header: &Checkpoint, records: &[Saved]| {
+        run(Bridge::restore(
+            &wasm,
+            policy.clone(),
+            limits,
+            header,
+            &mut Reader(records),
+        ))
+        .err()
+    };
+    let mut bad = saved.clone();
+    bad.version += 1;
+    assert_eq!(check(&bad, &stream.0), Some(Error::SnapshotVersion));
+    bad = saved.clone();
+    bad.store.version += 1;
+    assert_eq!(check(&bad, &stream.0), Some(Error::SnapshotVersion));
+    let wrong = Some(Error::SnapshotIdentity);
+    wasm.local
+        .cancelled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(check(&saved, &stream.0), Some(Error::Cancelled));
+    wasm.local
+        .cancelled
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    bad = saved.clone();
+    bad.capacity += 1;
+    assert_eq!(check(&bad, &stream.0), wrong);
+    bad.bytes += 1;
+    assert_eq!(check(&bad, &stream.0), wrong);
+    bad = saved.clone();
+    bad.store.memory = 0;
+    assert_eq!(check(&bad, &stream.0), wrong);
+    bad.store.memory = 8 * (saved.modules + saved.instances);
+    assert_eq!(check(&bad, &stream.0), wrong);
+    bad = saved.clone();
+    bad.modules = usize::MAX / 16;
+    assert_eq!(check(&bad, &stream.0), wrong);
+    for record in [Saved::Count(1), Saved::Bytes(vec![0; 8])] {
+        let mut records = stream.0.clone();
+        records[0] = record;
+        assert_eq!(check(&saved, &records), wrong);
+    }
+    let mut records = stream.0.clone();
+    records[saved.modules] = Saved::Bytes(vec![]);
+    assert_eq!(check(&saved, &records), wrong);
+    records[saved.modules] = Saved::Count(saved.modules);
+    assert_eq!(check(&saved, &records), wrong);
+    for resource in [
+        Resource::Modules,
+        Resource::SnapshotBytes,
+        Resource::Fuel,
+        Resource::MemoryBytes,
+        Resource::VerifyWork,
+    ] {
+        let mut limit = policy.clone();
+        limit.set(resource, Limit::Finite(0));
+        assert_eq!(
+            run(Bridge::restore(
+                &wasm,
+                limit,
+                limits,
+                &saved,
+                &mut Reader(&stream.0)
+            ))
+            .err(),
+            Some(Error::Limit(resource))
+        );
+    }
+}
+
+/// An uninstalled service has no identity to regrant. Serialized module
+/// bytes share the store's snapshot limit.
+#[test]
+fn invalid_capture() {
+    let mut policy = conformance_policy();
+    policy.set(Resource::SnapshotBytes, Limit::Finite(0));
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let check = || {
+        js.bridge
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .snapshot(&mut Stream::default())
+            .err()
+    };
+    assert_eq!(check(), Some(Error::InvalidState));
+    let _realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    assert_eq!(check(), Some(Error::Limit(Resource::SnapshotBytes)));
+}

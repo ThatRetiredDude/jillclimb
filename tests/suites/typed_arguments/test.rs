@@ -222,10 +222,7 @@ fn restored_search_fuel() {
                 Value::Boolean(true)
             );
             let realm = restore(&limited);
-            assert!(matches!(
-                run(realm.execute(&miss)),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
+            assert!(jillclimb_host::poll(realm.execute(&miss)).is_pending());
             assert!(matches!(
                 run(realm.execute(&hit)),
                 Err(ExecutionError::Fault(Fault::InvalidState))

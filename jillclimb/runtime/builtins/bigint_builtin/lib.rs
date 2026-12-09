@@ -144,7 +144,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
@@ -334,7 +334,7 @@ async fn convert<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let integer = match primitive {
         Value::Undefined | Value::Null | Value::Number(_) | Value::Symbol(_) => {
             return Ok(Err(ErrorKind::Type));

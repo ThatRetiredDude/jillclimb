@@ -7,7 +7,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Batch, Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault, Reservation, Resource};
+use jillclimb_policy::{Budget, Fault, Reservation};
 use jillclimb_regexp::Pattern;
 use jillclimb_regexp_exec::{MatchHost, MatchStack, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
@@ -74,7 +74,7 @@ impl Split<'_> {
         // The empty input tests the splitter once. No other input starts a
         // search at the end, even if an empty match could succeed there.
         while search < size || size == 0 {
-            guard.charge(host, Resource::Fuel, 1)?;
+            guard.charge_fuel(host, 1).await?;
             let found =
                 pin!(stack.run(host, guard, list.subject(heap)?, self.pattern, search,)).await?;
             // A successful empty match is visible even when split does
@@ -127,7 +127,7 @@ pub async fn call<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(receiver) = call.receiver else {
         return Ok(TYPE_ERROR);
     };

@@ -152,3 +152,29 @@ fn interruptible_work() {
     assert_eq!(text.trim(Trim::End, || Err("cancelled")), Err("cancelled"));
     assert_eq!(text.is_well_formed(|| Err("fuel")), Err("fuel"));
 }
+
+/// Each code-unit comparison costs one step, including failed candidates.
+/// Empty needles and candidates that cannot fit cost nothing.
+#[test]
+fn comparison_counts() {
+    let text = Text::new(&[1, 1, 1, 1, 2]);
+    let needle: &[u16] = &[1, 1, 2];
+    for (mode, needle, pos, result, work) in [
+        (Search::IndexOf, needle, 0, Some(2), 9),
+        (Search::LastIndexOf, needle, 1, None, 6),
+        (Search::StartsWith, needle, 1, None, 3),
+        (Search::EndsWith, needle, 5, Some(2), 3),
+        (Search::IndexOf, &[], 1, Some(1), 0),
+        (Search::IndexOf, needle, 3, None, 0),
+    ] {
+        let mut comparisons = 0;
+        assert_eq!(
+            text.search(mode, needle, pos, || {
+                comparisons += 1;
+                STEP()
+            }),
+            Ok(result)
+        );
+        assert_eq!(comparisons, work);
+    }
+}

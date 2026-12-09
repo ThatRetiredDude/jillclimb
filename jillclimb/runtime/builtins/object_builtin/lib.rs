@@ -11,7 +11,7 @@ use jillclimb_intrinsic::ObjectMethod;
 use jillclimb_object_definitions::Target;
 use jillclimb_object_integrity::Request;
 use jillclimb_own_properties::Properties;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_to_object::to_object;
 use jillclimb_value::Value;
 
@@ -318,7 +318,7 @@ where
             );
         }
     };
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(error) => {
@@ -364,7 +364,7 @@ where
         let Some(source) = call.args.get(next) else {
             return Ok(Complete(Return(target)));
         };
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         next = next.checked_add(1).ok_or(Fault::Overflow)?;
         step = pin!(jillclimb_copy_properties::assign(
             host, budget, heap, target, *source

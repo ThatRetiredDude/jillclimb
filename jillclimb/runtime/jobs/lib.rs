@@ -10,9 +10,7 @@ use jillclimb_date::Time;
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_promise_elements::Element;
-use jillclimb_snapshot::{
-    Decoder, Encoder, Reader, Section, SnapshotError, SnapshotVersion, Writer,
-};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::{ObjectId, RealmId, StringId, Value};
 
 pub trait JobHost: Host {
@@ -67,7 +65,7 @@ impl<H: JobHost> Jobs<H> {
         R: Reader,
     {
         for slot in self.slots.read()? {
-            input.work(1)?;
+            input.check()?;
             if let Some(Payload::Job(queued)) = slot.payload {
                 check(input, queued.job)?;
             }
@@ -89,7 +87,7 @@ impl<H: JobHost> Jobs<H> {
         let old_bytes = old
             .checked_mul(size_of::<JobSlot>())
             .ok_or(Fault::Overflow)?;
-        budget.charge(host, Resource::Fuel, count)?;
+        budget.charge_fuel(host, count).await?;
         let (buffer, mut memory) =
             pin!(budget.storage(host, count, || host.job_buffer(count))).await?;
         let mut replacement = Storage::accepted(buffer, count);
@@ -420,7 +418,7 @@ impl<H: JobHost> Jobs<H> {
                 .checked_mul(size_of::<JobSlot>())
                 .ok_or(SnapshotError::Invalid)?,
         )?;
-        input.work(capacity)?;
+        input.check()?;
         let mut quota = budget.reserve(host, Resource::Jobs, total)?;
         let mut memory = quota.reserve(host, Resource::MemoryBytes, 0)?;
         let mut jobs = Self::new();
@@ -767,11 +765,6 @@ impl Promise {
         let pair = Resolver::read_snapshot(input)?;
         let handled = input.flag()?;
         let tag = input.u8()?;
-        if matches!(tag, 4 | 7 | 8) {
-            input
-                .origin()
-                .require_since(Section::Jobs, SnapshotVersion::V13)?;
-        }
         let state = match tag {
             0 => State::pending(Phase::Open, handled),
             1 if pair.round != 0 => State::pending(Phase::Unlinked(Owner::Thenable), handled),

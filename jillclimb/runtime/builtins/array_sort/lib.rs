@@ -202,7 +202,7 @@ impl Work {
         H: HeapHost + BigIntHost,
     {
         loop {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             self = match self {
                 Self::Yield(step) => return Ok(step),
                 Self::Read(read) => {
@@ -331,7 +331,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if !handles(method) {
         return Err(Fault::Unsupported);
     }

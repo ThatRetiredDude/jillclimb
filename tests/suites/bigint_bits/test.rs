@@ -5,6 +5,7 @@ use std::convert::Infallible;
 
 use jillclimb_bigint::{BigInt, Error};
 use jillclimb_bigint_bits::{Bitwise, Shift, Width};
+use jillclimb_host::run;
 
 fn integer(value: i128, scratch: &mut [u32; 4]) -> BigInt<'_> {
     let mut magnitude = value.unsigned_abs();
@@ -50,12 +51,12 @@ fn boolean_operations() {
             ] {
                 let mut buffer = vec![17; op.capacity(left, right).unwrap()];
                 check(
-                    op.apply(left, right, &mut buffer, &mut tick).unwrap(),
+                    run(op.apply(left, right, &mut buffer, &mut tick)).unwrap(),
                     value,
                 );
                 if buffer.pop().is_some() {
                     assert_eq!(
-                        op.apply(left, right, &mut buffer, &mut tick).unwrap_err(),
+                        run(op.apply(left, right, &mut buffer, &mut tick)).unwrap_err(),
                         Error::Capacity
                     );
                 }
@@ -92,13 +93,11 @@ fn widths() {
             };
             for (op, expected) in [(Width::Unsigned(n), unsigned), (Width::Signed(n), signed)] {
                 let mut buf = vec![17; op.capacity(input)];
-                check(op.apply(input, &mut buf, &mut tick).unwrap(), expected);
+                check(run(op.apply(input, &mut buf, &mut tick)).unwrap(), expected);
             }
         }
         check(
-            Width::Signed(usize::MAX)
-                .apply(input, &mut [17; 4], &mut tick)
-                .unwrap(),
+            run(Width::Signed(usize::MAX).apply(input, &mut [17; 4], &mut tick)).unwrap(),
             value,
         );
     }
@@ -111,19 +110,16 @@ fn unsigned_negative() {
     let mut tick = || Ok::<_, Infallible>(());
     let op = Width::Unsigned(257);
     let mut buf = [17; 9];
-    let value = op.apply(BigInt::NEG_ONE, &mut buf, &mut tick).unwrap();
+    let value = run(op.apply(BigInt::NEG_ONE, &mut buf, &mut tick)).unwrap();
     assert!(!value.negative());
     assert_eq!(value.limbs().last(), Some(&1));
     assert_eq!(&value.limbs()[..8], &[u32::MAX; 8]);
     assert_eq!(
-        Width::Unsigned(usize::MAX)
-            .apply(BigInt::NEG_ONE, &mut buf, &mut tick)
-            .unwrap_err(),
+        run(Width::Unsigned(usize::MAX).apply(BigInt::NEG_ONE, &mut buf, &mut tick)).unwrap_err(),
         Error::Capacity
     );
     assert_eq!(
-        op.apply(BigInt::NEG_ONE, &mut buf, &mut || Err(7))
-            .unwrap_err(),
+        run(op.apply(BigInt::NEG_ONE, &mut buf, &mut || Err(7))).unwrap_err(),
         Error::Interrupted(7)
     );
 }
@@ -148,7 +144,7 @@ fn shift_directions() {
                 };
                 let mut buf = vec![17; op.capacity(input, amount).unwrap()];
                 check(
-                    op.apply(input, amount, &mut buf, &mut tick).unwrap(),
+                    run(op.apply(input, amount, &mut buf, &mut tick)).unwrap(),
                     expected,
                 );
             }
@@ -165,17 +161,15 @@ fn shifts_beyond_machine_count() {
     let mut buf = [17; 1];
     for (op, count) in [(Shift::Right, amount), (Shift::Left, amount.negated())] {
         check(
-            op.apply(BigInt::NEG_ONE, count, &mut buf, &mut tick)
-                .unwrap(),
+            run(op.apply(BigInt::NEG_ONE, count, &mut buf, &mut tick)).unwrap(),
             -1,
         );
         check(
-            op.apply(BigInt::ONE, count, &mut buf, &mut tick).unwrap(),
+            run(op.apply(BigInt::ONE, count, &mut buf, &mut tick)).unwrap(),
             0,
         );
         check(
-            op.apply(BigInt::ZERO, count.negated(), &mut buf, &mut tick)
-                .unwrap(),
+            run(op.apply(BigInt::ZERO, count.negated(), &mut buf, &mut tick)).unwrap(),
             0,
         );
         assert_eq!(
@@ -186,9 +180,7 @@ fn shifts_beyond_machine_count() {
     let negative = BigInt::new(true, &[1, u32::MAX]).unwrap();
     let count = BigInt::new(false, &[32]).unwrap();
     check(
-        Shift::Right
-            .apply(negative, count, &mut [17; 2], &mut tick)
-            .unwrap(),
+        run(Shift::Right.apply(negative, count, &mut [17; 2], &mut tick)).unwrap(),
         -(1 << 32),
     );
 }

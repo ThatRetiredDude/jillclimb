@@ -213,7 +213,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(iterator) = call.receiver else {
         return Ok(Step::Complete(TYPE_ERROR));
     };

@@ -39,10 +39,10 @@ fn bind(realm: &Realm<'_, Probe<'_>>, name: &str, key: u64) {
     let declaration = script(&format!(
         "var {name}=new SharedArrayBuffer(32,{{maxByteLength:64}}); {name}"
     ));
-    let Value::Object(id) = run(realm.execute(&declaration)).unwrap() else {
+    let Some(id) = run(realm.execute_object(&declaration)).unwrap() else {
         panic!("expected shared buffer")
     };
-    realm.bind_shared(id, SharedId::new(key)).unwrap();
+    jillclimb_host::run(realm.bind_shared(id, SharedId::new(key))).unwrap();
 }
 
 fn check(realm: &Realm<'_, Probe<'_>>, source: &str) {

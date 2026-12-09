@@ -32,5 +32,6 @@ interpreter_library(
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/vm",
         "//jillclimb/runtime/vm_call",
+        "//lib/runtime/fuel_pump",
     ],
 )

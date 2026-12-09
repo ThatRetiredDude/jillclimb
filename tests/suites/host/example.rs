@@ -3,7 +3,7 @@
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    CompileOptions, ExecutionError, Limit, Policy, Realm, Resource, Value, compile,
 };
 
 /// A program owns its inputs. Running it in a second realm neither consumes
@@ -19,10 +19,9 @@ fn compile_once_run_twice() {
     restricted.set(Resource::Fuel, Limit::Finite(0));
     let second = Realm::new(&Local, &restricted);
     assert_eq!(run(first.execute(&program)).unwrap(), Value::Number(7.0));
-    assert!(matches!(
-        run(second.execute(&program)),
-        Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-    ));
+    let mut task = std::pin::pin!(second.execute(&program));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(task.as_mut().poll(&mut cx).is_pending());
     assert_eq!(run(first.execute(&program)).unwrap(), Value::Number(7.0));
 }
 

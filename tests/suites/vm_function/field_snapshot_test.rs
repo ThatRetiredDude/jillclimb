@@ -4,8 +4,8 @@
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotReader, SnapshotWriter, Value, compile,
+    Atom, CompileOptions, Limit, Policy, Realm, Resource, SnapshotError, SnapshotReader,
+    SnapshotWriter, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -68,10 +68,7 @@ fn retained_definitions() {
             &mut output.input(),
         ))
         .unwrap();
-        assert!(matches!(
-            run(restricted.execute(&check)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        assert!(jillclimb_host::poll(restricted.execute(&check)).is_pending());
     }
 }
 

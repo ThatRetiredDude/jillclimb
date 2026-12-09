@@ -8,7 +8,7 @@ use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_json_output::{Gap, Key, Member, Options};
 use jillclimb_json_work::{Context, Entry, JsonHost, Work};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, Value};
 
@@ -190,7 +190,7 @@ where
     let host = context.host();
     let (mut action, mut value) = input;
     let gap = loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         action = match action {
             Action::Read(mut list) => {
                 if list.next == list.end {
@@ -328,7 +328,7 @@ where
     H: JsonHost,
 {
     for slot in work.records(base..work.end())? {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let Entry::Key(existing) = slot.entry() else {
             return Err(Fault::InvalidState);
         };

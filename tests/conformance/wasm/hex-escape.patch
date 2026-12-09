@@ -1,0 +1,12 @@
+--- src/lexer.rs
++++ src/lexer.rs
+@@ -883,6 +883,9 @@
+         let mut n = n as u32;
+         while let Some(c) = it.clone().next() {
+             if c == '_' {
++                if last_underscore {
++                    return Err(LexError::LoneUnderscore);
++                }
+                 it.next();
+                 last_underscore = true;
+                 continue;

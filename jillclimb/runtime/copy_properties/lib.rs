@@ -9,7 +9,7 @@ use jillclimb_heap::{Heap, HeapHost, KeyBuilder, Keys, ObjectKind, PropertyRead,
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_key_list::Array;
 use jillclimb_key_scope::KeyScope;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_proxy_trap::reflect;
 use jillclimb_to_object::to_object;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -131,7 +131,7 @@ impl Cursor {
         let mut pending = None;
         let mut enumerable = None;
         if let Some((operation, result)) = resumed {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let value = match result {
                 Ok(value) => value,
                 Err(reason) => {

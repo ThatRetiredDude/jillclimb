@@ -31,7 +31,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let tag = match receiver {
         Value::Undefined => Tag::Format(Value::Undefined, "[object Undefined]"),
         Value::Null => Tag::Format(Value::Undefined, "[object Null]"),
@@ -69,7 +69,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {

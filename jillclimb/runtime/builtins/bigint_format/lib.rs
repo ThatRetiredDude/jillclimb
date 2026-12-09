@@ -5,8 +5,48 @@ use core::pin::pin;
 
 use jillclimb_bigint::{BigInt, Error};
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Resource, Stop};
 use jillclimb_value::StringId;
+
+// ceil(2^48 / log2(radix)), indexed from radix 2. Round up so a
+// synchronous digit conversion cannot exceed its admitted work.
+const DIGITS_PER_BIT: [u64; 35] = [
+    281_474_976_710_656,
+    177_590_937_692_586,
+    140_737_488_355_328,
+    121_224_674_153_534,
+    108_889_384_906_795,
+    100_263_409_695_399,
+    93_824_992_236_886,
+    88_795_468_846_293,
+    84_732_411_018_728,
+    81_364_515_255_698,
+    78_515_459_130_754,
+    76_065_278_223_761,
+    73_929_271_757_659,
+    72_045_779_072_249,
+    70_368_744_177_664,
+    68_863_005_644_978,
+    67_501_208_442_190,
+    66_261_718_407_356,
+    65_127_177_160_497,
+    64_083_477_949_685,
+    63_119_025_199_151,
+    62_224_189_575_599,
+    61_390_900_507_122,
+    60_612_337_076_767,
+    59_882_690_469_217,
+    59_196_979_230_862,
+    58_550_904_036_472,
+    57_940_732_372_764,
+    57_363_206_133_548,
+    56_815_466_944_764,
+    56_294_995_342_132,
+    55_799_560_869_058,
+    55_327_180_854_943,
+    54_876_086_147_086,
+    54_444_692_453_398,
+];
 
 #[derive(Clone, Copy)]
 enum Style {
@@ -42,13 +82,13 @@ impl Style {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let capacity = self.capacity(value)?;
         pin!(heap.reserve(host, budget, 1, capacity)).await?;
-        self.create(host, budget, heap, value, capacity)
+        pin!(self.create(host, budget, heap, value, capacity)).await
     }
 
-    fn create<H>(
+    async fn create<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -59,6 +99,10 @@ impl Style {
     where
         H: HeapHost,
     {
+        let work = self.writer_work(value, capacity, 0)?;
+        pin!(budget.admit_fuel(host, work))
+            .await
+            .map_err(Stop::fault)?;
         heap.create_string(host, budget, capacity, |_, output, budget| {
             self.write(host, budget, value, output)
         })
@@ -72,6 +116,48 @@ impl Style {
             Err(_) => return Err(Fault::InvalidState),
         };
         len.checked_add(self.separators(len, value.negative()))
+            .ok_or(Fault::Overflow)
+    }
+
+    /// The formatter visits each digit of every successive 32-bit
+    /// prefix. Their bit lengths form an arithmetic progression ending
+    /// at the full magnitude. Bound the sum, including digit rounding,
+    /// before entering the synchronous heap writer. The final digit scan
+    /// alone covers the spare rounding units. Charge only actual steps.
+    fn digit_work<E>(self, value: BigInt<'_>) -> Result<usize, Fault<E>> {
+        let n = value.limbs().len();
+        let bits = value.bit_length().ok_or(Fault::Overflow)?;
+        let mean = bits
+            .checked_sub(n.saturating_sub(1).checked_mul(16).ok_or(Fault::Overflow)?)
+            .ok_or(Fault::Overflow)?;
+        let radix = self.radix().checked_sub(2).ok_or(Fault::InvalidState)?;
+        let scale = DIGITS_PER_BIT
+            .get(usize::from(radix))
+            .ok_or(Fault::InvalidState)?;
+        let total = u128::try_from(mean)
+            .map_err(|_| Fault::Overflow)?
+            .checked_mul(u128::try_from(n).map_err(|_| Fault::Overflow)?)
+            .and_then(|bits| bits.checked_mul(u128::from(*scale)))
+            .ok_or(Fault::Overflow)?;
+        let digits = usize::try_from(total >> 48).map_err(|_| Fault::Overflow)?;
+        digits
+            .checked_add(n)
+            .and_then(|cost| cost.checked_add(1))
+            .ok_or(Fault::Overflow)
+    }
+
+    /// Include initialization of unpublished UTF-16 units and any copying
+    /// that precedes conversion. The heap then charges each actual write.
+    fn writer_work<E>(
+        self,
+        value: BigInt<'_>,
+        capacity: usize,
+        prefix: usize,
+    ) -> Result<usize, Fault<E>> {
+        self.digit_work(value)?
+            .checked_add(capacity)
+            .and_then(|n| n.checked_add(prefix))
+            .and_then(|n| n.checked_add(1))
             .ok_or(Fault::Overflow)
     }
 
@@ -138,8 +224,8 @@ pub fn capacity<E>(value: BigInt<'_>, radix: u8) -> Result<usize, Fault<E>> {
 }
 
 /// Format into a previously reserved slot and UTF-16 buffer. This can
-/// stage a transient property key inside a heap batch without suspending.
-pub fn format_in<H>(
+/// stage a transient property key inside a heap batch without allocating.
+pub async fn format_in<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
@@ -149,14 +235,14 @@ pub fn format_in<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let capacity = capacity(value, radix)?;
-    Style::Radix(radix).create(host, budget, heap, value, capacity)
+    pin!(Style::Radix(radix).create(host, budget, heap, value, capacity)).await
 }
 
 /// Write a decimal spelling into reserved storage. The returned prefix
 /// contains only the initialized sign and digits.
-pub fn decimal<'a, H>(
+pub async fn decimal<'a, H>(
     host: &H,
     budget: &mut Budget,
     value: BigInt<'_>,
@@ -165,6 +251,10 @@ pub fn decimal<'a, H>(
 where
     H: HeapHost,
 {
+    let work = Style::Radix(10).digit_work(value)?;
+    pin!(budget.admit_fuel(host, work))
+        .await
+        .map_err(Stop::fault)?;
     let length = Style::Radix(10).write(host, budget, value, output)?;
     output.get(..length).ok_or(Fault::Capacity)
 }
@@ -180,7 +270,7 @@ pub async fn with_decimal<H, T>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let size = capacity(value, 10)?;
     let (storage, mut guard) = pin!(budget.storage(host, size, || host.string_units(size))).await?;
     let mut buffer = storage;
@@ -189,7 +279,7 @@ where
     if units.len() != size {
         return Err(Fault::Capacity);
     }
-    let digits = decimal(host, &mut guard, value, units)?;
+    let digits = pin!(decimal(host, &mut guard, value, units)).await?;
     let result = read(&mut guard, digits);
     drop(buffer);
     guard.check(host)?;
@@ -222,13 +312,22 @@ pub async fn concatenate<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let style = Style::Radix(10);
     let capacity = style
         .capacity(value)?
         .checked_add(heap.string(other)?.len())
         .ok_or(Fault::Overflow)?;
     pin!(heap.reserve(host, budget, 1, capacity)).await?;
+    let prefix = if integer_first {
+        0
+    } else {
+        heap.string(other)?.len()
+    };
+    let work = style.writer_work(value, capacity, prefix)?;
+    pin!(budget.admit_fuel(host, work))
+        .await
+        .map_err(Stop::fault)?;
     heap.create_string(host, budget, capacity, |strings, output, budget| {
         let units = strings.get(other).ok_or(Fault::InvalidState)?;
         let digits = if integer_first {

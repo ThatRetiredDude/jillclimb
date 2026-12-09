@@ -322,10 +322,10 @@ fn replace_with_guest_exec() {
 }
 
 /// A custom exec cannot bypass work storage limits by declaring an
-/// enormous capture list. Exhaustion bypasses the guest catch.
+/// huge capture list. The turn waits for memory outside the guest catch.
 #[test]
 fn replacement_storage_limit() {
-    use jillclimb_interpreter::{ExecutionError, Fault, Limit, Resource};
+    use jillclimb_interpreter::{Limit, Resource};
     let mut policy = Policy::permissive();
     policy.set(Resource::MemoryBytes, Limit::Finite(8 * 1024 * 1024));
     let source = r#"
@@ -334,16 +334,8 @@ fn replacement_storage_limit() {
         catch (e) { 42; }
     "#;
     let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let result = run(Realm::new(&Local, &policy).execute(&code));
-    assert!(
-        matches!(
-            result,
-            Err(ExecutionError::Fault(Fault::Exhausted(
-                Resource::MemoryBytes
-            )))
-        ),
-        "{result:?}"
-    );
+    let realm = Realm::new(&Local, &policy);
+    assert!(jillclimb_host::poll(realm.execute(&code)).is_pending());
 }
 
 /// An iterator copies lastIndex after species construction. Empty results

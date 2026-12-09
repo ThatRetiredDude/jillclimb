@@ -14,7 +14,7 @@ use jillclimb_descriptor_read::Read;
 use jillclimb_descriptor_value::{Definition, is_array_length};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::ReflectMethod;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_property::{Change, Partial};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -203,7 +203,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(value) => return Ok(Complete(Throw(value))),

@@ -10,5 +10,6 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/bytecode/errors",
         "//jillclimb/runtime/shared_binding",
+        "//lib/runtime/credit",
     ],
 )

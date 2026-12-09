@@ -38,7 +38,7 @@ impl Resume {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         self.realms.activate(heap)?;
         let mut cx = Context {
             host,

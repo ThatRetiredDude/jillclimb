@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_exec::MatchHost;
 use jillclimb_regexp_index::Modes;
 use jillclimb_regexp_replace::Plan;
@@ -209,7 +209,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(object) = call.receiver else {
         return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));
     };
@@ -240,7 +240,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {
@@ -333,7 +333,7 @@ where
 {
     let object = current.object;
     loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         action = match action {
             Action::Read(field, op) => {
                 let step = pin!(jillclimb_regexp_steps::begin(host, budget, heap, op)).await?;

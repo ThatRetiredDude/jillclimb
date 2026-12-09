@@ -430,6 +430,7 @@ fn authority_at_admission_and_publication() {
         &mut out.input(),
     ))
     .unwrap();
+    let id = allowed.trusted_restored_object(id).unwrap();
     allowed.bind_function(id, Some(SIGNAL)).unwrap();
     assert_eq!(
         eval(

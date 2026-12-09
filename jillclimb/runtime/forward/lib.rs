@@ -95,7 +95,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => {
@@ -125,7 +125,7 @@ where
 {
     let count = window.len();
     for index in first..count {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let mut digits = [0; 20];
         let name = jillclimb_heap::index_units(index, &mut digits).ok_or(Fault::Overflow)?;
         let step = pin!(jillclimb_proxy_trap::read_named(

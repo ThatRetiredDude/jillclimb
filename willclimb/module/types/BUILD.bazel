@@ -1,0 +1,9 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "types",
+    src = "lib.rs",
+    visibility = ["//willclimb:__subpackages__"],
+    deps = [
+    ],
+)

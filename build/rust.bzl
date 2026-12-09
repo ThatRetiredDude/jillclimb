@@ -5,7 +5,7 @@ load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "rust_common", "rustfmt_aspect", "rustfmt_test")
-load("//build:inventory.bzl", "check_invocations", "rust_inventory")
+load("//build:inventory.bzl", "INTERPRETERS", "check_invocations", "rust_inventory")
 load("//build/toolchains:coverage.bzl", "coverage_flags")
 
 _Interpreter = provider(doc = "A library built by interpreter_library.")
@@ -86,8 +86,10 @@ LC_ALL=C awk '
 
 def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
     tree = native.package_name().split("/")[0]
-    if tree not in ["jillclimb", "bin", "build", "tests"] or (tree == "jillclimb") != (profile == "interpreter"):
-        fail("put interpreter libraries under jillclimb and host crates under bin, build or tests")
+    if tree == "lib" and not (native.package_name().startswith("lib/runtime/") or native.package_name().startswith("lib/compiler/")):
+        fail("put shared interpreter libraries under lib/compiler or lib/runtime")
+    if tree not in INTERPRETERS.keys() + ["bin", "build", "tests"] or (tree in INTERPRETERS) != (profile == "interpreter"):
+        fail("put interpreter libraries under jillclimb, willclimb, extensions or lib and host crates under bin, build or tests")
     if "/" in src or not src.endswith(".rs"):
         fail("crate root must be a local Rust source file")
     if tree == "tests":
@@ -138,9 +140,10 @@ def _check_library_name(name):
 
 def _crate_name(name, library):
     package = native.package_name()
+    prefix = INTERPRETERS.get(package.split("/")[0], "jillclimb_")
     if library:
-        if package == "jillclimb":
-            return "jillclimb_interpreter"
+        if package in ["jillclimb", "willclimb"]:
+            return prefix + "interpreter"
         suffix = name
     else:
         # Tests and host programs often share names like "script" or "generate".
@@ -149,9 +152,9 @@ def _crate_name(name, library):
         if name == leaf or name.startswith(leaf + "_"):
             parts = parts[:-1]
         suffix = "_".join(parts + [name])
-    if "jillclimb_" in suffix:
-        fail("the Rust rules supply the jillclimb_ prefix: //%s:%s" % (package, name))
-    return "jillclimb_" + suffix
+    if prefix in suffix:
+        fail("the Rust rules supply the crate prefix: //%s:%s" % (package, name))
+    return prefix + suffix
 
 def interpreter_library(name, src, deps = [], visibility = None, compile_data = []):
     _check_library_name(name)

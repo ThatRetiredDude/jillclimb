@@ -601,10 +601,7 @@ fn stricter_limits() {
             &policy,
         ))
         .unwrap();
-        assert!(matches!(
-            run(restored.execute(&program)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        assert!(jillclimb_host::poll(restored.execute(&program)).is_pending());
     }
 }
 

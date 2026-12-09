@@ -187,7 +187,7 @@ where
             }
         }
     } else {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let value = match result {
             Ok(value) => value,
             Err(reason) => {
@@ -285,7 +285,7 @@ where
     H: JsonHost,
 {
     loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let mut visit = state.current(work)?;
         let value = match read {
             Read::Next => None,

@@ -11,7 +11,7 @@ use jillclimb_call::{Call, CallStep, ErrorKind};
 use jillclimb_heap::HeapHost;
 use jillclimb_intrinsic::TypedArrayMethod;
 use jillclimb_length::Length;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
@@ -66,7 +66,7 @@ impl Source {
         H: HeapHost + BufferHost + BigIntHost,
     {
         loop {
-            views.budget.charge(views.host, Resource::Fuel, 1)?;
+            views.budget.charge_fuel(views.host, 1).await?;
             let Complete(Return(value)) = step else {
                 return Ok(step.map_resume(|next| Resume {
                     source: self,

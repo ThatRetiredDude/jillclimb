@@ -1,10 +1,9 @@
 load("//build:rust.bzl", "host_test")
 
 host_test(
-    name = "record_history_test",
-    src = "history_test.rs",
+    name = "records_test",
+    src = "test.rs",
     deps = [
-        "//jillclimb/runtime/bytecode/code_history",
         "//jillclimb/runtime/bytecode/records",
     ],
 )

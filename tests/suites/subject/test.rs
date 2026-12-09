@@ -419,10 +419,10 @@ fn final_rejection_state_and_terminal_faults() {
     assert!(cancelled.withheld().is_none());
 }
 
-/// Charge the final observation to the original finite budget. One unit
-/// short, the returned value remains available for audit without credit.
+/// One unit short, the host cancels execution without reporting a
+/// completion. At the boundary, passive inspections cost no guest fuel.
 #[test]
-fn terminal_scan_budget() {
+fn execution_credit_boundary() {
     let script = "let i = 0; while (i < 256) i++; i;";
     let mut low = 0;
     let mut high = 1_000_000;
@@ -438,10 +438,7 @@ fn terminal_scan_budget() {
         .unwrap()
         .run(Grants::default(), |s| s.script(script));
     assert!(matches!(short.result, Err(Error::Quota(Resource::Fuel))));
-    assert!(matches!(
-        short.withheld(),
-        Some(Ok(Observed::Number(256.0)))
-    ));
+    assert!(short.withheld().is_none());
     let exact = Subject::with_fuel(high).unwrap().script(script).unwrap();
     assert!(matches!(exact, Observed::Number(256.0)));
 }
@@ -722,11 +719,11 @@ fn failed_prelude() {
 }
 
 /// Long conformance assertions and sources still respect capability checks.
-/// An explicit zero fuel budget still refuses setup.
+/// Zero CPU credit allows setup and prevents guest execution.
 #[test]
 fn profile_fuel() {
     assert!(matches!(
-        Subject::with_fuel(0),
+        Subject::with_fuel(0).unwrap().script("1"),
         Err(Error::Quota(Resource::Fuel))
     ));
     let subject = Subject::new().unwrap();

@@ -53,7 +53,7 @@ where
         entry.admit(host, budget)?;
         drop(budget.reserve(host, Resource::Modules, 1)?);
         let capacity = Table::capacity(host, budget, sources)?;
-        budget.charge(host, Resource::Fuel, capacity)?;
+        budget.charge_fuel(host, capacity).await?;
         root.check(host)?;
         let (buffer, mut memory) =
             pin!(budget.storage(host, capacity, || loader.module_buffer(capacity))).await?;
@@ -106,7 +106,7 @@ where
         };
         let mut next = Some(self.first);
         while let Some(key) = next {
-            memory.charge(host, Resource::Fuel, 1)?;
+            memory.charge_fuel(host, 1).await?;
             let code = pin!(programs.retain(host, &mut memory, table.program(key)?)).await?;
             let module = pin!(Instance::instantiate(
                 host,

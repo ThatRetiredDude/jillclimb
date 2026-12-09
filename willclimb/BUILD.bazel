@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "willclimb",
+    src = "lib.rs",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//lib/runtime/credit",
+        "//lib/runtime/fuel_pump",
+        "//willclimb/cache",
+        "//willclimb/module",
+        "//willclimb/runtime/engine",
+        "//willclimb/runtime/snapshot",
+        "//willclimb/runtime/task",
+        "//willclimb/runtime/value",
+        "//willclimb/storage",
+    ],
+)

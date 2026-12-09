@@ -167,10 +167,7 @@ fn cache_integer_ranges_and_provenance() {
     restricted.set(Resource::Fuel, Limit::Finite(0));
     for program in [&fresh, &loaded] {
         let realm = Realm::new(&Local, &restricted);
-        assert!(matches!(
-            run(realm.execute(program)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        assert!(jillclimb_host::poll(realm.execute(program)).is_pending());
     }
 }
 

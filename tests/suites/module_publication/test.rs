@@ -288,10 +288,9 @@ fn pending_inspection_is_exclusive_until_return() {
     }
 }
 
-/// Promise inspection spends fuel even on rejection and an invalid receiver.
-/// Two restores must preserve every charge and the stricter ceiling.
+/// Inspecting a promise leaves guest credit unchanged through two restorations.
 #[test]
-fn charged_inspection_survives_restore() {
+fn inspection_after_restore() {
     let scripts = [
         "import('dep')",
         "Promise.resolve(9)",
@@ -308,7 +307,7 @@ fn charged_inspection_survives_restore() {
             let checkpoint = realm.snapshot(&mut image).unwrap();
             let spent = checkpoint.budget().used(Resource::Fuel);
             let mut limits = policy.clone();
-            limits.set(Resource::Fuel, Limit::Finite(spent + 4));
+            limits.set(Resource::Fuel, Limit::Finite(spent));
             let restored = run(pin!(Realm::restore(
                 &host,
                 &limits,
@@ -316,30 +315,30 @@ fn charged_inspection_survives_restore() {
                 &mut image.input()
             )))
             .unwrap();
-            let check = |count| {
+            let check = || {
                 let mut after = Output::new(encoding);
                 let saved = restored.snapshot(&mut after).unwrap();
-                assert_eq!(saved.budget().used(Resource::Fuel), spent + count);
+                assert_eq!(saved.budget().used(Resource::Fuel), spent);
                 assert_eq!(image.bytes(), after.bytes());
                 saved
             };
             assert_eq!(restored.promise_result(pending).unwrap(), None);
-            check(1);
+            check();
             assert_eq!(
                 restored.promise_result(success).unwrap(),
                 Some(Value::Number(9.0))
             );
-            check(2);
+            check();
             assert!(matches!(
                 restored.promise_result(rejected),
                 Err(ExecutionError::Exception(Value::Number(v))) if v.to_bits() == (-0.0_f64).to_bits()
             ));
-            check(3);
+            check();
             assert!(matches!(
                 restored.promise_result(ordinary),
                 Err(ExecutionError::Fault(Fault::InvalidState))
             ));
-            let saved = check(4);
+            let saved = check();
             let again = run(pin!(Realm::restore(
                 &host,
                 &policy,
@@ -348,14 +347,8 @@ fn charged_inspection_survives_restore() {
             )))
             .unwrap();
             for r in [&restored, &again] {
-                assert!(matches!(
-                    r.promise_result(success),
-                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-                ));
-                assert!(matches!(
-                    r.pending_module(|_| panic!("request exposed after exhaustion")),
-                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-                ));
+                assert_eq!(r.promise_result(success).unwrap(), Some(Value::Number(9.0)));
+                assert!(r.pending_module(|_| ()).unwrap().is_some());
             }
         }
     }

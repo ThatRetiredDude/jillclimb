@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
 use jillclimb_heap::{Heap, HeapHost, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_proxy_trap::Method;
 use jillclimb_value::Value;
 
@@ -36,7 +36,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Some(slots) = slots else {
         return Ok(TYPE_ERROR);
     };
@@ -70,7 +70,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(reason) => {

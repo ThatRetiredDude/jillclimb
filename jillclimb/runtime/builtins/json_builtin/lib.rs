@@ -158,7 +158,7 @@ where
 {
     let context = context.into();
     let host = context.host();
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
@@ -318,7 +318,7 @@ where
         return Ok(step.map_resume(|input| Next::Input(method, input)));
     };
     let host = context.host();
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let mut batch = None;
     let (heap, value) = if let Some(integer) = context.integer(value)? {
         // A decimal integer parses as a single number. Reserve its text
@@ -337,7 +337,10 @@ where
         layout.add(1, capacity)?;
         pin!(heap.reserve(host, budget, layout.slots, layout.units)).await?;
         let heap = &mut **batch.insert(heap.batch());
-        let text = jillclimb_bigint_format::format_in(host, budget, heap, integer, 10)?;
+        let text = pin!(jillclimb_bigint_format::format_in(
+            host, budget, heap, integer, 10
+        ))
+        .await?;
         (heap, Value::String(text))
     } else {
         (heap, value)

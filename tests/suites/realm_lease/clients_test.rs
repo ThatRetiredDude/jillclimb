@@ -6,7 +6,7 @@ use jillclimb_compile_fail::check;
 
 const READ: &str = r"
 use jillclimb_realm_lease::{Lock, ReadLease};
-pub fn read<L: Lock<Option<u32>>>(slot: &L) -> Option<u32> {
+pub fn read<L: Lock<jillclimb_realm_lease::Slot<u32>>>(slot: &L) -> Option<u32> {
     let lease = ReadLease::new(slot)?;
     let value = lease.state()?;
     Some(*value)
@@ -15,7 +15,7 @@ pub fn read<L: Lock<Option<u32>>>(slot: &L) -> Option<u32> {
 
 const WRITE: &str = r"
 use jillclimb_realm_lease::{Lock, Retirement, WriteLease};
-pub fn abandon<L: Lock<Option<u32>>>(slot: &L, agent: &impl Retirement<u32>, _other: &impl Retirement<i32>) -> Option<()> {
+pub fn abandon<L: Lock<jillclimb_realm_lease::Slot<u32>>>(slot: &L, agent: &impl Retirement<u32>, _other: &impl Retirement<i32>) -> Option<()> {
     let mut lease = WriteLease::new(slot, agent)?;
     let (value, changes) = lease.edit()?;
     changes.mark();
@@ -26,11 +26,11 @@ pub fn abandon<L: Lock<Option<u32>>>(slot: &L, agent: &impl Retirement<u32>, _ot
 
 const MOVABLE: &str = r"
 use jillclimb_realm_lease::{Lock, ReadLease, WriteLease};
-pub fn transfer<T: Send, L: Lock<Option<T>> + Sync>(slot: &L, agent: &impl jillclimb_realm_lease::Retirement<T>) {
+pub fn transfer<T: Send, L: Lock<jillclimb_realm_lease::Slot<T>> + Sync>(slot: &L, agent: &impl jillclimb_realm_lease::Retirement<T>) {
     fn movable(_: impl Send) {}
     movable(ReadLease::new(slot));
     movable(WriteLease::new(slot, agent));
-    let _ = <L as Lock<Option<T>>>::occupied(None);
+    let _ = <L as Lock<jillclimb_realm_lease::Slot<T>>>::occupied;
 }
 ";
 
@@ -60,8 +60,8 @@ fn pending_flag_is_private() {
 fn synchronized_slot() {
     check(
         MOVABLE,
-        "<L as Lock<Option<T>>>",
-        "<core::cell::Cell<Option<Option<T>>> as Lock<Option<T>>>",
+        "<L as Lock<jillclimb_realm_lease::Slot<T>>>",
+        "<core::cell::Cell<Option<Option<T>>> as Lock<jillclimb_realm_lease::Slot<T>>>",
         "E0277",
     );
 }

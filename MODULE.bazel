@@ -26,6 +26,7 @@ shell_deps(name = "shell_deps")
 
 include("//tests/benchmarks:pins.MODULE.bazel")
 include("//tests/conformance:upstreams.MODULE.bazel")
+include("//tests/conformance/wasm:upstreams.MODULE.bazel")
 include("//jillclimb/runtime/builtins/time_zone:iana.MODULE.bazel")
 include("//build/generators/ucd:ucd.MODULE.bazel")
 include("//tests/oracles:engines.MODULE.bazel")

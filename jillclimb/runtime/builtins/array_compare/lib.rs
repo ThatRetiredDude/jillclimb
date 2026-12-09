@@ -8,7 +8,7 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, Value};
 
@@ -47,7 +47,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     heap.check_value(left)?;
     heap.check_value(right)?;
     let a = matches!(left, Value::Undefined);
@@ -84,7 +84,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let mut value = match result {
         Ok(value) => value,
         Err(reason) => {
@@ -178,13 +178,14 @@ where
         if let Value::BigInt(id) = *value
             && id.index() != 0
         {
-            let digits = jillclimb_bigint_format::format_in(
+            let digits = pin!(jillclimb_bigint_format::format_in(
                 host,
                 budget,
                 &mut temporary,
                 integers.get(id)?,
                 10,
-            )?;
+            ))
+            .await?;
             *value = Value::String(digits);
         }
     }

@@ -10,7 +10,7 @@ use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_iterator_record::{Progress, Record};
 use jillclimb_jobs::Callbacks;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_promise_aggregate::Collector;
 use jillclimb_promise_elements::Kind;
 use jillclimb_promise_objects::Capability;
@@ -282,7 +282,7 @@ where
     let mut c = Context { host, budget, heap };
     let mut action = pin!(c.start(task)).await?;
     loop {
-        c.budget.charge(host, Resource::Fuel, 1)?;
+        c.budget.charge_fuel(host, 1).await?;
         action = match action {
             Action::Yield(step) => return Ok(step),
             Action::Open(config, iterable) => {

@@ -9,7 +9,7 @@ use jillclimb_heap::{Heap, HeapHost, index_units};
 use jillclimb_intrinsic::{ArrayMethod, Intrinsic};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::Value;
 
@@ -119,7 +119,7 @@ impl Cursor {
         H: HeapHost,
     {
         while self.written < self.length {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let value = if let Some(value) = returned.take() {
                 value
             } else if matches!(self.order, Order::Replace(index) if index == self.written) {
@@ -171,7 +171,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
@@ -207,7 +207,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let slots = match resume.0 {
         Phase::Length(..) | Phase::Index(..) => 0,
         Phase::Prepared(cursor) | Phase::Element(cursor) => cursor.length,

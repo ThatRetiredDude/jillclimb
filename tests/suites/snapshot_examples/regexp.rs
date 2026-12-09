@@ -84,7 +84,7 @@ fn public_roundtrip() {
                 ));
             }
             let mut limited = policy.clone();
-            limited.set(Resource::SnapshotWork, Limit::Finite(0));
+            limited.set(Resource::SnapshotBytes, Limit::Finite(0));
             assert!(matches!(
                 run(Realm::restore(
                     &Local,
@@ -93,7 +93,7 @@ fn public_roundtrip() {
                     &mut output.input()
                 )),
                 Err(SnapshotError::Fault(Fault::Exhausted(
-                    Resource::SnapshotWork
+                    Resource::SnapshotBytes
                 )))
             ));
             for _ in 0..2 {

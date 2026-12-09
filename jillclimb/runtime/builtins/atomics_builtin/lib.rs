@@ -11,7 +11,7 @@ use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::HeapHost;
 use jillclimb_intrinsic::AtomicsMethod as Method;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_shared_wait::Agent;
 use jillclimb_value::Value;
@@ -236,7 +236,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    state.budget.charge_fuel(state.host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE);
     }
@@ -290,7 +290,7 @@ where
     let (primitive, pending) = match resume.0 {
         Next::Convert(primitive, pending) => (primitive, pending),
         Next::Notify(next) => {
-            state.budget.charge(state.host, Resource::Fuel, 1)?;
+            state.budget.charge_fuel(state.host, 1).await?;
             if !matches!(result, Ok(Value::Undefined)) {
                 return Err(Fault::InvalidState);
             }

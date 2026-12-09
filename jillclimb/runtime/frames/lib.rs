@@ -115,7 +115,7 @@ where
         let count = last.checked_sub(first).ok_or(Fault::InvalidState)?;
         let next = parent.child(context, registers, Window::Resumed(count))?;
         let work = count.checked_add(registers).ok_or(Fault::Overflow)?;
-        self.budget.charge(host, Resource::Fuel, work)?;
+        self.budget.charge_fuel(host, work).await?;
         let capacity =
             self.budget
                 .growth::<Value, _>(self.values.capacity, next.end, usize::MAX)?;
@@ -195,9 +195,10 @@ where
                 &mut frame,
                 &self.active,
                 self.depth,
-                &self.saved,
-                &self.values,
+                self.saved.capacity,
+                self.values.capacity,
             )
+            .await
             .map_err(Fault::widen)?;
         let saved_len = self.depth.saturating_sub(1);
         let (mut saved, mut saved_bytes) = pin!(self.saved.prepare(
@@ -283,7 +284,7 @@ where
             Expansion::Prepare(_) | Expansion::Grow(_) => return Err(Fault::InvalidState),
         };
         let end = start.checked_add(added).ok_or(Fault::Overflow)?;
-        self.budget.charge(host, Resource::Fuel, added)?;
+        self.budget.charge_fuel(host, added).await?;
         let capacity = self
             .budget
             .growth::<Value, _>(self.values.capacity, end, usize::MAX)?;
@@ -468,14 +469,14 @@ impl<C> Frame<C> {
     /// Charge the new window before choosing a caller capacity. If both
     /// buffers must grow, leave room for the minimum replacement value
     /// buffer. Admission polls the host but cannot raise its storage error.
-    fn caller_capacity<H>(
+    async fn caller_capacity<H>(
         &self,
         host: &H,
         budget: &mut Budget,
         parent: &Self,
         callers: usize,
-        saved: &Storage<H::Frames>,
-        values: &Storage<H::Registers>,
+        saved: usize,
+        values: usize,
     ) -> Result<usize, Fault<Infallible>>
     where
         C: Copy,
@@ -485,23 +486,22 @@ impl<C> Frame<C> {
             .end
             .checked_sub(parent.end)
             .ok_or(Fault::InvalidState)?;
-        budget
-            .spend(host, Resource::Fuel, added)
-            .map_err(Stop::fault)?;
-        if callers <= saved.capacity {
-            return Ok(saved.capacity);
+        budget.fuel(host, added).await.map_err(Stop::fault)?;
+        if callers <= saved {
+            return Ok(saved);
         }
-        let minimum = if self.end > values.capacity {
+        let minimum = if self.end > values {
             self.end
                 .checked_mul(size_of::<Value>())
                 .ok_or(Fault::Overflow)?
         } else {
             0
         };
+        budget.memory(host, minimum).await.map_err(Stop::fault)?;
         let mut pending = budget
             .reserve_live(host, Resource::MemoryBytes, minimum)
             .map_err(Stop::fault)?;
-        pending.growth::<Self, _>(saved.capacity, callers, usize::MAX)
+        pending.growth::<Self, _>(saved, callers, usize::MAX)
     }
 
     /// Save the caller outside the live range. Lend only the new value
@@ -675,7 +675,7 @@ impl<B> Storage<B> {
         if capacity == self.capacity {
             return Ok((None, budget.reserve(host, Resource::MemoryBytes, 0)?));
         }
-        budget.charge(host, Resource::Fuel, live)?;
+        budget.charge_fuel(host, live).await?;
         let (buffer, mut charge) =
             pin!(budget.storage(host, capacity, || request(capacity))).await?;
         let bytes = capacity

@@ -230,7 +230,7 @@ impl Protocol {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
         let step = pin!(jillclimb_proxy_trap::read_key_v(
             host, budget, heap, source, key

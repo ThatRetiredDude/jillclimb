@@ -8,7 +8,7 @@ use core::pin::pin;
 
 use jillclimb_bytecode::{Constant, ConstantId, Goal, ModuleEntry, ModuleEntryId, Program};
 use jillclimb_call::ErrorKind;
-use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_table::{LinkError, ModuleKey, ModuleSlot, Position, Table, attribute};
 
 /// Only the selected loader may name a dependency. There is no implicit
@@ -192,7 +192,7 @@ where
     let mut tail = None;
     let mut count = 0_usize;
     while let Some(key) = current {
-        memory.charge(host, Resource::Fuel, 1)?;
+        memory.charge_fuel(host, 1).await?;
         if !table.node(key)?.active {
             let program = table.program(key)?;
             if program.options().goal != Goal::Module {
@@ -203,7 +203,11 @@ where
             // Validate the full reachable prefix before calling another
             // resolver. Actual retained charges transfer on instantiation.
             drop(memory.reserve(host, Resource::Modules, count)?);
-            memory.grow(host, program.byte_len())?;
+            let bytes = program.byte_len();
+            pin!(memory.memory(host, bytes))
+                .await
+                .map_err(Stop::fault)?;
+            memory.grow(host, bytes)?;
             table.node_mut(key)?.active = true;
         }
 

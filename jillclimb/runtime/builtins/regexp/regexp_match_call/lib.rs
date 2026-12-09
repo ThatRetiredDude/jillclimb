@@ -8,7 +8,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_exec::MatchHost;
 use jillclimb_regexp_index::Modes;
 use jillclimb_regexp_result::List;
@@ -201,7 +201,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));
     }
@@ -225,7 +225,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let required = match state.0 {
         After::Property(then, _) => then.count(),
         After::Exec(scan, _) => scan.count,
@@ -293,7 +293,7 @@ where
     H: HeapHost + MatchHost,
 {
     loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         action = match action {
             Action::Get(op, then) => {
                 let step = pin!(jillclimb_regexp_steps::begin(host, budget, heap, op)).await?;

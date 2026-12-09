@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use jillclimb_bigint::{Arithmetic, BigInt, Error, Power};
 use jillclimb_bigint_bits::{Bitwise, Shift, Width};
-use jillclimb_bigint_store::{BigIntHost, BigInts, Prepared};
+use jillclimb_bigint_store::{BigIntHost, BigInts, Fuel, Prepared};
 use jillclimb_bytecode::{BinaryOp, UnaryOp};
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_policy::{Budget, Fault, Reservation, Resource};
@@ -58,6 +58,7 @@ enum Operation {
     Bitwise(Bitwise),
     Shift(Shift),
     Power,
+    Truncate(Width),
 }
 
 impl Operation {
@@ -75,6 +76,13 @@ impl Operation {
                 }
                 size
             }
+            Self::Truncate(width) => {
+                let size = width.capacity(left);
+                if size > left.limbs().len() {
+                    minimum = size;
+                }
+                size
+            }
             Self::Power => {
                 let power = Power::new(left, right)?;
                 minimum = power.minimum();
@@ -84,21 +92,41 @@ impl Operation {
         Ok(Plan { capacity, minimum })
     }
 
-    fn apply<'a, E>(
+    async fn compute<H>(
         self,
-        left: BigInt<'_>,
-        right: BigInt<'_>,
-        dest: &'a mut [u32],
-        tick: &mut impl FnMut() -> Result<(), Fault<E>>,
-    ) -> Result<BigInt<'a>, Error<Fault<E>>> {
-        match self {
-            Self::Arithmetic(op) => op.apply(left, right, dest, tick),
-            Self::Bitwise(op) => op.apply(left, right, dest, tick),
-            Self::Shift(op) => op.apply(left, right, dest, tick),
-            Self::Power => Power::new(left, right)
-                .map_err(|error| Error::Interrupted(planning_fault(error)))?
-                .apply(dest, tick),
+        host: &H,
+        budget: &mut Budget,
+        store: &mut BigInts<H>,
+        plan: Plan,
+        left: Integer<'_>,
+        right: Integer<'_>,
+    ) -> Result<BigIntId, Fault<H::Error>>
+    where
+        H: BigIntHost,
+    {
+        store.check_size(plan.minimum)?;
+        let capacity = plan.capacity;
+        let (mut scratch, mut guard) =
+            pin!(budget.storage(host, capacity, || host.bigint_buffer(capacity))).await?;
+        let dest = scratch.as_mut();
+        if dest.len() != capacity {
+            return Err(Fault::Capacity);
         }
+        let lhs = left.get(store)?;
+        let rhs = right.get(store)?;
+        let tick = &mut Fuel::new(host, &mut guard);
+        let value = match self {
+            Self::Arithmetic(op) => pin!(op.apply(lhs, rhs, dest, tick)).await,
+            Self::Bitwise(op) => pin!(op.apply(lhs, rhs, dest, tick)).await,
+            Self::Shift(op) => pin!(op.apply(lhs, rhs, dest, tick)).await,
+            Self::Truncate(width) => pin!(width.apply(lhs, dest, tick)).await,
+            Self::Power => {
+                let power = Power::new(lhs, rhs).map_err(planning_fault)?;
+                pin!(power.apply(dest, tick)).await
+            }
+        }
+        .map_err(fault)?;
+        pin!(store.intern(host, &mut guard, value)).await
     }
 }
 
@@ -127,12 +155,11 @@ where
         }
         return Ok(BigIntId::new(0));
     }
+    budget.charge_fuel(host, size).await?;
     store
         .create(host, budget, size, |_, dest, meter| {
             for word in &mut *dest {
-                meter
-                    .charge(host, Resource::Fuel, 1)
-                    .map_err(Error::Interrupted)?;
+                meter.check(host).map_err(Error::Interrupted)?;
                 *word = limbs
                     .next()
                     .ok_or(Error::Interrupted(Fault::InvalidState))?;
@@ -172,7 +199,7 @@ where
     H: BigIntHost,
 {
     let (mut scratch, mut guard) = pin!(parse_storage(host, budget, units.len())).await?;
-    let Some(value) = parse(host, &mut guard, units, scratch.as_mut())? else {
+    let Some(value) = pin!(parse(host, &mut guard, units, scratch.as_mut())).await? else {
         return Ok(None);
     };
     let integer = pin!(store.prepare(host, &mut guard, value)).await?;
@@ -241,22 +268,9 @@ where
     budget.check(host)?;
     let input = input.into();
     let value = input.get(store)?;
-    let size = width.capacity(value);
-    // Only unsigned conversion of a negative integer can extend its
-    // magnitude. In this case every extra word is significant.
-    if size > value.limbs().len() {
-        store.check_size(size)?;
-    }
-    store
-        .create(host, budget, size, |store, dest, meter| {
-            width.apply(
-                input.get(store).map_err(Error::Interrupted)?,
-                dest,
-                &mut || meter.charge(host, Resource::Fuel, 1),
-            )
-        })
-        .await
-        .map_err(fault)
+    let op = Operation::Truncate(width);
+    let plan = op.plan(value, BigInt::ZERO).map_err(planning_fault)?;
+    pin!(op.compute(host, budget, store, plan, input, BigInt::ZERO.into())).await
 }
 
 /// The intermediate integer belongs only to scratch. A failed width
@@ -273,7 +287,7 @@ where
     H: BigIntHost,
 {
     let (mut scratch, mut guard) = pin!(parse_storage(host, budget, units.len())).await?;
-    let Some(value) = parse(host, &mut guard, units, scratch.as_mut())? else {
+    let Some(value) = pin!(parse(host, &mut guard, units, scratch.as_mut())).await? else {
         return Ok(None);
     };
     Ok(Some(
@@ -292,11 +306,11 @@ where
     H: BigIntHost,
 {
     let size = jillclimb_bigint_convert::parse_capacity(units);
-    budget.charge(host, Resource::Fuel, size)?;
+    budget.charge_fuel(host, size).await?;
     pin!(budget.storage(host, size, || host.bigint_buffer(size))).await
 }
 
-fn parse<'a, H>(
+async fn parse<'a, H>(
     host: &H,
     budget: &mut Budget,
     units: &[u16],
@@ -308,9 +322,13 @@ where
     if dest.len() != jillclimb_bigint_convert::parse_capacity(units.len()) {
         return Err(Fault::Capacity);
     }
-    match jillclimb_bigint_convert::parse(units, dest, &mut || {
-        budget.charge(host, Resource::Fuel, 1)
-    }) {
+    match pin!(jillclimb_bigint_convert::parse(
+        units,
+        dest,
+        &mut Fuel::new(host, budget)
+    ))
+    .await
+    {
         Ok(value) => Ok(Some(value)),
         Err(Error::InvalidSyntax) => Ok(None),
         Err(error) => Err(fault(error)),
@@ -330,17 +348,24 @@ where
     H: BigIntHost,
 {
     let lhs = store.get(left)?;
-    let mut tick = || budget.charge(host, Resource::Fuel, 1);
     match right {
-        Operand::BigInt(id) => Ok(Some(lhs.compare(store.get(id)?, &mut tick)?)),
-        Operand::Number(number) => jillclimb_bigint_convert::compare_number(lhs, number, &mut tick),
+        Operand::BigInt(id) => Ok(Some(
+            lhs.compare(store.get(id)?, &mut Fuel::new(host, budget))
+                .await?,
+        )),
+        Operand::Number(number) => {
+            jillclimb_bigint_convert::compare_number(lhs, number, &mut || {
+                budget.charge(host, Resource::Fuel, 1)
+            })
+        }
         Operand::String(units) => {
             let (mut scratch, mut guard) = pin!(parse_storage(host, budget, units.len())).await?;
-            let Some(rhs) = parse(host, &mut guard, units, scratch.as_mut())? else {
+            let Some(rhs) = pin!(parse(host, &mut guard, units, scratch.as_mut())).await? else {
                 return Ok(None);
             };
-            let mut tick = || guard.charge(host, Resource::Fuel, 1);
-            Ok(Some(lhs.compare(rhs, &mut tick)?))
+            Ok(Some(
+                lhs.compare(rhs, &mut Fuel::new(host, &mut guard)).await?,
+            ))
         }
     }
 }
@@ -374,18 +399,9 @@ where
         UnaryOp::Typeof => return Err(Fault::Unsupported),
         _ => return Err(Fault::InvalidState),
     };
-    let size = operation.capacity(lhs, value).map_err(planning_fault)?;
-    let id = store
-        .create(host, budget, size, |store, dest, meter| {
-            operation.apply(
-                lhs,
-                store.get(id).map_err(Error::Interrupted)?,
-                dest,
-                &mut || meter.charge(host, Resource::Fuel, 1),
-            )
-        })
-        .await
-        .map_err(fault)?;
+    let op = Operation::Arithmetic(operation);
+    let plan = op.plan(lhs, value).map_err(planning_fault)?;
+    let id = pin!(op.compute(host, budget, store, plan, lhs.into(), id.into())).await?;
     Ok(BuiltinStep::Return(Value::BigInt(id)))
 }
 
@@ -438,18 +454,7 @@ where
         }
         Err(error) => return Err(planning_fault(error)),
     };
-    store.check_size(plan.minimum)?;
-    let id = store
-        .create(host, budget, plan.capacity, |store, dest, meter| {
-            op.apply(
-                store.get(left).map_err(Error::Interrupted)?,
-                store.get(right).map_err(Error::Interrupted)?,
-                dest,
-                &mut || meter.charge(host, Resource::Fuel, 1),
-            )
-        })
-        .await
-        .map_err(fault)?;
+    let id = pin!(op.compute(host, budget, store, plan, left.into(), right.into())).await?;
     Ok(BuiltinStep::Return(Value::BigInt(id)))
 }
 

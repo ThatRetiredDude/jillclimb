@@ -2,10 +2,12 @@
 
 #![no_std]
 
-use core::ops::Range;
+use core::ops::{Range, RangeInclusive};
+use core::pin::pin;
 
 use jillclimb_character::{is_line_terminator, is_white_space};
 use jillclimb_length::{absolute_index, clamped_index};
+use jillclimb_policy::{Budget, Host, Stop};
 use jillclimb_utf16::CodePoint;
 
 /// A view of a string indexed by UTF-16 code units. Signed arguments have
@@ -56,40 +58,62 @@ impl<'a> Text<'a> {
         mode: Search,
         needle: &[u16],
         position: i64,
-        mut step: impl FnMut() -> Result<(), E>,
+        step: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<usize>, E> {
-        let position = self.clamp(position);
-        let Some(last) = self.0.len().checked_sub(needle.len()) else {
+        let Some(mut cursor) = self.cursor(mode, needle, position) else {
             return Ok(None);
         };
-        let mut candidates = match mode {
+        cursor.run(step)
+    }
+
+    /// Grant each comparison before reading the next code unit. A long
+    /// matching prefix can span several grants, even for a single candidate.
+    pub async fn find<H>(
+        self,
+        mode: Search,
+        needle: &[u16],
+        position: i64,
+        host: &H,
+        budget: &mut Budget,
+    ) -> Result<Option<usize>, Stop>
+    where
+        H: Host,
+    {
+        let Some(mut cursor) = self.cursor(mode, needle, position) else {
+            return Ok(None);
+        };
+        loop {
+            match cursor.run(|| match budget.try_fuel(host) {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(Interrupt::Refill),
+                Err(stop) => Err(Interrupt::Stop(stop)),
+            }) {
+                Ok(found) => return Ok(found),
+                Err(Interrupt::Refill) => pin!(budget.admit_fuel(host, 1)).await?,
+                Err(Interrupt::Stop(stop)) => return Err(stop),
+            }
+        }
+    }
+
+    fn cursor<'n>(self, mode: Search, needle: &'n [u16], position: i64) -> Option<Cursor<'a, 'n>> {
+        let position = self.clamp(position);
+        let last = self.0.len().checked_sub(needle.len())?;
+        let candidates = match mode {
             Search::IndexOf => position..=last,
             Search::LastIndexOf => 0..=position.min(last),
             Search::StartsWith => position..=position.min(last),
             Search::EndsWith => {
-                let Some(start) = position.checked_sub(needle.len()) else {
-                    return Ok(None);
-                };
+                let start = position.checked_sub(needle.len())?;
                 start..=start
             }
         };
-        'candidate: while let Some(offset) = if mode == Search::LastIndexOf {
-            candidates.next_back()
-        } else {
-            candidates.next()
-        } {
-            let Some(tail) = self.0.get(offset..) else {
-                return Ok(None);
-            };
-            for (actual, expected) in tail.iter().zip(needle) {
-                step()?;
-                if actual != expected {
-                    continue 'candidate;
-                }
-            }
-            return Ok(Some(offset));
-        }
-        Ok(None)
+        Some(Cursor {
+            candidates,
+            reverse: mode == Search::LastIndexOf,
+            input: self.0,
+            needle,
+            pending: None,
+        })
     }
 
     /// Trims ECMAScript `WhiteSpace` and `LineTerminator` code points only.
@@ -147,6 +171,55 @@ pub enum Search {
     LastIndexOf,
     StartsWith,
     EndsWith,
+}
+
+struct Cursor<'a, 'n> {
+    candidates: RangeInclusive<usize>,
+    reverse: bool,
+    input: &'a [u16],
+    needle: &'n [u16],
+    pending: Option<(usize, usize)>,
+}
+
+impl Cursor<'_, '_> {
+    fn run<E>(&mut self, mut step: impl FnMut() -> Result<(), E>) -> Result<Option<usize>, E> {
+        'candidate: loop {
+            let (offset, skip) = if let Some(pair) = self.pending.take() {
+                pair
+            } else {
+                let next = if self.reverse {
+                    self.candidates.next_back()
+                } else {
+                    self.candidates.next()
+                };
+                let Some(offset) = next else { return Ok(None) };
+                (offset, 0)
+            };
+            let Some(tail) = self.input.get(offset..) else {
+                return Ok(None);
+            };
+            let Some((tail, needle)) = tail.get(skip..).zip(self.needle.get(skip..)) else {
+                return Ok(None);
+            };
+            for (index, (actual, expected)) in
+                (skip..self.needle.len()).zip(tail.iter().zip(needle))
+            {
+                if let Err(error) = step() {
+                    self.pending = Some((offset, index));
+                    return Err(error);
+                }
+                if actual != expected {
+                    continue 'candidate;
+                }
+            }
+            return Ok(Some(offset));
+        }
+    }
+}
+
+enum Interrupt {
+    Refill,
+    Stop(Stop),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

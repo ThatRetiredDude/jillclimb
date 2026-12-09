@@ -8,7 +8,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_exec::MatchHost;
 use jillclimb_regexp_index::advance;
 use jillclimb_regexp_result::{Element, List};
@@ -308,7 +308,7 @@ impl Scan {
         }
         let size = List::primitive(self.matcher.input)?.ok_or(Fault::InvalidState)?;
         loop {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let (op, step) = match task {
                 Task::Next(Operation::Search) => {
                     task = self.search(size.subject(heap)?.len());
@@ -530,7 +530,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(WorkStep::Run(CallStep::Complete(TYPE_ERROR)));
     }
@@ -610,7 +610,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {

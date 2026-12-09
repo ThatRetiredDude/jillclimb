@@ -6,7 +6,6 @@ interpreter_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites:__subpackages__",
-        "//tests/suites/snapshot_history/buffer_records:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/binary",

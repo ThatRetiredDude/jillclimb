@@ -88,7 +88,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         while let Instruction::Declare { name, kind } =
             program.instruction(end).ok_or(Fault::InvalidState)?
         {
-            self.budget.charge(self.host, Resource::Fuel, 1)?;
+            self.budget.charge_fuel(self.host, 1).await?;
             let Some(Constant::String(text)) = program.constant(name) else {
                 return Err(Fault::InvalidState);
             };
@@ -130,7 +130,7 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         let split = global || destination != self.scope;
         for vars in [!split, split] {
             for pc in start.0..end.0 {
-                self.budget.charge(self.host, Resource::Fuel, 1)?;
+                self.budget.charge_fuel(self.host, 1).await?;
                 let Some(Instruction::Declare { name, kind }) = program.instruction(Target(pc))
                 else {
                     return Err(Fault::InvalidState);

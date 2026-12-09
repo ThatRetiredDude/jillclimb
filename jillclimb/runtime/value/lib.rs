@@ -1,7 +1,7 @@
-//! Flat ECMAScript values. Handles name slots in one running instance.
+//! Flat ECMAScript values. Numeric IDs name slots in one running instance.
 //!
-//! A handle carries no authority and its constructor does not validate it.
-//! Validate external references before installing them in an instance.
+//! Guest IDs carry no owner or service grant. Keep them with the issuing
+//! instance. The VM uses borrowed object handles to authorize host services.
 #![no_std]
 
 use core::num::NonZeroU32;

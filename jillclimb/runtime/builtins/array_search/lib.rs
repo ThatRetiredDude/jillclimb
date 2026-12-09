@@ -10,7 +10,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::Value;
 
@@ -152,7 +152,7 @@ impl Cursor {
         while let Some(index) = self.next
             && index < self.length.get()
         {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let receiver = &mut self.search.receiver;
             let step = if let Some((next, value)) = result.take() {
                 pin!(next.received(host, budget, heap, receiver, index, value)).await?
@@ -199,7 +199,7 @@ impl Cursor {
                     .checked_sub(remaining.len())
                     .ok_or(Fault::InvalidState)?;
                 if skipped != 0 {
-                    budget.charge(host, Resource::Fuel, skipped)?;
+                    budget.charge_fuel(host, skipped).await?;
                 }
             } else {
                 holes = Holes::default();

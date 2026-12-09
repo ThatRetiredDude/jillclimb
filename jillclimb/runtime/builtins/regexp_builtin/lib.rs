@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{RegExpLegacyMethod, RegExpMethod};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::Value;
 
 pub use jillclimb_regexp_exec::{MatchFrame, MatchHost};
@@ -50,7 +50,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let mut output = Err(Fault::InvalidState);
     let done = match method {
         RegExpMethod::Constructor | RegExpMethod::Compile => {

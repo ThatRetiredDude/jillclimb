@@ -32,7 +32,7 @@ where
     let mut owners = 0usize;
     let mut timers = 0usize;
     for slot in 0..heap.slot_count()? {
-        input.work(1)?;
+        input.check()?;
         let kind = heap.object_at(slot)?;
         if let Some(ObjectKind::ArrayBuffer(id)) = kind {
             if owners >= buffers.count() || usize::try_from(id.index()).ok() != Some(owners) {
@@ -46,7 +46,7 @@ where
             // Promise decoding checks alignment and publication order.
             // A wait must link to a live shared word and its own first
             // resolving function, never to an arbitrary callable.
-            input.work(2)?;
+            input.check()?;
             if waiter.buffer.index() >= slot
                 || waiter.resolve.index() <= slot
                 || waiter.resolve.index() >= heap.slot_count()?
@@ -56,8 +56,11 @@ where
             let Some(ObjectKind::ArrayBuffer(id)) = heap.object_at(waiter.buffer.index())? else {
                 return Err(SnapshotError::Invalid);
             };
-            let shape = buffers.get(id)?.0;
-            if !shape.is_shared() || shape.byte_length().saturating_sub(waiter.byte_offset) < 4 {
+            let (shape, external) = buffers.snapshot_shape(id)?;
+            if external
+                || !shape.is_shared()
+                || shape.byte_length().saturating_sub(waiter.byte_offset) < 4
+            {
                 return Err(SnapshotError::Invalid);
             }
             let Some(ObjectKind::PromiseFunction(Function::Resolve(pair))) =
@@ -72,7 +75,7 @@ where
             // The shared buffer may come from any realm. The intrinsic
             // resolver is created alongside the promise and enters its realm.
             if heap.has_secondary() {
-                input.work(2)?;
+                input.check()?;
                 if heap.realm_of(promise)? != heap.realm_of(waiter.resolve)? {
                     return Err(SnapshotError::Invalid);
                 }
@@ -92,7 +95,7 @@ where
         let Some(ObjectKind::ArrayBuffer(id)) = heap.object_at(buffer.index())? else {
             return Err(SnapshotError::Invalid);
         };
-        let shape = buffers.get(id)?.0;
+        let (shape, _) = buffers.snapshot_shape(id)?;
         if let Some(ObjectKind::TypedArray { view, .. }) = kind
             && (!view.valid_for(shape)
                 || (!view.is_fixed_length(shape) && !heap.extensible(ObjectId::new(slot))?))

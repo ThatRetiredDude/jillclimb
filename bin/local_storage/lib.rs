@@ -4,7 +4,7 @@
 use std::collections::TryReserveError;
 use std::sync::Mutex;
 
-use jillclimb_interpreter::Lock;
+use jillclimb_interpreter::{FuelLock, FuelState, Lock};
 
 /// Share fallible, exclusively owned storage between hosts. Each host
 /// provides its own capabilities and cancellation policy. The optional
@@ -156,6 +156,16 @@ impl<T> Lock<T> for RealmSlot<T> {
     fn release(&self, value: T) {
         let previous = self.0.lock().expect("poisoned realm slot").replace(value);
         assert!(previous.is_none(), "realm slot already occupied");
+    }
+}
+
+impl FuelLock for RealmSlot<FuelState> {
+    fn new(state: FuelState) -> Self {
+        Self::occupied(state)
+    }
+
+    fn with<T>(&self, edit: impl FnOnce(&mut FuelState) -> T) -> T {
+        Lock::with(self, edit)
     }
 }
 

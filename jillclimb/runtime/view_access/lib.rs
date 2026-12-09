@@ -138,7 +138,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         object: ObjectId,
         index: Index,
     ) -> Result<Option<Value>, Fault<H::Error>> {
-        self.budget.charge(self.host, Resource::Fuel, 1)?;
+        self.budget.charge_fuel(self.host, 1).await?;
         let Some(numeric) = self.read(object, index)? else {
             return Ok(None);
         };
@@ -153,7 +153,7 @@ impl<H: HeapHost + BufferHost + BigIntHost> Views<'_, H> {
         index: Index,
     ) -> Result<Value, Fault<H::Error>> {
         let host = self.host;
-        self.budget.charge(host, Resource::Fuel, 1)?;
+        self.budget.charge_fuel(host, 1).await?;
         let Some(numeric) = self.read(object, index)? else {
             return Ok(Value::Undefined);
         };

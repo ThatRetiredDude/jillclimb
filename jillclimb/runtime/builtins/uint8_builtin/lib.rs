@@ -12,7 +12,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, TypedArrayMethod};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::Descriptor;
 use jillclimb_typed_create::{Creation, Source};
 use jillclimb_uint8_codec::{Alphabet, Decode, Decoded, Encode, LastChunk};
@@ -290,7 +290,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    state.budget.charge_fuel(state.host, 1).await?;
     if !handles(method) {
         return Err(Fault::InvalidState);
     }
@@ -307,7 +307,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    state.budget.charge_fuel(state.host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => {

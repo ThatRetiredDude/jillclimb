@@ -9,7 +9,7 @@ use jillclimb_coerce::Text;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_iterator_record::{Progress, Record};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::Value;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -33,7 +33,7 @@ impl Resume {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let join = self.join;
         if registers.len() != join.count {
             return Err(Fault::Capacity);
@@ -214,7 +214,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(object) = call.receiver else {
         return Ok(Step::Run(CallStep::Complete(TYPE_ERROR)));
     };

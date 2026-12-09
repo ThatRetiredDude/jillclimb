@@ -11,7 +11,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{ArrayMethod, TypedArrayMethod};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
@@ -121,7 +121,7 @@ where
     else {
         return Ok(None);
     };
-    views.budget.charge(host, Resource::Fuel, 1)?;
+    views.budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(Some(TYPE_ERROR));
     }
@@ -131,7 +131,7 @@ where
     let position = Length::new(index).ok_or(Fault::InvalidState)?;
     let item = Item::advance(&mut advanced, position, length)?;
     let value = if let Some(index) = item.element() {
-        views.budget.charge(host, Resource::Fuel, 1)?;
+        views.budget.charge_fuel(host, 1).await?;
         let raw = views
             .read(source, Index::At(index))?
             .ok_or(Fault::InvalidState)?;

@@ -12,7 +12,7 @@ use jillclimb_coerce::PropertyName;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_own_properties::{Properties, own_properties};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::Descriptor;
 use jillclimb_proxy_method::Request;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -262,7 +262,7 @@ async fn advance<H>(
 where
     H: HeapHost,
 {
-    if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+    if let Err(stop) = budget.fuel(host, 1).await {
         return Err(stop.fault());
     }
     let value = match result {

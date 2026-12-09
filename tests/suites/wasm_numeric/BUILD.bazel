@@ -1,0 +1,10 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "numeric_test",
+    src = "test.rs",
+    deps = [
+        "//willclimb/runtime/numeric",
+        "//willclimb/runtime/value",
+    ],
+)

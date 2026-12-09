@@ -10,7 +10,7 @@ use jillclimb_intrinsic::{
     ArrayBufferMethod, Builtin, Intrinsic, SharedArrayBufferMethod, TypedArrayMethod,
     WellKnownSymbol,
 };
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -29,7 +29,7 @@ impl Resume {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let value = match result {
             Ok(value) => value,
             Err(error) => {
@@ -63,7 +63,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let name = b"constructor".map(u16::from);
     let step = pin!(jillclimb_proxy_trap::read_named(
         host, budget, heap, source, &name

@@ -653,7 +653,7 @@ where
 
     async fn run(&mut self, mut action: Action) -> Result<Step, Fault<H::Error>> {
         loop {
-            self.budget.charge(self.host, Resource::Fuel, 1)?;
+            self.budget.charge_fuel(self.host, 1).await?;
             action = match action {
                 Action::Yield(step) => return Ok(step),
                 Action::Get(receiver, key, next) => pin!(self.read(receiver, key, next)).await,
@@ -891,7 +891,7 @@ pub async fn invoke<H>(
 where
     H: HeapHost + JobHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(Step::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
@@ -963,7 +963,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + JobHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let mut context = Context {
         is_constructor,
         host,

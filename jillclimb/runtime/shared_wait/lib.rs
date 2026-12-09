@@ -173,7 +173,7 @@ impl<'a> Agent<'a> {
         self.queue.slots.len()
     }
 
-    /// The snapshot caller meters this scan as snapshot work.
+    /// A pending registration prevents a snapshot from duplicating a waiter.
     pub fn occupied(&self) -> bool {
         self.queue.slots.iter().any(|slot| self.owns(slot))
     }
@@ -317,7 +317,7 @@ impl<'a> Agent<'a> {
 
     /// Ignore timers already selected for delivery. A concurrent notify
     /// can still race this observation. Removal checks the result again.
-    pub fn selected<H>(
+    pub async fn selected<H>(
         &self,
         host: &H,
         budget: &mut Budget,
@@ -327,7 +327,8 @@ impl<'a> Agent<'a> {
         H: Host,
     {
         budget
-            .spend(host, Resource::Fuel, self.capacity())
+            .fuel(host, self.capacity())
+            .await
             .map_err(Stop::fault)?;
         Ok(self
             .find(token)
@@ -435,10 +436,11 @@ impl<'a> Agent<'a> {
         I: Copy,
     {
         budget
-            .spend(host, Resource::Fuel, self.capacity())
+            .fuel(host, self.capacity())
+            .await
             .map_err(Stop::fault)?;
-        poll_fn(|cx| {
-            budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
+        loop {
+            budget.fuel(host, 1).await.map_err(Stop::fault)?;
             let input = fresh()?;
             budget.poll(host).map_err(Stop::fault)?;
             if self
@@ -447,8 +449,17 @@ impl<'a> Agent<'a> {
                 .compare_exchange(false, true, SeqCst, SeqCst)
                 .is_err()
             {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+                let mut yielded = false;
+                poll_fn(|cx| {
+                    if yielded {
+                        return Poll::Ready(());
+                    }
+                    yielded = true;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                })
+                .await;
+                continue;
             }
             let result = if self.retired.load(SeqCst) {
                 Err(Fault::InvalidState)
@@ -456,9 +467,8 @@ impl<'a> Agent<'a> {
                 operation(input)
             };
             self.queue.locked.store(false, SeqCst);
-            Poll::Ready(result)
-        })
-        .await
+            return result;
+        }
     }
 
     /// Retire pending async waits once. Synchronous leases own their

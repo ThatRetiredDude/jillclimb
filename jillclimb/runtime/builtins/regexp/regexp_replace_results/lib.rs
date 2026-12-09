@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Source, WorkStep};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_replace_names::{Names, Next};
 use jillclimb_regexp_steps::Op;
 use jillclimb_regexp_substitute::{Capture, Replacement, Subject};
@@ -302,7 +302,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {
@@ -363,7 +363,7 @@ where
     H: HeapHost,
 {
     let result = loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         action = match action {
             Action::Row => {
                 if rows.index == rows.total {

@@ -2,9 +2,7 @@
 #![cfg(test)]
 
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
-};
+use jillclimb_interpreter::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 
 fn check(source: &str) {
     let program = run(compile(
@@ -144,11 +142,9 @@ fn deep_and_cyclic() {
         "#;
             let program =
                 run(compile(&Local, source, CompileOptions::default(), &limited)).unwrap();
-            let result = run(Realm::new(&Local, &limited).execute(&program));
-            assert!(matches!(
-                result,
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
+            assert!(
+                jillclimb_host::poll(Realm::new(&Local, &limited).execute(&program)).is_pending()
+            );
         })
         .unwrap()
         .join()

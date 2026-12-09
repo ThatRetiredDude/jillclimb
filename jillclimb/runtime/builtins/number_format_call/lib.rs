@@ -13,7 +13,7 @@ use jillclimb_locale_list::{Available, Locales};
 use jillclimb_number_format_builtin::{Output, Values};
 use jillclimb_number_options::Service;
 use jillclimb_number_style::Options;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, Value};
 
@@ -192,7 +192,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if method == NumberFormatMethod::Constructor {
         return pin!(construct(
             host,
@@ -269,7 +269,7 @@ pub async fn plural<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if method == PluralRulesMethod::Constructor {
         return pin!(construct(
             host,
@@ -336,7 +336,7 @@ pub async fn locale<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
@@ -363,7 +363,7 @@ pub async fn invoke<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
         return Ok(TYPE_ERROR);
     }
@@ -390,7 +390,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(thrown) => return Ok(CallStep::Complete(BuiltinStep::Throw(thrown))),

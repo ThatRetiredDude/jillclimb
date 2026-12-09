@@ -1,0 +1,15 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "wasm_js",
+    src = "test.rs",
+    compile_data = ["poison.js", "roundtrip.js"],
+    deps = [
+        "//extensions/wasm",
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/wasm_host",
+        "//tests/suites/wasm_js_host",
+        "//willclimb",
+    ],
+)

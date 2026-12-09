@@ -6,5 +6,6 @@ host_test(
     deps = [
         "//jillclimb/runtime/builtins/bigint",
         "//jillclimb/runtime/builtins/bigint_convert",
+        "//tests/conformance/host",
     ],
 )

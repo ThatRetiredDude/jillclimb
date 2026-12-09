@@ -295,18 +295,13 @@ impl<H: HeapHost> Context<'_, H> {
         } else {
             to_integer_saturating(number)
         };
-        let text = Text::new(source.units(self.heap.strings()?)?);
-        let offset = text.search(mode, needle.units(self.heap.strings()?)?, position, || {
-            self.budget.charge(self.host, Resource::Fuel, 1)
-        })?;
-        let result = if boolean {
-            Value::Boolean(offset.is_some())
-        } else if let Some(offset) = offset {
-            Value::Number(Length::new(offset).ok_or(Fault::Overflow)?.number())
-        } else {
-            Value::Number(-1.0)
-        };
-        Ok(Action::Return(result))
+        Ok(Action::Search {
+            source,
+            needle,
+            mode,
+            position,
+            boolean,
+        })
     }
 
     fn slice(
@@ -598,6 +593,13 @@ enum Action {
     Return(Value),
     Error(ErrorKind),
     Build(Product),
+    Search {
+        source: Spelling,
+        needle: Spelling,
+        mode: Search,
+        position: i64,
+        boolean: bool,
+    },
     Wrap {
         source: Wrapper,
         prototype: ObjectId,
@@ -876,7 +878,7 @@ where
             Action::Return(Value::String(id))
         }
         Input::Convert(value) => {
-            ctx.budget.charge(host, Resource::Fuel, 1)?;
+            ctx.budget.charge_fuel(host, 1).await?;
             ctx.heap.check_value(value)?;
             let Some(source) = Spelling::new(value)? else {
                 return Ok(BuiltinStep::Error(ErrorKind::Type));
@@ -942,6 +944,32 @@ where
     let host = ctx.host;
     match action {
         Action::Return(value) => Ok(BuiltinStep::Return(value)),
+        Action::Search {
+            source,
+            needle,
+            mode,
+            position,
+            boolean,
+        } => {
+            let strings = ctx.heap.strings()?;
+            let offset = pin!(Text::new(source.units(strings)?).find(
+                mode,
+                needle.units(strings)?,
+                position,
+                host,
+                ctx.budget
+            ))
+            .await
+            .map_err(jillclimb_policy::Stop::fault)?;
+            let result = if boolean {
+                Value::Boolean(offset.is_some())
+            } else if let Some(offset) = offset {
+                Value::Number(Length::new(offset).ok_or(Fault::Overflow)?.number())
+            } else {
+                Value::Number(-1.0)
+            };
+            Ok(BuiltinStep::Return(result))
+        }
         Action::Error(error) => Ok(BuiltinStep::Error(error)),
         Action::Wrap { source, prototype } => {
             pin!(source.create(host, ctx.budget, ctx.heap, prototype)).await

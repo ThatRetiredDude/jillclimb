@@ -175,7 +175,7 @@ impl Span {
             .await;
         }
         let size = self.range().len();
-        budget.charge(host, Resource::Fuel, size)?;
+        budget.charge_fuel(host, size).await?;
         let (bytes, mut memory) =
             pin!(budget.storage(host, size, || host.buffer_bytes(size))).await?;
         let mut storage = Storage::accepted(bytes, size);
@@ -187,7 +187,7 @@ impl Span {
         write(buffers, out, &mut memory)?;
         // No suspension after staging. An interruption can only stop later
         // accesses. Rolling back published stores would erase racing writes.
-        memory.charge(host, Resource::Fuel, self.count()?)?;
+        memory.charge_fuel(host, self.count()?).await?;
         for (i, bytes) in out.chunks_exact(self.element.size()).enumerate() {
             buffers.write(host, &mut memory, self.id, self.at(i)?, bytes)?;
         }

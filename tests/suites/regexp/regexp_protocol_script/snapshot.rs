@@ -2,11 +2,41 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
+use std::collections::TryReserveError;
+use std::num::NonZeroUsize;
+use std::pin::pin;
+use std::task::Poll;
+
+use jillclimb_host::{Local, RealmSlot, poll, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    CompileOptions, ExtensionHost, FuelPump, FuelState, Host, Limit, Policy, PumpError, Realm,
+    Request, Resource, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
+
+#[derive(Default)]
+struct Metered {
+    pump: FuelPump<RealmSlot<FuelState>>,
+}
+
+impl Host for Metered {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    fn refill(
+        &self,
+        request: Request,
+    ) -> impl Future<Output = Result<NonZeroUsize, PumpError>> + Send {
+        self.pump.refill(request)
+    }
+}
+
+impl ExtensionHost for Metered {}
+
+jillclimb_host::implement_storage!(Metered);
 
 /// A custom matcher, getter and closure share aliases across restore.
 /// The saved iterator retains its modes even after the flags change.
@@ -76,10 +106,7 @@ fn custom_matcher() {
                 &mut saved.input(),
             ))
             .unwrap();
-            assert!(matches!(
-                run(denied.call(step, Value::Undefined, &[])),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
+            assert!(poll(denied.call(step, Value::Undefined, &[])).is_pending());
             let resumed = run(Realm::restore(
                 &Local,
                 &policy,
@@ -247,5 +274,69 @@ fn restore_before_each_call(source: String) {
                 }
             }
         }
+    }
+}
+
+/// Both intrinsic exec and string replacement park inside a backtracking search.
+/// Minimum grants reproduce the uninterrupted result, side effects and fuel cost.
+#[test]
+fn backtracking_resumes_with_exact_fuel() {
+    for expr in ["rx.test(s)", "s.replace(rx, 'ok') === 'ok'"] {
+        let host = Metered::default();
+        let mut policy = Policy::permissive();
+        let setup = run(compile(
+            &host,
+            "var rx = /^(a+)+$|a+b/, s = 'aaaaaaaab', runs = 0;",
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        let code = run(compile(
+            &host,
+            &format!("++runs; ({expr}) && runs === 1"),
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        let realm = Realm::new(&host, &policy);
+        run(realm.execute(&setup)).unwrap();
+        let mut out = Output::new(Encoding::Fixed);
+        let saved = realm.snapshot(&mut out).unwrap();
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+        let mut expected = Output::new(Encoding::Fixed);
+        let complete = realm.snapshot(&mut expected).unwrap();
+        policy.set(
+            Resource::Fuel,
+            Limit::Finite(saved.budget().used(Resource::Fuel)),
+        );
+        let restored = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
+        let mut task = pin!(restored.execute(&code));
+        let mut consecutive = 0;
+        let mut longest = 0;
+        loop {
+            if let Poll::Ready(result) = poll(task.as_mut()) {
+                assert_eq!(result.unwrap(), Value::Boolean(true));
+                break;
+            }
+            let ticket = host.pump.request().unwrap();
+            let request = ticket.request();
+            assert_eq!(request.resource, Resource::Fuel);
+            if request.minimum.get() == 1 {
+                consecutive += 1;
+                longest = longest.max(consecutive);
+            } else {
+                consecutive = 0;
+            }
+            ticket.grant(request.minimum).unwrap();
+        }
+        // Charging the entire search on return would not produce these pauses.
+        assert!(longest > 100, "{expr}");
+        let mut actual = Output::new(Encoding::Fixed);
+        let resumed = restored.snapshot(&mut actual).unwrap();
+        assert_eq!(actual.bytes(), expected.bytes());
+        assert_eq!(
+            resumed.budget().used(Resource::Fuel),
+            complete.budget().used(Resource::Fuel)
+        );
     }
 }

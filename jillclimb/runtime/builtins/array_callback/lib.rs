@@ -9,7 +9,7 @@ use jillclimb_coerce::to_boolean;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::ArrayMethod;
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_to_object::to_object;
 use jillclimb_value::{ObjectId, Value};
 
@@ -252,7 +252,7 @@ impl Work {
     {
         let mut holes = Holes::default();
         loop {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             self = match self {
                 Self::Yield(step) => return Ok(step),
                 Self::Species(items, kind) => {
@@ -349,7 +349,7 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let reverse = matches!(
         method,
         ArrayMethod::FindLast | ArrayMethod::FindLastIndex | ArrayMethod::ReduceRight
@@ -388,7 +388,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(reason) => {

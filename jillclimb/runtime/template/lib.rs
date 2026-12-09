@@ -61,7 +61,7 @@ impl<'a, B: AsRef<[u8]>> Parts<'a, B> {
             return Err(SnapshotError::Invalid);
         }
         for chunk in actual.chunks(256) {
-            input.work(chunk.len())?;
+            input.check()?;
             for &unit in chunk {
                 if expected.next() != Some(unit) {
                     return Err(SnapshotError::Invalid);
@@ -168,7 +168,7 @@ where
     H: HeapHost,
     B: AsRef<[u8]>,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let parts = Parts::at(program, target).ok_or(Fault::InvalidState)?;
     let site = TemplateSite {
         program: id.0,
@@ -183,7 +183,7 @@ where
 }
 
 /// Check every staged site and its exact UTF-16 contents against retained code.
-/// Validation consumes snapshot work and leaves guest fuel unchanged.
+/// Validation polls cancellation and leaves guest fuel unchanged.
 pub fn check_snapshot<H, R>(
     input: &mut Decoder<'_, H, R>,
     heap: &Heap<H>,

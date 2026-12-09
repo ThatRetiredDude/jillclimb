@@ -7,6 +7,7 @@ use std::error::Error as StdError;
 use std::io;
 
 use jillclimb_bigint::{Arithmetic, BigInt, Error, Power};
+use jillclimb_host::run;
 
 /// Stored values require a minimal magnitude and a unique zero.
 #[test]
@@ -27,17 +28,20 @@ fn ordering() {
     let mut tick = || Ok::<(), Infallible>(());
     let smaller = BigInt::new(false, &[u32::MAX, 1]).unwrap();
     let larger = BigInt::new(false, &[0, 2]).unwrap();
-    assert_eq!(smaller.compare(larger, &mut tick), Ok(Ordering::Less));
+    assert_eq!(run(smaller.compare(larger, &mut tick)), Ok(Ordering::Less));
     assert_eq!(
-        smaller.negated().compare(larger.negated(), &mut tick),
+        run(smaller.negated().compare(larger.negated(), &mut tick)),
         Ok(Ordering::Greater)
     );
     assert_eq!(
-        smaller.negated().compare(larger, &mut tick),
+        run(smaller.negated().compare(larger, &mut tick)),
         Ok(Ordering::Less)
     );
-    assert_eq!(smaller.compare(smaller, &mut tick), Ok(Ordering::Equal));
-    assert_eq!(smaller.compare(larger, &mut || Err(17)), Err(17));
+    assert_eq!(
+        run(smaller.compare(smaller, &mut tick)),
+        Ok(Ordering::Equal)
+    );
+    assert_eq!(run(smaller.compare(larger, &mut || Err(17))), Err(17));
 }
 
 /// Sign, size and the first differing limb determine the work charged.
@@ -55,10 +59,10 @@ fn comparison_stops() {
     ] {
         for limit in 0..=steps {
             let mut calls = 0;
-            let result: Result<Ordering, &io::Error> = lhs.compare(rhs, &mut || {
+            let result: Result<Ordering, &io::Error> = run(lhs.compare(rhs, &mut || {
                 calls += 1;
                 if calls > limit { Err(refused) } else { Ok(()) }
-            });
+            }));
             if limit == steps {
                 assert_eq!(result.unwrap(), order);
                 assert_eq!(calls, steps);
@@ -88,7 +92,7 @@ fn check(left: i64, right: i64) {
     let a = integer(x, &mut lhs);
     let b = integer(y, &mut rhs);
     let mut tick = || Ok::<_, Infallible>(());
-    assert_eq!(a.compare(b, &mut tick).unwrap(), x.cmp(&y));
+    assert_eq!(run(a.compare(b, &mut tick)).unwrap(), x.cmp(&y));
     for (op, value) in [
         (Arithmetic::Add, Some(x + y)),
         (Arithmetic::Subtract, Some(x - y)),
@@ -99,13 +103,13 @@ fn check(left: i64, right: i64) {
         let Some(value) = value else {
             assert_eq!(op.capacity(a, b), Err(Error::ZeroDivisor));
             assert_eq!(
-                op.apply(a, b, &mut [], &mut tick).unwrap_err(),
+                run(op.apply(a, b, &mut [], &mut tick)).unwrap_err(),
                 Error::ZeroDivisor
             );
             continue;
         };
         let mut buffer = vec![u32::MAX; op.capacity(a, b).unwrap()];
-        let result = op.apply(a, b, &mut buffer, &mut tick).unwrap();
+        let result = run(op.apply(a, b, &mut buffer, &mut tick)).unwrap();
         let wanted = integer(value, &mut expected);
         assert_eq!(
             result.negative(),
@@ -115,7 +119,7 @@ fn check(left: i64, right: i64) {
         assert_eq!(result.limbs(), wanted.limbs(), "{left} {op:?} {right}");
         if buffer.pop().is_some() {
             assert_eq!(
-                op.apply(a, b, &mut buffer, &mut tick).unwrap_err(),
+                run(op.apply(a, b, &mut buffer, &mut tick)).unwrap_err(),
                 Error::Capacity
             );
         }
@@ -160,9 +164,7 @@ fn wide_arithmetic() {
     let mut tick = || Ok::<_, Infallible>(());
     let a = BigInt::new(true, &[u32::MAX; 16]).unwrap();
     let mut product = [42; 32];
-    let square = Arithmetic::Multiply
-        .apply(a, a, &mut product, &mut tick)
-        .unwrap();
+    let square = run(Arithmetic::Multiply.apply(a, a, &mut product, &mut tick)).unwrap();
     let mut expected = [0; 32];
     expected[0] = 1;
     expected[16] = u32::MAX - 1;
@@ -170,14 +172,10 @@ fn wide_arithmetic() {
     assert!(!square.negative());
     assert_eq!(square.limbs(), expected);
     let mut buffer = [42; 48];
-    let quotient = Arithmetic::Divide
-        .apply(square, a, &mut buffer, &mut tick)
-        .unwrap();
+    let quotient = run(Arithmetic::Divide.apply(square, a, &mut buffer, &mut tick)).unwrap();
     assert!(quotient.negative());
     assert_eq!(quotient.limbs(), a.limbs());
-    let remainder = Arithmetic::Remainder
-        .apply(square, a, &mut buffer, &mut tick)
-        .unwrap();
+    let remainder = run(Arithmetic::Remainder.apply(square, a, &mut buffer, &mut tick)).unwrap();
     assert!(remainder.limbs().is_empty());
 }
 
@@ -196,28 +194,24 @@ fn interruption() {
     ] {
         let mut reference = [0; 3];
         let mut count = 0;
-        let expected = op
-            .apply(a, b, &mut reference, &mut || {
-                count += 1;
-                Ok::<_, Infallible>(())
-            })
-            .unwrap();
+        let expected = run(op.apply(a, b, &mut reference, &mut || {
+            count += 1;
+            Ok::<_, Infallible>(())
+        }))
+        .unwrap();
         let mut buffer = [0; 3];
         for stop in 0..count {
             let mut used = 0;
-            let error = op
-                .apply(a, b, &mut buffer, &mut || {
-                    if used == stop {
-                        return Err(stop);
-                    }
-                    used += 1;
-                    Ok(())
-                })
-                .unwrap_err();
+            let error = run(op.apply(a, b, &mut buffer, &mut || {
+                if used == stop {
+                    return Err(stop);
+                }
+                used += 1;
+                Ok(())
+            }))
+            .unwrap_err();
             assert_eq!(error, Error::Interrupted(stop));
-            let result = op
-                .apply(a, b, &mut buffer, &mut || Ok::<_, Infallible>(()))
-                .unwrap();
+            let result = run(op.apply(a, b, &mut buffer, &mut || Ok::<_, Infallible>(()))).unwrap();
             assert_eq!(result.negative(), expected.negative());
             assert_eq!(result.limbs(), expected.limbs());
         }
@@ -229,9 +223,9 @@ fn interruption() {
 #[test]
 fn error_diagnostics() {
     let n = BigInt::new(false, &[3]).unwrap();
-    let error = Arithmetic::Add
-        .apply(n, n, &mut [0; 2], &mut || Err(io::Error::other("private")))
-        .unwrap_err();
+    let error =
+        run(Arithmetic::Add.apply(n, n, &mut [0; 2], &mut || Err(io::Error::other("private"))))
+            .unwrap_err();
     assert_eq!(error.to_string(), "BigInt operation interrupted");
     assert!(error.source().unwrap().is::<io::Error>());
 
@@ -262,14 +256,14 @@ fn powers() {
             let (mut lhs, mut rhs, mut want) = ([0; 4], [0; 4], [0; 4]);
             let op = Power::new(integer(base, &mut lhs), integer(i128::from(n), &mut rhs)).unwrap();
             let mut buffer = vec![17; op.capacity()];
-            let value = op.apply(&mut buffer, &mut tick).unwrap();
+            let value = run(op.apply(&mut buffer, &mut tick)).unwrap();
             let expected = integer(result, &mut want);
             assert!(value.limbs().len() >= op.minimum());
             assert_eq!(value.negative(), expected.negative());
             assert_eq!(value.limbs(), expected.limbs());
             if buffer.pop().is_some() {
                 assert_eq!(
-                    op.apply(&mut buffer, &mut tick).unwrap_err(),
+                    run(op.apply(&mut buffer, &mut tick)).unwrap_err(),
                     Error::Capacity
                 );
             }
@@ -281,7 +275,7 @@ fn powers() {
     )
     .unwrap();
     let mut buffer = vec![17; plan.capacity()];
-    let value = plan.apply(&mut buffer, &mut tick).unwrap();
+    let value = run(plan.apply(&mut buffer, &mut tick)).unwrap();
     assert!(value.negative());
     assert_eq!(value.limbs().len(), 33);
     assert_eq!(value.limbs()[32], 2);
@@ -303,8 +297,8 @@ fn unbounded_exponent() {
     ] {
         let op = Power::new(x, y).unwrap();
         let mut buf = [17; 1];
-        let value = op.apply(&mut buf, &mut tick).unwrap();
-        assert_eq!(value.compare(expected, &mut tick), Ok(Ordering::Equal));
+        let value = run(op.apply(&mut buf, &mut tick)).unwrap();
+        assert_eq!(run(value.compare(expected, &mut tick)), Ok(Ordering::Equal));
         assert!(matches!(
             Power::new(x, y.negated()),
             Err(Error::NegativeExponent)

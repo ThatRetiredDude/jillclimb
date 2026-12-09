@@ -9,7 +9,7 @@ use jillclimb_coerce::{Text, to_number};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp::Pattern;
 use jillclimb_regexp_exec::{Match, MatchHost, MatchStack, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
@@ -227,7 +227,7 @@ pub async fn next<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let ObjectKind::RegExpStringIterator {
         regexp,
         input,

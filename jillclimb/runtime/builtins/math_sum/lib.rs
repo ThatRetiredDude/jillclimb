@@ -177,7 +177,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() || matches!(call.arg(0), Value::Null | Value::Undefined) {
         return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Error(
             ErrorKind::Type,

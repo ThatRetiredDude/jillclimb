@@ -7,4 +7,5 @@ interpreter_library(
         "//jillclimb:__subpackages__",
         "//tests/suites/math:__pkg__",
     ],
+    deps = ["//lib/runtime/float"],
 )
