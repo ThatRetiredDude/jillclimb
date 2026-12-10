@@ -18,7 +18,7 @@
 //! bazel build //build/coverage:collect //build/coverage_report
 //! cp bazel-bin/build/coverage/collect bazel-bin/build/coverage_report/coverage_report "$evidence/"
 //! bazel query 'labels(crate_root, labels(lib, kind("_boundary", //...)))' > "$evidence/roots.txt"
-//! objects='kind("^(rust_test|rust_binary|_boundary) rule$", //...)'
+//! objects='kind("^(rust_test|rust_binary|_boundary) rule$", //...) except attr(tags, "manual", //...)'
 //! bazel query "$objects" > "$evidence/targets.txt"
 //! bazel cquery --config=source_coverage --output=starlark \
 //!   --starlark:file=build/coverage/inventory.star "$objects" > "$evidence/objects.tsv"
@@ -29,7 +29,13 @@
 //! "$evidence/collect" "$evidence"
 //! git rev-parse HEAD HEAD^{tree} | cmp - "$evidence/revision"
 //! test -z "$(git status --porcelain)"
-//! "$evidence/coverage_report" "$PWD" "$evidence" > "$evidence/lines.tsv"
+//! lines=0
+//! branches=0
+//! "$evidence/coverage_report" "$PWD" "$evidence" > "$evidence/lines.tsv" || lines=$?
+//! "$evidence/coverage_report" "$PWD" "$evidence" --branches > "$evidence/branches.tsv" || branches=$?
+//! echo "Line report exit $lines, branch report exit $branches"
+//! test "$lines" = 0
+//! test "$branches" = 0
 //! ```
 //!
 //! Only use trusted builds. Preserve the Bazel transcript, events, test
@@ -37,9 +43,11 @@
 //! collector checks every Rust test action against its configured binary,
 //! shard, invocation ID and sealed output files. Tests launching a first-party
 //! program supply its runfile via `EMBEDDER` or name the corresponding variable
-//! in `JILLCLIMB_TEST_PROGRAM`. Each launch uses a separate PID and profile
-//! inside the action directory. The seal checks consistency. It cannot prove
-//! the authenticity of a producer or prevent replacement of the whole output.
+//! in `JILLCLIMB_TEST_PROGRAM`. A supplemental profile may select its own
+//! configured test executable through `PROFILE_WORKER`. Every process, even
+//! one sharing the parent build ID, needs its own PID and sealed raw profile.
+//! The seal checks consistency. It cannot prove the authenticity of a
+//! producer or prevent replacement of the whole output.
 //!
 //! Before reporting a result, independently reconcile the effective options,
 //! Bazel graph, events, test logs, file digests and all process launches.
@@ -61,9 +69,28 @@
 //! totals. Compare all these maps and `lines.tsv` against every first-party
 //! source root. Report generic instantiations, physical lines outside the
 //! maps, wholly unmapped sources and missing branch metrics.
-//! The reporter measures the union of mapped lines per source. Its exit codes
-//! are 0 for a measured ratio strictly above 99%, 1 below or equal, 2 for
-//! unmapped libraries and 3 for rejected input. A passing observed ratio still
+//! The default report measures the union of mapped lines per source. The
+//! separate branch report counts unmerged LCOV outcomes and lists misses
+//! by line:pair:outcome. Require both reports. Each exits 0 for ratios strictly
+//! above 99% overall and in every code-bearing library, 1 for a shortfall,
+//! 2 for missing or ambiguous maps and 3 for rejected input.
+//! The pinned stable Rust compiler currently emits no branch maps. Zero
+//! outcomes cannot prove a library has no decisions. Keep branch coverage
+//! unavailable in that case. Also withhold it when grouped summaries and
+//! individual outcomes cannot be reconciled. Unmerged pairs keep distinct
+//! counters at identical locations, including multiple instantiations.
+//! Pair numbers are local to each line and export. Independently compare the
+//! function records and file-level JSON by source span, retaining repeated
+//! occurrences and folded branches absent from LCOV. Do not infer a source
+//! branch percentage from LCOV alone. Multiline patterns can start outside
+//! the mapped lines. A `branch-line-unmapped` row needs that span audit and
+//! blocks the branch result without discarding the ordinary line report.
+//! Bodyless trait libraries receive no percentage. The optional
+//! `declarations.sha256` seal pairs each source with its complete archive.
+//! Require the pinned metadata's remapped path, size, line count and file
+//! hash to agree before sealing. Rust's MD5 is only a consistency check.
+//! Keep the trusted, immutable build inputs, objects and raw profiles available
+//! for verification by the reporter. A passing observed ratio still
 //! requires an independent denominator audit. Run the uninstrumented build,
 //! test and strict conformance profiles separately at the same revision.
 #![forbid(unsafe_code)]
@@ -75,7 +102,10 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use jillclimb_coverage::{Action, Raw, Result, hex, sha256};
+use jillclimb_coverage::{
+    Action, Raw, Result, declaration_seal, declaration_source, hex, metadata_agrees,
+    profile_executable, sha256,
+};
 
 const TOOLS: &str = "bazel-bin/build/toolchains";
 // LLVM assembles complete JSON documents in memory before writing them.
@@ -135,7 +165,7 @@ impl<'a> Target<'a> {
         })
     }
 
-    fn extract(&self, dir: &Path, objects: &mut Vec<PathBuf>) -> Result<()> {
+    fn extract(&self, dir: &Path, objects: &mut Vec<PathBuf>) -> Result<Option<String>> {
         // LLVM does not consistently read rlib coverage maps directly.
         let entries = String::from_utf8(checked(llvm("llvm-ar").args(["t", self.path]))?)?;
         let before = objects.len();
@@ -157,7 +187,55 @@ impl<'a> Target<'a> {
         if objects.len() == before {
             return Err(format!("no objects in {}", self.path).into());
         }
-        Ok(())
+        self.declaration(&entries, &objects[before..])
+    }
+
+    fn declaration(&self, entries: &str, members: &[PathBuf]) -> Result<Option<String>> {
+        let (package, _) = self
+            .short
+            .rsplit_once('/')
+            .ok_or("missing library package")?;
+        let source = format!("{package}/lib.rs");
+        if !Path::new(&source).try_exists()? {
+            return Ok(None);
+        }
+        let text = fs::read_to_string(&source)?;
+        if !declaration_source(&text) {
+            return Ok(None);
+        }
+        let [object] = members else {
+            return Err(format!("unexpected declaration members for {source}").into());
+        };
+        let name = object
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("missing member name")?;
+        if !entries.lines().eq(["lib.rmeta", "lib.rmeta-link", name]) {
+            return Err(format!("incomplete declaration archive for {source}").into());
+        }
+        let metadata = checked(llvm("llvm-ar").args(["p", self.path, "lib.rmeta"]))?;
+        let link = checked(llvm("llvm-ar").args(["p", self.path, "lib.rmeta-link"]))?;
+        let digest = checked(Command::new("md5sum").args(["--", &source]))?;
+        let md5 = str::from_utf8(&digest)?
+            .strip_suffix(&format!("  {source}\n"))
+            .ok_or("missing compiler file hash")?;
+        if !metadata_agrees(&metadata, &link, &source, &text, name, md5) {
+            return Err(format!("mismatched declaration metadata for {source}").into());
+        }
+        // LLVM must find no allocated bytes. Also check the complete ELF
+        // section table at sealing and reporting time. Empty .text alone
+        // does not rule out uninstantiated functions or coverage maps.
+        if !checked(
+            llvm("llvm-objcopy")
+                .args(["-O", "binary"])
+                .arg(object)
+                .arg("-"),
+        )?
+        .is_empty()
+        {
+            return Err(format!("nonempty declaration object for {source}").into());
+        }
+        Ok(Some(source))
     }
 
     fn directory(&self, index: usize) -> PathBuf {
@@ -415,12 +493,17 @@ fn main() -> Result<()> {
     fs::create_dir(&archive_dir)?;
     let mut executables = Vec::new();
     let mut objects = Vec::new();
+    let mut declarations = BTreeSet::new();
     let mut inventory = File::create_new(dir.join("members.tsv"))?;
     writeln!(inventory, "label\tbuild_id\tobject")?;
     for target in targets.values() {
         if target.kind == "library" {
             let start = objects.len();
-            target.extract(&archive_dir, &mut objects)?;
+            if let Some(source) = target.extract(&archive_dir, &mut objects)?
+                && !declarations.insert(source)
+            {
+                return Err("ambiguous declaration package".into());
+            }
             for object in &objects[start..] {
                 writeln!(inventory, "{}\t-\t{}", target.label, object.display())?;
             }
@@ -438,7 +521,16 @@ fn main() -> Result<()> {
             let program = targets
                 .get(target.child)
                 .ok_or("missing declared child in inventory")?;
-            if !matches!(program.kind, "host" | "interpreter") {
+            // Inventory keys are unique. An equal short path selects the
+            // very same configured artifact, build ID and digest.
+            let allowed = match program.kind {
+                "host" | "interpreter" => true,
+                "test" => {
+                    target.short == program.short && profile_executable(target.label, target.short)
+                }
+                _ => false,
+            };
+            if !allowed {
                 return Err("invalid program kind".into());
             }
             Some(program)
@@ -457,7 +549,9 @@ fn main() -> Result<()> {
             .stdout(File::create_new(dir.join("objects.sha256"))?),
     )?;
     let prof = Collection::merge(&dir, &collection.raw)?;
-    let lcov = ["export", "--format=lcov"];
+    // LLVM 22 otherwise coalesces distinct guards sharing a source location
+    // even inside one function. Preserve every emitted pair in all controls.
+    let lcov = ["export", "--format=lcov", "--unify-instantiations=false"];
     collection.export(&objects, None, &lcov, "archive.lcov")?;
     collection.export(&objects, None, &["export", "--format=text"], "archive.json")?;
     executables.extend(objects);
@@ -482,6 +576,10 @@ fn main() -> Result<()> {
         &["export", "--format=text", "--skip-functions"],
         "coverage.json",
     )?;
+    if !declarations.is_empty() {
+        let seal = declaration_seal(Path::new("."), &dir, &declarations)?;
+        File::create_new(dir.join("declarations.sha256"))?.write_all(&seal)?;
+    }
     println!("Collected {} profiles.", collection.raw.len());
     Ok(())
 }

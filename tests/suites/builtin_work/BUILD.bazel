@@ -8,3 +8,25 @@ host_test(
         "//tests/conformance/host",
     ],
 )
+
+host_test(
+    name = "work_provider_test",
+    src = "providers.rs",
+    deps = [
+        "//jillclimb/runtime/bigint_store",
+        "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/buffers",
+        "//jillclimb/runtime/builtin_work",
+        "//jillclimb/runtime/builtins/regexp/regexp_exec",
+        "//jillclimb/runtime/builtins/regexp/regexp_instance",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/constructors",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/property",
+        "//jillclimb/runtime/value",
+    ],
+)

@@ -18,7 +18,13 @@ def format(target):
     else:
         kind = "host"
     env = ps["RunEnvironmentInfo"].environment if "RunEnvironmentInfo" in ps else {}
-    child = env.get(env.get("JILLCLIMB_TEST_PROGRAM", "EMBEDDER"), "-")
+    key = env.get("JILLCLIMB_TEST_PROGRAM", "EMBEDDER")
+    child = env.get(key, "-")
+    if key == "PROFILE_WORKER":
+        if kind != "test" or child != crate.output.short_path or env.get("SUITE") != target.label.name:
+            fail("invalid supplemental worker for %s" % target.label)
+    elif child == crate.output.short_path:
+        fail("undeclared supplemental worker for %s" % target.label)
     actions = [a for a in target.actions if a.mnemonic == "TestRunner"]
     return "\t".join([
         "//%s:%s" % (target.label.package, target.label.name),

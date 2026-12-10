@@ -7,7 +7,7 @@ use jillclimb_array_like::{array_from_list, list_capacity};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_descriptor_value::from_descriptor;
-use jillclimb_heap::{Heap, HeapHost, Keys, ObjectKind, PropertyRead, snapshot_keys};
+use jillclimb_heap::{Batch, Heap, HeapHost, Keys, ObjectKind, PropertyRead, snapshot_keys};
 use jillclimb_intrinsic::{Intrinsic, ReflectMethod};
 use jillclimb_key_list::Array;
 use jillclimb_key_scope::KeyScope;
@@ -43,6 +43,43 @@ impl Properties {
                 enumerable && matches!(key, PropertyKey::String(_))
             }
         }
+    }
+
+    /// Estimate storage before suspension. Read properties afresh in the result batch.
+    fn required<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        target: Value,
+    ) -> Result<(usize, usize), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (count, virtual_keys) = if let Value::Object(id) = target {
+            let count = heap.own_key_count(host, budget, id)?;
+            let kind = heap.kind(id)?;
+            let virtual_keys = if let ObjectKind::String(text) = kind {
+                heap.string(text)?
+                    .len()
+                    .checked_add(1)
+                    .ok_or(Fault::Overflow)?
+            } else {
+                usize::from(matches!(kind, ObjectKind::Array { .. }))
+            };
+            (count, virtual_keys)
+        } else if let Value::String(text) = target {
+            let count = heap
+                .string(text)?
+                .len()
+                .checked_add(1)
+                .ok_or(Fault::Overflow)?;
+            (count, count)
+        } else {
+            (0, 0)
+        };
+        self.capacity(count, virtual_keys, !matches!(target, Value::Object(_)))
+            .ok_or(Fault::Overflow)
     }
 
     fn capacity(
@@ -253,60 +290,95 @@ impl Scan {
             .capacity(self.count, 0, false)
             .ok_or(Fault::Overflow)?;
         pin!(heap.reserve(host, budget, slots, units)).await?;
-        let mut batch = heap.batch();
-        let mut result = Output::new(host, budget, &mut batch, self.selection)?;
-        self.keys.rewind();
-        while let Some(key) = self.keys.next(host, budget, &batch)? {
-            if let Some(update) = self.keys.staged(&batch)? {
-                result.push(host, budget, &mut batch, key, update.complete())?;
-            }
-        }
-        budget.check(host)?;
-        batch.commit();
-        Ok(Complete(BuiltinStep::Return(Value::Object(result.id))))
+        let result = Output::new(host, budget, heap.batch(), self.selection)?;
+        result.staged(host, budget, self.keys).map(Complete)
     }
 }
 
-struct Output {
+/// Keep the result and its unpublished writes in the same transaction.
+/// No guest callback or storage request runs while the batch is open.
+struct Output<'a, H: HeapHost> {
+    batch: Batch<'a, H>,
     id: ObjectId,
     index: u32,
     selection: Properties,
 }
 
-impl Output {
-    fn new<H>(
+impl<'a, H: HeapHost> Output<'a, H> {
+    fn new(
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
+        mut batch: Batch<'a, H>,
         selection: Properties,
-    ) -> Result<Self, Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
+    ) -> Result<Self, Fault<H::Error>> {
         let id = if selection == Properties::Descriptors {
-            let prototype = heap.intrinsic(Intrinsic::ObjectPrototype)?;
-            heap.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?
+            let prototype = batch.intrinsic(Intrinsic::ObjectPrototype)?;
+            batch.create_object(host, budget, ObjectKind::Ordinary, Some(prototype))?
         } else {
-            array_from_list(host, budget, heap, &[])?
+            array_from_list(host, budget, &mut batch, &[])?
         };
         Ok(Self {
+            batch,
             id,
             index: 0,
             selection,
         })
     }
 
-    fn push<H>(
+    fn direct(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        object: ObjectId,
+    ) -> Result<BuiltinStep, Fault<H::Error>> {
+        let mut cursor = self.batch.own_keys(host, budget, object)?;
+        while let Some(key) = cursor.next(host, budget, &mut self.batch)? {
+            if !self.selection.includes(key, true) {
+                continue;
+            }
+            let descriptor = if self.selection.keys_only() {
+                // Namespace keys exist even before their bindings initialize.
+                Descriptor::data(Value::Undefined)
+            } else {
+                match self.batch.read_own(host, budget, object, key)? {
+                    PropertyRead::Present(desc) => desc,
+                    PropertyRead::Uninitialized => {
+                        return Ok(BuiltinStep::Error(ErrorKind::Reference));
+                    }
+                    PropertyRead::Absent => return Err(Fault::InvalidState),
+                }
+            };
+            if !self.selection.includes(key, descriptor.enumerable) {
+                continue;
+            }
+            self.push(host, budget, key, descriptor)?;
+        }
+        self.finish(host, budget)
+    }
+
+    fn staged(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        mut keys: Keys,
+    ) -> Result<BuiltinStep, Fault<H::Error>> {
+        keys.rewind();
+        while let Some(key) = keys.next(host, budget, &self.batch)? {
+            if let Some(update) = keys.staged(&self.batch)? {
+                self.push(host, budget, key, update.complete())?;
+            }
+        }
+        self.finish(host, budget)
+    }
+
+    fn push(
         &mut self,
         host: &H,
         budget: &mut Budget,
-        heap: &mut Heap<H>,
         key: PropertyKey,
         descriptor: Descriptor,
-    ) -> Result<(), Fault<H::Error>>
-    where
-        H: HeapHost,
-    {
+    ) -> Result<(), Fault<H::Error>> {
+        let heap = &mut self.batch;
         let item = materialize(host, budget, heap, self.selection, key, descriptor)?;
         let output_key = if self.selection == Properties::Descriptors {
             key
@@ -325,6 +397,12 @@ impl Output {
             return Err(Fault::InvalidState);
         }
         Ok(())
+    }
+
+    fn finish(self, host: &H, budget: &mut Budget) -> Result<BuiltinStep, Fault<H::Error>> {
+        budget.check(host)?;
+        self.batch.commit();
+        Ok(BuiltinStep::Return(Value::Object(self.id)))
     }
 }
 
@@ -405,58 +483,12 @@ where
     if matches!(target, Value::Undefined | Value::Null) {
         return Ok(BuiltinStep::Error(ErrorKind::Type));
     }
-    let (count, virtual_keys) = if let Value::Object(id) = target {
-        let count = heap.own_key_count(host, budget, id)?;
-        let kind = heap.kind(id)?;
-        let virtual_keys = if let ObjectKind::String(text) = kind {
-            heap.string(text)?
-                .len()
-                .checked_add(1)
-                .ok_or(Fault::Overflow)?
-        } else {
-            usize::from(matches!(kind, ObjectKind::Array { .. }))
-        };
-        (count, virtual_keys)
-    } else if let Value::String(text) = target {
-        let count = heap
-            .string(text)?
-            .len()
-            .checked_add(1)
-            .ok_or(Fault::Overflow)?;
-        (count, count)
-    } else {
-        (0, 0)
-    };
-    let (slots, units) = selection
-        .capacity(count, virtual_keys, !matches!(target, Value::Object(_)))
-        .ok_or(Fault::Overflow)?;
+    let (slots, units) = selection.required(host, budget, heap, target)?;
     pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();
     let object = to_object_in(host, budget, &mut batch, target)?.ok_or(Fault::InvalidState)?;
-    let mut result = Output::new(host, budget, &mut batch, selection)?;
-    let mut cursor = batch.own_keys(host, budget, object)?;
-    while let Some(key) = cursor.next(host, budget, &mut batch)? {
-        if !selection.includes(key, true) {
-            continue;
-        }
-        let descriptor = if selection.keys_only() {
-            // Namespace keys exist even before their bindings initialize.
-            Descriptor::data(Value::Undefined)
-        } else {
-            match batch.read_own(host, budget, object, key)? {
-                PropertyRead::Present(desc) => desc,
-                PropertyRead::Uninitialized => return Ok(BuiltinStep::Error(ErrorKind::Reference)),
-                PropertyRead::Absent => return Err(Fault::InvalidState),
-            }
-        };
-        if !selection.includes(key, descriptor.enumerable) {
-            continue;
-        }
-        result.push(host, budget, &mut batch, key, descriptor)?;
-    }
-    budget.check(host)?;
-    batch.commit();
-    Ok(BuiltinStep::Return(Value::Object(result.id)))
+    let result = Output::new(host, budget, batch, selection)?;
+    result.direct(host, budget, object)
 }
 
 fn materialize<H>(

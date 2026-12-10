@@ -3,9 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "property_index",
     src = "lib.rs",
-    visibility = ["//jillclimb/runtime/heap:__pkg__"],
-    deps = [
-        "//jillclimb/runtime/policy",
-        "//jillclimb/runtime/value",
+    expected_deps = ["//jillclimb/runtime/value"],
+    visibility = [
+        "//jillclimb/runtime/heap:__pkg__",
+        "//tests/suites/property_index:__pkg__",
     ],
+    deps = ["//jillclimb/runtime/value"],
 )

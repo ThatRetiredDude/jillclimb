@@ -2,6 +2,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::pin::pin;
+
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     CompileOptions, ExecutionError, Policy, Realm, Resource, Value, compile,
@@ -205,4 +207,104 @@ fn supplementary_names() {
     ))
     .unwrap();
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// A gap larger than any link and a colliding symbol and string must
+/// preserve older keys, deleted keys and enumeration order on restore.
+#[test]
+fn sparse_history_with_colliding_keys() {
+    let policy = Policy::default();
+    let script =
+        |source: &str| run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    let before = script(
+        r#"
+        const o={a:11, b:12, c:13, d:14};
+        function wrap(parent) {
+            for (var i=0; i<32768; i++) parent = {x:parent};
+            return parent;
+        }
+        const nested=wrap(o), s=Symbol();
+        s
+        "#,
+    );
+    let Value::Symbol(symbol) = run(pin!(realm.execute(&before))).unwrap() else {
+        panic!("expected a symbol")
+    };
+    // Single-code-unit strings carry their code unit in the low bits.
+    // Choose the key with the same hash input as the symbol.
+    let unit = !symbol.index() & u32::from(u16::MAX);
+    let collision = script(&format!("const k=String.fromCharCode({unit}); k"));
+    let Value::String(key) = run(pin!(realm.execute(&collision))).unwrap() else {
+        panic!("expected a string")
+    };
+    assert_eq!(key.index(), !symbol.index());
+    let arrange = script(
+        r#"
+        o[s]=nested; o[k]=5;
+        o.e=15; o.f=16; o.g=17;
+        delete o.a; delete o[s]; o[s]=nested.x;
+        delete o[k]; o[k]=o;
+        o.a=18;
+        o[s]===nested.x && o[k]===o
+        "#,
+    );
+    assert_eq!(
+        run(pin!(realm.execute(&arrange))).unwrap(),
+        Value::Boolean(true)
+    );
+    let later = script(
+        r#"
+        const keys=Reflect.ownKeys(o);
+        keys.length===9 && keys[0]==='b' && keys[6]===k &&
+        keys[7]==='a' && keys[8]===s &&
+        o.b===12 && o.c===13 && o.d===14 && o.a===18 &&
+        o[k][s]===nested.x && !('z' in o)
+        "#,
+    );
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let mut bytes = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut bytes).unwrap();
+        let restored = run(pin!(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut bytes.input()
+        )))
+        .unwrap();
+        assert_eq!(
+            run(pin!(restored.execute(&later))).unwrap(),
+            Value::Boolean(true)
+        );
+    }
+    assert_eq!(
+        run(pin!(realm.execute(&later))).unwrap(),
+        Value::Boolean(true)
+    );
+}
+
+/// Filling a long ordinary array, copying it into a typed array and
+/// reading the original elements must fit the default fuel budget.
+#[test]
+fn typed_copy_of_a_long_array() {
+    let policy = Policy::default();
+    let program = run(pin!(compile(
+        &Local,
+        r#"
+        const a=Array(16384).fill(7);
+        const copy=new Int16Array(a);
+        let sum=0;
+        for (let i=0; i<16384; i++) sum+=a[i];
+        a[0]=42;
+        sum===7*16384 && a[0]===42 && copy[0]===7 && copy[16383]===7
+        "#,
+        CompileOptions::default(),
+        &policy,
+    )))
+    .unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(
+        run(pin!(realm.execute(&program))).unwrap(),
+        Value::Boolean(true)
+    );
 }

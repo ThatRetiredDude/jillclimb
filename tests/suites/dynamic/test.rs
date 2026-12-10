@@ -1,22 +1,27 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::error::Error;
 use std::future::{Future, pending};
 use std::io;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_bytecode::{CallKind, CodeHost, Cursor, FunctionId, Instruction, Register, Target};
-use jillclimb_call::ErrorKind;
-use jillclimb_dynamic::{Constructor, DynamicHost, Entry, EvalScope, Source};
+use jillclimb_bytecode::{
+    CallKind, Cursor, FunctionId, ImageHost, Instruction, Register, Target, VerificationHost,
+};
+use jillclimb_dynamic::{Constructor, DynamicHost, Entry, EvalScope, Rejection, Source};
 use jillclimb_heap::Heap;
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_interpreter::{CompileError, CompileOptions, ExecutionError, Goal, Realm};
+use jillclimb_interpreter::{
+    CompileError, CompileOptions, ExecutionError, Goal, GrammarSyntax, Realm, SyntaxCause, compile,
+    parse,
+};
 use jillclimb_lower::{LowerFrame, LowerHost};
-use jillclimb_parser::{Node, ParseFrame, ParseHost, PatternHost, PatternSlot};
-use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
-use jillclimb_value::Value;
+use jillclimb_parser::{Node, NodeHost, ParseFrame, ParseFrameHost, PatternHost, PatternSlot};
+use jillclimb_policy::{Budget, Cancellation, Capability, Fault, Limit, Policy, Resource, Stop};
+use jillclimb_value::{SymbolId, Value};
 
 #[derive(Default)]
 struct Storage {
@@ -49,25 +54,38 @@ impl Storage {
     }
 }
 
-impl Host for Storage {
-    type Error = io::Error;
-    fn cancelled(&self) -> bool {
-        self.cancelled.load(Relaxed)
+impl jillclimb_interpreter::StringCompilationHost for Storage {
+    type Compilation = jillclimb_host::ScriptGrant;
+
+    fn string_compilation(&self) -> &Self::Compilation {
+        Self::Compilation::select(!self.denied.load(Relaxed))
     }
-    fn allow_string_compilation(&self) -> bool {
-        !self.denied.load(Relaxed)
+}
+
+impl Cancellation for Storage {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Relaxed)
     }
 }
 
 impl DynamicHost for Storage {
+    type Error = io::Error;
     type SourceBuffer = Vec<u8>;
     async fn source_buffer(&self, bytes: usize) -> io::Result<Vec<u8>> {
         self.slots(bytes).await
     }
 }
 
-impl CodeHost for Storage {
+impl ImageHost for Storage {
+    type Error = io::Error;
     type BytecodeBuffer = Vec<u8>;
+    async fn bytecode_buffer(&self, bytes: usize) -> io::Result<Vec<u8>> {
+        self.slots(bytes).await
+    }
+}
+
+impl VerificationHost for Storage {
+    type Error = io::Error;
     type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
 
     async fn verification_slots(
@@ -76,31 +94,34 @@ impl CodeHost for Storage {
     ) -> Result<Self::VerificationSlots, Self::Error> {
         self.slots(count).await
     }
-
-    async fn bytecode_buffer(&self, bytes: usize) -> io::Result<Vec<u8>> {
-        self.slots(bytes).await
-    }
 }
 
 impl PatternHost for Storage {
+    type Error = io::Error;
     type PatternBuffer = Vec<PatternSlot>;
     async fn regexp_pattern(&self, slots: usize) -> io::Result<Self::PatternBuffer> {
         self.slots(slots).await
     }
 }
 
-impl ParseHost for Storage {
+impl NodeHost for Storage {
+    type Error = io::Error;
     type ParseNodes = Vec<Node>;
-    type ParseFrames = Vec<ParseFrame>;
     async fn parse_nodes(&self, slots: usize) -> io::Result<Self::ParseNodes> {
         self.slots(slots).await
     }
+}
+
+impl ParseFrameHost for Storage {
+    type Error = io::Error;
+    type ParseFrames = Vec<ParseFrame>;
     async fn parse_frames(&self, slots: usize) -> io::Result<Self::ParseFrames> {
         self.slots(slots).await
     }
 }
 
 impl LowerHost for Storage {
+    type Error = io::Error;
     type LowerFrames = Vec<LowerFrame>;
     async fn lower_frames(&self, slots: usize) -> io::Result<Self::LowerFrames> {
         self.slots(slots).await
@@ -163,6 +184,37 @@ fn canonical_function_source() {
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
 }
 
+/// Symbols in the parameter list or body fail before source allocation.
+/// The work already spent on conversion remains charged.
+#[test]
+fn constructor_rejects_symbols() {
+    let (heap, args) = arguments(&["x", "return x"]);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (position, cost) in [(0, 1), (1, 3)] {
+            let mut values = [args[0], args[1]];
+            values[position] = Value::Symbol(SymbolId::new(0));
+            let source = Source::Function {
+                kind: Constructor::Normal,
+                strings: heap.strings().unwrap(),
+                args: &values,
+            };
+            let host = Storage::default();
+            let mut budget = Budget::new(&policy);
+            let error = ready(source.compile(&host, &mut budget))
+                .unwrap()
+                .err()
+                .unwrap();
+            assert_eq!(error, Rejection::ArgumentType);
+            assert_eq!(error.to_string(), "invalid function argument");
+            assert!(error.source().is_none());
+            assert_eq!(host.requests.load(Relaxed), 0);
+            assert_eq!(budget.used(Resource::Fuel), cost);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert_eq!(budget.used(Resource::ParseWork), 0);
+        }
+    }
+}
+
 /// Neither comments nor added declarations can bridge the generated
 /// parameter/body delimiters. Function-wide early errors still apply.
 #[test]
@@ -183,13 +235,13 @@ fn constructor_boundaries() {
             args: &args,
         };
         let mut budget = Budget::new(&Policy::default());
-        assert!(
-            matches!(
-                ready(source.compile(&host, &mut budget)),
-                Ok(Err(ErrorKind::Syntax))
-            ),
-            "{params} {body}"
-        );
+        let error = ready(source.compile(&host, &mut budget))
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(error, Rejection::Syntax(None), "{params} {body}");
+        assert_eq!(error.to_string(), "invalid dynamic source");
+        assert!(error.source().is_none());
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
 }
@@ -213,7 +265,7 @@ fn eval_super_call() {
         };
         assert!(matches!(
             ready(source(EvalScope::Function).compile(&host, &mut budget)),
-            Ok(Err(ErrorKind::Syntax))
+            Ok(Err(Rejection::Syntax(None)))
         ));
         let compiled = ready(source(EvalScope::DerivedConstructor).compile(&host, &mut budget))
             .unwrap()
@@ -299,7 +351,7 @@ fn eval_goal_is_internal() {
     let units: Vec<_> = "new.target".encode_utf16().collect();
     assert!(matches!(
         ready(script(&units).compile(&host, &mut budget)),
-        Ok(Err(ErrorKind::Syntax))
+        Ok(Err(Rejection::Syntax(None)))
     ));
     let source = Source::Eval {
         units: &units,
@@ -362,7 +414,7 @@ fn cumulative_quotas() {
                 matches!(ready(source.compile(&host,&mut budget)),Err(Fault::Exhausted(r)) if r == resource),
                 "{resource:?} {limit}"
             );
-            assert!(matches!(budget.check(&host), Err(Fault::Exhausted(r)) if r == resource));
+            assert!(matches!(budget.poll(&host), Err(Stop::Exhausted(r)) if r == resource));
             if resource == Resource::ParseWork && limit != used - 1 {
                 assert_eq!(host.requests.load(Relaxed), requests);
             }
@@ -396,7 +448,7 @@ fn all_storage_failures() {
                     ..Storage::default()
                 };
                 let mut budget = Budget::new(&policy);
-                budget.charge(&host, Resource::MemoryBytes, 41).unwrap();
+                budget.spend(&host, Resource::MemoryBytes, 41).unwrap();
                 let mut cx = Context::from_waker(Waker::noop());
                 {
                     let mut request = pin!(source.compile(&host, &mut budget));
@@ -475,7 +527,172 @@ fn host_script_goal() {
         let invalid = "new.target".encode_utf16().collect::<Vec<_>>();
         assert!(matches!(
             ready(Source::Script(&invalid).compile(&host, &mut budget)),
-            Ok(Err(ErrorKind::Syntax))
+            Ok(Err(Rejection::Syntax(None)))
+        ));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// A direct eval can carry a Send-only private resolver to another thread.
+/// Script compilation must never inherit the resolver's private names.
+#[test]
+fn private_resolver_moves_exclusively() {
+    let host = Storage::default();
+    let units: Vec<_> = "(#key in a) && (#key in b)".encode_utf16().collect();
+    let source = Source::Eval {
+        units: &units,
+        scope: EvalScope::Method,
+        strict: true,
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let seen = std::cell::Cell::new(false);
+        let future = source.compile_in(&host, &mut budget, move |_, name| {
+            assert_eq!(name, "#key");
+            if seen.replace(true) {
+                return Err(Fault::Host(io::ErrorKind::PermissionDenied.into()));
+            }
+            Ok(true)
+        });
+        let result =
+            std::thread::scope(|threads| threads.spawn(move || ready(future)).join().unwrap());
+        assert!(
+            matches!(&result, Err(Fault::Host(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+        );
+        drop(result);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+
+        let script = Source::Script(&units).compile_in(&host, &mut budget, |_, _| {
+            panic!("script cannot inherit private names")
+        });
+        assert!(matches!(ready(script), Ok(Err(Rejection::Syntax(None)))));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        let valid = ready(source.compile_in(&host, &mut budget, |_, name| Ok(name == "#key")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(valid.entry, Entry::Eval);
+        drop(valid);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Early errors keep their UTF-8 offsets and source-independent causes
+/// in both public entry points, including inside yield operands.
+#[test]
+fn grammar_causes() {
+    for (source, marker, cause) in [
+        (
+            "/*Ω*/ for (async /*secret*/ of xs) {}",
+            "of",
+            GrammarSyntax::AsyncForOf,
+        ),
+        (
+            "for (secret?.async of xs) {}",
+            "secret",
+            GrammarSyntax::InvalidForTarget,
+        ),
+        (
+            "for ((secret + 1) in xs) {}",
+            "secret",
+            GrammarSyntax::InvalidForTarget,
+        ),
+        (
+            "function* g(){ [yield {secret = 1}] = []; }",
+            "secret",
+            GrammarSyntax::ShorthandInitializer,
+        ),
+        (
+            "function* g(){ [yield* [{secret = 1}]] = []; }",
+            "secret",
+            GrammarSyntax::ShorthandInitializer,
+        ),
+        (
+            "({ x = {secret = 1} } = {})",
+            "secret",
+            GrammarSyntax::ShorthandInitializer,
+        ),
+    ] {
+        for policy in [Policy::default(), Policy::permissive()] {
+            for (goal, strict) in [
+                (Goal::Script, false),
+                (Goal::Script, true),
+                (Goal::Module, true),
+            ] {
+                let options = CompileOptions { goal, strict };
+                let host = Storage::default();
+                for error in [
+                    ready(parse(&host, source, options, &policy)).err().unwrap(),
+                    ready(compile(&host, source, options, &policy))
+                        .err()
+                        .unwrap(),
+                ] {
+                    let CompileError::Syntax {
+                        offset,
+                        cause: Some(typed),
+                    } = &error
+                    else {
+                        panic!("{source} returned {error:?}");
+                    };
+                    assert_eq!(*offset, source.find(marker).unwrap());
+                    assert_eq!(*typed, SyntaxCause::Grammar(cause));
+                    assert_eq!(
+                        error.source().unwrap().downcast_ref::<GrammarSyntax>(),
+                        Some(&cause)
+                    );
+                    assert_eq!(typed.to_string(), cause.message());
+                    assert!(!format!("{error} {error:?} {typed}").contains("secret"));
+                }
+            }
+        }
+    }
+}
+
+/// Rejected guest source releases all scratch while retaining spent parse
+/// work. A lower policy or a revoked grant cannot yield a catchable error.
+#[test]
+fn grammar_rejection() {
+    let source = "function* g(){ [yield {secret = 1}] = []; }";
+    let units: Vec<_> = source.encode_utf16().collect();
+    let code = script(&units);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let host = Storage::default();
+        let mut budget = Budget::new(&policy);
+        let error = ready(code.compile(&host, &mut budget))
+            .unwrap()
+            .err()
+            .unwrap();
+        let cause = GrammarSyntax::ShorthandInitializer;
+        assert_eq!(error, Rejection::Syntax(Some(cause)));
+        assert_eq!(
+            error.source().unwrap().downcast_ref::<GrammarSyntax>(),
+            Some(&cause)
+        );
+        assert_eq!(error.to_string(), "Invalid shorthand property initializer");
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+
+        assert!(budget.used(Resource::ParseWork) >= source.len());
+        let cost = budget.used(Resource::ParseWork);
+        for limit in [0, cost - 1, cost] {
+            policy.set(Resource::ParseWork, Limit::Finite(limit));
+            let mut retry = Budget::new(&policy);
+            let result = ready(code.compile(&host, &mut retry));
+            if limit == cost {
+                assert!(matches!(result, Ok(Err(other)) if other == error));
+            } else {
+                assert!(matches!(result, Err(Fault::Exhausted(Resource::ParseWork))));
+            }
+            drop(result);
+            assert_eq!(retry.used(Resource::MemoryBytes), 0);
+        }
+        let revoked = Storage {
+            fail_at: 3,
+            mode: Mode::Revoke,
+            ..Storage::default()
+        };
+        let mut budget = Budget::new(&policy);
+        assert!(matches!(
+            ready(code.compile(&revoked, &mut budget)),
+            Err(Fault::MissingCapability(Capability::StringCompilation))
         ));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }

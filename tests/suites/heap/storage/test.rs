@@ -5,15 +5,17 @@ use std::convert::Infallible;
 use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
-use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, snapshot_keys};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind, PrivateElement, copy, snapshot_keys};
 use jillclimb_heap_test_host::ready;
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
-use jillclimb_value::{PropertyKey, Value};
+use jillclimb_utf16::EncodedUnits;
+use jillclimb_value::{PrivateId, PropertyKey, Value};
 
 #[derive(Default)]
 struct Provider {
     slots: Arc<AtomicIsize>,
+    slot_write: Arc<AtomicIsize>,
     units: Arc<AtomicIsize>,
     requests: AtomicUsize,
     checks_left: Mutex<Option<usize>>,
@@ -40,7 +42,9 @@ impl HeapHost for Provider {
 
     async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Infallible> {
         self.requests.fetch_add(1, Relaxed);
-        Ok(View::new(count, &self.slots))
+        let mut view = View::new(count, &self.slots);
+        view.write_delta = Some(Arc::clone(&self.slot_write));
+        Ok(view)
     }
 
     async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Infallible> {
@@ -53,6 +57,7 @@ struct View<T> {
     data: Vec<T>,
     count: usize,
     delta: Arc<AtomicIsize>,
+    write_delta: Option<Arc<AtomicIsize>>,
 }
 
 impl<T: Default + Clone> View<T> {
@@ -61,6 +66,7 @@ impl<T: Default + Clone> View<T> {
             data: vec![T::default(); count + 1],
             count,
             delta: Arc::clone(delta),
+            write_delta: None,
         }
     }
 }
@@ -76,10 +82,14 @@ impl<T> AsRef<[T]> for View<T> {
 
 impl<T> AsMut<[T]> for View<T> {
     fn as_mut(&mut self) -> &mut [T] {
-        &mut self.data[..self
+        let mut count = self
             .count
             .checked_add_signed(self.delta.load(Relaxed))
-            .unwrap()]
+            .unwrap();
+        if let Some(delta) = &self.write_delta {
+            count = count.checked_add_signed(delta.load(Relaxed)).unwrap();
+        }
+        &mut self.data[..count]
     }
 }
 
@@ -140,6 +150,148 @@ fn retained_capacity() {
     }
 }
 
+/// A later capacity change cannot mask a terminal fault while interning
+/// a declaration. A live budget must still reject either invalid extent.
+#[test]
+fn literal_preserves_the_first_stop() {
+    let old = EncodedUnits::from_le_bytes(&[0, 216, 0, 0]).unwrap();
+    let new = EncodedUnits::from_le_bytes(&[1, 216, 0, 0]).unwrap();
+    let unit = EncodedUnits::from_le_bytes(&[0, 0]).unwrap();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut live = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut live, 2, 4)).unwrap();
+        let first = heap.intern_literal(&host, &mut live, old).unwrap();
+        let bytes = live.used(Resource::MemoryBytes);
+
+        let mut cancelled = Budget::new(&policy);
+        *host.checks_left.lock().unwrap() = Some(0);
+        assert_eq!(cancelled.check(&host), Err(Fault::Cancelled));
+        *host.checks_left.lock().unwrap() = None;
+        policy.set(Resource::Fuel, Limit::Finite(0));
+        let mut exhausted = Budget::new(&policy);
+        assert_eq!(
+            exhausted.charge(&host, Resource::Fuel, 1),
+            Err(Fault::Exhausted(Resource::Fuel))
+        );
+        for extent in [&host.slots, &host.units] {
+            for change in [-1, 1] {
+                extent.store(change, Relaxed);
+                for text in [old, new, unit] {
+                    assert_eq!(
+                        heap.intern_literal(&host, &mut cancelled, text),
+                        Err(Fault::Cancelled)
+                    );
+                    assert_eq!(
+                        heap.intern_literal(&host, &mut exhausted, text),
+                        Err(Fault::Exhausted(Resource::Fuel))
+                    );
+                    assert_eq!(
+                        heap.intern_literal(&host, &mut live, text),
+                        Err(Fault::Capacity)
+                    );
+                }
+                extent.store(0, Relaxed);
+                assert_eq!(heap.slot_count(), Ok(1));
+                assert_eq!(heap.string(first).unwrap(), [0xd800, 0]);
+            }
+        }
+        assert_eq!(heap.intern_literal(&host, &mut live, old), Ok(first));
+        let second = heap.intern_literal(&host, &mut live, new).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(heap.string(second).unwrap(), [0xd801, 0]);
+        assert_eq!(live.used(Resource::MemoryBytes), bytes);
+    }
+}
+
+/// A writer can change the next slot view. A new string must recheck that
+/// view, then poll once more before publishing its identity and unit extent.
+#[test]
+fn string_publication_checks_the_new_view_and_final_cancellation() {
+    check_string_publication(true);
+}
+
+/// A generated suffix for an older prefix must also finish copying the
+/// prefix and recheck the host before exposing either part.
+#[test]
+fn copied_prefix_checks_the_new_view_and_final_cancellation() {
+    check_string_publication(false);
+}
+
+fn check_string_publication(shared: bool) {
+    // Different prefixes with the same FNV state and an unpaired suffix.
+    let old = [0x5d19, 0x40b3, 0xd801];
+    let new = [0x8018, 0xd800, 0xd801];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let units = if shared { 6 } else { 8 };
+        ready(heap.reserve(&host, &mut budget, 3, units)).unwrap();
+        let (first, prefix) = if shared {
+            let first = heap.intern(&host, &mut budget, &old).unwrap();
+            (first, heap.intern(&host, &mut budget, &new[..2]).unwrap())
+        } else {
+            let prefix = heap.intern(&host, &mut budget, &new[..2]).unwrap();
+            (heap.intern(&host, &mut budget, &old).unwrap(), prefix)
+        };
+        let bytes = budget.used(Resource::MemoryBytes);
+        let write = |heap: &mut Heap<Provider>, meter: &mut Budget, delta, checks| {
+            let change = || {
+                host.slots.store(delta, Relaxed);
+                *host.checks_left.lock().unwrap() = Some(checks);
+            };
+            let result = if shared {
+                heap.write_string(&host, meter, Some(prefix), 1, |_, tail, _| {
+                    assert_eq!(tail, [0]);
+                    tail[0] = new[2];
+                    change();
+                    Ok(1)
+                })
+            } else {
+                heap.generate_string(&host, meter, Some(prefix), 3, |_, output, budget| {
+                    budget.charge(&host, Resource::Fuel, 1)?;
+                    output.push(new[2])?;
+                    change();
+                    Ok(())
+                })
+            };
+            host.slots.store(0, Relaxed);
+            let remaining = host.checks_left.lock().unwrap().take().unwrap();
+            (result, checks - remaining)
+        };
+        let (result, polls) = write(&mut heap, &mut budget, -1, usize::MAX);
+        assert_eq!(result, Err(Fault::Capacity));
+        assert!(polls > 0);
+        assert_eq!(
+            write(&mut heap, &mut budget, 1, usize::MAX),
+            (Err(Fault::Capacity), polls)
+        );
+        for checks in 0..=polls {
+            let mut attempt = Budget::new(&policy);
+            assert_eq!(
+                write(&mut heap, &mut attempt, 0, checks),
+                (Err(Fault::Cancelled), checks)
+            );
+            assert_eq!(attempt.check(&host), Err(Fault::Cancelled));
+            assert_eq!(heap.slot_count(), Ok(2));
+            assert_eq!(heap.strings().unwrap().can_extend(prefix), shared);
+            assert_eq!(heap.find(&host, &mut budget, &new), Ok(None));
+        }
+        let (result, committed) = write(&mut heap, &mut budget, 0, polls + 1);
+        let second = result.unwrap();
+        assert_eq!(committed, polls + 1);
+        assert_ne!(first, second);
+        assert_eq!(heap.find(&host, &mut budget, &old), Ok(Some(first)));
+        assert_eq!(heap.find(&host, &mut budget, &new), Ok(Some(second)));
+        assert_eq!(heap.string(prefix).unwrap(), &new[..2]);
+        assert_eq!(heap.slot_count(), Ok(3));
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(host.requests.load(Relaxed), 2);
+    }
+}
+
 /// A doomed aggregate reservation is refused before either host request,
 /// even when each part would fit in isolation.
 #[test]
@@ -156,6 +308,176 @@ fn combined_peak() {
         assert_eq!(host.requests.load(Relaxed), 0);
         assert_eq!(heap.slot_count(), Ok(0));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Slot growth uses spare capacity within the peak without undercharging
+/// copies or changing a simultaneous request for string storage.
+#[test]
+fn slot_growth_near_memory_limit() {
+    let size = size_of::<HeapSlot>();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for (peak, additional, units, capacity) in [
+            (24 * size, 1, 0, 16),
+            (24 * size - 1, 1, 0, 11),
+            (20 * size, 1, 0, 10),
+            (20 * size, 4, 0, 12),
+            (24 * size, 1, 1, 9),
+            (17 * size, 1, 0, 9),
+            (17 * size - 1, 1, 0, 0),
+        ] {
+            policy.set(Resource::MemoryBytes, Limit::Finite(peak));
+            let host = Provider::default();
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            ready(heap.reserve(&host, &mut budget, 8, 0)).unwrap();
+            let mut parent = None;
+            for _ in 0..8 {
+                parent = Some(
+                    heap.create_object(&host, &mut budget, ObjectKind::Ordinary, parent)
+                        .unwrap(),
+                );
+            }
+            let fuel = budget.used(Resource::Fuel);
+            let result = ready(heap.reserve(&host, &mut budget, additional, units));
+            assert_eq!(heap.slot_count(), Ok(8));
+
+            if capacity == 0 {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::MemoryBytes)));
+                assert_eq!(host.requests.load(Relaxed), 1);
+                assert_eq!(budget.used(Resource::Fuel), fuel);
+                assert_eq!(budget.used(Resource::MemoryBytes), 8 * size);
+            } else {
+                result.unwrap();
+                ready(heap.reserve(&host, &mut budget, capacity - 8, units)).unwrap();
+                assert_eq!(host.requests.load(Relaxed), 2 + units);
+                assert_eq!(budget.used(Resource::Fuel), fuel + 8);
+                assert_eq!(
+                    budget.used(Resource::MemoryBytes),
+                    capacity * size + units * size_of::<u16>()
+                );
+            }
+            for _ in 0..8 {
+                parent = heap.prototype(parent.unwrap()).unwrap();
+            }
+            assert!(parent.is_none());
+        }
+    }
+}
+
+/// Slot preallocation near the joint peak must still admit a subsequent
+/// string reservation using the memory left after copying the slots.
+#[test]
+fn slot_growth_leaves_room_for_string_storage() {
+    const WIDTH: usize = size_of::<HeapSlot>();
+    let text = [0xd800; 5 * WIDTH];
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::MemoryBytes, Limit::Finite(20 * WIDTH));
+        for extra in [0, 1] {
+            let host = Provider::default();
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            ready(heap.reserve(&host, &mut budget, 8, 0)).unwrap();
+            for _ in 0..8 {
+                heap.create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+                    .unwrap();
+            }
+            let fuel = budget.used(Resource::Fuel);
+            ready(heap.reserve(&host, &mut budget, 1, 0)).unwrap();
+            let result = ready(heap.reserve(&host, &mut budget, 1, text.len() + extra));
+
+            assert_eq!(budget.used(Resource::Fuel), fuel + 8);
+            assert_eq!(heap.slot_count(), Ok(8));
+            if extra == 0 {
+                result.unwrap();
+                assert_eq!(host.requests.load(Relaxed), 3);
+                assert_eq!(budget.used(Resource::MemoryBytes), 20 * WIDTH);
+                let id = heap.intern(&host, &mut budget, &text).unwrap();
+                assert_eq!(heap.string(id).unwrap(), text);
+            } else {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::MemoryBytes)));
+                assert_eq!(host.requests.load(Relaxed), 2);
+                assert_eq!(budget.used(Resource::MemoryBytes), 10 * WIDTH);
+            }
+        }
+    }
+}
+
+/// Each doubled buffer would fit alone. The combined peak must select
+/// two exact extents or fail before either request, under both presets.
+#[test]
+fn growth_chooses_extents_against_the_joint_peak() {
+    const WIDTH: usize = size_of::<HeapSlot>();
+    let first = [0xd800; WIDTH];
+    let second = [0xdc00; WIDTH];
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        // Two full slots and 2 * WIDTH UTF-16 units cost 6 * WIDTH bytes.
+        // The next pair needs 9 * WIDTH bytes, or 12 * WIDTH if doubled.
+        for (limit, expected) in [
+            (15 * WIDTH - 1, None),
+            (15 * WIDTH, Some(9 * WIDTH)),
+            (18 * WIDTH - 1, Some(9 * WIDTH)),
+            (18 * WIDTH, Some(12 * WIDTH)),
+        ] {
+            policy.set(Resource::MemoryBytes, Limit::Finite(limit));
+            let host = Provider::default();
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            ready(heap.reserve(&host, &mut budget, 2, 2 * WIDTH)).unwrap();
+            let a = heap.intern(&host, &mut budget, &first).unwrap();
+            let b = heap.intern(&host, &mut budget, &second).unwrap();
+            assert_eq!(budget.used(Resource::MemoryBytes), 6 * WIDTH);
+            let fuel = budget.used(Resource::Fuel);
+            let result = ready(heap.reserve(&host, &mut budget, 1, WIDTH));
+            if let Some(bytes) = expected {
+                assert_eq!(result, Ok(()));
+                assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+                assert_eq!(budget.used(Resource::Fuel), fuel + 2 + 2 * WIDTH);
+                assert_eq!(heap.intern(&host, &mut budget, &first), Ok(a));
+                assert_eq!(host.requests.load(Relaxed), 4);
+            } else {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::MemoryBytes)));
+                assert_eq!(budget.used(Resource::MemoryBytes), 6 * WIDTH);
+                assert_eq!(budget.used(Resource::Fuel), fuel);
+                assert_eq!(host.requests.load(Relaxed), 2);
+            }
+
+            assert_eq!(heap.slot_count(), Ok(2));
+            assert_eq!(heap.string(a).unwrap(), first);
+            assert_eq!(heap.string(b).unwrap(), second);
+        }
+    }
+}
+
+/// Spare capacity needs no service even inside a batch. The second
+/// cancellation poll still runs when the plan would change nothing.
+#[test]
+fn a_satisfied_growth_request_still_checks_for_cancellation() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 1, 2)).unwrap();
+        let mut batch = heap.batch();
+        ready(batch.reserve(&host, &mut budget, 1, 2)).unwrap();
+        assert_eq!(
+            ready(batch.reserve(&host, &mut budget, 2, 2)),
+            Err(Fault::InvalidState)
+        );
+        *host.checks_left.lock().unwrap() = Some(1);
+        assert_eq!(
+            ready(batch.reserve(&host, &mut budget, 1, 2)),
+            Err(Fault::Cancelled)
+        );
+        *host.checks_left.lock().unwrap() = None;
+        assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+        assert_eq!(host.requests.load(Relaxed), 2);
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            size_of::<HeapSlot>() + 4
+        );
+
+        assert_eq!(batch.slot_count(), Ok(0));
     }
 }
 
@@ -215,6 +537,51 @@ fn lookup_limits() {
     }
 }
 
+/// A new grant never authorizes a changed extent in the old buffer.
+/// Reject either source without losing the old root or refunding copied work.
+#[test]
+fn replacement_rechecks_both_published_extents() {
+    let key = [0xd801; 257];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 1, key.len())).unwrap();
+        let id = heap.intern(&host, &mut budget, &key).unwrap();
+        let bytes = budget.used(Resource::MemoryBytes);
+
+        // Give future requests independent views. Only a retained source
+        // is invalid when read after admission of a fresh buffer.
+        let slots = std::mem::take(&mut host.slots);
+        let units = std::mem::take(&mut host.units);
+        for (source, requests, work) in [(&slots, 1, 0), (&units, 2, 1)] {
+            for delta in [-1, 1] {
+                let before = host.requests.load(Relaxed);
+                let fuel = budget.used(Resource::Fuel);
+                source.store(delta, Relaxed);
+                let result = ready(heap.reserve(&host, &mut budget, 1, 1));
+                source.store(0, Relaxed);
+                assert_eq!(result, Err(Fault::Capacity));
+                assert_eq!(host.requests.load(Relaxed), before + requests);
+                assert_eq!(budget.used(Resource::Fuel), fuel + work);
+                assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+
+                assert_eq!(heap.slot_count(), Ok(1));
+                assert_eq!(heap.string(id).unwrap(), key);
+                assert_eq!(Arc::strong_count(&host.slots), 1);
+                assert_eq!(Arc::strong_count(&host.units), 1);
+            }
+        }
+        let fuel = budget.used(Resource::Fuel);
+        ready(heap.reserve(&host, &mut budget, 1, 1)).unwrap();
+        assert_eq!(budget.used(Resource::Fuel), fuel + 1 + key.len());
+        assert_eq!(budget.used(Resource::MemoryBytes), 2 * bytes);
+        assert_eq!(heap.find(&host, &mut budget, &key), Ok(Some(id)));
+        assert_eq!(Arc::strong_count(&slots), 1);
+        assert_eq!(Arc::strong_count(&units), 1);
+    }
+}
+
 /// Every cancelled search or link construction leaves the previously
 /// published head unchanged. A retry can reuse the same reserved slot.
 #[test]
@@ -256,6 +623,75 @@ fn interrupted_property_links() {
         for key in keys.into_iter().chain([key]) {
             assert!(heap.own(&host, &mut budget, owner, key).unwrap().is_some());
         }
+        assert_eq!(host.requests.load(Relaxed), 1);
+    }
+}
+
+/// Linking a second private field must reject a changed write view and
+/// cancellation before publication. A retry keeps the first field and
+/// consumes exactly one slot from the original reservation.
+#[test]
+fn private_link_publication() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 5, 0)).unwrap();
+        let owner = heap
+            .create_object(&host, &mut budget, ObjectKind::Ordinary, None)
+            .unwrap();
+        let [first, second] = [0, 1].map(|_| {
+            let symbol = heap.create_symbol(&host, &mut budget, None).unwrap();
+            PrivateId::new(symbol.index()).unwrap()
+        });
+        let old = PrivateElement::Field(Value::Null);
+        let new = PrivateElement::Field(Value::Object(owner));
+        assert_eq!(
+            heap.add_private(&host, &mut budget, owner, first, old),
+            Ok(true)
+        );
+        let memory = budget.used(Resource::MemoryBytes);
+        for delta in [-1, 1] {
+            host.slot_write.store(delta, Relaxed);
+            let result = heap.add_private(&host, &mut budget, owner, second, new);
+            host.slot_write.store(0, Relaxed);
+            assert_eq!(result, Err(Fault::Capacity));
+            assert_eq!(heap.slot_count(), Ok(4));
+            assert_eq!(heap.private(&host, &mut budget, owner, second), Ok(None));
+        }
+        // The same lookup precedes insertion. Cancellation immediately
+        // after it must still prevent publication.
+        *host.checks_left.lock().unwrap() = Some(usize::MAX);
+        assert_eq!(heap.private(&host, &mut budget, owner, second), Ok(None));
+        let lookup = usize::MAX - host.checks_left.lock().unwrap().take().unwrap();
+        for cut in 0..=lookup {
+            let mut attempt = Budget::new(&policy);
+            *host.checks_left.lock().unwrap() = Some(cut);
+            let result = heap.add_private(&host, &mut attempt, owner, second, new);
+            *host.checks_left.lock().unwrap() = None;
+            assert_eq!(
+                heap.private(&host, &mut budget, owner, first),
+                Ok(Some(old))
+            );
+            assert_eq!(result, Err(Fault::Cancelled));
+            assert_eq!(attempt.status::<Infallible>(), Err(Fault::Cancelled));
+            assert_eq!(heap.slot_count(), Ok(4));
+            assert_eq!(heap.private(&host, &mut budget, owner, second), Ok(None));
+        }
+        assert_eq!(
+            heap.add_private(&host, &mut budget, owner, second, new),
+            Ok(true)
+        );
+        assert_eq!(
+            heap.private(&host, &mut budget, owner, first),
+            Ok(Some(old))
+        );
+        assert_eq!(
+            heap.private(&host, &mut budget, owner, second),
+            Ok(Some(new))
+        );
+        assert_eq!(heap.slot_count(), Ok(5));
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
         assert_eq!(host.requests.load(Relaxed), 1);
     }
 }
@@ -328,5 +764,135 @@ fn permuted_keys() {
                 assert_eq!(actual, value);
             }
         }
+    }
+}
+
+/// Copying into unpublished storage needs only cancellation. Short
+/// destinations fail before work begins, and cancellation between chunks
+/// keeps the suffix untouched and releases the provisional memory charge.
+#[test]
+fn interrupt_provisional_copy() {
+    struct Signal(AtomicUsize);
+
+    impl Cancellation for Signal {
+        fn is_cancelled(&self) -> bool {
+            self.0.fetch_add(1, Relaxed) >= 2
+        }
+    }
+
+    let source = [42u8; 257];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let signal = Signal(AtomicUsize::new(0));
+        let mut budget = Budget::new(&policy);
+        let mut memory = budget
+            .reserve_live(&signal, Resource::MemoryBytes, source.len())
+            .unwrap();
+        let mut target = [0; 257];
+        let short: Result<_, Fault<Infallible>> =
+            copy(&signal, &mut memory, &source, &mut target[..256]);
+        assert_eq!(short, Err(Fault::Capacity));
+        assert_eq!(target, [0; 257]);
+        assert_eq!(memory.used(Resource::Fuel), 0);
+
+        let cancelled: Result<_, Fault<Infallible>> =
+            copy(&signal, &mut memory, &source, &mut target);
+        assert_eq!(cancelled, Err(Fault::Cancelled));
+        assert_eq!(target[..256], source[..256]);
+        assert_eq!(target[256], 0);
+        drop(memory);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(budget.used(Resource::Fuel), 256);
+        assert_eq!(budget.status::<Infallible>(), Err(Fault::Cancelled));
+    }
+}
+
+/// A short final chunk consumes only its own fuel and cannot write
+/// beyond the charged prefix, even when the destination is longer.
+#[test]
+fn exact_copy_meter() {
+    let source = [9u8; 257];
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for fuel in [0, 256, 257] {
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut budget = Budget::new(&policy);
+            let mut target = [0; 258];
+            let result: Result<(), Fault<Infallible>> =
+                copy(&Provider::default(), &mut budget, &source, &mut target);
+            if fuel == 257 {
+                assert_eq!(result, Ok(()));
+            } else {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+            }
+            assert_eq!(budget.used(Resource::Fuel), fuel);
+            assert_eq!(target[..fuel], source[..fuel]);
+            assert!(target[fuel..].iter().all(|byte| *byte == 0));
+        }
+    }
+}
+
+/// A changed mutable view or cancellation on any poll leaves the array short
+/// and its deleted index absent. Retry reuses the full arena under both presets.
+#[test]
+fn refill_rechecks_storage_and_cancellation() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&host, &mut budget, 3, 2)).unwrap();
+        let short = ObjectKind::Array {
+            length: 0,
+            writable: true,
+        };
+        let array = heap.create_object(&host, &mut budget, short, None).unwrap();
+        let key = PropertyKey::String(heap.intern_index(&host, &mut budget, 51).unwrap());
+        let data = Descriptor::data(Value::Object(array));
+        assert_eq!(
+            heap.define(&host, &mut budget, array, key, data.into()),
+            Ok(true)
+        );
+        assert_eq!(
+            heap.set_array_length(&host, &mut budget, array, 0),
+            Ok(true)
+        );
+        let requests = host.requests.load(Relaxed);
+        let memory = budget.used(Resource::MemoryBytes);
+        for delta in [-1, 1] {
+            host.slot_write.store(delta, Relaxed);
+            let result = heap.define(&host, &mut budget, array, key, data.into());
+            host.slot_write.store(0, Relaxed);
+            assert_eq!(result, Err(Fault::Capacity));
+            assert_eq!(heap.kind(array), Ok(short));
+            assert!(heap.own(&host, &mut budget, array, key).unwrap().is_none());
+        }
+        *host.checks_left.lock().unwrap() = Some(usize::MAX);
+        assert_eq!(
+            heap.define(&host, &mut budget, array, key, data.into()),
+            Ok(true)
+        );
+        let polls = usize::MAX - host.checks_left.lock().unwrap().take().unwrap();
+        assert!(polls > 0);
+        assert_eq!(
+            heap.set_array_length(&host, &mut budget, array, 0),
+            Ok(true)
+        );
+        for cut in 0..polls {
+            let mut attempt = Budget::new(&policy);
+            *host.checks_left.lock().unwrap() = Some(cut);
+            let result = heap.define(&host, &mut attempt, array, key, data.into());
+            *host.checks_left.lock().unwrap() = None;
+            assert_eq!(result, Err(Fault::Cancelled));
+            assert_eq!(attempt.status::<Infallible>(), Err(Fault::Cancelled));
+            assert_eq!(heap.kind(array), Ok(short));
+            assert!(heap.own(&host, &mut budget, array, key).unwrap().is_none());
+        }
+        assert_eq!(
+            heap.define(&host, &mut budget, array, key, data.into()),
+            Ok(true)
+        );
+        let actual = heap.own(&host, &mut budget, array, key).unwrap().unwrap();
+        assert!(matches!(actual.kind, Kind::Data { value: Value::Object(id), .. } if id == array));
+        assert_eq!(heap.slot_count(), Ok(3));
+        assert_eq!(host.requests.load(Relaxed), requests);
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
     }
 }

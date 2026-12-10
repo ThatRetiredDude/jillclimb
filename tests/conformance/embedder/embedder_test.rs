@@ -5,6 +5,8 @@ use std::env;
 use std::io::Write;
 use std::process::{Command, Output, Stdio};
 
+use jillclimb_worker_limits::Workers;
+
 fn embedder() -> Command {
     Command::new(
         env::current_dir()
@@ -210,6 +212,295 @@ fn module_graph() {
         ),
         "ok\n"
     );
+}
+
+/// Helpers, imports, a derived realm and a resumed job each do more than
+/// ten million units of work. Replay also exercises the cached helper.
+#[test]
+fn module_and_jobs_inherit_upstream_fuel() {
+    let helper = r"
+        function resize(value) {
+            const b = new ArrayBuffer(1, {maxByteLength: 1048576});
+            const view = new Uint8Array(b);
+            view[0] = value;
+            for (let i = 0; i < 13; i++) {
+                b.resize(1048576);
+                b.resize(1);
+            }
+            return view[0];
+        }
+        var first = resize(1);";
+    let root = r"
+        import {second} from './dep.js';
+        const third = $262.createRealm().evalScript('(' + resize + ')(3)');
+        const last = await Promise.resolve().then(() => resize(4));
+        if (first !== 1 || second !== 2 || third !== 3 || last !== 4)
+            throw new RangeError();
+        print('Test262:AsyncTestComplete');";
+    let case = frame(
+        "async-module",
+        &[
+            root,
+            "root.js",
+            "default",
+            "harness/resize.js",
+            helper,
+            "./dep.js",
+            "export const second = resize(2);",
+        ],
+    );
+    let result = send(&case.repeat(2));
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"ok\nok\n");
+    assert!(result.stderr.is_empty());
+}
+
+/// The imported source exceeds the default source limit. Its async job
+/// allocates beyond the default memory ceiling inside a derived realm.
+#[test]
+fn imports_and_derived_realms_inherit_permissive_limits() {
+    let mut dependency = " ".repeat(1_048_577);
+    dependency.push_str(
+        r"export function allocate() {
+            return $262.createRealm().evalScript('new ArrayBuffer(67108865).byteLength');
+        }",
+    );
+    let root = r"
+        import {allocate} from './dep.js';
+        const bytes = await Promise.resolve().then(allocate);
+        if (bytes !== 67108865) throw new RangeError();
+        print('Test262:AsyncTestComplete');";
+    let mut cases = frame(
+        "async-module",
+        &[root, "root.js", "default", "./dep.js", &dependency],
+    );
+    cases.extend(frame(
+        "module",
+        &["import './dep.js';", "root.js", "default"],
+    ));
+    let result = send(&cases);
+    assert!(result.status.success());
+    assert_eq!(result.stdout, b"ok\nunsupported\n");
+    assert!(result.stderr.is_empty());
+}
+
+/// The loader separates unknown keys, invalid JSON and ungranted
+/// module types from duplicate-key errors in the importing source.
+#[test]
+fn static_attributes_preserve_phase_and_capability() {
+    for (source, expected) in [
+        ("import './dep.js' with {};", "ok\n"),
+        (
+            "import './dep.js' with {extra:''};",
+            "resolution SyntaxError\n",
+        ),
+        (
+            "import './dep.js' with {a:'', a:''};",
+            "parse SyntaxError\n",
+        ),
+        ("import './dep.js' with {type:'text'};", "ok\n"),
+        ("import './dep.js' with {type:'bytes'};", "unsupported\n"),
+        (
+            "import './data.json' with {type:'json'};",
+            "resolution SyntaxError\n",
+        ),
+    ] {
+        assert_eq!(
+            request_parts(
+                "module",
+                &[
+                    source,
+                    "root.js",
+                    "default",
+                    "./dep.js",
+                    "",
+                    "./data.json",
+                    "{"
+                ]
+            ),
+            expected
+        );
+    }
+}
+
+/// A supplied file has distinct identities as JavaScript and as text.
+/// Repeated requests for one type retain the same namespace and value.
+#[test]
+fn module_identity_includes_type() {
+    let file = "globalThis.ran = 1; export default 23;";
+    let source = "
+        import * as a from './dep.js' with {type:'text'};
+        import * as b from './dep.js' with {'t\\u0079pe':'te\\u0078t'};
+        import * as c from './other.js' with {type:'text'};
+        import * as js from './dep.js';
+        if (a !== b || a === c || a === js || a.default !== c.default ||
+            a.default !== 'globalThis.ran = 1; export default 23;' ||
+            js.default !== 23 || globalThis.ran !== 1) throw 1;";
+    assert_eq!(
+        request_parts(
+            "module",
+            &[
+                source,
+                "root.js",
+                "default",
+                "./dep.js",
+                file,
+                "./other.js",
+                file
+            ]
+        ),
+        "ok\n"
+    );
+    let source = "import value from './root.js' with {type:'text'}; globalThis.once = true;
+                  if (!value.startsWith('import value') || !value.endsWith('throw 1;')) throw 1;";
+    assert_eq!(
+        request_parts("module", &[source, "root.js", "default"]),
+        "ok\n"
+    );
+}
+
+/// JSON and text keep distinct namespaces. Only imports of the same
+/// file and type share a mutable default export, including through re-exports.
+#[test]
+fn json_module_identity() {
+    let data = r#"{"__proto__": [1]}"#;
+    let source = r#"
+        import text from './data.json' with {type:'text'};
+        import * as first from './data.json' with {type:'json'};
+        import * as again from './data.json' with {'ty\u0070e':'js\u006fn'};
+        import other from './other.json' with {type:'json'};
+        import {shared} from './forward.js';
+        if (text !== '{"__proto__": [1]}' || first !== again) throw 1;
+        if (first.default !== shared || shared === other) throw 2;
+        if (Object.getPrototypeOf(shared) !== Object.prototype) throw 3;
+        shared.__proto__[0] = 42;
+        if (again.default.__proto__[0] !== 42 || other.__proto__[0] !== 1) throw 4;
+    "#;
+    assert_eq!(
+        request_parts(
+            "module",
+            &[
+                source,
+                "root.js",
+                "default",
+                "./data.json",
+                data,
+                "./other.json",
+                data,
+                "./forward.js",
+                "export { default as shared } from './data.json' with {type:'json'};",
+            ],
+        ),
+        "ok\n"
+    );
+}
+
+/// JSON requires the exact type, a supplied .json file and UTF-8 bytes.
+/// A directory listing, the entry module and other file types grant nothing.
+#[test]
+fn json_requires_explicit_fixture_and_type() {
+    for (source, expected) in [
+        ("import './data.json';", "unsupported\n"),
+        ("import './data.json' with {type:'JSON'};", "unsupported\n"),
+        (
+            "import './data.json' with {type:'json\\0'};",
+            "unsupported\n",
+        ),
+        ("import './dep.js' with {type:'json'};", "unsupported\n"),
+        (
+            "import './private.json' with {type:'json'};",
+            "unsupported\n",
+        ),
+        ("import './root.json' with {type:'json'};", "unsupported\n"),
+        ("import '../data.json' with {type:'json'};", "unsupported\n"),
+        (
+            "import './data.json' with {type:'json',extra:''};",
+            "resolution SyntaxError\n",
+        ),
+        (
+            "import {x} from './data.json' with {type:'json'};",
+            "resolution SyntaxError\n",
+        ),
+    ] {
+        let result = request_parts(
+            "module",
+            &[
+                source,
+                "root.json",
+                "default",
+                "./dep.js",
+                "true",
+                "./data.json",
+                r#"{"x":1}"#,
+                "module-directory",
+                "data.json\0dep.js\0private.json\0root.json",
+            ],
+        );
+        assert_eq!(result, expected, "{source}");
+    }
+    let mut invalid = frame(
+        "module",
+        &[
+            "import './data.json' with {type:'json'};",
+            "root.js",
+            "default",
+            "./data.json",
+            "?",
+        ],
+    );
+    *invalid.last_mut().unwrap() = 0xff;
+    let output = send(&invalid);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"unsupported\n");
+}
+
+/// Text preserves every supplied character and never runs the dependency.
+/// Missing files, unsupported types and invalid UTF-8 remain denied.
+#[test]
+fn static_text_requires_a_matching_grant() {
+    let run = |source, dependency| {
+        request_parts(
+            "module",
+            &[source, "root.js", "default", "./dep.js", dependency],
+        )
+    };
+    assert_eq!(
+        run(
+            r#"import value from './dep.js' with {type:'text'};
+               if (value !== '";globalThis.ran=1;//\r\n\0🐈\\' || globalThis.ran) throw 1;"#,
+            "\";globalThis.ran=1;//\r\n\0🐈\\",
+        ),
+        "ok\n"
+    );
+    for (source, expected) in [
+        ("import './missing.js' with {type:'text'};", "unsupported\n"),
+        ("import './dep.js' with {type:'Text'};", "unsupported\n"),
+        ("import './dep.js' with {type:'text\\0'};", "unsupported\n"),
+        (
+            "import './dep.js' with {type:'text', extra:''};",
+            "resolution SyntaxError\n",
+        ),
+        (
+            "import {named} from './dep.js' with {type:'text'};",
+            "resolution SyntaxError\n",
+        ),
+    ] {
+        assert_eq!(run(source, "export const named = 1;"), expected, "{source}");
+    }
+    let mut invalid = frame(
+        "module",
+        &[
+            "import './dep.js' with {type:'text'};",
+            "root.js",
+            "default",
+            "./dep.js",
+            "?",
+        ],
+    );
+    *invalid.last_mut().unwrap() = 0xff;
+    let output = send(&invalid);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"unsupported\n");
 }
 
 /// Only a genuine dependency or linking error may provide a resolution
@@ -537,6 +828,147 @@ fn dynamic_fixture_denials() {
     let output = send(&invalid);
     assert!(output.status.success());
     assert_eq!(output.stdout, b"unsupported\n");
+}
+
+fn closed_directory(mode: &str, source: &str) -> String {
+    request_parts(
+        mode,
+        &[
+            source,
+            "root.js",
+            "default",
+            "./dep.js",
+            "export const value = 23;",
+            "module-directory",
+            "dep.js\0private.js\0root.js",
+        ],
+    )
+}
+
+/// An authorized lookup of an absent local script rejects asynchronously.
+/// Resolving a granted fixture still requires the original module bytes.
+#[test]
+fn absent_dynamic_script() {
+    let source = r"
+        let done = false;
+        import('./missing-1_2.js').then(
+            () => { throw new Error(); },
+            e => {
+                if (!done || !(e instanceof TypeError)) throw new Error();
+                return import('./dep.js');
+            }
+        ).then(m => {
+            if (m.value !== 23) throw new Error();
+            print('Test262:AsyncTestComplete');
+        });
+        done = true;
+    ";
+    assert_eq!(closed_directory("async-script", source), "ok\n");
+    let source = r"
+        let caught = false;
+        try { await import('./other.js'); }
+        catch (e) { caught = e instanceof TypeError; }
+        if (!caught) throw new Error();
+    ";
+    assert_eq!(closed_directory("module", source), "ok\n");
+}
+
+/// A directory listing grants no file, path alias, or static dependency.
+/// Denial persists even if the script catches errors and signals completion.
+#[test]
+fn directory_preserves_denials() {
+    for name in [
+        "./private.js",
+        "./root.js",
+        "dep.js",
+        "../other.js",
+        "./sub/file.js",
+        "././other.js",
+        "./.js",
+        "./%64ep.js",
+        "./absent.json",
+        "./absent.txt",
+        r"./a\\b.js",
+        r"./\u0000.js",
+        r"./\ud800.js",
+    ] {
+        let source =
+            format!("import('{name}').catch(() => {{}}); print('Test262:AsyncTestComplete');");
+        assert_eq!(
+            closed_directory("async-script", &source),
+            "unsupported\n",
+            "{name}"
+        );
+    }
+    assert_eq!(
+        closed_directory("module", "import './missing.js';"),
+        "unsupported\n"
+    );
+}
+
+/// Unhandled errors, wrong assertions, and missing or repeated completion
+/// signals must remain visible after a registered lookup fails.
+#[test]
+fn absent_script_completion_checks() {
+    for (mode, source, expected) in [
+        ("script", "import('./missing.js');", "unsupported\n"),
+        (
+            "script",
+            "import('./missing.js'); throw new TypeError();",
+            "unsupported\n",
+        ),
+        (
+            "async-script",
+            "import('./missing.js').catch(() => {});",
+            "failure\n",
+        ),
+        (
+            "async-script",
+            "import('./missing.js').catch(e => { print('Test262:AsyncTestComplete'); if (!(e instanceof SyntaxError)) throw 42; });",
+            "unsupported\n",
+        ),
+        (
+            "async-script",
+            "import('./missing.js').catch(() => print('Test262:AsyncTestComplete')); print('Test262:AsyncTestComplete');",
+            "failure\n",
+        ),
+    ] {
+        assert_eq!(closed_directory(mode, source), expected, "{source}");
+    }
+}
+
+/// A malformed or incomplete catalogue is a transport error even when
+/// the submitted script has a parse error. Additional grants invalidate it.
+#[test]
+fn invalid_closed_directory() {
+    let args = [
+        "let ; =",
+        "root.js",
+        "default",
+        "./dep.js",
+        "",
+        "module-directory",
+    ];
+    for names in [
+        "",
+        "dep.js",
+        "root.js",
+        "dep.js\0root.js\0",
+        "dep.js\0dep.js\0root.js",
+        "root.js\0dep.js",
+        "../other.js\0dep.js\0root.js",
+    ] {
+        let mut parts = args.to_vec();
+        parts.push(names);
+        let out = send(&frame("script", &parts));
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    for extra in ["module-directory", "./other.js"] {
+        let mut parts = args.to_vec();
+        parts.extend(["dep.js\0root.js", extra, "dep.js\0root.js"]);
+        let out = send(&frame("script", &parts));
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
 }
 
 /// Harness setup cannot queue a granted fixture request or satisfy
@@ -985,6 +1417,78 @@ fn global_request_ordinals() {
         assert!(!send_lane(&[], &invalid).status.success());
     }
     assert!(!send_lane(&[], &["2"]).status.success());
+    let resumed = send_lane(&requests, &["3", "4", "2"]);
+    assert!(resumed.status.success());
+    assert_eq!(resumed.stdout, output.stdout);
+    assert_eq!(
+        resumed.stderr,
+        b"request 11: missing async completion\nrequest 15: missing async completion\n"
+    );
+    for invalid in [
+        ["2", "1", "0"],
+        ["1", "1", "-1"],
+        ["1", "2", "9223372036854775808"],
+        ["1", "1", "18446744073709551615"],
+    ] {
+        assert!(!send_lane(&[], &invalid).status.success());
+    }
+    assert!(!send_lane(&[], &["1", "1", "1", "1"]).status.success());
+}
+
+/// The supervisor receives one checked global ordinal per request, including
+/// language errors. Guest output cannot impersonate a protocol response.
+#[test]
+fn supervised_receipts() {
+    let limits = Workers::new(1).unwrap();
+    let mut child = limits
+        .command(embedder().get_program())
+        .args(["--conformance-worker", "3", "4", "2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut requests = frame(
+        "script",
+        &["print('crash'); throw new TypeError()", "a.js", "default"],
+    );
+    requests.extend(frame("script", &["1 + 2"]));
+    child.stdin.take().unwrap().write_all(&requests).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success());
+    assert!(result.stderr.is_empty());
+    let mut expected = 11u64.to_le_bytes().to_vec();
+    expected.extend(b"throw TypeError\n");
+    expected.extend(15u64.to_le_bytes());
+    expected.extend(b"ok\n");
+    assert_eq!(result.stdout, expected);
+}
+
+/// Refusal by the OS under the permissive guest policy must remain a host
+/// resource failure even if the script tries to catch it and throw `TypeError`.
+#[test]
+fn supervised_storage_refusal() {
+    let limits = Workers::new(1).unwrap();
+    assert!(limits.bytes() <= 256 * 1024 * 1024);
+    let length = limits.bytes().checked_add(1).unwrap();
+    let source =
+        format!("try {{ new ArrayBuffer({length}) }} catch (_) {{ throw new TypeError() }}");
+    let mut child = limits
+        .command(embedder().get_program())
+        .arg("--conformance-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = frame("script", &[&source, "a.js", "default"]);
+    child.stdin.take().unwrap().write_all(&request).unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stderr, b"request 1: host failure\n");
+    let mut expected = 1u64.to_le_bytes().to_vec();
+    expected.extend(b"host-resource\n");
+    assert_eq!(result.stdout, expected);
 }
 
 /// Ordinary script success, an unverified pass signal and inconsistent
@@ -1053,16 +1557,12 @@ fn parse_comparison() {
     assert_ne!(parse("({1.0: 3})"), parse("({'1.0': 3})"));
     assert_ne!(parse("({x: 3})"), parse("({y: 3})"));
     assert_ne!(parse("({x: 3})"), parse("({[x]: 3})"));
-    let accessor = parse("class C { accessor x = 5; }");
-    assert_eq!(accessor, parse("class C { accessor 'x' = 5; }"));
-    assert_eq!(
-        parse("class C { accessor 1.0; }"),
-        parse("class C { accessor '1'; }")
-    );
-    assert_ne!(accessor, parse("class C { accessor [x] = 5; }"));
-    assert_ne!(accessor, parse("class C { x = 5; }"));
-    assert_ne!(accessor, parse("class C { static accessor x = 5; }"));
-    assert_ne!(accessor, parse("class C { accessor x = '5'; }"));
+    let field = parse("class C { x = 5; }");
+    assert_eq!(field, parse("class C { 'x' = 5; }"));
+    assert_eq!(parse("class C { 1.0; }"), parse("class C { '1'; }"));
+    assert_ne!(field, parse("class C { [x] = 5; }"));
+    assert_ne!(field, parse("class C { static x = 5; }"));
+    assert_ne!(field, parse("class C { x = '5'; }"));
     let setter = parse("({__proto__: null})");
     assert_eq!(setter, parse("({'__proto__': null})"));
     assert_ne!(setter, parse("({['__proto__']: null})"));

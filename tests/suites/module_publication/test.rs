@@ -29,14 +29,18 @@ impl Host for Services {
         let at = self.cancel_at.load(Relaxed);
         at != 0 && self.checks.fetch_add(1, Relaxed) + 1 == at
     }
-
-    fn allow_dynamic_import(&self) -> bool {
-        true
-    }
 }
 
 impl ExtensionHost for Services {}
-jillclimb_host::implement_storage!(Services);
+impl jillclimb_interpreter::ImportHost for Services {
+    type Imports = jillclimb_host::AllowImports;
+
+    fn imports(&self) -> &Self::Imports {
+        &jillclimb_host::AllowImports
+    }
+}
+
+jillclimb_host::implement_storage!(Services; imports);
 
 impl ModuleLoader for Services {
     type Error = TryReserveError;

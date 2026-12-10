@@ -44,6 +44,67 @@ fn completions() {
     }
 }
 
+/// An empty catch resets the statement result in script and eval. Function
+/// epilogues discard it, but pattern effects and abrupt finalizers still run.
+#[test]
+fn required_try_completions() {
+    for (source, expected) in [
+        ("42; try { throw 7 } catch {}", Value::Undefined),
+        ("42; try { throw 7 } catch (x) {}", Value::Undefined),
+        (
+            "function f() { return eval('42; try { throw 7 } catch (x) {}') } f()",
+            Value::Undefined,
+        ),
+        (
+            "let n = 0; function f() {
+                try { throw {} } catch ({x = ++n}) { x } finally { n *= 3 }
+             }
+             f() === undefined && n === 3",
+            Value::Boolean(true),
+        ),
+        (
+            "function f() { try { return 9 } finally { try { throw 7 } catch { return } } }
+             f()",
+            Value::Undefined,
+        ),
+        (
+            "let n = 0; function f() {
+                try { throw { get x() { throw 11 } } } catch ({x}) { return -1 }
+                finally { ++n }
+             }
+             try { f() } catch (e) { e + n }",
+            Value::Number(12.0),
+        ),
+    ] {
+        let policy = Policy::default();
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        assert_eq!(
+            run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+/// Discarded catch completions must leave enough fuel for a long strict
+/// tail transfer. Its return carries the terminal mutation through the chain.
+#[test]
+fn deep_catch_tail_return() {
+    let source = "'use strict';
+        let exits = 0;
+        const result = (function f(n) {
+            if (n === 2) return n + ++exits;
+            try { throw 7 } catch (err) { return f(n - 3) }
+        })(300002);
+        result === 3 && exits === 1";
+    let mut policy = Policy::default();
+    policy.set(Resource::Frames, Limit::Finite(2));
+    policy.set(Resource::MemoryBytes, Limit::Finite(2 * 1024 * 1024));
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
 /// A pending throw survives a normal finalizer and is superseded by
 /// another throw. Neither finalizer re-enters its own handler.
 #[test]

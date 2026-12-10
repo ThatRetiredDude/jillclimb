@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 
-use jillclimb_observations::{Outcome, Result, Sha256, run_batches};
-use jillclimb_subject::{Code, CompileOptions, Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256, call_batch, run_batches};
+use jillclimb_subject::{Code, CompileOptions, Observed, Subject};
 
 const OPERATIONS: [(&str, &str); 3] = [
     ("f64_add", "(a, b) => a + b"),
@@ -83,29 +83,27 @@ fn inventory(text: &str) -> Result<Vec<(String, Row)>> {
 }
 
 fn evaluate(subject: &Subject, code: &Code, rows: &[Row]) -> Vec<Outcome> {
-    let result = subject.run(Grants::default(), |session| {
-        let function = session.execute(code)?;
-        let Observed::Object(callee) = function else {
-            let missing = Outcome::Mismatch(format!("expected function, got {function:?}"));
-            return Ok(vec![missing; rows.len()]);
-        };
-        let mut outcomes = Vec::with_capacity(rows.len());
-        for row in rows {
-            outcomes.push(Outcome::compare(
-                session.call(&callee, &row.args),
+    call_batch(
+        subject,
+        rows,
+        |session| session.execute(code),
+        |session, function, row| {
+            let Observed::Object(callee) = function else {
+                return Ok(Outcome::Mismatch(format!(
+                    "expected function, got {function:?}"
+                )));
+            };
+            let actual = session.call(callee, &row.args)?;
+            Ok(Outcome::compare(
+                Ok(actual),
                 &Observed::Number(row.expected),
-            ));
-        }
-        Ok(outcomes)
-    });
-    match result.result {
-        Ok(outcomes) => outcomes,
-        Err(error) => vec![error.into(); rows.len()],
-    }
+            ))
+        },
+    )
 }
 
 /// Execute one guest call per original record. Only immutable code crosses
-/// batch boundaries. A fresh bounded session owns each pure function.
+/// batch boundaries. A fresh session owns each pure function.
 #[test]
 fn generated_binary64() -> Result<()> {
     let cases = inventory(&fs::read_to_string(env::var("VECTORS")?)?)?;

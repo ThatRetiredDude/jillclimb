@@ -210,6 +210,7 @@ impl HeapHost for Provider {
 }
 
 impl PatternHost for Provider {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Scratch;
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
         self.pattern_requests.fetch_add(1, Relaxed);
@@ -227,6 +228,7 @@ impl PatternHost for Provider {
 }
 
 impl MatchHost for Provider {
+    type Error = <Self as Host>::Error;
     type MatchBuffer = Frames;
 
     async fn regexp_match(&self, mut count: usize) -> Result<Self::MatchBuffer, Self::Error> {

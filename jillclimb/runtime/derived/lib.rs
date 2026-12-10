@@ -5,7 +5,7 @@ use core::pin::pin;
 
 use jillclimb_bytecode::{FunctionId, FunctionKind, Instruction};
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_environment::{EnvironmentHost, EnvironmentId, Environments};
+use jillclimb_environment::{EnvironmentArena, EnvironmentId, ScopeBuffer};
 use jillclimb_functions::Invocation;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_policy::{Budget, Fault};
@@ -26,12 +26,12 @@ impl Derived {
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-        env: &Environments<H>,
+        env: &EnvironmentArena<impl ScopeBuffer, H::Error>,
         programs: &Programs<H>,
         scope: EnvironmentId,
     ) -> Result<Self, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost + ProgramHost,
+        H: HeapHost + ProgramHost,
     {
         let binding = env.this(host, budget, scope)?.ok_or(Fault::InvalidState)?;
         let class = binding.callee.ok_or(Fault::InvalidState)?;
@@ -82,11 +82,11 @@ impl Derived {
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
-        env: &mut Environments<H>,
+        env: &mut EnvironmentArena<impl ScopeBuffer, H::Error>,
         object: ObjectId,
     ) -> Result<CallStep<Fields>, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost,
+        H: HeapHost,
     {
         heap.check_value(Value::Object(object))?;
         if !env.bind_receiver(host, budget, self.scope, self.class, object)? {

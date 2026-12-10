@@ -8,10 +8,11 @@ use core::pin::pin;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_binary::from_int64;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_clock::ClockHost;
 use jillclimb_duration::Unit;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Builtin, InstantMethod, Key, Role, TemporalNowMethod};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_temporal::{Calendar, Date, Instant, NS_PER_HOUR, Slots, Zone};
 use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance};
 use jillclimb_value::Value;
@@ -41,7 +42,7 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BigIntHost,
+    H: HeapHost + BigIntHost + ClockHost<<H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let mut cx = Context {
@@ -151,7 +152,7 @@ async fn direct<H>(
     call: Call<'_>,
 ) -> Result<Value, Error<H::Error>>
 where
-    H: HeapHost + BigIntHost,
+    H: HeapHost + BigIntHost + ClockHost<<H as Host>::Error>,
 {
     if let Builtin::TemporalNow(method) = builtin {
         return pin!(now(cx, method, call.arg(0))).await;
@@ -189,7 +190,7 @@ async fn now<H>(
     arg: Value,
 ) -> Result<Value, Error<H::Error>>
 where
-    H: HeapHost + BigIntHost,
+    H: HeapHost + BigIntHost + ClockHost<<H as Host>::Error>,
 {
     if method == TemporalNowMethod::TimeZoneId {
         return Ok(pin!(cx.name("UTC")).await?);
@@ -199,7 +200,7 @@ where
     } else {
         cx.zone(arg, Identifier::Like)?
     };
-    let now = pin!(jillclimb_date_builtin::now(cx.host, cx.budget)).await?;
+    let now = pin!(jillclimb_clock::now(cx.host, cx.budget)).await?;
     let instant = instant(now).ok_or(Fault::InvalidState)?;
     let local = zone.local(instant).ok_or(Fault::InvalidState)?;
     let slots = match method {

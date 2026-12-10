@@ -196,6 +196,22 @@ impl<H: HeapHost> Context<'_, H> {
         }
     }
 
+    fn step(&mut self, consumer: Consumer) -> Result<Action, Fault<H::Error>> {
+        let progress = consumer.record.step(self.host, self.budget, self.heap)?;
+        Phase::Step(consumer).accept(progress)
+    }
+
+    fn close(
+        &mut self,
+        consumer: Consumer,
+        reason: BuiltinStep,
+    ) -> Result<Action, Fault<H::Error>> {
+        let progress = consumer
+            .record
+            .close(self.host, self.budget, self.heap, reason)?;
+        Phase::Close(consumer.config.capability).accept(progress)
+    }
+
     fn advance(
         &mut self,
         next: Next,
@@ -289,10 +305,7 @@ where
                 let progress = pin!(Record::open(host, c.budget, c.heap, iterable)).await?;
                 Phase::Open(config).accept(progress)
             }
-            Action::Step(consumer) => {
-                let progress = consumer.record.step(host, c.budget, c.heap)?;
-                Phase::Step(consumer).accept(progress)
-            }
+            Action::Step(consumer) => c.step(consumer),
             Action::Done(config) => {
                 let cap = config.capability;
                 if let Some(collector) = config.collector
@@ -326,10 +339,7 @@ where
                     Action::Close(consumer, BuiltinStep::Error(kind))
                 })
             }
-            Action::Close(consumer, reason) => {
-                let progress = consumer.record.close(host, c.budget, c.heap, reason)?;
-                Phase::Close(consumer.config.capability).accept(progress)
-            }
+            Action::Close(consumer, reason) => c.close(consumer, reason),
             Action::Error(capability, kind) => {
                 let error = pin!(guest_error(host, c.budget, c.heap, kind)).await?;
                 Ok(Action::reject(capability, error))

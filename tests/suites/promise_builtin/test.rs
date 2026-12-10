@@ -11,10 +11,13 @@ use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, PromiseMethod};
 use jillclimb_jobs::{
-    Callback, Function, Import, Job, JobHost, JobSlot, Jobs, Promise, Reactions, Settlement,
+    Callback, Callbacks, Function, Import, Job, JobHost, JobSlot, Jobs, Promise, Reactions,
+    Settlement,
 };
 use jillclimb_policy::{Budget, Capability, Fault, Host, Policy, Resource};
+use jillclimb_promise_aggregate::{Collector, settle};
 use jillclimb_promise_builtin::{Arguments, Resume, Step, call, invoke, next_job, resume};
+use jillclimb_promise_elements::{Element, Kind as Collection, Link};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, RealmId, Value};
 
@@ -253,6 +256,13 @@ enum Transition {
     Dequeue,
 }
 
+#[derive(Clone, Copy)]
+enum Issuance {
+    Construct,
+    Forward,
+    Record,
+}
+
 fn builtin_constructor<H>(
     _: &mut Budget,
     heap: &Heap<H>,
@@ -376,6 +386,90 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
         assert_eq!(budget.used(Resource::Jobs), jobs);
     }
     view - host.0.load(Relaxed)
+}
+
+fn issue(policy: &Policy, op: Issuance, cutoff: usize) -> usize {
+    let host = CancelAt(Arc::new(AtomicUsize::new(usize::MAX)));
+    let mut budget = Budget::new(policy);
+    let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+    let mut jobs = Jobs::new();
+    ready(heap.reserve(&host, &mut budget, 32, 32)).unwrap();
+    let ctor = heap.intrinsic(Intrinsic::Promise).unwrap();
+    let alternate = heap.intrinsic(Intrinsic::Array).unwrap();
+    let (method, receiver, new_target) = match op {
+        Issuance::Construct => (PromiseMethod::Constructor, ctor, Some(ctor)),
+        Issuance::Forward => (PromiseMethod::WithResolvers, alternate, None),
+        Issuance::Record => (PromiseMethod::WithResolvers, ctor, None),
+    };
+    let input = Call {
+        receiver: Value::Object(receiver),
+        new_target,
+        args: &[Value::Object(alternate)],
+    };
+    let count = heap.slot_count().unwrap();
+    let bytes = budget.used(Resource::MemoryBytes);
+    host.0.store(cutoff, Relaxed);
+    let result = ready(call(
+        &host,
+        &mut budget,
+        &mut heap,
+        &mut jobs,
+        method,
+        input,
+        builtin_constructor,
+    ));
+    let visited = cutoff - host.0.load(Relaxed);
+    if cutoff == usize::MAX {
+        assert!(heap.slot_count().unwrap() > count);
+        match op {
+            Issuance::Construct => {
+                let Step::Call { callee, args, .. } = result.unwrap() else {
+                    panic!("expected executor call")
+                };
+                assert_eq!(callee, alternate);
+                let [Value::Object(yes), Value::Object(no)] = args.as_ref() else {
+                    panic!("missing callbacks")
+                };
+                assert_ne!(yes, no);
+                assert!(matches!(
+                    heap.kind(*yes).unwrap(),
+                    ObjectKind::PromiseFunction(Function::Resolve(_))
+                ));
+                assert!(matches!(
+                    heap.kind(*no).unwrap(),
+                    ObjectKind::PromiseFunction(Function::Reject(_))
+                ));
+            }
+            Issuance::Forward => assert!(
+                matches!(result.unwrap(), Step::Forward { callee, new_target:Some(target), .. } if callee==alternate && target==alternate)
+            ),
+            Issuance::Record => {
+                let record = returned_object(result.unwrap());
+                assert!(matches!(heap.kind(record).unwrap(), ObjectKind::Ordinary));
+            }
+        }
+    } else {
+        assert!(matches!(result, Err(Fault::Cancelled)));
+        assert_eq!(heap.slot_count().unwrap(), count);
+    }
+    assert!(jobs.peek().unwrap().is_none());
+    assert_eq!(budget.used(Resource::Jobs), 0);
+
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    visited
+}
+
+fn register_indexed<H>(
+    group: &mut Collector,
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    pair: Callbacks,
+) -> Result<Callbacks, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    ready(group.register(host, budget, heap, pair))
 }
 
 fn returned_object(step: Step) -> ObjectId {
@@ -597,6 +691,104 @@ fn thenable_assimilation_and_chaining() {
     assert_eq!(i.budget.used(Resource::Jobs), 0);
 }
 
+/// Elements can outlive iteration. Refuse changes to their identity,
+/// links or result kind without consuming the last callback.
+#[test]
+fn changed_element_chain_cannot_publish_a_partial_array() {
+    let mut i = Instance::new();
+    let [promise, resolve, reject] = i.deferred();
+    let pair = Callbacks { resolve, reject };
+    let mut collector = Collector::new(Collection::All);
+    let [a, b, c] = [(); 3].map(|()| {
+        register_indexed(&mut collector, &Local, &mut i.budget, &mut i.heap, pair)
+            .unwrap()
+            .resolve
+    });
+    undefined(i.invoke(c, &[Value::Null]));
+    undefined(i.invoke(b, &[Value::Number(5.0)]));
+    assert!(
+        ready(collector.finish(&Local, &mut i.budget, &mut i.heap, pair))
+            .unwrap()
+            .is_none()
+    );
+
+    let [head, middle, last] = [a, b, c].map(|id| i.heap.kind(id).unwrap());
+    let following = Element::new(
+        a,
+        Link::Following {
+            first: a,
+            previous: a,
+        },
+    );
+    let mut cyclic = Element::new(
+        b,
+        Link::Following {
+            first: a,
+            previous: b,
+        },
+    );
+    cyclic.capture(Ok(Value::Number(5.0)));
+    let mut rejected = Element::new(
+        b,
+        Link::Following {
+            first: a,
+            previous: a,
+        },
+    );
+    // The last index is already staged when materialization reaches this tag.
+    rejected.capture(Err(Value::Null));
+
+    let slots = i.heap.slot_count().unwrap();
+    let deliver = |i: &mut Instance| {
+        ready(settle(
+            &Local,
+            &mut i.budget,
+            &mut i.heap,
+            a,
+            false,
+            Value::Boolean(true),
+        ))
+    };
+    let element = |item| ObjectKind::PromiseFunction(Function::Element(item));
+    for (first, second) in [
+        (element(following), middle),
+        (head, last),
+        (head, element(cyclic)),
+        (head, element(rejected)),
+    ] {
+        i.heap.set_kind(a, first).unwrap();
+        i.heap.set_kind(b, second).unwrap();
+        assert!(matches!(deliver(&mut i), Err(Fault::InvalidState)));
+        assert_eq!(
+            [a, b, c].map(|id| i.heap.kind(id).unwrap()),
+            [first, second, last]
+        );
+        assert_eq!(i.heap.slot_count().unwrap(), slots);
+        assert_eq!(i.result(promise), None);
+    }
+    i.heap.set_kind(a, head).unwrap();
+    i.heap.set_kind(b, middle).unwrap();
+    let delivery = deliver(&mut i).unwrap().unwrap();
+    assert_eq!(delivery.callee, resolve);
+    assert!(matches!(
+        i.heap.kind(delivery.argument).unwrap(),
+        ObjectKind::Array { length: 3, .. }
+    ));
+    for (key, expected) in [
+        ("0", Value::Boolean(true)),
+        ("1", Value::Number(5.0)),
+        ("2", Value::Null),
+    ] {
+        let own = i.own(delivery.argument, key);
+        assert!(own.configurable && own.enumerable);
+        assert!(matches!(own.kind, Kind::Data { value, writable: true } if value == expected));
+    }
+    let array = Value::Object(delivery.argument);
+    undefined(i.invoke(delivery.callee, &[array]));
+    assert_eq!(i.result(promise), Some(Settlement::Fulfilled(array)));
+    assert!(deliver(&mut i).unwrap().is_none());
+}
+
 /// Catch dynamically invokes then and does not perform a promise brand
 /// check on an object supplied as the receiver.
 #[test]
@@ -705,6 +897,193 @@ fn cancel_during_publication_preserves_heap_and_queue() {
             }
         }
     }
+}
+
+/// Cancelling at any write before publication abandons the entire native
+/// result, captured executor or pair of callbacks, even without quotas.
+#[test]
+fn cancellation_during_issuance_discards_every_staged_callback() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for op in [Issuance::Construct, Issuance::Forward, Issuance::Record] {
+            let views = issue(&policy, op, usize::MAX);
+            assert_ne!(views, 0);
+            for cutoff in 0..=views {
+                assert_eq!(issue(&policy, op, cutoff), cutoff);
+            }
+        }
+    }
+}
+
+/// Cancellation at any mutable view rolls back updates to both the indexed
+/// head and the keyed tail, including paired callbacks and staged results.
+#[test]
+fn cancellation_preserves_a_partial_collection() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Stage {
+        Append,
+        Capture,
+        Close,
+        Deliver,
+    }
+
+    fn attempt(policy: &Policy, stage: Stage, view: usize) -> usize {
+        let host = CancelAt(Arc::new(AtomicUsize::new(usize::MAX)));
+        let mut budget = Budget::new(policy);
+        let mut heap = ready(initialize(&host, &mut budget)).unwrap();
+        // Keep growth separate from publication so every mutable view is
+        // part of a single edit and live storage must remain unchanged.
+        ready(heap.reserve(&host, &mut budget, 40, 80)).unwrap();
+        let pair = Callbacks {
+            resolve: heap.intrinsic(Intrinsic::Promise).unwrap(),
+            reject: heap.intrinsic(Intrinsic::Array).unwrap(),
+        };
+        let mut group = Collector::new(Collection::AllSettled);
+        let first = register_indexed(&mut group, &host, &mut budget, &mut heap, pair)
+            .unwrap()
+            .resolve;
+        let last = register_indexed(&mut group, &host, &mut budget, &mut heap, pair)
+            .unwrap()
+            .resolve;
+        if stage == Stage::Deliver {
+            assert!(
+                ready(settle(
+                    &host,
+                    &mut budget,
+                    &mut heap,
+                    first,
+                    false,
+                    Value::Null
+                ))
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                ready(group.finish(&host, &mut budget, &mut heap, pair))
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let before = [first, last].map(|id| heap.kind(id).unwrap());
+        let slots = heap.slot_count().unwrap();
+        let memory = budget.used(Resource::MemoryBytes);
+        host.0.store(view, Relaxed);
+        let result = match stage {
+            Stage::Append => {
+                register_indexed(&mut group, &host, &mut budget, &mut heap, pair).map(|_| None)
+            }
+            Stage::Close => ready(group.finish(&host, &mut budget, &mut heap, pair)),
+            Stage::Capture | Stage::Deliver => ready(settle(
+                &host,
+                &mut budget,
+                &mut heap,
+                last,
+                true,
+                Value::Null,
+            )),
+        };
+        let views = view - host.0.load(Relaxed);
+        let after = [first, last].map(|id| heap.kind(id).unwrap());
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+
+        if view == usize::MAX {
+            let delivery = result.unwrap();
+            assert_ne!(before, after);
+            if stage == Stage::Deliver {
+                let delivery = delivery.unwrap();
+                assert_eq!(delivery.callee, pair.resolve);
+                assert!(matches!(
+                    heap.kind(delivery.argument).unwrap(),
+                    ObjectKind::Array { length: 2, .. }
+                ));
+            } else {
+                assert!(delivery.is_none());
+            }
+        } else {
+            assert!(matches!(result, Err(Fault::Cancelled)));
+            assert_eq!(after, before);
+            assert_eq!(heap.slot_count().unwrap(), slots);
+            host.0.store(usize::MAX, Relaxed);
+            assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+        }
+        views
+    }
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        for stage in [Stage::Append, Stage::Capture, Stage::Close, Stage::Deliver] {
+            let views = attempt(&policy, stage, usize::MAX);
+            assert_ne!(views, 0);
+            for n in 1..=views {
+                assert_eq!(attempt(&policy, stage, n), n);
+            }
+        }
+    }
+}
+
+/// An exhausted collector cannot append or close again. Neither a non-element
+/// nor a paired rejection for an unpaired element may complete the delivery.
+#[test]
+fn closed_collection_rejects_invalid_callbacks() {
+    let mut i = Instance::new();
+    let [promise, resolve, reject] = i.deferred();
+    let pair = Callbacks { resolve, reject };
+    let mut group = Collector::new(Collection::All);
+    let id = register_indexed(&mut group, &Local, &mut i.budget, &mut i.heap, pair)
+        .unwrap()
+        .resolve;
+    assert!(
+        ready(group.finish(&Local, &mut i.budget, &mut i.heap, pair))
+            .unwrap()
+            .is_none()
+    );
+    let original = i.heap.kind(id).unwrap();
+    let slots = i.heap.slot_count().unwrap();
+    assert!(matches!(
+        register_indexed(&mut group, &Local, &mut i.budget, &mut i.heap, pair),
+        Err(Fault::InvalidState)
+    ));
+    assert!(matches!(
+        ready(group.finish(&Local, &mut i.budget, &mut i.heap, pair)),
+        Err(Fault::InvalidState)
+    ));
+    for (owner, secondary) in [(resolve, false), (id, true)] {
+        assert!(matches!(
+            ready(settle(
+                &Local,
+                &mut i.budget,
+                &mut i.heap,
+                owner,
+                secondary,
+                Value::Null
+            )),
+            Err(Fault::InvalidState)
+        ));
+    }
+    assert_eq!(i.heap.kind(id).unwrap(), original);
+    assert_eq!(i.heap.slot_count().unwrap(), slots);
+    assert_eq!(i.result(promise), None);
+    let Step::Call {
+        callee,
+        args: Arguments::One(Value::Object(array)),
+        ..
+    } = i.invoke(id, &[Value::Number(7.0)])
+    else {
+        panic!("missing aggregate delivery");
+    };
+    assert_eq!(callee, resolve);
+    assert!(matches!(
+        i.own(array, "0").kind,
+        Kind::Data {
+            value: Value::Number(7.0),
+            ..
+        }
+    ));
+    undefined(i.invoke(callee, &[Value::Object(array)]));
+    undefined(i.invoke(id, &[Value::Null]));
+    assert_eq!(
+        i.result(promise),
+        Some(Settlement::Fulfilled(Value::Object(array)))
+    );
+    assert!(i.next().is_none());
 }
 
 /// An inherited proxy's get trap receives the actual thenable. Both

@@ -3,18 +3,18 @@
 
 use std::cmp::Ordering;
 use std::convert::Infallible;
+use std::error::Error;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_stable_sort::{Step, slots, start};
+use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource, Stop};
+use jillclimb_stable_sort::{SortError, Step, slots, start};
 use jillclimb_value::{ObjectId, Value};
 
 #[derive(Default)]
 struct Local(AtomicBool);
 
-impl Host for Local {
-    type Error = Infallible;
-    fn cancelled(&self) -> bool {
+impl Cancellation for Local {
+    fn is_cancelled(&self) -> bool {
         self.0.load(Relaxed)
     }
 }
@@ -73,20 +73,20 @@ fn workspace_bounds() {
     let mut budget = Budget::new(&Policy::default());
     let mut values = [Value::Null; 4];
     assert_eq!(slots(usize::MAX), None);
-    assert!(matches!(
-        start(&host, &mut budget, &mut values, usize::MAX),
-        Err(Fault::Overflow)
-    ));
-    assert!(matches!(
-        start(&host, &mut budget, &mut values[..3], 2),
-        Err(Fault::Capacity)
-    ));
+    let overflow = start(&host, &mut budget, &mut values, usize::MAX).unwrap_err();
+    assert_eq!(overflow, SortError::Overflow);
+    assert_eq!(Fault::<Infallible>::from(overflow), Fault::Overflow);
+    let short = start(&host, &mut budget, &mut values[..3], 2).unwrap_err();
+    assert_eq!(short, SortError::Capacity);
+    assert_eq!(Fault::<Infallible>::from(short), Fault::Capacity);
+    assert!(short.source().is_none());
+    assert_ne!(short.to_string(), overflow.to_string());
     let Step::Compare { resume, .. } = start(&host, &mut budget, &mut values, 2).unwrap() else {
         panic!("missing comparison")
     };
     assert!(matches!(
         resume.accept(&host, &mut budget, &mut values[..3], Ordering::Equal),
-        Err(Fault::Capacity)
+        Err(SortError::Capacity)
     ));
 }
 
@@ -104,7 +104,7 @@ fn stop_on_resume() {
     };
     assert!(matches!(
         resume.accept(&host, &mut budget, &mut values, Ordering::Equal),
-        Err(Fault::Exhausted(Resource::Fuel))
+        Err(SortError::Stopped(Stop::Exhausted(Resource::Fuel)))
     ));
     let mut budget = Budget::new(&Policy::permissive());
     let Step::Compare { resume, .. } = start(&host, &mut budget, &mut values, 2).unwrap() else {
@@ -113,7 +113,7 @@ fn stop_on_resume() {
     host.0.store(true, Relaxed);
     assert!(matches!(
         resume.accept(&host, &mut budget, &mut values, Ordering::Equal),
-        Err(Fault::Cancelled)
+        Err(SortError::Stopped(Stop::Cancelled))
     ));
 }
 
@@ -164,5 +164,44 @@ fn inconsistent_comparison() {
         }
         assert_eq!(values[capacity], Value::Null);
         assert!(budget.used(Resource::Fuel) <= 3 * 7 * count);
+    }
+}
+
+/// Both budget presets stop at the same merge boundary. Resuming with
+/// a cancelled signal cannot replace an earlier terminal fuel error.
+#[test]
+fn exact_fuel_and_first_cause() {
+    let host = Local::default();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for fuel in [3, 4] {
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut budget = Budget::new(&policy);
+            let mut values = [Value::Null, Value::Undefined, Value::Null, Value::Null];
+            let Step::Compare { resume, .. } = start(&host, &mut budget, &mut values, 2).unwrap()
+            else {
+                panic!("missing comparison")
+            };
+            let result = resume.accept(&host, &mut budget, &mut values, Ordering::Greater);
+            assert_eq!(budget.used(Resource::Fuel), fuel);
+            if fuel == 4 {
+                assert!(matches!(result.unwrap(), Step::Done { first: 2, count: 2 }));
+                assert_eq!(values[2..], [Value::Undefined, Value::Null]);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(
+                    error.source().unwrap().downcast_ref::<Stop>(),
+                    Some(&Stop::Exhausted(Resource::Fuel))
+                );
+                assert_eq!(
+                    Fault::<Infallible>::from(error),
+                    Fault::Exhausted(Resource::Fuel)
+                );
+                let cancelled = Local(AtomicBool::new(true));
+                assert!(matches!(
+                    resume.accept(&cancelled, &mut budget, &mut [], Ordering::Less),
+                    Err(SortError::Stopped(Stop::Exhausted(Resource::Fuel)))
+                ));
+            }
+        }
     }
 }

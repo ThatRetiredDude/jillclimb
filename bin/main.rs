@@ -323,13 +323,23 @@ impl Host for Shell {
         self.exhausted.get_or_init(|| request.resource);
         std::future::pending()
     }
+}
 
-    fn allow_string_compilation(&self) -> bool {
+impl jillclimb_interpreter::StringCompilationHost for Shell {
+    type Compilation = Self;
+
+    fn string_compilation(&self) -> &Self {
+        self
+    }
+}
+
+impl jillclimb_interpreter::StringCompilationPermission for Shell {
+    fn granted(&self) -> bool {
         self.allow_eval
     }
 }
 
-implement_storage!(Shell => shell_storage, jillclimb_local_storage::ADDRESSABLE_BYTES);
+implement_storage!(Shell => shell_storage, jillclimb_local_storage::ADDRESSABLE_BYTES; scripts);
 
 impl ExtensionHost for Shell {
     async fn extension(

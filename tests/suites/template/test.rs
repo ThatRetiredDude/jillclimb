@@ -2,10 +2,14 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::error::Error as _;
+
 use jillclimb_bytecode::{Instruction, Program, Target};
 use jillclimb_heap::{Heap, Integrity, ObjectKind, TemplateSite};
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, compile};
+use jillclimb_interpreter::{
+    CompileError, CompileOptions, Goal, LiteralSyntax, Policy, Realm, SyntaxCause, compile, parse,
+};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Limit, Resource};
 use jillclimb_programs::CodeId;
@@ -272,4 +276,84 @@ fn retained_site() {
     assert!(matches!(first, Value::Object(_)));
     assert_ne!(first, call(functions[1]));
     assert_eq!(first, call(functions[0]));
+}
+
+/// Only a rejected token carries a scanner cause. Both entry points retain
+/// the original error and UTF-8 offset after the source has been discarded.
+#[test]
+fn literal_causes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for goal in [Goal::Script, Goal::Module] {
+            let options = CompileOptions {
+                goal,
+                strict: false,
+            };
+            for (prefix, token, expected) in [
+                (
+                    "/*🪐*/ ",
+                    r"'private\u{110000}",
+                    Some(LiteralSyntax::Escape),
+                ),
+                (
+                    "/*🪐*/ ",
+                    r"`private\u{110000}",
+                    Some(LiteralSyntax::Unterminated),
+                ),
+                ("`🪐${1", "}private", Some(LiteralSyntax::Unterminated)),
+                ("/*🪐*/ ", r"`private\u{110000}`", None),
+                ("/*🪐*/ ", "#", None),
+                ("/*🪐*/ ", "0x", None),
+            ] {
+                let source = format!("{prefix}{token}");
+                let parsed = run(parse(&Local, &source, options, &policy)).err().unwrap();
+                let compiled = run(compile(&Local, &source, options, &policy))
+                    .err()
+                    .unwrap();
+                drop(source);
+                for err in [parsed, compiled] {
+                    let CompileError::Syntax { offset, cause } = err else {
+                        panic!("{err}")
+                    };
+                    assert_eq!(offset, prefix.len());
+                    assert_eq!(cause, expected.map(SyntaxCause::Literal));
+                    assert_eq!(
+                        err.to_string(),
+                        format!("JavaScript syntax error at byte {offset}")
+                    );
+                    assert!(!format!("{err:?}").contains("private"));
+                    if let Some(cause) = cause {
+                        let leaf = err.source().unwrap();
+                        assert_eq!(leaf.downcast_ref::<LiteralSyntax>(), expected.as_ref());
+                        assert_eq!(
+                            cause.source().unwrap().downcast_ref::<LiteralSyntax>(),
+                            expected.as_ref()
+                        );
+                        assert_eq!(cause.to_string(), leaf.to_string());
+                        assert!(leaf.source().is_none());
+                    } else {
+                        assert!(err.source().is_none());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Eval raises an ordinary guest `SyntaxError` for a failed scan.
+/// A complete tagged template with the same escape delivers its raw units.
+#[test]
+fn guest_literal_errors() {
+    let source = r#"
+        let caught = false;
+        try { eval("'\\u{110000}'"); }
+        catch (e) { caught = e instanceof SyntaxError; }
+        const parts = (s => s)`\u{110000}`;
+        caught && parts[0] === undefined && parts.raw[0] === '\\u{110000}'
+    "#;
+    let policy = Policy::default();
+    let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(
+        run(Realm::new(&Local, &policy).execute(&code)).unwrap(),
+        Value::Boolean(true)
+    );
 }

@@ -6,7 +6,7 @@ use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, WellKnownSymbol};
-use jillclimb_iterator_record::{Await, Closing, Progress, Record, Resume, Strings};
+use jillclimb_iterator_record::{Await, Closing, Progress, Protocol, Record, Resume, Strings};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -19,8 +19,12 @@ struct Test {
 
 impl Test {
     fn new() -> Self {
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
         let mut heap = Heap::new();
-        let mut budget = Budget::new(&Policy::default());
+        let mut budget = Budget::new(policy);
         ready(heap.reserve(
             &Local,
             &mut budget,
@@ -497,4 +501,58 @@ fn skip_value() {
         Progress::Done
     ));
     complete(t.resume(g, Err(result)), BuiltinStep::Throw(result));
+}
+
+/// Exhaustion at any point in preparing a diagnostic leaves the
+/// intrinsic and live slots untouched, without refunding spent fuel.
+#[test]
+fn diagnostic_publication_is_atomic() {
+    let report = |policy: &Policy| {
+        let mut t = Test::with_policy(policy);
+        let proto = t.object();
+        t.heap
+            .install_intrinsic(Intrinsic::TypeErrorPrototype, proto)
+            .unwrap();
+        let checked = Protocol::Flattenable
+            .check(&Local, &mut t.budget, &t.heap, Value::Number(-12.5))
+            .unwrap();
+        let slots = t.heap.slot_count().unwrap();
+        let start = t.budget.used(Resource::Fuel);
+        let step = ready(checked.report(&Local, &mut t.budget, &mut t.heap));
+        let end = t.budget.used(Resource::Fuel);
+        assert_eq!(
+            t.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap(),
+            proto
+        );
+        match step {
+            Ok(Progress::Step(CallStep::Complete(BuiltinStep::Throw(Value::Object(error))))) => {
+                assert_eq!(t.heap.prototype(error).unwrap(), Some(proto));
+                assert!(t.heap.slot_count().unwrap() > slots);
+                (true, start, end)
+            }
+            Err(Fault::Exhausted(Resource::Fuel)) => {
+                assert_eq!(t.heap.slot_count().unwrap(), slots);
+                assert_eq!(
+                    t.budget.check(&Local),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                );
+                (false, start, end)
+            }
+            other => panic!("unexpected diagnostic status {other:?}"),
+        }
+    };
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let (published, start, end) = report(&policy);
+        assert!(published && end > start);
+        let mut previous = start;
+        for fuel in start..=end {
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let (published, before, used) = report(&policy);
+            assert_eq!((published, before), (fuel == end, start));
+            // A multi-unit charge fails without spending a partial unit.
+            assert!((previous..=fuel).contains(&used));
+            previous = used;
+        }
+        assert_eq!(previous, end);
+    }
 }

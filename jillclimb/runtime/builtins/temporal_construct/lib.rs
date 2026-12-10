@@ -287,7 +287,7 @@ where
     H: HeapHost + BigIntHost,
 {
     Ok(CallStep::Complete(BuiltinStep::Return(
-        cx.create(instance, prototype).await?,
+        pin!(cx.create(instance, prototype)).await?,
     )))
 }
 

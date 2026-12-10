@@ -48,7 +48,14 @@ impl<'a> Field<'a> {
             let forms = jillclimb_locale_source::forms(
                 fallback,
                 |count| self.patterns.get(&(tense, count)),
-                jillclimb_locale_source::label,
+                |text| {
+                    if text.contains("{0}") {
+                        format!("Pattern::Number({})", jillclimb_locale_source::label(text))
+                    } else {
+                        assert!(!text.is_empty() && !text.contains(['{', '}']));
+                        format!("Pattern::Literal({text:?})")
+                    }
+                },
             );
             println!("{tense}: {forms},");
         }

@@ -7,6 +7,20 @@ host_test(
     deps = [
         "//jillclimb/runtime/frames",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/registers",
         "//jillclimb/runtime/value",
+    ],
+)
+
+host_test(
+    name = "providers",
+    src = "providers.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/suspension",
+        "//tests/conformance/host",
+        "//tests/suites/frames/register_provider",
+        "//tests/suites/snapshot_examples",
     ],
 )

@@ -5,12 +5,12 @@
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_collection::{CollectionHost, Collections, Kind};
+use jillclimb_collection::{CollectionAccess, Collections, Kind};
 use jillclimb_constructor_prototype::Step;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_iterable_entries::{Cursor, Entry, Mode, Progress};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -29,7 +29,7 @@ impl Resume {
         result: Result<Value, Value>,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
-        H: HeapHost + CollectionHost,
+        H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
         budget.charge_fuel(host, 1).await?;
         match self.0 {
@@ -161,7 +161,7 @@ pub async fn create<H>(
     proto: ObjectId,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
-    H: HeapHost + CollectionHost,
+    H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
     heap.check_value(Value::Object(proto))?;
     pin!(tables.reserve_with_object(host, budget, 1, async |meter| {
@@ -186,7 +186,7 @@ pub async fn begin<H>(
     items: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + CollectionHost,
+    H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
     let step = pin!(jillclimb_constructor_prototype::begin(
         host,
@@ -214,7 +214,7 @@ async fn initialize<H>(
     items: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + CollectionHost,
+    H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
     let target = pin!(create(host, budget, heap, tables, kind, proto)).await?;
     if matches!(items, Value::Null | Value::Undefined) {

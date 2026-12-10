@@ -101,7 +101,7 @@ impl Configure {
                     };
                     let kind =
                         ObjectKind::ListFormat(Format::new(kind, style).with_locale(self.locale));
-                    heap.reserve(host, budget, 1, 0).await?;
+                    pin!(heap.reserve(host, budget, 1, 0)).await?;
                     let id = heap.create_object(host, budget, kind, Some(self.prototype))?;
                     return Ok(returned(Value::Object(id)));
                 }

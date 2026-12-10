@@ -9,7 +9,17 @@ use std::str::ParseBoolError;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource, Stop};
+use jillclimb_clock::{Clock, NoClock};
+use jillclimb_entropy::{Entropy, NoEntropy};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resource, Stop};
+
+struct Signal(AtomicBool);
+
+impl Cancellation for Signal {
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Relaxed)
+    }
+}
 
 struct TestHost(bool);
 
@@ -239,19 +249,23 @@ fn refused_or_invalid_storage() {
         assert!(error.source().unwrap().is::<ParseBoolError>());
         for slots in [0, 2] {
             assert_eq!(
-                finish(budget.storage(&host, slots, || ready(Ok([42_u32])))).unwrap_err(),
+                finish(budget.storage(&host, slots, || ready(Ok::<_, ParseBoolError>([42_u32]))))
+                    .unwrap_err(),
                 Fault::Capacity
             );
         }
         assert_eq!(
-            finish(budget.storage(&host, 1, || ready(Ok(Disjoint {
-                read: [1],
-                write: [2]
-            }))))
+            finish(
+                budget.storage(&host, 1, || ready(Ok::<_, ParseBoolError>(Disjoint {
+                    read: [1],
+                    write: [2]
+                })))
+            )
             .unwrap_err(),
             Fault::Capacity
         );
-        let (buffer, guard) = finish(budget.storage(&host, 1, || ready(Ok([42_u32])))).unwrap();
+        let (buffer, guard) =
+            finish(budget.storage(&host, 1, || ready(Ok::<_, ParseBoolError>([42_u32])))).unwrap();
         assert_eq!(buffer, [42]);
         assert_eq!(guard.used(Resource::MemoryBytes), 4);
         drop(guard);
@@ -266,7 +280,7 @@ fn denial_precedes_host_effects() {
     let calls = AtomicUsize::new(0);
     let start = || {
         calls.fetch_add(1, Relaxed);
-        ready(Ok([0_u32]))
+        ready(Ok::<_, Infallible>([0_u32]))
     };
     let mut policy = Policy::permissive();
     policy.set(Resource::MemoryBytes, Limit::Finite(0));
@@ -318,7 +332,7 @@ fn cancel_during_storage() {
                         Poll::Pending
                     } else {
                         host.0.store(true, Relaxed);
-                        Poll::Ready(Ok([1_u8]))
+                        Poll::Ready(Ok::<_, ParseBoolError>([1_u8]))
                     }
                 })));
                 let mut cx = Context::from_waker(Waker::noop());
@@ -386,7 +400,7 @@ fn staged_storage() {
         {
             let mut parent = budget.reserve(&host, bytes, 1).unwrap();
             let (first, mut stage) =
-                finish(parent.storage(&host, 1, || ready(Ok([3_u32])))).unwrap();
+                finish(parent.storage(&host, 1, || ready(Ok::<_, Infallible>([3_u32])))).unwrap();
             assert_eq!(stage.used(bytes), 5);
             {
                 let request =
@@ -398,11 +412,14 @@ fn staged_storage() {
                 );
             }
             assert_eq!(
-                finish(stage.extend_storage(&host, 2, || ready(Ok([0_u16])))),
+                finish(stage.extend_storage(&host, 2, || ready(Ok::<_, Infallible>([0_u16])))),
                 Err(Fault::Capacity)
             );
             assert_eq!(stage.used(bytes), 5);
-            let second = finish(stage.extend_storage(&host, 3, || ready(Ok([7_u16; 3])))).unwrap();
+
+            let second =
+                finish(stage.extend_storage(&host, 3, || ready(Ok::<_, Infallible>([7_u16; 3]))))
+                    .unwrap();
             assert_eq!(first, [3]);
             assert_eq!(second, [7; 3]);
             assert_eq!(stage.used(bytes), 11);
@@ -555,11 +572,11 @@ fn no_ambient_services() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         assert_eq!(
-            finish(budget.host_call(&host, || host.utc_millis())),
+            finish(budget.host_call(&host, || NoClock::<Infallible>::DENIED.utc_millis())),
             Ok(None)
         );
         assert_eq!(
-            finish(budget.host_call(&host, || host.random_bits())),
+            finish(budget.host_call(&host, || NoEntropy::<Infallible>::DENIED.random_bits())),
             Ok(None)
         );
     }
@@ -574,7 +591,7 @@ fn cancellation_in_storage_views() {
             let host = Cancellable(AtomicBool::new(false));
             let mut budget = Budget::new(&policy);
             let error = finish(budget.storage(&host, 1, || {
-                ready(Ok(CancelView {
+                ready(Ok::<_, ParseBoolError>(CancelView {
                     cancel: &host.0,
                     on_read,
                     slot: [0],
@@ -599,11 +616,45 @@ fn cancellation_on_completion() {
         poll_fn(move |_| {
             polled.store(true, Relaxed);
             assert!(!marker.cancelled());
-            Poll::Ready(Ok(()))
+            Poll::Ready(Ok::<_, ParseBoolError>(()))
         })
     }));
     assert!(polled.load(Relaxed));
     assert_eq!(result, Err(Fault::Cancelled));
+}
+
+/// Cancellation inside a provider poll outranks its result. Cancellation
+/// during later cleanup must latch without hiding an admitted refusal.
+#[test]
+fn cancellation_after_refusal() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for during_poll in [false, true] {
+            let signal = Signal(AtomicBool::new(false));
+            let mut budget = Budget::new(&policy);
+            budget.spend(&signal, Resource::Fuel, 7).unwrap();
+            let error = finish(budget.storage(&signal, 1, || {
+                let marker = CancelOnDrop(&signal.0);
+                poll_fn(move |_| {
+                    assert!(!marker.cancelled());
+                    if during_poll {
+                        marker.0.store(true, Relaxed);
+                    }
+                    Poll::Ready(Err::<[u64; 1], _>("".parse::<bool>().unwrap_err()))
+                })
+            }))
+            .unwrap_err();
+            if during_poll {
+                assert_eq!(error, Fault::Cancelled);
+            } else {
+                assert_eq!(error, Fault::Host("".parse::<bool>().unwrap_err()));
+            }
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+
+            assert_eq!(budget.used(Resource::Fuel), 7);
+            assert!(signal.0.swap(false, Relaxed));
+            assert_eq!(budget.poll(&signal), Err(Stop::Cancelled));
+        }
+    }
 }
 
 // One page of host-owned scratch lives across the suspension.
@@ -697,5 +748,42 @@ fn synchronous_failures_are_small_and_lossless() {
         assert_eq!(stop.fault(), fault);
         assert_eq!(stop.to_string(), fault.to_string());
         assert!(stop.source().is_none());
+    }
+}
+
+/// A cancellation provider needs no service grants or common host error.
+/// Refusal and cancellation unwind nested charges while preserving spent fuel.
+#[test]
+fn independent_request_errors() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let signal = Signal(AtomicBool::new(false));
+        let mut budget = Budget::new(&policy);
+        budget.spend(&signal, Resource::Fuel, 3).unwrap();
+        {
+            let mut frame = budget.reserve_live(&signal, Resource::Frames, 1).unwrap();
+            let (_, mut memory) =
+                finish(frame.storage(&signal, 1, || ready(Ok::<_, Infallible>([41_u16])))).unwrap();
+            let refusal = "".parse::<bool>().unwrap_err();
+            assert!(matches!(
+                finish(memory.extend_storage(&signal, 2, || ready(Err::<[u8; 2], _>(refusal)))),
+                Err(Fault::Host(_))
+            ));
+            assert_eq!(memory.used(Resource::MemoryBytes), 2);
+            let mut pending =
+                pin!(memory.extend_storage(&signal, 1, pending::<Result<[u32; 1], Infallible>>));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(pending.as_mut().poll(&mut cx).is_pending());
+            signal.0.store(true, Relaxed);
+            assert_eq!(
+                pending.as_mut().poll(&mut cx),
+                Poll::Ready(Err(Fault::Cancelled))
+            );
+        }
+        assert_eq!(budget.used(Resource::Fuel), 3);
+        for resource in [Resource::Frames, Resource::MemoryBytes] {
+            assert_eq!(budget.used(resource), 0);
+        }
+        signal.0.store(false, Relaxed);
+        assert_eq!(budget.poll(&signal), Err(Stop::Cancelled));
     }
 }

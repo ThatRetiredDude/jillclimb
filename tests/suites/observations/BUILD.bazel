@@ -6,6 +6,7 @@ host_binary(
     src = "peer.rs",
     deps = [
         "//tests/conformance/additional/observations",
+        "//tests/conformance/additional/profile_worker",
         "//tests/conformance/additional/subject",
     ],
 )

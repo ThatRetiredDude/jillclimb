@@ -7,10 +7,12 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/builtins/array_like",
         "//jillclimb/runtime/builtins/collator_style",
+        "//jillclimb/runtime/builtins/intl_available",
         "//jillclimb/runtime/builtins/intl_record",
         "//jillclimb/runtime/builtins/language_tag",
         "//jillclimb/runtime/builtins/locale_data",
         "//jillclimb/runtime/builtins/locale_options",
+        "//jillclimb/runtime/builtins/number_locale",
         "//jillclimb/runtime/builtins/time_zone",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",

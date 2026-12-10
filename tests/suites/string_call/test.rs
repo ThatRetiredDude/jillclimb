@@ -864,3 +864,68 @@ fn integer_coercion_respects_operand_type() {
         TYPE
     );
 }
+
+/// Unchanged case conversions need no spare storage. The full input must
+/// still be traversed and a change in just the last unit needs capacity.
+#[test]
+fn full_heap_case_conversion() {
+    let input = [0xd83c, 0xdf31, 0xd800, 0, u16::from(b'Z')];
+    let bytes = size_of::<jillclimb_heap::HeapSlot>() + size_of_val(&input);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::MemoryBytes, Limit::Finite(bytes));
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&Local, &mut budget, 1, input.len())).unwrap();
+        let id = heap.intern(&Local, &mut budget, &input).unwrap();
+        let value = Value::String(id);
+        let call = invoke(value, &[]);
+        let result = ready(jillclimb_string_call::begin(
+            &Local,
+            &mut budget,
+            &mut heap,
+            StringMethod::ToUpperCase,
+            call,
+        ))
+        .unwrap();
+        assert_eq!(done(result), BuiltinStep::Return(value));
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        let exact = budget.used(Resource::Fuel);
+
+        assert!(matches!(
+            ready(jillclimb_string_call::begin(
+                &Local,
+                &mut budget,
+                &mut heap,
+                StringMethod::ToLowerCase,
+                call,
+            )),
+            Err(Fault::Exhausted(Resource::MemoryBytes))
+        ));
+        assert_eq!(heap.string(id).unwrap(), input);
+        assert_eq!(heap.slot_count().unwrap(), 1);
+
+        for fuel in [exact - 1, exact] {
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            ready(heap.reserve(&Local, &mut budget, 1, input.len())).unwrap();
+            let id = heap.intern(&Local, &mut budget, &input).unwrap();
+            let value = Value::String(id);
+            let result = ready(jillclimb_string_call::begin(
+                &Local,
+                &mut budget,
+                &mut heap,
+                StringMethod::ToUpperCase,
+                invoke(value, &[]),
+            ));
+            if fuel == exact {
+                assert_eq!(done(result.unwrap()), BuiltinStep::Return(value));
+            } else {
+                assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+            }
+            assert_eq!(heap.string(id).unwrap(), input);
+            assert_eq!(heap.slot_count().unwrap(), 1);
+            assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        }
+    }
+}

@@ -1,30 +1,39 @@
 //! Guest-initiated compilation under the running realm's limits.
 #![no_std]
 
+use core::convert::Infallible;
+use core::fmt;
 use core::future::Future;
 use core::pin::pin;
 
-use jillclimb_bytecode::{CompileOptions, FunctionId, FunctionKind, Goal, Program};
-use jillclimb_call::ErrorKind;
+use jillclimb_bytecode::{CompileOptions, FunctionId, FunctionKind, Goal, ImageAccess, Program};
 use jillclimb_coerce::Text;
+use jillclimb_compile_permission::{StringCompilationHost, authorize};
 use jillclimb_heap::Strings;
-use jillclimb_lower::LowerHost;
-use jillclimb_parser::{Kind, Node, ParseError, ParseHost};
-use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource};
+use jillclimb_lower::LowerAccess;
+use jillclimb_parser::{GrammarSyntax, Kind, Node, ParseError, ParseHost, Tree};
+use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop};
 use jillclimb_value::Value;
 
+pub use jillclimb_guest_source::{DynamicHost, SourceAccess};
 pub use jillclimb_parser::EvalScope;
 
-/// Temporary source storage for eval and the function constructors.
-/// `Host::allow_string_compilation` controls access to this operation.
-pub trait DynamicHost: ParseHost + LowerHost {
-    type SourceBuffer: AsRef<[u8]> + AsMut<[u8]> + Send;
+/// Guest compilation combines an explicit permission with source,
+/// grammar and bytecode services. It needs no execution host.
+pub trait DynamicCompiler:
+    LowerAccess
+    + ParseHost<GrammarError = Self::CodeError>
+    + SourceAccess<SourceError = Self::CodeError>
+    + StringCompilationHost
+{
+}
 
-    /// Decide whether to admit this generated UTF-8 source before allocating it.
-    fn source_buffer(
-        &self,
-        bytes: usize,
-    ) -> impl Future<Output = Result<Self::SourceBuffer, Self::Error>> + Send;
+impl<H> DynamicCompiler for H where
+    H: LowerAccess
+        + ParseHost<GrammarError = <H as ImageAccess>::CodeError>
+        + SourceAccess<SourceError = <H as ImageAccess>::CodeError>
+        + StringCompilationHost
+{
 }
 
 /// A host-requested Script, eval or `CreateDynamicFunction`. The last
@@ -51,9 +60,9 @@ impl Source<'_> {
         self,
         host: &H,
         budget: &'b mut Budget,
-    ) -> impl Future<Output = Compilation<'b, H::BytecodeBuffer, H::Error>>
+    ) -> impl Future<Output = Compilation<'b, H::BytecodeBuffer, H::CodeError>> + Send
     where
-        H: DynamicHost,
+        H: DynamicCompiler,
     {
         self.compile_in(host, budget, |_, _| Ok(false))
     }
@@ -64,48 +73,135 @@ impl Source<'_> {
         self,
         host: &H,
         budget: &'b mut Budget,
-        private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::Error>>,
-    ) -> Compilation<'b, H::BytecodeBuffer, H::Error>
+        mut private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::CodeError>> + Send,
+    ) -> Compilation<'b, H::BytecodeBuffer, H::CodeError>
     where
-        H: DynamicHost,
+        H: DynamicCompiler,
     {
-        check(host, budget)?;
-        let Some(size) = self.encode(host, budget, None)? else {
-            check(host, budget)?;
-            return Ok(Err(ErrorKind::Type));
+        // Widen synchronous faults only on return. Otherwise each fallible
+        // check can reserve space for the host's error in the poll frame.
+        let size = match self.measure(host, budget) {
+            Ok(Some(size)) => size,
+            Ok(None) => return Ok(Err(Rejection::ArgumentType)),
+            Err(fault) => return Err(fault.widen()),
         };
-        budget.check_charge(host, Resource::ParseWork, size.len)?;
-        u32::try_from(size.len).map_err(|_| Fault::Overflow)?;
         let (mut buffer, mut memory) =
-            pin!(budget.storage(host, size.len, || host.source_buffer(size.len))).await?;
-        let bytes = buffer.as_mut();
-        if bytes.len() != size.len || self.encode(host, &mut memory, Some(bytes))? != Some(size) {
-            return Err(Fault::Capacity);
-        }
-        let source = core::str::from_utf8(bytes).map_err(|_| Fault::InvalidState)?;
+            pin!(jillclimb_guest_source::reserve(host, budget, size.len)).await?;
+        let source = match self.write(host, &mut memory, size, buffer.as_mut()) {
+            Ok(text) => text,
+            Err(fault) => return Err(fault.widen()),
+        };
         let (strict, scope) = match self {
             Self::Eval { strict, scope, .. } => (strict, scope),
             Self::Script(_) | Self::Function { .. } => (false, EvalScope::Global),
         };
         let before = memory.used(Resource::MemoryBytes);
         let eval = matches!(self, Self::Eval { .. });
+        // Borrow the resolver exclusively across suspension. It only needs
+        // Send, and stays alive until compilation and its cleanup complete.
+        let private = &mut private;
         let parsed = pin!(jillclimb_parser::parse_eval(
             host,
             &mut memory,
             source,
             strict,
             scope,
-            |budget, name| Ok(eval && private(budget, name)?)
+            move |budget, name| Ok(eval && private(budget, name)?)
         ))
         .await;
+        let mut cause = None;
         let tree = match parsed {
-            Ok(tree) => tree,
-            Err(ParseError::Syntax(_) | ParseError::RegExp { .. }) => {
-                drop(buffer);
-                check(host, &mut memory)?;
-                return Ok(Err(ErrorKind::Syntax));
+            Ok(tree) => Some(tree),
+            Err(ParseError::Grammar { cause: reason, .. }) => {
+                cause = Some(reason);
+                None
+            }
+            Err(ParseError::Syntax(_) | ParseError::Literal { .. } | ParseError::RegExp { .. }) => {
+                None
             }
             Err(ParseError::Fault(error)) => return Err(error),
+        };
+        let syntax = match self.syntax(size, &mut memory, before, tree.as_ref()) {
+            Ok(Some(syntax)) => syntax,
+            Ok(None) => {
+                drop(tree);
+                drop(buffer);
+                if let Err(fault) = authorize(host, &mut memory) {
+                    return Err(fault.widen());
+                }
+                return Ok(Err(Rejection::Syntax(cause)));
+            }
+            Err(fault) => return Err(fault.widen()),
+        };
+        let code = pin!(jillclimb_lower::lower(
+            host,
+            &mut memory,
+            source,
+            syntax.options,
+            syntax.nodes
+        ))
+        .await?;
+        if let Err(fault) = memory.reclaim_storage(code.byte_len()) {
+            return Err(fault.widen());
+        }
+        let tree_bytes = syntax.tree_bytes;
+        drop(tree);
+        if let Err(fault) = memory.shrink(tree_bytes) {
+            return Err(fault.widen());
+        }
+        drop(buffer);
+        let entry = match self.finish(host, &mut memory, size, &code) {
+            Ok(entry) => entry,
+            Err(fault) => return Err(fault.widen()),
+        };
+        Ok(Ok(Compiled {
+            code,
+            memory,
+            entry,
+        }))
+    }
+
+    fn measure(
+        self,
+        host: &(impl Cancellation + StringCompilationHost),
+        budget: &mut Budget,
+    ) -> Result<Option<Size>, Fault<Infallible>> {
+        authorize(host, budget)?;
+        let Some(size) = self.encode(host, budget, None)? else {
+            authorize(host, budget)?;
+            return Ok(None);
+        };
+        budget
+            .projected(host, Resource::ParseWork, size.len)
+            .map_err(Stop::fault)?;
+        u32::try_from(size.len).map_err(|_| Fault::Overflow)?;
+        Ok(Some(size))
+    }
+
+    fn write<'s>(
+        self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        size: Size,
+        bytes: &'s mut [u8],
+    ) -> Result<&'s str, Fault<Infallible>> {
+        if bytes.len() != size.len || self.encode(host, budget, Some(bytes))? != Some(size) {
+            return Err(Fault::Capacity);
+        }
+        core::str::from_utf8(bytes).map_err(|_| Fault::InvalidState)
+    }
+
+    // Reclaim the parser's transferred charge before taking a fresh view.
+    // Lower only the checked borrow, with the goal of the generated source.
+    fn syntax<'n>(
+        self,
+        size: Size,
+        memory: &mut Reservation<'_>,
+        before: usize,
+        tree: Option<&'n Tree<impl AsRef<[Node]>>>,
+    ) -> Result<Option<Syntax<'n>>, Fault<Infallible>> {
+        let Some(tree) = tree else {
+            return Ok(None);
         };
         let tree_bytes = memory
             .used(Resource::MemoryBytes)
@@ -120,10 +216,7 @@ impl Source<'_> {
         if let Self::Function { kind, .. } = self
             && !size.framed(nodes, root, kind)
         {
-            drop(tree);
-            drop(buffer);
-            check(host, &mut memory)?;
-            return Ok(Err(ErrorKind::Syntax));
+            return Ok(None);
         }
         let options = if matches!(self, Self::Script(_)) {
             CompileOptions::default()
@@ -133,18 +226,22 @@ impl Source<'_> {
                 strict: root.strict,
             }
         };
-        let code = pin!(jillclimb_lower::lower(
-            host,
-            &mut memory,
-            source,
+        Ok(Some(Syntax {
+            tree_bytes,
+            nodes,
             options,
-            nodes
-        ))
-        .await?;
-        memory.reclaim_storage(code.byte_len())?;
-        drop(tree);
-        memory.shrink(tree_bytes)?;
-        drop(buffer);
+        }))
+    }
+
+    // Release the dropped source's charge. Validate a constructor's entry
+    // before the final permission and cancellation checks.
+    fn finish(
+        self,
+        host: &(impl Cancellation + StringCompilationHost),
+        memory: &mut Reservation<'_>,
+        size: Size,
+        code: &Program<impl AsRef<[u8]>>,
+    ) -> Result<Entry, Fault<Infallible>> {
         memory.shrink(size.len)?;
         let entry = match self {
             Self::Script(_) => Entry::Script,
@@ -163,12 +260,8 @@ impl Source<'_> {
                 Entry::Function(id)
             }
         };
-        check(host, &mut memory)?;
-        Ok(Ok(Compiled {
-            code,
-            memory,
-            entry,
-        }))
+        authorize(host, memory)?;
+        Ok(entry)
     }
 
     // Measure and write using the same primitive spellings and separators.
@@ -178,9 +271,9 @@ impl Source<'_> {
         host: &H,
         budget: &mut Budget,
         output: Option<&mut [u8]>,
-    ) -> Result<Option<Size>, Fault<H::Error>>
+    ) -> Result<Option<Size>, Fault<Infallible>>
     where
-        H: Host,
+        H: Cancellation,
     {
         let mut writer = Writer { output, len: 0 };
         let mut parameters_end = 0;
@@ -199,7 +292,7 @@ impl Source<'_> {
                     (None, &[][..])
                 };
                 for (index, &value) in params.iter().enumerate() {
-                    budget.charge(host, Resource::Fuel, 1)?;
+                    budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
                     let Some(text) = Text::new(value)? else {
                         return Ok(None);
                     };
@@ -212,7 +305,7 @@ impl Source<'_> {
                 parameters_end = writer.len;
                 writer.append(b" {\n")?;
                 if let Some(body) = body {
-                    budget.charge(host, Resource::Fuel, 1)?;
+                    budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
                     let Some(text) = Text::new(body)? else {
                         return Ok(None);
                     };
@@ -234,7 +327,34 @@ pub struct Compiled<'b, B> {
     pub entry: Entry,
 }
 
-type Compilation<'b, B, E> = Result<Result<Compiled<'b, B>, ErrorKind>, Fault<E>>;
+type Compilation<'b, B, E> = Result<Result<Compiled<'b, B>, Rejection>, Fault<E>>;
+
+/// A catchable rejection of guest source. Host, policy and cancellation
+/// failures leave compilation through the separate fault channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Rejection {
+    ArgumentType,
+    Syntax(Option<GrammarSyntax>),
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ArgumentType => f.write_str("invalid function argument"),
+            Self::Syntax(None) => f.write_str("invalid dynamic source"),
+            Self::Syntax(Some(cause)) => cause.fmt(f),
+        }
+    }
+}
+
+impl core::error::Error for Rejection {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::ArgumentType | Self::Syntax(None) => None,
+            Self::Syntax(Some(cause)) => Some(cause),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Entry {
@@ -272,6 +392,12 @@ impl Constructor {
             ),
         }
     }
+}
+
+struct Syntax<'a> {
+    tree_bytes: usize,
+    nodes: &'a [Node],
+    options: CompileOptions,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -319,14 +445,16 @@ impl Writer<'_> {
         host: &H,
         budget: &mut Budget,
         units: &[u16],
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<Infallible>>
     where
-        H: Host,
+        H: Cancellation,
     {
         let minimum = self.len.checked_add(units.len()).ok_or(Fault::Overflow)?;
-        budget.check_charge(host, Resource::ParseWork, minimum)?;
+        budget
+            .projected(host, Resource::ParseWork, minimum)
+            .map_err(Stop::fault)?;
         for ch in char::decode_utf16(units.iter().copied()) {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
             // TODO(anp) Preserve raw lone surrogates when the source format
             // can represent them. Replacement would change literals and eval.
             let ch = ch.map_err(|_| Fault::Unsupported)?;
@@ -336,7 +464,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn append<E>(&mut self, bytes: &[u8]) -> Result<(), Fault<E>> {
+    fn append(&mut self, bytes: &[u8]) -> Result<(), Fault<Infallible>> {
         let end = self.len.checked_add(bytes.len()).ok_or(Fault::Overflow)?;
         if let Some(output) = &mut self.output {
             let part = output.get_mut(self.len..end).ok_or(Fault::Capacity)?;
@@ -345,16 +473,4 @@ impl Writer<'_> {
         self.len = end;
         Ok(())
     }
-}
-
-/// Recheck both cancellation and the executing host's grant after suspension.
-pub fn check<H>(host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>>
-where
-    H: DynamicHost,
-{
-    budget.check(host)?;
-    if !host.allow_string_compilation() {
-        return Err(Fault::MissingCapability(Capability::StringCompilation));
-    }
-    budget.check(host)
 }

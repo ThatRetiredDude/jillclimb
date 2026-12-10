@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "disputed_matches",
+    testonly = True,
+    src = "lib.rs",
+    visibility = [
+        "//tests/conformance/additional/observations:__pkg__",
+        "//tests/conformance/harness:__pkg__",
+    ],
+)

@@ -228,8 +228,14 @@ still save their bytes.
 
 ## Embedder responsibilities
 
-- **Storage and isolation.** Implement `ParseHost` and `LowerHost` for
-  compilation and [`Runtime`](jillclimb/runtime/vm/lib.rs) for execution. Provide
+- **Storage and isolation.** [Compilation](jillclimb/lib.rs) needs `ParseHost`
+  and `LowerAccess` with a common error type. A [compiler-only client](tests/suites/lower/publication_test.rs)
+  provides storage and cancellation without any execution services. This
+  [tested runtime](tests/suites/regexp_builtin/provider.rs) selects separate
+  `NodeHost`, `ParseFrameHost`, `PatternHost`, `LowerHost`, `ImageHost` and
+  `VerificationHost` providers. A separate [`MatchHost`](tests/suites/regexp/regexp_stack/test.rs)
+  supplies scratch when a regular expression runs. Cache import needs only [`CodeHost`](jillclimb/runtime/bytecode/lib.rs).
+  Implement [`Runtime`](jillclimb/runtime/vm/lib.rs) for execution. Provide
   fallible, purpose-specific buffers with stable, exclusive views of exactly
   the requested length. Keep program storage immutable. Interpreter and host
   futures are `Send`. An executor can [poll a suspended operation on another
@@ -243,8 +249,21 @@ still save their bytes.
   owner. Keep raw `Value`s, including arguments, receivers, exceptions and
   promise results, in their originating instance. Slot numbers alone
   cannot distinguish two instances.
+- **Additional globals.** [Secondary realms](tests/suites/guest_realm/test.rs)
+  share the instance's services, budget, heap and jobs. Select
+  [`NoSecondaryRealms`](jillclimb/runtime/realm_permission/lib.rs) through
+  `SecondaryRealmHost::secondary_realms` to deny creation and restore.
+  Revoking permission leaves existing aliases intact. Use separate
+  instances for isolation.
 - **Authority and scheduling.** Clock, randomness and guest string compilation
-  require host opt-in. Grant only the [extensions](tests/suites/extension/integration/test.rs)
+  require host opt-in. Select [`NoStringCompilation`](jillclimb/runtime/compile_permission/lib.rs)
+  through `StringCompilationHost::string_compilation` to deny new guest
+  code from strings. A [source provider](tests/suites/dynamic/source_client.rs)
+  implements only `DynamicHost`. [Bind it independently](tests/suites/dynamic/sources.rs)
+  through `SourceAccess::source_provider`. It supplies temporary bytes only
+  after admission. Already compiled functions remain usable, even
+  [after restore](tests/suites/vm_dynamic/test.rs).
+  Grant only the [extensions](tests/suites/extension/integration/test.rs)
   the guest may use. Drive [promise jobs](tests/suites/host/functions.rs)
   with `Realm::run_next_job`. Signal cancellation through `Host::cancelled`
   and wake pending operations. Interruption can retire the realm.
@@ -252,8 +271,10 @@ still save their bytes.
   [`Realm::execute_module`](tests/suites/module_graph/test.rs). For an async
   graph, advance jobs and check the returned promise with `Realm::promise_result`.
   It can still be pending when the job queue is empty. To service
-  [dynamic imports](tests/suites/module_jobs/test.rs), enable
-  `Host::allow_dynamic_import`. On each turn, try `Realm::run_next_module_job`.
+  [dynamic imports](tests/suites/module_jobs/test.rs), select
+  a live [permission provider](jillclimb/runtime/import_permission/lib.rs)
+  through `ImportHost::imports`. Use `NoImports` for denial. On each turn,
+  try `Realm::run_next_module_job`.
   If it returns `Ok(false)`, call `Realm::run_next_job`.
   `ModuleLoader::resolve_dynamic` must authorize each load, even for
   repeated requests or after restore. Keep referrer IDs local to the running
@@ -282,7 +303,7 @@ still save their bytes.
   Verification, cancellation and capability checks still apply.
 - **Host limits.** Bound source and JSON when loading them. For generated
   source, `DynamicHost::source_buffer` gets the requested UTF-8 size.
-  `CodeHost::bytecode_buffer` gets the program allocation size. To limit
+  `ImageHost::bytecode_buffer` gets the program allocation size. To limit
   borrowed programs, check `Program::source_len` and `Program::byte_len`
   before execution. Cache and snapshot codecs control their own encoded
   sizes and must bound any decoding or decompression. Each async service
@@ -312,6 +333,11 @@ still save their bytes.
   Snapshot processing checks cancellation, framing, sizes and links without
   charging execution fuel.
 
+Cache and snapshot readers accept only their current formats. Any future
+migration must be generated from declarations beside the persisted types.
+Do not add hand-written conversion tables or depend on a serialization
+framework in the interpreter.
+
 ## Limits
 
 Bound host allocation overhead, encoded input and codec work separately.
@@ -319,13 +345,49 @@ Use the Bazel toolchain to enforce the core-only boundary and
 `-Funsafe_code`. Standalone Rust compilation does not inherit these checks.
 Measure native stack use with your actual host, executor, compiler and
 target, including polling, cancellation and drop. Inline host errors can
-push individual interpreter frames above the 8 KiB lint threshold. The
+push individual interpreter frames above the 16 KiB frame limit. The
 lint cannot bound an entire call chain.
 
-Module loading, async state and locale coverage have gaps. A successful
-default conformance run allows [known failures](tests/conformance/known_failures.bzl)
-and establishes neither full conformance nor security. Conformance workers
-use unlimited execution fuel and keep the other quotas. Use
-`bazel test -c opt //tests/conformance:all_suites` for long-running cases.
-Bazel still enforces a timeout on each shard. See
-[AGENTS.md](AGENTS.md) for interpreter and testing requirements.
+## Run conformance and coverage
+
+The JavaScript conformance workers use `Policy::permissive()` for fuel
+and storage. Run them with external process supervision. Bazel sets a
+timeout on each shard. The [Core](tests/conformance/wasm/core.rs) and
+[JavaScript API](tests/conformance/wasm_js/api.rs) WebAssembly runners
+set their own limits. Use [integration tests](tests/suites) to exercise
+finite credit, cancellation and host failures.
+
+The compatibility target is published standards and finished proposals.
+Test262 executes its entire [pinned inventory](tests/conformance/BUILD.bazel).
+The [runner](tests/conformance/test262.rs) puts modes tagged for unfinished
+TC39 proposals in a separate group. Each shard checks the count and ID
+digest of both the full inventory and that group. Read PROPOSAL_PASS and
+PROPOSAL_FAIL alongside the required verdicts in each shard's results.tsv.
+Neither outcome changes the required score. An interrupted proposal fails
+the run. Untagged modes, Annex B and staging tests remain required.
+
+Review [TC39's proposal registries](https://github.com/tc39/proposals/tree/442c38c9d02aafadd1e2cb43416c777427adf121)
+when refreshing Test262. Move a feature to the required group at Stage 4
+and update the subset digest and baseline together. Text imports, iterator
+join, Intl locale info, era and month codes, and number format v3 already
+qualify despite their labels in the pinned feature list. Other profiles
+keep their full inventories. Engine-specific tests do not consistently
+declare proposals and may exercise nonstandard behavior.
+
+Ordinary mode checks each required result against the
+[expected failures](tests/conformance/known_failures.bzl) and the
+[additional profiles](tests/conformance/additional). Strict mode also
+fails on an expected miss. To rerun both modes without cached results, use
+
+```sh
+bazel test -c opt --keep_going --nocache_test_results \
+  //tests/conformance:all_suites //tests/conformance/additional:all_suites
+bazel test -c opt --config=strict --keep_going --nocache_test_results \
+  //tests/conformance:all_suites //tests/conformance/additional:all_strict
+```
+
+Inspect the per-case results. Expected failures, runner errors and
+missing cases do not count as passes. Some profiles overlap. Passing
+ordinary mode establishes neither full conformance nor security.
+See the [coverage workflow](build/coverage/README.md) and
+[project requirements](AGENTS.md).

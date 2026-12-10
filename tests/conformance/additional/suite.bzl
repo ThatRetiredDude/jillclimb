@@ -1,6 +1,7 @@
 """Independent accounting for supplemental test profiles."""
 
 load("//build:rust.bzl", "host_test")
+load("//tests/conformance:resources.bzl", "upstream_resources")
 
 def _baseline_impl(ctx):
     for entry in ctx.attr.entries:
@@ -49,35 +50,41 @@ def additional_suite(name, src, count, digest, known_failures = ["*"], shards = 
 
     repo = "@additional_" + name + "//:"
     files = {"BASELINE": baseline, "UPSTREAM": repo + "manifest.tsv"}
+    resources = upstream_resources(1)
     env = {
         "CASE_COUNT": str(count),
         "CASE_DIGEST": digest,
         "CASE_SHARDS": str(shards),
         "SUITE": name,
+        "JILLCLIMB_TEST_PROGRAM": "PROFILE_WORKER",
+        "PROFILE_WORKER": native.package_name() + "/" + name,
     }
+    env.update(resources.env)
     for key in paths:
-        if key in files or key in env or key in ["ADDITIONAL_STRICT", "JILLCLIMB_STRICT"] or key.startswith("TEST_"):
+        if key in files or key in env or key in ["ADDITIONAL_STRICT", "JILLCLIMB_STRICT", "JILLCLIMB_PROFILE_FIRST"] or key.startswith("TEST_"):
             fail("reserved suite environment variable %s" % key)
     files.update(paths)
     env.update({key: "$(rootpath %s)" % label for key, label in files.items()})
     common = {
         "args": ["--nocapture"],
         "size": size,
+        "timeout": "eternal",
         "shard_count": shards if shards > 1 else None,
         "visibility": ["//tests/conformance/additional:__pkg__"],
     }
     host_test(
         name = name,
         src = src,
-        data = data + files.values() + [repo + "files"],
+        data = data + files.values() + [repo + "files"] + resources.data,
         compile_data = compile_data,
         deps = deps + ["//tests/conformance/additional/observations", "//tests/conformance/additional/subject"],
         env = dict(env, ADDITIONAL_STRICT = "0"),
+        tags = resources.tags,
         **common
     )
     _strict_test(
         name = name + "_strict",
         normal = ":" + name,
-        tags = ["manual"],
+        tags = resources.tags + ["manual"],
         **common
     )

@@ -3,6 +3,7 @@
 #![no_std]
 
 use core::ops::Range;
+use core::pin::pin;
 
 use jillclimb_date::{Moment, Time};
 use jillclimb_date_pattern::{Buffer, Pattern};
@@ -58,7 +59,7 @@ impl<T: Copy + Into<Moment>> Request<T> {
         };
         let text = matches!(self, Self::Range(..));
         let size = sequence.size(text)?;
-        heap.reserve(host, budget, size.slots, size.units).await?;
+        pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
         if text {
             sequence.string(host, budget, heap, size.units)
         } else {

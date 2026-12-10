@@ -359,3 +359,53 @@ fn packed_literal_delimiters() {
         jillclimb_regexp::parse_encoded(&bytes, &[b'u', 0], &mut slots, STEP).unwrap();
     }
 }
+
+/// An arena reference grants access only to its actual entry kind. Class
+/// strings and group names expose their own decoded letters, never nodes.
+#[test]
+fn arena_entry_kinds() {
+    let mut slots = [Slot::default(); 32];
+    assert_eq!(Slot::default().letter(), None);
+    let p = parse_literal(r"/(?<\u006E>[\q{\u{1F320}y}])/v", &mut slots, STEP).unwrap();
+    let Some(Node::Capture(1, body)) = p.node(p.root()) else {
+        panic!("missing capture");
+    };
+    let Some(Node::Class(set, _)) = p.node(body) else {
+        panic!("missing character class");
+    };
+    let Some(Set::String(text)) = p.set(set) else {
+        panic!("missing class string");
+    };
+    let name = p.name(1).unwrap();
+    for (id, expected) in [(name, "n"), (text, "🌠y")] {
+        let letters = p.letters(id).unwrap();
+        assert_eq!(letters.len(), expected.chars().count());
+        for (slot, ch) in letters.iter().zip(expected.chars()) {
+            assert_eq!(slot.letter(), Some(u32::from(ch)));
+        }
+        assert!(p.node(id).is_none());
+        assert!(p.set(id).is_none());
+    }
+    assert!(p.may_contain_strings(set));
+    assert!(p.node(set).is_none());
+    assert!(p.letters(set).is_none());
+    assert!(p.letters(body).is_none());
+    assert!(p.max_units(body).is_none());
+    assert!(!p.may_contain_strings(body));
+}
+
+/// Decoded name continuations and the delimiters of Unicode property escapes
+/// and class strings are validated in their grammar context.
+#[test]
+fn rejects_malformed_name_and_set_operands() {
+    for (bad, good) in [
+        (r"/(?<a\u002D>b)/u", r"/(?<a\u200C>b)/u"),
+        (r"/\pL/u", r"/\p{L}/u"),
+        (r"/[\qz]/v", r"/[\q{z}]/v"),
+        (r"/[[a]-b]/v", r"/[[a]--b]/v"),
+        (r"/[\q{\p{L}}]/v", r"/[\q{\u0061}]/v"),
+    ] {
+        assert_eq!(syntax(bad), Err(Error::Syntax(Syntax::Pattern)), "{bad}");
+        assert_eq!(syntax(good), Ok(()), "{good}");
+    }
+}

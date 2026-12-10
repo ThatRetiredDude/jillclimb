@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "vm_name",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/vm_call:__pkg__",
+        "//jillclimb/runtime/vm_reference:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/access_vm",
+        "//jillclimb/runtime/builtins/proxy_trap",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/call",
+        "//jillclimb/runtime/coerce",
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/expressions",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/intrinsic",
+        "//jillclimb/runtime/lexical",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/value",
+    ],
+)

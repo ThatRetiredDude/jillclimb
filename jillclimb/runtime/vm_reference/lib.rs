@@ -6,14 +6,15 @@ use core::pin::pin;
 use jillclimb_access_vm::Action;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
-use jillclimb_bytecode::{ConstantId, Cursor, FunctionId, Goal, Program, Register, UnaryOp};
-use jillclimb_call::{Arguments, CallStep, ErrorKind};
-use jillclimb_environment::{EnvironmentHost, EnvironmentId, ScopeKind};
+use jillclimb_bytecode::{BytecodeError, ConstantId, Cursor, FunctionId, Goal, Program, Register};
+use jillclimb_call::ErrorKind;
+use jillclimb_environment::{EnvironmentAccess, EnvironmentId, ScopeKind};
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_lexical::{Access, Bindings, Candidate};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_lexical::{Bindings, Candidate};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::Value;
 use jillclimb_vm_flow::{Resume, Step, read};
+use jillclimb_vm_name::Operation;
 use jillclimb_vm_private::Private;
 
 /// Operations that inspect an environment record or a class's private names.
@@ -33,7 +34,7 @@ impl Binding<'_> {
         context: &jillclimb_cursor::Cursor,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
         B: AsRef<[u8]>,
     {
         let (id, op) = match self {
@@ -76,14 +77,14 @@ impl Binding<'_> {
                 (id, Name::StoreBlockFunction(context.base, value))
             }
         };
-        pin!(op.run(&mut bindings, program, id)).await
+        pin!(op.run(&mut bindings, program, context.function, id)).await
     }
 }
 
 pub enum Name {
     Resolve(Cursor),
-    Read(Register),
-    Typeof(Register),
+    Read(Register, bool),
+    Typeof(Register, bool),
     Initialize(Value),
     Store(Value, bool),
     StoreBlockFunction(EnvironmentId, Value),
@@ -91,65 +92,76 @@ pub enum Name {
 }
 
 impl Name {
+    /// Map completed operations at their return sites to limit stack
+    /// space for intermediate results with large host errors.
     async fn run<H, B>(
         self,
         bindings: &mut Bindings<'_, H>,
         program: &Program<B>,
+        function: Option<FunctionId>,
         id: ConstantId,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
         B: AsRef<[u8]>,
     {
-        let name = pin!(jillclimb_lexical::intern_name(
-            bindings.host,
-            bindings.budget,
-            bindings.heap,
-            program,
-            id
-        ))
-        .await?;
-        let (access, action) = match self {
-            Self::Resolve(dst) => {
-                let Candidate::Done(reference) = bindings.resolve_from(bindings.scope, name)?
-                else {
-                    // TODO(anp) Resume a with candidate after testing @@unscopables.
-                    return Err(Fault::Unsupported);
+        let operand = pin!(bindings.operand(program, id)).await?;
+        let name = operand.name();
+        let (dst, operation) = match self {
+            Self::Resolve(cursor) => (None, Operation::Resolve(cursor)),
+            Self::Read(dst, site) | Self::Typeof(dst, site) => {
+                let strict = match strict_frame(program, function) {
+                    Ok(frame) => frame || site,
+                    Err(error) => return Err(error.widen()),
                 };
-                let target = reference.target().map(EnvironmentId::index);
-                return Ok(Step::SaveReference(dst, name, target));
+                let typeof_name = matches!(self, Self::Typeof(..));
+                if !typeof_name && let Some(value) = operand.into_local() {
+                    if let Err(stop) = bindings.budget.poll(bindings.host) {
+                        return Err(stop.fault());
+                    }
+                    return Ok(Step::Write(dst, value));
+                }
+                (
+                    Some(dst),
+                    Operation::Read {
+                        strict,
+                        typeof_name,
+                    },
+                )
             }
-            Self::Read(dst) => (bindings.load(name, false)?, Completion::Read(dst)),
-            Self::Typeof(dst) => (bindings.load(name, true)?, Completion::Typeof(dst)),
             Self::Initialize(value) => {
-                bindings.initialize(name, value)?;
-                return Ok(Step::Next);
+                return bindings.initialize(name, value).map(|()| Step::Next);
             }
-            Self::Store(value, strict) => (
-                pin!(bindings.store(name, value, strict)).await?,
-                Completion::Store(value),
-            ),
-            Self::StoreBlockFunction(base, value) => (
-                pin!(bindings.store_block_function(base, name, value)).await?,
-                Completion::Store(value),
-            ),
-            Self::Delete(dst) => {
-                return Ok(Step::Write(dst, Value::Boolean(bindings.delete(name)?)));
+            Self::Store(value, strict) => (None, Operation::Store { value, strict }),
+            Self::StoreBlockFunction(base, value) => {
+                let result = pin!(bindings.store_block_function(base, name, value)).await;
+                return result.map(|access| {
+                    name_step(
+                        None,
+                        &jillclimb_vm_name::Step::projection(bindings.scope, value, access),
+                    )
+                });
             }
+            Self::Delete(dst) => (Some(dst), Operation::Delete),
         };
-        pin!(action.finish(bindings, access)).await
+        let candidate = bindings.resolve_from(bindings.scope, name)?;
+        pin!(operation.begin(bindings, candidate))
+            .await
+            .map(|next| name_step(dst, &next))
     }
 }
 
 /// Use the binding captured before evaluating the RHS. Recheck its
 /// name, scope ancestry and any changes to the binding in that scope.
 pub enum Resolved {
-    Read(Register),
+    Read(Register, bool),
     Receiver(Register),
     Store(Register, bool),
 }
 
 impl Resolved {
+    /// Register and function checks cannot produce a host error. Keep
+    /// those results small while rechecking the saved target and operands.
     async fn run<H, B>(
         self,
         bindings: &mut Bindings<'_, H>,
@@ -159,94 +171,40 @@ impl Resolved {
         cursor: Cursor,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
         B: AsRef<[u8]>,
     {
-        let (name, target) = jillclimb_reference_slot::read(slots, cursor)?;
+        let (name, target) = match jillclimb_reference_slot::read(slots, cursor) {
+            Ok(reference) => reference,
+            Err(error) => return Err(error.widen()),
+        };
         let reference = bindings.reference(name, target)?;
-        let (access, action) = match self {
-            Self::Read(dst) => {
-                let strict = if let Some(id) = function {
-                    program.function(id).ok_or(Fault::InvalidState)?.strict
-                } else {
-                    program.options().strict || program.options().goal == Goal::Module
-                };
-                (
-                    bindings.get_resolved(reference, strict, false)?,
-                    Completion::Read(dst),
-                )
-            }
-            Self::Receiver(dst) => return Ok(Step::Write(dst, bindings.with_base(reference)?)),
-            Self::Store(src, strict) => {
-                let value = read(slots, src)?;
-                (
-                    pin!(bindings.put_resolved(reference, value, strict)).await?,
-                    Completion::Store(value),
-                )
-            }
-        };
-        pin!(action.finish(bindings, access)).await
-    }
-}
-
-/// Immediate and saved references have the same accessor call protocol.
-enum Completion {
-    Read(Register),
-    Typeof(Register),
-    Store(Value),
-}
-
-impl Completion {
-    async fn finish<H>(
-        self,
-        bindings: &mut Bindings<'_, H>,
-        access: Access,
-    ) -> Result<Step, Fault<H::Error>>
-    where
-        H: HeapHost + EnvironmentHost,
-    {
-        let dst = match self {
-            Self::Read(dst) | Self::Typeof(dst) => Some(dst),
-            Self::Store(_) => None,
-        };
-        Ok(match access {
-            Access::Error(kind) => Step::Error(kind),
-            Access::Throw(error) => Step::Throw(error),
-            Access::Call { function, receiver } => {
-                let args = match self {
-                    Self::Read(_) | Self::Typeof(_) => Arguments::None,
-                    Self::Store(value) => Arguments::One(value),
-                };
-                Step::operation(
-                    dst,
-                    CallStep::Call {
-                        callee: function,
-                        receiver: Value::Object(receiver),
-                        args,
-                        resume: Resume::Name {
-                            typeof_name: matches!(self, Self::Typeof(_)),
-                        },
+        let (dst, operation) = match self {
+            Self::Read(dst, site) => (
+                Some(dst),
+                Operation::Read {
+                    strict: match strict_frame(program, function) {
+                        Ok(frame) => frame || site,
+                        Err(error) => return Err(error.widen()),
                     },
-                )
-            }
-            Access::Value(value) => {
-                if matches!(self, Self::Typeof(_)) {
-                    let result = pin!(jillclimb_expressions::unary(
-                        bindings.host,
-                        bindings.budget,
-                        bindings.heap,
-                        UnaryOp::Typeof,
-                        value,
-                    ))
-                    .await?;
-                    Step::builtin(dst, result)
-                } else if let Some(dst) = dst {
-                    Step::Write(dst, value)
-                } else {
-                    Step::Next
-                }
-            }
-        })
+                    typeof_name: false,
+                },
+            ),
+            Self::Receiver(dst) => return Ok(Step::Write(dst, bindings.with_base(reference)?)),
+            Self::Store(src, strict) => (
+                None,
+                Operation::Store {
+                    strict,
+                    value: match read(slots, src) {
+                        Ok(value) => value,
+                        Err(error) => return Err(error.widen()),
+                    },
+                },
+            ),
+        };
+        pin!(operation.begin(bindings, Candidate::Done(reference)))
+            .await
+            .map(|next| name_step(dst, &next))
     }
 }
 
@@ -267,7 +225,10 @@ impl Super {
         buffers: &mut Buffers<H>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost + BigIntHost + BufferHost,
+        H: HeapHost
+            + EnvironmentAccess<EnvironmentError = <H as Host>::Error>
+            + BigIntHost
+            + BufferHost,
     {
         let host = bindings.host;
         let budget = &mut *bindings.budget;
@@ -378,5 +339,38 @@ impl Property {
         ))
         .await?;
         Ok(Step::operation(dst, step.map_resume(Resume::Property)))
+    }
+}
+
+/// Class heritage and computed keys can be strict inside a sloppy frame.
+/// An imported selector cannot weaken the current function or script.
+pub fn strict_frame<E, B>(
+    program: &Program<B>,
+    function: Option<FunctionId>,
+) -> Result<bool, Fault<E>>
+where
+    B: AsRef<[u8]>,
+{
+    let options = program.options();
+    let script = options.strict || options.goal == Goal::Module;
+    if let Some(id) = function {
+        let body = program
+            .function(id)
+            .ok_or(Fault::Bytecode(BytecodeError::Function))?;
+        Ok(script || body.strict)
+    } else {
+        Ok(script)
+    }
+}
+
+fn name_step(dst: Option<Register>, step: &jillclimb_vm_name::Step) -> Step {
+    match *step {
+        jillclimb_vm_name::Step::Save(cursor, reference) => {
+            let target = reference.target().map(EnvironmentId::index);
+            Step::SaveReference(cursor, reference.name(), target)
+        }
+        jillclimb_vm_name::Step::Access(step) => {
+            Step::operation(dst, step.map_resume(Resume::Name))
+        }
     }
 }

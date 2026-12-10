@@ -76,7 +76,7 @@ fn resource_kinds_are_not_interchangeable() {
                 let mut called = false;
                 let result = finish(guard.extend_storage(&Services, 1, || {
                     called = true;
-                    ready(Ok([0u8]))
+                    ready(Ok::<_, fmt::Error>([0u8]))
                 }));
                 assert_eq!(result, Err(Fault::InvalidState));
                 assert!(!called);
@@ -118,7 +118,9 @@ fn nested_cleanup_detects_inconsistent_accounting() {
 /// nested cause, and resource exhaustion stays terminal even during cleanup.
 #[test]
 fn embedding_error_sources() {
-    assert!(!Services.allow_string_compilation());
+    use jillclimb_interpreter::{NoStringCompilation, StringCompilationPermission};
+
+    assert!(!NoStringCompilation.granted());
     let mut policy = Policy::permissive();
     policy.set(Resource::Fuel, Limit::Finite(0));
     let mut meter = Budget::new(&policy);
@@ -169,7 +171,7 @@ fn failed_transfer_drops_temporary_storage() {
         let mut guard = meter.reserve(&Services, bytes, usize::MAX).unwrap();
         *guard = Budget::new(&policy);
         let slot = Arc::new(42_u8);
-        let request = || ready(Ok([Arc::clone(&slot)]));
+        let request = || ready(Ok::<_, fmt::Error>([Arc::clone(&slot)]));
         assert_eq!(
             finish(guard.extend_storage(&Services, 1, request)),
             Err(Fault::Overflow)

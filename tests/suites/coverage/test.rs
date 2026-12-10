@@ -6,7 +6,10 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
-use jillclimb_coverage::{Action, Result, declare_child, register_child, sha256};
+use jillclimb_coverage::{
+    Action, Result, declaration_source, declare_child, profile_executable, register_child, sha256,
+    source_record,
+};
 
 const ID: &str = "abababababababababababababababababababab";
 
@@ -52,6 +55,61 @@ fn image() -> Vec<u8> {
     bytes.resize(240, 0);
     bytes[224] = 3;
     bytes
+}
+
+/// Empty code generation is ambiguous for generic functions. Source
+/// eligibility requires only trait signatures, imports and type aliases.
+#[test]
+fn declarations_cannot_contain_executable_bodies() {
+    let source = "#![no_std]\nuse core::future::Future;\n\
+        pub trait Store: Sync { type Slots: AsRef<[u32]> + 'static;\n\
+        // Comments may describe bodies {}\n\
+        fn acquire(&self) -> impl Future<Output = Self::Slots> + Send; }\n\
+        pub type Slots<T> = <T as Store>::Slots;";
+    assert!(declaration_source(source));
+    for addition in [
+        "pub trait Other { fn ready() -> bool { true } }",
+        "pub fn unused<T>() {}",
+        "pub type Width = [u8; { const fn size() -> usize { 4 } size() }];",
+        "pub trait Other { const READY: bool = true; }",
+        "#[cfg(any())] pub fn unused() {}",
+        "macro_rules! unused { () => {} }",
+        "include!(\"body.rs\");",
+        "mod child;",
+    ] {
+        assert!(
+            !declaration_source(&format!("{source}\n{addition}")),
+            "{addition}"
+        );
+    }
+}
+
+/// Bind the compiler's file hash to one complete path and both byte
+/// lengths. A stale same-size source or a repeated record cannot match.
+#[test]
+fn exact_metadata_pairing() {
+    let mut bytes = b"rust\0\0\0\x0a\0\0\x06./t.rs\xc1\x01.\xc1\x06./t.rs\xc1;\0 ".to_vec();
+    let md5 = "0cc175b9c0f1b6a831c399e269772661";
+    bytes.extend(0x0cc1_75b9_c0f1_b6a8_31c3_99e2_6977_2661_u128.to_be_bytes());
+    bytes.extend([0; 17]);
+    bytes.extend([1, 1, 1]);
+    let agrees = |record: &[u8]| source_record(record, "t.rs", "a", md5);
+    assert!(agrees(&bytes));
+    assert!(!source_record(&bytes, "u.rs", "a", md5));
+    assert!(!source_record(
+        &bytes,
+        "t.rs",
+        "b",
+        "92eb5ffee6ae2fec3ad71c777531578f"
+    ));
+    for i in 0..bytes.len() {
+        assert!(!agrees(&bytes[..i]));
+        bytes[i] ^= 1;
+        assert!(!agrees(&bytes), "metadata byte {i}");
+        bytes[i] ^= 1;
+    }
+    bytes.extend_from_within(..);
+    assert!(!agrees(&bytes));
 }
 
 /// A seal covers the exact file set and the invocation, target, shard and exit status.
@@ -205,5 +263,69 @@ fn missing_registered_child() -> Result<()> {
         panic!("accepted an incomplete set of subprocess profiles");
     };
     assert_eq!(error.to_string(), "missing subprocess profile for PID 8");
+    Ok(())
+}
+
+/// Only the canonical runfile of the named profile may also be a test worker.
+#[test]
+fn supplemental_program_identity() {
+    let profile = "//tests/conformance/additional/ryu:ryu";
+    let worker = "tests/conformance/additional/ryu/ryu";
+    assert!(profile_executable(profile, worker));
+    for (label, path) in [
+        (profile, "tests/conformance/additional/boa/boa"),
+        (profile, "tests/conformance/additional/ryu/./ryu"),
+        (profile, "tests/conformance/additional/ryu/ryu_strict"),
+        ("//tests/conformance/additional/boa:ryu", worker),
+        ("//tests/suites/ryu:ryu", "tests/suites/ryu/ryu"),
+        (
+            "//tests/conformance/additional/other:other",
+            "tests/conformance/additional/other/other",
+        ),
+        ("//tests/conformance/additional/ryu", worker),
+        ("//tests/conformance/additional/ryu:ryu_strict", worker),
+    ] {
+        assert!(!profile_executable(label, path), "{label} {path}");
+    }
+}
+
+/// A restarted worker shares a build ID with the parent and predecessor.
+/// Their counters stay separate, and even a freshly sealed loss is rejected.
+#[test]
+fn same_image_workers_require_every_process() -> Result<()> {
+    let action = Action {
+        target: "//tests/conformance/additional/ryu:ryu",
+        ..action()
+    };
+    let worker = "tests/conformance/additional/ryu/ryu";
+    assert!(profile_executable(action.target, worker));
+    for lost in [false, true] {
+        let dir = directory(if lost { "lost-worker" } else { "all-workers" })?;
+        declare_child(&dir, worker)?;
+        for (pid, hits) in [(7, 3), (8, 5), (9, 11)] {
+            if pid != 7 {
+                assert_eq!(register_child(&dir, pid)?, worker);
+            }
+            if !lost || pid != 8 {
+                let mut raw = image();
+                raw[224] = hits;
+                fs::write(dir.join(format!("{pid}-{ID}.profraw")), raw)?;
+            }
+        }
+        action.seal(&dir, 7, 0)?;
+        if lost {
+            let Err(error) = action.open(&dir) else {
+                panic!("accepted a worker without its own raw profile");
+            };
+            assert_eq!(error.to_string(), "missing subprocess profile for PID 8");
+        } else {
+            let profiles = action.open(&dir)?;
+            assert_eq!(profiles.primary.verify(ID)?.hits, 3);
+            let children = profiles.children.unwrap();
+            assert_eq!(children.raw.len(), 2);
+            assert_eq!(children.raw[&8].verify(ID)?.hits, 5);
+            assert_eq!(children.raw[&9].verify(ID)?.hits, 11);
+        }
+    }
     Ok(())
 }

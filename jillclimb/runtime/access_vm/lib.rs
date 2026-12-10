@@ -82,6 +82,16 @@ enum Spelling<'a> {
     Inline(&'a [u16]),
 }
 
+/// Finish polling and drop any primitive wrapper before applying a
+/// descriptor. Neither operation needs the other's native poll frame.
+enum Prepared {
+    Key,
+    Define(ObjectId, Value),
+    Delete(ObjectId, bool),
+    Deleted(bool, bool),
+    Selected(Selection),
+}
+
 /// Whether a key staged in a heap batch escapes through a guest call
 /// or must be published atomically with an own data property.
 enum Decision {
@@ -269,7 +279,8 @@ impl Reference {
             Spelling::Inline(name) => batch.intern(host, budget, name),
         }?;
         let key = PropertyKey::String(name);
-        let decision = pin!(self.prepare(host, budget, &mut batch, key)).await?;
+        let prepared = pin!(self.prepare(host, budget, &mut batch, key)).await?;
+        let decision = self.selected(host, budget, &batch, key, &prepared)?;
         if let Err(stop) = budget.poll(host) {
             return Err(stop.fault());
         }
@@ -310,25 +321,23 @@ impl Reference {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         key: PropertyKey,
-    ) -> Result<Decision, Fault<H::Error>>
+    ) -> Result<Prepared, Fault<H::Error>>
     where
         H: HeapHost,
     {
         let name = key.value();
         heap.check_value(name)?;
         if matches!(self.action, Action::ResolveKey) {
-            return Ok(Decision::Publish(CallStep::Complete(BuiltinStep::Return(
-                name,
-            ))));
+            return Ok(Prepared::Key);
         }
         heap.check_value(self.receiver)?;
         if let Action::Delete { strict } = self.action {
             // Deletion never consults a prototype.
             if let Value::Object(id) = self.receiver {
                 if matches!(heap.kind(id)?, ObjectKind::Proxy { .. }) {
-                    return self.intercept(heap, id, name);
+                    return Ok(Prepared::Selected(Selection::Proxy(id)));
                 }
-                return Ok(Decision::Delete(id, strict));
+                return Ok(Prepared::Delete(id, strict));
             }
             pin!(heap.reserve(host, budget, 1, 0)).await?;
             let mut batch = heap.batch();
@@ -336,18 +345,13 @@ impl Reference {
                 .ok_or(Fault::InvalidState)?;
             return batch
                 .delete(host, budget, id, key)
-                .map(|deleted| Decision::Step(assigned(deleted, Value::Boolean(deleted), strict)));
+                .map(|deleted| Prepared::Deleted(deleted, strict));
         }
         if let Action::Define(value) = self.action {
             let Value::Object(id) = self.receiver else {
                 return Err(Fault::InvalidState);
             };
-            return Ok(Decision::Write(
-                id,
-                Descriptor::data(value).into(),
-                value,
-                true,
-            ));
+            return Ok(Prepared::Define(id, value));
         }
         // A primitive wrapper is dropped before any key can be published.
         let selection = pin!(jillclimb_access::select_v(
@@ -359,7 +363,7 @@ impl Reference {
         ))
         .await?
         .ok_or(Fault::InvalidState)?;
-        self.selected(host, budget, heap, key, name, selection)
+        Ok(Prepared::Selected(selection))
     }
 
     /// Keep descriptor and guest call temporaries off the stack while
@@ -370,12 +374,36 @@ impl Reference {
         budget: &mut Budget,
         heap: &Heap<H>,
         key: PropertyKey,
-        name: Value,
-        selection: Selection,
+        prepared: &Prepared,
     ) -> Result<Decision, Fault<H::Error>>
     where
         H: HeapHost,
     {
+        let name = key.value();
+        let selection = match *prepared {
+            Prepared::Key => {
+                return Ok(Decision::Publish(CallStep::Complete(BuiltinStep::Return(
+                    name,
+                ))));
+            }
+            Prepared::Define(id, value) => {
+                return Ok(Decision::Write(
+                    id,
+                    Descriptor::data(value).into(),
+                    value,
+                    true,
+                ));
+            }
+            Prepared::Delete(id, strict) => return Ok(Decision::Delete(id, strict)),
+            Prepared::Deleted(deleted, strict) => {
+                return Ok(Decision::Step(assigned(
+                    deleted,
+                    Value::Boolean(deleted),
+                    strict,
+                )));
+            }
+            Prepared::Selected(selection) => selection,
+        };
         // ECMA-262 10.4.6.9 rejects [[Set]] irrespective of the receiver.
         if matches!(selection, Selection::Namespace(_))
             && let Action::Set { value, strict } | Action::SetFrom { value, strict, .. } =
@@ -645,7 +673,10 @@ where
     if reference.invalid() {
         return Ok(CallStep::Complete(TYPE_ERROR));
     }
-    let decision = pin!(reference.prepare(host, budget, heap, key)).await?;
+    heap.check_value(reference.base())?;
+    heap.check_value(receiver)?;
+    let prepared = pin!(reference.prepare(host, budget, heap, key)).await?;
+    let decision = reference.selected(host, budget, heap, key, &prepared)?;
     budget.check(host)?;
     let (object, update, value, strict) = match decision {
         Decision::Step(step) | Decision::Publish(step) => return Ok(step),

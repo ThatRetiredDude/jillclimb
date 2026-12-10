@@ -4,6 +4,9 @@ host_test(
     name = "shell_test",
     src = "test.rs",
     data = ["//bin:jillclimb"],
-    env = {"JILLCLIMB": "$(rootpath //bin:jillclimb)"},
+    env = {
+        "JILLCLIMB": "$(rootpath //bin:jillclimb)",
+        "JILLCLIMB_TEST_PROGRAM": "JILLCLIMB",
+    },
     deps = ["//jillclimb"],
 )

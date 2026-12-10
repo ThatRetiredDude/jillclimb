@@ -6,11 +6,11 @@ use core::ops::Range;
 use jillclimb_bytecode::{
     Constant, ConstantId, FunctionId, Instruction, Program, Register, Target,
 };
-use jillclimb_environment::{EnvironmentHost, Environments};
+use jillclimb_environment::{EnvironmentArena, ScopeBuffer};
 use jillclimb_heap::{ForInId, Heap, HeapHost};
 use jillclimb_policy::{Fault, Host};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
-use jillclimb_suspension::{Saved, SuspensionHost, Suspensions};
+use jillclimb_suspension::{ParkedFrames, Saved, Slot as SuspensionSlot};
 use jillclimb_value::Value;
 
 struct Region<'a, B> {
@@ -139,17 +139,19 @@ enum Slot<'a> {
 /// Verify the private suffix and return only guest-accessible registers.
 /// The bytecode verifier guarantees every guest operand and call window is
 /// below every private producer. Unwritten registers start as undefined.
-pub fn public<'a, H, R, B, C>(
+pub fn public<'a, H, R, B, C, V, S>(
     input: &mut Decoder<'_, H, R>,
     code: &Program<B>,
     function: Option<FunctionId>,
     heap: &Heap<H>,
-    scopes: &Environments<H>,
-    earlier: &Suspensions<H, C>,
+    scopes: &EnvironmentArena<impl ScopeBuffer, H::Error>,
+    earlier: &ParkedFrames<C, V, S>,
     saved: &Saved<'a, C>,
 ) -> Result<&'a [Value], SnapshotError<H::Error, R::Error>>
 where
-    H: HeapHost + EnvironmentHost + SuspensionHost<C>,
+    H: HeapHost,
+    V: AsRef<[Value]>,
+    S: AsRef<[SuspensionSlot<C, V>]>,
     R: Reader,
     B: AsRef<[u8]>,
     C: Copy,
@@ -205,7 +207,11 @@ where
                 )?;
                 for frame in 0..earlier.len() {
                     input.check()?;
-                    distinct(input, earlier.entry(frame)?.registers, value)?;
+                    distinct(
+                        input,
+                        earlier.entry(frame).map_err(Fault::widen)?.registers,
+                        value,
+                    )?;
                 }
                 match heap.for_in(ForInId(id.index())) {
                     Ok(_) => Slot::Enumeration,

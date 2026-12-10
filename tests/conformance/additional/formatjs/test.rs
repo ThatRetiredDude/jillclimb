@@ -578,8 +578,25 @@ fn profile() -> jillclimb_observations::Result<()> {
         return Err("incomplete notation inventory".into());
     }
     let subject = Subject::new().map_err(|e| format!("subject setup {e:?}"))?;
-    let result = jillclimb_observations::run(cases, |case| case.evaluate(&subject));
-    overlap(&subject, &root)?;
+    let count = cases.len();
+    let cases = cases
+        .into_iter()
+        .enumerate()
+        .map(|(i, (id, case))| (id, (i, case)))
+        .collect();
+    let mut finished = false;
+    let result = jillclimb_observations::run(cases, |(index, case)| {
+        finished = index + 1 == count;
+        case.evaluate(&subject)
+    });
+    if finished {
+        overlap(&subject, &root)?;
+    } else if !jillclimb_observations::is_worker() {
+        let directory = env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").ok_or("no report directory")?;
+        if !PathBuf::from(directory).join("overlap.tsv").is_file() {
+            return Err("missing overlap report".into());
+        }
+    }
     result
 }
 

@@ -2,7 +2,6 @@
 #![no_std]
 
 use core::convert::Infallible;
-use core::future::Future;
 use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::ops::Range;
@@ -10,41 +9,45 @@ use core::pin::pin;
 
 use jillclimb_image_snapshot::Header;
 use jillclimb_patches::{PendingWrites, RecordWrites, Site};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_records::Encoding;
 use jillclimb_sections::Image;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError};
+use jillclimb_utf16::EncodedUnits;
 use jillclimb_validation::verify;
 
 pub use jillclimb_errors::BytecodeError;
 pub use jillclimb_flow::VerificationSlot;
+pub use jillclimb_image_storage::{ImageAccess, ImageHost};
 pub use jillclimb_patches::Forward;
 pub use jillclimb_records::{
     BinaryOp, CallKind, Condition, Constant, ConstantId, Cursor, Declaration, Function, FunctionId,
-    FunctionKind, ImportPhase, Instruction, Limbs, MethodKind, ModuleEntry, ModuleEntryId,
-    PrivateMethodKind, Register, Target, Text, UnaryOp,
+    FunctionKind, FunctionShape, ImportPhase, Instruction, Limbs, MethodKind, ModuleEntry,
+    ModuleEntryId, PrivateMethodKind, Register, Target, Text, UnaryOp,
 };
-pub use jillclimb_regexp_host::{PatternHost, PatternSlot};
+pub use jillclimb_regexp_host::{PatternAccess, PatternHost, PatternSlot};
 pub use jillclimb_sections::{BYTECODE_VERSION, CompileOptions, Goal, Layout, Sections};
 pub use jillclimb_validation::accepts_private_method;
+pub use jillclimb_verification_storage::{VerificationAccess, VerificationHost};
 
-/// The two slice views must refer to the same exclusively owned, stable bytes.
-/// Dropping the buffer or a pending allocation must release its reservation.
-pub trait CodeHost: PatternHost {
-    type BytecodeBuffer: AsRef<[u8]> + AsMut<[u8]> + Send + Sync;
-    type VerificationSlots: AsRef<[VerificationSlot]> + AsMut<[VerificationSlot]> + Send;
+/// Services needed to verify a complete, borrowed image.
+pub trait CodeVerifier:
+    VerificationAccess + PatternAccess<PatternError = Self::VerificationError>
+{
+}
 
-    fn bytecode_buffer(
-        &self,
-        bytes: usize,
-    ) -> impl Future<Output = Result<Self::BytecodeBuffer, Self::Error>> + Send;
+impl<H> CodeVerifier for H where
+    H: VerificationAccess
+        + PatternAccess<PatternError = <H as VerificationAccess>::VerificationError>
+{
+}
 
-    /// Temporary worklist for scope and reachability checks. Compilation
-    /// can omit this allocation when every instruction preserves depth zero.
-    fn verification_slots(
-        &self,
-        count: usize,
-    ) -> impl Future<Output = Result<Self::VerificationSlots, Self::Error>> + Send;
+/// Compilation and import both create and verify an image.
+pub trait CodeHost: ImageAccess + CodeVerifier<VerificationError = Self::CodeError> {}
+
+impl<H> CodeHost for H where
+    H: ImageAccess + CodeVerifier<VerificationError = <H as ImageAccess>::CodeError>
+{
 }
 
 /// An immutable, structurally verified program. Only the verifier can create one.
@@ -62,7 +65,15 @@ impl<B: AsRef<[u8]>> Program<B> {
     where
         H: Host,
     {
-        budget.check(host)?;
+        self.admit_checked(host, budget).map_err(Fault::widen)
+    }
+
+    fn admit_checked(
+        &self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+    ) -> Result<(), Fault<Infallible>> {
+        budget.poll(host).map_err(Stop::fault)?;
         if Limit::Finite(self.verify_work()) > budget.policy().limit(Resource::VerifyWork) {
             return Err(Fault::Exhausted(Resource::VerifyWork));
         }
@@ -89,7 +100,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         decoder: &mut Decoder<'_, H, R>,
     ) -> Result<(Self, Reservation<'a>), SnapshotError<H::Error, R::Error>>
     where
-        H: CodeHost<BytecodeBuffer = B>,
+        H: Host + CodeHost<BytecodeBuffer = B, CodeError = <H as Host>::Error>,
         B: AsMut<[u8]>,
         R: Reader,
     {
@@ -98,7 +109,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         let bytes = header.image.bytes;
         decoder.require_memory(budget, bytes)?;
         let (mut buffer, mut memory) =
-            pin!(budget.storage(host, bytes, || host.bytecode_buffer(bytes))).await?;
+            pin!(jillclimb_image_storage::reserve(host, budget, bytes)).await?;
         // Keep one storage view from loading through final verification.
         let payload = buffer.as_mut();
         header.read_payload(host, &mut memory, decoder, payload)?;
@@ -128,7 +139,8 @@ impl<B: AsRef<[u8]>> Program<B> {
             &mut memory,
             core::ptr::from_ref(payload),
             buffer.as_ref(),
-        )?;
+        )
+        .map_err(Fault::widen)?;
         Ok((
             Self {
                 buffer,
@@ -152,7 +164,7 @@ impl<B: AsRef<[u8]>> Program<B> {
     ) -> Result<u32, SnapshotError<H::Error, R::Error>>
     where
         B: Sync,
-        H: CodeHost,
+        H: Host + VerificationAccess<VerificationError = <H as Host>::Error>,
         R: Reader,
     {
         budget.check(host)?;
@@ -162,18 +174,23 @@ impl<B: AsRef<[u8]>> Program<B> {
             return Err(SnapshotError::Invalid);
         }
         input.check()?;
-        let (mut slots, mut scratch) = budget
-            .storage(host, count, || host.verification_slots(count))
-            .await?;
-        let depth = jillclimb_flow::depth(
-            &self.image,
-            self.bytes().ok_or(Fault::Capacity)?,
-            slots.as_mut(),
-            at,
-            |_| input.check(),
-        );
+        let (mut slots, mut scratch) =
+            pin!(jillclimb_verification_storage::reserve(host, budget, count)).await?;
+        let bytes = self.bytes();
+        scratch.check(host)?;
+        let depth = if let Some(bytes) = bytes {
+            let view = slots.as_mut();
+            scratch.check(host)?;
+            jillclimb_flow::depth(&self.image, bytes, view, at, |_| input.check())
+        } else {
+            Err(SnapshotError::Fault(Fault::Capacity))
+        };
         drop(slots);
-        input.after_cleanup(scratch.poll(host))?;
+        // Keep the first failure of either view while latching a cleanup stop.
+        let cleanup = input.after_cleanup(scratch.poll(host));
+        if !matches!(depth, Err(SnapshotError::Fault(Fault::Capacity))) {
+            cleanup?;
+        }
         depth?.ok_or(SnapshotError::Invalid)
     }
 
@@ -193,26 +210,26 @@ impl<B: AsRef<[u8]>> Program<B> {
         &self,
         host: &H,
         budget: &'a mut Budget,
-    ) -> Result<(Program<H::BytecodeBuffer>, Reservation<'a>), Fault<H::Error>>
+    ) -> Result<(Program<H::BytecodeBuffer>, Reservation<'a>), Fault<H::CodeError>>
     where
         B: Sync,
-        H: CodeHost,
+        H: ImageAccess,
     {
-        self.admit(host, budget)?;
+        self.admit_checked(host, budget).map_err(Fault::widen)?;
         let bytes = self.byte_len();
-        budget.charge_fuel(host, bytes).await?;
-        let (mut buffer, mut guard) = budget
-            .storage(host, bytes, || host.bytecode_buffer(bytes))
-            .await?;
+        budget.fuel(host, bytes).await.map_err(Stop::fault)?;
+        let (mut buffer, mut guard) =
+            pin!(jillclimb_image_storage::reserve(host, budget, bytes)).await?;
         let original = self.bytes().ok_or(Fault::Capacity)?;
         let payload = buffer.as_mut();
-        copy_bytes(host, &mut guard, payload, original)?;
+        copy_bytes(host, &mut guard, payload, original).map_err(Fault::widen)?;
         confirm_view(
             host,
             &mut guard,
             core::ptr::from_ref(payload),
             buffer.as_ref(),
-        )?;
+        )
+        .map_err(Fault::widen)?;
         let program = Program {
             buffer,
             image: self.image,
@@ -266,16 +283,17 @@ impl<B: AsRef<[u8]>> Program<B> {
 
     /// Decoded UTF-16, preserving unpaired surrogates. Charge guest work
     /// for iteration and materialization in the running realm.
-    pub fn text(&self, text: Text) -> Option<impl ExactSizeIterator<Item = u16> + Clone + '_> {
+    pub fn text(
+        &self,
+        text: Text,
+    ) -> Option<impl ExactSizeIterator<Item = u16> + DoubleEndedIterator + Clone + '_> {
+        Some(self.literal(text)?.units())
+    }
+
+    /// Hold one checked view when two traversals must observe identical units.
+    pub fn literal(&self, text: Text) -> Option<EncodedUnits<'_>> {
         let bytes = self.bytes()?.get(self.image.text(text)?)?;
-        Some(
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .copied()
-                .map(u16::from_le_bytes),
-        )
+        EncodedUnits::from_le_bytes(bytes)
     }
 
     /// Canonical nonnegative magnitude, least-significant limb first.
@@ -358,7 +376,7 @@ impl Program<&[u8]> {
 }
 
 /// A fixed-size emission pass. It never exposes partially written code.
-pub struct Builder<H: CodeHost> {
+pub struct Builder<H: ImageAccess> {
     image: Image,
     buffer: H::BytecodeBuffer,
     options: CompileOptions,
@@ -370,7 +388,7 @@ pub struct Builder<H: CodeHost> {
     pending: u32,
 }
 
-impl<H: CodeHost> Builder<H> {
+impl<H: ImageAccess> Builder<H> {
     /// Lowering's last allocation, after its sizing pass. The code host
     /// receives the full size before it commits storage.
     pub async fn new<'a>(
@@ -379,7 +397,7 @@ impl<H: CodeHost> Builder<H> {
         source: &str,
         options: CompileOptions,
         layout: Layout,
-    ) -> Result<(Self, Reservation<'a>), Fault<H::Error>> {
+    ) -> Result<(Self, Reservation<'a>), Fault<H::CodeError>> {
         Self::with_sections(host, budget, source, options, layout, Sections::default()).await
     }
 
@@ -390,7 +408,7 @@ impl<H: CodeHost> Builder<H> {
         options: CompileOptions,
         layout: Layout,
         units: u32,
-    ) -> Result<(Self, Reservation<'a>), Fault<H::Error>> {
+    ) -> Result<(Self, Reservation<'a>), Fault<H::CodeError>> {
         let sections = Sections {
             text_units: units,
             ..Sections::default()
@@ -405,21 +423,20 @@ impl<H: CodeHost> Builder<H> {
         options: CompileOptions,
         layout: Layout,
         sections: Sections,
-    ) -> Result<(Self, Reservation<'a>), Fault<H::Error>> {
+    ) -> Result<(Self, Reservation<'a>), Fault<H::CodeError>> {
         let image = match Self::plan(host, budget, source.len(), options.goal, layout, sections) {
             Ok(image) => image,
             Err(error) => return Err(error.widen()),
         };
-        let (mut buffer, mut budget) = budget
-            .storage(host, image.bytes, || host.bytecode_buffer(image.bytes))
-            .await?;
+        let (mut buffer, mut budget) =
+            pin!(jillclimb_image_storage::reserve(host, budget, image.bytes)).await?;
         let Some(bytes) = image.view_mut(buffer.as_mut()) else {
             return Err(Fault::Capacity);
         };
         let Some(dest) = bytes.get_mut(..image.source) else {
             return Err(Fault::Bytecode(BytecodeError::Layout));
         };
-        copy_bytes(host, &mut budget, dest, source.as_bytes())?;
+        copy_bytes(host, &mut budget, dest, source.as_bytes()).map_err(Fault::widen)?;
         let builder = Self {
             image,
             buffer,
@@ -476,7 +493,7 @@ impl<H: CodeHost> Builder<H> {
         index.checked_add(1).ok_or(Fault::Overflow)
     }
 
-    pub fn unit(&mut self, unit: u16) -> Result<(), Fault<H::Error>> {
+    pub fn unit(&mut self, unit: u16) -> Result<(), Fault<H::CodeError>> {
         self.write_unit(unit).map_err(Fault::widen)
     }
 
@@ -487,8 +504,8 @@ impl<H: CodeHost> Builder<H> {
         host: &H,
         budget: &mut Budget,
         capacity: u32,
-        write: impl FnOnce(&mut [u8], &mut Budget) -> Result<usize, Fault<H::Error>>,
-    ) -> Result<Limbs, Fault<H::Error>> {
+        write: impl FnOnce(&mut [u8], &mut Budget) -> Result<usize, Fault<H::CodeError>>,
+    ) -> Result<Limbs, Fault<H::CodeError>> {
         self.write_limbs(host, budget, capacity, write)
     }
 
@@ -521,15 +538,18 @@ impl<H: CodeHost> Builder<H> {
         Ok((end, bytes))
     }
 
-    pub fn constant(&mut self, value: Constant) -> Result<ConstantId, Fault<H::Error>> {
+    pub fn constant(&mut self, value: Constant) -> Result<ConstantId, Fault<H::CodeError>> {
         self.write_constant(value).map_err(Fault::widen)
     }
 
-    pub fn module_entry(&mut self, value: ModuleEntry) -> Result<ModuleEntryId, Fault<H::Error>> {
+    pub fn module_entry(
+        &mut self,
+        value: ModuleEntry,
+    ) -> Result<ModuleEntryId, Fault<H::CodeError>> {
         self.write_module_entry(value).map_err(Fault::widen)
     }
 
-    pub fn function(&mut self, value: Function) -> Result<FunctionId, Fault<H::Error>> {
+    pub fn function(&mut self, value: Function) -> Result<FunctionId, Fault<H::CodeError>> {
         self.write_function(value).map_err(Fault::widen)
     }
 
@@ -537,7 +557,7 @@ impl<H: CodeHost> Builder<H> {
         Target(self.instructions)
     }
 
-    pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::Error>> {
+    pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::CodeError>> {
         self.write_instruction(instruction).map_err(Fault::widen)
     }
 
@@ -552,12 +572,15 @@ impl<H: CodeHost> Builder<H> {
     }
 
     /// Verify the entire final image, including unreachable instructions.
-    pub async fn finish(
+    pub async fn finish<V>(
         mut self,
-        host: &H,
+        host: &V,
         budget: &mut Budget,
-    ) -> Result<Program<H::BytecodeBuffer>, Fault<H::Error>> {
-        budget.check(host)?;
+    ) -> Result<Program<H::BytecodeBuffer>, Fault<V::VerificationError>>
+    where
+        V: CodeVerifier,
+    {
+        budget.poll(host).map_err(Stop::fault)?;
         let layout = self.image.layout;
         if self.units != self.image.sections.text_units
             || self.functions != self.image.sections.functions
@@ -583,7 +606,8 @@ impl<H: CodeHost> Builder<H> {
             budget,
             core::ptr::from_ref(payload),
             self.buffer.as_ref(),
-        )?;
+        )
+        .map_err(Fault::widen)?;
         Ok(Program {
             image,
             buffer: self.buffer,
@@ -593,7 +617,7 @@ impl<H: CodeHost> Builder<H> {
     }
 }
 
-impl<H: CodeHost> RecordWrites for Builder<H> {
+impl<H: ImageAccess> RecordWrites for Builder<H> {
     type Host = H;
 
     fn write_unit(&mut self, unit: u16) -> Result<(), Fault<Infallible>> {
@@ -667,7 +691,7 @@ impl<H: CodeHost> RecordWrites for Builder<H> {
     }
 }
 
-impl<H: CodeHost> PendingWrites for Builder<H> {
+impl<H: ImageAccess> PendingWrites for Builder<H> {
     type Error = Fault<Infallible>;
 
     fn reserve(&mut self, forward: Forward) -> Result<NonZeroU32, Self::Error> {
@@ -712,21 +736,21 @@ impl<H: CodeHost> PendingWrites for Builder<H> {
 type Scope<'id> = PhantomData<fn(&'id ()) -> &'id ()>;
 
 /// Exclusive access to instructions during one call to [`Builder::writer`].
-pub struct Writer<'id, H: CodeHost> {
+pub struct Writer<'id, H: ImageAccess> {
     builder: &'id mut Builder<H>,
     scope: Scope<'id>,
 }
 
-impl<'id, H: CodeHost> Writer<'id, H> {
+impl<'id, H: ImageAccess> Writer<'id, H> {
     pub const fn current(&self) -> Target {
         self.builder.current()
     }
 
-    pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::Error>> {
+    pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<H::CodeError>> {
         self.builder.emit(instruction)
     }
 
-    pub fn forward(&mut self, instruction: Forward) -> Result<Patch<'id>, Fault<H::Error>> {
+    pub fn forward(&mut self, instruction: Forward) -> Result<Patch<'id>, Fault<H::CodeError>> {
         let site = match Site::open(self.builder, instruction) {
             Ok(site) => site,
             Err(error) => return Err(error.widen()),
@@ -740,7 +764,7 @@ impl<'id, H: CodeHost> Writer<'id, H> {
 
     /// Recheck the reserved bytes in the view being written. A failed write
     /// leaves the instruction pending and prevents publication.
-    pub fn patch(&mut self, patch: Patch<'id>, to: Target) -> Result<(), Fault<H::Error>> {
+    pub fn patch(&mut self, patch: Patch<'id>, to: Target) -> Result<(), Fault<H::CodeError>> {
         let (site, edge) = patch.into_parts();
         self.builder.resolve(site, edge, to).map_err(Fault::widen)
     }
@@ -770,9 +794,9 @@ async fn verify_image<H>(
     image: &mut Image,
     bytes: &[u8],
     options: CompileOptions,
-) -> Result<Target, Fault<H::Error>>
+) -> Result<Target, Fault<H::VerificationError>>
 where
-    H: CodeHost,
+    H: CodeVerifier,
 {
     // Exclude work paid for other programs while counting the preflight charge.
     let Some(prior) = budget.used(Resource::VerifyWork).checked_sub(image.work) else {
@@ -793,10 +817,17 @@ where
             return Err(stop.fault());
         }
         let (mut slots, mut scratch) =
-            pin!(budget.storage(host, count, || host.verification_slots(count))).await?;
-        let result = jillclimb_flow::verify(host, &mut scratch, image, bytes, slots.as_mut());
-        drop(slots);
+            pin!(jillclimb_verification_storage::reserve(host, budget, count)).await?;
+        let view = slots.as_mut();
         if let Err(stop) = scratch.poll(host) {
+            return Err(stop.fault());
+        }
+        let result = jillclimb_flow::verify(host, &mut scratch, image, bytes, view);
+        drop(slots);
+        // Latch a stop from the destructor without hiding an earlier bad view.
+        if let Err(stop) = scratch.poll(host)
+            && !matches!(result, Err(Fault::Capacity))
+        {
             return Err(stop.fault());
         }
         if let Err(error) = result {
@@ -823,11 +854,11 @@ fn confirm_view<H>(
     budget: &mut Budget,
     checked: *const [u8],
     readable: &[u8],
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
-    budget.check(host)?;
+    budget.poll(host).map_err(Stop::fault)?;
     if !core::ptr::eq(checked, readable) {
         return Err(Fault::Capacity);
     }
@@ -839,17 +870,17 @@ fn copy_bytes<H>(
     budget: &mut Budget,
     dest: &mut [u8],
     source: &[u8],
-) -> Result<(), Fault<H::Error>>
+) -> Result<(), Fault<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
     if source.len() != dest.len() {
         return Err(Fault::Capacity);
     }
     for (part, original) in dest.chunks_mut(1024).zip(source.chunks(1024)) {
-        budget.check(host)?;
+        budget.poll(host).map_err(Stop::fault)?;
         // The equality check also establishes identical final chunk lengths.
         part.copy_from_slice(original);
     }
-    budget.check(host)
+    budget.poll(host).map_err(Stop::fault)
 }

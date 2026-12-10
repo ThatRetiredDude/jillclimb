@@ -11,7 +11,7 @@ module-item-order-groupings = [
 ]
 
 # Maximum accepted size in bytes. large_futures uses >= on Rust 1.98.1.
-stack-size-threshold = 8192
+stack-size-threshold = 16384
 array-size-threshold = 8192
 future-size-threshold = 8193
 

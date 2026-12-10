@@ -7,29 +7,32 @@ use core::pin::pin;
 use jillclimb_async_step::AsyncStep;
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
-use jillclimb_builtin::BuiltinHost;
-use jillclimb_bytecode::{
-    CallKind, FunctionId, FunctionKind, Instruction, Program, Register, UnaryOp,
-};
+use jillclimb_builtin::{BuiltinHost, ClockHost, EntropyHost};
+use jillclimb_bytecode::{CallKind, FunctionId, FunctionKind, Instruction, Program, Register};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, Source, WorkStep};
-use jillclimb_collection::{CollectionHost, Collections};
+use jillclimb_collection::{CollectionAccess, Collections};
+use jillclimb_compile_permission::StringCompilationHost;
 use jillclimb_cursor::Cursor;
 use jillclimb_derived::{Derived, Fields};
-use jillclimb_environment::{EnvironmentHost, EnvironmentId, Environments};
+use jillclimb_environment::{
+    EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer, TailScopes,
+};
 use jillclimb_extension::{ExtensionHost, HostResult, RealmSetup};
-use jillclimb_frames::{Arguments, FrameHost, Stack};
+use jillclimb_frames::{Arguments, Frame, FrameStack, Stack, StackHost};
 use jillclimb_functions::{Closure, Construction, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost, ObjectKind};
+use jillclimb_import_permission::ImportHost;
 use jillclimb_intrinsic::{
     ArrayMethod, AsyncFunctionMethod, Builtin, DisposableMethod, FunctionMethod, GeneratorMethod,
     Intrinsic,
 };
 use jillclimb_jobs::{Callbacks, JobHost, Jobs, Resumption};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host, Stop};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
+use jillclimb_realm_permission::SecondaryRealmHost;
 use jillclimb_shared_wait::Agent;
 use jillclimb_value::{ObjectId, RealmId, Value};
-use jillclimb_vm_dynamic::{Caller, Constructor, DynamicHost, Eval, FunctionCall, Outcome};
+use jillclimb_vm_dynamic::{Caller, Constructor, DynamicCompiler, Eval, FunctionCall, Outcome};
 
 // Each handler writes to the same slot. Borrow the successful step when
 // advancing and move only a fault out of the slot. Applying `?` to the
@@ -85,10 +88,10 @@ impl Activation {
     pub fn activate<H>(
         &self,
         heap: &mut Heap<H>,
-        env: &Environments<H>,
+        env: &EnvironmentArena<impl ScopeBuffer, H::Error>,
     ) -> Result<(), Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost,
+        H: HeapHost,
     {
         let realm = match self {
             Self::Guest(cursor) => env.realm(cursor.base)?,
@@ -256,9 +259,7 @@ pub enum Resume {
     Fields(Fields),
     Operand(jillclimb_operand::Resume),
     Property(jillclimb_view_reference::Resume),
-    Name {
-        typeof_name: bool,
-    },
+    Name(jillclimb_vm_name::Resume),
     Dynamic(jillclimb_vm_dynamic::Resume),
 }
 
@@ -352,14 +353,15 @@ impl Resumer {
         }
     }
 
-    fn call<H>(
+    fn call<S, V, E>(
         self,
-        stack: &mut Stack<'_, H, Activation>,
+        stack: &mut FrameStack<'_, Activation, S, V, E>,
         target: Invocation,
         asynchronous: bool,
-    ) -> Result<Flow, Fault<H::Error>>
+    ) -> Result<Flow, Fault<E>>
     where
-        H: FrameHost<Activation>,
+        S: AsRef<[Frame<Activation>]> + AsMut<[Frame<Activation>]>,
+        V: AsRef<[Value]> + AsMut<[Value]>,
     {
         let view = stack.top()?;
         let sent = view.arguments.first().copied().unwrap_or(Value::Undefined);
@@ -423,13 +425,14 @@ impl AfterAsync {
         }
     }
 
-    fn complete<H>(
+    fn complete<S, V, E>(
         self,
-        stack: &mut Stack<'_, H, Activation>,
+        stack: &mut FrameStack<'_, Activation, S, V, E>,
         result: Result<Value, Value>,
-    ) -> Result<Flow, Fault<H::Error>>
+    ) -> Result<Flow, Fault<E>>
     where
-        H: FrameHost<Activation>,
+        S: AsRef<[Frame<Activation>]> + AsMut<[Frame<Activation>]>,
+        V: AsRef<[Value]> + AsMut<[Value]>,
     {
         let Activation::Native(native) = stack.pop()? else {
             return Err(Fault::InvalidState);
@@ -471,6 +474,9 @@ pub enum Flow {
     SuperCall(SuperCall),
     Run,
     Invoke(Invocation, Input),
+    /// The native frame owns the arguments. Poll the handler after the
+    /// invocation and frame setup futures have returned.
+    Dispatch(ObjectKind, Invocation),
     Dynamic(Dynamic),
     /// Deliver a guest completion to the current caller. Terminal faults
     /// never enter this path.
@@ -498,7 +504,7 @@ impl Flow {
         args: Input,
     ) -> Result<Self, Fault<H::Error>>
     where
-        H: FrameHost<Activation> + HeapHost,
+        H: StackHost<Activation, StackError = <H as Host>::Error> + HeapHost,
     {
         let strict = if let Instruction::CallEval { strict, .. } = instruction {
             strict
@@ -569,7 +575,12 @@ impl Dynamic {
         code: DynamicCode<'_, H>,
     ) -> Result<Flow, Fault<H::Error>>
     where
-        H: FrameHost<Activation> + DynamicHost + HeapHost + ProgramHost + EnvironmentHost,
+        H: StackHost<Activation, StackError = <H as Host>::Error>
+            + DynamicCompiler
+            + HeapHost
+            + ProgramHost
+            + EnvironmentAccess<EnvironmentError = <H as Host>::Error>
+            + SecondaryRealmHost,
     {
         let DynamicCode {
             root,
@@ -614,7 +625,7 @@ impl Dynamic {
                     pin!(request.begin(host, stack.budget(), heap, environments, programs, caller))
                         .await?;
                 Self::save_root(host, stack, retained)?;
-                pin!(Self::enter(host, stack, outcome)).await
+                pin!(Self::enter(host, stack, heap, outcome)).await
             }
             Self::Function(function) => {
                 if matches!(function, FunctionCall::Start(..)) {
@@ -642,12 +653,27 @@ impl Dynamic {
     async fn enter<H>(
         host: &H,
         stack: &mut Stack<'_, H, Activation>,
+        heap: &mut Heap<H>,
         outcome: Outcome,
     ) -> Result<Flow, Fault<H::Error>>
     where
-        H: FrameHost<Activation> + DynamicHost,
+        H: StackHost<Activation, StackError = <H as Host>::Error>
+            + HeapHost
+            + StringCompilationHost,
     {
         match outcome {
+            Outcome::CompileError(rejection) => {
+                // Only a typed cause crosses this boundary. Instantiate
+                // the error in the caller's realm after compiler cleanup.
+                let step = pin!(jillclimb_vm_dynamic::reject(
+                    host,
+                    stack.budget(),
+                    heap,
+                    rejection
+                ))
+                .await?;
+                Ok(Flow::completion(None, step))
+            }
             Outcome::Error(error) => Ok(Flow::Error(error)),
             Outcome::Value(dst, value) => Ok(Flow::Complete(dst, Ok(value))),
             Outcome::Enter(cursor, registers) => {
@@ -658,7 +684,8 @@ impl Dynamic {
                     Arguments::Values(&[])
                 ))
                 .await?;
-                jillclimb_vm_dynamic::check(host, stack.budget())?;
+                jillclimb_compile_permission::authorize(host, stack.budget())
+                    .map_err(Fault::widen)?;
                 Ok(Flow::Run)
             }
         }
@@ -667,9 +694,9 @@ impl Dynamic {
     fn source<'a, H>(
         host: &H,
         stack: &'a mut Stack<'_, H, Activation>,
-    ) -> Result<Option<&'a mut Activation>, Fault<H::Error>>
+    ) -> Result<Option<&'a mut Activation>, Fault<H::StackError>>
     where
-        H: FrameHost<Activation>,
+        H: StackHost<Activation>,
     {
         stack.nearest(host, |context| match context {
             Activation::Guest(_) => true,
@@ -681,9 +708,9 @@ impl Dynamic {
         host: &H,
         stack: &mut Stack<'_, H, Activation>,
         retained: Option<CodeId>,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<H::StackError>>
     where
-        H: FrameHost<Activation>,
+        H: StackHost<Activation>,
     {
         if let Some(id) = retained {
             let Some(Activation::Guest(cursor)) = Self::source(host, stack)? else {
@@ -708,12 +735,12 @@ pub struct DynamicCode<'a, H: ProgramHost> {
 pub struct Calls<'a, H>
 where
     H: BuiltinHost
-        + EnvironmentHost
+        + EnvironmentAccess<EnvironmentError = <H as Host>::Error>
         + ProgramHost
         + JobHost
         + BigIntHost
         + BufferHost
-        + CollectionHost,
+        + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
     pub host: &'a H,
     pub heap: &'a mut Heap<H>,
@@ -731,13 +758,13 @@ impl<H> Calls<'_, H>
 where
     H: BuiltinHost
         + ExtensionHost
-        + EnvironmentHost
+        + EnvironmentAccess<EnvironmentError = <H as Host>::Error>
         + ProgramHost
         + JobHost
-        + FrameHost<Activation>
+        + StackHost<Activation, StackError = <H as Host>::Error>
         + BigIntHost
         + BufferHost
-        + CollectionHost,
+        + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
     /// Apply the checked response after releasing the host operation.
     async fn host_result(
@@ -811,7 +838,10 @@ where
         stack: &mut Stack<'_, H, Activation>,
         target: Invocation,
         args: CallArgs<'_>,
-    ) -> Result<Flow, Fault<H::Error>> {
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
+    {
         let host = self.host;
         stack.budget().charge_fuel(host, 1).await?;
         // Internal reactions enter here too. resume_await verifies the
@@ -833,7 +863,7 @@ where
         // reading the length of the argument list.
         if let Some(new) = target.new_target {
             let mut constructor = |id| {
-                jillclimb_vm_forward::is_constructor(
+                jillclimb_constructors::is_constructor(
                     host,
                     stack.budget(),
                     self.heap,
@@ -978,17 +1008,20 @@ where
         {
             let code = caller.code.ok_or(Fault::InvalidState)?;
             let program = self.programs.borrowed(code)?;
-            if jillclimb_tail_call::returns_call(self.host, view.budget, &program, caller, dst)? {
+            if jillclimb_tail_call::returns_call(self.host, view.budget, &program, caller, dst)
+                .map_err(jillclimb_policy::Stop::fault)?
+            {
                 target.destination = caller.destination;
-                let base = if caller.current == caller.base
-                    && caller.variable_scope == caller.base
-                    && caller.depth == 0
-                {
-                    Some(caller.base)
+                let previous = if caller.variable_scope == caller.base {
+                    Some(TailScopes {
+                        base: caller.base,
+                        current: caller.current,
+                        depth: caller.depth,
+                    })
                 } else {
                     None
                 };
-                return Ok(Entry::Replace(base, Tail::Guest(code)));
+                return Ok(Entry::Replace(previous, Tail::Guest(code)));
             }
         }
         Ok(Entry::Push)
@@ -1108,7 +1141,7 @@ where
     fn private_call(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        previous: Option<EnvironmentId>,
+        previous: Option<TailScopes>,
     ) -> Result<(), Fault<H::Error>> {
         let view = stack.top()?;
         let Activation::Guest(cursor) = view.context else {
@@ -1133,7 +1166,10 @@ where
         kind: ObjectKind,
         mut target: Invocation,
         args: Arguments<'_>,
-    ) -> Result<Flow, Fault<H::Error>> {
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
+    {
         let host = self.host;
         // Proxies and bound functions forward calls without entering a
         // new execution context. Their eventual target chooses its realm.
@@ -1194,17 +1230,20 @@ where
             .await?;
             return complete(host, stack, done);
         }
-        pin!(self.dispatch(stack, kind, target)).await
+        Ok(Flow::Dispatch(kind, target))
     }
 
     /// The native frame is ready. Isolate handler polling from frame
     /// preparation and forwarding to bound the native stack in debug builds.
-    async fn dispatch(
+    pub async fn dispatch(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
         kind: ObjectKind,
         target: Invocation,
-    ) -> Result<Flow, Fault<H::Error>> {
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
+    {
         let host = self.host;
         let view = stack.top()?;
         let call = Call {
@@ -1427,7 +1466,10 @@ where
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
         result: Result<Value, Value>,
-    ) -> Result<Flow, Fault<H::Error>> {
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: ClockHost<<H as Host>::Error> + ImportHost,
+    {
         let view = stack.top()?;
         let Activation::Native(native) = view.context else {
             return Err(Fault::InvalidState);
@@ -1497,25 +1539,7 @@ where
                 Resume::Property,
                 jillclimb_view_reference::resume(&mut self.views(view.budget), next, result)
             ),
-            Resume::Name { typeof_name } => {
-                view.budget.charge_fuel(host, 1).await?;
-                match result {
-                    Err(value) => return complete(host, stack, BuiltinStep::Throw(value)),
-                    Ok(value) if typeof_name => invoke!(
-                        output,
-                        Resume::Operand,
-                        jillclimb_operand::begin_unary(
-                            host,
-                            view.budget,
-                            self.heap,
-                            self.integers,
-                            UnaryOp::Typeof,
-                            value
-                        )
-                    ),
-                    Ok(value) => return complete(host, stack, BuiltinStep::Return(value)),
-                }
-            }
+            Resume::Name(next) => return pin!(self.resume_name(stack, next, result)).await,
             Resume::Operand(next) => invoke!(
                 output,
                 Resume::Operand,
@@ -1594,12 +1618,49 @@ where
         }
     }
 
+    async fn resume_name(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        next: jillclimb_vm_name::Resume,
+        result: Result<Value, Value>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let step = pin!(next.run(
+            self.host,
+            stack.budget(),
+            self.heap,
+            self.environments,
+            result
+        ))
+        .await?;
+        match step {
+            jillclimb_vm_name::Step::Access(step) => advance(self.host, stack, &step, Resume::Name),
+            jillclimb_vm_name::Step::Save(cursor, reference) => {
+                // ResolveName produces a pair of private slots in the
+                // suspended guest instruction instead of a guest value.
+                stack.budget().check(self.host)?;
+                let Activation::Native(_) = stack.pop()? else {
+                    return Err(Fault::InvalidState);
+                };
+                let view = stack.top()?;
+                let Activation::Guest(_) = view.context else {
+                    return Err(Fault::InvalidState);
+                };
+                let target = reference.target().map(EnvironmentId::index);
+                jillclimb_reference_slot::write(view.registers, cursor, reference.name(), target)?;
+                Ok(Flow::Complete(None, Ok(Value::Undefined)))
+            }
+        }
+    }
+
     async fn resume_method(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
         method: Method,
         result: Result<Value, Value>,
-    ) -> Result<Flow, Fault<H::Error>> {
+    ) -> Result<Flow, Fault<H::Error>>
+    where
+        H: ClockHost<<H as Host>::Error> + ImportHost,
+    {
         let host = self.host;
         let view = stack.top()?;
         let Activation::Native(native) = view.context else {
@@ -1834,7 +1895,7 @@ enum Tail {
 
 enum Entry {
     Push,
-    Replace(Option<EnvironmentId>, Tail),
+    Replace(Option<TailScopes>, Tail),
 }
 
 impl Entry {
@@ -1848,9 +1909,9 @@ impl Entry {
         target: &Invocation,
         registers: usize,
         args: Arguments<'_>,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<H::StackError>>
     where
-        H: FrameHost<Activation>,
+        H: StackHost<Activation>,
     {
         let frame = Activation::Native(Native {
             tail: match self {
@@ -1869,9 +1930,9 @@ impl Entry {
         frame: Activation,
         registers: usize,
         args: Arguments<'_>,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<H::StackError>>
     where
-        H: FrameHost<Activation>,
+        H: StackHost<Activation>,
     {
         match self {
             Self::Push => pin!(stack.push(host, frame, registers, args)).await,
@@ -1919,9 +1980,9 @@ pub async fn suspend<H>(
     realm: RealmId,
     destination: Option<Register>,
     step: CallStep<Resume>,
-) -> Result<Flow, Fault<H::Error>>
+) -> Result<Flow, Fault<H::StackError>>
 where
-    H: FrameHost<Activation>,
+    H: StackHost<Activation>,
 {
     let native = Native {
         destination,
@@ -1938,9 +1999,9 @@ fn advance<H, R>(
     stack: &mut Stack<'_, H, Activation>,
     step: &CallStep<R>,
     convert: impl FnOnce(R) -> Resume,
-) -> Result<Flow, Fault<H::Error>>
+) -> Result<Flow, Fault<H::StackError>>
 where
-    H: FrameHost<Activation>,
+    H: StackHost<Activation>,
     R: Copy,
 {
     let (target, input, resume) = match *step {
@@ -1977,7 +2038,7 @@ where
             resume,
         ),
     };
-    stack.budget().check(host)?;
+    stack.budget().poll(host).map_err(Stop::fault)?;
     let Activation::Native(native) = stack.top()?.context else {
         return Err(Fault::InvalidState);
     };
@@ -1993,11 +2054,11 @@ fn complete<H>(
     host: &H,
     stack: &mut Stack<'_, H, Activation>,
     done: BuiltinStep,
-) -> Result<Flow, Fault<H::Error>>
+) -> Result<Flow, Fault<H::StackError>>
 where
-    H: FrameHost<Activation>,
+    H: StackHost<Activation>,
 {
-    stack.budget().check(host)?;
+    stack.budget().poll(host).map_err(Stop::fault)?;
     let Activation::Native(native) = stack.pop()? else {
         return Err(Fault::InvalidState);
     };
@@ -2007,12 +2068,14 @@ where
     Ok(Flow::completion(destination, done))
 }
 
+/// The VM already holds these two references. Capturing them directly
+/// avoids storing a temporary constructor view across suspension.
 fn constructor_check<H>(
     host: &H,
     programs: &Programs<H>,
 ) -> impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>
 where
-    H: BuiltinHost + ProgramHost,
+    H: HeapHost + ProgramHost,
 {
-    move |budget, heap, id| jillclimb_vm_forward::is_constructor(host, budget, heap, programs, id)
+    move |budget, heap, id| jillclimb_constructors::is_constructor(host, budget, heap, programs, id)
 }

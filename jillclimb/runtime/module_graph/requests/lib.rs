@@ -2,12 +2,16 @@
 
 #![no_std]
 
+use core::convert::Infallible;
 use core::error::Error;
 use core::future::{Future, ready};
 use core::pin::pin;
 
-use jillclimb_bytecode::{Constant, ConstantId, Goal, ModuleEntry, ModuleEntryId, Program};
+use jillclimb_bytecode::{
+    BytecodeError, Constant, ConstantId, Goal, ModuleEntry, ModuleEntryId, Program,
+};
 use jillclimb_call::ErrorKind;
+use jillclimb_import_permission::ImportHost;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_table::{LinkError, ModuleKey, ModuleSlot, Position, Table, attribute};
 
@@ -17,6 +21,11 @@ use jillclimb_table::{LinkError, ModuleKey, ModuleSlot, Position, Table, attribu
 pub trait ModuleLoader: Sync {
     type Error: Error + Send + 'static;
     type ModuleBuffer: AsRef<[ModuleSlot]> + AsMut<[ModuleSlot]> + Send;
+
+    /// Keys that static requests may present to `resolve`. Keep this list
+    /// fixed across loaders for the same host. Unknown keys cause a linking
+    /// `SyntaxError`. A recognized key grants no access to any module.
+    const STATIC_IMPORT_ATTRIBUTES: &'static [&'static str] = &[];
 
     fn module_buffer(
         &self,
@@ -66,13 +75,10 @@ impl Root {
         }
     }
 
-    pub fn check<H>(self, host: &H) -> Result<(), Fault<H::Error>>
-    where
-        H: Host,
-    {
+    pub fn check<E>(self, host: &impl ImportHost) -> Result<(), Fault<E>> {
         match self {
             Self::Entry(_) => Ok(()),
-            Self::Import(_) => jillclimb_policy::require_dynamic_import(host),
+            Self::Import(_) => jillclimb_import_permission::require(host.imports()),
         }
     }
 }
@@ -148,6 +154,175 @@ impl ModuleRequest<'_> {
         };
         self.program.text(text)
     }
+
+    fn attributes_supported(
+        &self,
+        supported: &[&str],
+        mut step: impl FnMut() -> Result<(), Fault<Infallible>>,
+    ) -> Result<bool, Fault<Infallible>> {
+        'attributes: for index in 0..self.attributes() {
+            step()?;
+            let (key, _) = self
+                .attribute(index)
+                .ok_or(Fault::Bytecode(BytecodeError::Module))?;
+            'names: for name in supported {
+                step()?;
+                let mut expected = name.encode_utf16();
+                for unit in key.clone() {
+                    step()?;
+                    if expected.next() != Some(unit) {
+                        continue 'names;
+                    }
+                }
+                if expected.next().is_none() {
+                    continue 'attributes;
+                }
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+/// Only an unresolved, admitted request may cross the asynchronous boundary.
+/// Keep table access and attribute comparison out of the resolver poll.
+enum Dependency<'a> {
+    Loaded(ModuleKey),
+    Resolve(ModuleRequest<'a>),
+}
+
+impl<'a> Dependency<'a> {
+    fn prepare<H, B>(
+        table: &'a mut Table<'_, H, B>,
+        memory: &mut Budget,
+        root: Root,
+        at: Position,
+        specifier: ConstantId,
+        supported: &[&str],
+    ) -> Result<Self, LinkError<H::Error>>
+    where
+        H: Host + ImportHost,
+        B: AsRef<[u8]>,
+    {
+        attributes(table, memory, at)?;
+        let request = ModuleRequest {
+            program: table.program(at.key)?.borrowed().ok_or(Fault::Capacity)?,
+            specifier,
+            attributes: table.attributes(at)?,
+        };
+        // InnerModuleLoading checks supported keys before reusing an
+        // existing request or asking the host to load a dependency.
+        let known = request
+            .attributes_supported(supported, || {
+                memory
+                    .spend(table.host, Resource::Fuel, 1)
+                    .map_err(Stop::fault)
+            })
+            .map_err(Fault::widen)?;
+        if !known {
+            root.check(table.host)?;
+            return Err(LinkError::Guest(ErrorKind::Syntax));
+        }
+        if let Some(key) = previous(table, memory, at, specifier)? {
+            return Ok(Self::Loaded(key));
+        }
+        root.check(table.host)?;
+        Ok(Self::Resolve(request))
+    }
+}
+
+/// Suspend between graph entries. The table holds the per-module cursors
+/// and parent links used by the depth-first walk.
+struct Traversal {
+    current: Option<ModuleKey>,
+    head: Option<ModuleKey>,
+    tail: Option<ModuleKey>,
+    count: usize,
+}
+
+impl Traversal {
+    const fn new(root: ModuleKey) -> Self {
+        Self {
+            current: Some(root),
+            head: None,
+            tail: None,
+            count: 0,
+        }
+    }
+
+    /// Return one checked entry, closing completed modules in evaluation
+    /// order. A back edge leaves the active module's parent unchanged.
+    async fn advance<H, B>(
+        &mut self,
+        table: &mut Table<'_, H, B>,
+        memory: &mut Reservation<'_>,
+    ) -> Result<Option<(Position, ModuleEntry)>, Fault<H::Error>>
+    where
+        H: Host,
+        B: AsRef<[u8]>,
+    {
+        let host = table.host;
+        while let Some(key) = self.current {
+            memory.charge_fuel(host, 1).await?;
+            if !table.node(key)?.active {
+                let program = table.program(key)?;
+                if program.options().goal != Goal::Module {
+                    return Err(Fault::InvalidState);
+                }
+                program.admit(host, memory)?;
+                self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+                // Validate the reachable prefix before the next resolver call.
+                // Instantiation charges for each retained module.
+                drop(memory.reserve(host, Resource::Modules, self.count)?);
+                let bytes = program.byte_len();
+                pin!(memory.memory(host, bytes))
+                    .await
+                    .map_err(Stop::fault)?;
+                memory.grow(host, bytes)?;
+                table.node_mut(key)?.active = true;
+            }
+
+            let node = table.node(key)?;
+            if node.cursor == node.entries {
+                self.current = node.previous;
+                if let Some(last) = self.tail {
+                    table.node_mut(last)?.next = Some(key);
+                } else {
+                    self.head = Some(key);
+                }
+                self.tail = Some(key);
+                continue;
+            }
+            let at = Position {
+                key,
+                index: node.cursor,
+            };
+            let entry = table.entry(at)?;
+            let cursor = at.index.checked_add(1).ok_or(Fault::Overflow)?;
+            table.node_mut(key)?.cursor = cursor;
+            return Ok(Some((at, entry)));
+        }
+        Ok(None)
+    }
+
+    fn record<H, B>(
+        &mut self,
+        table: &mut Table<'_, H, B>,
+        at: Position,
+        target: ModuleKey,
+    ) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+        B: AsRef<[u8]>,
+    {
+        table.row_mut(at)?.target = Some(target);
+        table.node_mut(at.key)?.request = Some(target);
+        if !table.node(target)?.active {
+            table.node_mut(target)?.previous = Some(at.key);
+            self.current = Some(target);
+        }
+        Ok(())
+    }
 }
 
 /// Attach the source index used by the instance's loaded-module table.
@@ -182,81 +357,43 @@ pub async fn load<H, B, L>(
     loader: &L,
 ) -> Result<ModuleKey, LinkError<H::Error>>
 where
-    H: Host,
+    H: Host + ImportHost,
     B: AsRef<[u8]>,
     L: ModuleLoader<Error = H::Error>,
 {
     let host = table.host;
-    let mut current = Some(root.key());
-    let mut head = None;
-    let mut tail = None;
-    let mut count = 0_usize;
-    while let Some(key) = current {
-        memory.charge_fuel(host, 1).await?;
-        if !table.node(key)?.active {
-            let program = table.program(key)?;
-            if program.options().goal != Goal::Module {
-                return Err(Fault::InvalidState.into());
-            }
-            program.admit(host, memory)?;
-            count = count.checked_add(1).ok_or(Fault::Overflow)?;
-            // Validate the full reachable prefix before calling another
-            // resolver. Actual retained charges transfer on instantiation.
-            drop(memory.reserve(host, Resource::Modules, count)?);
-            let bytes = program.byte_len();
-            pin!(memory.memory(host, bytes))
-                .await
-                .map_err(Stop::fault)?;
-            memory.grow(host, bytes)?;
-            table.node_mut(key)?.active = true;
-        }
-
-        let node = table.node(key)?;
-        if node.cursor == node.entries {
-            current = node.previous;
-            if let Some(last) = tail {
-                table.node_mut(last)?.next = Some(key);
-            } else {
-                head = Some(key);
-            }
-            tail = Some(key);
-            continue;
-        }
-        let at = Position {
-            key,
-            index: node.cursor,
+    let mut traversal = Traversal::new(root.key());
+    loop {
+        let step = pin!(traversal.advance(table, memory)).await?;
+        let Some((at, entry)) = step else {
+            break;
         };
-        let entry = table.entry(at)?;
-        let cursor = at.index.checked_add(1).ok_or(Fault::Overflow)?;
-        table.node_mut(key)?.cursor = cursor;
+        let key = at.key;
         if let ModuleEntry::Request { specifier } = entry {
-            attributes(table, memory, at)?;
-            let target = if let Some(loaded) = previous(table, memory, at, specifier)? {
-                loaded
-            } else {
-                let request = ModuleRequest {
-                    program: table.program(key)?.borrowed().ok_or(Fault::Capacity)?,
-                    specifier,
-                    attributes: table.attributes(at)?,
-                };
-                root.check(host)?;
-                let resolution =
-                    pin!(memory.host_call(host, || loader.resolve(key, request))).await?;
-                root.check(host)?;
-                match resolution {
-                    ModuleResolution::Module(key) => key,
-                    ModuleResolution::Denied => {
-                        return Err(Fault::MissingCapability(Capability::ModuleLoader).into());
+            let input = Dependency::prepare(
+                table,
+                memory,
+                root,
+                at,
+                specifier,
+                L::STATIC_IMPORT_ATTRIBUTES,
+            )?;
+            let target = match input {
+                Dependency::Loaded(key) => key,
+                Dependency::Resolve(request) => {
+                    let resolution =
+                        pin!(memory.host_call(host, || loader.resolve(key, request))).await?;
+                    root.check(host)?;
+                    match resolution {
+                        ModuleResolution::Module(key) => key,
+                        ModuleResolution::Denied => {
+                            return Err(Fault::MissingCapability(Capability::ModuleLoader).into());
+                        }
+                        ModuleResolution::Rejected(kind) => return Err(LinkError::Guest(kind)),
                     }
-                    ModuleResolution::Rejected(kind) => return Err(LinkError::Guest(kind)),
                 }
             };
-            table.row_mut(at)?.target = Some(target);
-            table.node_mut(key)?.request = Some(target);
-            if !table.node(target)?.active {
-                table.node_mut(target)?.previous = Some(key);
-                current = Some(target);
-            }
+            traversal.record(table, at, target)?;
         } else if matches!(
             entry,
             ModuleEntry::Import { .. }
@@ -269,7 +406,7 @@ where
             table.row_mut(at)?.target = Some(target);
         }
     }
-    head.ok_or(LinkError::Fault(Fault::InvalidState))
+    traversal.head.ok_or(LinkError::Fault(Fault::InvalidState))
 }
 
 /// Select the same dependency for equivalent requests from one referrer,

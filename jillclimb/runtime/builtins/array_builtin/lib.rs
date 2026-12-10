@@ -3,7 +3,8 @@
 
 use core::pin::pin;
 
-use jillclimb_array_search::Method;
+use jillclimb_array_deque::Method as Deque;
+use jillclimb_array_search::Method as Search;
 use jillclimb_array_species::{array_create, array_from_values};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
@@ -44,6 +45,13 @@ enum Phase {
     Slice(jillclimb_array_slice::Resume),
     Splice(jillclimb_array_splice::Resume),
     Search(jillclimb_array_search::Resume),
+}
+
+// Each family needs only one poll site, regardless of how many methods
+// use it. This keeps result temporaries out of the native dispatch frame.
+enum Indexed {
+    Deque(Deque),
+    Search(Search),
 }
 
 pub async fn begin<H>(
@@ -132,50 +140,14 @@ where
                 jillclimb_array_edit::begin(host, budget, heap, method, call)
             );
         }
-        ArrayMethod::Push => {
-            return pin!(deque(
-                host,
-                budget,
-                heap,
-                jillclimb_array_deque::Method::Push,
-                call
-            ))
-            .await;
-        }
-        ArrayMethod::Pop => {
-            return pin!(deque(
-                host,
-                budget,
-                heap,
-                jillclimb_array_deque::Method::Pop,
-                call
-            ))
-            .await;
-        }
-        ArrayMethod::Shift => {
-            return pin!(deque(
-                host,
-                budget,
-                heap,
-                jillclimb_array_deque::Method::Shift,
-                call
-            ))
-            .await;
-        }
-        ArrayMethod::Unshift => {
-            return pin!(deque(
-                host,
-                budget,
-                heap,
-                jillclimb_array_deque::Method::Unshift,
-                call
-            ))
-            .await;
-        }
-        ArrayMethod::At => Method::At,
-        ArrayMethod::Includes => Method::Includes,
-        ArrayMethod::IndexOf => Method::IndexOf,
-        ArrayMethod::LastIndexOf => Method::LastIndexOf,
+        ArrayMethod::Push => Indexed::Deque(Deque::Push),
+        ArrayMethod::Pop => Indexed::Deque(Deque::Pop),
+        ArrayMethod::Shift => Indexed::Deque(Deque::Shift),
+        ArrayMethod::Unshift => Indexed::Deque(Deque::Unshift),
+        ArrayMethod::At => Indexed::Search(Search::At),
+        ArrayMethod::Includes => Indexed::Search(Search::Includes),
+        ArrayMethod::IndexOf => Indexed::Search(Search::IndexOf),
+        ArrayMethod::LastIndexOf => Indexed::Search(Search::LastIndexOf),
         // The enclosing native dispatcher handles other Array families.
         ArrayMethod::From
         | ArrayMethod::FromAsync
@@ -204,10 +176,16 @@ where
         | ArrayMethod::With
         | ArrayMethod::Next => return Err(Fault::Unsupported),
     };
-    invoke!(
-        Search,
-        jillclimb_array_search::begin(host, budget, heap, method, call)
-    )
+    match method {
+        Indexed::Deque(method) => invoke!(
+            Deque,
+            jillclimb_array_deque::begin(host, budget, heap, method, call)
+        ),
+        Indexed::Search(method) => invoke!(
+            Search,
+            jillclimb_array_search::begin(host, budget, heap, method, call)
+        ),
+    }
 }
 
 pub async fn resume<H>(
@@ -270,23 +248,6 @@ where
             jillclimb_array_search::resume(host, budget, heap, next, call, value)
         ),
     }
-}
-
-async fn deque<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    method: jillclimb_array_deque::Method,
-    call: Call<'_>,
-) -> Result<Step, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    Ok(pin!(jillclimb_array_deque::begin(
-        host, budget, heap, method, call
-    ))
-    .await?
-    .map_resume(|next| Resume(Phase::Deque(next))))
 }
 
 async fn construct<H>(

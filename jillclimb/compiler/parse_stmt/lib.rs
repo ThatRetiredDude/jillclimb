@@ -1,11 +1,13 @@
 //! Statement grammar. Each step emits at most one node on the parser's explicit stack.
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_lexer::{Kind as TokenKind, Token, identifier_chars};
 use jillclimb_parse_core::{
-    Action, Error, Form, FunctionKind, Mark, ParseError, Reader, Rule, reserved,
+    Action, Error, Form, FunctionKind, GrammarSyntax, Mark, ParseError, Reader, Rule, reserved,
 };
-use jillclimb_policy::{Budget, Host, Resource};
+use jillclimb_policy::{Budget, Cancellation, Resource};
 use jillclimb_syntax::{Id, Kind, Node, Span};
 
 const EXPRESSION: Rule = Rule::Expression {
@@ -127,11 +129,11 @@ impl State {
                     self.finish(reader, decl.kind)
                 } else {
                     reader.emit(decl.kind, decl.mark, Span::default())?;
-                    self.phase = Phase::ForHead(decl.head, true);
+                    self.phase = Phase::ForHead(decl.head, ForOf::Allowed);
                     Ok(Action::Next)
                 }
             }
-            Phase::ForHead(head, allow_of) => self.for_tail(reader, head, allow_of),
+            Phase::ForHead(head, for_of) => self.for_tail(reader, head, for_of),
             Phase::ForTest => {
                 reader.expect(";")?;
                 self.for_optional(reader, ")", Phase::Test(Kind::For))
@@ -172,9 +174,6 @@ impl State {
         } else if next.kind == TokenKind::Eof {
             reader.bump()?;
             return self.finish(reader, kind);
-        }
-        if kind == Kind::Module && next.raw == "@" {
-            return Ok(self.call(Rule::Class(Form::ModuleClass), Phase::List(kind)));
         }
         if kind == Kind::Module
             && (next.raw == "export"
@@ -238,9 +237,9 @@ impl State {
                 reader.bump()?;
                 Ok(self.call(Rule::Block, Phase::Try))
             }
-            "class" | "@" if list => Ok(self.call(Rule::Class(Form::Declaration), Phase::Pass)),
+            "class" if list => Ok(self.call(Rule::Class(Form::Declaration), Phase::Pass)),
             "function" if list => Ok(self.call(Rule::Function(Form::Declaration), Phase::Pass)),
-            "const" | "class" | "function" | "@" => Err(Error::Syntax(token.start)),
+            "const" | "class" | "function" => Err(Error::Syntax(token.start)),
             "async" if reader.lookahead()?.raw == "function" && !reader.lookahead()?.newline => {
                 if !list {
                     return Err(Error::Syntax(token.start));
@@ -454,29 +453,45 @@ impl State {
         }
         let next = reader.peek()?;
         if next.raw == ";" && head == Head::For {
-            return self.for_optional(reader, ";", Phase::ForHead(head, false));
+            return self.for_optional(reader, ";", Phase::ForHead(head, ForOf::Restricted));
         }
         // §14.7.5 restricts only the raw lookahead of an expression head.
-        let allow_of = next.raw != "let"
-            && (head == Head::ForAwait || next.raw != "async" || reader.lookahead()?.raw != "of");
+        let for_of = if next.raw == "let" {
+            ForOf::Restricted
+        } else if head != Head::ForAwait && next.raw == "async" && reader.lookahead()?.raw == "of" {
+            ForOf::BareAsync
+        } else {
+            ForOf::Allowed
+        };
         let init = Rule::Expression {
             min: 0,
             allow_in: false,
         };
-        Ok(self.call(init, Phase::ForHead(head, allow_of)))
+        Ok(self.call(init, Phase::ForHead(head, for_of)))
     }
 
     fn for_tail(
         &mut self,
         reader: &mut Reader<'_, '_>,
         head: Head,
-        allow_of: bool,
+        for_of: ForOf,
     ) -> Result<Action, Error> {
         let token = reader.bump()?;
         match token.raw {
             ";" if head == Head::For => self.for_optional(reader, ";", Phase::ForTest),
             "in" if head == Head::For => Ok(self.call(EXPRESSION, Phase::Test(Kind::ForIn))),
-            "of" if allow_of => {
+            "of" => {
+                match for_of {
+                    ForOf::Allowed => {}
+                    ForOf::Restricted => return Err(Error::Syntax(token.start)),
+                    ForOf::BareAsync => {
+                        return Err(Error::Grammar {
+                            offset: token.start,
+                            cause: GrammarSyntax::AsyncForOf,
+                        });
+                    }
+                }
+
                 let kind = if head == Head::ForAwait {
                     Kind::ForAwaitOf
                 } else {
@@ -544,7 +559,7 @@ enum Phase {
     Binding(Binding),
     Initializer(Binding),
     Bindings(Declaration),
-    ForHead(Head, bool),
+    ForHead(Head, ForOf),
     ForTest,
 }
 
@@ -570,6 +585,13 @@ enum Head {
     Statement,
     For,
     ForAwait,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ForOf {
+    Allowed,
+    Restricted,
+    BareAsync,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -615,9 +637,9 @@ impl<'a> Control<'a> {
         budget: &mut Budget,
         mut index: usize,
         statement: Node,
-    ) -> Result<(), ParseError<H::Error>>
+    ) -> Result<(), ParseError<Infallible>>
     where
-        H: Host,
+        H: Cancellation,
     {
         let name = statement.first_child.map(|id| self.name(id)).transpose()?;
         let defines_label = statement.kind == Kind::Label;
@@ -631,7 +653,7 @@ impl<'a> Control<'a> {
         let mut ancestor = statement.parent;
         let mut iteration = false;
         while let Some(id) = ancestor {
-            budget.charge(host, Resource::ParseWork, 1)?;
+            budget.spend(host, Resource::ParseWork, 1)?;
             if id.index() <= index {
                 return Err(Error::InvalidState.into());
             }
@@ -645,7 +667,7 @@ impl<'a> Control<'a> {
                 if let Some(name) = name {
                     let other = self.name(node.first_child.ok_or(Error::InvalidState)?)?;
                     let bytes = name.len().checked_add(other.len()).ok_or(Error::Overflow)?;
-                    budget.charge(host, Resource::ParseWork, bytes)?;
+                    budget.spend(host, Resource::ParseWork, bytes)?;
                     if identifier_chars(name).eq(identifier_chars(other)) {
                         if defines_label || (statement.kind == Kind::Continue && !iteration) {
                             return Err(ParseError::Syntax(offset));
@@ -689,13 +711,13 @@ pub fn check<H>(
     budget: &mut Budget,
     source: &str,
     nodes: &[Node],
-) -> Result<(), ParseError<H::Error>>
+) -> Result<(), ParseError<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
     let control = Control { nodes, source };
     for (index, node) in nodes.iter().enumerate() {
-        budget.charge(host, Resource::ParseWork, 1)?;
+        budget.spend(host, Resource::ParseWork, 1)?;
         if matches!(node.kind, Kind::Break | Kind::Continue | Kind::Label) {
             control.target(host, budget, index, *node)?;
         } else if matches!(node.kind, Kind::Using | Kind::AwaitUsing) {

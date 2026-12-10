@@ -3,6 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "parked_owner",
     src = "lib.rs",
+    uses_services = [
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/entropy",
+    ],
     visibility = ["//jillclimb/runtime/activation_snapshot:__pkg__"],
     deps = [
         "//jillclimb/runtime/activation_site",

@@ -2,6 +2,7 @@
 //! array and extracted string is created in one unpublished heap batch.
 #![no_std]
 
+use core::iter::once;
 use core::pin::pin;
 
 use jillclimb_array_like::{array_from_list, create_index, list_capacity};
@@ -11,6 +12,7 @@ use jillclimb_intrinsic::LocaleMethod;
 use jillclimb_language_tag::{Keyword, LanguageTag};
 use jillclimb_locale_data::Week;
 use jillclimb_locale_options::fault;
+use jillclimb_number_locale::Locale;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_value::{StringId, Value};
 
@@ -24,6 +26,7 @@ enum Answer {
         list: bool,
     },
     Names(&'static [&'static str]),
+    NumberingSystem(&'static str),
     Direction(Option<&'static str>),
     Week(Week),
 }
@@ -118,9 +121,13 @@ impl Answer {
             };
             return Ok(Self::Names(orders));
         }
-        // TODO(anp) Use NumberFormat's locale data once any installed
-        // locale has a default numbering system other than Latin.
-        Ok(Self::Names(&["latn"]))
+        // NumberingSystemsOfLocale uses the first NumberFormat preference
+        // for a prefix match. Unmatched requests always return Latin digits.
+        let name = match jillclimb_intl_available::lookup(raw, Locale::lookup) {
+            Some(locale) => locale.system(None).name(),
+            None => "latn",
+        };
+        Ok(Self::NumberingSystem(name))
     }
 
     fn size<H>(&self, host: &H, budget: &mut Budget) -> Result<Size, Fault<H::Error>>
@@ -131,6 +138,7 @@ impl Answer {
         match *self {
             Self::Value(_) => {}
             Self::Names(names) => return Size::strings(host, budget, names.iter().copied()),
+            Self::NumberingSystem(name) => return Size::strings(host, budget, once(name)),
             Self::Field { list, length, .. } => {
                 let (slots, units) = if list {
                     list_capacity(1).ok_or(Fault::Overflow)?
@@ -163,6 +171,7 @@ impl Answer {
         match *self {
             Self::Value(v) => Ok(v),
             Self::Names(names) => strings(host, budget, heap, names.iter().copied()),
+            Self::NumberingSystem(name) => strings(host, budget, heap, once(name)),
             Self::Direction(dir) => record(host, budget, heap, direction_fields(dir)),
             Self::Week(week) => {
                 let list = array_from_list(host, budget, heap, &[])?;

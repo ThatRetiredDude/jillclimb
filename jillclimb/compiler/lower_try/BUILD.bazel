@@ -9,7 +9,6 @@ interpreter_library(
         "//jillclimb/compiler/lower_pattern",
         "//jillclimb/compiler/lower_resource",
         "//jillclimb/compiler/syntax",
-        "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/policy",
     ],
 )

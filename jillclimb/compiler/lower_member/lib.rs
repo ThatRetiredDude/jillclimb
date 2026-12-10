@@ -4,11 +4,10 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{
-    BinaryOp, CallKind, CodeHost, Condition, Constant, Cursor, Forward, Instruction, Register,
-    Target,
+use jillclimb_lower_core::{
+    BinaryOp, CallKind, Condition, Constant, Cursor, Emitter, Forward, Instruction, Pass, Register,
+    Slot, Target, Task,
 };
-use jillclimb_lower_core::{Pass, Slot, Task};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Node};
 
@@ -45,9 +44,9 @@ struct Arguments {
 impl Arguments {
     /// Move any already evaluated arguments into the private list. Their
     /// window can then serve as scratch space for the rest of the call.
-    fn list<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<Infallible>>
+    fn list<W, F>(self, pass: &mut Pass<'_, W, F>, dst: Register) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task> + Slot<Step>,
     {
         let list = pass.begin_cursor()?;
@@ -78,9 +77,9 @@ impl Arguments {
 
     /// Store interleaved cooked and raw constants before lowering substitutions.
     /// Only substitutions appear in the argument window after the template object.
-    fn template<H, F>(&mut self, pass: &mut Pass<'_, H, F>) -> Result<(), Fault<Infallible>>
+    fn template<W, F>(&mut self, pass: &mut Pass<'_, W, F>) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let node = pass.take(self.next.ok_or(Fault::InvalidState)?)?;
@@ -133,13 +132,13 @@ enum Invocation {
     Super,
 }
 
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn start<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     if node.kind == Kind::Template {
@@ -175,46 +174,13 @@ where
     suffix(pass, dst, node, Role::Value, None)
 }
 
-/// Capture a callable and its receiver at the point the reference is
-/// evaluated. Class decorators invoke the pair only after element definition.
-pub fn capture<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    dst: Register,
-    id: Id,
-) -> Result<(), Fault<Infallible>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step>,
-{
-    let id = pass.ungroup(id)?;
-    let node = pass.node(id)?;
-    let receiver = pass.after(dst)?;
-    if node.kind == Kind::Identifier {
-        return named_reference(pass, dst, receiver, id);
-    }
-    if property(pass, node)? {
-        return pass.push(dst, Step(Operation::Suffix(id, Role::Receiver, None)));
-    }
-    // Value expressions may clobber the entire suffix, including the
-    // receiver register. Clear it after the expression has finished.
-    let constant = pass.constant(Constant::Undefined)?;
-    pass.push(
-        dst,
-        Task::Emit(Instruction::LoadConstant {
-            dst: receiver,
-            constant,
-        }),
-    )?;
-    pass.push(dst, Task::Node(id))
-}
-
-pub fn resume<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn resume<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     step: Step,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     match step.0 {
@@ -372,15 +338,15 @@ where
     }
 }
 
-fn suffix<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn suffix<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
     role: Role,
     short: Option<Target>,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let first = node.first_child.ok_or(Fault::InvalidState)?;
@@ -423,7 +389,7 @@ where
                 Task::Emit(if matches!(role, Role::Delete { .. }) {
                     Instruction::DeleteSuper
                 } else {
-                    reference.get(dst)
+                    reference.get(dst, node.strict)
                 })
             });
         }
@@ -494,20 +460,24 @@ where
 
 /// Resolve once. A getter or @@unscopables hook can change the property
 /// or its visibility without changing this call's base.
-fn named_reference<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn named_reference<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     receiver: Register,
     id: Id,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     let node = pass.take(id)?;
     let name = pass.name(node)?;
     let reference = pass.resolve(name)?;
-    pass.emit(Instruction::GetResolved { dst, reference })?;
+    pass.emit(Instruction::GetResolved {
+        dst,
+        reference,
+        strict: pass.strict_read(node.strict),
+    })?;
     pass.emit(Instruction::WithBase {
         dst: receiver,
         reference,
@@ -515,9 +485,9 @@ where
     pass.end_reference(reference)
 }
 
-fn property<H, F>(pass: &Pass<'_, H, F>, mut node: Node) -> Result<bool, Fault<Infallible>>
+fn property<W, F>(pass: &Pass<'_, W, F>, mut node: Node) -> Result<bool, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     if node.kind == Kind::Chain {
@@ -526,13 +496,13 @@ where
     Ok(matches!(node.kind, Kind::Member | Kind::OptionalMember))
 }
 
-fn branch<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn branch<W, F>(
+    pass: &mut Pass<'_, W, F>,
     test: Register,
     guard: Option<Target>,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     if let Some(target) = guard {

@@ -4,7 +4,9 @@ interpreter_library(
     name = "errors",
     src = "lib.rs",
     visibility = [
+        "//jillclimb/compiler/lower_core:__pkg__",
         "//jillclimb/runtime/bytecode:__subpackages__",
         "//jillclimb/runtime/policy:__pkg__",
+        "//tests/suites/bytecode:__pkg__",
     ],
 )

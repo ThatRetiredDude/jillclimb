@@ -2,17 +2,12 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 
 additional_suite(
     name = "chakra",
-    src = "test.rs",
     # The million-element array takes several minutes in unoptimized builds.
     size = "enormous",
+    src = "test.rs",
     count = 48,
     digest = "0ee228c6914c990f8a6d1832c6562cd8c32e5249617f8cc993c24872409c14dd",
     known_failures = [
-        "test/Array/array_ctr.js",
-        "test/Array/array_init.js",
-        "test/Array/array_length.js",
-        "test/Array/array_slice.js",
-        "test/Array/array_splice2.js",
         "test/Array/nativeFloatArray_sort.js",
         "test/Array/protoLookupWithGetters.js",
         "test/Array/shift_unshift.js",

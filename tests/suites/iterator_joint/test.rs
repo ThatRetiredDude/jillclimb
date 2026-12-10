@@ -6,7 +6,8 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, WorkStep};
 use jillclimb_heap::{GeneratorState, Heap, JointItem, JointKind, ObjectKind, ZipMode};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Budget, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    Budget, CompileOptions, ExecutionError, Fault, Limit, ObjectId, Policy, Realm, Resource, Value,
+    compile,
 };
 use jillclimb_intrinsic::{Builtin, FunctionMethod, Intrinsic, IteratorMethod, WellKnownSymbol};
 use jillclimb_iterator_joint_step::Resume;
@@ -642,6 +643,42 @@ fn parked_window_and_nested_join() {
     );
 }
 
+/// Padding cannot create a row after the last real yield, even when
+/// every column is undefined. Concat must then open the tail exactly once.
+#[test]
+fn exhausted_columns_do_not_extend_a_restored_iterator() {
+    replay(
+        r#"
+        let calls = '', remaining = 2;
+        const empty = {
+            next(){ calls += 'e'; return {done:true, get value(){throw 1}} },
+            return(){ throw 2 }
+        };
+        const more = {
+            next(){ calls += 'm'; return {done: remaining-- === 0} },
+            return(){ throw 3 }
+        };
+        const tail = {[Symbol.iterator](){ calls += 't'; return [7].values() }};
+        const key = Symbol(), mode = {mode:'longest'};
+        const zipped = Iterator.zipKeyed({empty, [key]:more}, mode);
+        const sequence = Iterator.concat(zipped, tail);
+        function valid(row) {
+            return !row.done && Object.getPrototypeOf(row.value) === null &&
+                Object.hasOwn(row.value,'empty') && row.value.empty === undefined &&
+                Object.hasOwn(row.value,key) && row.value[key] === undefined;
+        }
+        const first = sequence.next();
+        calls === 'em' && valid(first);
+        "#,
+        r#"
+        const second = sequence.next();
+        calls === 'emm' && valid(second) && valid(first) &&
+            second.value !== first.value && sequence.next().value === 7 &&
+            sequence.next().done && zipped.next().done && calls === 'emmmt';
+        "#,
+    );
+}
+
 fn replay(before: &str, after: &str) {
     let compile_source = |source: &str| {
         run(compile(
@@ -725,6 +762,185 @@ fn nested_traps() {
     );
 }
 
+fn create_pair(
+    heap: &mut Heap<Local>,
+    budget: &mut Budget,
+    kind: JointKind,
+) -> (ObjectId, JointItem) {
+    let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 5;
+    run(heap.reserve(&Local, budget, slots, 0)).unwrap();
+    heap.initialize_roots(&Local, budget).unwrap();
+    let object = heap
+        .create_object(&Local, budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::IteratorHelperPrototype, object)
+        .unwrap();
+    let next = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call));
+    let method = heap.create_object(&Local, budget, next, None).unwrap();
+    let item = JointItem {
+        object,
+        method: Some(method),
+        key: None,
+        padding: Value::Undefined,
+        done: false,
+    };
+    let id = heap
+        .create_joint_iterator(&Local, budget, kind, 2, |_| Ok(item))
+        .unwrap();
+
+    (id, item)
+}
+
+fn prepare_pair(heap: &mut Heap<Local>, budget: &mut Budget, id: ObjectId) -> Resume {
+    let call = Call {
+        receiver: Value::Object(id),
+        new_target: None,
+        args: &[],
+    };
+    let work = run(jillclimb_iterator_joint_step::begin(
+        &Local,
+        budget,
+        heap,
+        IteratorMethod::HelperNext,
+        call,
+    ))
+    .unwrap();
+    let WorkStep::Prepare {
+        slots: 2,
+        resume: prepare,
+    } = work
+    else {
+        panic!("{work:?}")
+    };
+    prepare
+}
+
+/// Every cut between preparing a row and closing after a guest throw stops
+/// outside the guest. Only the fully funded close completes the helper.
+#[test]
+fn a_fuel_cut_never_publishes_a_partial_close() {
+    let attempt = |limits: &Policy| {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(limits);
+        let (id, item) = create_pair(&mut heap, &mut budget, JointKind::Zip(ZipMode::Shortest));
+        let prepare = prepare_pair(&mut heap, &mut budget, id);
+        let slots = heap.slot_count().unwrap();
+        let start = budget.used(Resource::Fuel);
+        let marker = Value::Object(item.object);
+        let mut row = [Value::Null; 2];
+        let step = run(prepare.resume(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut row,
+            Ok(Value::Undefined),
+        ));
+        let outcome = match step {
+            Ok(WorkStep::Run(CallStep::Call {
+                callee,
+                receiver,
+                resume,
+                ..
+            })) => {
+                assert_eq!(Some(callee), item.method);
+                assert_eq!(receiver, marker);
+                run(resume.resume(&Local, &mut budget, &mut heap, &mut row, Err(marker)))
+            }
+            Err(fault) => Err(fault),
+            Ok(other) => panic!("{other:?}"),
+        };
+        let ObjectKind::JointIterator(joint) = heap.kind(id).unwrap() else {
+            panic!("lost helper");
+        };
+        assert_eq!(row, [Value::Null; 2]);
+        assert_eq!(heap.slot_count().unwrap(), slots);
+
+        match outcome {
+            Err(Fault::Exhausted(Resource::Fuel)) => {
+                assert_ne!(joint.state, GeneratorState::Completed);
+                assert!(matches!(
+                    budget.check(&Local),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                ));
+            }
+            Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(thrown)))) => {
+                assert_eq!(thrown, marker);
+                assert_eq!(joint.state, GeneratorState::Completed);
+                assert!(heap.joint_item(id, 0).unwrap().done);
+            }
+            other => panic!("{other:?}"),
+        }
+        (start, budget.used(Resource::Fuel), joint.state)
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (start, end, state) = attempt(&policy);
+        assert_eq!(state, GeneratorState::Completed);
+        assert!(start < end);
+        let mut limited = policy.clone();
+        for fuel in start..=end {
+            limited.set(Resource::Fuel, Limit::Finite(fuel));
+            let (began, spent, state) = attempt(&limited);
+            assert_eq!(began, start);
+            assert!(spent <= fuel);
+            assert_eq!(state == GeneratorState::Completed, fuel == end);
+        }
+    }
+}
+
+/// A prepared zip cannot enter a concat with the same local ID. A
+/// shortest zip cannot treat a retired input as a source of padding.
+#[test]
+fn resumed_step_rechecks_the_kind_and_live_input() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        let (id, item) = create_pair(&mut heap, &mut budget, JointKind::Zip(ZipMode::Shortest));
+        let prepare = prepare_pair(&mut heap, &mut budget, id);
+        let mut other = Heap::new();
+        let mut second = Budget::new(&policy);
+        let (same, _) = create_pair(&mut other, &mut second, JointKind::Concat(None));
+        assert_eq!(id, same);
+        let mut row = [Value::Null; 2];
+        let wrong = run(prepare.resume(
+            &Local,
+            &mut second,
+            &mut other,
+            &mut row,
+            Ok(Value::Undefined),
+        ));
+        assert!(matches!(wrong, Err(Fault::InvalidState)));
+        assert_eq!(row, [Value::Null; 2]);
+        assert!(matches!(other.kind(same), Ok(ObjectKind::JointIterator(j))
+            if j.state == GeneratorState::SuspendedStart));
+
+        let first = run(prepare.resume(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut row,
+            Ok(Value::Undefined),
+        ))
+        .unwrap();
+        let WorkStep::Run(CallStep::Call { resume, .. }) = first else {
+            panic!("{first:?}")
+        };
+        heap.finish_joint_item(&Local, &mut budget, id, 1).unwrap();
+        let slots = heap.slot_count().unwrap();
+        let next = run(resume.resume(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &mut row,
+            Ok(Value::Object(item.object)),
+        ));
+        assert!(matches!(next, Err(Fault::InvalidState)));
+        assert_eq!(row, [Value::Undefined, Value::Null]);
+        assert_eq!(heap.slot_count().unwrap(), slots);
+        assert!(matches!(heap.kind(id), Ok(ObjectKind::JointIterator(j))
+            if j.state == GeneratorState::Executing));
+    }
+}
+
 /// Each resumed row needs the entire prepared register window. Invalid
 /// views must neither write a prefix nor request another guest call.
 #[test]
@@ -732,52 +948,26 @@ fn changed_registers_do_not_consume_a_row() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut heap = Heap::new();
         let mut budget = Budget::new(&policy);
-        let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 5;
-        run(heap.reserve(&Local, &mut budget, slots, 0)).unwrap();
-        heap.initialize_roots(&Local, &mut budget).unwrap();
-        let object = heap
-            .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
-            .unwrap();
-        heap.install_intrinsic(Intrinsic::IteratorHelperPrototype, object)
-            .unwrap();
-        let next = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call));
-        let method = heap.create_object(&Local, &mut budget, next, None).unwrap();
-        let item = JointItem {
-            object,
-            method: Some(method),
-            key: None,
-            padding: Value::Undefined,
-            done: false,
-        };
-        let id = heap
-            .create_joint_iterator(
+        let (id, item) = create_pair(&mut heap, &mut budget, JointKind::Zip(ZipMode::Shortest));
+        let object = item.object;
+        let method = item.method.unwrap();
+        for receiver in [Value::Null, Value::Object(object)] {
+            let result = run(jillclimb_iterator_joint_step::begin(
                 &Local,
                 &mut budget,
-                JointKind::Zip(ZipMode::Shortest),
-                2,
-                |_| Ok(item),
-            )
-            .unwrap();
-        let call = Call {
-            receiver: Value::Object(id),
-            new_target: None,
-            args: &[],
-        };
-        let work = run(jillclimb_iterator_joint_step::begin(
-            &Local,
-            &mut budget,
-            &mut heap,
-            IteratorMethod::HelperNext,
-            call,
-        ))
-        .unwrap();
-        let WorkStep::Prepare {
-            slots: 2,
-            resume: prepare,
-        } = work
-        else {
-            panic!("{work:?}")
-        };
+                &mut heap,
+                IteratorMethod::HelperNext,
+                Call {
+                    receiver,
+                    new_target: None,
+                    args: &[],
+                },
+            ));
+            assert!(matches!(result, Err(Fault::InvalidState)));
+            assert!(matches!(heap.kind(id), Ok(ObjectKind::JointIterator(j))
+                    if j.state == GeneratorState::SuspendedStart));
+        }
+        let prepare = prepare_pair(&mut heap, &mut budget, id);
         let mut respond =
             |pending: Resume, heap: &mut Heap<Local>, window: &mut [Value], result| {
                 run(pending.resume(&Local, &mut budget, heap, window, result))
@@ -854,4 +1044,109 @@ fn exercise_frames(source: &'static str) {
         run(realm.execute(&code)),
         Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
     ));
+}
+
+/// Input and option failures report the rejected role without observing
+/// object conversion hooks, symbol descriptions or later options.
+#[test]
+fn rejects_inputs_without_guest_conversion() {
+    check(
+        r#"
+        const T = TypeError;
+        TypeError = function(){throw 1};
+        let calls = 0;
+        const opaque = new Proxy({}, { get(){calls++; throw 2} });
+        function reject(op, message) {
+            try {op(); throw 3}
+            catch(e) {
+                if (!(e instanceof T) || e.message !== message) throw 4;
+                const d = Object.getOwnPropertyDescriptor(e, 'message');
+                if (!d.writable || !d.configurable || d.enumerable || d.value !== message) throw 5;
+            }
+        }
+        reject(() => Iterator.concat([], Symbol.match), 'Symbol(Symbol.match) is not an object');
+        reject(() => Iterator.from(Symbol('hidden')), 'symbol is not a string or an object');
+        reject(() => Iterator.from({[Symbol.iterator]:opaque}), 'object is not a function');
+        reject(() => Iterator.concat({[Symbol.iterator]:-42}), '-42 is not a function');
+        reject(() => Iterator.from({[Symbol.iterator](){return null}}), 'null is not an object');
+        for (let zip of [Iterator.zip, Iterator.zipKeyed]) {
+            reject(() => zip(0, opaque), '0 is not an object');
+            reject(() => zip([], 1), 'Options is not an object');
+            reject(() => zip(opaque, {mode:'custom',get padding(){calls++}}),
+                   'custom is not a valid value for option mode');
+            reject(() => zip(opaque, {mode:opaque}), 'object is not a valid value for option mode');
+            reject(() => zip(opaque, {mode:'longest',padding:23n}),
+                   'bigint is not a valid value for option padding');
+            for (let bad of ['\udfff','\0','x'.repeat(256)]) {
+                reject(() => zip(opaque, {mode:bad}), 'string is not a valid value for option mode');
+            }
+        }
+        calls === 0;
+        "#,
+    );
+}
+
+/// Acquisition failures close only opened iterators in reverse order.
+/// Guest throws are forwarded verbatim even when a close also throws.
+#[test]
+fn protocol_errors_survive_close_without_repeating_effects() {
+    check(
+        r#"
+        const marker = new TypeError('original');
+        let log = '';
+        function input(k) {
+            return {next(){throw 1},return(){log+=k; throw 2}};
+        }
+        function* sources(bad) {
+            try {yield input('a'); yield input('b'); yield bad}
+            finally {log+='o'}
+        }
+        function collect(bad) {
+            log = '';
+            try {Iterator.zip(sources(bad))}
+            catch(e){return e}
+            throw 3;
+        }
+        const obj = {get [Symbol.iterator]() {log+='g';return true}};
+        const first = collect(obj);
+        if (log!=='gbao' || first.message !== 'true is not a function') throw 4;
+        const second = collect({[Symbol.iterator](){log+='m';return Symbol.iterator}});
+        if (log!=='mbao' || second.message !== 'Symbol(Symbol.iterator) is not an object') throw 5;
+        const third = collect({get [Symbol.iterator](){log+='g';throw marker}});
+        if (log!=='gbao' || third!==marker) throw 6;
+        const h = Iterator.concat({[Symbol.iterator](){return {next(){return 2}}}});
+        let last;
+        try {h.next()} catch(e){last=e}
+        first instanceof TypeError && second instanceof TypeError && last instanceof TypeError &&
+            last.message === 'iterator.next() returned a non-object value' && h.next().done;
+        "#,
+    );
+}
+
+/// Restored iterators use the original error prototype and retained
+/// opening method. A caught protocol error cannot replenish fuel.
+#[test]
+fn restored_failure_and_message_keep_their_identities_and_cost() {
+    replay(
+        r#"
+        const original = TypeError;
+        TypeError = 0;
+        let n = 0, old;
+        try { Iterator.zip([], {mode:'Invalid'}) }
+        catch (e) { old = e; }
+        const ref = old;
+        const bad = {[Symbol.iterator]() { n++; return Symbol.isConcatSpreadable; }};
+        const lazy = Iterator.concat(bad);
+        bad[Symbol.iterator] = function(){throw 1};
+        old instanceof original && n === 0;
+        "#,
+        r#"
+        let actual;
+        try { lazy.next(); } catch(e) { actual = e; }
+        actual instanceof original && old === ref && actual !== ref && n === 1 &&
+            ref.message === 'Invalid is not a valid value for option mode' &&
+            actual.message === 'Symbol(Symbol.isConcatSpreadable) is not an object' &&
+            lazy.next().done;
+        "#,
+    );
 }

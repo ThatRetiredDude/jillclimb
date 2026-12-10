@@ -4,7 +4,7 @@
 use jillclimb_access_vm::{Action, new_array, new_object};
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind};
-use jillclimb_heap_test_host::{Local, ready};
+use jillclimb_heap_test_host::{Local, assert_intrinsic_error, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_policy::{Budget, Policy};
 use jillclimb_property::{Descriptor, Kind};
@@ -63,6 +63,11 @@ fn result(step: BuiltinStep) -> Value {
 #[test]
 fn arrays() {
     let (mut budget, mut heap) = realm();
+    let proto = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::RangeErrorPrototype, proto)
+        .unwrap();
     let obj = result(ready(new_array(&Local, &mut budget, &mut heap)).unwrap());
     let key = result(direct(
         &mut budget,
@@ -85,19 +90,17 @@ fn arrays() {
         value
     );
     let length = Value::String(heap.intern_str(&Local, &mut budget, "length").unwrap());
-    assert_eq!(
-        direct(
-            &mut budget,
-            &mut heap,
-            obj,
-            length,
-            Action::Set {
-                value: Value::Number(-1.0),
-                strict: false
-            }
-        ),
-        BuiltinStep::Error(ErrorKind::Range)
+    let step = direct(
+        &mut budget,
+        &mut heap,
+        obj,
+        length,
+        Action::Set {
+            value: Value::Number(-1.0),
+            strict: false,
+        },
     );
+    assert_intrinsic_error(&heap, step, ErrorKind::Range);
     assert_eq!(
         result(direct(&mut budget, &mut heap, obj, length, Action::Get)),
         Value::Number(1.0)
@@ -630,10 +633,7 @@ fn observable_length_assignment() {
         value,
         strict: true,
     };
-    for (second, expected, final_length) in [
-        (1.0, BuiltinStep::Error(ErrorKind::Range), 0),
-        (2.0, BuiltinStep::Return(value), 2),
-    ] {
+    for (second, final_length) in [(1.0, 0), (2.0, 2)] {
         let mut step = ready(resolved(
             &Local,
             &mut budget,
@@ -664,7 +664,11 @@ fn observable_length_assignment() {
             ))
             .unwrap();
         }
-        assert_eq!(complete(step), expected);
+        if final_length == 0 {
+            assert_intrinsic_error(&heap, complete(step), ErrorKind::Range);
+        } else {
+            assert_eq!(complete(step), BuiltinStep::Return(value));
+        }
         assert_eq!(
             heap.kind(array).unwrap(),
             ObjectKind::Array {

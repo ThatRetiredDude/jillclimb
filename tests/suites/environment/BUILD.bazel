@@ -1,4 +1,5 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "environment_test",
@@ -6,7 +7,29 @@ host_test(
     deps = [
         "//jillclimb/runtime/environment",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/realm_permission",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
+    ],
+)
+
+host_test(
+    name = "providers",
+    src = "providers.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/environment",
+        "//tests/conformance/host",
+        "//tests/suites/environment/scope_provider",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+compile_fail_test(
+    name = "scope_clients",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/policy",
     ],
 )

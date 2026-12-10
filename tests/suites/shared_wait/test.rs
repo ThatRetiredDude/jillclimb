@@ -2,7 +2,6 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::convert::Infallible;
 use std::num::NonZeroU32;
 use std::pin::pin;
 use std::sync::Barrier;
@@ -10,16 +9,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_interpreter::{Budget, Fault, Host, Limit, Policy, Resource, WaitQueue, WaitSlot};
-use jillclimb_shared_wait::{Agent, Delivery, Reason, WaitBlock};
+use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource};
+use jillclimb_shared_wait::{Agent, Delivery, Reason, WaitBlock, WaitQueue, WaitSlot};
 
 #[derive(Default)]
 struct Runner(AtomicBool);
 
-impl Host for Runner {
-    type Error = Infallible;
-
-    fn cancelled(&self) -> bool {
+impl Cancellation for Runner {
+    fn is_cancelled(&self) -> bool {
         self.0.load(SeqCst)
     }
 }
@@ -37,7 +34,7 @@ fn token(n: u32) -> NonZeroU32 {
 
 fn run<F>(future: F) -> F::Output
 where
-    F: Future,
+    F: Future + Send,
 {
     let mut future = pin!(future);
     let mut cx = Context::from_waker(Waker::noop());

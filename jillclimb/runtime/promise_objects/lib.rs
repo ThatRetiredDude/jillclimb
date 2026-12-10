@@ -92,13 +92,7 @@ impl<'a, H: HeapHost> Functions<'a, H> {
         &mut self,
         link: impl FnOnce(ObjectId) -> Link,
     ) -> Result<ObjectId, Fault<H::Error>> {
-        self.captured(1, |id| {
-            Function::Element(Element {
-                id,
-                link: link(id),
-                result: None,
-            })
-        })
+        self.captured(1, |id| Function::Element(Element::new(id, link(id))))
     }
 
     fn captured(

@@ -6,8 +6,8 @@
 
 use std::fs;
 
-use jillclimb_observations::{Outcome, Result, Sha256};
-use jillclimb_subject::{CompileOptions, Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256, call_batch};
+use jillclimb_subject::{CompileOptions, Observed, Subject};
 
 const ROWS: usize = 100_000;
 
@@ -121,9 +121,9 @@ impl Case {
         }
     }
 
-    fn observe(&self, actual: std::result::Result<Observed, jillclimb_subject::Error>) -> Outcome {
+    fn observe(&self, actual: Observed) -> Outcome {
         let expected = Observed::String(self.expected.encode_utf16().collect());
-        self.annotate(Outcome::compare(actual, &expected))
+        Outcome::compare(Ok(actual), &expected)
     }
 
     fn annotate(&self, outcome: Outcome) -> Outcome {
@@ -148,53 +148,48 @@ fn binary64_formatting() -> Result<()> {
             .compile(source, CompileOptions::default())
             .map_err(Outcome::from)
     };
-    let shortest = compile("x => x.toString()");
-    let fixed = compile("(x, n) => x.toFixed(n)");
-    let precision = compile("(x, n) => x.toPrecision(n)");
+    let programs = std::cell::OnceCell::new();
     jillclimb_observations::run_batches(cases, 100, |batch| {
+        let (shortest, fixed, precision) = programs.get_or_init(|| {
+            (
+                compile("x => x.toString()"),
+                compile("(x, n) => x.toFixed(n)"),
+                compile("(x, n) => x.toPrecision(n)"),
+            )
+        });
         let mut outcomes = Vec::with_capacity(batch.len());
-        while let Some(first) = batch.get(outcomes.len()) {
-            let code = match first.table {
-                Table::Shortest => &shortest,
-                Table::Fixed => &fixed,
-                Table::Precision => &precision,
+        for group in batch.chunk_by(|a, b| a.table == b.table) {
+            let code = match group[0].table {
+                Table::Shortest => shortest,
+                Table::Fixed => fixed,
+                Table::Precision => precision,
             };
-            let code = match code {
-                Ok(code) => code,
-                Err(error) => {
-                    outcomes.push(first.annotate(error.clone()));
-                    continue;
-                }
+            let replies = match code {
+                Ok(code) => call_batch(
+                    &subject,
+                    group,
+                    |session| {
+                        let Observed::Object(callee) = session.execute(code)? else {
+                            return Err(jillclimb_subject::Error::Setup(
+                                "expected a function".into(),
+                            ));
+                        };
+                        Ok(callee)
+                    },
+                    |session, callee, row| {
+                        let args = [row.input, f64::from(row.count)];
+                        let args = if row.table == Table::Shortest {
+                            &args[..1]
+                        } else {
+                            &args[..]
+                        };
+                        Ok(row.observe(session.call(callee, args)?))
+                    },
+                ),
+                Err(error) => vec![error.clone(); group.len()],
             };
-            let run = subject.run(Grants::default(), |session| {
-                let Observed::Object(callee) = session.execute(code)? else {
-                    return Err(jillclimb_subject::Error::Setup(
-                        "expected a function".into(),
-                    ));
-                };
-                let mut replies = Vec::with_capacity(batch.len() - outcomes.len());
-                for row in &batch[outcomes.len()..] {
-                    if row.table != first.table {
-                        break;
-                    }
-                    let args = [row.input, f64::from(row.count)];
-                    let args = if row.table == Table::Shortest {
-                        &args[..1]
-                    } else {
-                        &args[..]
-                    };
-                    let result = session.call(&callee, args);
-                    let failed = result.is_err();
-                    replies.push(row.observe(result));
-                    if failed {
-                        break;
-                    }
-                }
-                Ok(replies)
-            });
-            match run.result {
-                Ok(replies) => outcomes.extend(replies),
-                Err(error) => outcomes.push(first.observe(Err(error))),
+            for (row, reply) in group.iter().zip(replies) {
+                outcomes.push(row.annotate(reply));
             }
         }
         outcomes
@@ -212,7 +207,7 @@ fn reject_wrong_observations() -> Result<()> {
         Observed::String("1.25".encode_utf16().collect()),
         Observed::String(vec![0xd800]),
     ] {
-        assert!(matches!(row.observe(Ok(actual)), Outcome::Mismatch(_)));
+        assert!(matches!(row.observe(actual), Outcome::Mismatch(_)));
     }
     Ok(())
 }

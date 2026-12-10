@@ -9,9 +9,9 @@ use jillclimb_coerce::{Text, to_number};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp::Pattern;
-use jillclimb_regexp_exec::{Match, MatchHost, MatchStack, native_exec};
+use jillclimb_regexp_exec::{Match, MatchStack, RegExpAccess, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
 use jillclimb_regexp_index::{Modes, advance};
 use jillclimb_regexp_instance::{LastIndex, PatternSource, read};
@@ -111,7 +111,7 @@ pub async fn create<H>(
     input: Value,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     let Some(subject) = Text::new(input)? else {
         return Ok(TYPE_ERROR);
@@ -225,7 +225,7 @@ pub async fn next<H>(
     id: ObjectId,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let ObjectKind::RegExpStringIterator {
@@ -252,8 +252,11 @@ where
         return Ok(TYPE_ERROR);
     };
     let original = PatternSource::original(heap, source, flags)?;
-    let (mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
-    let pattern = original.parse_original(host, &mut guard, slots.as_mut())?;
+    let (original, mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
+    let pattern = match original.parse_original(host, &mut guard, slots.as_mut()) {
+        Ok(pattern) => pattern,
+        Err(error) => return Err(error.widen()),
+    };
     let mut stack = MatchStack::empty();
     let matched = pin!(stack.run(host, &mut guard, heap.string(input)?, pattern, index)).await?;
     let mut result = NativeResult {

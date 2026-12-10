@@ -26,7 +26,7 @@ where
 {
     let mut buffer = [0; Locale::MAX_UNITS];
     let spelling = spelling(&mut buffer, resolved.locale)?;
-    heap.reserve(host, budget, 2, spelling.len()).await?;
+    pin!(heap.reserve(host, budget, 2, spelling.len())).await?;
     let mut batch = heap.batch();
     let locale = batch.intern(host, budget, spelling)?;
     let kind = ObjectKind::DateTimeFormat {

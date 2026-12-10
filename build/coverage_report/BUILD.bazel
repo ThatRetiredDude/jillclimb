@@ -4,4 +4,5 @@ host_binary(
     name = "coverage_report",
     src = "main.rs",
     visibility = ["//tests/suites/coverage_report:__pkg__"],
+    deps = ["//build/coverage"],
 )

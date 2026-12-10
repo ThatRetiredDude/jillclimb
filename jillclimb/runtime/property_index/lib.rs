@@ -3,130 +3,145 @@
 //! still compares exact keys and keeps the original list for enumeration.
 #![no_std]
 
-use jillclimb_policy::Fault;
+use core::error::Error;
+use core::fmt;
+use core::num::NonZeroU16;
+use core::ops::ControlFlow;
+
 use jillclimb_value::PropertyKey;
 
-const NEAR: usize = 4;
+// Use individual high bits in short lists and pairs deeper in the
+// index to avoid long runs in the same bucket on large objects.
+const PREFIXES: [u32; 8] = [1, 2, 3, 4, 6, 8, 10, 12];
 
-/// Distances from the predecessor for 1, 2, 4 and 7 shared hash bits.
-/// The 11-bit link uses a full slot index. It can skip interleaved writes
-/// to other objects without changing the size of a heap slot.
+/// Each link is a backward slot distance from the previous property,
+/// plus one. The links fit inside the existing opaque heap record.
+/// A link may stop short when a longer hop is not representable.
 #[derive(Clone, Copy)]
-pub struct Links {
-    near: [u16; NEAR],
-    far: u32,
-}
+pub struct Links([Option<NonZeroU16>; PREFIXES.len()]);
 
 impl Links {
-    pub const EMPTY: Self = Self {
-        near: [u16::MAX; NEAR],
-        far: u32::MAX,
-    };
+    pub const EMPTY: Self = Self([None; PREFIXES.len()]);
 
-    /// Build in the unpublished record. The visitor meters each candidate
-    /// and checks its owner and its strictly decreasing predecessor.
-    pub fn prepend<E, F>(
-        key: PropertyKey,
-        previous: Option<u32>,
-        mut visit: impl FnMut(u32) -> Result<(PropertyKey, Option<u32>, Self), F>,
-    ) -> Result<Self, F>
-    where
-        F: From<Fault<E>>,
-    {
-        let mut links = Self::EMPTY;
+    /// Construct the links for an unpublished property, one checked record
+    /// at a time. Only a completed walk returns the new links.
+    pub const fn prepend(key: PropertyKey, previous: Option<u32>) -> ControlFlow<Self, Builder> {
         let Some(first) = previous else {
-            return Ok(links);
+            return ControlFlow::Break(Self::EMPTY);
         };
-        let mut current = first;
-        let mut distance = 0;
-        let mut filled = 0;
-        loop {
-            let (candidate, earlier, older) = visit(current)?;
-            let shared = levels(candidate, key);
-            if shared > filled {
-                let end = shared.min(NEAR);
-                links
-                    .near
-                    .get_mut(filled..end)
-                    .ok_or(Fault::InvalidState)?
-                    .fill(distance);
-                filled = end;
-                if shared > NEAR {
-                    links.far = current;
-                    break;
-                }
-            }
-            // All unresolved prefixes are longer than the shared prefix.
-            // A skipped key cannot match any of them.
-            let Some(next) = older.predecessor::<E>(earlier, shared)? else {
-                break;
-            };
-            if next >= current {
-                return Err(Fault::InvalidState.into());
-            }
-            if filled < NEAR {
-                let delta = first.checked_sub(next).ok_or(Fault::InvalidState)?;
-                if delta >= u32::from(u16::MAX) {
-                    // Resume short walks at the last representable candidate.
-                    // Continue building the unrestricted link separately.
-                    links
-                        .near
-                        .get_mut(filled..)
-                        .ok_or(Fault::InvalidState)?
-                        .fill(distance);
-                    filled = NEAR;
-                } else {
-                    distance = u16::try_from(delta).map_err(|_| Fault::Overflow)?;
-                }
-            }
-            current = next;
-        }
-        Ok(links)
+        ControlFlow::Continue(Builder {
+            links: Self::EMPTY,
+            key,
+            first,
+            current: first,
+            distance: NonZeroU16::MIN,
+            filled: 0,
+        })
     }
 
     /// Continue toward any older match, including a hash collision.
-    pub fn next<E>(
+    pub fn next(
         self,
         key: PropertyKey,
         candidate: PropertyKey,
         previous: Option<u32>,
-    ) -> Result<Option<u32>, Fault<E>> {
-        self.predecessor(previous, levels(candidate, key))
+    ) -> Result<Option<u32>, InvalidLink> {
+        self.predecessor(previous, shared_prefixes(candidate, key))
     }
 
-    fn predecessor<E>(self, previous: Option<u32>, shared: usize) -> Result<Option<u32>, Fault<E>> {
+    fn predecessor(self, previous: Option<u32>, shared: usize) -> Result<Option<u32>, InvalidLink> {
         let Some(level) = shared.checked_sub(1) else {
             return Ok(previous);
         };
-        if level == NEAR {
-            if self.far == u32::MAX {
-                return Ok(None);
-            }
-            if previous.is_none_or(|p| self.far > p) {
-                return Err(Fault::InvalidState);
-            }
-            return Ok(Some(self.far));
-        }
-        let distance = *self.near.get(level).ok_or(Fault::InvalidState)?;
-        if distance == u16::MAX {
+        let Some(hop) = self.0.get(level).ok_or(InvalidLink)? else {
             return Ok(None);
-        }
+        };
+        let distance = u32::from(hop.get()).checked_sub(1).ok_or(InvalidLink)?;
         let next = previous
-            .and_then(|slot| slot.checked_sub(u32::from(distance)))
-            .ok_or(Fault::InvalidState)?;
+            .and_then(|slot| slot.checked_sub(distance))
+            .ok_or(InvalidLink)?;
         Ok(Some(next))
     }
 }
 
-const fn levels(a: PropertyKey, b: PropertyKey) -> usize {
-    match (hash(a) ^ hash(b)).leading_zeros() {
-        0 => 0,
-        1 => 1,
-        2..=3 => 2,
-        4..=6 => 3,
-        7..=10 => 4,
-        _ => 5,
+/// An unfinished link table. Each step consumes its candidate position.
+pub struct Builder {
+    links: Links,
+    key: PropertyKey,
+    first: u32,
+    current: u32,
+    distance: NonZeroU16,
+    filled: usize,
+}
+
+impl Builder {
+    /// Meter this visit and check the record's owner and strictly decreasing
+    /// predecessor in the same storage view used for the rest of the walk.
+    pub const fn index(&self) -> u32 {
+        self.current
     }
+
+    pub fn visit(
+        mut self,
+        candidate: PropertyKey,
+        earlier: Option<u32>,
+        older: Links,
+    ) -> Result<ControlFlow<Links, Self>, InvalidLink> {
+        let shared = shared_prefixes(candidate, self.key);
+        if shared > self.filled {
+            self.links
+                .0
+                .get_mut(self.filled..shared)
+                .ok_or(InvalidLink)?
+                .fill(Some(self.distance));
+            self.filled = shared;
+            if shared == PREFIXES.len() {
+                return Ok(ControlFlow::Break(self.links));
+            }
+        }
+        // All unresolved prefixes are longer than the shared prefix.
+        // A skipped key cannot match any of them.
+        let Some(next) = older.predecessor(earlier, shared)? else {
+            return Ok(ControlFlow::Break(self.links));
+        };
+        if next >= self.current {
+            return Err(InvalidLink);
+        }
+        let delta = self.first.checked_sub(next).ok_or(InvalidLink)?;
+        let Some(hop) = u16::try_from(delta)
+            .ok()
+            .and_then(|delta| NonZeroU16::MIN.checked_add(delta))
+        else {
+            // Resume these walks from a checked, representable slot.
+            // It need not share the prefix, so every visit recomputes it.
+            self.links
+                .0
+                .get_mut(self.filled..)
+                .ok_or(InvalidLink)?
+                .fill(Some(self.distance));
+            return Ok(ControlFlow::Break(self.links));
+        };
+        self.distance = hop;
+        self.current = next;
+        Ok(ControlFlow::Continue(self))
+    }
+}
+
+/// Link metadata disagrees with the positions of the preceding properties.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InvalidLink;
+
+impl fmt::Display for InvalidLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("invalid backward property link")
+    }
+}
+
+impl Error for InvalidLink {}
+
+fn shared_prefixes(a: PropertyKey, b: PropertyKey) -> usize {
+    let bits = (hash(a) ^ hash(b)).leading_zeros();
+    PREFIXES.partition_point(|&width| width <= bits)
 }
 
 const fn hash(key: PropertyKey) -> u32 {

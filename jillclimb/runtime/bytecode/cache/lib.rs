@@ -15,7 +15,7 @@ use jillclimb_bytecode::{
     Function, FunctionId, Goal, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Sections,
     Target, Text,
 };
-use jillclimb_policy::{Budget, Fault, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Policy, Resource, Stop};
 
 /// Decode one record at a time. Reject unknown tags, truncation, out-of-range
 /// fields and invalid encodings in the codec. Return `None` only at EOF.
@@ -181,17 +181,17 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
     fn next(
         &mut self,
         budget: &mut Budget,
-    ) -> Result<Option<CacheRecord<'_>>, CacheError<H::Error, R::Error>> {
-        budget.check(self.host)?;
+    ) -> Result<Option<CacheRecord<'_>>, CacheError<H::CodeError, R::Error>> {
+        budget.poll(self.host).map_err(Stop::fault)?;
         let result = self.reader.next_record();
-        budget.check(self.host)?;
+        budget.poll(self.host).map_err(Stop::fault)?;
         result.map_err(CacheError::Codec)
     }
 
     fn record(
         &mut self,
         budget: &mut Budget,
-    ) -> Result<CacheRecord<'_>, CacheError<H::Error, R::Error>> {
+    ) -> Result<CacheRecord<'_>, CacheError<H::CodeError, R::Error>> {
         self.next(budget)?
             .ok_or(CacheError::Record(CacheRecordError::Truncated))
     }
@@ -201,13 +201,17 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         budget: &mut Budget,
         source: &str,
         options: CompileOptions,
-    ) -> Result<CacheHeader, CacheError<H::Error, R::Error>> {
-        budget.check(self.host)?;
+    ) -> Result<CacheHeader, CacheError<H::CodeError, R::Error>> {
+        budget.poll(self.host).map_err(Stop::fault)?;
         if !matches!(options.goal, Goal::Script | Goal::Module) {
             return Err(CacheError::Options);
         }
-        budget.charge(self.host, Resource::VerifyWork, 1)?;
-        budget.charge(self.host, Resource::VerifyWork, source.len())?;
+        budget
+            .spend(self.host, Resource::VerifyWork, 1)
+            .map_err(Stop::fault)?;
+        budget
+            .spend(self.host, Resource::VerifyWork, source.len())
+            .map_err(Stop::fault)?;
         let CacheRecord::Header(header) = self.record(budget)? else {
             return Err(CacheError::Record(CacheRecordError::Order));
         };
@@ -230,8 +234,12 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
             .ok_or(CacheError::Record(CacheRecordError::Layout))?;
         // Builder charges these requirements and meters additional work
         // dependent on individual operands during verification.
-        budget.check_charge(self.host, Resource::VerifyWork, work)?;
-        budget.check_charge(self.host, Resource::MemoryBytes, bytes)?;
+        budget
+            .projected(self.host, Resource::VerifyWork, work)
+            .map_err(Stop::fault)?;
+        budget
+            .projected(self.host, Resource::MemoryBytes, bytes)
+            .map_err(Stop::fault)?;
         Ok(header)
     }
 
@@ -239,7 +247,7 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         &mut self,
         budget: &mut Budget,
         mut expected: &[u8],
-    ) -> Result<(), CacheError<H::Error, R::Error>> {
+    ) -> Result<(), CacheError<H::CodeError, R::Error>> {
         let host = self.host;
         while !expected.is_empty() {
             let CacheRecord::Source(bytes) = self.record(budget)? else {
@@ -252,7 +260,7 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
                 .split_at_checked(bytes.len())
                 .ok_or(CacheError::Source)?;
             for (actual, part) in bytes.chunks(1024).zip(prefix.chunks(1024)) {
-                budget.check(host)?;
+                budget.poll(host).map_err(Stop::fault)?;
                 if actual != part {
                     return Err(CacheError::Source);
                 }
@@ -267,7 +275,7 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         budget: &mut Budget,
         header: &CacheHeader,
         builder: &mut Builder<H>,
-    ) -> Result<(), CacheError<H::Error, R::Error>> {
+    ) -> Result<(), CacheError<H::CodeError, R::Error>> {
         for _ in 0..header.sections.text_units {
             let CacheRecord::Unit(unit) = self.record(budget)? else {
                 return Err(CacheError::Record(CacheRecordError::Order));
@@ -339,7 +347,7 @@ pub async fn import_cache<H, R>(
     options: CompileOptions,
     policy: &Policy,
     reader: &mut R,
-) -> Result<Program<H::BytecodeBuffer>, CacheError<H::Error, R::Error>>
+) -> Result<Program<H::BytecodeBuffer>, CacheError<H::CodeError, R::Error>>
 where
     H: CodeHost,
     R: CacheReader,
@@ -366,7 +374,7 @@ pub async fn import_with_budget<H, R>(
     source: &str,
     options: CompileOptions,
     reader: &mut R,
-) -> Result<Program<H::BytecodeBuffer>, CacheError<H::Error, R::Error>>
+) -> Result<Program<H::BytecodeBuffer>, CacheError<H::CodeError, R::Error>>
 where
     H: CodeHost,
     R: CacheReader,
@@ -386,7 +394,7 @@ where
     let mut builder = builder;
     stream.body(&mut memory, &header, &mut builder)?;
     let program = pin!(builder.finish(host, &mut memory)).await?;
-    memory.check(host)?;
+    memory.poll(host).map_err(Stop::fault)?;
     memory.keep();
     Ok(program)
 }

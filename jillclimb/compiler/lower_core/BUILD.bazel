@@ -10,8 +10,10 @@ interpreter_library(
         "//jillclimb/compiler/syntax",
         "//jillclimb/runtime/builtins/bigint",
         "//jillclimb/runtime/builtins/bigint_convert",
-        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/bytecode/errors",
         "//jillclimb/runtime/bytecode/patches",
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/bytecode/sections",
         "//jillclimb/runtime/policy",
     ],
 )

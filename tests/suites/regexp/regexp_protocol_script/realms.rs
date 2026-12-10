@@ -15,18 +15,23 @@ const OTHER: ExtensionId = ExtensionId::new(0);
 
 struct Services;
 
+impl jillclimb_interpreter::SecondaryRealmHost for Services {
+    type Realms = jillclimb_host::ChildGrant;
+
+    fn secondary_realms(&self) -> &Self::Realms {
+        Self::Realms::select(true)
+    }
+}
+
 impl Host for Services {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
         false
     }
-    fn allow_secondary_realms(&self) -> bool {
-        true
-    }
 }
 
-jillclimb_host::implement_storage!(Services);
+jillclimb_host::implement_storage!(Services; realms);
 
 impl ExtensionHost for Services {
     async fn extension(

@@ -76,6 +76,18 @@ impl Data {
     }
 }
 
+fn read_data(descriptor: Descriptor) -> Value {
+    let Kind::Data {
+        value,
+        writable: true,
+    } = descriptor.kind
+    else {
+        panic!("expected writable data");
+    };
+    assert!(descriptor.configurable && descriptor.enumerable);
+    value
+}
+
 /// A rejected shrink still removes every higher configurable index. The
 /// highest undeletable index controls the final, now non-writable length.
 #[test]
@@ -239,4 +251,117 @@ fn holes_and_negative_zero() {
         panic!("invalid length")
     };
     assert_eq!(n.to_bits(), 0);
+}
+
+/// Refilling more indices than the property hash has buckets still reuses
+/// every exact key. A colliding index must never inherit its neighbor's value.
+#[test]
+fn refill_retains_one_record_per_index() {
+    const SIZE: u32 = 5_000;
+    for p in [Policy::default(), Policy::permissive()] {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&p);
+        ready(heap.reserve(&Local, &mut budget, 10_001, 20_000)).unwrap();
+        let object = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Array {
+                    length: 0,
+                    writable: true,
+                },
+                None,
+            )
+            .unwrap();
+        let keys: Vec<_> = (0..SIZE)
+            .map(|n| PropertyKey::String(heap.intern_index(&Local, &mut budget, n).unwrap()))
+            .collect();
+        let original = heap.slot_count().unwrap();
+        for round in 0..3 {
+            assert!(
+                heap.set_array_length(&Local, &mut budget, object, 0)
+                    .unwrap()
+            );
+            for (&key, i) in keys.iter().zip(0..SIZE) {
+                let descriptor = Descriptor::data(Value::Number(f64::from(round * SIZE + i)));
+                assert!(
+                    heap.define(&Local, &mut budget, object, key, descriptor.into())
+                        .unwrap()
+                );
+            }
+            assert_eq!(heap.slot_count().unwrap(), original + SIZE);
+            for (&key, i) in keys.iter().zip(0..SIZE) {
+                let value = Value::Number(f64::from(round * SIZE + i));
+                assert_eq!(
+                    read_data(heap.own(&Local, &mut budget, object, key).unwrap().unwrap()),
+                    value
+                );
+            }
+        }
+    }
+}
+
+/// A deleted last array index is still absent after every rejected write.
+/// Its descriptor and the extension to the maximum length commit together.
+#[test]
+fn refill_obeys_the_batch_floor_and_fuel_limit() {
+    let mut data = Data::new(&Policy::default());
+    assert!(
+        data.heap
+            .set_array_length(&Local, &mut data.budget, data.id, 5)
+            .unwrap()
+    );
+    let key = data.keys[5];
+    let descriptor = Descriptor::data(Value::Object(data.id));
+    let slots = data.heap.slot_count().unwrap();
+    assert_eq!(
+        data.heap
+            .batch()
+            .define(&Local, &mut data.budget, data.id, key, descriptor.into()),
+        Err(Fault::InvalidState)
+    );
+    let mut exact = Budget::new(&Policy::permissive());
+    assert!(
+        data.heap
+            .define(&Local, &mut exact, data.id, key, descriptor.into())
+            .unwrap()
+    );
+    assert!(
+        data.heap
+            .set_array_length(&Local, &mut data.budget, data.id, 5)
+            .unwrap()
+    );
+    let fuel = exact.used(Resource::Fuel);
+    for limit in 0..=fuel {
+        let mut p = Policy::permissive();
+        p.set(Resource::Fuel, Limit::Finite(limit));
+        let result = data.heap.define(
+            &Local,
+            &mut Budget::new(&p),
+            data.id,
+            key,
+            descriptor.into(),
+        );
+        let present = data
+            .heap
+            .own(&Local, &mut data.budget, data.id, key)
+            .unwrap();
+        let length = if limit < fuel {
+            assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+            assert!(present.is_none());
+            5
+        } else {
+            assert_eq!(result, Ok(true));
+            assert_eq!(read_data(present.unwrap()), Value::Object(data.id));
+            u32::MAX
+        };
+        assert_eq!(
+            data.heap.kind(data.id),
+            Ok(ObjectKind::Array {
+                length,
+                writable: true
+            })
+        );
+        assert_eq!(data.heap.slot_count().unwrap(), slots);
+    }
 }

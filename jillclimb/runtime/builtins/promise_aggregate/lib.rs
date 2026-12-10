@@ -65,7 +65,7 @@ impl Collector {
         let mut functions = Functions::new(host, budget, &mut batch)?;
         let primary = functions.element(|id| match head {
             Some((head, group)) => Link::Following {
-                first: head.id,
+                first: head.id(),
                 previous: group.last,
             },
             None => Link::Head(Group {
@@ -91,13 +91,12 @@ impl Collector {
                 ))?,
             },
         };
-        if let Some((mut head, mut group)) = head {
-            group.last = primary;
-            head.link = Link::Head(group);
+        if let Some((mut head, _)) = head {
+            head.extend(primary).map_err(Fault::widen)?;
             batch.commit_kind(
                 host,
                 budget,
-                head.id,
+                head.id(),
                 ObjectKind::PromiseFunction(Function::Element(head)),
             )?;
         } else {
@@ -128,12 +127,8 @@ impl Collector {
         H: HeapHost,
     {
         let output = if let Some(id) = self.first {
-            let (mut head, mut group) = read_group(heap, id)?;
-            if group.closed || group.kind != self.kind {
-                return Err(Fault::InvalidState);
-            }
-            group.closed = true;
-            head.link = Link::Head(group);
+            let mut head = read_element(heap, id)?;
+            let group = head.close(self.kind).map_err(Fault::widen)?;
             Output::new(group, head)
         } else {
             Output {
@@ -185,11 +180,11 @@ impl Output {
             let mut at = Some(chain.last);
             while let Some(id) = at {
                 let item = chain.get(host, budget, heap, id)?;
-                if item.result.is_none() {
+                if item.result().is_none() {
                     heap.batch().commit_kind(
                         host,
                         budget,
-                        chain.item.id,
+                        chain.item.id(),
                         ObjectKind::PromiseFunction(Function::Element(chain.item)),
                     )?;
                     return Ok(None);
@@ -253,7 +248,7 @@ impl Output {
             let mut remaining = count;
             while let Some(id) = at {
                 let item = chain.get(host, budget, &batch, id)?;
-                let value = match (self.kind, item.result) {
+                let value = match (self.kind, item.result()) {
                     (Kind::All, Some(Ok(value))) | (Kind::Any, Some(Err(value))) => value,
                     (Kind::AllSettled, Some(result)) => {
                         Value::Object(record(host, budget, &mut batch, result)?)
@@ -293,7 +288,7 @@ impl Output {
             batch.commit_kind(
                 host,
                 budget,
-                chain.item.id,
+                chain.item.id(),
                 ObjectKind::PromiseFunction(Function::Element(chain.item)),
             )?;
         } else {
@@ -324,13 +319,13 @@ impl Change {
         H: HeapHost,
     {
         budget.charge(host, Resource::Fuel, 1)?;
-        let item = if id == self.item.id {
+        let item = if id == self.item.id() {
             self.item
         } else {
             read_element(heap, id)?
         };
         if item.first() != self.item.first()
-            || (item.id != item.first() && item.previous().is_none())
+            || (item.id() != item.first() && item.previous().is_none())
         {
             return Err(Fault::InvalidState);
         }
@@ -353,14 +348,14 @@ where
 {
     budget.check(host)?;
     let mut item = read_element(heap, id)?;
-    if item.result.is_some() {
+    if item.result().is_some() {
         return Ok(None);
     }
     let (_, group) = read_group(heap, item.first())?;
     if secondary && group.kind != Kind::AllSettled {
         return Err(Fault::InvalidState);
     }
-    item.result = Some(if secondary || group.kind == Kind::Any {
+    item.capture(if secondary || group.kind == Kind::Any {
         Err(value)
     } else {
         Ok(value)
@@ -369,7 +364,7 @@ where
         heap.batch().commit_kind(
             host,
             budget,
-            item.id,
+            item.id(),
             ObjectKind::PromiseFunction(Function::Element(item)),
         )?;
         return Ok(None);
@@ -382,7 +377,7 @@ where
     H: HeapHost,
 {
     if let ObjectKind::PromiseFunction(Function::Element(item)) = heap.kind(id)?
-        && item.id == id
+        && item.id() == id
     {
         return Ok(item);
     }
@@ -394,7 +389,7 @@ where
     H: HeapHost,
 {
     let item = read_element(heap, id)?;
-    if let Link::Head(group) = item.link {
+    if let Some(group) = item.group() {
         return Ok((item, group));
     }
     Err(Fault::InvalidState)

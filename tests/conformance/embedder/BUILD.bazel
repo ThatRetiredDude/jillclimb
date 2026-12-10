@@ -11,13 +11,22 @@ host_binary(
         "//tests/conformance/embedder/services",
         "//tests/conformance/fingerprint",
         "//tests/conformance/host",
+        "//tests/conformance/request_limits",
     ],
 )
 
 host_test(
     name = "embedder_test",
     src = "embedder_test.rs",
-    data = [":embedder"],
-    env = {"EMBEDDER": "$(rootpath :embedder)"},
+    data = [
+        ":embedder",
+        "//tests/conformance:capacity",
+    ],
+    env = {
+        "EMBEDDER": "$(rootpath :embedder)",
+        "JILLCLIMB_WORKER_CAPACITY": "$(rootpath //tests/conformance:capacity)",
+        "JILLCLIMB_WORKER_MEMORY_MIB": "256",
+    },
     visibility = ["//conformance/embedder:__pkg__"],
+    deps = ["//tests/conformance/worker_limits"],
 )

@@ -7,4 +7,5 @@ interpreter_library(
         "//jillclimb:__subpackages__",
         "//tests/suites:__subpackages__",
     ],
+    deps = ["//jillclimb/runtime/builtins/bigint_square"],
 )

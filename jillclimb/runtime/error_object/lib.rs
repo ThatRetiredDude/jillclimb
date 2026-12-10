@@ -48,7 +48,7 @@ impl Details {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         prototype: ObjectId,
-        message: Option<Message<Value>>,
+        message: Option<Message<'_, Value>>,
         errors: Option<&[Value]>,
     ) -> Result<ObjectId, Fault<H::Error>>
     where
@@ -65,7 +65,7 @@ impl Details {
 /// Only handles and private spellings survive a heap reservation.
 struct Plan<'a> {
     prototype: ObjectId,
-    text: Option<Message<Text>>,
+    text: Option<Message<'a, Text>>,
     fields: [Option<(&'static str, Value)>; 2],
     errors: Option<&'a [Value]>,
     base_slots: usize,
@@ -78,7 +78,7 @@ impl<'a> Plan<'a> {
         budget: &mut Budget,
         heap: &Heap<H>,
         prototype: ObjectId,
-        message: Option<Message<Value>>,
+        message: Option<Message<'a, Value>>,
         details: Details,
         errors: Option<&'a [Value]>,
     ) -> Result<Self, Fault<H::Error>>
@@ -251,15 +251,16 @@ impl Aggregate {
     }
 }
 
-/// Fixed guest diagnostics cannot observe or coerce the rejected input.
+/// A prepared guest diagnostic. The message is retained with the error
+/// in one batch without property access or guest conversion.
 #[derive(Clone, Copy)]
-pub enum Diagnostic {
-    Type(&'static str),
-    Range(&'static str),
-    Syntax(&'static str),
+pub enum Diagnostic<'a> {
+    Type(&'a str),
+    Range(&'a str),
+    Syntax(&'a str),
 }
 
-impl Diagnostic {
+impl Diagnostic<'_> {
     /// Commit a fresh intrinsic error and its own message atomically.
     pub async fn create<H>(
         self,
@@ -289,9 +290,9 @@ impl Diagnostic {
     }
 }
 
-enum Message<T> {
+enum Message<'a, T> {
     Guest(T),
-    Diagnostic(&'static str),
+    Diagnostic(&'a str),
 }
 
 /// Disposal may combine two throws even if guest code replaced the

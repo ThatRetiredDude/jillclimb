@@ -6,10 +6,10 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{RegExpLegacyMethod, RegExpMethod};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::Value;
 
-pub use jillclimb_regexp_exec::{MatchFrame, MatchHost};
+pub use jillclimb_regexp_exec::{MatchAccess, MatchFrame, MatchHost, RegExpAccess};
 pub use jillclimb_regexp_instance::create;
 
 /// The VM retains the selected continuation on its guest frame stack.
@@ -33,7 +33,7 @@ pub async fn dispatch<H>(
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     jillclimb_regexp_get::immediate(pin!(begin(host, budget, heap, method, call)).await?)
 }
@@ -48,7 +48,7 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let mut output = Err(Fault::InvalidState);
@@ -161,7 +161,7 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     let mut output = Err(Fault::InvalidState);
     match resume.0 {

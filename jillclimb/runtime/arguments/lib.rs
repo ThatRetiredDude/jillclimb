@@ -6,11 +6,11 @@ use core::pin::pin;
 use jillclimb_bytecode::{
     Constant, Declaration, Function, FunctionId, FunctionKind, Instruction, Program, Target,
 };
-use jillclimb_environment::{EnvironmentHost, Environments};
+use jillclimb_environment::{EnvironmentAccess, EnvironmentArena, ScopeBuffer};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_lexical::Bindings;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
@@ -28,7 +28,7 @@ pub async fn create<H, B>(
     mapped: bool,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
-    H: HeapHost + EnvironmentHost,
+    H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
     B: AsRef<[u8]>,
 {
     let host = bindings.host;
@@ -121,11 +121,11 @@ where
 pub fn check_snapshot<H, R>(
     input: &mut Decoder<'_, H, R>,
     heap: &Heap<H>,
-    environments: &Environments<H>,
+    environments: &EnvironmentArena<impl ScopeBuffer, H::Error>,
     programs: &Programs<H>,
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
 where
-    H: HeapHost + EnvironmentHost + ProgramHost,
+    H: HeapHost + ProgramHost,
     R: Reader,
 {
     if environments.parameter_count() != heap.parameter_count() {

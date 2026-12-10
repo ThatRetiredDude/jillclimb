@@ -3,15 +3,52 @@
 #![cfg(test)]
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::env;
 use std::fs;
 use std::iter::Peekable;
 use std::path::Path;
 
-use jillclimb_harness::{Ordered, Result};
+use jillclimb_harness::{Dispute, Ordered, Requirement, Result};
 use jillclimb_support::{Support, frontmatter_lines, skipped_checks};
 
+// ECMA-262 §15.7 FieldDefinition passes Await into the initializer.
+// These expectations instead give it ordinary function grammar.
+const DISPUTES: &[Dispute] = &[Dispute {
+    reference: "https://github.com/tc39/ecma262/issues/3333",
+    cases: &[
+        "staging/sm/fields/await-identifier-module-3.js:module",
+        "staging/sm/fields/await-identifier-script.js:sloppy",
+        "staging/sm/fields/await-identifier-script.js:strict",
+    ],
+}];
+
 type Files = BTreeMap<String, Vec<u8>>;
+
+/// Only fixture bytes are granted. Include every sibling name so a loader
+/// can distinguish an absent file from one the guest may not read.
+struct Directory {
+    names: String,
+    fixtures: Files,
+}
+
+impl Directory {
+    fn read(path: &Path) -> Result<Self> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(path)? {
+            let name = entry?
+                .file_name()
+                .into_string()
+                .map_err(|_| "invalid filename")?;
+            names.push(name);
+        }
+        names.sort_unstable();
+        Ok(Self {
+            names: names.join("\0"),
+            fixtures: Files::new(),
+        })
+    }
+}
 
 struct Metadata<'a> {
     frontmatter: &'a str,
@@ -72,6 +109,31 @@ impl<'a> Metadata<'a> {
             }
         }
         Ok(meta)
+    }
+
+    fn requirement(&self) -> Requirement {
+        // Unfinished proposals in the pinned Test262 features.txt. See the
+        // TC39 registry revision and promotion policy in the README.
+        for &feature in &self.features {
+            if matches!(
+                feature,
+                "ShadowRealm"
+                    | "await-dictionary"
+                    | "decorators"
+                    | "error-stack-accessor"
+                    | "export-defer"
+                    | "immutable-arraybuffer"
+                    | "import-bytes"
+                    | "import-defer"
+                    | "legacy-regexp"
+                    | "nonextensible-applies-to-private"
+                    | "source-phase-imports"
+                    | "source-phase-imports-module-source"
+            ) {
+                return Requirement::Proposal;
+            }
+        }
+        Requirement::Required
     }
 
     fn variants(&self) -> &'static [&'static str] {
@@ -146,7 +208,7 @@ fn execute(
     path: &str,
     source: &str,
     harness: &Files,
-    fixtures: Option<&Files>,
+    directory: Option<&Directory>,
 ) -> Result<()> {
     let meta = Metadata::parse(source)?;
     let mut missing =
@@ -182,10 +244,11 @@ fn execute(
             context.extend([file.as_bytes(), bytes.as_slice()]);
         }
     }
-    if let Some(fixtures) = fixtures {
-        for (file, bytes) in fixtures {
+    if let Some(directory) = directory {
+        for (file, bytes) in &directory.fixtures {
             context.extend([file.as_bytes(), bytes.as_slice()]);
         }
+        context.extend([b"module-directory".as_slice(), directory.names.as_bytes()]);
     }
     for &variant in meta.variants() {
         let strict;
@@ -203,6 +266,7 @@ fn execute(
             format!("{path}:{variant}"),
             &meta.expected,
             missing.as_deref(),
+            meta.requirement(),
         )?;
     }
     Ok(())
@@ -222,16 +286,17 @@ fn run() -> Result<()> {
     }
 
     let test = root.join("test");
-    let mut fixtures = BTreeMap::<String, Files>::new();
+    let mut directories = BTreeMap::new();
     let mut programs = Vec::new();
     for path in files(&test)? {
         if path.contains("_FIXTURE") {
             let (dir, name) = path.rsplit_once('/').ok_or("missing fixture directory")?;
             let bytes = fs::read(test.join(&path))?;
-            fixtures
-                .entry(dir.to_owned())
-                .or_default()
-                .insert(format!("./{name}"), bytes);
+            let directory = match directories.entry(dir.to_owned()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(Directory::read(&test.join(dir))?),
+            };
+            directory.fixtures.insert(format!("./{name}"), bytes);
         } else {
             // One upstream test has frontmatter but no .js extension.
             programs.push(path);
@@ -239,7 +304,12 @@ fn run() -> Result<()> {
     }
 
     // A missing fixture could make a resolution-negative test falsely pass.
-    if fixtures.values().map(Files::len).sum::<usize>() != 313 {
+    if directories
+        .values()
+        .map(|d| d.fixtures.len())
+        .sum::<usize>()
+        != 313
+    {
         return Err("fixture inventory differs from pinned Test262".into());
     }
     let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
@@ -247,7 +317,7 @@ fn run() -> Result<()> {
         fs::File::create(Path::new(&dir).join("support.tsv"))?,
         fs::File::create(Path::new(&dir).join("languages.tsv"))?,
     )?;
-    let mut suite = Ordered::sharded(16)?;
+    let mut suite = Ordered::sharded_with_disputes(16, DISPUTES)?;
     for path in programs {
         let (dir, _) = path.rsplit_once('/').ok_or("missing test directory")?;
         let source = fs::read_to_string(test.join(&path))?;
@@ -257,7 +327,7 @@ fn run() -> Result<()> {
             &path,
             &source,
             &harness,
-            fixtures.get(dir),
+            directories.get(dir),
         )
         .map_err(|error| format!("{path}: {error}"))?;
     }

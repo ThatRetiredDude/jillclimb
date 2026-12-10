@@ -13,7 +13,7 @@ use jillclimb_bigint_ops::{
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bytecode::{BinaryOp, UnaryOp};
 use jillclimb_call::{BuiltinStep, ErrorKind};
-use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_value::{BigIntId, Value};
 
 struct Runtime;
@@ -375,7 +375,7 @@ fn temporary_string() {
 }
 
 /// Exponentiation distinguishes a guest range error from an impossible
-/// representation and from uncatchable fuel exhaustion during squaring.
+/// representation and from uncatchable fuel exhaustion before publication.
 #[test]
 fn powers() {
     let mut policy = Policy::permissive();
@@ -739,5 +739,43 @@ fn single_unit_grants() {
         assert_eq!(sliced, value);
         assert_eq!(charged, spent);
         assert_eq!(grants, spent - credit);
+    }
+}
+
+/// The enlarged scratch must pass the live memory check before asking
+/// the host. Neither kind of refusal may publish a result or lose inputs.
+#[test]
+fn dense_power_storage() {
+    // The last square in 3^65536 needs at most 2048 input words.
+    // The two one-word arguments each have one packed offset.
+    const PEAK: usize = (2048 * 8 + 4) * size_of::<u32>();
+    for preset in [Policy::default(), Policy::permissive()] {
+        for available in [PEAK - 1, PEAK, PEAK + 1] {
+            let mut policy = preset.clone();
+            policy.set(Resource::MemoryBytes, Limit::Finite(available));
+            let mut meter = Budget::new(&policy);
+            let mut store = BigInts::new();
+            let base = finish(store.intern_i128(&Runtime, &mut meter, 3)).unwrap();
+            let exponent = finish(store.intern_i128(&Runtime, &mut meter, 65_536)).unwrap();
+            let memory = meter.used(Resource::MemoryBytes);
+            assert_eq!(memory, 4 * size_of::<u32>());
+            let result = finish(binary(
+                &Runtime,
+                &mut meter,
+                &mut store,
+                BinaryOp::Exponentiate,
+                base,
+                exponent,
+            ));
+            if available < PEAK {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::MemoryBytes)));
+            } else {
+                assert_eq!(result, Err(Fault::Host(fmt::Error)));
+            }
+            assert_eq!(store.bits64(base).unwrap(), 3);
+            assert_eq!(store.bits64(exponent).unwrap(), 65_536);
+            assert!(!store.contains(BigIntId::new(3)));
+            assert_eq!(meter.used(Resource::MemoryBytes), memory);
+        }
     }
 }

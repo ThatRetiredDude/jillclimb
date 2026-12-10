@@ -7,6 +7,7 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/import_permission",
         "//jillclimb/runtime/module_graph/table",
         "//jillclimb/runtime/policy",
     ],

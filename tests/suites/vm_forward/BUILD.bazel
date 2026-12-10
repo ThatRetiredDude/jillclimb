@@ -7,10 +7,10 @@ host_test(
     deps = [
         "//jillclimb",
         "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/constructors",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
-        "//jillclimb/runtime/vm_forward",
         "//tests/conformance/host",
     ],
 )

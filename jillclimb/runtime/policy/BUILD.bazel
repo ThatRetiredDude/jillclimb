@@ -3,6 +3,11 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "policy",
     src = "lib.rs",
+    expected_deps = [
+        "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/shared_binding",
+        "//lib/runtime/credit",
+    ],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites:__subpackages__",

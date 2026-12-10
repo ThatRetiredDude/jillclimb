@@ -2,17 +2,17 @@
 
 #![no_std]
 
+use core::convert::Infallible;
 use core::ops::Range;
 use core::pin::pin;
-use core::slice::IterMut;
 
 use jillclimb_binary::{to_integer_saturating, to_uint16};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::{Text as Spelling, to_number, to_number_in};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind, Strings};
+use jillclimb_heap::{Heap, HeapHost, ObjectKind, Strings, UnitWriter};
 use jillclimb_intrinsic::{Intrinsic, StringMethod};
 use jillclimb_length::{Length, array_length};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource, Stop};
 use jillclimb_strings::{Search, Text, Trim};
 use jillclimb_to_object::get_prototype_from_constructor;
 use jillclimb_utf16::CodePoint;
@@ -111,10 +111,7 @@ impl<H: HeapHost> Context<'_, H> {
                 return Ok(Input::Ready(Action::Wrap { source, prototype }));
             }
             let Some(value) = value else {
-                return Ok(Input::Ready(Action::Build(Product::String(
-                    0,
-                    Contents::Empty,
-                ))));
+                return Ok(Input::Ready(Action::make(0, Contents::Empty)));
             };
             if let Value::Symbol(id) = value {
                 return Ok(Input::Symbol(id));
@@ -125,22 +122,22 @@ impl<H: HeapHost> Context<'_, H> {
             return Ok(Input::Ready(TYPE));
         }
         if matches!(method, StringMethod::ValueOf | StringMethod::ToString) {
-            return Ok(Input::Ready(self.string_value(call.receiver)?));
+            return self.string_value(call.receiver).map(Input::Ready);
         }
         if method == StringMethod::FromCharCode {
-            return Ok(Input::Ready(self.codes(call.args, Codes::Units)?));
+            return self.codes(call.args, Codes::Units).map(Input::Ready);
         }
         if method == StringMethod::FromCodePoint {
-            return Ok(Input::Ready(self.codes(call.args, Codes::Points)?));
+            return self.codes(call.args, Codes::Points).map(Input::Ready);
         }
         if method == StringMethod::Next {
-            return Ok(Input::Ready(self.next(call.receiver)?));
+            return self.next(call.receiver).map(Input::Ready);
         }
         if matches!(call.receiver, Value::Null | Value::Undefined) {
             return Ok(Input::Ready(TYPE));
         }
         if method == StringMethod::Concat {
-            return Ok(Input::Ready(self.concat(call.receiver, call.args)?));
+            return self.concat(call.receiver, call.args).map(Input::Ready);
         }
         if matches!(
             method,
@@ -209,7 +206,7 @@ impl<H: HeapHost> Context<'_, H> {
             };
             length = length.checked_add(point.width()).ok_or(Fault::Overflow)?;
         }
-        Ok(Action::make(length, Contents::Codes(codes)))
+        Ok(Action::generate(length, Source::Codes(codes)))
     }
 
     fn concat(&mut self, source: Value, args: &[Value]) -> Result<Action, Fault<H::Error>> {
@@ -422,11 +419,15 @@ impl<H: HeapHost> Context<'_, H> {
             attribute,
         };
         let mut length = 0_usize;
-        html.emit(self.heap.strings()?, |units| {
-            self.budget.charge(self.host, Resource::Fuel, 1)?;
+        if let Err(error) = html.emit(self.heap.strings()?, |units| {
+            self.budget
+                .spend(self.host, Resource::Fuel, 1)
+                .map_err(Stop::fault)?;
             length = length.checked_add(units.len()).ok_or(Fault::Overflow)?;
             Ok(())
-        })?;
+        }) {
+            return Err(error.widen());
+        }
         Ok(Action::make(length, Contents::Html(html)))
     }
 
@@ -516,21 +517,23 @@ impl<H: HeapHost> Context<'_, H> {
                 )?))
             }
             Product::String(length, contents) => {
-                let id = self.heap.create_string(
+                let id = self.heap.generate_string(
                     self.host,
                     self.budget,
+                    None,
                     length,
                     |strings, units, budget| {
                         let mut writer = Writer {
                             host: self.host,
                             budget,
-                            units: units.iter_mut(),
+                            units,
                         };
-                        writer.write(strings, contents, args)?;
-                        if writer.units.len() != 0 {
-                            return Err(Fault::InvalidState);
+                        match contents {
+                            Source::Codes(codes) => writer.codes(strings, codes, args),
+                            Source::Text(text) => {
+                                writer.write(strings, text, args).map_err(Fault::widen)
+                            }
                         }
-                        Ok(length)
                     },
                 )?;
                 Ok(Value::String(id))
@@ -608,15 +611,19 @@ enum Action {
 
 impl Action {
     const fn make(length: usize, contents: Contents) -> Self {
+        Self::generate(length, Source::Text(contents))
+    }
+
+    const fn generate(length: usize, source: Source) -> Self {
         if length > Length::MAX.get() {
             return RANGE;
         }
-        Self::Build(Product::String(length, contents))
+        Self::Build(Product::String(length, source))
     }
 }
 
 enum Product {
-    String(usize, Contents),
+    String(usize, Source),
     Slice(Spelling, Range<usize>),
     Spelling(Spelling),
     Iterator(Spelling),
@@ -681,9 +688,13 @@ impl Codes {
     }
 }
 
+enum Source {
+    Codes(Codes),
+    Text(Contents),
+}
+
 enum Contents {
     Empty,
-    Codes(Codes),
     Concat(Value),
     Part(Spelling, Range<usize>),
     Repeat(Spelling),
@@ -704,11 +715,11 @@ struct Html {
 
 impl Html {
     /// Annex B `CreateHTML` escapes only double quotes in the attribute.
-    fn emit<E>(
+    fn emit(
         &self,
         strings: Strings<'_>,
-        mut write: impl FnMut(&[u16]) -> Result<(), Fault<E>>,
-    ) -> Result<(), Fault<E>> {
+        mut write: impl FnMut(&[u16]) -> Result<(), Fault<Infallible>>,
+    ) -> Result<(), Fault<Infallible>> {
         write(&[0x3c])?;
         for unit in self.tag.encode_utf16() {
             write(&[unit])?;
@@ -738,36 +749,53 @@ impl Html {
     }
 }
 
-struct Writer<'a, H: HeapHost> {
-    host: &'a H,
+struct Writer<'a, 'u, C> {
+    host: &'a C,
     budget: &'a mut Budget,
-    units: IterMut<'a, u16>,
+    units: &'a mut UnitWriter<'u>,
 }
 
-impl<H: HeapHost> Writer<'_, H> {
+impl<H: Host> Writer<'_, '_, H> {
+    fn codes(
+        &mut self,
+        strings: Strings<'_>,
+        codes: Codes,
+        args: &[Value],
+    ) -> Result<(), Fault<H::Error>> {
+        let mut pair = [0; 2];
+        for &arg in args {
+            let Some(value) = to_number_in(self.host, self.budget, strings, arg)? else {
+                return Err(Fault::InvalidState);
+            };
+            let Some(point) = codes.point(value) else {
+                return Err(Fault::InvalidState);
+            };
+            if let Err(error) = self.extend(point.encode(&mut pair).iter().copied()) {
+                return Err(error.widen());
+            }
+        }
+        Ok(())
+    }
+}
+
+// Output storage is already borrowed. Producing text needs only the
+// cancellation signal, with no host service error in the metered loops.
+impl<C: Cancellation> Writer<'_, '_, C> {
     fn write(
         &mut self,
         strings: Strings<'_>,
         contents: Contents,
         args: &[Value],
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<Infallible>> {
         match contents {
             Contents::Empty => Ok(()),
             Contents::Html(html) => html.emit(strings, |units| self.extend(units.iter().copied())),
-            Contents::Codes(codes) => {
-                let mut pair = [0; 2];
-                for &arg in args {
-                    let value = to_number_in(self.host, self.budget, strings, arg)?
-                        .ok_or(Fault::InvalidState)?;
-                    let point = codes.point(value).ok_or(Fault::InvalidState)?;
-                    self.extend(point.encode(&mut pair).iter().copied())?;
-                }
-                Ok(())
-            }
             Contents::Concat(source) => {
                 for arg in core::iter::once(source).chain(args.iter().copied()) {
-                    self.budget.charge(self.host, Resource::Fuel, 1)?;
-                    let part = Spelling::new(arg)?.ok_or(Fault::InvalidState)?;
+                    self.budget
+                        .spend(self.host, Resource::Fuel, 1)
+                        .map_err(Stop::fault)?;
+                    let part = Spelling::converted(arg)?;
                     self.extend(part.units(strings)?.iter().copied())?;
                 }
                 Ok(())
@@ -785,7 +813,7 @@ impl<H: HeapHost> Writer<'_, H> {
                     .iter()
                     .copied()
                     .cycle()
-                    .take(self.units.len()),
+                    .take(self.units.remaining()),
             ),
             Contents::Pad {
                 source,
@@ -800,7 +828,7 @@ impl<H: HeapHost> Writer<'_, H> {
                 };
                 let count = self
                     .units
-                    .len()
+                    .remaining()
                     .checked_sub(text.len())
                     .ok_or(Fault::InvalidState)?;
                 if !start {
@@ -823,10 +851,12 @@ impl<H: HeapHost> Writer<'_, H> {
         }
     }
 
-    fn extend(&mut self, units: impl IntoIterator<Item = u16>) -> Result<(), Fault<H::Error>> {
+    fn extend(&mut self, units: impl IntoIterator<Item = u16>) -> Result<(), Fault<Infallible>> {
         for unit in units {
-            self.budget.charge(self.host, Resource::Fuel, 1)?;
-            *self.units.next().ok_or(Fault::Capacity)? = unit;
+            self.budget
+                .spend(self.host, Resource::Fuel, 1)
+                .map_err(Stop::fault)?;
+            self.units.push(unit)?;
         }
         Ok(())
     }
@@ -842,7 +872,9 @@ pub async fn call<H>(
 where
     H: HeapHost,
 {
-    budget.check(host)?;
+    if let Err(stop) = budget.poll(host) {
+        return Err(stop.fault());
+    }
     if jillclimb_string_case::handles(method) {
         return match pin!(jillclimb_string_case::begin(
             host, budget, heap, method, call
@@ -880,8 +912,10 @@ where
         Input::Convert(value) => {
             ctx.budget.charge_fuel(host, 1).await?;
             ctx.heap.check_value(value)?;
-            let Some(source) = Spelling::new(value)? else {
-                return Ok(BuiltinStep::Error(ErrorKind::Type));
+            let source = match Spelling::new(value) {
+                Ok(Some(spelling)) => spelling,
+                Ok(None) => return Ok(BuiltinStep::Error(ErrorKind::Type)),
+                Err(error) => return Err(error.widen()),
             };
             let second = call.arg(1);
             let args = Pair {

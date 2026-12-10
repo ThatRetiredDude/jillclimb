@@ -11,7 +11,7 @@ use jillclimb_heap::{HeapHost, ObjectKind};
 use jillclimb_policy::{Fault, Resource};
 use jillclimb_primitive::Hint;
 use jillclimb_typed_index::Index;
-use jillclimb_value::{BigIntId, ObjectId, Value};
+use jillclimb_value::{BigIntId, ObjectId, PropertyKey, Value};
 use jillclimb_view_access::Views;
 
 /// Only guest handles and the original reference survive a conversion.
@@ -262,16 +262,30 @@ async fn ordinary<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    let step = pin!(jillclimb_access_vm::begin(
-        views.host,
-        views.budget,
-        views.heap,
-        views.integers,
-        receiver,
-        key,
-        action
-    ))
-    .await?;
+    // String and symbol keys require no ToPrimitive conversion. Release
+    // the conversion stack before selecting or applying their descriptors.
+    let step = if let Some(key) = PropertyKey::from_value(key) {
+        pin!(jillclimb_access_vm::resolved(
+            views.host,
+            views.budget,
+            views.heap,
+            receiver,
+            key,
+            action
+        ))
+        .await
+    } else {
+        pin!(jillclimb_access_vm::begin(
+            views.host,
+            views.budget,
+            views.heap,
+            views.integers,
+            receiver,
+            key,
+            action
+        ))
+        .await
+    }?;
     Ok(step.map_resume(|next| Resume(Phase::Ordinary(next))))
 }
 

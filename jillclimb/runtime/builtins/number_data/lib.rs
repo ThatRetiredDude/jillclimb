@@ -24,15 +24,13 @@ pub struct Table {
     pub approx: &'static str,
     pub range: &'static str,
     pub spaced_range: &'static str,
-    pub percent_space: &'static str,
+    pub percent: PercentPlacement,
     pub name_space: &'static str,
     pub secondary: usize,
     pub minimum: usize,
-    pub standard: CurrencyPattern,
-    pub accounting: CurrencyPattern,
-    pub arabic: CurrencyPattern,
-    pub arab: Signs,
-    pub arabext: Signs,
+    pub latn: Symbols,
+    pub arab: Symbols,
+    pub arabext: Symbols,
     short: &'static [Compact],
     long: &'static [Compact],
     currencies: &'static [Currency],
@@ -105,14 +103,26 @@ impl Compact {
 
 pub struct CurrencyPattern {
     pub placement: Placement,
-    pub parentheses: bool,
     pub secondary: usize,
+    pub unsigned: &'static str,
+    pub plus: Label,
+    pub negative: Negative,
 }
 
-/// Directional literals surrounding the sign of a number or exponent.
-pub struct Signs {
+pub enum Negative {
+    Minus(Label),
+    Parentheses(&'static str),
+}
+
+/// Each pattern combines adjacent direction marks into a literal.
+pub struct Symbols {
     pub minus: Label,
     pub plus: Label,
+    pub percent: Label,
+    pub exponential: &'static str,
+    pub standard: &'static CurrencyPattern,
+    pub accounting: &'static CurrencyPattern,
+    pub compact: &'static CurrencyPattern,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -120,6 +130,14 @@ pub enum Placement {
     Prefix,
     SpacedPrefix,
     Suffix,
+    SpacedSuffix,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum PercentPlacement {
+    Prefix,
+    Suffix,
+    SpacedSuffix,
 }
 
 pub struct Currency {

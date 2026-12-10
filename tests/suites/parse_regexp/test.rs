@@ -10,7 +10,7 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_parse_core::{ParseError, RegExpSyntax};
 use jillclimb_parse_regexp::{PatternHost, PatternSlot, check};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource, Stop};
 use jillclimb_syntax::{Kind, Node, Span};
 
 #[derive(Default)]
@@ -20,14 +20,14 @@ struct Storage {
     requests: AtomicUsize,
 }
 
-impl Host for Storage {
-    type Error = fmt::Error;
-    fn cancelled(&self) -> bool {
+impl Cancellation for Storage {
+    fn is_cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
 }
 
 impl PatternHost for Storage {
+    type Error = fmt::Error;
     type PatternBuffer = Buffer;
     async fn regexp_pattern(&self, slots: usize) -> Result<Self::PatternBuffer, Self::Error> {
         self.requests.fetch_add(1, Relaxed);
@@ -276,10 +276,13 @@ fn late_error_keeps_first_stop() {
                 policy.set(Resource::ParseWork, Limit::Finite(cap));
                 let mut budget = Budget::new(&policy);
                 let result = finish(check(&host, &mut budget, source, &nodes));
-                assert!(host.cancelled());
+                assert!(host.is_cancelled());
                 assert_eq!(host.requests.load(Relaxed), 1);
                 assert_eq!(budget.used(Resource::ParseWork), cap);
-                assert_eq!(budget.check(&host).as_ref(), Err(&expected));
+                assert_eq!(
+                    budget.poll(&host).map_err(Stop::fault).as_ref(),
+                    Err(&expected)
+                );
                 assert_eq!(result, Err(ParseError::Fault(expected)));
                 released(&budget);
             }
@@ -326,5 +329,45 @@ fn quantifier_error_requires_full_work() {
             error
         );
         released(&budget);
+    }
+}
+
+/// The longest spelling can use less space than a shorter pattern. Validate each
+/// token even if their relative lengths change after sizing.
+#[test]
+fn shared_scratch_for_unequal_spellings() {
+    let padded = format!(r"/\u{{{}41}}/u", "0".repeat(512));
+    let dense = format!("/{}/", "x".repeat(64));
+    for (first, second) in [(&padded, &dense), (&dense, &padded)] {
+        let source = format!("{first};{second}");
+        let end = u32::try_from(first.len()).unwrap();
+        let nodes = [
+            literal(0, end),
+            literal(end + 1, u32::try_from(source.len()).unwrap()),
+        ];
+        let bytes = (3 * dense.len() + 1) * size_of::<PatternSlot>();
+        for mut policy in [Policy::default(), Policy::permissive()] {
+            policy.set(Resource::MemoryBytes, Limit::Finite(bytes));
+            let host = Storage::default();
+            for (mode, expected) in [
+                (Mode::Resize(-1), Err(ParseError::Fault(Fault::Capacity))),
+                (Mode::Resize(1), Err(ParseError::Fault(Fault::Capacity))),
+                (Mode::Allow, Ok(())),
+            ] {
+                let mut budget = Budget::new(&policy);
+                *host.mode.lock().unwrap() = mode;
+                assert_eq!(finish(check(&host, &mut budget, &source, &nodes)), expected);
+                released(&budget);
+            }
+            assert_eq!(host.requests.load(Relaxed), 3);
+            policy.set(Resource::MemoryBytes, Limit::Finite(bytes - 1));
+            let mut budget = Budget::new(&policy);
+            assert_eq!(
+                finish(check(&host, &mut budget, &source, &nodes)),
+                Err(ParseError::Fault(Fault::Exhausted(Resource::MemoryBytes)))
+            );
+            assert_eq!(host.requests.load(Relaxed), 3);
+            released(&budget);
+        }
     }
 }

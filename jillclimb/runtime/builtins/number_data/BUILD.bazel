@@ -3,6 +3,8 @@ load("//build:rust.bzl", "interpreter_library")
 filegroup(
     name = "locales",
     srcs = [
+        "@cldr//:common/main/ar.xml",
+        "@cldr//:common/main/ar_SS.xml",
         "@cldr//:common/main/de.xml",
         "@cldr//:common/main/en.xml",
         "@cldr//:common/main/en_001.xml",
@@ -16,6 +18,7 @@ filegroup(
         "@cldr//:common/main/root.xml",
         "@cldr//:common/main/sr.xml",
         "@cldr//:common/main/sr_Latn.xml",
+        "@cldr//:common/main/tr.xml",
         "@cldr//:common/main/zh.xml",
         "@cldr//:common/main/zh_Hant.xml",
     ],

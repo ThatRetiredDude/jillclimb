@@ -54,13 +54,15 @@ enum Mode {
     CancelReady,
     CancelRead,
     CancelWrite,
+    ShrinkThenCancel,
+    ShrinkAndCancel,
 }
 
 #[derive(Default)]
 struct Probe {
     live: Arc<AtomicUsize>,
     cancelled: Arc<AtomicBool>,
-    clock: Mutex<Option<i64>>,
+    clock: jillclimb_host::ManualClock,
     trace: Mutex<Vec<(&'static str, usize)>>,
     target: usize,
     mode: Mode,
@@ -119,6 +121,7 @@ impl Probe {
             cancelled: Arc::clone(&self.cancelled),
             heap_read: (name == "heap_slots").then(|| Arc::clone(&self.heap_read)),
             mode,
+            admitted: false,
             data,
             other,
         };
@@ -213,11 +216,15 @@ struct Buffer<T> {
     data: Vec<T>,
     other: Vec<T>,
     mode: Mode,
+    admitted: bool,
 }
 
 impl<T> Drop for Buffer<T> {
     fn drop(&mut self) {
         self.live.fetch_sub(1, Relaxed);
+        if self.mode == Mode::ShrinkThenCancel {
+            self.cancelled.store(true, Relaxed);
+        }
     }
 }
 
@@ -247,6 +254,16 @@ impl<T> AsMut<[T]> for Buffer<T> {
         if self.mode == Mode::CancelWrite {
             self.cancelled.store(true, Relaxed);
         }
+        if matches!(self.mode, Mode::ShrinkThenCancel | Mode::ShrinkAndCancel) {
+            if self.admitted {
+                if self.mode == Mode::ShrinkAndCancel {
+                    self.cancelled.store(true, Relaxed);
+                }
+                let end = self.data.len() - 1;
+                return &mut self.data[..end];
+            }
+            self.admitted = true;
+        }
         if self.mode == Mode::Disjoint {
             &mut self.other
         } else {
@@ -255,23 +272,31 @@ impl<T> AsMut<[T]> for Buffer<T> {
     }
 }
 
+impl jillclimb_interpreter::StringCompilationHost for Probe {
+    type Compilation = jillclimb_host::ScriptGrant;
+
+    fn string_compilation(&self) -> &Self::Compilation {
+        Self::Compilation::select(true)
+    }
+}
+
 impl Host for Probe {
     type Error = io::Error;
-
-    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        Ok(*self.clock.lock().unwrap())
-    }
-
-    fn allow_string_compilation(&self) -> bool {
-        true
-    }
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
 }
 
-jillclimb_host::implement_storage!(Probe => storage);
+impl jillclimb_interpreter::ClockHost<io::Error> for Probe {
+    type Clock = jillclimb_host::ManualClock;
+
+    fn clock(&self) -> &Self::Clock {
+        &self.clock
+    }
+}
+
+jillclimb_host::implement_storage!(Probe => storage; clock, scripts);
 impl ExtensionHost for Probe {}
 
 type Trial = Option<Result<(), Fault<io::Error>>>;
@@ -883,6 +908,69 @@ fn restore_storage() {
     }
 }
 
+/// Retained code and parked frames recheck scratch after admission. A short
+/// view precedes cancellation on release, but cancellation inside the borrow
+/// wins. Failed restores release all staging before the same host retries.
+#[test]
+fn restored_verifier_scratch() {
+    let source = "function* g(){ {let x=41; yield /x/g.test('x'); return ++x;} }
+                  var it=g(); it.next().value";
+    for (_, policy) in presets() {
+        let options = CompileOptions::default();
+        let setup = run(compile(&Local, source, options, &policy)).unwrap();
+        let next = run(compile(&Local, "it.next().value", options, &policy)).unwrap();
+        let owner = Probe::default();
+        let live = Realm::new(&owner, &policy);
+        assert_eq!(run(live.execute(&setup)).unwrap(), Value::Boolean(true));
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut out = Output::new(encoding);
+            let saved = live.snapshot(&mut out).unwrap();
+            let clean = Probe::default();
+            drop(run(Realm::restore(&clean, &policy, &saved, &mut out.input())).unwrap());
+            let trace = clean.trace.into_inner().unwrap();
+            let mut depths = 0;
+            let mut patterns = 0;
+            for (target, &(name, _)) in trace.iter().enumerate() {
+                match name {
+                    "verification_slots" => depths += 1,
+                    "regexp_pattern" => patterns += 1,
+                    _ => continue,
+                }
+                for mode in [Mode::ShrinkThenCancel, Mode::ShrinkAndCancel] {
+                    let mut host = Probe::new(target, mode);
+                    let error = run(Realm::restore(&host, &policy, &saved, &mut out.input()))
+                        .err()
+                        .expect("published after verifier scratch changed");
+                    assert!(
+                        matches!(
+                            (mode, &error),
+                            (
+                                Mode::ShrinkThenCancel,
+                                SnapshotError::Fault(Fault::Capacity)
+                            ) | (
+                                Mode::ShrinkAndCancel,
+                                SnapshotError::Fault(Fault::Cancelled)
+                            )
+                        ),
+                        "{name} at {target}: {error:?}"
+                    );
+                    assert_eq!(host.live.load(Relaxed), 0);
+                    assert!(host.cancelled.swap(false, Relaxed));
+                    host.mode = Mode::Exact;
+                    host.trace.get_mut().unwrap().clear();
+                    let copy =
+                        run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
+                    assert_eq!(*host.trace.lock().unwrap(), trace);
+                    assert_eq!(run(copy.execute(&next)).unwrap(), Value::Number(42.0));
+                    drop(copy);
+                    assert_eq!(host.live.load(Relaxed), 0);
+                }
+            }
+            assert!(depths >= 2 && patterns >= 1);
+        }
+    }
+}
+
 /// Even an idle timer poll must latch cancellation during its final heap
 /// read and leave pending promise jobs unable to run.
 #[test]
@@ -945,10 +1033,10 @@ fn finite_wait_storage() {
             &["buffer_bytes", "job_buffer", "frames"],
             |host| {
                 let realm = Realm::from_template(host, &policy, &template);
-                *host.clock.lock().unwrap() = Some(0);
+                host.clock.set(0);
                 let trial = async {
                     pin!(realm.execute(&code)).await?;
-                    *host.clock.lock().unwrap() = Some(1);
+                    host.clock.set(1);
                     let start = host.trace.lock().unwrap().len();
                     assert!(matches!(
                         pin!(realm.poll_timeout()).await?,

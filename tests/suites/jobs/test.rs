@@ -237,6 +237,52 @@ fn one_shot_through_nested_adoption() {
     assert_eq!(budget.used(Resource::MemoryBytes), size_of::<JobSlot>());
 }
 
+/// A resolving pair cannot adopt itself, settle early, or settle another
+/// promise. Failed transitions leave the rightful pair usable exactly once.
+#[test]
+fn only_the_claimed_owner_can_settle() {
+    let id = ObjectId::new(1);
+    let other = ObjectId::new(2);
+    let wrong = Promise::new(other).1;
+    let outcome = Settlement::Fulfilled(Value::Undefined);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::<Store>::default();
+        let (mut promise, pair) = Promise::new(id);
+        let callback = Callback {
+            function: other,
+            realm: RealmId::PRIMARY,
+        };
+        assert!(matches!(
+            jobs.prepare_settlement(promise, pair, outcome, |_| Ok(RealmId::PRIMARY)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(promise.claim(pair));
+        assert!(!promise.valid_idle(id, 2));
+        let claimed = promise;
+        assert!(matches!(
+            jobs.prepare_settlement(promise, wrong, outcome, |_| Ok(RealmId::PRIMARY)),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            jobs.adopt(&host, &mut budget, &mut promise, pair, id, callback),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(promise, claimed);
+        let mut settled = jobs
+            .prepare_settlement(promise, pair, outcome, |_| Ok(RealmId::PRIMARY))
+            .unwrap()
+            .commit(&host, &mut budget)
+            .unwrap();
+        assert_eq!(settled.result(), Some(outcome));
+        assert!(!settled.reserve_result(pair));
+        assert!(!settled.claim(pair));
+        assert_eq!(jobs.capacity(), 0);
+        assert_eq!(budget.used(Resource::Jobs), 0);
+    }
+}
+
 /// The ready-job limit is checked for the entire batch before publishing
 /// the settlement or any callback. Dormant reactions consume memory only.
 #[test]
@@ -529,6 +575,109 @@ fn independent_requests() {
     }
 }
 
+/// A saved dormant list cannot be settled against a vacant slot,
+/// a generator request, an import or a reaction with a different owner.
+#[test]
+fn mismatched_lists_leave_both_queues_intact() {
+    let id = ObjectId::new(1);
+    let other = ObjectId::new(2);
+    let realm = RealmId::PRIMARY;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::<Store>::default();
+        let (mut promise, pair) = Promise::new(id);
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        jobs.then(&host, &mut budget, &mut promise, handlers(3), realm)
+            .unwrap();
+        assert!(promise.claim(pair));
+        let outcome = Settlement::Fulfilled(Value::Null);
+        let reject = |queue: &mut Jobs<Store>| {
+            assert!(matches!(
+                queue.prepare_settlement(promise, pair, outcome, |_| panic!(
+                    "unexpected handler selection"
+                )),
+                Err(Fault::InvalidState)
+            ));
+        };
+
+        let mut other_budget = Budget::new(&policy);
+        let mut queue = Jobs::<Store>::default();
+        reject(&mut queue);
+        assert!(matches!(
+            promise.dormant().next(&queue),
+            Err(Fault::InvalidState)
+        ));
+        reserve(&mut queue, &host, &mut other_budget).unwrap();
+        let mut requests = Requests::EMPTY;
+        queue
+            .push_request(&host, &mut other_budget, other, &mut requests, request(4))
+            .unwrap();
+        reject(&mut queue);
+        assert!(matches!(
+            promise.dormant().next(&queue),
+            Err(Fault::InvalidState)
+        ));
+        let saved = requests;
+        let mut empty = Jobs::<Store>::default();
+        assert!(matches!(
+            empty.pop_request(&host, &mut other_budget, other, &mut requests),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(requests, saved);
+        assert_eq!(other_budget.used(Resource::Jobs), 1);
+        assert_eq!(
+            queue
+                .pop_request(&host, &mut other_budget, other, &mut requests)
+                .unwrap(),
+            request(4)
+        );
+
+        let load = Import {
+            promise: other,
+            referrer: 0,
+            specifier: StringId::new(0),
+        };
+        let (mut import, _) = Promise::new(other);
+        queue
+            .import(&host, &mut other_budget, &mut import, load)
+            .unwrap();
+        reject(&mut queue);
+        assert_eq!(
+            queue.pop(&host, &mut other_budget).unwrap(),
+            Some(Job::Import(load))
+        );
+        let mut settled = Promise::completed(other, Ok(()));
+        queue
+            .then(&host, &mut other_budget, &mut settled, handlers(6), realm)
+            .unwrap();
+        reject(&mut queue);
+        assert_eq!(
+            queue.pop(&host, &mut other_budget).unwrap(),
+            Some(Job::Reaction {
+                promise: other,
+                reactions: handlers(6),
+            })
+        );
+        assert_eq!(other_budget.used(Resource::Jobs), 0);
+
+        let settled = jobs
+            .prepare_settlement(promise, pair, outcome, |_| Ok(realm))
+            .unwrap()
+            .commit(&host, &mut budget)
+            .unwrap();
+        assert_eq!(settled.result(), Some(outcome));
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Reaction {
+                promise: id,
+                reactions: handlers(3),
+            })
+        );
+        assert_eq!(budget.used(Resource::Jobs), 0);
+    }
+}
+
 /// Requests stay charged while the generator awaits another promise.
 /// Quota exhaustion must leave all preceding requests intact.
 #[test]
@@ -556,6 +705,44 @@ fn requests_are_charged_while_dormant() {
             assert_eq!(requests, before);
             assert_eq!(jobs.ready(), 0);
         }
+    }
+}
+
+/// Appending through an outdated tail cannot fork a generator's request
+/// list. A failed append releases its job charge and leaves the slot free.
+#[test]
+fn stale_generator_tail_cannot_overwrite_the_next_request() {
+    let owner = ObjectId::new(4);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::<Store>::default();
+        let mut queue = Requests::EMPTY;
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        jobs.push_request(&host, &mut budget, owner, &mut queue, request(1))
+            .unwrap();
+        let mut stale = queue;
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        jobs.push_request(&host, &mut budget, owner, &mut queue, request(2))
+            .unwrap();
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        assert!(matches!(
+            jobs.push_request(&host, &mut budget, owner, &mut stale, request(3)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(stale.count(), 1);
+        assert_eq!(budget.used(Resource::Jobs), 2);
+        jobs.push_request(&host, &mut budget, owner, &mut queue, request(3))
+            .unwrap();
+        for index in 1..=3 {
+            assert_eq!(
+                jobs.pop_request(&host, &mut budget, owner, &mut queue)
+                    .unwrap(),
+                request(index)
+            );
+        }
+        assert_eq!(queue, Requests::EMPTY);
+        assert_eq!(budget.used(Resource::Jobs), 0);
     }
 }
 
@@ -886,6 +1073,62 @@ fn import_quota_at_each_transfer() {
             assert_eq!(jobs.peek().unwrap(), head);
             assert_eq!(budget.used(Resource::Jobs), limit);
         }
+    }
+}
+
+/// A failed reservation of an import's evaluation cannot release its
+/// resolving pair or attach it to an unrelated or unhandled evaluation.
+#[test]
+fn import_resolution_rejects_incompatible_evaluations() {
+    let id = ObjectId::new(1);
+    let other = ObjectId::new(2);
+    let namespace = ObjectId::new(3);
+    let request = Import {
+        promise: id,
+        referrer: 0,
+        specifier: StringId::new(0),
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut budget = Budget::new(&policy);
+        let mut jobs = Jobs::<Store>::default();
+        reserve(&mut jobs, &host, &mut budget).unwrap();
+        let (mut import, pair) = Promise::new(id);
+        let (mut wrong, producer) = Promise::new(other);
+        assert!(matches!(
+            jobs.import(&host, &mut budget, &mut wrong, request),
+            Err(Fault::InvalidState)
+        ));
+        assert!(wrong.claim(producer));
+        jobs.import(&host, &mut budget, &mut import, request)
+            .unwrap();
+        assert_eq!(
+            jobs.pop(&host, &mut budget).unwrap(),
+            Some(Job::Import(request))
+        );
+        let owner = import;
+        assert!(matches!(
+            jobs.await_import(&host, &mut budget, &mut import, &mut wrong, namespace),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(import, owner);
+        assert_eq!(budget.used(Resource::Jobs), 0);
+        let unhandled = Promise::completed(other, Err(Value::Null));
+        let mut evaluation = unhandled;
+        jobs.await_import(&host, &mut budget, &mut import, &mut evaluation, namespace)
+            .unwrap();
+        assert_eq!(budget.used(Resource::Jobs), 1);
+        let Some(Job::ImportReaction(reaction)) = jobs.pop(&host, &mut budget).unwrap() else {
+            panic!("missing import reaction")
+        };
+        assert_eq!(reaction.start(&mut import, &unhandled), None);
+        assert!(!import.claim(pair));
+        assert_eq!(
+            reaction.start(&mut import, &evaluation),
+            Some((pair, Err(Value::Null)))
+        );
+        assert!(import.claim(pair));
+        assert_eq!(budget.used(Resource::Jobs), 0);
     }
 }
 

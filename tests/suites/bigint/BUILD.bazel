@@ -8,3 +8,9 @@ host_test(
         "//tests/conformance/host",
     ],
 )
+
+host_test(
+    name = "square_test",
+    src = "square.rs",
+    deps = ["//jillclimb/runtime/builtins/bigint_square"],
+)

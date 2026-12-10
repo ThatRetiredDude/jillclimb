@@ -494,6 +494,6 @@ where
     let pattern = buffer
         .render(time, options)
         .map_err(|_| Fault::InvalidState)?;
-    heap.reserve(host, budget, 1, pattern.units().len()).await?;
+    pin!(heap.reserve(host, budget, 1, pattern.units().len())).await?;
     heap.intern(host, budget, pattern.units())
 }

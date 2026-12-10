@@ -11,7 +11,7 @@ use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, CallStep, ErrorKind};
 use jillclimb_coerce::{PropertyName, to_number};
 use jillclimb_descriptor_read::Read;
-use jillclimb_descriptor_value::{Definition, is_array_length};
+use jillclimb_descriptor_value::{INVALID_ARRAY_LENGTH, is_array_length};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_policy::{Budget, Fault};
@@ -90,7 +90,8 @@ impl Length {
             if let Some(expected) = self.first {
                 let length = f64::from(expected);
                 if number.partial_cmp(&length) != Some(Ordering::Equal) {
-                    return Ok(Complete(Error(ErrorKind::Range)));
+                    let id = pin!(INVALID_ARRAY_LENGTH.create(host, budget, heap)).await?;
+                    return Ok(Complete(Throw(Value::Object(id))));
                 }
                 *original = Value::Number(length);
                 break;
@@ -106,7 +107,7 @@ impl Length {
             self.update
         ))
         .await?;
-        Ok(complete(result))
+        Ok(Complete(result.reflected()))
     }
 }
 
@@ -170,7 +171,7 @@ where
         host, budget, heap, object, key, update
     ))
     .await?;
-    Ok(complete(result))
+    Ok(Complete(result.reflected()))
 }
 
 /// Inspect an exotic receiver during `OrdinarySetWithOwnDescriptor`. The
@@ -212,7 +213,7 @@ where
         Phase::Own(object, key, assigned) => {
             let own = jillclimb_proxy_trap::descriptor(host, budget, heap, value)?;
             let Set::Define { descriptor, .. } = Set::receiver(object, assigned, own) else {
-                return Ok(complete(Definition::Rejected));
+                return Ok(Complete(Return(Value::Boolean(false))));
             };
             if matches!(heap.kind(object)?, ObjectKind::TypedArray { .. }) {
                 return pin!(jillclimb_descriptor_value::request(
@@ -334,12 +335,4 @@ where
     let mut batch = heap.batch();
     let key = PropertyKey::String(batch.intern(host, budget, units)?);
     batch.commit_define(host, budget, object, key, update)
-}
-
-const fn complete(result: Definition) -> CallStep<Resume> {
-    Complete(match result {
-        Definition::Applied => Return(Value::Boolean(true)),
-        Definition::Rejected => Return(Value::Boolean(false)),
-        Definition::Error(kind) => Error(kind),
-    })
 }

@@ -231,6 +231,134 @@ fn default_increment_scale() {
     );
 }
 
+/// South Sudan inherits Arabic text but selects different digits and
+/// currency symbols. A supported number-system option overrides the tag.
+#[test]
+fn arabic_regions() {
+    expect_true(
+        r"
+        const N = Intl.NumberFormat;
+        const gbp = {style:'currency', currency:'GBP'};
+        const base = new N('ar',gbp), south = new N('ar-SS',gbp);
+        const signed = new N('ar-SS-u-nu-latn',{style:'percent',signDisplay:'always'});
+        const other = new N('ar-SS-u-nu-latn',{numberingSystem:'arabext'});
+        N.supportedLocalesOf(['ar','ar-SS']).join() === 'ar,ar-SS' &&
+            base.resolvedOptions().numberingSystem === 'latn' &&
+            south.resolvedOptions().locale === 'ar-SS' &&
+            south.resolvedOptions().numberingSystem === 'arab' &&
+            base.format(-1) === '\u200f\u200e-1.00\u00a0UK£' &&
+            south.format(-1) === '\u061c-\u200f١٫٠٠\u00a0GB£' &&
+            south.formatRange(1,2) === '\u200f١٫٠٠–٢٫٠٠\u00a0GB£' &&
+            signed.resolvedOptions().locale === 'ar-SS-u-nu-latn' &&
+            signed.format('0.245') === '\u200e+25\u200e%\u200e' &&
+            new N('ar-SS',{numberingSystem:'latn'}).formatRange(1,2) === '1–2' &&
+            other.resolvedOptions().locale === 'ar-SS' &&
+            other.format(-1234n) === '\u200e-\u200e۱٬۲۳۴' &&
+            new N('ar-SS',{notation:'scientific'}).format(0.01) === '١أس\u061c-٢';
+        ",
+    );
+}
+
+/// Explicit and implicit signs can straddle different direction marks.
+/// Consecutive marks occupy a single literal part, including parentheses.
+#[test]
+fn arabic_affixes() {
+    expect_true(
+        r"
+        const N = Intl.NumberFormat;
+        const eur = new N('ar', {style:'currency', currency:'EUR',
+                                  signDisplay:'always', currencySign:'accounting'});
+        const usd = new N('ar', {style:'currency', currency:'USD', notation:'compact'});
+        const parts = eur.formatToParts(-0);
+        const small = usd.formatToParts(-2), big = usd.formatToParts(-4000);
+        parts.map(p => p.type).join() === 'literal,integer,decimal,fraction,currency,literal' &&
+            parts[0].value === '(\u061c' && parts[5].value === ')' &&
+            eur.format(1) === '\u200e+\u061c1.00€' &&
+            small[0].value === '\u200f\u200e' && small[1].type === 'minusSign' &&
+            big[0].value === '\u200e' && big[1].type === 'minusSign' &&
+            big[2].value === '\u200f' && big[3].value === '4' &&
+            usd.format(-4000) === '\u200e-\u200f4\u00a0آلاف\u00a0US$';
+        ",
+    );
+}
+
+/// ECMA-402 requires a numeral in a `NumberFormat` pattern.
+/// A relative-time phrase can express the rounded count in words alone.
+#[test]
+fn arabic_counts() {
+    expect_true(
+        r"
+        const r = new Intl.RelativeTimeFormat('ar-SS');
+        const two = r.formatToParts(2,'year'), few = r.formatToParts(3,'year');
+        const duration = new Intl.DurationFormat('ar-SS',{style:'long'});
+        const hour = new Intl.NumberFormat('ar-SS',{style:'unit',unit:'hour',unitDisplay:'long'});
+        r.resolvedOptions().numberingSystem === 'arab' &&
+            two.length === 1 && two[0].type === 'literal' && two[0].unit === undefined &&
+            two[0].value === 'خلال سنتين' &&
+            few[1].unit === 'year' && few[1].type === 'integer' && few[1].value === '٣' &&
+            hour.format(1) === '١ ساعة' && hour.format(2) === '٢ ساعتان' &&
+            duration.format({ hours: 3 }) === '٣ ساعات' &&
+            new Intl.DurationFormat('ar-SS').resolvedOptions().numberingSystem === 'arab' &&
+            new Intl.ListFormat('ar').format(['A','B']) === 'A وB';
+        ",
+    );
+}
+
+/// Turkish percent patterns put the sign before the symbol and digits.
+/// Only numbering systems with an independent pattern override that order.
+#[test]
+fn turkish_percent() {
+    expect_true(
+        r"
+        const N = Intl.NumberFormat;
+        const f = new N('tr-TR', {style:'percent'});
+        const parts = f.formatToParts(-12.5);
+        const signed = new N('tr', {style:'percent', signDisplay:'always'});
+        const arab = new N('tr-u-nu-arab', {style:'percent'});
+        const compact = new N('tr', {style:'percent', notation:'compact'});
+        N.supportedLocalesOf('tr-TR').join() === 'tr-TR' &&
+            f.resolvedOptions().locale === 'tr' && f.format(-0) === '-%0' &&
+            parts.map(p => p.type).join() === 'minusSign,percentSign,integer,group,integer' &&
+            parts.map(p => p.value).join('') === '-%1.250' &&
+            signed.format('12.345') === '+%1.235' && compact.format(11n) === '%1,1\u00a0B' &&
+            f.formatRange(1, 2) === '%100 – %200' &&
+            arab.format(-1) === '\u061c-١٠٠٪\u061c' &&
+            new Intl.RelativeTimeFormat('tr').format(2,'day') === '2 gün sonra' &&
+            new Intl.DurationFormat('tr',{style:'long'}).format({ hours: 2 }) === '2 saat' &&
+            new Intl.ListFormat('tr').format(['A','B']) === 'A ve B';
+        ",
+    );
+}
+
+/// Regional matching and numbering-system overrides agree across the
+/// numeric renderers. Plural selection uses its own locale and option set.
+#[test]
+fn regional_numbering_options() {
+    expect_true(
+        r"
+        const tags = ['qaa', 'ar-SS-u-nu-latn', 'tr'];
+        let reads = '';
+        const options = {
+            get localeMatcher() { reads += 'L'; return 'lookup' },
+            get numberingSystem() { reads += 'N'; return 'arab' }
+        };
+        const nf = new Intl.NumberFormat(tags, options);
+        const rt = new Intl.RelativeTimeFormat(tags, options);
+        const df = new Intl.DurationFormat(tags, options);
+        const pr = new Intl.PluralRules(tags, options);
+        reads === 'LNLNLNL' &&
+            [nf, rt, df].every(f => {
+                const r = f.resolvedOptions();
+                return r.locale === 'ar-SS' && r.numberingSystem === 'arab';
+            }) &&
+            nf.format(123n) === '١٢٣' &&
+            (123n).toLocaleString('ar-SS') === nf.format(123n) &&
+            (123).toLocaleString('ar-SS-u-nu-latn') === '123' &&
+            pr.resolvedOptions().locale === 'ar' && pr.select(2) === 'two';
+        ",
+    );
+}
+
 /// Deferred precision values retain their original types and binary64
 /// fractions. Inactive bounds cannot trigger conversion or errors.
 #[test]

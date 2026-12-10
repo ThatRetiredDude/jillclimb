@@ -1,0 +1,17 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+host_test(
+    name = "clock_provider_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+compile_fail_test(
+    name = "clock_clients",
+    src = "clients.rs",
+    deps = ["//jillclimb"],
+)

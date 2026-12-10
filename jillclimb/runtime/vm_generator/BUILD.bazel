@@ -3,12 +3,18 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "vm_generator",
     src = "lib.rs",
+    uses_services = [
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/entropy",
+    ],
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/runtime/activation_site",
         "//jillclimb/runtime/builtins/iterator_result",
+        "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/cursor",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/frames",
         "//jillclimb/runtime/functions",
         "//jillclimb/runtime/heap",

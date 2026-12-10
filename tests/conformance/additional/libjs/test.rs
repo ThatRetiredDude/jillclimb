@@ -331,22 +331,21 @@ fn libjs() -> Result<()> {
     let scripts = Script::inventory(&root)?;
     let mut cases = Vec::new();
     for script in &scripts {
-        for (index, test) in script.tests.iter().enumerate() {
+        for test in &script.tests {
             let id = format!("{}::{}::{}", script.path, test.suite, test.name);
-            cases.push((id, (script, index)));
+            cases.push((id, script));
         }
     }
     let subject = Subject::new().map_err(|e| format!("{e:?}"))?;
-    let setup = setup(&subject, &root)?;
-    let mut current = None;
-    let mut results = Vec::new();
-    jillclimb_observations::run(cases, |(script, index)| {
-        if current != Some(script.path) {
-            results = script.evaluate(&subject, &setup);
-            current = Some(script.path);
-        }
-        results[index].clone()
-    })
+    let harness = std::cell::OnceCell::new();
+    jillclimb_observations::run_grouped(
+        cases,
+        |a, b| a.path == b.path,
+        |group| match harness.get_or_init(|| setup(&subject, &root)) {
+            Ok(code) => group[0].evaluate(&subject, code),
+            Err(error) => vec![Outcome::Infrastructure(error.to_string()); group.len()],
+        },
+    )
 }
 
 /// Skipping, swallowing or inverting failures and omitting a matcher must

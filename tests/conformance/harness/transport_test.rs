@@ -6,8 +6,11 @@ use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
+use jillclimb_case_worker::Worker;
 use jillclimb_harness::{Ordered, Result, Suite};
+use jillclimb_worker_limits::Workers;
 
 const SMALL: (usize, usize, &str) = (4, 33, "564f36ba39a54150");
 const LARGE: (usize, usize, &str) = (16, 129, "fc314ba62e714f24");
@@ -56,6 +59,112 @@ fn report_order_and_incomplete_runs() -> Result<()> {
         assert_eq!(prefix.lines().count(), count + 1);
         assert!(reference.starts_with(prefix.as_bytes()));
     }
+    Ok(())
+}
+
+/// A timed-out lane loses its request, including a late success. A sibling
+/// that replied in time keeps its result even when collected after the deadline.
+#[test]
+fn watchdog_preserves_lanes() -> Result<()> {
+    let parts: &[&[u8]] = &[b"\0\xff\n", b""];
+    let timeout = Duration::from_secs(2);
+    let limits = Workers::new(2)?;
+    let mut peer = Worker::start(3, 16, timeout, limits)?;
+    let mut sibling = Worker::start(7, 16, timeout, limits)?;
+    sibling.send("ordinary", parts)?;
+    peer.send("late", parts)?;
+    assert!(peer.send("ordinary", parts).is_err());
+    assert_eq!(peer.receive()?, "timeout");
+    assert_eq!(sibling.receive()?, "ok 7");
+    peer.send("ordinary", parts)?;
+    sibling.send("ordinary", parts)?;
+    assert_eq!(peer.receive()?, "ok 19");
+    assert_eq!(sibling.receive()?, "ok 23");
+    peer.send("stalled", parts)?;
+    assert_eq!(peer.receive()?, "timeout");
+    peer.send("ordinary", parts)?;
+    assert_eq!(peer.receive()?, "ok 51");
+    peer.finish()?;
+    sibling.finish()
+}
+
+/// Shutdown may release an incomplete request. Malformed late replies and
+/// protocol errors still invalidate the run. Serial ordinals also survive.
+#[test]
+fn watchdog_preserves_failures() -> Result<()> {
+    let parts: &[&[u8]] = &[b"\0\xff\n", b""];
+    let timeout = Duration::from_secs(2);
+    let limits = Workers::new(1)?;
+    let mut peer = Worker::start(1, 1, timeout, limits)?;
+    peer.send("stalled", parts)?;
+    assert_eq!(peer.receive()?, "timeout");
+    peer.send("ordinary", parts)?;
+    assert_eq!(peer.receive()?, "ok 2");
+    peer.finish()?;
+    for (mode, reason) in [
+        ("late-invalid", "invalid or missing response"),
+        ("late-error", "incomplete suite"),
+        ("wrong-lane", "incorrect request receipt"),
+        ("unassociated", "invalid or missing response"),
+        ("partial-crash", "invalid or missing response"),
+    ] {
+        let mut peer = Worker::start(1, 1, timeout, limits)?;
+        peer.send(mode, parts)?;
+        let error = peer.receive().unwrap_err().to_string();
+        assert!(error.contains(reason), "{mode}: {error}");
+    }
+    Ok(())
+}
+
+/// Even matching crash or storage outcomes earn zero. Every affected ID
+/// appears once and subsequent cases use fresh workers at the right ordinals.
+#[test]
+fn interrupted_workers() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("interruptions");
+    fs::create_dir(&dir)?;
+    let output = probe(&dir, 0, SMALL)?.arg("interruptions").output()?;
+    assert!(!output.status.success());
+    let errors = String::from_utf8(output.stderr)?;
+    for request in [1, 9] {
+        assert!(errors.contains(&format!("request {request}: process crash (")));
+    }
+    let log = String::from_utf8(output.stdout)?;
+    assert!(log.contains("PASS=6 XFAIL=0 XPASS=0 FAIL=3 unsupported=0"));
+    let original = fs::read_to_string(dir.join("results.tsv"))?;
+    assert_eq!(
+        original,
+        "case\tverdict\tobservation\n\
+         1\tFAIL\tcrash\n\
+         5\tFAIL\thost-resource\n\
+         9\tFAIL\tcrash\n\
+         13\tPASS\tthrow TypeError\n\
+         17\tPASS\tok 17\n\
+         21\tPASS\tok 21\n\
+         25\tPASS\tok 25\n\
+         29\tPASS\tok 29\n\
+         33\tPASS\tok 33\n"
+    );
+    let single = probe(&dir, 0, SMALL)?
+        .arg("interruptions")
+        .env("JILLCLIMB_WORKER_MEMORY_MIB", "256")
+        .output()?;
+    assert!(!single.status.success());
+    assert!(String::from_utf8(single.stderr)?.contains("worker lanes=1 "));
+    assert_eq!(fs::read_to_string(dir.join("results.tsv"))?, original);
+    let output = probe(&dir, 0, (1, 9, "7fb4d19c6e34b88a"))?
+        .arg("paired")
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8(output.stdout)?.contains("PASS=6 XFAIL=0 XPASS=0 FAIL=3"));
+    let rows = fs::read_to_string(dir.join("results.tsv"))?;
+    assert!(rows.starts_with(
+        "case\tverdict\tobservation\n\
+         1\tFAIL\thost-resource | ok 2\n\
+         2\tFAIL\tcrash | ok 4\n\
+         3\tFAIL\ttimeout | ok 6\n\
+         4\tPASS\tok 7 | ok 8\n"
+    ));
+    assert_eq!(rows.lines().count(), 10);
     Ok(())
 }
 
@@ -112,6 +221,46 @@ fn complete_shards() -> Result<()> {
     Ok(())
 }
 
+/// Proposal misses are visible under strict grading. Unassigned IDs,
+/// worker errors and entries in the wrong baseline still invalidate a run.
+#[test]
+fn proposal_results_and_scope() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("proposals");
+    fs::create_dir(&dir)?;
+    let run = |index, control: &str| -> Result<Command> {
+        let mut command = probe(&dir, index, SMALL)?;
+        command
+            .arg(control)
+            .env("JILLCLIMB_STRICT", "1")
+            .env("PROPOSAL_INVENTORY", "2:7a3b4ff1c765aecd");
+        Ok(command)
+    };
+    let output = run(0, "proposals")?.output()?;
+    assert!(output.status.success(), "{output:?}");
+    let report = dir.join("results.tsv");
+    let rows = fs::read_to_string(&report)?;
+    assert!(rows.starts_with(
+        "case\tverdict\tobservation\n1\tPROPOSAL_FAIL\tok 1\n5\tPROPOSAL_PASS\tok 5\n9\tPASS\tok 9\n"
+    ));
+    assert_eq!(rows.lines().count(), 10);
+
+    let bad = run(0, "broken-proposal")?.output()?;
+    assert!(!bad.status.success());
+    assert!(fs::read_to_string(&report)?.contains("1\tERROR\thost-resource\n"));
+    let stale = dir.join("baseline");
+    fs::write(&stale, "5\n")?;
+    for (key, value) in [
+        ("BASELINE", stale.to_str().ok_or("bad path")?),
+        ("PROPOSAL_INVENTORY", "2:7a3b4ff1c765aece"),
+        ("PROPOSAL_INVENTORY", "1:7a3b4ff1c765aecd"),
+    ] {
+        // Shard 1 owns neither proposal. It still audits both IDs.
+        let bad = run(1, "proposals")?.env(key, value).output()?;
+        assert!(!bad.status.success(), "{key}={value}");
+    }
+    Ok(())
+}
+
 /// Only runtime matches lose credit for a missing prerequisite. Preserve
 /// all raw replies and require an exact, separate ledger of rejected matches.
 #[test]
@@ -140,6 +289,48 @@ fn unsupported_matches() -> Result<()> {
         29\tPASS\tok\n\
         33\tPASS\tok\n"
     );
+    Ok(())
+}
+
+/// Disputed parse and runtime matches lose credit once. Existing misses
+/// and unsupported matches retain their original observations and causes.
+#[test]
+fn disputed_expectations() -> Result<()> {
+    let root = env::var("TEST_TMPDIR")?;
+    for strict in [false, true] {
+        let dir = Path::new(&root).join(format!("disputes-{strict}"));
+        fs::create_dir(&dir)?;
+        let baseline = dir.join("baseline");
+        fs::write(&baseline, "1\n5\n9\n21\n25\n")?;
+        let mut command = probe(&dir, 0, SMALL)?;
+        command.arg("disputes").env("BASELINE", &baseline);
+        if strict {
+            command.env("JILLCLIMB_STRICT", "1");
+        } else {
+            command.env_remove("JILLCLIMB_STRICT");
+        }
+        let output = command.output()?;
+        assert_eq!(output.status.success(), !strict, "{output:?}");
+        if strict {
+            assert!(String::from_utf8(output.stderr)?.contains("known failures remain"));
+        }
+        assert!(
+            String::from_utf8(output.stdout)?
+                .contains("PASS=4 XFAIL=5 XPASS=0 FAIL=0 unsupported=2")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("disputes.tsv"))?,
+            "case\twithheld\tobservation\treference\n\
+             1\tfalse\t\"ok\"\tcontrol\n\
+             9\ttrue\t\"parse SyntaxError\"\tcontrol\n\
+             21\tfalse\t\"throw TypeError\"\tcontrol\n\
+             25\ttrue\t\"ok\"\tcontrol\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("unsupported_matches.tsv"))?,
+            "case\tobservation\tmissing\n1\tok\tMissing\n5\tthrow TypeError\tFirst,Second\n"
+        );
+    }
     Ok(())
 }
 
@@ -186,7 +377,14 @@ fn invalid_shards() -> Result<()> {
             .env("TEST_TOTAL_SHARDS", other)
             .output()?;
         assert!(!swapped.status.success());
-        for control in ["silent", "duplicate", "failure", "skipped"] {
+        for control in [
+            "silent",
+            "duplicate",
+            "failure",
+            "skipped",
+            "stale-dispute",
+            "duplicate-dispute",
+        ] {
             let result = probe(&dir, 0, config)?.arg(control).output()?;
             assert!(!result.status.success(), "{control}: {result:?}");
         }
@@ -220,5 +418,22 @@ fn invalid_shards() -> Result<()> {
     assert!(!matched.output()?.status.success()); // XPASS
     matched.arg("failure").env("JILLCLIMB_STRICT", "1");
     assert!(!matched.output()?.status.success()); // strict XFAIL
+    Ok(())
+}
+
+/// A deadline observation is always a miss, recorded once under the
+/// original ID even if the expected string accidentally matches it.
+#[test]
+fn timeouts() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("timeouts");
+    fs::create_dir(&dir)?;
+    let output = probe(&dir, 0, SMALL)?.arg("timeout").output()?;
+    assert!(!output.status.success());
+    let log = String::from_utf8(output.stdout)?;
+    assert!(log.contains("PASS=8 XFAIL=0 XPASS=0 FAIL=1 unsupported=0"));
+    assert!(log.contains("timeouts=1"));
+    let rows = fs::read_to_string(dir.join("results.tsv"))?;
+    assert!(rows.starts_with("case\tverdict\tobservation\n1\tFAIL\ttimeout\n"));
+    assert_eq!(rows.lines().count(), 10);
     Ok(())
 }

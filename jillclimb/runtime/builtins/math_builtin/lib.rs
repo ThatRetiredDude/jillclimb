@@ -1,4 +1,4 @@
-//! ECMAScript Math methods with ordered conversion and explicit host entropy.
+//! ECMAScript numeric Math methods with ordered conversion.
 #![no_std]
 
 use core::pin::pin;
@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::MathMethod;
-use jillclimb_policy::{Budget, Capability, Fault};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::Value;
 
 /// A pending numeric conversion and the preceding arguments' results.
@@ -79,17 +79,9 @@ where
     if call.new_target.is_some() {
         return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
     }
-    if method == MathMethod::Random {
-        let bits = pin!(budget.host_call(host, || host.random_bits()))
-            .await?
-            .ok_or(Fault::MissingCapability(Capability::Random))?;
-        // Scaling the upper 53 bits by 2^-53 cannot round the result to 1.
-        let integer = jillclimb_binary::from_int64((bits >> 11).cast_signed());
-        return Ok(number(integer * (f64::EPSILON * 0.5)));
-    }
-    if method == MathMethod::SumPrecise {
-        // The VM dispatches sumPrecise through builtin_work so the
-        // invocation can reserve metered registers for its exact sum.
+    if matches!(method, MathMethod::Random | MathMethod::SumPrecise) {
+        // Native dispatch selects the entropy provider for random and
+        // reserves metered registers for the exact sum in sumPrecise.
         return Err(Fault::Unsupported);
     }
     let args = if method == MathMethod::Max {

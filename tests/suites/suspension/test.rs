@@ -11,15 +11,20 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_frames::{Arguments, Frame, FrameHost, Stack};
+use jillclimb_frames::{Arguments, Frame, FrameHost, RegisterAccess, RegisterHost, StackHost};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_suspension::{ContextReader, Saved, Slot, SuspensionHost, Suspensions};
+use jillclimb_suspension::{
+    ContextReader, Saved, Slot, SuspensionAccess, SuspensionHost, Suspensions,
+};
 use jillclimb_value::{ObjectId, Value};
 
 const FIRST: ObjectId = ObjectId::new(1);
 const SECOND: ObjectId = ObjectId::new(2);
 const NONE: Arguments<'static> = Arguments::Values(&[]);
+
+type Stack<'a> = jillclimb_frames::Stack<'a, Storage, u32>;
+type Parked = Suspensions<Storage, u32>;
 
 #[derive(Default)]
 struct Storage {
@@ -69,16 +74,44 @@ impl Host for Storage {
 }
 impl FrameHost<u32> for Storage {
     type Frames = Buffer<Frame<u32>>;
-    type Registers = Buffer<Value>;
+    type Error = io::Error;
 
     async fn frames(&self, n: usize) -> io::Result<Self::Frames> {
         self.get(n).await
     }
+}
+impl RegisterAccess for Storage {
+    type StackError = io::Error;
+    type Values = Self;
+    fn register_provider(&self) -> &Self::Values {
+        self
+    }
+}
+
+impl StackHost<u32> for Storage {
+    type Callers = Self;
+    fn frame_provider(&self) -> &Self::Callers {
+        self
+    }
+}
+impl RegisterHost for Storage {
+    type Registers = Buffer<Value>;
+    type Error = io::Error;
+
     async fn registers(&self, n: usize) -> io::Result<Self::Registers> {
         self.get(n).await
     }
 }
-impl SuspensionHost<u32> for Storage {
+impl SuspensionAccess<u32> for Storage {
+    type Parked = Self;
+
+    fn suspension_provider(&self) -> &Self {
+        self
+    }
+}
+
+impl SuspensionHost<u32, Buffer<Value>> for Storage {
+    type Error = io::Error;
     type Suspensions = Buffer<Slot<u32, Buffer<Value>>>;
 
     async fn suspensions(&self, n: usize) -> io::Result<Self::Suspensions> {
@@ -99,6 +132,7 @@ enum Failure {
 struct State {
     live: AtomicUsize,
     views: AtomicUsize,
+    short_write: AtomicUsize,
     cancel_at: AtomicUsize,
     cancel_on_drop: AtomicBool,
     cancelled: AtomicBool,
@@ -126,6 +160,10 @@ impl<T> AsRef<[T]> for Buffer<T> {
 impl<T> AsMut<[T]> for Buffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
         self.state.touch();
+        if self.state.views.load(SeqCst) == self.state.short_write.load(SeqCst) {
+            let n = self.data.len().saturating_sub(1);
+            return &mut self.data[..n];
+        }
         &mut self.data
     }
 }
@@ -259,7 +297,7 @@ fn transfer() {
     let mut policy = Policy::default();
     policy.set(Resource::Frames, Limit::Finite(2));
     let mut budget = Budget::new(&policy);
-    let mut store = Suspensions::new();
+    let mut store = Parked::new();
     {
         let mut stack = Stack::new(&mut budget);
         run(stack.push(&host, 3, 1, NONE)).unwrap();
@@ -306,7 +344,7 @@ fn failed_requests() {
                 for phase in 0..3 {
                     let host = Storage::default();
                     let mut budget = Budget::new(&policy);
-                    let mut store = Suspensions::new();
+                    let mut store = Parked::new();
                     if phase != 0 {
                         run(store.restore(&host, &mut budget, image(FIRST))).unwrap()
                     }
@@ -348,7 +386,7 @@ fn failed_requests() {
 fn inspect_parked_contexts() {
     let host = Storage::default();
     let mut budget = Budget::new(&Policy::default());
-    let mut store = Suspensions::new();
+    let mut store = Suspensions::<Storage, u32>::new();
     for owner in [FIRST, SECOND] {
         run(store.restore(&host, &mut budget, image(owner))).unwrap();
     }
@@ -378,7 +416,7 @@ fn cancelled_view() {
         for at in 1..100 {
             let host = Storage::default();
             let mut budget = Budget::new(&Policy::permissive());
-            let mut store = Suspensions::new();
+            let mut store = Parked::new();
             run(store.restore(&host, &mut budget, image(FIRST))).unwrap();
             let mut stack = Stack::new(&mut budget);
             run(stack.push(&host, 3, 1, NONE)).unwrap();
@@ -419,7 +457,7 @@ fn cancelled_view() {
 #[test]
 fn restore() {
     let host = Storage::default();
-    let mut store = Suspensions::new();
+    let mut store = Parked::new();
     let mut budget = Budget::new(&Policy::permissive());
     for i in 1..=5 {
         run(store.restore(&host, &mut budget, image(ObjectId::new(i)))).unwrap();
@@ -460,7 +498,7 @@ fn bounded_stack() {
             let host = Storage::default();
             let mut budget = Budget::new(&Policy::default());
             let mut stack = Stack::new(&mut budget);
-            let mut store = Suspensions::new();
+            let mut store = Parked::new();
             run(stack.push(&host, 1, 1, NONE)).unwrap();
             for i in 0..10_000 {
                 stack.top().unwrap().registers[0] = Value::Number(f64::from(i));
@@ -498,7 +536,7 @@ async fn decode(
     budget: &mut Budget,
     input: &mut Decoder<'_, Storage, Tape>,
 ) -> Result<Suspensions<Storage, u32>, SnapshotError<io::Error, Infallible>> {
-    Suspensions::read_snapshot(
+    Parked::read_snapshot(
         host,
         budget,
         input,
@@ -522,7 +560,7 @@ fn snapshot_table() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Storage::default();
         let mut budget = Budget::new(&policy);
-        let mut source = Suspensions::new();
+        let mut source = Parked::new();
         let third = ObjectId::new(3);
         for id in [FIRST, SECOND, third] {
             run(source.restore(&host, &mut budget, image(id))).unwrap();
@@ -552,7 +590,7 @@ fn snapshot_table() {
 fn two_frames(policy: &Policy) -> (Tape, Checkpoint) {
     let host = Storage::default();
     let mut budget = Budget::new(policy);
-    let mut parked = Suspensions::new();
+    let mut parked = Parked::new();
     for owner in [FIRST, SECOND] {
         run(parked.restore(&host, &mut budget, image(owner))).unwrap();
     }
@@ -714,7 +752,7 @@ fn variable_snapshot_windows() {
     let host = Storage::default();
     let policy = Policy::default();
     let mut budget = Budget::new(&policy);
-    let mut parked = Suspensions::new();
+    let mut parked = Parked::new();
     for i in 0..65usize {
         let id = u32::try_from(i).unwrap();
         let bits = 0xfff0_0000_0000_0001_u64 + u64::from(id);
@@ -741,7 +779,7 @@ fn variable_snapshot_windows() {
     let saved = tape.0.clone();
     let (mut input, mut imported) =
         Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
-    let mut restored = run(Suspensions::read_snapshot(
+    let mut restored = run(Parked::read_snapshot(
         &host,
         &mut imported,
         &mut input,
@@ -785,7 +823,7 @@ fn suspended_site_verification_is_transactional() {
             let (mut input, mut budget) =
                 Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
             injected(&host, failure, async {
-                let result = Suspensions::read_snapshot(
+                let result = Parked::read_snapshot(
                     &host,
                     &mut budget,
                     &mut input,
@@ -829,7 +867,7 @@ fn verification_uses_original_budget_and_links_only_to_prior_entries() {
                 let mut tape = source.clone();
                 let (mut input, mut budget) =
                     Decoder::new(&host, &mut tape, &checkpoint, &ceiling, 1).unwrap();
-                let outcome = run(Suspensions::read_snapshot(
+                let outcome = run(Parked::read_snapshot(
                     &host,
                     &mut budget,
                     &mut input,
@@ -840,7 +878,7 @@ fn verification_uses_original_budget_and_links_only_to_prior_entries() {
                             assert!(matches!(prefix.entry(0), Err(Fault::InvalidState)));
                         } else {
                             assert_eq!(prefix.len(), 1);
-                            let previous = prefix.entry(0)?;
+                            let previous = prefix.entry(0).map_err(Fault::widen)?;
                             assert_eq!(previous.owner, FIRST);
                             assert_eq!(previous.registers, image(FIRST).registers);
                             assert!(matches!(prefix.entry(1), Err(Fault::InvalidState)));
@@ -883,7 +921,7 @@ fn retired_suspension_storage_latches_cancellation() {
         for action in 0..4 {
             let host = Storage::default();
             let mut budget = Budget::new(&policy);
-            let mut table = Suspensions::new();
+            let mut table = Parked::new();
             run(table.restore(&host, &mut budget, image(FIRST))).unwrap();
             let mut stack = Stack::new(&mut budget);
             run(stack.push(&host, 31, 1, NONE)).unwrap();
@@ -892,7 +930,9 @@ fn retired_suspension_storage_latches_cancellation() {
                 0 => run(table.restore(&host, stack.budget(), image(SECOND))),
                 1 => run(table.suspend(&host, &mut stack, SECOND)).map(|_| ()),
                 2 => run(table.resume(&host, &mut stack, FIRST)),
-                _ => table.discard(&host, stack.budget(), FIRST),
+                _ => table
+                    .discard(&host, stack.budget(), FIRST)
+                    .map_err(Fault::widen),
             };
             assert!(host.state.cancelled.swap(false, SeqCst));
             assert!(matches!(result, Err(Fault::Cancelled)), "action {action}");
@@ -907,6 +947,134 @@ fn retired_suspension_storage_latches_cancellation() {
                 budget.used(Resource::MemoryBytes),
                 host.state.live.load(SeqCst)
             );
+            drop(table);
+            assert_eq!(host.state.live.load(SeqCst), 0);
+        }
+    }
+}
+
+/// A duplicate owner wins before either length is read. A codec error before
+/// the cursor finishes wins over window overflow and cancellation in cleanup.
+#[test]
+fn second_frame_preserves_first_error() {
+    struct Interrupt {
+        tape: Tape,
+        remaining: usize,
+    }
+
+    impl Reader for Interrupt {
+        type Error = io::Error;
+
+        fn read(&mut self) -> io::Result<Option<Atom>> {
+            if self.remaining == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.remaining -= 1;
+            Ok(self.tape.0.pop_front())
+        }
+    }
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (tape, checkpoint) = two_frames(&policy);
+        assert_eq!(tape.0[10], Atom::U32(SECOND.index()));
+        for (stop, duplicate) in [(11, true), (11, false), (12, false), (13, false)] {
+            let host = Storage::default();
+            let mut reader = Interrupt {
+                tape: tape.clone(),
+                remaining: stop,
+            };
+            if duplicate {
+                reader.tape.0[10] = Atom::U32(FIRST.index());
+            }
+            reader.tape.0[11] = Atom::U64(u64::MAX);
+            let (mut input, mut budget) =
+                Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+            host.state.cancel_on_drop.store(true, SeqCst);
+            let outcome = run(Parked::read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                &FrameCheck::Owner,
+                |_, _, saved| {
+                    assert_eq!(saved.owner, FIRST);
+                    Ok(())
+                },
+            ));
+            if duplicate {
+                assert!(matches!(outcome, Err(SnapshotError::Invalid)));
+            } else {
+                assert!(matches!(outcome, Err(SnapshotError::Codec(error))
+                    if error.kind() == io::ErrorKind::BrokenPipe));
+            }
+            assert_eq!(reader.remaining, 0);
+            assert_eq!(host.requests.load(SeqCst), 2);
+            assert!(host.cancelled());
+            assert_eq!(host.state.live.load(SeqCst), 0);
+            for resource in [Resource::MemoryBytes, Resource::Frames] {
+                assert_eq!(budget.used(resource), 0);
+            }
+            host.state.cancelled.store(false, SeqCst);
+            let mut clean = tape.clone();
+            let (mut input, mut budget) =
+                Decoder::new(&host, &mut clean, &checkpoint, &policy, 1).unwrap();
+            let restored = run(decode(&host, &mut budget, &mut input)).unwrap();
+            input.finish().unwrap();
+            assert_eq!(packet(&host, &budget, &restored).0.0, tape.0);
+        }
+    }
+}
+
+/// Reusing a vacant slot checks its current capacity and cancellation before
+/// moving the new frame. A short final write keeps the old owner and charges.
+#[test]
+fn spare_slot_publication_is_atomic() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut last_view = 0;
+        for (short, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
+            let host = Storage::default();
+            let mut budget = Budget::new(&policy);
+            let mut table = Parked::new();
+            for id in [FIRST, SECOND] {
+                run(table.restore(&host, &mut budget, image(id))).unwrap();
+            }
+            table.discard(&host, &mut budget, SECOND).unwrap();
+            assert!(table.capacity() >= 2);
+            let live = budget.used(Resource::MemoryBytes);
+            let requests = host.requests.load(SeqCst);
+            if short {
+                host.state.short_write.store(last_view, SeqCst);
+            }
+            if cancel {
+                host.state.cancel_at.store(last_view, SeqCst);
+            }
+
+            let result = run(table.restore(&host, &mut budget, image(SECOND)));
+            assert_eq!(host.requests.load(SeqCst), requests + 1);
+            if !short && !cancel {
+                result.unwrap();
+                last_view = host.state.views.load(SeqCst);
+                assert_eq!(table.entry(1).unwrap().owner, SECOND);
+                continue;
+            }
+            assert_eq!(host.state.views.load(SeqCst), last_view);
+            assert_eq!(host.state.cancelled.swap(false, SeqCst), cancel);
+            if short {
+                assert!(matches!(result, Err(Fault::Capacity)));
+            } else {
+                assert!(matches!(result, Err(Fault::Cancelled)));
+                assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+            }
+            assert_eq!(table.len(), 1);
+            assert_eq!(table.entry(0).unwrap().owner, FIRST);
+            assert_eq!(table.entry(0).unwrap().registers, image(FIRST).registers);
+            assert_eq!(budget.used(Resource::Frames), 1);
+
+            assert_eq!(budget.used(Resource::MemoryBytes), live);
+            assert_eq!(host.state.live.load(SeqCst), live);
+            if !cancel {
+                run(table.restore(&host, &mut budget, image(SECOND))).unwrap();
+                assert_eq!(table.entry(1).unwrap().owner, SECOND);
+            }
             drop(table);
             assert_eq!(host.state.live.load(SeqCst), 0);
         }

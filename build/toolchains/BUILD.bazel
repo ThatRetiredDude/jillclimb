@@ -3,10 +3,17 @@ load(":check_sysroot.bzl", "check_sysroot")
 load(":coverage.bzl", "coverage_tools", "profiler_metadata")
 load(":toolchains.bzl", "toolchains")
 
-toolchains(version = "1.98.1")
+toolchains(
+    branch_version = "nightly/2026-07-01",
+    version = "1.98.1",
+)
 
 check_sysroot(
     name = "verify",
+    branch_llvm = select({
+        "//build:branch_coverage": "@coverage_llvm//:tools",
+        "//conditions:default": None,
+    }),
     profiler = select({
         "//build:source_coverage": ":profiler_metadata",
         "//conditions:default": None,
@@ -18,7 +25,7 @@ check_sysroot(
 
 profiler_metadata(
     name = "profiler_metadata",
-    std = ":full_rust_std",
+    std = ":selected_std",
     tags = ["manual"],
     target_compatible_with = ["//build:core_only"],
     visibility = ["//visibility:public"],
@@ -26,6 +33,10 @@ profiler_metadata(
 
 coverage_tools(
     name = "coverage_tools",
+    branch_llvm = select({
+        "//build:branch_coverage": "@coverage_llvm//:tools",
+        "//conditions:default": None,
+    }),
     tags = ["manual"],
     visibility = ["//visibility:public"],
 )

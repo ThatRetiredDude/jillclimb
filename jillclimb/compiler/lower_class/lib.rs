@@ -4,13 +4,11 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{
-    CodeHost, Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction,
-    Register, Target,
+use jillclimb_lower_class_method::Home;
+use jillclimb_lower_core::{
+    Constant, ConstantId, Declaration, Emitter, Function, FunctionId, FunctionKind, Instruction,
+    Pass, Register, Slot, Target, Task,
 };
-use jillclimb_lower_class_method::{Home, backing_name};
-use jillclimb_lower_core::{Pass, Slot, Task};
-use jillclimb_lower_decorator::Window;
 use jillclimb_lower_function::{InferredName, Name};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Node, Span};
@@ -20,7 +18,6 @@ pub struct Step(Operation);
 
 #[derive(Clone, Copy)]
 enum Operation {
-    Decorators(Option<Id>, Id, Position, Window),
     Heritage(Id, Definition),
     Element(Elements),
     Define(Elements),
@@ -43,33 +40,32 @@ struct Elements {
 struct Completion {
     binding: Option<ConstantId>,
     statics: Option<Id>,
-    decorators: Option<Window>,
 }
 
 impl Completion {
-    fn start<H, F>(
+    fn start<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         class: Register,
         scratch: Register,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task> + Slot<Step>,
     {
-        if self.decorators.is_some() || self.statics.is_some() {
+        if self.statics.is_some() {
             return pass.push(class, Step(Operation::Finish(self, scratch)));
         }
         self.initialize(pass, class)
     }
 
-    fn initialize<H, F>(
+    fn initialize<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         class: Register,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         if let Some(name) = self.binding {
@@ -84,7 +80,6 @@ struct Definition {
     source: Span,
     name: Name,
     derived: bool,
-    decorators: Option<Window>,
 }
 
 #[derive(Clone, Copy)]
@@ -102,15 +97,15 @@ struct Accessors {
 }
 
 impl Accessors {
-    fn paired<H, F>(
+    fn paired<W, F>(
         &mut self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         current: Id,
         kind: Kind,
         key: Node,
     ) -> Result<bool, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let (mut next, opposite) = if kind == Kind::Getter {
@@ -149,34 +144,16 @@ impl Accessors {
     }
 }
 
-pub fn resume<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn resume<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     step: Step,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
-    F: Slot<Task>
-        + Slot<Step>
-        + Slot<jillclimb_lower_class_method::Step>
-        + Slot<jillclimb_lower_decorator::Step>
-        + Slot<jillclimb_lower_function::Step>,
+    W: Emitter,
+    F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
 {
     let (kind, entry, span, name) = match step.0 {
-        Operation::Decorators(next, id, position, window) => {
-            if let Some(expression) = next {
-                let next = pass.node(expression)?.next;
-                let receiver = pass.after(dst)?;
-                let following = pass.after(receiver)?;
-                pass.push(
-                    following,
-                    Step(Operation::Decorators(next, id, position, window)),
-                )?;
-                return pass.push(dst, Task::Callee(expression));
-            }
-            let node = pass.node(id)?;
-            return begin(pass, dst, node, position, Some(window));
-        }
         Operation::Heritage(id, definition) => {
             let body = pass.take(id)?;
             return instantiate(pass, dst, body, definition);
@@ -184,15 +161,9 @@ where
         Operation::Element(cursor) => return element(pass, dst, cursor),
         Operation::Define(cursor) => return define(pass, dst, cursor),
         Operation::Finish(completion, scratch) => {
-            if let Some(window) = completion.decorators {
-                window.apply(pass, dst, scratch)?;
-            }
             completion.initialize(pass, dst)?;
             if let Some(id) = completion.statics {
                 statics(pass, dst, id, scratch)?;
-            }
-            if let Some(window) = completion.decorators {
-                window.finish(pass, dst, scratch)?;
             }
             return Ok(());
         }
@@ -234,14 +205,14 @@ where
     })
 }
 
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn start<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
     inferred: InferredName,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
 {
     // A standalone declaration preserves the preceding completion. An
@@ -252,40 +223,7 @@ where
         } else {
             (dst, Position::Value(inferred))
         };
-    if let Some(first) = pass.class_prefix(node)? {
-        // Evaluate references in the enclosing environment before the inner
-        // class binding, private names or heritage are established.
-        let prefix = pass.take(first)?;
-        let head = pass.node(pass.definition_head(node)?)?;
-        let id = head.parent.ok_or(Fault::InvalidState)?;
-        let expression = prefix.first_child.ok_or(Fault::InvalidState)?;
-        let window = Window::new(class);
-        let callee = window.first(pass)?;
-        return pass.push(
-            callee,
-            Step(Operation::Decorators(
-                Some(expression),
-                id,
-                position,
-                window,
-            )),
-        );
-    }
-    begin(pass, class, node, position, None)
-}
-
-fn begin<H, F>(
-    pass: &mut Pass<'_, H, F>,
-    class: Register,
-    node: Node,
-    position: Position,
-    decorators: Option<Window>,
-) -> Result<(), Fault<Infallible>>
-where
-    H: CodeHost,
-    F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
-{
-    let mut body = pass.take(pass.definition_head(node)?)?;
+    let mut body = pass.take(node.first_child.ok_or(Fault::InvalidState)?)?;
     let binding = if body.kind == Kind::BindingIdentifier {
         let name = pass.name(body)?;
         body = pass.take(body.next.ok_or(Fault::InvalidState)?)?;
@@ -301,22 +239,7 @@ where
             (None, Position::Declaration) => Name::Inferred(InferredName::Anonymous),
         },
         derived: body.kind == Kind::Extends,
-        decorators,
     };
-    if let Some(window) = decorators {
-        // The context name is the original key, even if a static element
-        // or an earlier decorator replaces the constructor's name property.
-        let dst = window.name(pass)?;
-        if let Some(src) = definition.name.key() {
-            pass.emit(Instruction::Move { dst, src })?;
-        } else {
-            let constant = match definition.name.fixed() {
-                Some(id) => id,
-                None => pass.string("".encode_utf16())?,
-            };
-            pass.emit(Instruction::LoadConstant { dst, constant })?;
-        }
-    }
     if let Some(name) = binding {
         // Computed names run with the class binding uninitialized. Methods
         // retain this immutable inner binding even if the outer one changes.
@@ -341,14 +264,14 @@ where
     instantiate(pass, class, body, definition)
 }
 
-fn instantiate<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn instantiate<W, F>(
+    pass: &mut Pass<'_, W, F>,
     class: Register,
     body: Node,
     definition: Definition,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
 {
     if body.kind != Kind::ClassBody {
@@ -400,7 +323,6 @@ where
     pass.emit(closure)?;
     let completion = Completion {
         binding,
-        decorators: definition.decorators,
         statics: None,
     };
     if let Some(first) = body.first_child {
@@ -422,25 +344,20 @@ where
         };
         pass.push(class, Step(Operation::Element(cursor)))?;
     } else {
-        let scratch = if definition.decorators.is_some() {
-            pass.after(class)?
-        } else {
-            class
-        };
-        completion.start(pass, class, scratch)?;
+        completion.initialize(pass, class)?;
     }
     Ok(())
 }
 
 /// Establish every private name before computed keys run. Even an
 /// anonymous class allocates fresh identities on each evaluation.
-fn prepare<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn prepare<W, F>(
+    pass: &mut Pass<'_, W, F>,
     body: Node,
     definition: Definition,
 ) -> Result<(FunctionId, bool), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
 {
     let mut next = body.first_child;
@@ -459,13 +376,11 @@ where
             let key = pass.take(member.first_child.ok_or(Fault::InvalidState)?)?;
             explicit = Some(key.next.ok_or(Fault::InvalidState)?);
         } else if member.kind != Kind::StaticBlock {
-            if matches!(member.kind, Kind::Field | Kind::AutoAccessor) && outer.kind != Kind::Static
-            {
+            if member.kind == Kind::Field && outer.kind != Kind::Static {
                 count = count.checked_add(1).ok_or(Fault::Overflow)?;
             }
             let key = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
-            let auto = member.kind == Kind::AutoAccessor;
-            if !shared && !private_scope && (auto || key.kind == Kind::PrivateIdentifier) {
+            if !shared && !private_scope && key.kind == Kind::PrivateIdentifier {
                 pass.emit(Instruction::EnterScope)?;
                 private_scope = true;
             }
@@ -473,13 +388,6 @@ where
                 && !accessors.paired(pass, id, member.kind, key)?
             {
                 let name = pass.name(key)?;
-                pass.emit(Instruction::Declare {
-                    name,
-                    kind: Declaration::PrivateName,
-                })?;
-            }
-            if auto {
-                let name = backing_name(pass, member.span.start)?;
                 pass.emit(Instruction::Declare {
                     name,
                     kind: Declaration::PrivateName,
@@ -505,13 +413,13 @@ where
     Ok((function, private_scope))
 }
 
-fn element<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn element<W, F>(
+    pass: &mut Pass<'_, W, F>,
     class: Register,
     cursor: Elements,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let outer = pass.take(cursor.current)?;
@@ -527,7 +435,7 @@ where
         let property = member.first_child.ok_or(Fault::InvalidState)?;
         if pass.node(property)?.kind == Kind::PrivateIdentifier {
             let name = pass.take(property)?;
-            if !matches!(member.kind, Kind::Field | Kind::AutoAccessor) {
+            if member.kind != Kind::Field {
                 return Ok(());
             }
             // Only the spelling is needed for NamedEvaluation. AddPrivate
@@ -544,17 +452,14 @@ where
     Ok(())
 }
 
-fn define<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn define<W, F>(
+    pass: &mut Pass<'_, W, F>,
     class: Register,
     mut cursor: Elements,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
-    F: Slot<Task>
-        + Slot<Step>
-        + Slot<jillclimb_lower_class_method::Step>
-        + Slot<jillclimb_lower_function::Step>,
+    W: Emitter,
+    F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
 {
     let outer = pass.node(cursor.current)?;
     let is_static = outer.kind == Kind::Static;
@@ -579,13 +484,13 @@ where
                 Home::Public { object, key }.define(pass, member, name)?;
             }
         }
-        if matches!(member.kind, Kind::Field | Kind::AutoAccessor) {
+        if member.kind == Kind::Field {
             if is_static {
                 // Keep the key below any scratch registers used by later
                 // elements until static initialization starts.
                 cursor.completion.statics.get_or_insert(cursor.current);
                 cursor.key = pass.after(key)?;
-                if needs_initializer(member, name) {
+                if needs_initializer(name) {
                     let field = outer.first_child.ok_or(Fault::InvalidState)?;
                     cursor.key = capture_static(pass, class, cursor.key, field)?;
                 }
@@ -617,14 +522,14 @@ where
 
 /// Once computed names have succeeded, register every private method
 /// and accessor in the class scope before any static initializer runs.
-fn private_methods<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn private_methods<W, F>(
+    pass: &mut Pass<'_, W, F>,
     class: Register,
     first: Id,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
-    F: Slot<Task> + Slot<jillclimb_lower_class_method::Step> + Slot<jillclimb_lower_function::Step>,
+    W: Emitter,
+    F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
 {
     let mut next = Some(first);
     while let Some(id) = next {
@@ -633,10 +538,7 @@ where
         next = outer.next;
         let is_static = outer.kind == Kind::Static;
         let member = member(pass, outer)?;
-        if !matches!(
-            member.kind,
-            Kind::Method | Kind::Getter | Kind::Setter | Kind::AutoAccessor
-        ) {
+        if !matches!(member.kind, Kind::Method | Kind::Getter | Kind::Setter) {
             continue;
         }
         let key = pass.node(member.first_child.ok_or(Fault::InvalidState)?)?;
@@ -655,14 +557,14 @@ where
 
 /// Keep the closure in the same lexical environment as the class, even
 /// when a separate private scope closes before binding initialization.
-fn capture_static<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn capture_static<W, F>(
+    pass: &mut Pass<'_, W, F>,
     class: Register,
     dst: Register,
     body: Id,
 ) -> Result<Register, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let function = pass.defer(Register(0), Step(Operation::Initializer(body)))?;
@@ -676,14 +578,14 @@ where
 
 /// Once the inner class binding is initialized, run static fields and
 /// blocks in source order. Only then can a declaration publish its result.
-fn statics<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn statics<W, F>(
+    pass: &mut Pass<'_, W, F>,
     class: Register,
     first: Id,
     scratch: Register,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let prototype = pass.after(class)?;
@@ -695,13 +597,13 @@ where
         next = outer.next;
         let field = if outer.kind == Kind::Static {
             let node = pass.node(outer.first_child.ok_or(Fault::InvalidState)?)?;
-            if !matches!(node.kind, Kind::Field | Kind::AutoAccessor) {
+            if node.kind != Kind::Field {
                 continue;
             }
             let key = saved;
             saved = pass.after(saved)?;
             let name = pass.node(node.first_child.ok_or(Fault::InvalidState)?)?;
-            if !needs_initializer(node, name) {
+            if !needs_initializer(name) {
                 pass.load(scratch, Constant::Undefined)?;
                 pass.emit(Instruction::DefineProperty {
                     object: class,
@@ -744,13 +646,13 @@ where
 
 /// Synthetic functions bind their own this and new.target. A block also
 /// has an independent variable scope. Only a field receives its saved key.
-fn initializer<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn initializer<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     id: Id,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let node = pass.node(id)?;
@@ -775,12 +677,8 @@ where
     pass.emit(Instruction::This { dst })?;
     pass.emit(Instruction::Argument { dst: key, index: 0 })?;
     let property = pass.node(child)?;
-    let add = if property.kind == Kind::PrivateIdentifier || node.kind == Kind::AutoAccessor {
-        let name = if node.kind == Kind::AutoAccessor {
-            backing_name(pass, node.span.start)?
-        } else {
-            pass.name(property)?
-        };
+    let add = if property.kind == Kind::PrivateIdentifier {
+        let name = pass.name(property)?;
         Instruction::AddPrivate {
             object: dst,
             name,
@@ -801,9 +699,9 @@ where
     }
 }
 
-fn member<H, F>(pass: &Pass<'_, H, F>, outer: Node) -> Result<Node, Fault<Infallible>>
+fn member<W, F>(pass: &Pass<'_, W, F>, outer: Node) -> Result<Node, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     if outer.kind == Kind::Static {
@@ -814,6 +712,6 @@ where
 }
 
 /// Only an ordinary, uninitialized public static field needs no closure.
-fn needs_initializer(field: Node, key: Node) -> bool {
-    key.next.is_some() || key.kind == Kind::PrivateIdentifier || field.kind == Kind::AutoAccessor
+fn needs_initializer(key: Node) -> bool {
+    key.next.is_some() || key.kind == Kind::PrivateIdentifier
 }

@@ -6,8 +6,8 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, CallStep, Source, WorkStep};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Batch, Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault};
-use jillclimb_regexp_exec::{MatchHost, MatchStack};
+use jillclimb_policy::{Budget, Fault, Host};
+use jillclimb_regexp_exec::{MatchStack, RegExpAccess};
 use jillclimb_regexp_history::{History, Tracking};
 use jillclimb_regexp_instance::PatternSource;
 use jillclimb_regexp_replace::Sequence;
@@ -88,7 +88,7 @@ impl Cursor {
         window: Window<'_>,
     ) -> Result<WorkStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let Window { records, args } = window;
         let first = records.len();
@@ -97,8 +97,11 @@ impl Cursor {
         let original = PatternSource::original(heap, sequence.source, sequence.flags)?;
         let mut history = None;
         let batch = {
-            let (mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
-            let pattern = original.parse_original(host, &mut live, slots.as_mut())?;
+            let (original, mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
+            let pattern = match original.parse_original(host, &mut live, slots.as_mut()) {
+                Ok(pattern) => pattern,
+                Err(error) => return Err(error.widen()),
+            };
             let text = Text::converted(self.input)?;
             let input = text.units(heap.strings()?)?;
             let mut stack = MatchStack::empty();
@@ -189,7 +192,7 @@ impl Cursor {
         value: Value,
     ) -> Result<WorkStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let [_, _, output] = self.current_record(window.records)?;
         *output = value;
@@ -266,7 +269,7 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;

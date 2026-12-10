@@ -2,9 +2,12 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_host::{Local, run};
+use std::time::Duration;
+
+use jillclimb_host::{Deadline, JsonScratch, Local, conformance_policy, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    CompileError, CompileOptions, ExecutionError, Fault, JsonModule, JsonModuleError, Limit,
+    Policy, Realm, Resource, TextModule, Value, compile,
 };
 
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
@@ -195,4 +198,38 @@ fn native_callbacks() {
         ),
         Value::Number(123.0)
     );
+}
+
+/// A copied deadline cannot renew time or disguise cancelled dependency
+/// compilation as a syntax error. A fresh request starts independently.
+#[test]
+fn compiler_deadlines() {
+    let policy = conformance_policy();
+    let original = Deadline::new(Duration::ZERO);
+    let child = original;
+    assert!(original.expired());
+    assert_eq!(child.remaining(), Duration::ZERO);
+    let options = CompileOptions::default();
+    assert!(matches!(
+        run(compile(&child, "function", options, &policy)),
+        Err(CompileError::Fault(Fault::Cancelled))
+    ));
+    assert!(matches!(
+        run(TextModule::new("value").compile(&child, &policy)),
+        Err(Fault::Cancelled)
+    ));
+    assert!(matches!(
+        run(JsonModule::new("{").compile(&child, &JsonScratch, &policy)),
+        Err(JsonModuleError::Fault(Fault::Cancelled))
+    ));
+
+    let fresh = Deadline::default();
+    assert!(fresh.remaining() <= Deadline::TIMEOUT);
+    assert!(matches!(
+        run(compile(&fresh, "function", options, &policy)),
+        Err(CompileError::Syntax { .. })
+    ));
+    let code = run(compile(&fresh, "6 * 7", options, &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(42.0));
 }

@@ -7,9 +7,9 @@ use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
-    BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, ConstantId,
-    Cursor, Declaration, Function, FunctionId, FunctionKind, ImportPhase, Instruction, Layout,
-    Limbs, MethodKind, Register, Sections, Target, Text, UnaryOp,
+    BinaryOp, Builder, BytecodeError, CompileOptions, Condition, Constant, ConstantId, Cursor,
+    Declaration, Function, FunctionId, FunctionKind, ImageHost, ImportPhase, Instruction, Layout,
+    Limbs, MethodKind, Register, Sections, Target, Text, UnaryOp, VerificationHost,
 };
 use jillclimb_bytecode::{Forward, Goal, ModuleEntry, ModuleEntryId, Program};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
@@ -25,6 +25,7 @@ impl Host for Storage {
 }
 
 impl jillclimb_bytecode::PatternHost for Storage {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Vec<jillclimb_bytecode::PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -35,8 +36,19 @@ impl jillclimb_bytecode::PatternHost for Storage {
     }
 }
 
-impl CodeHost for Storage {
+impl ImageHost for Storage {
+    type Error = <Self as Host>::Error;
     type BytecodeBuffer = Vec<u8>;
+    async fn bytecode_buffer(&self, bytes: usize) -> Result<Vec<u8>, Self::Error> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(bytes)?;
+        buffer.resize(bytes, 0xff);
+        Ok(buffer)
+    }
+}
+
+impl VerificationHost for Storage {
+    type Error = <Self as Host>::Error;
     type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
 
     async fn verification_slots(
@@ -47,13 +59,6 @@ impl CodeHost for Storage {
         rows.try_reserve_exact(count)?;
         rows.resize_with(count, jillclimb_bytecode::VerificationSlot::default);
         Ok(rows)
-    }
-
-    async fn bytecode_buffer(&self, bytes: usize) -> Result<Vec<u8>, Self::Error> {
-        let mut buffer = Vec::new();
-        buffer.try_reserve_exact(bytes)?;
-        buffer.resize(bytes, 0xff);
-        Ok(buffer)
     }
 }
 
@@ -583,7 +588,11 @@ fn text_pool() {
         },
         Instruction::LoadConstant { dst, constant },
         Instruction::Initialize { name, src: dst },
-        Instruction::LoadName { dst, name },
+        Instruction::LoadName {
+            dst,
+            name,
+            strict: false,
+        },
         Instruction::Return { src: dst },
     ];
     for instruction in instructions {
@@ -1601,7 +1610,11 @@ fn saved_names() {
         dst: reference,
         name,
     };
-    let get = Instruction::GetResolved { dst, reference };
+    let get = Instruction::GetResolved {
+        dst,
+        reference,
+        strict: false,
+    };
     let put = |strict| Instruction::PutResolved {
         reference,
         value: dst,
@@ -1631,6 +1644,7 @@ fn saved_names() {
         Instruction::GetResolved {
             dst: Register(2),
             reference,
+            strict: false,
         },
         Instruction::PutResolved {
             reference,
@@ -1641,6 +1655,7 @@ fn saved_names() {
         Instruction::GetResolved {
             dst: Register(3),
             reference,
+            strict: false,
         },
         Instruction::PutResolved {
             value: Register(3),

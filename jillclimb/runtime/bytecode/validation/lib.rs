@@ -5,7 +5,7 @@ use core::convert::Infallible;
 
 use jillclimb_errors::BytecodeError;
 use jillclimb_module_rows::verify as verify_module;
-use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_records::{
     CONSTANT_BYTES, CallKind, Constant, ConstantId, Cursor, Declaration, Encoding, FUNCTION_BYTES,
     Function, FunctionId, FunctionKind, INSTRUCTION_BYTES, ImportPhase, Instruction, MethodKind,
@@ -44,7 +44,7 @@ impl Verifier<'_> {
         body: Option<Function>,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: Host,
+        H: Cancellation,
     {
         let mut region = Region::new(self.code, self.options, body, end)
             .ok_or(Fault::Bytecode(BytecodeError::Function))?;
@@ -88,7 +88,7 @@ impl Verifier<'_> {
         count: u32,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: Host,
+        H: Cancellation,
     {
         if count == 0 {
             return Err(Fault::Bytecode(BytecodeError::Operand));
@@ -153,7 +153,7 @@ impl Verifier<'_> {
             Instruction::ForInNext { dst, enumerator } => register(dst) && frame.cursor(enumerator),
             Instruction::ResolveName { dst, name } => self.name(name) && frame.reference(dst),
             Instruction::WithBase { dst, reference }
-            | Instruction::GetResolved { dst, reference } => {
+            | Instruction::GetResolved { dst, reference, .. } => {
                 register(dst) && frame.reference(reference)
             }
             Instruction::PutResolved {
@@ -447,8 +447,8 @@ impl Verifier<'_> {
             | Instruction::Initialize { name, src }
             | Instruction::StoreName { name, src, .. } => self.name(name) && register(src),
             Instruction::DeleteName { dst, name }
-            | Instruction::LoadName { dst, name }
-            | Instruction::TypeofName { dst, name } => self.name(name) && register(dst),
+            | Instruction::LoadName { dst, name, .. }
+            | Instruction::TypeofName { dst, name, .. } => self.name(name) && register(dst),
             // The VM must also enforce the current frame's dynamic scope boundary.
             Instruction::RunField { .. }
             | Instruction::DerivedStart { .. }
@@ -540,7 +540,7 @@ pub fn verify<H>(
     options: CompileOptions,
 ) -> Result<Analysis, Fault<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
     let constants = bytes.get(image.constants()).ok_or(Fault::Capacity)?;
     let (constants, []) = constants.as_chunks::<CONSTANT_BYTES>() else {

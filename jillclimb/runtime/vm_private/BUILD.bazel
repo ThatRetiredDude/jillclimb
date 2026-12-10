@@ -3,6 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "vm_private",
     src = "lib.rs",
+    uses_services = [
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/entropy",
+    ],
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/runtime/bytecode",

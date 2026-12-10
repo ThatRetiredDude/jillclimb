@@ -8,6 +8,7 @@ host_binary(
         "//build/generators/number_data/layout_source",
         "//build/generators/number_data/locale_source",
         "//build/generators/ucd/cldr_xml",
+        "//jillclimb/runtime/builtins/number_locale",
         "//jillclimb/runtime/builtins/number_unit",
     ],
 )

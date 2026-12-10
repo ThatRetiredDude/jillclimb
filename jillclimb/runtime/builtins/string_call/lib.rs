@@ -7,6 +7,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::{Text, to_number};
 use jillclimb_constructor_prototype::Step as Prototype;
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{Intrinsic, StringMethod};
 use jillclimb_length::Length;
@@ -321,7 +322,16 @@ where
     } else if matches!(plan, Plan::Native | Plan::Constructor) {
         Stage::Finish
     } else if matches!(receiver, Value::Undefined | Value::Null) {
-        return Ok(TYPE);
+        // RequireObjectCoercible precedes argument conversion and symbol hooks.
+        let detail = if matches!(receiver, Value::Null) {
+            "null cannot be converted to an object"
+        } else {
+            "undefined cannot be converted to an object"
+        };
+        let error = pin!(Diagnostic::Type(detail).create(host, budget, heap)).await?;
+        return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Throw(
+            Value::Object(error),
+        ))));
     } else if matches!(plan, Plan::RegExp)
         || (matches!(plan, Plan::Replace | Plan::Split) && first_object)
     {

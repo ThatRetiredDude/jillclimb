@@ -43,43 +43,39 @@ impl Resume {
                 pin!(jillclimb_text_primitive::resume(
                     host, budget, heap, next, result
                 ))
-                .await?
+                .await
             }
-            Stage::Store(value) => {
-                if !matches!(result, Ok(Value::Undefined)) {
-                    return Err(Fault::InvalidState);
-                }
-                *registers.last_mut().ok_or(Fault::Capacity)? = value;
-                let item = join.record.step(host, budget, heap)?;
-                return join.request(host, budget, heap, item);
-            }
+            Stage::Store(value) => return join.store(host, budget, heap, registers, result, value),
             Stage::Read(next) => match next.resume(host, budget, heap, result)? {
                 Progress::Done => {
-                    let sep = join.separator.ok_or(Fault::InvalidState)?;
+                    let Some(sep) = join.separator else {
+                        return Err(Fault::InvalidState);
+                    };
                     let value = if registers.is_empty() {
-                        jillclimb_join_text::empty(heap)?
+                        jillclimb_join_text::empty(heap)
                     } else {
                         pin!(jillclimb_join_text::render(
                             host, budget, heap, sep.value, join.units, registers
                         ))
-                        .await?
-                    };
+                        .await
+                    }?;
                     return Ok(Step::Run(CallStep::Complete(BuiltinStep::Return(value))));
                 }
                 Progress::Value(value) => {
                     // Only original nullish elements are empty. If object
                     // conversion returns null or undefined, spell it out.
                     if matches!(value, Value::Null | Value::Undefined) {
-                        CallStep::Complete(BuiltinStep::Return(jillclimb_join_text::empty(heap)?))
+                        let empty = jillclimb_join_text::empty(heap)?;
+                        Ok(CallStep::Complete(BuiltinStep::Return(empty)))
                     } else {
-                        pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await?
+                        pin!(jillclimb_text_primitive::begin(host, budget, heap, value)).await
                     }
                 }
                 item @ (Progress::Opened(_) | Progress::Step(_)) => {
                     return join.request(host, budget, heap, item);
                 }
             },
-        };
+        }?;
         pin!(join.text(host, budget, heap, step)).await
     }
 }
@@ -164,6 +160,26 @@ impl Join {
                 stage: Stage::Store(part.value),
             },
         })
+    }
+
+    fn store<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        registers: &mut [Value],
+        result: Result<Value, Value>,
+        value: Value,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if !matches!(result, Ok(Value::Undefined)) {
+            return Err(Fault::InvalidState);
+        }
+        *registers.last_mut().ok_or(Fault::Capacity)? = value;
+        let item = self.record.step(host, budget, heap)?;
+        self.request(host, budget, heap, item)
     }
 
     fn request<H>(

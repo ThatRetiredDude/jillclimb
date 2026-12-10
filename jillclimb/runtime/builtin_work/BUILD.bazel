@@ -3,11 +3,18 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "builtin_work",
     src = "lib.rs",
-    visibility = ["//jillclimb:__subpackages__"],
+    forbidden_deps = [
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/realm_permission",
+        "//jillclimb/runtime/registers",
+    ],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/builtin_work:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/buffers",
-        "//jillclimb/runtime/builtin",
         "//jillclimb/runtime/builtins/aggregate_builtin",
         "//jillclimb/runtime/builtins/array_dense",
         "//jillclimb/runtime/builtins/array_flat",
@@ -23,6 +30,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/list_format_call",
         "//jillclimb/runtime/builtins/locale_array",
         "//jillclimb/runtime/builtins/math_sum",
+        "//jillclimb/runtime/builtins/regexp/regexp_exec",
         "//jillclimb/runtime/builtins/regexp/regexp_match_call",
         "//jillclimb/runtime/builtins/regexp/regexp_protocol",
         "//jillclimb/runtime/builtins/regexp/regexp_replace_call",
@@ -34,12 +42,12 @@ interpreter_library(
         "//jillclimb/runtime/builtins/typed_sort",
         "//jillclimb/runtime/builtins/typed_transform",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/constructors",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/view_access",
-        "//jillclimb/runtime/vm_forward",
     ],
 )

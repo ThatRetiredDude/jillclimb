@@ -388,7 +388,7 @@ enum Violation {
 impl Violation {
     /// Only the failed rule can leave the check. Diagnostic construction
     /// never coerces the key, the target or a rejected guest value.
-    const fn diagnostic(self) -> Diagnostic {
+    const fn diagnostic(self) -> Diagnostic<'static> {
         macro_rules! message {
             ($trap:ident, $reason:literal) => {
                 concat!(

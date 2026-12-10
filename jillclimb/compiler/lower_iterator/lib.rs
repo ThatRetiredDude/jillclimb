@@ -4,14 +4,15 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{CodeHost, Condition, Constant, Forward, Instruction, Register};
-use jillclimb_lower_core::{Exit, Pass, Pending, Slot, Task};
+use jillclimb_lower_core::{
+    Condition, Constant, Emitter, Exit, Forward, Instruction, Pass, Pending, Register, Slot, Task,
+};
 use jillclimb_policy::Fault;
 
 /// The iterator and its cached next method occupy two consecutive registers.
 /// The caller can keep additional live state below the two call temporaries.
-pub struct Protocol<'p, 'a, H: CodeHost, F: Slot<Task>> {
-    pass: &'p mut Pass<'a, H, F>,
+pub struct Protocol<'p, 'a, W: Emitter, F: Slot<Task>> {
+    pass: &'p mut Pass<'a, W, F>,
     iterator: Register,
     next: Register,
     callee: Register,
@@ -19,9 +20,9 @@ pub struct Protocol<'p, 'a, H: CodeHost, F: Slot<Task>> {
     kind: IteratorKind,
 }
 
-impl<'p, 'a, H: CodeHost, F: Slot<Task>> Protocol<'p, 'a, H, F> {
+impl<'p, 'a, W: Emitter, F: Slot<Task>> Protocol<'p, 'a, W, F> {
     pub fn new(
-        pass: &'p mut Pass<'a, H, F>,
+        pass: &'p mut Pass<'a, W, F>,
         iterator: Register,
         callee: Register,
     ) -> Result<Self, Fault<Infallible>> {
@@ -305,13 +306,13 @@ pub enum IteratorKind {
 
 /// Array elements and spread arguments both use `IteratorStepValue`. Neither
 /// path calls return on exhaustion or abrupt completion of an iterator step.
-pub fn spread<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn spread<W, F>(
+    pass: &mut Pass<'_, W, F>,
     iterator: Register,
-    append: impl FnOnce(&mut Pass<'_, H, F>, Register) -> Result<(), Fault<Infallible>>,
+    append: impl FnOnce(&mut Pass<'_, W, F>, Register) -> Result<(), Fault<Infallible>>,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     let next = pass.after(iterator)?;

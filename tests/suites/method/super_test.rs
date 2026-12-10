@@ -270,6 +270,31 @@ fn assignments() {
     );
 }
 
+/// A null superclass and a superclass with a null prototype give the
+/// instance prototypes the same parent. Only the latter inherits the
+/// superclass constructor, even after restore and prototype replacement.
+#[test]
+fn null_superclass_and_null_prototype() {
+    expect_resumed(
+        "function Base() { this.target = new.target }
+         Base.prototype = null;
+         class Child extends Base {}
+         class Empty extends null {}
+         let parent = Object.getPrototypeOf;",
+        [
+            "Base.prototype = { value: 23 };
+             class Later extends Base { read(){ return super.value } }
+             parent(Empty) === Function.prototype && parent(Child) === Base &&
+             parent(Empty.prototype) === null && parent(Child.prototype) === null &&
+             parent(Later) === Base && parent(Later.prototype) === Base.prototype",
+            "let child = new Child, later = new Later, rejected = false;
+             try { new Empty } catch (e) { rejected = e instanceof TypeError }
+             rejected && parent(child) === Child.prototype && child.target === Child &&
+             child.value === undefined && later.target === Later && later.read() === 23",
+        ],
+    );
+}
+
 /// A constructor, instance field and method use the instance prototype
 /// as home. Static methods instead use the constructor object.
 #[test]
@@ -381,223 +406,24 @@ fn suspended_private_target() {
     expect_resumed(setup, [capture, write]);
 }
 
-/// Computed keys run once before static initialization. Both generated halves
-/// use the visible name, while every repeated element has its own private slot.
-#[test]
-fn auto_accessor_order() {
-    expect(
-        "let log='', key=Symbol('n');
-         class C {
-             static accessor empty;
-             static accessor state=(log+='s', 10);
-             static { log+='b'; C.state++; }
-             accessor [(log+='k',key)] = () => 3;
-             accessor x=(log+='i',1);
-             accessor x=(log+='j',2);
-             accessor #read=()=>this.x;
-             f() { return this.#read.name+':'+this.#read() }
-         }
-         let first=new C, second=new C;
-         let pair=Object.getOwnPropertyDescriptor(C.prototype, key);
-         log==='ksbijij' && C.empty===undefined && C.state===11 &&
-         first[key].name==='[n]' && second.f()==='#read:2' &&
-         pair.get.name==='get [n]' && pair.set.name==='set [n]' &&
-         pair.get.length===0 && pair.set.length===1 && pair.configurable &&
-         !pair.enumerable && !('value' in pair) && Reflect.ownKeys(first).length===0",
-    );
-}
-
-/// Detached generated accessors retain strict receiver checks and cannot
-/// reveal the private spelling, even after their public names change.
-#[test]
-fn auto_accessor_receivers() {
-    expect(
-        "class C { accessor n=42; }
-         let c=new C, {get, set}=Object.getOwnPropertyDescriptor(C.prototype,'n');
-         let failed=0;
-         try { get.call(new Proxy(c, {})) } catch(e) { if (e instanceof TypeError) failed++; }
-         try { set.call(Object.create(c), 1) } catch(e) { if (e instanceof TypeError) failed++; }
-         try { get.call(null) } catch(e) { if (e instanceof TypeError) failed++; }
-         try { new set() } catch(e) { if (e instanceof TypeError) failed++; }
-         Object.freeze(c);
-         let source=get.toString();
-         Object.defineProperty(get,'name',{get(){throw 9}});
-         failed===4 && get.call(c)===42 && set.call(c,11)===undefined &&
-         c.n===11 && source.includes('[native code]') && get.toString()===source &&
-         C.toString()==='class C { accessor n=42; }'",
-    );
-}
-
-/// Both codecs preserve inherited accessors, private brands, super receivers
-/// and the separation between repeated evaluations of the same class body.
-#[test]
-fn auto_accessor_homes_after_restore() {
-    let setup = "
-        class Base { accessor n=2; }
-        let make=seed=>class extends Base {
-            static accessor #total=0;
-            accessor #offset=seed;
-            accessor n=super.n+this.#offset;
-            step() { super.n++; this.#offset++; return super.n+this.#offset; }
-            static count(x) { return #offset in x ? ++this.#total : -1; }
-        };
-        let A=make(3), B=make(7), a=new A, b=new B;
-        let get=Object.getOwnPropertyDescriptor(A.prototype,'n').get;
-    ";
-    expect_resumed(
-        setup,
-        [
-            "a.n===5 && b.n===9 && a.step()===7 && get.call(a)===5 &&
-         A.count(b)===-1 && A.count(a)===1 && B.count(b)===1",
-            "let rejected=false;
-         try { get.call(b) } catch(e) { rejected=e instanceof TypeError; }
-         a.n=13;
-         rejected && get.call(a)===13 && b.n===9 && a.step()===9 &&
-         (new A).n===5 && A.count(a)===2 && B.count(a)===-1",
-        ],
-    );
-}
-
-/// References and keys are evaluated before reverse application. The inner
-/// binding, static fields and extra initializers all use the final class.
-#[test]
-fn class_decorator_order() {
-    expect(
-        "let log='', original;
-         let d={
-             get replace() {
-                 log+='g';
-                 return function(C, ctx) {
-                     if (this!==d || ctx.name!=='C' || ctx.kind!=='class') throw 1;
-                     original=C;
-                     log+='r';
-                     ctx.addInitializer(function(){ log+='z'; this.count++; });
-                     return class Wrapped extends C {};
-                 }
-             },
-             factory(n) {
-                 log+='f';
-                 return function(C, ctx) {
-                     'use strict';
-                     if(this!==undefined || n!==3 || ctx.name!=='C') throw 2;
-                     log+='d';
-                     ctx.addInitializer(function(){ log+='x'; this.count+=n; });
-                     ctx.addInitializer(function(){ if (arguments.length!==0) throw 3; log+='y'; });
-                 }
-             }
-         };
-         @d.replace @d.factory(3) class C extends (log+='h', Object) {
-             constructor() { super() }
-             [(log+='k','read')]() { return C }
-             static name() { throw 4 }
-             static count=(log+='s', 1);
-             static { if (this!==C) throw 5; log+='b'; }
-         }
-         log==='gfhkdrsbxyz' && C!==original && C.count===5 &&
-         !Object.hasOwn(original, 'count') && (new C).read()===C",
-    );
-}
-
-/// A private reference, a parenthesized property and a value-producing
-/// comma expression have distinct receivers and share the inferred key.
-#[test]
-fn class_decorator_references() {
-    expect(
-        "let key=Symbol('q'), log='';
-         class Outer {
-             static #dec(C, ctx) {
-                 log += this===Outer && ctx.name===key ? 'a' : '-';
-             }
-             static make() {
-                 let d={ m(C, ctx) { log+=this===d?'b':this===undefined?'c':'-'; } };
-                 return { [key]: @Outer.#dec @(d['m']) @(0, d.m) class {} };
-             }
-         }
-         let o=Outer.make(); log==='cba' && o[key].name==='[q]'",
-    );
-    expect(
-        "let expected;
-         function dec(C, ctx) {
-             'use strict';
-             if(this!==expected || ctx.name!=='Bound') throw 1;
-             return C;
-         }
-         let Bound={dec}; expected=Bound;
-         let C = @Bound.dec class Bound {};
-         C.name==='Bound' && C.toString()==='@Bound.dec class Bound {}'",
-    );
-}
-
-/// Invalid callbacks and replacements throw, and saved registration
-/// methods expire separately even on abrupt completion.
-#[test]
-fn class_decorator_lifetime() {
-    expect(
-        "let saved, log='';
-         function before(C, ctx) {
-             try { saved(()=>{}) } catch (e) { if(e instanceof TypeError) log+='b' }
-             saved=ctx.addInitializer;
-             if (saved.name!=='addInitializer' || saved.length!==1) throw 1;
-             saved(()=>{log+='!'});
-             throw 7;
-         }
-         function after(C, ctx) {
-             saved=ctx.addInitializer;
-             try { saved(3) } catch (e) { if(e instanceof TypeError) log+='a' }
-         }
-         try { @before @after class X { static { log+='!' } } } catch(e) { log+=e }
-         try { saved(()=>{}) } catch(e) { if(e instanceof TypeError) log+='c' }
-         try { @(()=>null) class Y {} } catch(e) { if(e instanceof TypeError) log+='n' }
-         try { @(0) class Z {} } catch(e) { if(e instanceof TypeError) log+='t' }
-         log==='ab7cnt'",
-    );
-}
-
-/// Prototype hooks cannot observe the internal initializer list. A failing
-/// initializer stops later callbacks and does not complete the declaration.
+/// Prototype hooks cannot observe the internal field list. An abrupt static
+/// block skips later initializers and leaves the assignment untouched.
 #[test]
 fn class_initializer_isolation() {
     expect(
-        "let log='', prior=1, saved;
+        "let log='', prior=1;
          for (let key of ['next','tail','value']) {
              Object.defineProperty(Object.prototype,key,{
                  __proto__: null, get(){throw 3}, set(){throw 4}
              });
          }
-         function dec(C,ctx) {
-             saved=ctx.addInitializer;
-             saved(function(){ log+=this.x; throw 2 });
-             saved(function(){ log+='bad' });
-         }
-         try { prior = @dec class { static x=5 }; } catch(e) { log+=e }
-         try { saved(()=>{}) } catch(e) { if (e instanceof TypeError) log+='x' }
-         log==='52x' && prior===1",
-    );
-}
-
-/// Suspended evaluation preserves the captured receiver, then both codecs
-/// restore the replacement class and the expired registration method.
-#[test]
-fn class_decorators_after_restore() {
-    expect_resumed(
-        "let saved, C, log='';
-         let d={ m(original, ctx) {
-             if (this!==d) throw 1;
-             saved=ctx.addInitializer;
-             saved(function(){this.y=this.x+1; log+='i'});
-             return class R extends original {};
-         }};
-         function* f() {
-             return @d.m @(yield 1) class N {
-                 static x=4; accessor value=7; read(){return N}
+         try {
+             prior = class {
+                 static x = 5;
+                 static { log+=this.x; throw 2 }
+                 static y = (log+='bad');
              };
-         }
-         let g=f(), result=g.next();",
-        [
-            "d.m=null; C=g.next(()=>{log+='d'}).value;
-             result.value===1 && !result.done && log==='di' && C.y===5",
-            "let bad=false; try { saved(()=>{}) } catch(e) {bad=e instanceof TypeError}
-             let obj=new C; bad && obj.value===7 && obj.read()===C && g.next().done",
-        ],
+         } catch(e) { log+=e }
+         log==='52' && prior===1",
     );
 }

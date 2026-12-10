@@ -14,43 +14,62 @@ pub use jillclimb_buffers::{
     BindError, BindingError, BufferHost, BufferSlot, SharedError, SharedId, SharedMemory,
     SharedToken,
 };
-pub use jillclimb_builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
+pub use jillclimb_builtin::{
+    Clock, ClockHost, Entropy, EntropyHost, JsonHost, JsonRecord, MatchAccess, MatchFrame,
+    MatchHost, NoClock, NoEntropy, RegExpAccess,
+};
 pub use jillclimb_bytecode as bytecode;
-pub use jillclimb_bytecode::{CodeHost, CompileOptions, Goal, Program, VerificationSlot};
+pub use jillclimb_bytecode::{
+    CodeHost, CodeVerifier, CompileOptions, Goal, ImageAccess, ImageHost, Program,
+    VerificationAccess, VerificationHost, VerificationSlot,
+};
 pub use jillclimb_cache::{
     CacheError, CacheHeader, CacheReader, CacheRecord, CacheRecordError, export_cache, import_cache,
 };
 pub use jillclimb_call::ErrorKind;
 pub use jillclimb_collation::Ducet;
-pub use jillclimb_collection::{CollectionHost, CollectionSlot};
+pub use jillclimb_collection::{CollectionAccess, CollectionHost, CollectionSlot};
+pub use jillclimb_compile_permission::{
+    NoStringCompilation, StringCompilationHost, StringCompilationPermission,
+};
 pub use jillclimb_cursor::Cursor;
-pub use jillclimb_dynamic::DynamicHost;
-pub use jillclimb_environment::{EnvironmentHost, EnvironmentSlot};
+pub use jillclimb_dynamic::{DynamicHost, SourceAccess};
+pub use jillclimb_environment::{EnvironmentAccess, EnvironmentHost, EnvironmentSlot};
 pub use jillclimb_extension::{
     BigInt, ExtensionHost, ExtensionId, HostBinding, HostCall, HostResult, IsolatedShared,
     OrdinaryProperty, OwnValue, RealmSetup, SharedArgument, SharedRequest,
 };
-pub use jillclimb_frames::{Frame, FrameHost};
+pub use jillclimb_frames::{
+    Frame, FrameHost, RegisterAccess, RegisterBuffer, RegisterHost, StackHost,
+};
 pub use jillclimb_heap::{HeapHost, HeapSlot};
+pub use jillclimb_import_permission::{ImportHost, ImportPermission, NoImports};
 pub use jillclimb_jobs::{JobHost, JobSlot};
-pub use jillclimb_lower::{LowerFrame, LowerHost};
+pub use jillclimb_json_module::{JsonModule, JsonModuleError, JsonModuleSlot, JsonModuleStorage};
+pub use jillclimb_lower::{LowerAccess, LowerFrame, LowerHost};
 pub use jillclimb_module_graph::{
     DynamicRequest, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot,
     ReferrerId, module_specifier,
 };
 pub use jillclimb_parser::{
-    Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, RegExpSyntax, Tree,
+    GrammarAccess, GrammarSyntax, Kind, LiteralSyntax, Node, NodeHost, ParseFrame, ParseFrameHost,
+    ParseHost, PatternAccess, PatternHost, PatternSlot, RegExpSyntax, Tree,
 };
 pub use jillclimb_policy::{
-    Budget, Capability, Fault, Host, Limit, Policy, PumpError, Request, Resource, Stop,
+    Budget, Cancellation, Capability, Fault, Host, Limit, Policy, PumpError, Request, Resource,
+    Stop,
 };
 pub use jillclimb_programs::{ProgramHost, ProgramSlot};
+pub use jillclimb_realm_permission::{
+    NoSecondaryRealms, SecondaryRealmHost, SecondaryRealmPermission,
+};
 pub use jillclimb_shared_wait::{WaitQueue, WaitSignal, WaitSlot};
 pub use jillclimb_snapshot::{
     Atom, Checkpoint, Reader as SnapshotReader, SNAPSHOT_VERSION, SnapshotError,
     SnapshotRecordError, Writer as SnapshotWriter,
 };
-pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionHost};
+pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionAccess, SuspensionHost};
+pub use jillclimb_text_module::TextModule;
 pub use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 pub use jillclimb_vm::{
     ExecutionError, Lock, ModuleError, ObjectHandle, Realm, Runtime, Timeout, UnhandledRejections,
@@ -60,11 +79,11 @@ pub use jillclimb_vm_call::Activation;
 #[derive(Debug)]
 pub enum CompileError<E> {
     /// UTF-8 byte offset of a syntax or early error. For a rejected
-    /// regular expression token, this identifies its opening slash.
+    /// literal token, this identifies its opening delimiter.
     Syntax {
         offset: usize,
-        /// Present only if the pattern grammar checked and rejected a token.
-        cause: Option<RegExpSyntax>,
+        /// The cause reported by the rejecting scanner or grammar.
+        cause: Option<SyntaxCause>,
     },
     Fault(Fault<E>),
 }
@@ -82,9 +101,17 @@ impl<E> From<ParseError<E>> for CompileError<E> {
                 offset,
                 cause: None,
             },
+            ParseError::Grammar { offset, cause } => Self::Syntax {
+                offset,
+                cause: Some(SyntaxCause::Grammar(cause)),
+            },
+            ParseError::Literal { offset, cause } => Self::Syntax {
+                offset,
+                cause: Some(SyntaxCause::Literal(cause)),
+            },
             ParseError::RegExp { offset, cause } => Self::Syntax {
                 offset,
-                cause: Some(cause),
+                cause: Some(SyntaxCause::RegExp(cause)),
             },
             ParseError::Fault(error) => Self::Fault(error),
         }
@@ -107,8 +134,44 @@ impl<E: Error + 'static> Error for CompileError<E> {
             Self::Syntax { cause: None, .. } => None,
             Self::Syntax {
                 cause: Some(cause), ..
-            } => Some(cause),
+            } => Some(cause.error()),
         }
+    }
+}
+
+/// The original, source-independent cause of a syntax or early error.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum SyntaxCause {
+    Grammar(GrammarSyntax),
+    Literal(LiteralSyntax),
+    RegExp(RegExpSyntax),
+}
+
+impl SyntaxCause {
+    fn error(&self) -> &(dyn Error + 'static) {
+        match self {
+            Self::Grammar(error) => error,
+            Self::Literal(error) => error,
+            Self::RegExp(error) => error,
+        }
+    }
+}
+
+impl fmt::Debug for SyntaxCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.error(), f)
+    }
+}
+
+impl fmt::Display for SyntaxCause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.error(), f)
+    }
+}
+
+impl Error for SyntaxCause {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.error())
     }
 }
 
@@ -119,9 +182,9 @@ pub async fn compile<H>(
     source: &str,
     options: CompileOptions,
     policy: &Policy,
-) -> Result<Program<H::BytecodeBuffer>, CompileError<H::Error>>
+) -> Result<Program<H::BytecodeBuffer>, CompileError<H::GrammarError>>
 where
-    H: ParseHost + LowerHost,
+    H: ParseHost + LowerAccess<CodeError = <H as GrammarAccess>::GrammarError>,
 {
     let mut budget = Budget::new(policy);
     let tree = pin!(checked_parse(host, &mut budget, source, options)).await?;
@@ -135,7 +198,7 @@ where
     ))
     .await?;
     drop(tree);
-    budget.check(host)?;
+    budget.poll(host).map_err(Stop::fault)?;
     Ok(program)
 }
 
@@ -145,7 +208,7 @@ pub async fn parse<H>(
     source: &str,
     options: CompileOptions,
     policy: &Policy,
-) -> Result<Tree<H::ParseNodes>, CompileError<H::Error>>
+) -> Result<Tree<H::ParseNodes>, CompileError<H::GrammarError>>
 where
     H: ParseHost,
 {
@@ -160,7 +223,7 @@ async fn checked_parse<H>(
     budget: &mut Budget,
     source: &str,
     options: CompileOptions,
-) -> Result<Tree<H::ParseNodes>, CompileError<H::Error>>
+) -> Result<Tree<H::ParseNodes>, CompileError<H::GrammarError>>
 where
     H: ParseHost,
 {
@@ -178,7 +241,7 @@ where
     ))
     .await;
     if !matches!(result, Err(ParseError::Fault(_))) {
-        budget.check(host)?;
+        budget.poll(host).map_err(Stop::fault)?;
     }
     Ok(result?)
 }

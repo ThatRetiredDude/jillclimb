@@ -124,7 +124,7 @@ impl State {
             "(" => return self.open(reader, Head::Plain),
             "[" => return Ok(Action::Call(Rule::Array)),
             "{" => return Ok(Action::Call(Rule::Object)),
-            "class" | "@" => return Ok(Action::Call(Rule::Class(Form::Expression))),
+            "class" => return Ok(Action::Call(Rule::Class(Form::Expression))),
             "function" => return Ok(Action::Call(Rule::Function(Form::Expression))),
             "new" | "import" | "super" => return Ok(self.member_start()),
             "/" | "/=" => {

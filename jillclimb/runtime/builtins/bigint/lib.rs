@@ -7,6 +7,12 @@ use core::fmt;
 use core::future::Future;
 use core::pin::pin;
 
+use jillclimb_bigint_square::Square;
+
+// At this width a direct square takes at least eight times as many
+// word products as there are steps in the exact transform.
+const TRANSFORM_LIMBS: usize = 1024;
+
 /// Admit the next arithmetic step before it changes the provisional result.
 pub trait Work<E> {
     fn step(&mut self) -> impl Future<Output = Result<(), E>> + Send;
@@ -245,8 +251,7 @@ impl Arithmetic {
 /// A planned, nonnegative integer power. The exponent need only fit a
 /// machine word when the magnitude of the base is greater than one.
 pub struct Power<'a> {
-    base: BigInt<'a>,
-    exponent: usize,
+    method: PowerMethod<'a>,
     capacity: usize,
     minimum: usize,
 }
@@ -276,29 +281,49 @@ impl<'a> Power<'a> {
         // A k-bit base lies between 2^(k-1) inclusive and 2^k exclusive.
         // All intermediate powers are smaller than or equal to the result.
         let upper = bits.checked_mul(exponent).ok_or(Error::SizeOverflow)?;
-        let lower = upper
-            .checked_sub(exponent)
-            .and_then(|n| n.checked_add(1))
-            .ok_or(Error::SizeOverflow)?;
+        let last_bit = upper.checked_sub(exponent).ok_or(Error::SizeOverflow)?;
+        let lower = last_bit.checked_add(1).ok_or(Error::SizeOverflow)?;
+        let minimum = lower.div_ceil(32);
+        // A single set bit at k raised to n sets just bit k*n. Inspect
+        // at most one machine word during unmetered size planning.
+        if matches!(base.limbs, [word] | [0, word] if word.is_power_of_two()) {
+            return Ok(Self {
+                method: PowerMethod::Bit {
+                    high: 1 << (last_bit & 31),
+                    negative: base.negative && exponent & 1 != 0,
+                },
+                capacity: minimum,
+                minimum,
+            });
+        }
         // Rounding the two operand lengths up independently can require
         // one additional word in a product before it is canonicalized.
         let window = upper
             .div_ceil(32)
             .checked_add(1)
             .ok_or(Error::SizeOverflow)?;
-        let capacity = window.checked_mul(2).ok_or(Error::SizeOverflow)?;
+        let mut capacity = window.checked_mul(2).ok_or(Error::SizeOverflow)?;
+        // The last square acts on base^floor(exponent/2). Enlarge the
+        // shared workspace only when even its lower bound is large.
+        // Smaller squares may still use a transform if it already fits.
+        let prefix = exponent >> 1;
+        let square_bits = bits.checked_mul(prefix).ok_or(Error::SizeOverflow)?;
+        let low_bit = square_bits.checked_sub(prefix).ok_or(Error::SizeOverflow)?;
+        if low_bit >> 5 >= TRANSFORM_LIMBS - 1
+            && let Some(size) = Square::capacity(square_bits.div_ceil(32))
+        {
+            capacity = capacity.max(size);
+        }
         Ok(Self {
-            base,
-            exponent,
+            method: PowerMethod::Square { base, exponent },
             capacity,
-            minimum: lower.div_ceil(32),
+            minimum,
         })
     }
 
     const fn copy(value: BigInt<'a>) -> Self {
         Self {
-            base: value,
-            exponent: 1,
+            method: PowerMethod::Copy(value),
             capacity: value.limbs.len(),
             minimum: value.limbs.len(),
         }
@@ -319,35 +344,40 @@ impl<'a> Power<'a> {
         tick: &mut impl Work<E>,
     ) -> Result<BigInt<'b>, Error<E>> {
         tick.step().await.map_err(Error::Interrupted)?;
-        let buffer = buffer.get_mut(..self.capacity).ok_or(Error::Capacity)?;
-        if self.exponent == 1 {
-            return self.base.copy_into(buffer, tick).await;
-        }
-        let (result, scratch) = buffer
-            .split_at_mut_checked(self.capacity >> 1)
-            .ok_or(Error::Capacity)?;
-        let mut len = self.base.copy_into(result, tick).await?.limbs.len();
+        let Some(buffer) = buffer.get_mut(..self.capacity) else {
+            return Err(Error::Capacity);
+        };
+        let (base, exponent) = match self.method {
+            PowerMethod::Copy(value) => return value.copy_into(buffer, tick).await,
+            PowerMethod::Bit { high, negative } => {
+                return bit_power(buffer, high, negative, tick).await;
+            }
+            PowerMethod::Square { base, exponent } => (base, exponent),
+        };
+        let mut len = base.copy_into(buffer, tick).await?.limbs.len();
         // Start with the leading 1 and consume each remaining exponent
         // bit by squaring, then multiplying by the base if the bit is set.
-        let top = self.exponent.checked_ilog2().ok_or(Error::SizeOverflow)?;
+        let Some(top) = exponent.checked_ilog2() else {
+            return Err(Error::SizeOverflow);
+        };
         for bit in (0..top).rev() {
-            let current = BigInt {
-                negative: false,
-                limbs: result.get(..len).ok_or(Error::Capacity)?,
-            };
-            let square = pin!(Arithmetic::Multiply.apply(current, current, scratch, tick)).await?;
-            let next = if self.exponent.unbounded_shr(bit) & 1 != 0 {
-                pin!(Arithmetic::Multiply.apply(square, self.base, result, tick)).await?
-            } else {
-                square.copy_into(result, tick).await?
-            };
-            len = next.limbs.len();
+            let factor = (exponent.unbounded_shr(bit) & 1 != 0).then_some(base);
+            len = pin!(square_step(buffer, len, factor, tick)).await?;
         }
+        let Some(limbs) = buffer.get(..len) else {
+            return Err(Error::Capacity);
+        };
         Ok(BigInt {
-            negative: self.base.negative && self.exponent & 1 != 0,
-            limbs: result.get(..len).ok_or(Error::Capacity)?,
+            negative: base.negative && exponent & 1 != 0,
+            limbs,
         })
     }
+}
+
+enum PowerMethod<'a> {
+    Copy(BigInt<'a>),
+    Bit { high: u32, negative: bool },
+    Square { base: BigInt<'a>, exponent: usize },
 }
 
 /// Capacity, size overflow and interruption are terminal. Only the
@@ -362,6 +392,15 @@ pub enum Error<E = Infallible> {
     InvalidRadix,
     InvalidSyntax,
     NonIntegral,
+}
+
+impl<E> From<jillclimb_bigint_square::Error> for Error<E> {
+    fn from(error: jillclimb_bigint_square::Error) -> Self {
+        match error {
+            jillclimb_bigint_square::Error::Capacity => Self::Capacity,
+            jillclimb_bigint_square::Error::Size => Self::SizeOverflow,
+        }
+    }
 }
 
 impl<E> fmt::Display for Error<E> {
@@ -392,6 +431,82 @@ impl<E: core::error::Error + 'static> core::error::Error for Error<E> {
             | Self::NonIntegral => None,
         }
     }
+}
+
+async fn bit_power<'a, E>(
+    buffer: &'a mut [u32],
+    high: u32,
+    negative: bool,
+    tick: &mut impl Work<E>,
+) -> Result<BigInt<'a>, Error<E>> {
+    let Some((last, zeros)) = buffer.split_last_mut() else {
+        return Err(Error::Capacity);
+    };
+    zero(zeros, tick).await?;
+    tick.step().await.map_err(Error::Interrupted)?;
+    *last = high;
+    Ok(BigInt {
+        negative,
+        limbs: buffer,
+    })
+}
+
+/// All transform work is provisional in the caller's one reservation.
+/// Each advance, including expansion and carry propagation, needs a tick.
+async fn transform<E>(
+    buffer: &mut [u32],
+    len: usize,
+    tick: &mut impl Work<E>,
+) -> Result<usize, Error<E>> {
+    let mut square = Square::new(buffer, len)?;
+    let count = loop {
+        tick.step().await.map_err(Error::Interrupted)?;
+        if let Some(count) = square.step()? {
+            break count;
+        }
+    };
+    let Some(limbs) = buffer.get(..count) else {
+        return Err(Error::Capacity);
+    };
+    Ok(BigInt::normalize(false, limbs, tick).await?.limbs.len())
+}
+
+async fn square_step<E>(
+    buffer: &mut [u32],
+    mut len: usize,
+    factor: Option<BigInt<'_>>,
+    tick: &mut impl Work<E>,
+) -> Result<usize, Error<E>> {
+    let in_place =
+        len >= TRANSFORM_LIMBS && Square::capacity(len).is_some_and(|size| size <= buffer.len());
+    if in_place {
+        len = pin!(transform(buffer, len, tick)).await?;
+        if factor.is_none() {
+            return Ok(len);
+        }
+    }
+    let Some((result, scratch)) = buffer.split_at_mut_checked(buffer.len() >> 1) else {
+        return Err(Error::Capacity);
+    };
+    let Some(limbs) = result.get(..len) else {
+        return Err(Error::Capacity);
+    };
+    let current = BigInt {
+        negative: false,
+        limbs,
+    };
+    // The optional product needs its operands outside the result window.
+    let square = if in_place {
+        current.copy_into(scratch, tick).await
+    } else {
+        pin!(Arithmetic::Multiply.apply(current, current, scratch, tick)).await
+    }?;
+    let next = if let Some(base) = factor {
+        pin!(Arithmetic::Multiply.apply(square, base, result, tick)).await
+    } else {
+        square.copy_into(result, tick).await
+    };
+    Ok(next?.limbs.len())
 }
 
 async fn add<'a, 'b, E>(

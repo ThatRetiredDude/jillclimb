@@ -16,7 +16,7 @@ use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_typed_species::Request;
 use jillclimb_value::{ObjectId, Value};
-use jillclimb_view_access::Views;
+use jillclimb_view_access::{Indexed, Views};
 
 const TYPE_ERROR: CallStep<Resume> = Complete(Error(ErrorKind::Type));
 
@@ -140,7 +140,7 @@ impl Capture {
             };
             let index = match views.inputs().integer(value) {
                 Ok(index) => self.length.clamped_index(index),
-                Err(error) => return Ok(Complete(error.completion()?)),
+                Err(error) => return error.completion().map(Complete),
             };
             if let Some(first) = first {
                 break (first, Some(index));
@@ -159,41 +159,43 @@ impl Capture {
             ))
             .await?;
         };
-        let (request, copy) = match self.method {
-            Method::Subarray => {
-                let view = views.indexed(self.source)?.view;
-                let (offset, count) = view
-                    .subarray_arguments(self.length.get(), first, end)
-                    .map_err(|_| Fault::Overflow)?;
-                let byte_offset = Length::new(offset).ok_or(Fault::Overflow)?;
-                let length = if let Some(n) = count {
-                    Some(Length::new(n).ok_or(Fault::Overflow)?)
-                } else {
-                    None
-                };
-                (
-                    Request::Subarray {
-                        byte_offset,
-                        length,
-                    },
-                    None,
-                )
-            }
+        let request = match self.method {
+            Method::Subarray => self.subarray(&views.indexed(self.source)?, first, end),
             Method::Slice => {
                 let count = end
                     .unwrap_or_else(|| self.length.get())
                     .saturating_sub(first);
-                let length = Length::new(count).ok_or(Fault::Overflow)?;
-                let copy = CopyRange {
-                    source: self.source,
-                    first,
-                    count,
-                };
-                (Request::Length(length), Some(copy))
+                Length::new(count).map(Request::Length)
             }
+        }
+        .ok_or(Fault::Overflow)?;
+        // The species minimum also bounds the later copy. Subarray never copies.
+        let copy = match request {
+            Request::Length(count) => Some(CopyRange {
+                source: self.source,
+                first,
+                count,
+            }),
+            Request::Subarray { .. } => None,
         };
         let step = pin!(jillclimb_typed_species::begin(views, self.source, request)).await?;
         pin!(finish(views, copy, step)).await
+    }
+
+    fn subarray(self, source: &Indexed, first: usize, end: Option<usize>) -> Option<Request> {
+        let (offset, count) = source
+            .view
+            .subarray_arguments(self.length.get(), first, end)
+            .ok()?;
+        let byte_offset = Length::new(offset)?;
+        let length = match count {
+            Some(n) => Some(Length::new(n)?),
+            None => None,
+        };
+        Some(Request::Subarray {
+            byte_offset,
+            length,
+        })
     }
 }
 
@@ -201,7 +203,7 @@ impl Capture {
 struct CopyRange {
     source: ObjectId,
     first: usize,
-    count: usize,
+    count: Length,
 }
 
 async fn finish<H>(
@@ -217,13 +219,16 @@ where
     };
     let done = Complete(Return(Value::Object(target)));
     let Some(copy) = copy else { return Ok(done) };
-    if copy.count == 0 {
+    if copy.count.get() == 0 {
         return Ok(done);
     }
     let Some(length) = views.length(copy.source)? else {
         return Ok(TYPE_ERROR);
     };
-    let count = copy.count.min(length.get().saturating_sub(copy.first));
+    let count = copy
+        .count
+        .get()
+        .min(length.get().saturating_sub(copy.first));
     if count == 0 {
         return Ok(done);
     }

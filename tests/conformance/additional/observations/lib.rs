@@ -4,13 +4,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-use jillclimb_subject::{Error, Fault, Observed};
+use jillclimb_disputed_matches::DisputedMatches;
+use jillclimb_profile_worker::{Failure, Supervisor, Worker};
+use jillclimb_subject::{Error, Fault, Grants, Observed, Session, Subject};
 
+pub use jillclimb_disputed_matches::Dispute;
 pub use jillclimb_sha256::Sha256;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -68,6 +71,46 @@ impl Outcome {
         self
     }
 
+    fn require_detail(&mut self) {
+        if self.parts().1.trim().is_empty() {
+            *self = Self::Infrastructure(format!("missing observation ({self:?})"));
+        }
+    }
+
+    // Keep raw observations. A later failed call leaves earlier matches
+    // unsettled. A failed final scan applies to the entire session.
+    fn withhold_batch(&mut self, failure: &Self, complete: bool) {
+        if complete && (matches!(self, Self::Pass(_)) || matches!(failure, Self::Infrastructure(_)))
+        {
+            *self = failure
+                .clone()
+                .with_detail(&format!("batch final check\nraw {self:?}"));
+        } else if matches!(self, Self::Pass(_)) {
+            *self = Self::Ambiguous(format!("later call failed with {failure:?}\nraw {self:?}"));
+        } else {
+            self.parts()
+                .1
+                .push_str(&format!("\nbatch failure {failure:?}"));
+        }
+    }
+
+    fn retires_worker(&self) -> bool {
+        matches!(self, Self::Timeout(_) | Self::Infrastructure(_))
+    }
+
+    fn from_parts(kind: &str, detail: String) -> io::Result<Self> {
+        Ok(match kind {
+            "pass" => Self::Pass(detail),
+            "mismatch" => Self::Mismatch(detail),
+            "unsupported" => Self::Unsupported(detail),
+            "ambiguous" => Self::Ambiguous(detail),
+            "quota" => Self::Quota(detail),
+            "timeout" => Self::Timeout(detail),
+            "infrastructure" => Self::Infrastructure(detail),
+            _ => return Err(io::Error::other("unknown supplemental worker outcome")),
+        })
+    }
+
     fn parts(&mut self) -> (&'static str, &mut String) {
         match self {
             Self::Pass(s) => ("pass", s),
@@ -103,11 +146,41 @@ impl From<Error> for Outcome {
     }
 }
 
-struct Report {
-    file: BufWriter<File>,
+struct Inventory {
     strict: bool,
     expected_failure: Vec<bool>,
+    disputed: DisputedMatches,
     assigned: Range<usize>,
+}
+
+impl Inventory {
+    fn start<T>(cases: &[(String, T)], disputes: &[Dispute]) -> Result<Self> {
+        let suite = env::var("SUITE")?;
+        let count = number("CASE_COUNT")?;
+        let digest = env::var("CASE_DIGEST")?;
+        let strict = strict()?;
+        let assigned = shard(count)?;
+        if cases.len() != count {
+            return Err(format!("inventory has {} cases, expected {count}", cases.len()).into());
+        }
+        let baseline = fs::read_to_string(env::var("BASELINE")?)?;
+        let disputed = DisputedMatches::new(disputes)?;
+        let expected_failure = validate(cases, &digest, &baseline, &disputed)?;
+        if !is_worker() {
+            println!("{suite} count={count} digest={digest} ordinals={assigned:?} strict={strict}");
+        }
+        Ok(Self {
+            strict,
+            expected_failure,
+            disputed,
+            assigned,
+        })
+    }
+}
+
+struct Report {
+    file: BufWriter<File>,
+    inventory: Inventory,
     next: usize,
     passes: usize,
     failures: usize,
@@ -118,28 +191,15 @@ struct Report {
 }
 
 impl Report {
-    fn start<T>(cases: &[(String, T)]) -> Result<Self> {
-        let suite = env::var("SUITE")?;
-        let count = number("CASE_COUNT")?;
-        let digest = env::var("CASE_DIGEST")?;
-        let strict = strict()?;
-        let assigned = shard(count)?;
-        if cases.len() != count {
-            return Err(format!("inventory has {} cases, expected {count}", cases.len()).into());
-        }
-        let baseline = fs::read_to_string(env::var("BASELINE")?)?;
-        let expected_failure = validate(cases, &digest, &baseline)?;
+    fn start(inventory: Inventory) -> Result<Self> {
         let mut file = BufWriter::new(File::create_new(
             PathBuf::from(env::var("TEST_UNDECLARED_OUTPUTS_DIR")?).join("results.tsv"),
         )?);
         writeln!(file, "ordinal\tcase\tverdict\toutcome\tobservation")?;
-        println!("{suite} count={count} digest={digest} ordinals={assigned:?} strict={strict}");
         Ok(Self {
             file,
-            strict,
-            expected_failure,
-            next: assigned.start,
-            assigned,
+            next: inventory.assigned.start,
+            inventory,
             passes: 0,
             failures: 0,
             unexpected_passes: 0,
@@ -151,13 +211,20 @@ impl Report {
 
     fn record(&mut self, id: &str, mut result: Outcome) -> Result<()> {
         let index = self.next;
-        if !self.assigned.contains(&index) {
+        if !self.inventory.assigned.contains(&index) {
             return Err("extra result".into());
         }
-        if result.parts().1.trim().is_empty() {
-            result = Outcome::Infrastructure(format!("missing observation ({result:?})"));
+        result.require_detail();
+        let passed = matches!(result, Outcome::Pass(_));
+        if self
+            .inventory
+            .disputed
+            .withhold(id, passed, result.parts().1)?
+            && let Outcome::Pass(detail) = &mut result
+        {
+            result = Outcome::Ambiguous(std::mem::take(detail));
         }
-        let expected = self.expected_failure[index];
+        let expected = self.inventory.expected_failure[index];
         let (verdict, count) = match &result {
             Outcome::Pass(_) if expected => ("XPASS", &mut self.unexpected_passes),
             Outcome::Pass(_) => ("PASS", &mut self.passes),
@@ -193,13 +260,13 @@ impl Report {
             self.errors,
             self.outcomes,
         );
-        if self.next != self.assigned.end || self.errors != 0 {
+        if self.next != self.inventory.assigned.end || self.errors != 0 {
             return Err("missing or invalid observations".into());
         }
         if self.unexpected_passes != 0 || self.unexpected_failures != 0 {
             return Err("observations differ from known failures".into());
         }
-        if self.strict && self.failures != 0 {
+        if self.inventory.strict && self.failures != 0 {
             return Err("known failures remain".into());
         }
         Ok(())
@@ -227,16 +294,75 @@ pub fn text(units: &[u16]) -> String {
 }
 
 /// Validate the entire inventory before evaluating even the first case.
-pub fn run<T>(cases: Vec<(String, T)>, mut evaluate: impl FnMut(T) -> Outcome) -> Result<()> {
-    let mut report = Report::start(&cases)?;
-    let assigned = cases
-        .into_iter()
-        .skip(report.assigned.start)
-        .take(report.assigned.len());
-    for (id, input) in assigned {
-        report.record(&id, evaluate(input))?;
+pub fn run<T>(cases: Vec<(String, T)>, evaluate: impl FnMut(T) -> Outcome) -> Result<()> {
+    run_with_disputes(cases, &[], evaluate)
+}
+
+/// Withhold credit only after observing a match for a disputed expectation.
+pub fn run_with_disputes<T>(
+    cases: Vec<(String, T)>,
+    disputes: &[Dispute],
+    mut evaluate: impl FnMut(T) -> Outcome,
+) -> Result<()> {
+    run_units(
+        cases,
+        disputes,
+        |_| 1,
+        |inputs| inputs.into_iter().map(&mut evaluate).collect(),
+    )
+}
+
+/// Evaluate independent vectors that share one pure guest function. Save
+/// each reply before advancing. After a failed invocation, retire the
+/// session and start with the first row that has never been attempted.
+pub fn call_batch<T, F>(
+    subject: &Subject,
+    rows: &[T],
+    prepare: impl Fn(&Session<'_>) -> std::result::Result<F, Error>,
+    mut call: impl FnMut(&Session<'_>, &F, &T) -> std::result::Result<Outcome, Error>,
+) -> Vec<Outcome> {
+    let mut replies = Vec::with_capacity(rows.len());
+    while replies.len() < rows.len() {
+        let first = replies.len();
+        let mut prepared = false;
+        let run = subject.run(Grants::default(), |session| {
+            let function = prepare(session)?;
+            prepared = true;
+            for row in &rows[first..] {
+                let mut reply = call(session, &function, row)?;
+                reply.require_detail();
+                replies.push(reply);
+            }
+            Ok(())
+        });
+        // A guest throw still passes through the final rejection/job scan.
+        let settled = matches!(run.result, Err(Error::Throw(..))) && run.withheld().is_none();
+        let withheld = run
+            .withheld()
+            .and_then(|result| result.as_ref().err())
+            .map(|error| format!("withheld {error:?}"));
+        let Err(error) = run.result else { break };
+        let mut failure = Outcome::from(error);
+        if let Some(detail) = withheld {
+            failure = failure.with_detail(&detail);
+        }
+        if !prepared {
+            replies.resize(rows.len(), failure.with_detail("shared batch setup failed"));
+            break;
+        }
+
+        let complete = replies.len() == rows.len();
+        if !settled {
+            for reply in &mut replies[first..] {
+                reply.withhold_batch(&failure, complete);
+            }
+        }
+        if !complete {
+            // The first missing reply is the actual interrupted call.
+            replies.push(failure);
+        }
     }
-    report.finish()
+    replies
 }
 
 /// Run bounded batches in order. No member of a batch with an incorrect
@@ -249,32 +375,155 @@ pub fn run_batches<T>(
     if batch_size == 0 {
         return Err("zero batch size".into());
     }
-    let mut report = Report::start(&cases)?;
-    let mut assigned = cases
-        .into_iter()
-        .skip(report.assigned.start)
-        .take(report.assigned.len());
-    while assigned.len() != 0 {
-        let (ids, inputs): (Vec<_>, Vec<_>) = assigned.by_ref().take(batch_size).unzip();
-        let outcomes = evaluate(&inputs);
+    run_units(
+        cases,
+        &[],
+        |rest| rest.len().min(batch_size),
+        |inputs| evaluate(&inputs),
+    )
+}
+
+/// One original script can contain several individually named observations.
+/// A worker interruption affects all of them. Resume at the next script.
+pub fn run_grouped<T>(
+    cases: Vec<(String, T)>,
+    same: impl Fn(&T, &T) -> bool,
+    mut evaluate: impl FnMut(&[T]) -> Vec<Outcome>,
+) -> Result<()> {
+    if number("CASE_SHARDS")? != 1 {
+        return Err("cannot split grouped scripts across shards".into());
+    }
+    run_units(
+        cases,
+        &[],
+        |rest| {
+            rest.chunk_by(|a, b| same(&a.1, &b.1))
+                .next()
+                .map_or(0, <[_]>::len)
+        },
+        |inputs| evaluate(&inputs),
+    )
+}
+
+/// Unscored guest replays belong in the protected worker. Inventory and
+/// verdict files have one publisher even when a worker has to restart.
+pub fn is_worker() -> bool {
+    Worker::active()
+}
+
+fn run_units<T>(
+    cases: Vec<(String, T)>,
+    disputes: &[Dispute],
+    width: impl Fn(&[(String, T)]) -> usize,
+    evaluate: impl FnMut(Vec<T>) -> Vec<Outcome>,
+) -> Result<()> {
+    let inventory = Inventory::start(&cases, disputes)?;
+    let assigned = inventory.assigned.clone();
+    let mut groups = Vec::new();
+    let mut first = assigned.start;
+    while first < assigned.end {
+        let count = width(&cases[first..assigned.end]);
+        if count == 0 || count > assigned.end - first {
+            return Err("invalid supplemental group size".into());
+        }
+        groups.push(first..first + count);
+        first += count;
+    }
+    if is_worker() {
+        let worker = Worker::connect(assigned)?;
+        drop(inventory);
+        return serve(worker, cases, &groups, evaluate);
+    }
+    // Release guest inputs. Only the worker needs them after validation.
+    let ids: Vec<_> = cases.into_iter().map(|(id, _)| id).collect();
+    let mut report = Report::start(inventory)?;
+    let mut supervisor = Supervisor::new(Supervisor::TIMEOUT).map_err(|error| error.to_string());
+    for range in groups {
+        let last = range.end == assigned.end;
+        let group = &ids[range.clone()];
+        let results = request(&mut supervisor, range.start, group, last);
+        for (id, result) in group.iter().zip(results) {
+            report.record(id, result)?;
+        }
+    }
+    report.finish()
+}
+
+fn serve<T>(
+    mut worker: Worker,
+    cases: Vec<(String, T)>,
+    groups: &[Range<usize>],
+    mut evaluate: impl FnMut(Vec<T>) -> Vec<Outcome>,
+) -> Result<()> {
+    let resume = groups
+        .binary_search_by_key(&worker.first(), |range| range.start)
+        .map_err(|_| "worker restart inside an indivisible group")?;
+    let mut pending = cases.into_iter().skip(worker.first());
+    for range in &groups[resume..] {
+        worker.begin(range.start, range.len())?;
+        let (ids, inputs): (Vec<_>, Vec<_>) = pending.by_ref().take(range.len()).unzip();
+        let mut outcomes = evaluate(inputs);
         if outcomes.len() != ids.len() {
             let reason = format!(
                 "batch {} had {} results for {} inputs",
-                report.next,
+                range.start,
                 outcomes.len(),
                 ids.len()
             );
             eprintln!("{reason}: {outcomes:?}");
-            for id in ids {
-                report.record(&id, Outcome::Infrastructure(reason.clone()))?;
-            }
-            continue;
+            outcomes = vec![Outcome::Infrastructure(reason); ids.len()];
         }
-        for (id, result) in ids.into_iter().zip(outcomes) {
-            report.record(&id, result)?;
+        let retire = outcomes.iter().any(Outcome::retires_worker);
+        for (id, mut result) in ids.into_iter().zip(outcomes) {
+            let (kind, detail) = result.parts();
+            worker.reply(&id, kind, detail)?;
+        }
+        worker.finish_group()?;
+        if retire {
+            break;
         }
     }
-    report.finish()
+    Ok(())
+}
+
+fn request(
+    supervisor: &mut std::result::Result<Supervisor, String>,
+    first: usize,
+    ids: &[String],
+    last: bool,
+) -> Vec<Outcome> {
+    let peer = match supervisor {
+        Ok(peer) => peer,
+        Err(detail) => return vec![Outcome::Infrastructure(detail.clone()); ids.len()],
+    };
+    let mut results = Vec::with_capacity(ids.len());
+    let reply = peer.request(first, ids, last, |kind, detail| {
+        let result = Outcome::from_parts(kind, detail)?;
+        let retire = result.retires_worker();
+        results.push(result);
+        Ok(retire)
+    });
+    let failure = match reply {
+        Ok(()) => return results,
+        Err(Failure::Setup(error)) => {
+            let detail = format!("supervisor unavailable: {error}");
+            *supervisor = Err(detail.clone());
+            Outcome::Infrastructure(detail)
+        }
+        Err(Failure::Timeout(status)) => Outcome::Timeout(format!("external watchdog: {status}")),
+        Err(Failure::Interrupted { status, error }) => {
+            Outcome::Infrastructure(format!("worker interrupted: {status}: {error}"))
+        }
+    };
+    for result in &mut results {
+        if matches!(result, Outcome::Infrastructure(_)) {
+            result.parts().1.push_str(&format!("\n{failure:?}"));
+        } else {
+            *result = failure.clone().with_detail(&format!("raw {result:?}"));
+        }
+    }
+    results.resize(ids.len(), failure);
+    results
 }
 
 fn valid_id(id: &str) -> bool {
@@ -286,7 +535,12 @@ fn valid_id(id: &str) -> bool {
             .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
 
-fn validate<T>(cases: &[(String, T)], digest: &str, baseline: &str) -> Result<Vec<bool>> {
+fn validate<T>(
+    cases: &[(String, T)],
+    digest: &str,
+    baseline: &str,
+    disputed: &DisputedMatches,
+) -> Result<Vec<bool>> {
     if !baseline.is_empty() && !baseline.ends_with('\n') {
         return Err("unterminated baseline entry".into());
     }
@@ -309,7 +563,7 @@ fn validate<T>(cases: &[(String, T)], digest: &str, baseline: &str) -> Result<Ve
     let mut hash = Sha256::new();
     let mut expected = Vec::with_capacity(cases.len());
     for (id, _) in cases {
-        if !valid_id(id) || !seen.insert(id) {
+        if !valid_id(id) || !seen.insert(id.as_str()) {
             return Err(format!("invalid or duplicate case {id:?}").into());
         }
         hash.update(id.as_bytes());
@@ -319,6 +573,7 @@ fn validate<T>(cases: &[(String, T)], digest: &str, baseline: &str) -> Result<Ve
     if let Some(id) = exceptions.first() {
         return Err(format!("unknown case in baseline {id:?}").into());
     }
+    disputed.validate(|id| seen.contains(id))?;
     let actual = hash.finish();
     if actual != digest {
         return Err(format!("inventory digest {actual} differs from {digest}").into());

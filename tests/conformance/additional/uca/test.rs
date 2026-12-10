@@ -9,13 +9,14 @@
 
 use std::cell::OnceCell;
 use std::cmp::Ordering;
-use std::collections::TryReserveError;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
-use jillclimb_host::conformance_policy;
-use jillclimb_interpreter::{Budget, Ducet, Fault, Host};
+use jillclimb_host::{Deadline, conformance_policy};
+use jillclimb_interpreter::{Budget, Ducet, Fault};
 use jillclimb_observations::{Outcome, Sha256};
+use jillclimb_subject::{Error, supervise};
 
 const ROWS: usize = 212_066;
 // S3.10 makes ties possible only for equal NFD sequences. Independently
@@ -68,30 +69,26 @@ impl Profile {
         let issue = self.issue.get_or_init(|| probe(self.mode, compare));
         match compare(self.mode, left, right) {
             Ok(order) => verdict(order, issue.as_deref()),
-            Err(error) => jillclimb_subject::Error::from(error).into(),
+            Err(error) => error.into(),
         }
     }
 }
 
-struct Local;
-
-impl Host for Local {
-    type Error = TryReserveError;
-
-    fn cancelled(&self) -> bool {
-        false
-    }
-}
-
-type Comparison = Result<Ordering, Fault<TryReserveError>>;
+type Comparison = Result<Ordering, Error>;
 
 fn compare(mode: Ducet, left: &[u16], right: &[u16]) -> Comparison {
-    let mut budget = Budget::new(&conformance_policy());
-    let len = Ducet::capacity(&Local, &mut budget, left, right)?;
-    let mut scratch = Vec::new();
-    scratch.try_reserve_exact(len).map_err(Fault::Host)?;
-    scratch.resize(len, 0);
-    mode.compare(&Local, &mut budget, left, right, &mut scratch)
+    compare_before(Deadline::default(), mode, left, right)
+}
+
+fn compare_before(deadline: Deadline, mode: Ducet, left: &[u16], right: &[u16]) -> Comparison {
+    supervise(deadline, |host| {
+        let mut budget = Budget::new(&conformance_policy());
+        let len = Ducet::capacity(host, &mut budget, left, right)?;
+        let mut scratch = Vec::new();
+        scratch.try_reserve_exact(len).map_err(Fault::Host)?;
+        scratch.resize(len, 0);
+        Ok(mode.compare(host, &mut budget, left, right, &mut scratch)?)
+    })
 }
 
 // The files include lone surrogates. Reject only explicit adjacent high/low
@@ -225,4 +222,14 @@ fn negative_controls() {
             Outcome::Mismatch(_)
         ));
     }
+}
+
+/// A deadline also bounds direct-library comparisons and cannot turn
+/// cancellation into a successful ordering. The next pair is independent.
+#[test]
+fn timed_out_comparison() {
+    let mode = Ducet::NonIgnorable;
+    let error = compare_before(Deadline::new(Duration::ZERO), mode, &[97], &[98]).unwrap_err();
+    assert!(matches!(Outcome::from(error), Outcome::Timeout(_)));
+    assert_eq!(compare(mode, &[97], &[98]).unwrap(), Ordering::Less);
 }

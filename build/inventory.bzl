@@ -110,7 +110,36 @@ def _check_core_paths(label, args, root, sysroot, tree):
         if ".." in arg.split("/"):
             fail("%s has a non-canonical interpreter path: %s" % (label, arg))
 
-def check_invocations(target, prefix, core_root = None, tree = None):
+def _check_coverage(ctx, label, args, driver):
+    source = "jillclimb_source_coverage" in ctx.features
+    branch = "jillclimb_branch_coverage" in ctx.features
+    nightly = "/jill_branch_" in driver
+    if branch and not source and not ctx.configuration.is_tool_configuration():
+        fail("%s needs source instrumentation for branch coverage" % label)
+    if branch != nightly:
+        fail("%s must select the nightly compiler only with --config=branch_coverage" % label)
+    expected = ["-Cinstrument-coverage"] if source else []
+    if branch and source:
+        expected.append("-Zcoverage-options=branch")
+
+    # Reject alternate or repeated switches that would change the effective mode.
+    coverage = [
+        arg
+        for arg in args
+        if arg.replace("_", "-").startswith((
+            "-Cinstrument-coverage",
+            "-C=instrument-coverage",
+            "--codegen=instrument-coverage",
+            "instrument-coverage",
+            "-Zcoverage-options",
+            "-Z=coverage-options",
+            "coverage-options",
+        ))
+    ]
+    if coverage != expected:
+        fail("%s has unexpected Rust coverage options %s, expected %s" % (label, coverage, expected))
+
+def check_invocations(ctx, target, prefix, core_root = None, tree = None):
     """Check the actions in the actual configuration, including Clippy and metadata builds."""
     crate = _crate(target)
     label = target.label
@@ -136,6 +165,7 @@ def check_invocations(target, prefix, core_root = None, tree = None):
         tool = "clippy-driver" if kind == "Clippy" else "rustc"
         if not driver.startswith(root + "/build/toolchains/jill_") or not driver.endswith("/bin/" + tool):
             fail("%s %s bypasses the Jillclimb toolchain" % (label, kind))
+        _check_coverage(ctx, label, args, driver)
         sysroot = driver.removesuffix("/bin/" + tool)
         expected = [
             "--crate-name=" + crate.name,
@@ -158,7 +188,7 @@ def _inventory_impl(ctx):
         if policy.tests_only and ctx.attr.non_tests:
             fail("%s must be testonly in //%s" % (ctx.attr.non_tests, ctx.label.package))
         for target in ctx.attr.host:
-            check_invocations(target, policy.prefix)
+            check_invocations(ctx, target, policy.prefix)
     for target in ctx.attr.host + ctx.attr.core:
         crate = _crate(target)
         source = crate.root.short_path

@@ -6,6 +6,7 @@ host_test(
     deps = [
         "//jillclimb/runtime/builtins/math_builtin",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/entropy",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

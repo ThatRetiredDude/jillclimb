@@ -3,10 +3,10 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{
-    BinaryOp, CodeHost, Condition, Constant, Declaration, Forward, Instruction, Register, Target,
+use jillclimb_lower_core::{
+    BinaryOp, Condition, Constant, Declaration, Emitter, Exit, Forward, Handler, Instruction, Jump,
+    Pass, PatternMode, Register, Slot, Target, Task,
 };
-use jillclimb_lower_core::{Exit, Handler, Jump, Pass, PatternMode, Slot, Task};
 use jillclimb_lower_resource::Records;
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Node};
@@ -49,13 +49,13 @@ struct Exits {
     dispatch: Target,
 }
 
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn start<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let body = node.first_child.ok_or(Fault::InvalidState)?;
@@ -67,8 +67,11 @@ where
         (None, Some(second))
     };
     let scopes = pass.scopes()?;
-    // UpdateEmpty uses undefined, even if a preceding statement had a value.
-    pass.load(dst, Constant::Undefined)?;
+    // Scripts and eval observe UpdateEmpty even after a nonempty statement.
+    // A function returns explicitly or through its own implicit epilogue.
+    if !pass.in_function() {
+        pass.load(dst, Constant::Undefined)?;
+    }
     // The outer region includes catch parameter initialization and its body.
     if let Some(body) = finally {
         let handler = pass.handler(dst, scopes)?;
@@ -90,13 +93,13 @@ where
 
 /// Enter the protected part of a scope after declaration instantiation.
 /// Its finalizer runs before the enclosing environment is left.
-pub fn resources<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn resources<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     declarations: Resources,
 ) -> Result<Register, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let records = Records::open(pass, dst, declarations)?;
@@ -114,13 +117,13 @@ where
 }
 
 /// Schedule method capture between initializer evaluation and binding.
-pub fn register<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn register<W, F>(
+    pass: &mut Pass<'_, W, F>,
     src: Register,
     asynchronous: bool,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     pass.push(src, Step(Stage::Register { asynchronous }))
@@ -128,13 +131,13 @@ where
 
 /// Capture a value that is already available. An iteration binding
 /// has no pending initializer and needs no extra compiler frame.
-pub fn acquire<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn acquire<W, F>(
+    pass: &mut Pass<'_, W, F>,
     src: Register,
     asynchronous: bool,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     for index in (0..pass.depth()).rev() {
@@ -151,13 +154,13 @@ where
     Err(Fault::InvalidState)
 }
 
-pub fn resume<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn resume<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     step: Step,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     match step.0 {
@@ -169,7 +172,9 @@ where
             let first = pass.take(clause)?.first_child.ok_or(Fault::InvalidState)?;
             let binding = pass.node(first)?;
             if binding.kind == Kind::Block {
-                pass.load(dst, Constant::Undefined)?;
+                if !pass.in_function() {
+                    pass.load(dst, Constant::Undefined)?;
+                }
                 return pass.push(dst, Task::Node(first));
             }
             let body = binding.next.ok_or(Fault::InvalidState)?;
@@ -177,8 +182,10 @@ where
             jillclimb_lower_pattern::declare(pass, first, Declaration::Let)?;
             pass.push(dst, Task::Emit(Instruction::LeaveScope))?;
             pass.push(dst, Task::Node(body))?;
-            let constant = pass.constant(Constant::Undefined)?;
-            pass.push(dst, Task::Emit(Instruction::LoadConstant { dst, constant }))?;
+            if !pass.in_function() {
+                let constant = pass.constant(Constant::Undefined)?;
+                pass.push(dst, Task::Emit(Instruction::LoadConstant { dst, constant }))?;
+            }
             pass.push(dst, Task::Pattern(first, PatternMode::Initialize))
         }
         Stage::Finally {
@@ -232,13 +239,13 @@ where
 
 /// Compile a return, break or continue from the innermost statement out.
 /// Guest throws instead follow the enclosing regions at execution time.
-pub fn unwind<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn unwind<W, F>(
+    pass: &mut Pass<'_, W, F>,
     mut dst: Register,
     exit: Exit,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_pattern::Step>,
 {
     let start = match exit {
@@ -326,14 +333,14 @@ where
     Ok(())
 }
 
-fn route<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn route<W, F>(
+    pass: &mut Pass<'_, W, F>,
     tag: Register,
     entry: Option<Jump>,
     previous: Option<Target>,
 ) -> Result<Exits, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     // Each instruction ordinal is distinct and exactly representable.
@@ -354,14 +361,14 @@ where
     Ok(Exits { enter, dispatch })
 }
 
-fn jump_unless<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn jump_unless<W, F>(
+    pass: &mut Pass<'_, W, F>,
     tag: Register,
     path: Constant,
     target: Target,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     let test = pass.after(tag)?;

@@ -98,6 +98,54 @@ impl Reader for Stream {
     }
 }
 
+struct Wide(TestHost);
+
+impl Host for Wide {
+    type Error = Refusal;
+
+    fn cancelled(&self) -> bool {
+        self.0.cancelled()
+    }
+}
+
+impl BigIntHost for Wide {
+    type BigIntBuffer = Vec<u32>;
+
+    async fn bigint_buffer(&self, count: usize) -> Result<Vec<u32>, Refusal> {
+        self.0
+            .bigint_buffer(count)
+            .await
+            .map_err(|_| Refusal([count; 16]))
+    }
+}
+
+struct ReadLimit {
+    stream: Stream,
+    stop: usize,
+}
+
+impl Reader for ReadLimit {
+    type Error = Refusal;
+
+    fn read(&mut self) -> Result<Option<Atom>, Refusal> {
+        if self.stream.0.len() == self.stop {
+            return Err(Refusal([self.stop; 16]));
+        }
+        Ok(self.stream.0.pop_front())
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Refusal([usize; 16]);
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("request refused")
+    }
+}
+
+impl std::error::Error for Refusal {}
+
 fn finish<F>(future: F) -> F::Output
 where
     F: Future,
@@ -717,4 +765,63 @@ fn interrupted_commit() {
             retained(&table, &budget);
         }
     }
+}
+
+/// Wide codec and host errors retain their payload and release the temporary
+/// charge at every record boundary. A fresh restore can still grow the table.
+#[test]
+fn wide_failures_preserve_the_first_cause() {
+    std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(|| {
+            for policy in [Policy::default(), Policy::permissive()] {
+                let (source, mut spent, mut live) = populated(&policy);
+                let wide = BigInt::new(true, &[3, 2, 1]).unwrap();
+                let id = finish(live.intern(&source, &mut spent, wide)).unwrap();
+                let (mut stream, checkpoint) = save(&source, &spent, &live);
+                let host = Wide(TestHost::default());
+                // The decoder reads the version before the table.
+                for stop in 1..stream.0.len() {
+                    let mut reader = ReadLimit {
+                        stream: stream.clone(),
+                        stop,
+                    };
+                    let (mut input, mut budget) =
+                        Decoder::new(&host, &mut reader, &checkpoint, &policy, 1).unwrap();
+                    let result = finish(BigInts::read_snapshot(&host, &mut budget, &mut input));
+                    assert_eq!(
+                        result.err(),
+                        Some(SnapshotError::Codec(Refusal([stop; 16])))
+                    );
+                    assert_eq!(budget.used(Resource::MemoryBytes), 0);
+
+                    assert_eq!(budget.used(Resource::Fuel), spent.used(Resource::Fuel));
+                }
+                let (mut input, mut budget) =
+                    Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+                let mut table =
+                    finish(BigInts::read_snapshot(&host, &mut budget, &mut input)).unwrap();
+                input.finish().unwrap();
+                assert_eq!(finish(table.intern(&host, &mut budget, wide)).unwrap(), id);
+                *host.0.failure.lock().unwrap() =
+                    Some((host.0.calls.load(Relaxed), Failure::Refuse));
+                assert_eq!(
+                    finish(table.intern(&host, &mut budget, BigInt::NEG_ONE)),
+                    Err(Fault::Host(Refusal([8; 16])))
+                );
+                assert!(table.get(id).unwrap().negative());
+                assert_eq!(table.get(id).unwrap().limbs(), wide.limbs());
+                assert_eq!(budget.used(Resource::MemoryBytes), 24);
+
+                assert!(!table.contains(BigIntId::new(3)));
+                assert_eq!(
+                    finish(table.intern(&host, &mut budget, BigInt::NEG_ONE)).unwrap(),
+                    BigIntId::new(3)
+                );
+                assert_eq!(budget.used(Resource::MemoryBytes), 32);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

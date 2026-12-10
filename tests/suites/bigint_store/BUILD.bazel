@@ -25,3 +25,14 @@ host_test(
         "//jillclimb/runtime/value",
     ],
 )
+
+host_test(
+    name = "public_test",
+    size = "small",
+    src = "public_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

@@ -2,31 +2,26 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use std::convert::Infallible;
 use std::ops::Range;
 use std::sync::Barrier;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use std::thread;
 
-use jillclimb_interpreter::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Cancellation, Limit, Policy, Resource, Stop};
 use jillclimb_shared_lane::Lane;
 
-struct Stop(bool);
+struct Token(bool);
 
-impl Host for Stop {
-    type Error = Infallible;
-
-    fn cancelled(&self) -> bool {
+impl Cancellation for Token {
+    fn is_cancelled(&self) -> bool {
         self.0
     }
 }
 
 struct Competing<'a>(&'a AtomicU64);
 
-impl Host for Competing<'_> {
-    type Error = Infallible;
-
-    fn cancelled(&self) -> bool {
+impl Cancellation for Competing<'_> {
+    fn is_cancelled(&self) -> bool {
         // Change the other byte once, between sampling and publication.
         self.0.fetch_or(0x100, SeqCst);
         false
@@ -47,7 +42,7 @@ fn overlapping_ranges() {
             let bytes = [0x80, 1, 2, 3, 4, 5, 6, 0xf7];
             let mut expected = [255; 8];
             expected[start..end].copy_from_slice(&bytes[..end - start]);
-            lane.store(&Stop(false), &mut budget, u64::from_le_bytes(bytes))
+            lane.store(&Token(false), &mut budget, u64::from_le_bytes(bytes))
                 .unwrap();
             assert_eq!(whole.load().to_le_bytes(), expected);
             let before = lane.load();
@@ -83,7 +78,7 @@ fn retry_limits() {
             let byte = Lane::at(&words, 0..1).unwrap();
             let result = byte.store(&Competing(&words[0]), &mut budget, 4);
             if limit == 0 {
-                assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+                assert_eq!(result, Err(Stop::Exhausted(Resource::Fuel)));
                 assert_eq!(words[0].load(SeqCst), 0x100);
             } else {
                 assert_eq!(result, Ok(()));
@@ -96,8 +91,8 @@ fn retry_limits() {
             let lane = Lane::at(&words, 0..size).unwrap();
             let mut budget = Budget::new(&policy);
             assert_eq!(
-                lane.store(&Stop(true), &mut budget, 0),
-                Err(Fault::Cancelled)
+                lane.store(&Token(true), &mut budget, 0),
+                Err(Stop::Cancelled)
             );
             assert_eq!(words[0].load(SeqCst), 7);
         }

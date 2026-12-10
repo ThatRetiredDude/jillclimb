@@ -1,0 +1,22 @@
+load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/environment",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/realm_permission",
+        "//jillclimb/runtime/snapshot",
+    ],
+)
+
+host_test(
+    name = "permission_test",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/realm_permission",
+    ],
+)

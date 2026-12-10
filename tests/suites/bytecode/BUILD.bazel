@@ -9,3 +9,16 @@ host_test(
         "//jillclimb/runtime/policy",
     ],
 )
+
+host_test(
+    name = "verification_provider_test",
+    src = "verification_provider.rs",
+    deps = [
+        "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/bytecode/flow",
+        "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/bytecode/sections",
+        "//jillclimb/runtime/bytecode/validation",
+        "//jillclimb/runtime/policy",
+    ],
+)

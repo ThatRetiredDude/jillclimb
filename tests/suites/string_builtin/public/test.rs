@@ -37,6 +37,30 @@ fn text_across_realms() {
     }
 }
 
+/// Accumulating 48 newly generated, distinct chunks fits the default fuel
+/// limit and preserves each UTF-16 boundary and the saved intermediate value.
+#[test]
+fn accumulate_supplementary_chunks() {
+    check(
+        r"
+        let parts = 48, text = '', halfway, valid = false;
+        try {
+            for (let i = 0; i < parts; ++i) {
+                text += String.fromCodePoint(65536 + i).repeat(1024);
+                if (i + 1 === parts / 2) halfway = text;
+            }
+            valid = text.length === parts * 2048 && halfway.length === parts * 1024
+                && halfway.codePointAt(halfway.length - 2) === 65535 + parts / 2;
+            for (let i = 0; i < parts && valid; ++i) {
+                valid = text.codePointAt(i * 2048) === 65536 + i
+                    && text.codePointAt((i + 1) * 2048 - 2) === 65536 + i;
+            }
+        } catch { valid = false; }
+        valid
+    ",
+    );
+}
+
 /// Indexed strings expose code units, while their iterators return each
 /// encoded code point and remain exhausted on subsequent calls.
 #[test]
@@ -53,6 +77,40 @@ fn iteration_and_indexing() {
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     let realm = Realm::new(&Local, &policy);
     assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Reject nullish receivers before observing any argument. Replacing
+/// the error constructor or poisoning its prototype must have no effect.
+#[test]
+fn receiver_errors_precede_argument_effects() {
+    check(
+        r#"
+        const proto = TypeError.prototype;
+        const p = String.prototype;
+        const errors = new Set();
+        let effects = 0;
+        Object.defineProperty(proto, "message", {
+            get() { ++effects; throw 1; },
+            set(value) { ++effects; throw value; }
+        });
+        TypeError = function() { ++effects; };
+        const arg = new Proxy({}, {get() { ++effects; throw 17; }});
+        for (const method of [p[Symbol.iterator], p.at, p.split, p.replaceAll]) {
+            for (const receiver of [null, undefined]) {
+                try { method.call(receiver, arg, arg); }
+                catch (e) {
+                    const d = Object.getOwnPropertyDescriptor(e, "message");
+                    if (Object.getPrototypeOf(e) === proto &&
+                        d && d.writable && d.configurable && !d.enumerable &&
+                        d.value === String(receiver) + " cannot be converted to an object")
+                        errors.add(e);
+                }
+            }
+        }
+        effects === 0 && errors.size === 8 && String.call(null, undefined) === "undefined" &&
+            p.trim.call({toString() { return null; }}) === "null"
+    "#,
+    );
 }
 
 /// Relative indices count code units after one numeric conversion per operand.
@@ -648,6 +706,29 @@ fn locale_case_uses_initialized_locale() {
         rejected && first.language === "az" &&
             "i".toLocaleUpperCase([first]) === "\u0130" &&
             "I\u0323\u0307".toLocaleLowerCase(first) === "i\u0323"
+    "#,
+    );
+}
+
+/// Unchanged text still observes every locale effect. Expansions and
+/// deletions can cancel in length without preserving the original string.
+#[test]
+fn unchanged_case_mapping() {
+    check(
+        r#"
+        const text = "\uD800\u{1f331}ABC%2F";
+        let log = "";
+        const receiver = {toString() { log += "s"; return text; }};
+        const second = {toString() { log += "l"; return "en"; }};
+        const upper = String.prototype.toLocaleUpperCase.call(receiver, ["lt", second]);
+        let caught = false;
+        try { text.toLocaleUpperCase(["lt", "en--US"]); }
+        catch (e) { caught = e instanceof RangeError; }
+        upper === text && log === "sl" && caught &&
+            "".toLowerCase() === "" &&
+            "ßi\u0307".toLocaleUpperCase("lt") === "SSI" &&
+            "ß".toUpperCase() === "SS" &&
+            String.prototype.toLowerCase.call(42) === "42"
     "#,
     );
 }

@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, IteratorField, IteratorMethod};
-use jillclimb_iterator_record::{Progress, Record, Strings};
+use jillclimb_iterator_record::{Checked, Progress, Record, Strings};
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
@@ -33,7 +33,7 @@ impl Resume {
         };
         match self.0 {
             Next::Acquire(next) => {
-                let item = next.resume(host, budget, heap, Ok(value))?;
+                let item = next.check(host, budget, heap, Ok(value))?;
                 pin!(acquire(host, budget, heap, item)).await
             }
             Next::Instance(record, next) => {
@@ -115,7 +115,7 @@ where
     H: HeapHost,
 {
     if method == IteratorMethod::From {
-        let item = pin!(Record::flattenable(
+        let item = pin!(Record::input(
             host,
             budget,
             heap,
@@ -164,12 +164,12 @@ async fn acquire<H>(
     host: &H,
     budget: &mut Budget,
     heap: &mut Heap<H>,
-    progress: Progress,
+    progress: Checked,
 ) -> Result<Step, Fault<H::Error>>
 where
     H: HeapHost,
 {
-    let record = match progress {
+    let record = match pin!(progress.report(host, budget, heap)).await? {
         Progress::Opened(record) => record,
         Progress::Step(step) => return Ok(step.map_resume(|r| Resume(Next::Acquire(r)))),
         Progress::Done | Progress::Value(_) => return Err(Fault::InvalidState),

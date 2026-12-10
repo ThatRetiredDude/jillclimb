@@ -24,7 +24,7 @@ use jillclimb_promise_elements::{Element, Group, Kind, Link};
 use jillclimb_snapshot::{
     Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
 };
-use jillclimb_value::{ObjectId, RealmId, Value};
+use jillclimb_value::{ObjectId, RealmId, StringId, Value};
 
 const A: ObjectId = ObjectId::new(0);
 const B: ObjectId = ObjectId::new(1);
@@ -32,6 +32,11 @@ const RESOLVE: ObjectId = ObjectId::new(2);
 const REJECT: ObjectId = ObjectId::new(3);
 const THENABLE: ObjectId = ObjectId::new(4);
 const CTOR: ObjectId = ObjectId::new(5);
+const LOAD: Import = Import {
+    promise: A,
+    referrer: 0,
+    specifier: StringId::new(0),
+};
 
 #[derive(Default)]
 struct Store {
@@ -91,6 +96,7 @@ enum Mode {
     Pending,
     ShortRead,
     LongWrite,
+    ReplaySlot,
     CancelOnDrop,
     Cancelled,
 }
@@ -116,6 +122,10 @@ impl AsMut<[JobSlot]> for Buffer {
         let mut len = self.slots.len() - 1;
         if self.checked && matches!(*self.mode.lock().unwrap(), Mode::LongWrite) {
             len += 1;
+        }
+        if matches!(*self.mode.lock().unwrap(), Mode::ReplaySlot) {
+            // Keep the admitted length but present an occupied slot as the free tail.
+            self.slots.copy_within(0..1, 1);
         }
         self.checked = true;
         &mut self.slots[..len]
@@ -442,6 +452,7 @@ fn malformed_snapshots() {
             (29, Atom::U32(A.index())),
             (30, Atom::U32(THENABLE.index())),
             (31, Atom::U32(0)),
+            (32, Atom::U8(255)),
         ] {
             let mut broken = tape.clone();
             assert_ne!(broken.0[slot], replacement);
@@ -658,6 +669,10 @@ fn cleanup_captures() {
             Err(SnapshotError::Record(SnapshotRecordError::Reference))
         ));
         if matches!(function, Function::Finally { .. }) {
+            // A callable resolve/reject function still cannot serve as the constructor.
+            let mut bad = tape.clone();
+            bad.0[12] = Atom::U32(REJECT.index());
+            assert_invalid(Instance::restore(&host, bad, &checkpoint, &policy), false);
             for n in [12, 13] {
                 let mut bad = tape.clone();
                 bad.0[n] = Atom::U32(THENABLE.index());
@@ -716,29 +731,27 @@ fn check_elements(
 /// kind. In both presets missing, repeated and forged pairs are invalid.
 #[test]
 fn ordered_result_links() {
-    let group = Group {
-        kind: Kind::AllSettled,
-        callback: A,
-        last: REJECT,
-        closed: true,
+    let head = |id, kind, callback, last| {
+        Function::Element(Element::new(
+            id,
+            Link::Head(Group {
+                kind,
+                callback,
+                last,
+                closed: true,
+            }),
+        ))
     };
-    let head = Element {
-        id: B,
-        link: Link::Head(group),
-        result: None,
+    let tail = |first, previous, result| {
+        let mut item = Element::new(REJECT, Link::Following { first, previous });
+        item.capture(result);
+        Function::Element(item)
     };
-    let tail = Element {
-        id: REJECT,
-        link: Link::Following {
-            first: B,
-            previous: B,
-        },
-        result: Some(Err(Value::Object(CTOR))),
-    };
+    let reason = Err(Value::Object(CTOR));
     let pair = [
-        Function::Element(head),
+        head(B, Kind::AllSettled, A, REJECT),
         Function::RejectElement(B),
-        Function::Element(tail),
+        tail(B, B, reason),
         Function::RejectElement(REJECT),
     ];
     let other = Function::Thunk(Settlement::Fulfilled(Value::Undefined));
@@ -746,96 +759,29 @@ fn ordered_result_links() {
         check_elements(&policy, pair).unwrap();
         for (index, item) in [
             (1, other),
+            (1, pair[2]),
             (1, Function::RejectElement(REJECT)),
             (3, Function::RejectElement(B)),
             (3, Function::RejectElement(RESOLVE)),
-            (0, Function::Element(Element { id: A, ..head })),
-            (
-                0,
-                Function::Element(Element {
-                    link: Link::Head(Group { last: B, ..group }),
-                    ..head
-                }),
-            ),
-            (
-                0,
-                Function::Element(Element {
-                    link: Link::Head(Group {
-                        last: THENABLE,
-                        ..group
-                    }),
-                    ..head
-                }),
-            ),
-            (
-                0,
-                Function::Element(Element {
-                    link: Link::Head(Group {
-                        callback: CTOR,
-                        ..group
-                    }),
-                    ..head
-                }),
-            ),
-            (
-                2,
-                Function::Element(Element {
-                    result: Some(Ok(Value::Object(ObjectId::new(u32::MAX)))),
-                    ..tail
-                }),
-            ),
-            (
-                2,
-                Function::Element(Element {
-                    link: Link::Following {
-                        first: B,
-                        previous: REJECT,
-                    },
-                    ..tail
-                }),
-            ),
-            (
-                2,
-                Function::Element(Element {
-                    link: Link::Following {
-                        first: A,
-                        previous: B,
-                    },
-                    ..tail
-                }),
-            ),
-            (
-                2,
-                Function::Element(Element {
-                    link: Link::Following {
-                        first: B,
-                        previous: A,
-                    },
-                    ..tail
-                }),
-            ),
+            (0, head(A, Kind::AllSettled, A, REJECT)),
+            (0, head(B, Kind::AllSettled, A, B)),
+            (0, head(B, Kind::AllSettled, A, THENABLE)),
+            (0, head(B, Kind::AllSettled, CTOR, REJECT)),
+            (2, tail(B, B, Ok(Value::Object(ObjectId::new(u32::MAX))))),
+            (2, tail(B, REJECT, reason)),
+            (2, tail(A, B, reason)),
+            (2, tail(B, A, reason)),
         ] {
             let mut bad = pair;
             bad[index] = item;
-            let bad_value = matches!(
-                item,
-                Function::Element(Element {
-                    result: Some(Ok(Value::Object(_))),
-                    ..
-                })
-            );
+            let bad_value = matches!(item, Function::Element(e)
+                if matches!(e.result(), Some(Ok(Value::Object(_)))));
             assert_invalid(check_elements(&policy, bad), bad_value);
         }
         for kind in [Kind::All, Kind::Any] {
-            let first = Function::Element(Element {
-                link: Link::Head(Group { kind, ..group }),
-                ..head
-            });
+            let first = head(B, kind, A, REJECT);
             for result in [Ok(Value::Null), Err(Value::Null)] {
-                let last = Function::Element(Element {
-                    result: Some(result),
-                    ..tail
-                });
+                let last = tail(B, B, result);
                 let restored = check_elements(&policy, [first, other, last, other]);
                 if result.is_ok() == (kind == Kind::All) {
                     restored.unwrap();
@@ -967,6 +913,8 @@ fn captured_reaction_realm() {
             (4, Atom::U32(local.index())),
             (4, Atom::U32(u32::MAX)),
             (5, Atom::U8(255)),
+            // An import reaction cannot capture a secondary realm.
+            (5, Atom::U8(4)),
             (10, Atom::U32(local.index())),
         ] {
             let mut broken = tape.clone();
@@ -1016,6 +964,10 @@ fn request_reservations_and_fifo() {
         let mut out = Encoder::new(&host, &mut tape, &live, 1).unwrap();
         out.size(jobs.capacity()).unwrap();
         out.u32(jobs.ready()).unwrap();
+        assert!(matches!(
+            Requests::EMPTY.write_snapshot(&mut out, &jobs, A),
+            Err(SnapshotError::Invalid)
+        ));
         queue.write_snapshot(&mut out, &jobs, A).unwrap();
         let checkpoint = out.finish().unwrap();
         let restore = |mut tape: Tape, policy: &Policy| {
@@ -1090,6 +1042,32 @@ fn request_reservations_and_fifo() {
     }
 }
 
+/// Unknown element tags fail before consuming the next field.
+#[test]
+fn unknown_element_tag() {
+    use jillclimb_snapshot::SNAPSHOT_VERSION;
+
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let budget = Budget::new(&policy);
+        let checkpoint = Checkpoint::from_trusted_parts(&host, &budget, 10).unwrap();
+        for tag in 4..=u8::MAX {
+            let mut tape = Tape(VecDeque::from([
+                Atom::U32(SNAPSHOT_VERSION),
+                Atom::U32(RESOLVE.index()),
+                Atom::U8(tag),
+                Atom::U8(255),
+            ]));
+            let (mut input, _) = Decoder::realm(&host, &mut tape, &checkpoint, &policy).unwrap();
+            assert!(matches!(
+                Element::read_snapshot(&mut input),
+                Err(SnapshotError::Record(SnapshotRecordError::ValueTag))
+            ));
+            assert_eq!(tape.0, [Atom::U8(255)]);
+        }
+    }
+}
+
 fn pending_imports(host: &Store, policy: &Policy) -> Instance {
     let mut instance = Instance::empty(host, policy);
     for id in [RESOLVE, REJECT] {
@@ -1118,6 +1096,91 @@ fn pending_imports(host: &Store, policy: &Policy) -> Instance {
         instance.heap.set_kind(id, ObjectKind::Promise(p)).unwrap();
     }
     instance
+}
+
+/// Every queue field can refuse a save. The codec's first error survives
+/// simultaneous cancellation, and retry writes the original sequence.
+#[test]
+fn queue_export_stops_at_the_first_codec_error() {
+    struct Prefix<'a> {
+        host: &'a Store,
+        expected: &'a VecDeque<Atom>,
+        next: usize,
+        stop: usize,
+    }
+
+    impl Writer for Prefix<'_> {
+        type Error = io::Error;
+
+        fn write(&mut self, atom: Atom) -> io::Result<()> {
+            assert!(!self.host.cancelled());
+            assert_eq!(atom, self.expected[self.next]);
+            if self.next == self.stop {
+                self.host.cancel.store(true, Relaxed);
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            self.next += 1;
+            Ok(())
+        }
+    }
+
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut imports = pending_imports(&host, &policy);
+        let Some(Job::Import(load)) = imports.jobs.pop(&host, &mut imports.budget).unwrap() else {
+            panic!("missing module load");
+        };
+        let ObjectKind::Promise(mut promise) = imports.heap.kind(load.promise).unwrap() else {
+            panic!("missing module promise");
+        };
+        imports
+            .jobs
+            .imported(
+                &host,
+                &mut imports.budget,
+                &mut promise,
+                Err(Value::Number(-0.0)),
+            )
+            .unwrap();
+        imports
+            .heap
+            .set_kind(load.promise, ObjectKind::Promise(promise))
+            .unwrap();
+
+        for source in [Instance::example(&host, &policy), imports] {
+            let mut tape = Tape::default();
+            let mut out = Encoder::new(&host, &mut tape, &source.budget, 1).unwrap();
+            write_snapshot(&mut out, &source.heap, &source.jobs).unwrap();
+            let saved = out.finish().unwrap();
+            let count = tape.0.len();
+            for stop in 0..=count {
+                let mut writer = Prefix {
+                    host: &host,
+                    expected: &tape.0,
+                    next: 0,
+                    stop,
+                };
+                let result = (|| {
+                    let mut out = Encoder::new(&host, &mut writer, &source.budget, 1)?;
+                    write_snapshot(&mut out, &source.heap, &source.jobs)?;
+                    out.finish()
+                })();
+                assert_eq!(writer.next, stop);
+                if stop < count {
+                    assert!(
+                        matches!(result, Err(SnapshotError::Codec(e)) if e.kind()==io::ErrorKind::WriteZero)
+                    );
+                    assert!(host.cancel.swap(false, Relaxed));
+                } else {
+                    let retry = result.unwrap();
+                    assert_eq!(retry.bytes(), saved.bytes());
+                    for &resource in Resource::ALL {
+                        assert_eq!(retry.budget().used(resource), saved.budget().used(resource));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Every pending import must link to exactly one job of the same phase.
@@ -1225,5 +1288,275 @@ fn imported_rejections_round_trip() {
                 ));
             }
         }
+    }
+}
+
+/// A claimed pair is busy and a reserved result cannot be serialized.
+/// Self-rejection is legal, but the same object cannot fulfill itself.
+#[test]
+fn snapshots_preserve_resolver_state() {
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let budget = Budget::new(&policy);
+        let encode = |promise: Promise| -> Result<_, SnapshotError<_, _>> {
+            let mut tape = Tape::default();
+            let mut out = Encoder::new(&host, &mut tape, &budget, 1)?;
+            promise.write_snapshot(&mut out)?;
+            Ok((out.finish()?, tape))
+        };
+        let (mut pending, pair) = Promise::new(A);
+        let mut claimed = pending;
+        assert!(claimed.claim(pair));
+        assert!(matches!(encode(claimed), Err(SnapshotError::Busy)));
+        assert!(pending.reserve_result(pair));
+        assert!(matches!(encode(pending), Err(SnapshotError::Invalid)));
+
+        let rejected = Promise::completed(A, Err(Value::Object(A)));
+        let (checkpoint, tape) = encode(rejected).unwrap();
+        let decode = |mut tape: Tape| -> Result<_, SnapshotError<_, _>> {
+            let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, 1)?;
+            let promise = Promise::read_snapshot(&mut input)?;
+            input.finish()?;
+            Ok(promise)
+        };
+        let mut changed = tape.clone();
+        assert_eq!(changed.0[4], Atom::U8(3));
+        changed.0[4] = Atom::U8(2);
+        assert_invalid(decode(changed), false);
+        assert_eq!(decode(tape).unwrap(), rejected);
+    }
+}
+
+/// An import owner may precede the evaluation that links it. Restore
+/// must still reject the owner if the last promise supplies no reaction.
+#[test]
+fn an_import_needs_an_evaluation_reaction() {
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut source = pending_imports(&host, &policy);
+        let Some(Job::Import(request)) = source.jobs.pop(&host, &mut source.budget).unwrap() else {
+            panic!("missing import")
+        };
+        assert_eq!(request.promise, A);
+        source
+            .heap
+            .set_kind(A, ObjectKind::Promise(Promise::new(A).0))
+            .unwrap();
+        let (checkpoint, tape) = source.write(&host);
+        let mut changed = tape.clone();
+        assert_eq!(changed.0[4], Atom::U8(0));
+        changed.0[4] = Atom::U8(8);
+        assert_invalid(
+            Instance::restore(&host, changed, &checkpoint, &policy),
+            false,
+        );
+        let restored = Instance::restore(&host, tape.clone(), &checkpoint, &policy).unwrap();
+        assert_eq!(restored.write(&host).1, tape);
+    }
+}
+
+/// A dormant pointer from another arena cannot serialize an import job
+/// or attach either kind of reaction to the wrong promise.
+#[test]
+fn export_checks_dormant_owners() {
+    let host = Store::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut source = Instance::empty(&host, &policy);
+        let (mut a, _) = Promise::new(A);
+        ready(source.jobs.reserve(&host, &mut source.budget)).unwrap();
+        source
+            .jobs
+            .then(
+                &host,
+                &mut source.budget,
+                &mut a,
+                Reactions::default(),
+                RealmId::PRIMARY,
+            )
+            .unwrap();
+        source.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
+
+        let capture = |heap: &Heap<Store>, jobs: &Jobs<Store>| -> Result<_, SnapshotError<_, _>> {
+            let mut tape = Tape::default();
+            let mut out = Encoder::new(&host, &mut tape, &source.budget, 1)?;
+            write_snapshot(&mut out, heap, jobs)?;
+            out.finish()?;
+            Ok(tape)
+        };
+        let expected = capture(&source.heap, &source.jobs).unwrap();
+        let mut other = Jobs::<Store>::default();
+        let mut budget = Budget::new(&policy);
+        let (mut owner, _) = Promise::new(A);
+        ready(other.reserve(&host, &mut budget)).unwrap();
+        other.import(&host, &mut budget, &mut owner, LOAD).unwrap();
+        assert_invalid(capture(&source.heap, &other), false);
+        assert_eq!(
+            other.pop(&host, &mut budget).unwrap(),
+            Some(Job::Import(LOAD))
+        );
+        let (mut b, _) = Promise::new(B);
+        other
+            .await_import(&host, &mut budget, &mut owner, &mut b, THENABLE)
+            .unwrap();
+        assert_invalid(capture(&source.heap, &other), false);
+
+        let mut queue = Jobs::<Store>::default();
+        let mut budget = Budget::new(&policy);
+        ready(queue.reserve(&host, &mut budget)).unwrap();
+        let (mut b, _) = Promise::new(B);
+        queue
+            .then(
+                &host,
+                &mut budget,
+                &mut b,
+                Reactions::default(),
+                RealmId::PRIMARY,
+            )
+            .unwrap();
+        assert_invalid(capture(&source.heap, &queue), false);
+        source.heap.set_kind(A, ObjectKind::Promise(b)).unwrap();
+        assert_invalid(capture(&source.heap, &queue), false);
+        source.heap.set_kind(A, ObjectKind::Promise(a)).unwrap();
+        assert_eq!(capture(&source.heap, &source.jobs).unwrap(), expected);
+    }
+}
+
+/// A dormant import and a generator request share storage but only
+/// the request spends a job. A failed link must release both reservations.
+#[test]
+fn partial_job_restore_releases_the_arena() {
+    #[derive(Clone, Copy)]
+    enum Link {
+        Valid,
+        ReadyTooSoon,
+        ExtraReaction,
+        BeforeImport(Mode),
+        BeforeRequest(Mode),
+    }
+
+    let request = Request {
+        completion: Resumption::Throw(Value::Object(A)),
+        callbacks: Callbacks {
+            resolve: RESOLVE,
+            reject: REJECT,
+        },
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Store::default();
+        let mut live = Budget::new(&policy);
+        let mut jobs = Jobs::<Store>::default();
+        let (mut owner, resolver) = Promise::new(A);
+        let (mut evaluation, producer) = Promise::new(B);
+        ready(jobs.reserve(&host, &mut live)).unwrap();
+        jobs.import(&host, &mut live, &mut owner, LOAD).unwrap();
+        assert_eq!(jobs.pop(&host, &mut live).unwrap(), Some(Job::Import(LOAD)));
+        jobs.await_import(&host, &mut live, &mut owner, &mut evaluation, THENABLE)
+            .unwrap();
+        let mut requests = Requests::EMPTY;
+        ready(jobs.reserve(&host, &mut live)).unwrap();
+        jobs.push_request(&host, &mut live, CTOR, &mut requests, request)
+            .unwrap();
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &live, 1).unwrap();
+        owner.write_snapshot(&mut out).unwrap();
+        evaluation.write_snapshot(&mut out).unwrap();
+        out.size(jobs.capacity()).unwrap();
+        out.u32(jobs.ready()).unwrap();
+        requests.write_snapshot(&mut out, &jobs, CTOR).unwrap();
+        let checkpoint = out.finish().unwrap();
+        drop(jobs);
+
+        let restore = |cut| {
+            let mut copy = tape.clone();
+            let (mut input, mut budget) = Decoder::new(&host, &mut copy, &checkpoint, &policy, 1)?;
+            let mut a = Promise::read_snapshot(&mut input)?;
+            let mut b = Promise::read_snapshot(&mut input)?;
+            let mut requests = Requests::EMPTY;
+            let result = ready(Jobs::<Store>::read_snapshot(
+                &host,
+                &mut budget,
+                &mut input,
+                0,
+                |input, count, staged| {
+                    assert_eq!(count, 0);
+                    if let Link::BeforeImport(mode) = cut {
+                        *host.mode.lock().unwrap() = mode;
+                    }
+                    staged.import_reaction(
+                        &mut a,
+                        &mut b,
+                        THENABLE,
+                        matches!(cut, Link::ReadyTooSoon),
+                    )?;
+                    if matches!(cut, Link::ExtraReaction) {
+                        staged.reaction(&mut b, Reactions::default(), None)?;
+                    }
+                    requests = staged.read_requests(input, CTOR, |value, callbacks| {
+                        assert_eq!(value, Value::Object(A));
+                        assert_eq!(callbacks, request.callbacks);
+                        if let Link::BeforeRequest(mode) = cut {
+                            *host.mode.lock().unwrap() = mode;
+                        }
+                        Ok(())
+                    })?;
+                    Ok(())
+                },
+            ));
+            *host.mode.lock().unwrap() = Mode::Exact;
+
+            if result.is_err() {
+                assert_eq!(budget.used(Resource::Jobs), 0);
+                assert_eq!(budget.used(Resource::MemoryBytes), 0);
+                assert_eq!(Arc::strong_count(&host.mode), 1);
+                assert_eq!(requests, Requests::EMPTY);
+            }
+            let mut jobs = result?;
+            input.finish()?;
+            assert_eq!(budget.used(Resource::Jobs), 1);
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                live.used(Resource::MemoryBytes)
+            );
+            assert_eq!(
+                jobs.pop_request(&host, &mut budget, CTOR, &mut requests)
+                    .unwrap(),
+                request
+            );
+            assert_eq!(requests, Requests::EMPTY);
+            assert!(!a.claim(resolver));
+            assert!(b.claim(producer));
+            let result = Settlement::Fulfilled(Value::Undefined);
+            let b = jobs
+                .prepare_settlement(b, producer, result, |_| Ok(RealmId::PRIMARY))?
+                .commit(&host, &mut budget)?;
+            let Some(Job::ImportReaction(reaction)) = jobs.pop(&host, &mut budget)? else {
+                panic!("missing dormant import")
+            };
+            assert_eq!(reaction.start(&mut a, &b), Some((resolver, Ok(THENABLE))));
+            assert_eq!(reaction.start(&mut a, &b), None);
+            assert_eq!(budget.used(Resource::Jobs), 0);
+            Ok(())
+        };
+        for cut in [Link::ReadyTooSoon, Link::ExtraReaction] {
+            assert_invalid(restore(cut), false);
+        }
+        for cut in [
+            Link::BeforeImport(Mode::LongWrite),
+            Link::BeforeRequest(Mode::LongWrite),
+        ] {
+            assert!(matches!(
+                restore(cut),
+                Err(SnapshotError::Fault(Fault::Capacity))
+            ));
+        }
+        assert!(matches!(
+            restore(Link::BeforeRequest(Mode::ReplaySlot)),
+            Err(SnapshotError::Fault(Fault::InvalidState))
+        ));
+        assert!(matches!(
+            restore(Link::BeforeRequest(Mode::Cancelled)),
+            Err(SnapshotError::Fault(Fault::Cancelled))
+        ));
+        restore(Link::Valid).unwrap();
     }
 }

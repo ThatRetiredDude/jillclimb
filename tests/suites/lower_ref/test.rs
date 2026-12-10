@@ -3,6 +3,7 @@
 #![cfg(test)]
 
 use jillclimb_host::{Local, run};
+use jillclimb_interpreter::bytecode::{Instruction, Target, UnaryOp};
 use jillclimb_interpreter::{CompileError, CompileOptions, Goal, Policy, Realm, Value, compile};
 
 fn check(source: &str, expected: f64) {
@@ -231,4 +232,75 @@ fn forbidden_call_targets() {
             Err(CompileError::Syntax { .. })
         ));
     }
+}
+
+/// Discarding an update still reads, coerces and writes exactly once. The
+/// postfix result in an initializer must retain the old, numeric value.
+#[test]
+fn used_and_discarded_updates() {
+    let source = r#"function exercise() {
+        let log = "", value = 5n;
+        let obj = {
+            get n() { log += "g"; return {valueOf(){log += "v"; return value}} },
+            set n(next) { log += "s"; value = next }
+        };
+        for (let i = 0; i < 1; (obj.n++)) i = 1;
+        ((obj.n--));
+        let old = obj.n++;
+        if (log !== "gvsgvsgvs" || old !== 5n || value !== 6n) throw log;
+        return Number(--obj.n);
+    }
+    exercise()"#;
+    let policy = Policy::default();
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let mut old_value = 0;
+    for pc in 0..program.layout().instructions {
+        if let Instruction::Unary {
+            op: UnaryOp::ToNumeric,
+            ..
+        } = program.instruction(Target(pc)).unwrap()
+        {
+            old_value += 1;
+        }
+    }
+    assert_eq!(old_value, 1);
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(5.0));
+}
+
+/// Script and eval completions, concise returns and thrown values remain
+/// observable even when a function discards statement completions.
+#[test]
+fn required_completion_values() {
+    check("let obj = { n: 4 }; for (let i=0;i<2;i++) (obj.n++);", 5.0);
+    check(
+        "function f(){let x={ n: 4 }; return eval('(x.n = 7)') + eval('x.n++') } f()",
+        14.0,
+    );
+    check(
+        "function f(){let x={ n: 4 }; return eval('17; if (false) x.n++') === undefined ? 1 : 0} f()",
+        1.0,
+    );
+    check(
+        "let x = { n: 8 }; let f=() => x.n++; let v=f(); function g(){throw x.n++} try{g()}catch(e){v+=e} v",
+        17.0,
+    );
+}
+
+/// A failed conversion skips the setter. A setter's abrupt completion
+/// escapes a discarded loop update and still runs the surrounding finalizer.
+#[test]
+fn discarded_update_can_throw() {
+    check(
+        r#"function f() {
+        let log = 0;
+        let a = {get x(){return Symbol()}, set x(v){log += 100}};
+        try { a.x++ } catch(e) { if (e instanceof TypeError) log += 1 }
+        let b = {get x(){return "6"}, set x(v){throw v}};
+        try { for (let i=0;i<1;b.x++) i = 1; }
+        catch(e) { log += e; } finally { log += 10 }
+        return log;
+    } f()"#,
+        18.0,
+    );
 }

@@ -5,13 +5,14 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_clock::ClockHost;
 use jillclimb_date::Time;
 use jillclimb_date_call::{Input, Setter};
 use jillclimb_date_locale::Mode;
 use jillclimb_date_string::{Format, FormatError, MAX_UNITS};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::DateMethod;
-use jillclimb_policy::{Budget, Capability, Fault, Host};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::Value;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -51,7 +52,7 @@ pub async fn call<H>(
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + ClockHost<<H as Host>::Error>,
 {
     match pin!(begin(host, budget, heap, method, call)).await? {
         CallStep::Complete(value) => Ok(value),
@@ -68,7 +69,7 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + ClockHost<<H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() && method != DateMethod::Constructor {
@@ -77,7 +78,7 @@ where
     let mut action = select(heap, method, call)?;
     budget.check(host)?;
     if matches!(action, Action::Clock) {
-        let time = pin!(now(host, budget)).await?;
+        let time = pin!(jillclimb_clock::now(host, budget)).await?;
         action = if method == DateMethod::Now {
             Action::Done(BuiltinStep::Return(Value::Number(time.number())))
         } else if call.new_target.is_some() {
@@ -253,17 +254,6 @@ where
     }
 }
 
-/// Read the original clock service, including for Intl date formatting.
-pub async fn now<H>(host: &H, budget: &mut Budget) -> Result<Time, Fault<H::Error>>
-where
-    H: Host,
-{
-    let value = pin!(budget.host_call(host, || host.utc_millis()))
-        .await?
-        .ok_or(Fault::MissingCapability(Capability::Clock))?;
-    Time::from_millis(value).ok_or(Fault::InvalidState)
-}
-
 async fn render<H>(
     host: &H,
     budget: &mut Budget,
@@ -280,7 +270,7 @@ where
         Err(FormatError::InvalidTime) => return Ok(BuiltinStep::Error(ErrorKind::Range)),
         Err(FormatError::InvalidRepresentation) => return Err(Fault::InvalidState),
     };
-    heap.reserve(host, budget, 1, text.len()).await?;
+    pin!(heap.reserve(host, budget, 1, text.len())).await?;
     Ok(BuiltinStep::Return(Value::String(
         heap.intern(host, budget, text)?,
     )))

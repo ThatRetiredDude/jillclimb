@@ -3,6 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "builtin",
     src = "lib.rs",
+    uses_services = [
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/entropy",
+    ],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/builtin:__pkg__",
@@ -29,6 +33,8 @@ interpreter_library(
         "//jillclimb/runtime/builtins/symbol_builtin",
         "//jillclimb/runtime/builtins/uri_builtin",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/entropy",
         "//jillclimb/runtime/forward",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/instanceof",

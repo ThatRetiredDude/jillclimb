@@ -12,6 +12,7 @@ host_test(
         "//jillclimb/runtime/lexical",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/property",
+        "//jillclimb/runtime/realm_permission",
         "//jillclimb/runtime/value",
     ],
 )

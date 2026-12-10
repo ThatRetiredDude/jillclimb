@@ -2,10 +2,12 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_parse_core::{
     Action, Context, Error, Form, FunctionKind, Mark, ParseError, Reader, Rule, span,
 };
-use jillclimb_policy::{Budget, Host, Resource};
+use jillclimb_policy::{Budget, Cancellation, Resource};
 use jillclimb_syntax::{Id, Kind, Node, Span};
 
 #[derive(Clone, Copy, Debug)]
@@ -208,12 +210,12 @@ pub fn check<H>(
     budget: &mut Budget,
     source: &str,
     nodes: &[Node],
-) -> Result<(), ParseError<H::Error>>
+) -> Result<(), ParseError<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
     for parameters in nodes {
-        budget.charge(host, Resource::ParseWork, 1)?;
+        budget.spend(host, Resource::ParseWork, 1)?;
         if parameters.kind != Kind::Parameters || parameters.first_child.is_none() {
             continue;
         }
@@ -225,7 +227,7 @@ where
         // a bare string literal. Its exact source spelling matters.
         let mut next = body.first_child;
         while let Some(id) = next {
-            budget.charge(host, Resource::ParseWork, 1)?;
+            budget.spend(host, Resource::ParseWork, 1)?;
             let statement = node(nodes, id)?;
             if statement.kind != Kind::ExpressionStatement {
                 break;
@@ -240,7 +242,7 @@ where
             ) {
                 let mut parameter = parameters.first_child;
                 while let Some(id) = parameter {
-                    budget.charge(host, Resource::ParseWork, 1)?;
+                    budget.spend(host, Resource::ParseWork, 1)?;
                     let binding = node(nodes, id)?;
                     if binding.kind != Kind::BindingIdentifier {
                         let offset =

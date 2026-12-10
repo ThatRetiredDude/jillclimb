@@ -3,6 +3,7 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "intl_dispatch",
     src = "lib.rs",
+    uses_services = ["//jillclimb/runtime/clock"],
     visibility = ["//jillclimb/runtime/builtin:__pkg__"],
     deps = [
         "//jillclimb/runtime/builtins/collator_builtin",
@@ -12,6 +13,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/locale_builtin",
         "//jillclimb/runtime/builtins/relative_call",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/clock",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

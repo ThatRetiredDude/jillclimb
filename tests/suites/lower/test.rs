@@ -7,7 +7,7 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_bytecode::{CodeHost, CompileOptions, Constant, ConstantId};
+use jillclimb_bytecode::{CompileOptions, Constant, ConstantId, ImageHost, VerificationHost};
 use jillclimb_lower::{LowerFrame, LowerHost, lower};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_syntax::{Id, Kind, Node, Span};
@@ -28,6 +28,7 @@ impl Host for Storage {
 }
 
 impl jillclimb_bytecode::PatternHost for Storage {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Vec<jillclimb_bytecode::PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -38,20 +39,9 @@ impl jillclimb_bytecode::PatternHost for Storage {
     }
 }
 
-impl CodeHost for Storage {
+impl ImageHost for Storage {
+    type Error = <Self as Host>::Error;
     type BytecodeBuffer = Vec<u8>;
-    type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
-
-    async fn verification_slots(
-        &self,
-        count: usize,
-    ) -> Result<Self::VerificationSlots, Self::Error> {
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(count)?;
-        rows.resize_with(count, jillclimb_bytecode::VerificationSlot::default);
-        Ok(rows)
-    }
-
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
         if self.pause == Some(Request::Code) {
             pending::<()>().await;
@@ -63,7 +53,23 @@ impl CodeHost for Storage {
     }
 }
 
+impl VerificationHost for Storage {
+    type Error = <Self as Host>::Error;
+    type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count)?;
+        rows.resize_with(count, jillclimb_bytecode::VerificationSlot::default);
+        Ok(rows)
+    }
+}
+
 impl LowerHost for Storage {
+    type Error = <Self as Host>::Error;
     type LowerFrames = Frames;
 
     async fn lower_frames(&self, slots: usize) -> Result<Self::LowerFrames, Self::Error> {

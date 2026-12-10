@@ -414,7 +414,7 @@ pub enum HostResult {
     /// host's string-compilation grant and uses the active realm budget.
     EvaluateScript(StringId),
     /// Install and return a fresh global or its named group. Requires
-    /// `Host::allow_secondary_realms`. Instance-wide services, resources
+    /// `SecondaryRealmPermission`. Instance-wide services, resources
     /// and guest identities remain shared. Only explicit bindings are added.
     CreateRealm(&'static RealmSetup),
     /// Bind one isolated shared array buffer argument to a live host grant.

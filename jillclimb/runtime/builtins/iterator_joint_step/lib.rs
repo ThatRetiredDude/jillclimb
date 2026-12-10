@@ -2,6 +2,7 @@
 //! and joint iteration on the native guest-frame stack.
 #![no_std]
 
+use core::convert::Infallible;
 use core::pin::pin;
 
 use jillclimb_array_like::{array_from_list, list_capacity};
@@ -43,21 +44,10 @@ impl Resume {
         let mut helper = self.helper;
         helper.realms.activate(heap)?;
         let action = match self.next {
-            Next::Prepared => {
-                let joint = helper.joint(heap)?;
-                let (JointKind::Zip(mode) | JointKind::Keyed(mode)) = joint.kind else {
-                    return Err(Fault::InvalidState);
-                };
-                Row::check_window(joint.count, registers)?;
-                if !matches!(result, Ok(Value::Undefined)) {
-                    return Err(Fault::InvalidState);
-                }
-                helper.enter(host, budget, heap, false)?;
-                let row = Row::new(mode);
-                helper.advance(host, budget, heap, registers, Phase::Zip(row), None)?
-            }
+            Next::Prepared => helper.prepared(host, budget, heap, registers, result)?,
             Next::Record(phase, pending) => {
-                let progress = pending.resume(host, budget, heap, result)?;
+                let checked = pending.check(host, budget, heap, result)?;
+                let progress = pin!(checked.report(host, budget, heap)).await?;
                 helper.advance(host, budget, heap, registers, phase, Some(progress))?
             }
             Next::Close(pending) => {
@@ -83,6 +73,30 @@ struct Helper {
 }
 
 impl Helper {
+    fn prepared<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        registers: &mut [Value],
+        result: Result<Value, Value>,
+    ) -> Result<Action, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let joint = self.joint(heap)?;
+        let (JointKind::Zip(mode) | JointKind::Keyed(mode)) = joint.kind else {
+            return Err(Fault::InvalidState);
+        };
+        Row::check_window(joint.count, registers)?;
+        if !matches!(result, Ok(Value::Undefined)) {
+            return Err(Fault::InvalidState);
+        }
+        self.enter(host, budget, heap, false)?;
+        let row = Row::new(mode);
+        self.advance(host, budget, heap, registers, Phase::Zip(row), None)
+    }
+
     fn joint<H>(self, heap: &Heap<H>) -> Result<JointIterator, Fault<H::Error>>
     where
         H: HeapHost,
@@ -184,110 +198,126 @@ impl Helper {
             Row::check_window(joint.count, registers)?;
         }
         let flow = loop {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let progress = if let Some(progress) = pending.take() {
-                progress
+            if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+                return Err(stop.fault());
+            }
+            let input = if let Some(progress) = pending.take() {
+                Input::Progress(progress)
             } else {
-                match phase {
-                    Phase::Open(index) => {
-                        if index == joint.count {
-                            break Flow::done();
-                        }
-                        let item = heap.joint_item(self.id, index)?;
-                        let method = item.method.ok_or(Fault::InvalidState)?;
-                        Record::from_method(
-                            host,
-                            budget,
-                            heap,
-                            Value::Object(item.object),
-                            Value::Object(method),
-                        )
-                    }
-                    Phase::Concat(active) => {
-                        Record::captured(active.iterator, active.next).step(host, budget, heap)
-                    }
-                    Phase::Zip(row) => {
-                        if row.index == joint.count {
-                            break row.finish();
-                        }
-                        let item = heap.joint_item(self.id, row.index)?;
-                        if item.done {
-                            if !matches!(row.mode, RowMode::Longest { .. }) {
-                                return Err(Fault::InvalidState);
-                            }
-                            phase = row.push(registers, item.padding)?;
-                            continue;
-                        }
-                        let record = Record::captured(item.object, item.method);
-                        if matches!(row.mode, RowMode::StrictEnd) {
-                            record.step_result(host, budget, heap)
-                        } else {
-                            record.step(host, budget, heap)
-                        }
-                    }
-                }?
+                self.input(host, budget, heap, phase, joint.count)?
             };
-            match progress {
-                Progress::Step(CallStep::Complete(error)) => {
-                    if let Phase::Zip(row) = phase {
+            let (row, value) = match input {
+                Input::End => break Flow::done(),
+                Input::Row => break Flow::Row,
+                Input::Padding(row, padding) => (row, padding),
+                Input::Progress(progress) => match (phase, progress) {
+                    (Phase::Zip(row), Progress::Step(CallStep::Complete(error))) => {
                         heap.finish_joint_item(host, budget, self.id, row.index)?;
                         return Ok(Action::Close(error));
                     }
-                    break Flow::Step(CallStep::Complete(error));
-                }
-                Progress::Step(step) => {
-                    break Flow::Step(step.map_resume(|next| Next::Record(phase, next)));
-                }
-                Progress::Opened(record) => {
-                    let Phase::Open(index) = phase else {
-                        return Err(Fault::InvalidState);
-                    };
-                    phase = Phase::Concat(ActiveIterator {
-                        index,
-                        iterator: record.iterator(),
-                        next: record.next_method(),
-                    });
-                }
-                Progress::Value(value) => match phase {
-                    Phase::Open(_) => return Err(Fault::InvalidState),
-                    Phase::Concat(active) => break Flow::Value(active, value),
-                    Phase::Zip(mut row) => {
+                    (_, Progress::Step(step)) => {
+                        break Flow::Step(step.map_resume(|next| Next::Record(phase, next)));
+                    }
+                    (Phase::Open(index), Progress::Opened(record)) => {
+                        phase = Phase::Concat(ActiveIterator {
+                            index,
+                            iterator: record.iterator(),
+                            next: record.next_method(),
+                        });
+                        continue;
+                    }
+                    (Phase::Concat(active), Progress::Value(value)) => {
+                        break Flow::Value(active, value);
+                    }
+                    (Phase::Concat(active), Progress::Done) => {
+                        let Some(index) = active.index.checked_add(1) else {
+                            return Err(Fault::Overflow);
+                        };
+                        phase = Phase::Open(index);
+                        continue;
+                    }
+                    (Phase::Zip(mut row), Progress::Value(value)) => {
                         match &mut row.mode {
-                            RowMode::StrictEnd => {
-                                return Ok(Action::Unequal);
-                            }
+                            RowMode::StrictEnd => return Ok(Action::Unequal),
                             RowMode::Longest { yielded } => *yielded = true,
                             RowMode::Strict | RowMode::Shortest => {}
                         }
-                        phase = row.push(registers, value)?;
+                        (row, value)
                     }
-                },
-                Progress::Done => match phase {
-                    Phase::Open(_) => return Err(Fault::InvalidState),
-                    Phase::Concat(active) => {
-                        phase = Phase::Open(active.index.checked_add(1).ok_or(Fault::Overflow)?);
-                    }
-                    Phase::Zip(mut row) => {
+                    (Phase::Zip(mut row), Progress::Done) => {
                         heap.finish_joint_item(host, budget, self.id, row.index)?;
                         match row.mode {
                             RowMode::Shortest => return Ok(Action::Close(DONE)),
-                            RowMode::Strict if row.index != 0 => {
-                                return Ok(Action::Unequal);
-                            }
+                            RowMode::Strict if row.index != 0 => return Ok(Action::Unequal),
                             RowMode::Strict | RowMode::StrictEnd => {
                                 row.mode = RowMode::StrictEnd;
-                                phase = row.push(registers, Value::Undefined)?;
+                                (row, Value::Undefined)
                             }
                             RowMode::Longest { .. } => {
-                                let item = heap.joint_item(self.id, row.index)?;
-                                phase = row.push(registers, item.padding)?;
+                                (row, heap.joint_item(self.id, row.index)?.padding)
                             }
                         }
                     }
+                    (Phase::Open(_), Progress::Value(_) | Progress::Done)
+                    | (Phase::Concat(_) | Phase::Zip(_), Progress::Opened(_)) => {
+                        return Err(Fault::InvalidState);
+                    }
                 },
-            }
+            };
+            phase = row.push(registers, value)?;
         };
         Ok(Action::Ready(flow))
+    }
+
+    fn input<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        phase: Phase,
+        count: u32,
+    ) -> Result<Input, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let progress = match phase {
+            Phase::Open(index) => {
+                if index == count {
+                    return Ok(Input::End);
+                }
+                let item = heap.joint_item(self.id, index)?;
+                let method = item.method.ok_or(Fault::InvalidState)?;
+                Record::from_method(
+                    host,
+                    budget,
+                    heap,
+                    Value::Object(item.object),
+                    Value::Object(method),
+                )
+            }
+            Phase::Concat(active) => {
+                Record::captured(active.iterator, active.next).step(host, budget, heap)
+            }
+            Phase::Zip(row) => {
+                if row.index == count {
+                    return Ok(row.finish());
+                }
+                let item = heap.joint_item(self.id, row.index)?;
+                if item.done {
+                    if !matches!(row.mode, RowMode::Longest { .. }) {
+                        return Err(Fault::InvalidState);
+                    }
+                    return Ok(Input::Padding(row, item.padding));
+                }
+                let record = Record::captured(item.object, item.method);
+                if matches!(row.mode, RowMode::StrictEnd) {
+                    record.step_result(host, budget, heap)
+                } else {
+                    record.step(host, budget, heap)
+                }
+            }
+        }?;
+        Ok(Input::Progress(progress))
     }
 
     async fn report<H>(
@@ -303,8 +333,7 @@ impl Helper {
     {
         let flow = pin!(self.resolve(host, budget, heap, action)).await?;
         let mut joint = self.joint(heap)?;
-        let mut value = Value::Undefined;
-        let (slots, units) = match flow {
+        let output = match flow {
             Flow::Step(CallStep::Complete(completion)) => {
                 joint.state = GeneratorState::Completed;
                 if matches!(joint.kind, JointKind::Concat(_)) {
@@ -319,7 +348,7 @@ impl Helper {
                     )?;
                     return Ok(WorkStep::Run(CallStep::Complete(completion)));
                 }
-                (0, 0)
+                Output::Item(Value::Undefined)
             }
             Flow::Step(step) => {
                 return Ok(WorkStep::Run(
@@ -329,36 +358,42 @@ impl Helper {
             Flow::Value(active, item) => {
                 joint.state = GeneratorState::SuspendedYield;
                 joint.kind = JointKind::Concat(Some(active));
-                value = item;
-                (0, 0)
+                Output::Item(item)
             }
             Flow::Row => {
                 joint.state = GeneratorState::SuspendedYield;
-                Row::check_window(joint.count, registers)?;
-                if matches!(joint.kind, JointKind::Keyed(_)) {
-                    (registers.len().checked_add(1).ok_or(Fault::Overflow)?, 0)
-                } else {
-                    list_capacity(registers.len()).ok_or(Fault::Overflow)?
-                }
+                Output::Row
             }
         };
-        let slots = slots
-            .checked_add(jillclimb_iterator_result::SLOTS)
-            .ok_or(Fault::Overflow)?;
-        let units = units
-            .checked_add(jillclimb_iterator_result::UNITS)
-            .ok_or(Fault::Overflow)?;
+        let (slots, units) = output.capacity(joint, registers).map_err(Fault::widen)?;
         pin!(heap.reserve(host, budget, slots, units)).await?;
-        let mut batch = heap.batch();
-        if let Flow::Row = flow {
-            value = Value::Object(self.row(host, budget, &mut batch, joint, registers)?);
-        }
-        let done = joint.state == GeneratorState::Completed;
-        let object = self.realms.create(host, budget, &mut batch, value, done)?;
-        batch.commit_kind(host, budget, self.id, ObjectKind::JointIterator(joint))?;
+        let object = self.publish(host, budget, heap, registers, joint, &output)?;
         Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Return(
             Value::Object(object),
         ))))
+    }
+
+    fn publish<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        registers: &[Value],
+        joint: JointIterator,
+        output: &Output,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let mut batch = heap.batch();
+        let value = match output {
+            Output::Item(item) => *item,
+            Output::Row => Value::Object(self.row(host, budget, &mut batch, joint, registers)?),
+        };
+        let done = joint.state == GeneratorState::Completed;
+        let object = self.realms.create(host, budget, &mut batch, value, done)?;
+        batch.commit_kind(host, budget, self.id, ObjectKind::JointIterator(joint))?;
+        Ok(object)
     }
 
     fn row<H>(
@@ -421,13 +456,13 @@ impl Row {
         Ok(())
     }
 
-    const fn finish(self) -> Flow {
+    const fn finish(self) -> Input {
         let yielded = match self.mode {
             RowMode::Shortest | RowMode::Strict => self.index != 0,
             RowMode::Longest { yielded } => yielded,
             RowMode::StrictEnd => false,
         };
-        if yielded { Flow::Row } else { Flow::done() }
+        if yielded { Input::Row } else { Input::End }
     }
 
     fn push<E>(mut self, registers: &mut [Value], value: Value) -> Result<Phase, Fault<E>> {
@@ -450,6 +485,47 @@ enum RowMode {
     Longest {
         yielded: bool,
     },
+}
+
+enum Input {
+    Progress(Progress),
+    // Filling a previously exhausted lane must never mark the row as yielded.
+    Padding(Row, Value),
+    Row,
+    End,
+}
+
+/// Only a completed row or a single result needs a new guest object.
+enum Output {
+    Item(Value),
+    Row,
+}
+
+impl Output {
+    fn capacity(
+        &self,
+        joint: JointIterator,
+        registers: &[Value],
+    ) -> Result<(usize, usize), Fault<Infallible>> {
+        let (slots, units) = match self {
+            Self::Item(_) => (0, 0),
+            Self::Row => {
+                Row::check_window(joint.count, registers)?;
+                if matches!(joint.kind, JointKind::Keyed(_)) {
+                    (registers.len().checked_add(1).ok_or(Fault::Overflow)?, 0)
+                } else {
+                    list_capacity(registers.len()).ok_or(Fault::Overflow)?
+                }
+            }
+        };
+        let slots = slots
+            .checked_add(jillclimb_iterator_result::SLOTS)
+            .ok_or(Fault::Overflow)?;
+        let units = units
+            .checked_add(jillclimb_iterator_result::UNITS)
+            .ok_or(Fault::Overflow)?;
+        Ok((slots, units))
+    }
 }
 
 enum Action {

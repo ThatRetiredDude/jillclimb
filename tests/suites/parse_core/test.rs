@@ -4,9 +4,11 @@
 use std::convert::Infallible;
 use std::error::Error as _;
 
-use jillclimb_lexer::{Goal, Lexer};
-use jillclimb_parse_core::{Context, Cursor, Error, ParseError, Reader, span};
-use jillclimb_policy::Fault;
+use jillclimb_lexer::{Goal, Lexer, LiteralSyntax};
+use jillclimb_parse_core::{
+    Context, Cursor, Error, GrammarSyntax, ParseError, Reader, RegExpSyntax, span,
+};
+use jillclimb_policy::{Fault, Resource};
 use jillclimb_syntax::{Id, Kind, Node};
 
 /// Lookahead does not commit text or discard line terminators used for ASI.
@@ -73,6 +75,53 @@ fn failed_lookahead_preserves_cursor_and_syntax_cause() -> Result<(), Error> {
     assert_eq!(reader.bump().unwrap_err(), Error::Syntax(5));
     assert!(reader.finish().is_none());
     Ok(())
+}
+
+/// A scan that cannot call the host must keep its precise syntax or quota
+/// error when its caller also supports a fallible host.
+#[test]
+fn widening_preserves_typed_causes() {
+    type HostError = std::io::Error;
+
+    let syntax = ParseError::Syntax(5).widen::<HostError>();
+    assert!(matches!(syntax, ParseError::Syntax(5)));
+    let rejection = Error::Grammar {
+        offset: 11,
+        cause: GrammarSyntax::AsyncForOf,
+    };
+    let grammar = ParseError::from(rejection).widen::<HostError>();
+    assert_eq!(grammar.to_string(), "syntax error at byte 11");
+    for leaf in [rejection.source(), grammar.source()] {
+        assert_eq!(
+            leaf.unwrap().downcast_ref::<GrammarSyntax>(),
+            Some(&GrammarSyntax::AsyncForOf)
+        );
+    }
+    let literal = ParseError::Literal {
+        offset: 9,
+        cause: LiteralSyntax::Escape,
+    }
+    .widen::<HostError>();
+    assert_eq!(literal.to_string(), "syntax error at byte 9");
+    assert_eq!(
+        literal.source().unwrap().downcast_ref::<LiteralSyntax>(),
+        Some(&LiteralSyntax::Escape)
+    );
+    let pattern = ParseError::RegExp {
+        offset: 7,
+        cause: RegExpSyntax::AtomCharacter,
+    }
+    .widen::<HostError>();
+    assert_eq!(pattern.to_string(), "syntax error at byte 7");
+    assert_eq!(
+        pattern.source().unwrap().downcast_ref::<RegExpSyntax>(),
+        Some(&RegExpSyntax::AtomCharacter)
+    );
+    let quota = ParseError::Fault(Fault::Exhausted(Resource::ParseWork)).widen::<HostError>();
+    assert!(matches!(
+        quota.source().unwrap().downcast_ref::<Fault<HostError>>(),
+        Some(Fault::Exhausted(Resource::ParseWork))
+    ));
 }
 
 /// Building a parent links entire subtrees in source order and retains
@@ -189,4 +238,37 @@ fn keywords() {
     assert!(context.allows_await() && context.allows_yield());
     assert!(Kind::Arrow.is_function());
     assert!(!Kind::Method.is_function());
+}
+
+/// A failed speculative scan leaves both cached tokens available and
+/// preserves the original typed cause at every parser boundary.
+#[test]
+fn literal_lookahead() -> Result<(), Error> {
+    let source = r"λ + '\xG1'";
+    let mut lexer = Lexer::new(source, false);
+    lexer.scan(Goal::Div)?;
+    lexer.scan(Goal::Div)?;
+    let invalid = lexer.scan(Goal::Div).unwrap_err();
+    let mut cursor = Cursor::new(source, false);
+    let mut reader = Reader::new(Context::default(), &mut cursor, &mut []);
+    let error = reader.lookahead2().unwrap_err();
+    assert_eq!(reader.position(), 0);
+    reader.expect("λ")?;
+    reader.expect("+")?;
+    assert_eq!(reader.bump().unwrap_err(), error);
+    let parsed = ParseError::<Infallible>::from(error);
+    assert_eq!(
+        parsed,
+        ParseError::Literal {
+            offset: 5,
+            cause: LiteralSyntax::Escape
+        }
+    );
+    for leaf in [invalid.source(), error.source(), parsed.source()] {
+        assert_eq!(
+            leaf.unwrap().downcast_ref::<LiteralSyntax>(),
+            Some(&LiteralSyntax::Escape)
+        );
+    }
+    Ok(())
 }

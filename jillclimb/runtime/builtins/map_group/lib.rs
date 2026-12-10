@@ -5,11 +5,11 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_collection::{CollectionHost, CollectionId, Collections, Kind};
+use jillclimb_collection::{CollectionAccess, CollectionId, Collections, Kind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_iterable_entries::{Entry, Mode, Progress};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::Value;
 
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +28,7 @@ impl Resume {
         result: Result<Value, Value>,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
-        H: HeapHost + CollectionHost,
+        H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
         let progress = self.items.resume(host, budget, heap, result)?;
         if let Progress::Step(step) = progress {
@@ -93,7 +93,7 @@ async fn store<H>(
     item: Value,
 ) -> Result<CollectionId, Fault<H::Error>>
 where
-    H: HeapHost + CollectionHost,
+    H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
     heap.check_value(key)?;
     if let Some(id) = map

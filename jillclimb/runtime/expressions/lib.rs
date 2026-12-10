@@ -7,7 +7,7 @@ use jillclimb_bytecode::{BinaryOp, UnaryOp};
 use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_coerce::{Text, ascii_string, compare_strings, to_boolean, to_number};
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::Value;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -164,8 +164,8 @@ where
     H: HeapHost,
 {
     budget.charge_fuel(host, 2).await?;
-    let a = Text::new(left)?.ok_or(Fault::InvalidState)?;
-    let b = Text::new(right)?.ok_or(Fault::InvalidState)?;
+    let a = Text::converted(left)?;
+    let b = Text::converted(right)?;
     let strings = heap.strings()?;
     let first = a.units(strings)?.len();
     let second = b.units(strings)?.len();
@@ -175,28 +175,30 @@ where
     if second == 0 && matches!(left, Value::String(_)) {
         return Ok(BuiltinStep::Return(left));
     }
-    let (prefix, len) = if let Value::String(id) = left
-        && strings.can_extend(id)
+    let prefix = if let Value::String(id) = left
+        && first > 1
     {
-        (Some(id), second)
+        Some(id)
     } else {
-        (None, first.checked_add(second).ok_or(Fault::Overflow)?)
+        None
+    };
+    let len = if prefix.is_some_and(|id| strings.can_extend(id)) {
+        second
+    } else {
+        first.checked_add(second).ok_or(Fault::Overflow)?
     };
     pin!(heap.reserve(host, budget, 1, len)).await?;
-    let id = heap.write_string(host, budget, prefix, len, |strings, mut tail, budget| {
+    let id = heap.generate_string(host, budget, prefix, len, |strings, output, budget| {
         let parts: &[&Text] = if prefix.is_some() { &[&b] } else { &[&a, &b] };
         for text in parts {
-            let source = text.units(strings)?;
-            let (dest, rest) = tail
-                .split_at_mut_checked(source.len())
-                .ok_or(Fault::Capacity)?;
-            jillclimb_heap::copy(host, budget, source, dest)?;
-            tail = rest;
+            for chunk in text.units(strings)?.chunks(256) {
+                budget.charge(host, Resource::Fuel, chunk.len())?;
+                for &unit in chunk {
+                    output.push(unit).map_err(Fault::widen)?;
+                }
+            }
         }
-        if !tail.is_empty() {
-            return Err(Fault::InvalidState);
-        }
-        Ok(len)
+        Ok(())
     })?;
     Ok(BuiltinStep::Return(Value::String(id)))
 }

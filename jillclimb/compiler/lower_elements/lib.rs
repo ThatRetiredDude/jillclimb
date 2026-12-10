@@ -4,8 +4,10 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{CodeHost, Condition, Constant, Forward, Instruction, Register, UnaryOp};
-use jillclimb_lower_core::{Handler, Pass, Pending, Slot, Task};
+use jillclimb_lower_core::{
+    Condition, Constant, Emitter, Forward, Handler, Instruction, Pass, Pending, Register, Slot,
+    Task, UnaryOp,
+};
 use jillclimb_lower_iterator::Protocol;
 use jillclimb_policy::Fault;
 
@@ -19,9 +21,9 @@ pub struct Elements {
 }
 
 impl Elements {
-    pub fn open<H, F>(pass: &mut Pass<'_, H, F>, src: Register) -> Result<Self, Fault<Infallible>>
+    pub fn open<W, F>(pass: &mut Pass<'_, W, F>, src: Register) -> Result<Self, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let iterator = pass.after(src)?;
@@ -45,13 +47,13 @@ impl Elements {
     }
 
     /// An elision takes a step without accessing the result's value.
-    pub fn step<H, F>(
+    pub fn step<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         value: Option<Register>,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let already_done = self.if_done(pass)?;
@@ -69,13 +71,13 @@ impl Elements {
     }
 
     /// Collect the remaining values before storing or destructuring the new array.
-    pub fn rest<H, F>(
+    pub fn rest<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         pass.emit(Instruction::NewArray { dst })?;
@@ -102,9 +104,9 @@ impl Elements {
 
     /// Close a live iterator on either completion. Cleanup itself is
     /// outside the protected region, so it cannot attempt a second close.
-    pub fn finish<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<(), Fault<Infallible>>
+    pub fn finish<W, F>(self, pass: &mut Pass<'_, W, F>) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let normal = pass.forward(Forward::Jump)?;
@@ -125,13 +127,13 @@ impl Elements {
     /// A generator can return from a yield in the middle of a pattern.
     /// This close runs inside the protected region. Mark the iterator done
     /// first so a throwing return method replaces the pending return once.
-    pub fn close_on_return<H, F>(
+    pub fn close_on_return<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         pending: Register,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let skip = self.if_done(pass)?;
@@ -143,13 +145,13 @@ impl Elements {
 
     // IteratorStep and IteratorStepValue mark the record done even if
     // next or a result getter throws. Only a successful step reopens it.
-    fn advance<H, F>(
+    fn advance<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         value: Option<Register>,
     ) -> Result<Pending, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let result = value.unwrap_or_else(|| self.scratch());
@@ -164,9 +166,9 @@ impl Elements {
         Ok(exhausted)
     }
 
-    fn if_done<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<Pending, Fault<Infallible>>
+    fn if_done<W, F>(self, pass: &mut Pass<'_, W, F>) -> Result<Pending, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         pass.forward(Forward::Branch {

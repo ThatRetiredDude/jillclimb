@@ -33,7 +33,8 @@ fn code(source: &str) -> Program<Vec<u8>> {
 }
 
 fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
-    run(realm.execute(&code(source))).unwrap_or_else(|error| panic!("{source}: {error}"))
+    let code = code(source);
+    run(std::pin::pin!(realm.execute(&code))).unwrap_or_else(|error| panic!("{source}: {error}"))
 }
 
 /// Direct eval requires both an identifier reference and intrinsic identity.
@@ -212,12 +213,44 @@ fn eval_parameter_environments() {
     }
 }
 
+/// Lexical conflicts take precedence over prohibited global functions. Neither
+/// rejection may install a var or replace an accessor from the same eval.
+#[test]
+fn eval_global_declarations_commit_together() {
+    let source = "
+        let taken = 7, reads = 0;
+        const getter = () => ++reads;
+        Object.defineProperty(globalThis, 'old', {get: getter, configurable: true});
+        const allowed = 'var fresh; function old() { return 42; }';
+        const forbidden = allowed + ' function Infinity() {}';
+        function rejected(source, error) {
+            try { (0, eval)(source); return false; }
+            catch (e) {
+                return e instanceof error && taken === 7 && reads === 0 &&
+                    !('fresh' in globalThis) &&
+                    Object.getOwnPropertyDescriptor(globalThis, 'old').get === getter;
+            }
+        }
+        const intact = rejected(forbidden + ' var taken;', SyntaxError) &&
+            rejected(forbidden, TypeError);
+        (0, eval)(allowed);
+        intact && reads === 0 && old() === 42 &&
+            Object.getOwnPropertyDescriptor(globalThis, 'fresh').configurable";
+    for policy in [Policy::default, Policy::permissive] {
+        let realm = Realm::new(&Local, &policy());
+        assert_eq!(eval(&realm, source), Value::Boolean(true));
+    }
+}
+
 /// Guest syntax errors and throws reach the caller's handler. A declaration
 /// conflict leaves earlier names in the same eval prologue unpublished.
 #[test]
 fn eval_errors() {
     for source in [
         "eval('return 1')",
+        "eval('var y; for (async of []) {}')",
+        "(0,eval)('var y; for (x + 1 in {}) {}')",
+        "Function('var y; ({secret = 1})')",
         "let x=1;eval('var y;var x')",
         "function f(){ let x=1; eval('var y;var x') } f()",
         "function f(x=eval('var y'), y=1){} f()",
@@ -709,6 +742,151 @@ fn restored_eval_closure() {
                 run(restricted.execute(&fresh)),
                 Err(ExecutionError::Fault(Fault::Exhausted(Resource::ParseWork)))
             ));
+        }
+    }
+}
+
+/// Only direct eval inherits the enclosing constructor and private names.
+/// Unknown private names must fail before any evaluation side effects.
+#[test]
+fn eval_inherits_derived_constructor_through_arrow() {
+    let program = code(
+        r#"
+        let trace = '';
+        class Base {
+            constructor(n) { this.value = n; trace += 'B'; }
+        }
+        class Child extends Base {
+            #n = (trace += 'F', 2);
+            #next = 7;
+            constructor() {
+                try { (0, eval)('super(99)'); }
+                catch (e) { if (!(e instanceof SyntaxError)) throw e; trace += 'S'; }
+                const receiver = (() => eval('super(33)'))();
+                this.same = receiver === this && eval('new.target') === Child;
+            }
+            sum() {
+                try { eval("trace += 'X'; this.#other"); }
+                catch (e) { if (!(e instanceof SyntaxError)) throw e; trace += 'P'; }
+                return eval('this.#n + this.#next + this.value');
+            }
+        }
+        const child = new Child();
+        child.same && child.sum() === 42 && trace === 'SBFP'
+    "#,
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+    }
+}
+
+/// A rejected eval or constructor cannot publish declarations or execute
+/// its body. Fresh `SyntaxError` objects and their aliases survive restore.
+#[test]
+fn guest_grammar_errors() {
+    let setup = code(
+        r#"
+        let intrinsic = SyntaxError, effect = 0, log = "";
+        let first, second, third, alias;
+        SyntaxError = function () { throw 33 };
+        try {
+            eval("effect = 1; var planted; for (async of []) {}");
+        } catch (e) { first = alias = e }
+        try {
+            (0, eval)("effect = 2; for (secret?.async of []) {}");
+        } catch (e) { second = e }
+        try {
+            Function(
+                { toString() { log += "P"; return "x" } },
+                { toString() { log += "B"; return "effect = 3; ({secret = 1})" } }
+            );
+        } catch (e) { third = e }
+        effect === 0 && !Object.hasOwn(globalThis, 'planted') && log === "PB"
+    "#,
+    );
+    let check = code(
+        r#"
+        function check(error, text) {
+            let descriptor = Object.getOwnPropertyDescriptor(error, "message");
+            return Object.getPrototypeOf(error) === intrinsic.prototype
+                && descriptor.value === text && !descriptor.enumerable
+                && descriptor.writable && descriptor.configurable;
+        }
+        alias === first && first !== second && first !== third && second !== third
+            && check(first, "The left-hand side of a for-of loop may not be 'async'.")
+            && check(second, "Invalid left-hand side in for-loop")
+            && check(third, "Invalid shorthand property initializer")
+    "#,
+    );
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        for policy in [Policy::default(), Policy::permissive()] {
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Boolean(true));
+            let mut out = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut out).unwrap();
+            let restored = run(Realm::restore(
+                &Denied,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+            assert_eq!(run(restored.execute(&check)).unwrap(), Value::Boolean(true));
+            assert!(matches!(
+                run(restored.execute(&code("try { eval('({secret=1})') } catch (e) { 0 }"))),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::StringCompilation
+                )))
+            ));
+        }
+    }
+}
+
+/// A shorthand in a pattern initializes its binding. Parentheses, escapes
+/// and a property named async prevent the bare loop-head restriction.
+#[test]
+fn contextual_loop_heads() {
+    let program = code(
+        r"
+        let async = 0, obj = {}, x;
+        for ((async) of [1]) {}
+        for (obj.async of [2]) {}
+        for (\u0061sync of [3]) {}
+        for ({x = 4} of [{}]) {}
+        let ok = async === 3 && obj.async === 2 && x === 4;
+        for (async in {k:5}) {}
+        for (async of => 0; false;) {}
+        async function listen() { for await (async of []) {} }
+        function* g() { [x = yield ({x = 9} = {})] = []; }
+        const it = g();
+        ok && async === 'k' && !it.next().done && x === 9 && it.next(42).done && x === 42
+    ",
+    );
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Exhaustion during a rejected eval or its diagnostic is uncatchable.
+/// Exactly the fuel the unrestricted evaluation spent suffices on replay.
+#[test]
+fn grammar_failure_cost() {
+    let program = code("try { eval('({secret=1})') } catch (e) { e instanceof SyntaxError }");
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+        let saved = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+        let cost = saved.budget().used(Resource::Fuel);
+        for limit in [0, cost - 1, cost] {
+            policy.set(Resource::Fuel, Limit::Finite(limit));
+            let realm = Realm::new(&Local, &policy);
+            let task = realm.execute(&program);
+            if limit == cost {
+                assert_eq!(run(task).unwrap(), Value::Boolean(true));
+            } else {
+                assert!(jillclimb_host::poll(task).is_pending());
+            }
         }
     }
 }

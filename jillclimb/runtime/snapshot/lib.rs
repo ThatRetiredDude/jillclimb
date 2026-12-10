@@ -6,11 +6,11 @@ use core::convert::Infallible;
 use core::error::Error;
 use core::fmt;
 
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resource, Stop};
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 /// The sole supported realm stream version.
-pub const SNAPSHOT_VERSION: u32 = 19;
+pub const SNAPSHOT_VERSION: u32 = 21;
 
 /// A codec must bound its own encoded size and work. Discard partial output
 /// unless export returns a checkpoint.
@@ -45,14 +45,16 @@ impl Checkpoint {
         host: &H,
         budget: &Budget,
         bytes: usize,
-    ) -> Result<Self, Fault<H::Error>>
+    ) -> Result<Self, Fault<Infallible>>
     where
-        H: Host,
+        H: Cancellation,
     {
         budget.status()?;
         let mut saved = Budget::new(budget.policy());
         for &resource in Resource::ALL {
-            saved.charge(host, resource, budget.used(resource))?;
+            saved
+                .spend(host, resource, budget.used(resource))
+                .map_err(Stop::fault)?;
         }
         Ok(Self {
             budget: saved,
@@ -147,9 +149,10 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
 
     pub fn finish(mut self) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>> {
         self.check()?;
-        Ok(Checkpoint::from_trusted_parts(
-            self.host, self.live, self.bytes,
-        )?)
+        Ok(
+            Checkpoint::from_trusted_parts(self.host, self.live, self.bytes)
+                .map_err(Fault::widen)?,
+        )
     }
 
     pub fn check(&mut self) -> Result<(), SnapshotError<H::Error, W::Error>> {

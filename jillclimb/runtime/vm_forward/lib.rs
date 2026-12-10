@@ -5,14 +5,12 @@
 use core::pin::pin;
 
 use jillclimb_array_length::Step;
-use jillclimb_bytecode::FunctionId;
 use jillclimb_call::{BuiltinStep, CallStep, Source};
-use jillclimb_frames::{FrameHost, Stack};
+use jillclimb_frames::{Stack, StackHost};
 use jillclimb_function_builtin::BoundCall;
 use jillclimb_functions::Invocation;
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_programs::{CodeId, ProgramHost, Programs};
+use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_policy::{Fault, Host};
 use jillclimb_value::{ObjectId, Value};
 
 /// A guest getter or numeric conversion can suspend list collection.
@@ -23,55 +21,6 @@ pub enum Resume {
     Forwarded,
 }
 
-/// Determine `[[Construct]]` without looking up observable properties.
-pub fn is_constructor<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &Heap<H>,
-    programs: &Programs<H>,
-    id: ObjectId,
-) -> Result<bool, Fault<H::Error>>
-where
-    H: HeapHost + ProgramHost,
-{
-    is_constructor_with(heap, programs, id, || {
-        budget.charge(host, Resource::Fuel, 1)
-    })
-}
-
-/// Snapshot validation charges the same traversal to its own work limit.
-pub fn is_constructor_with<H, E>(
-    heap: &Heap<H>,
-    programs: &Programs<H>,
-    mut id: ObjectId,
-    mut charge: impl FnMut() -> Result<(), E>,
-) -> Result<bool, E>
-where
-    H: HeapHost + ProgramHost,
-    E: From<Fault<H::Error>>,
-{
-    loop {
-        charge()?;
-        let kind = heap.kind(id)?;
-        if let ObjectKind::BoundFunction { target, .. } = kind {
-            if target.index() >= id.index() {
-                return Err(Fault::InvalidState.into());
-            }
-            id = target;
-        } else if let ObjectKind::Proxy { kind, .. } = kind {
-            return Ok(kind == jillclimb_heap::ProxyKind::Constructor);
-        } else if let ObjectKind::Function {
-            program, function, ..
-        } = kind
-        {
-            let meta = programs.function(CodeId(program), FunctionId(function))?;
-            return Ok(meta.kind.is_constructor());
-        } else {
-            return Ok(matches!(kind, ObjectKind::Builtin(builtin) if builtin.is_constructor()));
-        }
-    }
-}
-
 /// Resolve the complete bound target chain into one guest argument window.
 pub async fn bound<H, C>(
     host: &H,
@@ -80,7 +29,7 @@ pub async fn bound<H, C>(
     target: Invocation,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + FrameHost<C>,
+    H: HeapHost + StackHost<C, StackError = <H as Host>::Error>,
     C: Copy,
 {
     let view = stack.top()?;
@@ -116,7 +65,7 @@ pub async fn begin<H, C>(
     object: ObjectId,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + FrameHost<C>,
+    H: HeapHost + StackHost<C, StackError = <H as Host>::Error>,
     C: Copy,
 {
     let step = pin!(jillclimb_array_length::begin(
@@ -138,7 +87,7 @@ pub async fn resume<H, C>(
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + FrameHost<C>,
+    H: HeapHost + StackHost<C, StackError = <H as Host>::Error>,
     C: Copy,
 {
     match resume {
@@ -182,7 +131,7 @@ async fn length<H, C>(
     step: Step,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + FrameHost<C>,
+    H: HeapHost + StackHost<C, StackError = <H as Host>::Error>,
     C: Copy,
 {
     match step {

@@ -7,13 +7,13 @@ use std::fmt;
 use std::future::{Future, pending};
 use std::ops::Range;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_environment::{
-    Assignment, BindingId, BindingKind, EnvironmentHost, EnvironmentId, EnvironmentSlot,
-    Environments,
+    Assignment, BindingId, BindingKind, EnvironmentAccess, EnvironmentHost, EnvironmentId,
+    EnvironmentSlot, NameSource, TailScopes,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
@@ -25,6 +25,8 @@ const GLOBAL: EnvironmentId = EnvironmentId::GLOBAL;
 const X: StringId = StringId::new(0);
 const Y: StringId = StringId::new(1);
 
+type Environments = jillclimb_environment::Environments<TestHost>;
+
 #[derive(Default)]
 struct TestHost {
     cancelled: AtomicBool,
@@ -34,19 +36,45 @@ struct TestHost {
     exposed: Arc<Mutex<View>>,
 }
 
+struct Children(bool);
+
+impl jillclimb_realm_permission::SecondaryRealmPermission for Children {
+    fn granted(&self) -> bool {
+        self.0
+    }
+}
+
+impl jillclimb_realm_permission::SecondaryRealmHost for TestHost {
+    type Realms = Children;
+
+    fn secondary_realms(&self) -> &Self::Realms {
+        if self.secondary.load(Relaxed) {
+            &Children(true)
+        } else {
+            &Children(false)
+        }
+    }
+}
+
 impl Host for TestHost {
     type Error = fmt::Error;
-
-    fn allow_secondary_realms(&self) -> bool {
-        self.secondary.load(Relaxed)
-    }
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(Relaxed) || *self.views.lock().unwrap() == Some(0)
     }
 }
 
+impl EnvironmentAccess for TestHost {
+    type EnvironmentError = <Self as Host>::Error;
+    type EnvironmentStorage = Self;
+
+    fn environment_provider(&self) -> &Self::EnvironmentStorage {
+        self
+    }
+}
+
 impl EnvironmentHost for TestHost {
+    type Error = <Self as Host>::Error;
     type EnvironmentBuffer = Buffer;
 
     async fn environment_buffer(
@@ -92,6 +120,12 @@ impl Buffer {
                 false
             }
             View::Original => false,
+            View::ShiftReadOnce => {
+                if !write {
+                    *view = View::Original;
+                }
+                !write
+            }
             View::ShiftRead => !write,
             View::ShiftWrite => write,
         };
@@ -128,6 +162,7 @@ enum View {
     Length(usize),
     ResizeAfterWrite(usize),
     ShiftRead,
+    ShiftReadOnce,
     ShiftWrite,
 }
 
@@ -166,6 +201,19 @@ struct Interruptible {
     stop: Option<usize>,
 }
 
+impl Writer for Interruptible {
+    type Error = Interrupted;
+
+    fn write(&mut self, atom: Atom) -> Result<(), Interrupted> {
+        let count = self.tape.0.len();
+        if self.stop == Some(count) {
+            return Err(Interrupted([count; 12]));
+        }
+        self.tape.0.push_back(atom);
+        Ok(())
+    }
+}
+
 impl Reader for Interruptible {
     type Error = Interrupted;
 
@@ -188,6 +236,96 @@ impl fmt::Display for Interrupted {
 }
 
 impl std::error::Error for Interrupted {}
+
+fn check_export_prefixes(host: &TestHost, budget: &Budget, env: &Environments, expected: &[Atom]) {
+    for prefix in 0..=expected.len() {
+        let mut sink = Interruptible {
+            tape: Tape::default(),
+            stop: Some(prefix),
+        };
+        let result = (|| {
+            let mut out = Encoder::new(host, &mut sink, budget, 1)?;
+            env.write_snapshot(&mut out)?;
+            out.finish()
+        })();
+        if prefix == expected.len() {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(
+                result.err(),
+                Some(SnapshotError::Codec(Interrupted([prefix; 12])))
+            );
+        }
+        assert_eq!(sink.tape.0.make_contiguous(), &expected[..prefix]);
+    }
+}
+
+/// Function and binding variants retain their field order. Refusing any
+/// field returns the original codec error and leaves a full retry possible.
+#[test]
+fn scope_snapshot_preserves_each_prefix_on_refusal() {
+    use Atom::{U8, U32};
+    use jillclimb_value::{ExportId, ParameterId};
+
+    let records: &[&[Atom]] = &[
+        &[U32(1), U32(8), U32(8)],
+        &[U8(7), U32(0), U32(31), U8(1), U8(1), U32(32)],
+        &[U8(6), U32(1), U32(0), U32(10)],
+        &[U8(10), U32(1), U32(31), U32(32)],
+        &[U8(0), U32(0), U8(1), U32(7), U8(1), U32(33)],
+        &[U8(12), U32(4), U32(1), U32(101)],
+        &[U8(4), U32(0), U32(0), U32(5), U8(0)],
+        &[U8(17), U32(3), U8(0)],
+        &[U8(1), U32(7), U32(0), U8(1), U8(2)],
+    ];
+    let expected = records.concat();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 8)).unwrap();
+        let callee = ObjectId::new(31);
+        let target = ObjectId::new(32);
+        let call = env
+            .nest_callee(
+                &host,
+                &mut budget,
+                GLOBAL,
+                callee,
+                Value::Null,
+                Some(target),
+            )
+            .unwrap();
+        let parameter = env
+            .create(&host, &mut budget, call, X, BindingKind::Mutable)
+            .unwrap();
+        env.initialize(&host, &mut budget, parameter, Value::Null)
+            .unwrap();
+        env.map_arguments(&host, &mut budget, call, |_, _| Ok(ParameterId::new(10)))
+            .unwrap();
+        let derived = env
+            .nest_derived(&host, &mut budget, call, callee, target)
+            .unwrap();
+        let module = env.nest_module(&host, &mut budget, 7).unwrap();
+        env.start_module(&host, &mut budget, module, 7, ObjectId::new(33))
+            .unwrap();
+        let export = env
+            .create(&host, &mut budget, module, Y, BindingKind::Immutable)
+            .unwrap();
+        env.link_export(&host, &mut budget, export, ExportId::new(101).unwrap())
+            .unwrap();
+        env.create(&host, &mut budget, GLOBAL, X, BindingKind::Import(export))
+            .unwrap();
+        let catch = env.nest_catch(&host, &mut budget, derived).unwrap();
+        let local = env
+            .create(&host, &mut budget, catch, X, BindingKind::Mutable)
+            .unwrap();
+        env.initialize(&host, &mut budget, local, Value::Boolean(false))
+            .unwrap();
+        check_export_prefixes(&host, &budget, &env, &expected);
+        assert_eq!(env.get(local), Ok(Some(Value::Boolean(false))));
+    }
+}
 
 /// A restored closure reads the same live import and inherited function
 /// receiver. The original and restored cells are independently mutable.
@@ -502,10 +640,14 @@ fn restore_name_chains() {
             // index for that scope is still an invalid declaration owner.
             assert_eq!(data.0[9], Atom::U8(if private { 9 } else { 2 }));
             assert_eq!(data.0[10], Atom::U32(scope.index()));
+            let second_name = if private { 14 } else { 15 };
+            assert_eq!(data.0[11], Atom::U32(X.index()));
+            assert_eq!(data.0[second_name], Atom::U32(Y.index()));
             for edit in [
                 Some((1, Atom::U32(3))),
                 Some((9, Atom::U8(255))),
                 Some((10, Atom::U32(with.index()))),
+                Some((second_name, Atom::U32(X.index()))),
                 None,
             ] {
                 let mut tape = data.clone();
@@ -549,7 +691,78 @@ fn restore_name_chains() {
     }
 }
 
-/// An empty scope store can round-trip without buffers or external links.
+/// A private name and an ordinary binding may share a spelling. A refused
+/// private link must discard the earlier staged binding and permit retry.
+#[test]
+fn restoring_independent_name_chains_is_atomic() {
+    use jillclimb_environment::SnapshotLink;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 3)).unwrap();
+        let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let mut batch = env.declarations(scope).unwrap();
+        let value = Value::Number(13.0);
+        let binding = batch
+            .create(&host, &mut budget, X, BindingKind::Mutable, Some(value))
+            .unwrap()
+            .unwrap();
+        let private = batch.private(&host, &mut budget, X).unwrap().unwrap();
+        batch.commit(&host, &mut budget).unwrap();
+
+        let mut data = Tape::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        for refuse in [true, false] {
+            let mut tape = data.clone();
+            let (mut input, mut staged) =
+                Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+            let mut called = false;
+            let result = done(Environments::read_linked_snapshot(
+                &host,
+                &mut staged,
+                &mut input,
+                |v| Ok(v == Value::String(X) || v == value),
+                |_, _| Ok(false),
+                |link| {
+                    assert!(matches!(link, SnapshotLink::PrivateName(X)));
+                    assert!(!called);
+                    called = true;
+                    if refuse {
+                        Err(Fault::Capacity)
+                    } else {
+                        Ok(true)
+                    }
+                },
+                |_, _, _| Ok(false),
+            ));
+            assert!(called);
+            assert_eq!(staged.used(Resource::Fuel), budget.used(Resource::Fuel));
+
+            if refuse {
+                assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
+                assert_eq!(staged.used(Resource::MemoryBytes), 0);
+                continue;
+            }
+            let copy = result.unwrap();
+            input.reconcile(&staged).unwrap();
+            input.finish().unwrap();
+            assert_eq!(copy.own(&host, &mut staged, scope, X), Ok(Some(binding)));
+            assert_eq!(copy.get(binding), Ok(Some(value)));
+            assert_eq!(copy.check_private(private), Ok((scope, X)));
+            assert_eq!(
+                copy.resolve_private(&host, &mut staged, scope, X),
+                Ok(Some(private))
+            );
+        }
+    }
+}
+
+/// An empty scope store can round-trip under zero memory and host-operation
+/// limits without acquiring a buffer or validating any external links.
 #[test]
 fn empty_snapshot_needs_no_host_storage() {
     let host = TestHost::default();
@@ -572,6 +785,8 @@ fn empty_snapshot_needs_no_host_storage() {
     ))
     .unwrap();
     copy.check_parameters(&mut input, |_, _, _| panic!("unexpected parameter"))
+        .unwrap();
+    copy.check_realm_scopes(&mut input, |_, _| panic!("unexpected module"))
         .unwrap();
     input.finish().unwrap();
     assert_eq!(copy.outer(GLOBAL), Ok(None));
@@ -622,6 +837,23 @@ fn secondary_scope_rechecks_restore_authority() {
         env.write_snapshot(&mut out).unwrap();
         let cp = out.finish().unwrap();
         assert_eq!(tape.0[3], Atom::U8(16));
+        // A primary-only reader cannot link a foreign global even if
+        // the same host would grant a linked restore.
+        let mut data = tape.clone();
+        let (mut input, mut staged) = Decoder::new(&host, &mut data, &cp, &policy, 1).unwrap();
+        let result = done(Environments::read_snapshot(
+            &host,
+            &mut staged,
+            &mut input,
+            |_| true,
+            |_| false,
+        ));
+        assert_eq!(
+            result.err(),
+            Some(SnapshotError::Record(SnapshotRecordError::Reference))
+        );
+        assert_eq!(staged.used(Resource::MemoryBytes), 0);
+
         for (edit, revoke) in [
             (Some((4, Atom::U32(0))), false),
             (Some((4, Atom::U32(2))), false),
@@ -739,6 +971,63 @@ fn shadowing_and_capture() {
     assert_eq!(env.get(local), Ok(Some(Value::Undefined)));
     assert_eq!(env.outer(block), Ok(Some(capture)));
     assert_eq!(env.outer(GLOBAL), Ok(None));
+}
+
+/// A local read follows declarations in one checked view. Later reads
+/// recheck storage and distinguish a bad view from a failed comparison.
+#[test]
+fn local_name_lookup_preserves_the_view_and_first_error() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 3)).unwrap();
+        let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let local = env
+            .create(&host, &mut budget, scope, X, BindingKind::Mutable)
+            .unwrap();
+        env.initialize(&host, &mut budget, local, Value::Number(-0.0))
+            .unwrap();
+        env.create(&host, &mut budget, scope, Y, BindingKind::Immutable)
+            .unwrap();
+        let memory = budget.used(Resource::MemoryBytes);
+        let fuel = budget.used(Resource::Fuel);
+        let mut names = [Y, X].into_iter();
+        let found = env
+            .nearby_name(&host, &mut budget, scope, 3, |_, name| {
+                assert_eq!(names.next(), Some(name));
+                *host.exposed.lock().unwrap() = View::Length(0);
+                Ok(name == X)
+            })
+            .unwrap();
+        assert_eq!(names.next(), None);
+        assert_eq!(budget.used(Resource::Fuel), fuel + 3);
+        let NameSource::Declared(operand) = found else {
+            panic!("missing local")
+        };
+        assert_eq!(operand.name(), X);
+        assert!(
+            matches!(operand.into_local(), Some(Value::Number(n)) if n.to_bits() == (-0.0_f64).to_bits())
+        );
+        for (view, error) in [
+            (View::Length(0), Fault::Capacity),
+            (View::ShiftReadOnce, Fault::InvalidState),
+        ] {
+            *host.exposed.lock().unwrap() = view;
+            let result =
+                env.nearby_name(&host, &mut budget, scope, 3, |_, _| panic!("invalid view"));
+            assert_eq!(result.err(), Some(error));
+        }
+        let result = env.nearby_name(&host, &mut budget, scope, 3, |_, name| {
+            assert_eq!(name, Y);
+            *host.exposed.lock().unwrap() = View::Length(0);
+            Err(Fault::Host(fmt::Error))
+        });
+        assert_eq!(result.err(), Some(Fault::Host(fmt::Error)));
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+        *host.exposed.lock().unwrap() = View::Original;
+        assert_eq!(env.own(&host, &mut budget, scope, X), Ok(Some(local)));
+    }
 }
 
 /// The inner name of a named function expression ignores assignment in
@@ -939,10 +1228,15 @@ fn growth_counts_peak_bytes() {
     }
 }
 
-fn private_scope(
-    host: &TestHost,
-    budget: &mut Budget,
-) -> (Environments<TestHost>, EnvironmentId, BindingId) {
+fn single(base: EnvironmentId) -> TailScopes {
+    TailScopes {
+        base,
+        current: base,
+        depth: 0,
+    }
+}
+
+fn private_scope(host: &TestHost, budget: &mut Budget) -> (Environments, EnvironmentId, BindingId) {
     let mut env = Environments::new();
     done(env.reserve(host, budget, 4)).unwrap();
     let base = env.nest_checked(host, budget, GLOBAL).unwrap();
@@ -966,7 +1260,7 @@ fn retain_exposed_records() {
         .unwrap();
     let next = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
     assert_eq!(
-        env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+        env.enter_private_call(&host, &mut budget, next, Some(single(base)), 5),
         Ok(next)
     );
     assert_eq!(env.get(alias), Ok(Some(Value::Null)));
@@ -977,7 +1271,7 @@ fn retain_exposed_records() {
         let next = env.nest_checked(&host, &mut budget, outer).unwrap();
         let count = if capture { 6 } else { 5 };
         assert_eq!(
-            env.enter_private_call(&host, &mut budget, next, Some(base), count),
+            env.enter_private_call(&host, &mut budget, next, Some(single(base)), count),
             Ok(next)
         );
         assert_eq!(env.get(cell), Ok(Some(Value::Null)));
@@ -998,7 +1292,7 @@ fn interrupted_retirement() {
         for wrong in [capacity - 1, capacity + 1] {
             *host.exposed.lock().unwrap() = View::Length(wrong);
             assert_eq!(
-                env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+                env.enter_private_call(&host, &mut budget, next, Some(single(base)), 5),
                 Err(Fault::Capacity)
             );
             *host.exposed.lock().unwrap() = View::Original;
@@ -1007,7 +1301,7 @@ fn interrupted_retirement() {
         }
         *host.views.lock().unwrap() = Some(1);
         assert_eq!(
-            env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+            env.enter_private_call(&host, &mut budget, next, Some(single(base)), 5),
             Err(Fault::Cancelled)
         );
         assert_eq!(env.get(cell), Ok(Some(Value::Null)));
@@ -1031,13 +1325,13 @@ fn retirement_needs_unchanged_private_records() {
         );
         *host.exposed.lock().unwrap() = View::ShiftWrite;
         assert_eq!(
-            env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+            env.enter_private_call(&host, &mut budget, next, Some(single(base)), 5),
             Err(Fault::InvalidState)
         );
         *host.exposed.lock().unwrap() = View::Original;
         env.expose_call();
         assert_eq!(
-            env.enter_private_call(&host, &mut budget, next, Some(base), 5),
+            env.enter_private_call(&host, &mut budget, next, Some(single(base)), 5),
             Ok(next)
         );
         assert_eq!(env.get(cell), Ok(Some(Value::Null)));
@@ -1059,7 +1353,7 @@ fn retirement_fuel() {
         let reserved = budget.used(Resource::MemoryBytes);
         let charge = 16 - budget.used(Resource::Fuel) - fuel;
         budget.charge(&host, Resource::Fuel, charge).unwrap();
-        let result = env.enter_private_call(&host, &mut budget, next, Some(base), 5);
+        let result = env.enter_private_call(&host, &mut budget, next, Some(single(base)), 5);
         if fuel == 2 {
             assert_eq!(result, Ok(base));
             assert_eq!(env.get(cell), Err(Fault::InvalidState));
@@ -1071,6 +1365,193 @@ fn retirement_fuel() {
         }
         assert_eq!(budget.used(Resource::MemoryBytes), reserved);
     }
+}
+
+/// No private record moves until the complete scope and binding chain
+/// passes its checks on the final mutable view, within the caller's fuel.
+#[test]
+fn nested_retirement_fuel() {
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Fuel, Limit::Finite(64));
+        for remaining in 0..=4 {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let (mut env, base, cell) = private_scope(&host, &mut budget);
+            done(env.reserve(&host, &mut budget, 3)).unwrap();
+            let current = env.nest_catch(&host, &mut budget, base).unwrap();
+            let caught = env
+                .create(&host, &mut budget, current, Y, BindingKind::Mutable)
+                .unwrap();
+            env.initialize(&host, &mut budget, caught, Value::Boolean(true))
+                .unwrap();
+            let next = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+            let reserved = budget.used(Resource::MemoryBytes);
+            let cost = 64 - budget.used(Resource::Fuel) - remaining;
+            budget.charge(&host, Resource::Fuel, cost).unwrap();
+            let scopes = TailScopes {
+                base,
+                current,
+                depth: 1,
+            };
+            let result = env.enter_private_call(&host, &mut budget, next, Some(scopes), 5);
+            if remaining == 4 {
+                assert_eq!(result, Ok(base));
+                assert_eq!(env.outer(current), Err(Fault::InvalidState));
+                assert_eq!(env.get(caught), Err(Fault::InvalidState));
+                assert_eq!(env.get(cell), Err(Fault::InvalidState));
+            } else {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+                assert_eq!(env.outer(current), Ok(Some(base)));
+                assert_eq!(env.get(caught), Ok(Some(Value::Boolean(true))));
+                assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+                assert_eq!(env.outer(next), Ok(Some(GLOBAL)));
+            }
+            assert_eq!(budget.used(Resource::MemoryBytes), reserved);
+        }
+    }
+}
+
+/// Sibling records and an outgoing frame with stale depth must never
+/// authorize reuse of an activation's lexical records.
+#[test]
+fn retirement_requires_the_live_lexical_chain() {
+    for sibling in [false, true] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&Policy::default());
+        let (mut env, base, cell) = private_scope(&host, &mut budget);
+        done(env.reserve(&host, &mut budget, 3)).unwrap();
+        let child = env.nest_checked(&host, &mut budget, base).unwrap();
+        let parent = if sibling { base } else { child };
+        let current = env.nest_checked(&host, &mut budget, parent).unwrap();
+        let next = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let scopes = TailScopes {
+            base,
+            current,
+            depth: 1,
+        };
+        assert_eq!(
+            env.enter_private_call(&host, &mut budget, next, Some(scopes), 5),
+            Ok(next)
+        );
+        assert_eq!(env.outer(current), Ok(Some(parent)));
+        assert_eq!(env.get(cell), Ok(Some(Value::Null)));
+    }
+}
+
+/// Lookups visit candidate declarations only. Exact IDs survive collisions,
+/// large interleaved gaps, reverse-order loop cloning and snapshot replay.
+#[test]
+fn indexed_declarations() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 1024)).unwrap();
+        let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let mut cells = Vec::new();
+        for index in 0..67 {
+            let name = StringId::new(2000 + index);
+            let value = Value::Number(f64::from(index));
+            if index >= 64 {
+                // Distances just below, exactly at and beyond the short-link limit.
+                for _ in 0..(index + 189) {
+                    env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+                }
+            }
+            let id = env
+                .create(&host, &mut budget, scope, name, BindingKind::Mutable)
+                .unwrap();
+            env.initialize(&host, &mut budget, id, value).unwrap();
+            cells.push((name, id, value));
+        }
+        let sibling = done(env.clone_scope(&host, &mut budget, scope)).unwrap();
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+
+        let mut bad = tape.clone();
+        // Turn the final original declaration into a nonadjacent duplicate.
+        let last = bad
+            .0
+            .iter_mut()
+            .find(|field| **field == Atom::U32(2066))
+            .unwrap();
+        *last = Atom::U32(2000);
+        let (mut input, mut staged) =
+            Decoder::new(&host, &mut bad, &checkpoint, &policy, 1).unwrap();
+        let rejected = done(Environments::read_snapshot(
+            &host,
+            &mut staged,
+            &mut input,
+            |_| true,
+            |_| false,
+        ));
+        assert_eq!(rejected.err(), Some(SnapshotError::Invalid));
+        assert_eq!(staged.used(Resource::MemoryBytes), 0);
+
+        let (mut input, mut restored) =
+            Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+        let copy = done(Environments::read_snapshot(
+            &host,
+            &mut restored,
+            &mut input,
+            |_| true,
+            |_| false,
+        ))
+        .unwrap();
+        input.finish().unwrap();
+        for (arena, meter) in [(&env, &mut budget), (&copy, &mut restored)] {
+            for &(name, id, value) in &cells {
+                let before = meter.used(Resource::Fuel);
+                assert_eq!(arena.own(&host, meter, scope, name), Ok(Some(id)));
+                assert!(meter.used(Resource::Fuel) - before <= 24);
+                let other = arena.own(&host, meter, sibling, name).unwrap().unwrap();
+                assert_ne!(id, other);
+                assert_eq!(arena.get(other), Ok(Some(value)));
+            }
+            assert_eq!(arena.own(&host, meter, scope, X), Ok(None));
+        }
+        for &resource in Resource::ALL {
+            assert_eq!(restored.used(resource), budget.used(resource));
+        }
+    }
+}
+
+/// Neither a lookup nor a staged declaration may use another scope's chain
+/// if a host switches to a different, equally long buffer view.
+#[test]
+fn changed_binding_owner() {
+    let host = TestHost::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut env = Environments::new();
+    done(env.reserve(&host, &mut budget, 4)).unwrap();
+    let child = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+    let a = env
+        .create(&host, &mut budget, GLOBAL, X, BindingKind::Mutable)
+        .unwrap();
+    let b = env
+        .create(&host, &mut budget, child, X, BindingKind::Mutable)
+        .unwrap();
+    *host.exposed.lock().unwrap() = View::ShiftRead;
+    assert_eq!(
+        env.own(&host, &mut budget, GLOBAL, X),
+        Err(Fault::InvalidState)
+    );
+    *host.exposed.lock().unwrap() = View::ShiftWrite;
+    assert_eq!(
+        env.create(&host, &mut budget, GLOBAL, Y, BindingKind::Mutable),
+        Err(Fault::InvalidState)
+    );
+    *host.exposed.lock().unwrap() = View::Original;
+    assert_eq!(env.own(&host, &mut budget, GLOBAL, Y), Ok(None));
+    assert_eq!(env.own(&host, &mut budget, GLOBAL, X), Ok(Some(a)));
+    assert_eq!(env.own(&host, &mut budget, child, X), Ok(Some(b)));
+    let y = env
+        .create(&host, &mut budget, GLOBAL, Y, BindingKind::Mutable)
+        .unwrap();
+    assert_eq!(y.index(), 4);
+    assert_eq!(env.resolve(&host, &mut budget, child, Y), Ok(Some(y)));
 }
 
 /// Deep parent traversal and destruction use constant stack space. Every
@@ -1265,8 +1746,9 @@ fn derived_receiver() {
     }
 }
 
-/// An unbound constructor cannot bypass either the matching callee
-/// or constructor check. A successful restore can bind independently.
+/// A vacant slot cannot replace a live call on export. On retry, restore
+/// checks both the constructor and the callee link before the unbound
+/// receiver can be initialized independently.
 #[test]
 fn restore_unbound_receiver() {
     let callee = ObjectId::new(21);
@@ -1279,11 +1761,42 @@ fn restore_unbound_receiver() {
         let base = env
             .nest_derived(&host, &mut budget, GLOBAL, callee, target)
             .unwrap();
+        *host.exposed.lock().unwrap() = View::ShiftRead;
+        let mut partial = Tape::default();
+        let mut out = Encoder::new(&host, &mut partial, &budget, 1).unwrap();
+        assert_eq!(
+            env.write_snapshot(&mut out),
+            Err(SnapshotError::Fault(Fault::InvalidState))
+        );
+        *host.exposed.lock().unwrap() = View::Original;
         let child = env.nest_checked(&host, &mut budget, base).unwrap();
         let mut data = Tape::default();
         let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
         env.write_snapshot(&mut out).unwrap();
         let checkpoint = out.finish().unwrap();
+
+        let mut tape = data.clone();
+        let (mut input, mut staged) =
+            Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+        let checked = AtomicBool::new(false);
+        let owners = Arc::strong_count(&host.exposed);
+        let unlinked = done(Environments::read_snapshot(
+            &host,
+            &mut staged,
+            &mut input,
+            |value| value == Value::Object(callee) || value == Value::Object(target),
+            |id| {
+                assert_eq!(id, target);
+                assert!(!checked.swap(true, Relaxed));
+                true
+            },
+        ));
+        assert!(checked.load(Relaxed));
+        assert_eq!(unlinked.err(), Some(SnapshotRecordError::Reference.into()));
+        assert_eq!(staged.used(Resource::MemoryBytes), 0);
+
+        assert_eq!(Arc::strong_count(&host.exposed), owners);
+
         for bad in [Some(callee), Some(target), None] {
             let mut tape = data.clone();
             let (mut input, mut staged) =
@@ -1311,11 +1824,13 @@ fn restore_unbound_receiver() {
                 continue;
             }
             let mut copy = result.unwrap();
+            input.reconcile(&staged).unwrap();
             input.finish().unwrap();
-            assert_eq!(
-                copy.this(&host, &mut staged, child).unwrap(),
-                env.this(&host, &mut budget, child).unwrap()
-            );
+            let binding = copy.this(&host, &mut staged, child).unwrap().unwrap();
+            assert_eq!(Some(binding), env.this(&host, &mut budget, child).unwrap());
+            assert_eq!(binding.callee, Some(callee));
+            assert_eq!(binding.new_target, Some(target));
+            assert_eq!(binding.receiver(), None);
             assert_eq!(
                 copy.bind_receiver(&host, &mut staged, child, callee, target),
                 Ok(true)
@@ -1327,6 +1842,102 @@ fn restore_unbound_receiver() {
                     .receiver(),
                 None
             );
+        }
+    }
+}
+
+/// Restore validates the receiver and target before the callee's captured
+/// scope. Refusal at any link survives simultaneous cancellation.
+#[test]
+fn restoring_calls_checks_links_in_order() {
+    #[derive(Debug, PartialEq)]
+    enum Check {
+        Value(Value),
+        Constructor(ObjectId),
+        Callee(ObjectId),
+    }
+
+    let callee = ObjectId::new(12);
+    let target = ObjectId::new(14);
+    for policy in [Policy::default(), Policy::permissive()] {
+        for receiver in [None, Some(Value::String(X))] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, 2)).unwrap();
+            let parent = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+            let mut checks = vec![Check::Value(Value::Object(callee))];
+            let scope = if let Some(value) = receiver {
+                checks.push(Check::Value(value));
+                env.nest_callee(&host, &mut budget, parent, callee, value, Some(target))
+            } else {
+                env.nest_derived(&host, &mut budget, parent, callee, target)
+            }
+            .unwrap();
+            checks.push(Check::Value(Value::Object(target)));
+            checks.push(Check::Constructor(target));
+            checks.push(Check::Callee(callee));
+            let expected = env.this(&host, &mut budget, scope).unwrap().unwrap();
+            let mut data = Tape::default();
+            let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+            env.write_snapshot(&mut out).unwrap();
+            let checkpoint = out.finish().unwrap();
+            assert_eq!(data.0.back(), Some(&Atom::U32(target.index())));
+            let remaining = 1;
+            for refuse in 0..=checks.len() + 1 {
+                // Fail each external link, then the final target read, then retry.
+                let mut tape = Interruptible {
+                    tape: data.clone(),
+                    stop: (refuse == checks.len()).then_some(remaining),
+                };
+                let (mut input, mut staged) =
+                    Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+                let seen = AtomicUsize::new(0);
+                let check = |link| {
+                    let index = seen.fetch_add(1, Relaxed);
+                    assert_eq!(checks.get(index), Some(&link));
+                    if index == refuse {
+                        host.cancelled.store(true, Relaxed);
+                        return Err(Fault::Host(fmt::Error));
+                    }
+                    Ok(true)
+                };
+                let result = done(Environments::read_linked_snapshot(
+                    &host,
+                    &mut staged,
+                    &mut input,
+                    |value| check(Check::Value(value)),
+                    |_, id| Ok(check(Check::Constructor(id))?),
+                    |_| panic!("unexpected scope link"),
+                    |outer, id, binding| {
+                        assert_eq!(outer, parent);
+                        assert_eq!(*binding, expected);
+                        check(Check::Callee(id))
+                    },
+                ));
+
+                if refuse < checks.len() {
+                    assert_eq!(
+                        result.err(),
+                        Some(SnapshotError::Fault(Fault::Host(fmt::Error)))
+                    );
+                    assert_eq!(seen.load(Relaxed), refuse + 1);
+                    assert_eq!(staged.used(Resource::MemoryBytes), 0);
+                    host.cancelled.store(false, Relaxed);
+                } else if refuse == checks.len() {
+                    assert_eq!(
+                        result.err(),
+                        Some(SnapshotError::Codec(Interrupted([remaining; 12])))
+                    );
+                    assert_eq!(seen.load(Relaxed), checks.len() - 3);
+                    assert_eq!(staged.used(Resource::MemoryBytes), 0);
+                } else {
+                    let copy = result.unwrap();
+                    input.finish().unwrap();
+                    assert_eq!(seen.load(Relaxed), checks.len());
+                    assert_eq!(copy.this(&host, &mut staged, scope), Ok(Some(expected)));
+                }
+            }
         }
     }
 }
@@ -1493,6 +2104,72 @@ fn private_lookup_and_export_reject_replaced_slot() {
     }
 }
 
+/// Neither a shifted class head nor an adjacent private record can
+/// supply a private identity. A fresh view still finds both names.
+#[test]
+fn private_search_requires_the_original_slot_and_owner() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 4)).unwrap();
+        let outer = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let inner = env.nest_checked(&host, &mut budget, outer).unwrap();
+        let mut group = env.declarations(inner).unwrap();
+        let y = group.private(&host, &mut budget, Y).unwrap().unwrap();
+        let x = group.private(&host, &mut budget, X).unwrap().unwrap();
+        group.commit(&host, &mut budget).unwrap();
+        *host.exposed.lock().unwrap() = View::ShiftReadOnce;
+        assert_eq!(env.check_private(y), Err(Fault::InvalidState));
+        *host.exposed.lock().unwrap() = View::ShiftReadOnce;
+        assert_eq!(
+            env.resolve_private(&host, &mut budget, outer, X),
+            Err(Fault::InvalidState)
+        );
+        assert_eq!(env.resolve_private(&host, &mut budget, outer, X), Ok(None));
+        assert_eq!(env.check_private(x), Ok((inner, X)));
+        assert_eq!(env.check_private(y), Ok((inner, Y)));
+        let mut group = env.declarations(inner).unwrap();
+        assert_eq!(group.private(&host, &mut budget, Y), Ok(None));
+    }
+}
+
+/// A restored private chain must reject an older duplicate even when
+/// the immediately preceding name has a smaller interned ID.
+#[test]
+fn restore_rejects_a_nonadjacent_private_duplicate() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 4)).unwrap();
+        let scope = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+        let mut batch = env.declarations(scope).unwrap();
+        for name in [Y, X, StringId::new(2)] {
+            batch.private(&host, &mut budget, name).unwrap().unwrap();
+        }
+        batch.commit(&host, &mut budget).unwrap();
+        let mut tape = Tape::default();
+        let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let saved = out.finish().unwrap();
+        assert_eq!(tape.0.pop_back(), Some(Atom::U32(2)));
+        tape.0.push_back(Atom::U32(Y.index()));
+        let (mut input, mut target) = Decoder::new(&host, &mut tape, &saved, &policy, 1).unwrap();
+        let result = done(Environments::read_linked_snapshot(
+            &host,
+            &mut target,
+            &mut input,
+            |_| Ok(true),
+            |_, _| Ok(false),
+            |_| Ok(true),
+            |_, _, _| Ok(false),
+        ));
+        assert_eq!(result.err(), Some(SnapshotError::Invalid));
+        assert_eq!(target.used(Resource::MemoryBytes), 0);
+    }
+}
+
 /// A related allocation cannot publish an intermediate environment growth
 /// on refusal or cancellation. Spent work survives a safe retry.
 #[test]
@@ -1532,6 +2209,79 @@ fn grouped_growth() {
         done(env.reserve(&host, &mut budget, 1)).unwrap();
         assert_eq!(budget.used(Resource::MemoryBytes), 2 * bytes);
         assert_eq!(env.outer(id), Ok(Some(GLOBAL)));
+    }
+}
+
+/// Overflow in the requested count or record index precedes host allocation
+/// and related work, even when all memory quotas are disabled.
+#[test]
+fn impossible_growth_preserves_scopes() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for additional in [usize::MAX, usize::MAX - 1] {
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, 1)).unwrap();
+            let child = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
+            *host.response.lock().unwrap() = Response::Refused;
+            let growth = done(env.reserve_with(&host, &mut budget, additional, async |_| {
+                panic!("related work started after overflow")
+            }));
+            assert_eq!(growth, Err(Fault::Overflow));
+            assert_eq!(
+                budget.used(Resource::MemoryBytes),
+                size_of::<EnvironmentSlot>()
+            );
+
+            assert_eq!(env.outer(child), Ok(Some(GLOBAL)));
+        }
+    }
+}
+
+/// Growth admits related work only after copying every live scope. A quota
+/// that covers just the first chunk preserves the old chain and spent fuel.
+#[test]
+fn grouped_growth_requires_the_complete_copy() {
+    const COUNT: usize = 257;
+    for preset in [Policy::default(), Policy::permissive()] {
+        for fuel in [COUNT - 1, COUNT] {
+            let mut policy = preset.clone();
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let host = TestHost::default();
+            let mut budget = Budget::new(&policy);
+            let mut env = Environments::new();
+            done(env.reserve(&host, &mut budget, COUNT)).unwrap();
+            let mut scope = GLOBAL;
+            for _ in 0..COUNT {
+                scope = env.nest_checked(&host, &mut budget, scope).unwrap();
+            }
+            let mut prepared = false;
+            let growth = done(env.reserve_with(&host, &mut budget, 1, async |meter| {
+                assert_eq!(meter.used(Resource::Fuel), COUNT);
+                prepared = true;
+                Ok(())
+            }));
+            let bytes = COUNT * size_of::<EnvironmentSlot>();
+            if fuel == COUNT {
+                assert_eq!(growth, Ok(()));
+                assert!(prepared);
+                assert_eq!(budget.used(Resource::MemoryBytes), 2 * bytes);
+                let child = env.nest_checked(&host, &mut budget, scope).unwrap();
+                assert_eq!(env.outer(child), Ok(Some(scope)));
+            } else {
+                assert_eq!(growth, Err(Fault::Exhausted(Resource::Fuel)));
+                assert!(!prepared);
+                assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+                host.cancelled.store(true, Relaxed);
+                assert_eq!(budget.check(&host), Err(Fault::Exhausted(Resource::Fuel)));
+            }
+
+            assert_eq!(budget.used(Resource::Fuel), fuel);
+            for _ in 0..COUNT {
+                scope = env.outer(scope).unwrap().unwrap();
+            }
+            assert_eq!(scope, GLOBAL);
+        }
     }
 }
 
@@ -2040,7 +2790,7 @@ fn snapshot_of_deleted_eval_bindings() {
     done(env.reserve(&host, &mut budget, 6)).unwrap();
     let outer = env.nest_checked(&host, &mut budget, GLOBAL).unwrap();
     let child = env.nest_checked(&host, &mut budget, outer).unwrap();
-    let create = |env: &mut Environments<TestHost>, meter: &mut Budget| {
+    let create = |env: &mut Environments, meter: &mut Budget| {
         let mut group = env.eval_declarations(&host, meter, child, outer).unwrap();
         let id = group
             .create(&host, meter, X, BindingKind::EvalVar, Some(Value::Null))
@@ -2447,7 +3197,12 @@ fn unique_module_results() {
         let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
         env.write_snapshot(&mut out).unwrap();
         let checkpoint = out.finish().unwrap();
-        for change in [Some((23, 12)), Some((72, 71)), None] {
+        for (change, refuse_second) in [
+            (Some((23, 12)), false),
+            (Some((72, 71)), false),
+            (None, true),
+            (None, false),
+        ] {
             let mut tape = data.clone();
             if let Some((value, replacement)) = change {
                 let old = tape
@@ -2459,6 +3214,7 @@ fn unique_module_results() {
             }
             let (mut input, mut staged) =
                 Decoder::new(&host, &mut tape, &checkpoint, &policy, 1).unwrap();
+            let mut seen = Vec::new();
             let result = done(Environments::read_linked_snapshot(
                 &host,
                 &mut staged,
@@ -2466,21 +3222,114 @@ fn unique_module_results() {
                 |_| Ok(true),
                 |_, _| Ok(false),
                 |link| {
-                    Ok(matches!(
-                        link,
-                        jillclimb_environment::SnapshotLink::Module(_)
-                    ))
+                    let jillclimb_environment::SnapshotLink::Module(module) = link else {
+                        return Ok(false);
+                    };
+                    seen.push(module.program());
+                    if refuse_second && module.program() == 23 {
+                        return Err(Fault::Capacity);
+                    }
+                    Ok(true)
                 },
                 |_, _, _| Ok(false),
             ));
+
             if change.is_some() {
+                // Reject a duplicate before sending it to the external validator.
+                assert_eq!(seen, [12]);
                 assert!(matches!(result, Err(SnapshotError::Invalid)));
                 assert_eq!(staged.used(Resource::MemoryBytes), 0);
+            } else if refuse_second {
+                assert_eq!(seen, [12, 23]);
+                assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
+                assert_eq!(staged.used(Resource::MemoryBytes), 0);
             } else {
+                assert_eq!(seen, [12, 23]);
                 let restored = result.unwrap();
                 input.finish().unwrap();
                 assert_eq!(restored.module_evaluation(12, work), Ok(Some(two)));
                 assert_eq!(restored.module_evaluation(23, work), Ok(Some(one)));
+            }
+        }
+    }
+}
+
+/// Retained results still need validation once the job queue is empty.
+/// Every scope costs work, and cancellation or a short budget must stop
+/// the scan before the next module and prevent decoder completion.
+#[test]
+fn revalidate_retained_modules_without_jobs() {
+    use jillclimb_environment::SnapshotLink;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut env = Environments::new();
+        done(env.reserve(&host, &mut budget, 3)).unwrap();
+        budget.spend(&host, Resource::Modules, 2).unwrap();
+        let first = env.nest_module(&host, &mut budget, 0).unwrap();
+        let block = env.nest_checked(&host, &mut budget, first).unwrap();
+        let second = env.nest_module(&host, &mut budget, 1).unwrap();
+        let result = ObjectId::new(4);
+        assert_eq!(
+            env.start_module(&host, &mut budget, block, 0, result),
+            Err(Fault::InvalidState)
+        );
+        env.start_module(&host, &mut budget, first, 0, result)
+            .unwrap();
+        let expected = [(0, Some(result)), (1, None)];
+        let mut data = Tape::default();
+        let mut out = Encoder::new(&host, &mut data, &budget, 1).unwrap();
+        env.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+
+        // A scan can be cancelled between records without charging guest fuel.
+        for cancel in [true, false] {
+            let mut ceiling = policy.clone();
+            ceiling.set(
+                Resource::Fuel,
+                Limit::Finite(checkpoint.budget().used(Resource::Fuel)),
+            );
+            let mut tape = data.clone();
+            let (mut input, mut staged) =
+                Decoder::new(&host, &mut tape, &checkpoint, &ceiling, 1).unwrap();
+            assert_eq!(input.expected(Resource::Jobs), 0);
+            staged.spend(&host, Resource::Modules, 2).unwrap();
+            let mut links = expected.into_iter();
+            let restored = done(Environments::read_linked_snapshot(
+                &host,
+                &mut staged,
+                &mut input,
+                |_| Ok(false),
+                |_, _| Ok(false),
+                |link| {
+                    let SnapshotLink::Module(module) = link else {
+                        return Ok(false);
+                    };
+                    Ok(links.next() == Some((module.program(), module.evaluation())))
+                },
+                |_, _, _| Ok(false),
+            ))
+            .unwrap();
+            assert_eq!(links.next(), None);
+            input.reconcile(&staged).unwrap();
+            let mut checked = Vec::new();
+            let scan = restored.check_realm_scopes(&mut input, |_, module| {
+                checked.push((module.program(), module.evaluation()));
+                host.cancelled.store(cancel, Relaxed);
+                Ok(())
+            });
+            if cancel {
+                assert_eq!(checked, expected[..1]);
+                host.cancelled.store(false, Relaxed);
+                assert_eq!(scan, Err(SnapshotError::Fault(Fault::Cancelled)));
+                assert_eq!(input.finish(), scan);
+            } else {
+                scan.unwrap();
+                assert_eq!(checked, expected);
+                input.finish().unwrap();
+                assert_eq!(restored.outer(block), Ok(Some(first)));
+                assert_eq!(restored.outer(second), Ok(Some(GLOBAL)));
             }
         }
     }

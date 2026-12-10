@@ -46,7 +46,10 @@ fn parses_iso() {
 fn parses_month_first() {
     for (input, iso) in [
         ("1/1/2007 1:11:11", "2007-01-01T01:11:11Z"),
-        ("2/9/0099", "0099-02-09"),
+        ("2/9/0099", "1999-02-09"),
+        ("1970/1/1", "1970"),
+        ("1/1/70", "1970"),
+        ("1/1/19700", "+019700-01-01"),
         ("12/31/1969 24:00", "1970"),
         ("02/29/2000 01:02:03.4+02:00", "2000-02-28T23:02:03.400Z"),
     ] {
@@ -57,10 +60,7 @@ fn parses_month_first() {
         "0/1/1970",
         "1/0/1970",
         "1/32/1970",
-        "1970/1/1",
-        "1/1/70",
         "1/1970",
-        "1/1/19700",
         "1/1/1970T00:00",
         "1/1/1970 1:60",
         "1/1/1970 24:01",
@@ -267,4 +267,100 @@ fn invalid_complete_dates() {
     ] {
         assert_eq!(millis(input), None, "{input}");
     }
+}
+
+/// Short years use a fixed century cutoff only in slash and month-name dates.
+/// A first number in 1 through 31 stays a month or day, even when padded.
+#[test]
+fn slash_and_named_dates() {
+    for (text, expected) in [
+        ("1/1/00", 946_684_800_000),
+        ("01/02/0001", 978_393_600_000),
+        ("0001/01/02", 1_009_843_200_000),
+        ("1/1/49", 2_493_072_000_000),
+        ("50/1/1", -631_152_000_000),
+        ("jAn 1 70", 0),
+        ("1 70 jan", 0),
+        ("1970 1 JAN", 0),
+        ("jan 0 1", 946_684_800_000),
+        ("1 JAN 100", -59_011_459_200_000),
+        ("1/1/999", -30_641_760_000_000),
+        ("1970/2/30", 5_184_000_000),
+        ("29 FEB 1900", -2_203_891_200_000),
+        ("275760 sep 13", LIMIT),
+    ] {
+        assert_eq!(millis(text), Some(expected), "{text}");
+    }
+    for (month, name) in [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let month = month + 1;
+        for year in 0..100 {
+            let full = year + if year < 50 { 2000 } else { 1900 };
+            let expected = millis(&format!("{full}-{month:02}-28")).unwrap();
+            for text in [
+                format!("{month}/28/{year}"),
+                format!("{name} 28 {year}"),
+                format!("28 {name} {year}"),
+                format!("28 {year} {name}"),
+            ] {
+                assert_eq!(millis(&text), Some(expected), "{text}");
+            }
+            if year == 0 || year > 31 {
+                for text in [
+                    format!("{year}/{month}/28"),
+                    format!("{name} {year} 28"),
+                    format!("{year} {name} 28"),
+                    format!("{year} 28 {name}"),
+                ] {
+                    assert_eq!(millis(&text), Some(expected), "{text}");
+                }
+            }
+        }
+    }
+}
+
+/// The fallback consumes exactly three ASCII fields and cannot reinterpret
+/// invalid ISO strings, clipped instants, or missing or duplicated months.
+#[test]
+fn invalid_short_dates() {
+    for text in [
+        "99/1/99",
+        "13/13/13",
+        "0/10/0",
+        "31/1/1",
+        "70/0/1",
+        "jan 0 0",
+        "jan 1999 1999",
+        "275760/9/14",
+        "1/1/1000000",
+        "1 jan jan",
+        "1 1 70",
+        "1-1-70",
+        "jan/1/70",
+        "1/1 70",
+        "1/1/",
+        "1//1/70",
+        "/1/70",
+        "1  jan 70",
+        "1 jan 70 ",
+        "1/1/70/1",
+        "1/1/70Z",
+        "1/1/+70",
+        "1/1/70\0",
+        "１/1/70",
+        "1 Ĵan 70",
+        "1 zzz 70",
+        "1 march 70",
+        "1970-00-01",
+        "-000000-01-01",
+        "+275760-09-14",
+        "1970-01-01T24:01Z",
+    ] {
+        assert_eq!(millis(text), None, "{text:?}");
+    }
+    assert_eq!(parse(&[49, 32, 74, 0xd800, 110, 32, 55, 48]), None);
 }

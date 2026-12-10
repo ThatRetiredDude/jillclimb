@@ -2,9 +2,11 @@
 
 #![no_std]
 
-use jillclimb_parse_core::{Action, Error, Mark, ParseError, Reader, Rule};
+use core::convert::Infallible;
+
+use jillclimb_parse_core::{Action, Error, GrammarSyntax, Mark, ParseError, Reader, Rule};
 use jillclimb_parse_name::{Method, method_prefix, static_name};
-use jillclimb_policy::{Budget, Host, Resource};
+use jillclimb_policy::{Budget, Cancellation, Resource};
 use jillclimb_syntax::{Id, Kind, Node, Span};
 
 // Each element, spread operand, property value and computed name is an
@@ -188,11 +190,12 @@ struct Resolver<'a, H> {
     nodes: &'a mut [Node],
     host: &'a H,
     budget: &'a mut Budget,
+    invalid_yield: Option<InvalidYield>,
 }
 
-impl<H: Host> Resolver<'_, H> {
-    fn node(&mut self, id: Id) -> Result<Node, ParseError<H::Error>> {
-        self.budget.charge(self.host, Resource::ParseWork, 1)?;
+impl<H: Cancellation> Resolver<'_, H> {
+    fn node(&mut self, id: Id) -> Result<Node, ParseError<Infallible>> {
+        self.budget.spend(self.host, Resource::ParseWork, 1)?;
         let node = *self.nodes.get(id.index()).ok_or(Error::InvalidState)?;
         if node.first_child.is_some_and(|child| child >= id)
             || node.next.is_some_and(|next| next <= id)
@@ -214,13 +217,13 @@ impl<H: Host> Resolver<'_, H> {
         node.token.text(self.source).ok_or(Error::InvalidState)
     }
 
-    fn name(&mut self, node: Node, name: &str) -> Result<bool, ParseError<H::Error>> {
+    fn name(&mut self, node: Node, name: &str) -> Result<bool, ParseError<Infallible>> {
         let bytes = self.token(node)?.len();
-        self.budget.charge(self.host, Resource::ParseWork, bytes)?;
+        self.budget.spend(self.host, Resource::ParseWork, bytes)?;
         Ok(static_name(self.source, node, name)?)
     }
 
-    fn visit(&mut self, node: Node) -> Result<(), ParseError<H::Error>> {
+    fn visit(&mut self, node: Node) -> Result<(), ParseError<Infallible>> {
         let kind = node.kind;
         if kind == Kind::Object {
             self.object(node)?;
@@ -246,7 +249,7 @@ impl<H: Host> Resolver<'_, H> {
                 self.node(lhs)?.kind,
                 Kind::Var | Kind::Let | Kind::Const | Kind::Using | Kind::AwaitUsing
             ) {
-                self.target(lhs, Target::Assignment)?;
+                self.target(lhs, Target::Iteration)?;
             }
         }
         Ok(())
@@ -254,7 +257,7 @@ impl<H: Host> Resolver<'_, H> {
 
     // The object-initializer early errors do not apply when the same
     // production covers an assignment or binding pattern (ECMA-262 §13.2.5).
-    fn object(&mut self, node: Node) -> Result<(), ParseError<H::Error>> {
+    fn object(&mut self, node: Node) -> Result<(), ParseError<Infallible>> {
         let mut proto = false;
         let mut item = node.first_child;
         while let Some(id) = item {
@@ -274,13 +277,13 @@ impl<H: Host> Resolver<'_, H> {
             } else if property.kind == Kind::Shorthand
                 && self.node(first(property)?)?.kind == Kind::DefaultValue
             {
-                return Err(invalid(property).into());
+                return Err(diagnostic(property, GrammarSyntax::ShorthandInitializer).into());
             }
         }
         Ok(())
     }
 
-    fn pattern(&mut self, node: Node, mode: Target) -> Result<(), ParseError<H::Error>> {
+    fn pattern(&mut self, node: Node, mode: Target) -> Result<(), ParseError<Infallible>> {
         let object = matches!(node.kind, Kind::ObjectPattern | Kind::ObjectBinding);
         let mut item = node.first_child;
         while let Some(id) = item {
@@ -330,11 +333,12 @@ impl<H: Host> Resolver<'_, H> {
 
     // Grouping preserves references and Annex B.3.9 call targets, but
     // a parenthesized literal cannot cover an assignment pattern.
-    fn target(&mut self, mut id: Id, mut mode: Target) -> Result<(), ParseError<H::Error>> {
+    fn target(&mut self, mut id: Id, mut mode: Target) -> Result<(), ParseError<Infallible>> {
+        let iteration = mode == Target::Iteration;
         let mut node = self.node(id)?;
         while node.kind == Kind::Group {
             mode = match mode {
-                Target::Assignment | Target::Update => Target::Update,
+                Target::Iteration | Target::Assignment | Target::Update => Target::Update,
                 Target::Pattern | Target::Simple => Target::Simple,
                 Target::Binding | Target::Name => return Err(invalid(node).into()),
             };
@@ -348,9 +352,13 @@ impl<H: Host> Resolver<'_, H> {
             (Target::Binding, Kind::Array | Kind::ArrayBinding) => Kind::ArrayBinding,
             (Target::Binding, Kind::Object | Kind::ObjectBinding) => Kind::ObjectBinding,
             (Target::Binding | Target::Name, _) => return Err(invalid(node).into()),
-            (Target::Assignment | Target::Pattern, Kind::Array) => Kind::ArrayPattern,
-            (Target::Assignment | Target::Pattern, Kind::Object) => Kind::ObjectPattern,
-            (Target::Assignment | Target::Update, Kind::Call)
+            (Target::Iteration | Target::Assignment | Target::Pattern, Kind::Array) => {
+                Kind::ArrayPattern
+            }
+            (Target::Iteration | Target::Assignment | Target::Pattern, Kind::Object) => {
+                Kind::ObjectPattern
+            }
+            (Target::Iteration | Target::Assignment | Target::Update, Kind::Call)
                 if !node.strict && self.node(first(node)?)?.kind != Kind::Super =>
             {
                 return Ok(());
@@ -362,6 +370,17 @@ impl<H: Host> Resolver<'_, H> {
                 }
                 return Ok(());
             }
+            (Target::Pattern, Kind::Yield | Kind::YieldStar) if node.first_child.is_some() => {
+                // A yield operand is an AssignmentExpression even inside a
+                // cover pattern. Check it once in the usual reverse pass
+                // before reporting the invalid target.
+                self.invalid_yield.get_or_insert(InvalidYield {
+                    first: usize::try_from(node.subtree_start).map_err(|_| Error::Overflow)?,
+                    offset: usize::try_from(node.span.start).map_err(|_| Error::Overflow)?,
+                });
+                return Ok(());
+            }
+            _ if iteration => return Err(diagnostic(node, GrammarSyntax::InvalidForTarget).into()),
             _ => return Err(invalid(node).into()),
         };
         self.classify(id, kind)?;
@@ -374,9 +393,15 @@ enum Target {
     Binding,
     Name,
     Assignment,
+    Iteration,
     Update,
     Pattern,
     Simple,
+}
+
+struct InvalidYield {
+    first: usize,
+    offset: usize,
 }
 
 /// Resolve cover grammar after strictness propagation and before checking
@@ -387,19 +412,25 @@ pub fn resolve<H>(
     budget: &mut Budget,
     source: &str,
     nodes: &mut [Node],
-) -> Result<(), ParseError<H::Error>>
+) -> Result<(), ParseError<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
     let mut resolver = Resolver {
         source,
         nodes,
         host,
         budget,
+        invalid_yield: None,
     };
     for index in (0..resolver.nodes.len()).rev() {
         let node = resolver.node(Id::new(index).ok_or(Error::Overflow)?)?;
         resolver.visit(node)?;
+        if let Some(rejected) = &resolver.invalid_yield
+            && index <= rejected.first
+        {
+            return Err(ParseError::Syntax(rejected.offset));
+        }
     }
     Ok(())
 }
@@ -411,6 +442,13 @@ fn first(node: Node) -> Result<Id, Error> {
 fn invalid(node: Node) -> Error {
     match usize::try_from(node.span.start) {
         Ok(position) => Error::Syntax(position),
+        Err(_) => Error::Overflow,
+    }
+}
+
+fn diagnostic(node: Node, cause: GrammarSyntax) -> Error {
+    match usize::try_from(node.span.start) {
+        Ok(offset) => Error::Grammar { offset, cause },
         Err(_) => Error::Overflow,
     }
 }

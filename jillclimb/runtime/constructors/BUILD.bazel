@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "constructors",
+    src = "lib.rs",
+    forbidden_deps = [
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/realm_permission",
+        "//jillclimb/runtime/registers",
+    ],
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites/builtin_work:__pkg__",
+        "//tests/suites/proxy_builtin:__pkg__",
+        "//tests/suites/vm_forward:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/value",
+    ],
+)

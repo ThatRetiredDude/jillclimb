@@ -14,7 +14,9 @@ use jillclimb_interpreter::{
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 #[derive(Default)]
-struct Clock(AtomicI64);
+struct Clock {
+    timer: Timer,
+}
 
 impl Host for Clock {
     type Error = TryReserveError;
@@ -22,6 +24,21 @@ impl Host for Clock {
     fn cancelled(&self) -> bool {
         false
     }
+}
+
+impl jillclimb_interpreter::ClockHost<TryReserveError> for Clock {
+    type Clock = Timer;
+
+    fn clock(&self) -> &Self::Clock {
+        &self.timer
+    }
+}
+
+#[derive(Default)]
+struct Timer(AtomicI64);
+
+impl jillclimb_interpreter::Clock for Timer {
+    type Error = TryReserveError;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
         Ok(Some(self.0.load(Ordering::Relaxed)))
@@ -29,7 +46,7 @@ impl Host for Clock {
 }
 
 impl ExtensionHost for Clock {}
-implement_storage!(Clock);
+implement_storage!(Clock; clock);
 
 fn script(source: &str) -> Program<Vec<u8>> {
     run(compile(
@@ -175,7 +192,7 @@ fn interleaved_notifications_and_expiry() {
                 let mut expected = 1;
                 for (step, action) in (0..).zip(actions.into_iter().chain([2; 4])) {
                     let now = step / 2;
-                    clock.0.store(now, Ordering::Relaxed);
+                    clock.timer.0.store(now, Ordering::Relaxed);
                     if action < 2 {
                         let count = if let Some(i) =
                             waits.iter().position(|&(id, _)| (id - 1) % 2 == action)

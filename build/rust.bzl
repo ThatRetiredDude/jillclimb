@@ -8,7 +8,10 @@ load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "ru
 load("//build:inventory.bzl", "InterpreterTree", "check_invocations", "rust_inventory")
 load("//build/toolchains:coverage.bzl", "coverage_flags")
 
-_Interpreter = provider(doc = "A library built by interpreter_library.")
+_Interpreter = provider(fields = {
+    "tree": "The policy target that owns this library.",
+    "services": "Host services reachable within the tree, keyed by canonical label.",
+})
 
 def _core_only_impl(_settings, _attr):
     return {
@@ -38,6 +41,29 @@ tool_checks = rule(
     },
 )
 
+def _dependency_policy(ctx, lib):
+    # Propagate services within their owning tree. Crossing an engine
+    # boundary is governed by interpreter_tree.
+    services = {}
+    for dep in ctx.attr.deps:
+        if dep[_Interpreter].tree == ctx.attr.tree.label:
+            services.update(dep[_Interpreter].services)
+    if sorted(services) != sorted(ctx.attr.uses_services):
+        fail("%s declares uses_services = %s but reaches %s" % (ctx.label, ctx.attr.uses_services, sorted(services)))
+    if ctx.attr.host_service:
+        services[str(ctx.label)] = True
+
+    if ctx.attr.limit_deps or ctx.attr.forbidden_deps:
+        # Use the transitioned Rust closure. Import aliases do not change
+        # the owning target. Strip the private suffix to match public labels.
+        reached = {str(c.owner).removesuffix("_core_only"): True for c in lib[rust_common.dep_info].transitive_crates.to_list()}
+        if ctx.attr.limit_deps and sorted(reached) != sorted(ctx.attr.expected_deps):
+            fail("%s declares expected_deps = %s but reaches %s" % (ctx.label, ctx.attr.expected_deps, sorted(reached)))
+        for forbidden in ctx.attr.forbidden_deps:
+            if forbidden in reached:
+                fail("%s must stay independent of %s" % (ctx.label, forbidden))
+    return _Interpreter(tree = ctx.attr.tree.label, services = services)
+
 def _boundary_impl(ctx):
     lib = ctx.attr.lib[0]
     checked_sysroot = ctx.attr._verify[0][DefaultInfo].files
@@ -45,10 +71,10 @@ def _boundary_impl(ctx):
     package = ctx.label.package
     if not any([package == p or package.startswith(p + "/") for p in tree.roots]):
         fail("%s is outside the roots of %s" % (ctx.label, ctx.attr.tree.label))
-    check_invocations(lib, tree.prefix, core_root = checked_sysroot.to_list()[0].root.path, tree = tree)
+    check_invocations(ctx, lib, tree.prefix, core_root = checked_sysroot.to_list()[0].root.path, tree = tree)
     groups = lib[OutputGroupInfo]
     return [
-        _Interpreter(),
+        _dependency_policy(ctx, lib),
         lib[DefaultInfo],
         lib[rust_common.crate_info],
         lib[rust_common.dep_info],
@@ -63,7 +89,12 @@ def _boundary_impl(ctx):
 _boundary = rule(
     implementation = _boundary_impl,
     attrs = {
-        "deps": attr.label_list(providers = [_Interpreter]),
+        "deps": attr.label_list(cfg = _core_only, providers = [_Interpreter]),
+        "host_service": attr.bool(),
+        "uses_services": attr.string_list(),
+        "limit_deps": attr.bool(),
+        "expected_deps": attr.string_list(),
+        "forbidden_deps": attr.string_list(),
         "tree": attr.label(providers = [InterpreterTree], mandatory = True),
         "_tool_checks": attr.label(cfg = "exec", default = "//build:tool_checks"),
         "_verify": attr.label(cfg = _core_only, default = "//build/toolchains:verify"),
@@ -114,6 +145,7 @@ def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
             "//conditions:default": [],
         })
     instrumentation = select({
+        "//build:branch_coverage": coverage_flags("$(BINDIR)", profile == "interpreter", branch = True),
         "//build:source_coverage": coverage_flags("$(BINDIR)", profile == "interpreter"),
         "//conditions:default": [],
     })
@@ -154,7 +186,27 @@ def _crate_name(name, library, namespace):
         fail("the Rust rules supply the crate prefix: //%s:%s" % (package, name))
     return prefix + suffix
 
-def interpreter_library(name, src, deps = [], visibility = None, compile_data = [], namespace = None):
+def _labels(names):
+    # These comparisons must not add dependency edges to the Rust graph.
+    return [str(native.package_relative_label(n)) for n in names]
+
+def interpreter_library(
+        name,
+        src,
+        deps = [],
+        visibility = None,
+        compile_data = [],
+        namespace = None,
+        host_service = False,
+        uses_services = [],
+        expected_deps = None,
+        forbidden_deps = []):
+    """Build a core-only library. Dependency checks include indirect imports.
+
+    A host_service must be listed in uses_services by consumers within its
+    tree. For a small interface, expected_deps fixes its entire Rust closure.
+    Use forbidden_deps to keep a larger consumer independent of specific APIs.
+    """
     tree = native.package_name().split("/")[0]
     suffix = "interpreter" if tree == native.package_name() else name
     _check_library_name(name)
@@ -176,6 +228,11 @@ def interpreter_library(name, src, deps = [], visibility = None, compile_data = 
         lib = ":" + inner,
         tree = "//%s:rust_tree" % tree,
         deps = deps,
+        host_service = host_service,
+        uses_services = _labels(uses_services),
+        limit_deps = expected_deps != None,
+        expected_deps = _labels(expected_deps or []),
+        forbidden_deps = _labels(forbidden_deps),
         visibility = visibility,
     )
 

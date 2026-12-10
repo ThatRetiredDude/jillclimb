@@ -10,3 +10,13 @@ host_test(
         "//tests/suites/snapshot_examples",
     ],
 )
+
+host_test(
+    name = "links_test",
+    size = "small",
+    src = "links.rs",
+    deps = [
+        "//jillclimb/runtime/property_index",
+        "//jillclimb/runtime/value",
+    ],
+)

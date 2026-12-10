@@ -12,9 +12,9 @@ use jillclimb_interpreter::bytecode::{
     BytecodeError, CallKind, ConstantId, FunctionKind, Instruction, ModuleEntry, Register,
 };
 use jillclimb_interpreter::{
-    CacheError, CacheReader, CacheRecord, CodeHost, CompileOptions, ExecutionError, Fault, Goal,
-    Host, Limit, PatternHost, PatternSlot, Policy, Program, Realm, Resource, Value,
-    VerificationSlot, compile, export_cache, import_cache,
+    CacheError, CacheReader, CacheRecord, CompileOptions, ExecutionError, Fault, Goal, Host,
+    ImageHost, Limit, PatternHost, PatternSlot, Policy, Program, Realm, Resource, Value,
+    VerificationHost, VerificationSlot, compile, export_cache, import_cache,
 };
 
 struct Edited<R> {
@@ -44,9 +44,17 @@ enum Scratch {
     Pattern,
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum View {
+    Intact,
+    Short,
+    ShortAndCancel,
+}
+
 struct CancelOnRelease {
     scratch: Scratch,
     cancelled: Arc<AtomicBool>,
+    view: View,
 }
 
 impl CancelOnRelease {
@@ -58,6 +66,8 @@ impl CancelOnRelease {
             slots: jillclimb_host::storage(count)?,
             cancelled: Arc::clone(&self.cancelled),
             signal,
+            view: self.view,
+            admitted: false,
         })
     }
 }
@@ -70,13 +80,17 @@ impl Host for CancelOnRelease {
     }
 }
 
-impl CodeHost for CancelOnRelease {
+impl ImageHost for CancelOnRelease {
+    type Error = <Self as Host>::Error;
     type BytecodeBuffer = Tracked<u8>;
-    type VerificationSlots = Tracked<VerificationSlot>;
-
     async fn bytecode_buffer(&self, count: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
         self.buffer(count, false)
     }
+}
+
+impl VerificationHost for CancelOnRelease {
+    type Error = <Self as Host>::Error;
+    type VerificationSlots = Tracked<VerificationSlot>;
 
     async fn verification_slots(
         &self,
@@ -87,6 +101,7 @@ impl CodeHost for CancelOnRelease {
 }
 
 impl PatternHost for CancelOnRelease {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Tracked<PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -98,6 +113,8 @@ struct Tracked<T> {
     slots: Vec<T>,
     cancelled: Arc<AtomicBool>,
     signal: bool,
+    view: View,
+    admitted: bool,
 }
 
 impl<T> AsRef<[T]> for Tracked<T> {
@@ -108,6 +125,14 @@ impl<T> AsRef<[T]> for Tracked<T> {
 
 impl<T> AsMut<[T]> for Tracked<T> {
     fn as_mut(&mut self) -> &mut [T] {
+        if self.signal && self.admitted && self.view != View::Intact {
+            if self.view == View::ShortAndCancel {
+                self.cancelled.store(true, Relaxed);
+            }
+            let end = self.slots.len() - 1;
+            return &mut self.slots[..end];
+        }
+        self.admitted = true;
         &mut self.slots
     }
 }
@@ -344,6 +369,7 @@ fn cancel_during_scratch_release() {
             let host = CancelOnRelease {
                 scratch,
                 cancelled: Arc::default(),
+                view: View::Intact,
             };
             for change in [None, Some(edit)] {
                 let mut input = Edited {
@@ -381,6 +407,44 @@ fn cancel_during_scratch_release() {
         let imported = replay(&program, &policy);
         assert_eq!(
             run(Realm::new(&Local, &policy).execute(&imported)).unwrap(),
+            Value::Number(42.0)
+        );
+    }
+}
+
+/// A resized verifier view fails before its destructor can cancel import.
+/// Cancellation during the borrow still takes precedence over a short view.
+#[test]
+fn changing_scratch_before_release() {
+    let source = "{let x=42; /abc/g; x;}";
+    let options = CompileOptions::default();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let program = run(compile(&Local, source, options, &policy)).unwrap();
+        for scratch in [Scratch::Pattern, Scratch::Flow] {
+            for (view, expected) in [
+                (View::Short, Fault::Capacity),
+                (View::ShortAndCancel, Fault::Cancelled),
+            ] {
+                let host = CancelOnRelease {
+                    scratch,
+                    view,
+                    cancelled: Arc::default(),
+                };
+                let result = run(import_cache(
+                    &host,
+                    source,
+                    options,
+                    &policy,
+                    &mut export_cache(&program),
+                ));
+                assert_eq!(result.err(), Some(CacheError::Fault(expected)));
+                assert!(host.cancelled());
+                assert_eq!(Arc::strong_count(&host.cancelled), 1);
+            }
+        }
+        let retried = replay(&program, &policy);
+        assert_eq!(
+            run(Realm::new(&Local, &policy).execute(&retried)).unwrap(),
             Value::Number(42.0)
         );
     }

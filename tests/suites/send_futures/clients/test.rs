@@ -79,12 +79,12 @@ fn admission_closure_must_be_send() {
 
         fn schedule<H: Host>(budget: &mut Budget, host: &H) {
             let token = std::rc::Rc::new(());
-            let _ = budget.host_call(host, || ready(Ok(())));
+            let _ = budget.host_call(host, || ready(Ok::<_, H::Error>(())));
             drop(token);
         }
         "#,
-        "|| ready(Ok(()))",
-        "|| ready(Ok(*token))",
+        "|| ready(Ok::<_, H::Error>(()))",
+        "|| ready(Ok::<_, H::Error>(*token))",
         "E0277",
     );
 }
@@ -101,11 +101,92 @@ fn admitted_request_must_be_send() {
         use jillclimb_interpreter::{Budget, Host};
 
         fn schedule<H: Host>(budget: &mut Budget, host: &H) {
-            let _ = budget.host_call(host, || ready(Ok(Arc::new(()))));
+            let _ = budget.host_call(host, || ready(Ok::<_, H::Error>(Arc::new(()))));
         }
         "#,
-        "budget.host_call(host, || ready(Ok(Arc::new(()))))",
-        "budget.host_call(host, || ready(Ok(std::rc::Rc::new(()))))",
+        "budget.host_call(host, || ready(Ok::<_, H::Error>(Arc::new(()))))",
+        "budget.host_call(host, || ready(Ok::<_, H::Error>(std::rc::Rc::new(()))))",
         "E0277",
+    );
+}
+
+/// Grammar providers cannot access the other provider's storage.
+/// Each original request is movable without any execution services.
+#[test]
+fn grammar_services_are_independent() {
+    let source = r#"
+        use jillclimb_interpreter::{NodeHost, ParseFrameHost};
+        fn movable(_: impl Future + Send) {}
+        fn nodes<H: NodeHost>(host: &H) { movable(host.parse_nodes(1)) }
+        fn frames<H: ParseFrameHost>(host: &H) { movable(host.parse_frames(1)) }
+    "#;
+    check(
+        source,
+        "host.parse_nodes(1)",
+        "host.parse_frames(1)",
+        "E0599",
+    );
+    check(
+        source,
+        "host.parse_frames(1)",
+        "host.parse_nodes(1)",
+        "E0599",
+    );
+}
+
+/// Compiling a movable program grants no clock, entropy, dynamic
+/// compilation, module import, secondary realm or execution stack access.
+/// Each selector must also compile with its explicit service bound.
+#[test]
+fn compilation_needs_no_execution_services() {
+    let client = r#"
+        use core::convert::Infallible;
+        use jillclimb_interpreter::{CompileOptions, GrammarAccess, LowerAccess, ParseHost, Policy, compile};
+        fn movable(_: impl Future + Send) {}
+        fn build<H>(host: &H, policy: &Policy)
+        where
+            H: ParseHost + LowerAccess<CodeError = <H as GrammarAccess>::GrammarError>,
+        {
+            movable(compile(host, "1", CompileOptions::default(), policy));
+            let _ = host.is_cancelled();
+        }
+    "#;
+    for (service, request) in [
+        ("ClockHost<Infallible>", "host.clock()"),
+        ("EntropyHost<Infallible>", "host.entropy()"),
+        ("StringCompilationHost", "host.string_compilation()"),
+        ("ImportHost", "host.imports()"),
+        ("SecondaryRealmHost", "host.secondary_realms()"),
+        ("StackHost<()>", "host.frame_provider()"),
+        ("RegisterAccess", "host.register_provider()"),
+    ] {
+        let source = format!(
+            "{client}fn granted<H: jillclimb_interpreter::{service}>(host: &H) {{ let _ = {request}; }}"
+        );
+        check(&source, "host.is_cancelled()", request, "E0599");
+    }
+}
+
+/// Neither a match service nor a pattern service has access to the
+/// other's storage. Both return movable futures without any other services.
+#[test]
+fn pattern_and_match_services_are_independent() {
+    let source = r#"
+        use jillclimb_interpreter::{MatchHost, PatternHost};
+        fn movable(_: impl Future + Send) {}
+        fn pattern<H: PatternHost>(host: &H) { movable(host.regexp_pattern(1)) }
+        fn frames<H: MatchHost>(host: &H) { movable(host.regexp_match(1)) }
+    "#;
+    check(
+        source,
+        "host.regexp_pattern(1)",
+        "host.regexp_match(1)",
+        "E0599",
+    );
+    check(
+        source,
+        "host.regexp_match(1)",
+        "host.regexp_pattern(1)",
+        "E0599",
     );
 }

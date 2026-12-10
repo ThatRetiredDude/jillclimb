@@ -351,3 +351,61 @@ fn sparse_splice_observes_new_proxy() {
         "#,
     );
 }
+
+/// `ArraySetLength` rejects mismatched conversions with a fresh intrinsic
+/// `RangeError` without exposing the value or coercing it again.
+#[test]
+fn invalid_length_diagnostic() {
+    check(
+        r#"
+        const range = RangeError;
+        const a = [5, 6], message = "Array length must be assigned a finite positive integer";
+        globalThis.RangeError = () => { throw 1; };
+        let calls = 0, last;
+        const value = { [Symbol.toPrimitive](hint) {
+            if (hint !== "number") throw 2;
+            return ++calls;
+        } };
+        function rejects(change) {
+            try { change(); return false; } catch (e) {
+                const d = Object.getOwnPropertyDescriptor(e, "message");
+                if (Object.getPrototypeOf(e) !== range.prototype || e === last || !d ||
+                    d.value !== message || !d.writable || d.enumerable || !d.configurable)
+                    return false;
+                last = e;
+                return a.length === 2 && a[1] === 6;
+            }
+        }
+        let ok = rejects(() => { a.length = "private input"; }) &&
+            rejects(() => Reflect.set({}, "length", value, a)) && calls === 2 &&
+            rejects(() => Object.defineProperty(a, "length", { value: 1.5, writable: false })) &&
+            rejects(() => Reflect.defineProperty(new Proxy(a, {}), "length", { value: 2**32 }));
+        a.length = -0;
+        ok && a.length === 0 && !(1 in a)
+        "#,
+    );
+}
+
+/// A failed final length write preserves earlier index writes, but a
+/// read-only assignment must reject before converting the proposed value.
+#[test]
+fn length_failure_order() {
+    check(
+        r#"
+        const a = [], max = 2**32 - 1;
+        a.length = max;
+        let overflow = false;
+        try { a.splice(max, 0, "last"); } catch (e) {
+            overflow = e instanceof RangeError &&
+                e.message === "Array length must be assigned a finite positive integer";
+        }
+        Object.defineProperty(a, "length", { writable: false });
+        const token = {}, value = { valueOf() { throw token; } };
+        let refused = !Reflect.set(a, "length", value), forwarded = false;
+        try { Reflect.defineProperty(a, "length", {value}); } catch (e) {
+            forwarded = e === token;
+        }
+        overflow && refused && forwarded && a.length === max && a[max] === "last"
+        "#,
+    );
+}

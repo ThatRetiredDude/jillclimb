@@ -74,7 +74,7 @@ pub struct Probe<'a> {
     revoked: AtomicBool,
     retargeted: AtomicBool,
     cancel_lookup: AtomicBool,
-    imports: bool,
+    imports: jillclimb_host::Imports,
     escrow: bool,
     asked: AtomicBool,
 }
@@ -89,7 +89,7 @@ impl<'a> Probe<'a> {
             revoked: AtomicBool::new(false),
             retargeted: AtomicBool::new(false),
             cancel_lookup: AtomicBool::new(false),
-            imports: false,
+            imports: jillclimb_host::Imports::new(false),
             escrow: false,
             asked: AtomicBool::new(false),
         }
@@ -107,8 +107,8 @@ impl<'a> Probe<'a> {
     }
 
     /// Permit queued dynamic requests. Each still needs a separate loader.
-    pub fn with_imports(mut self) -> Self {
-        self.imports = true;
+    pub fn with_imports(self) -> Self {
+        self.imports.set(true);
         self
     }
 
@@ -177,10 +177,6 @@ impl<'a> Probe<'a> {
 impl Host for Probe<'_> {
     type Error = io::Error;
 
-    fn allow_dynamic_import(&self) -> bool {
-        self.imports
-    }
-
     fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
@@ -188,7 +184,15 @@ impl Host for Probe<'_> {
 
 impl ExtensionHost for Probe<'_> {}
 
-jillclimb_host::implement_storage!(Probe<'_> => storage);
+impl jillclimb_interpreter::ImportHost for Probe<'_> {
+    type Imports = jillclimb_host::Imports;
+
+    fn imports(&self) -> &Self::Imports {
+        &self.imports
+    }
+}
+
+jillclimb_host::implement_storage!(Probe<'_> => storage; imports);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Purpose {

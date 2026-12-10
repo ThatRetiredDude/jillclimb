@@ -11,9 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_collection::{
-    CollectionHost, CollectionId, CollectionIterator, CollectionSlot, Collections, Kind, Mode,
+    CollectionAccess, CollectionHost, CollectionId, CollectionIterator, CollectionSlot,
+    Collections, KeyedTables, Kind, Mode,
 };
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
     Atom, Checkpoint, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
 };
@@ -33,6 +34,7 @@ impl Host for Store {
 }
 
 impl CollectionHost for Store {
+    type Error = <Self as Host>::Error;
     type CollectionBuffer = Vec<CollectionSlot>;
 
     async fn collection_buffer(&self, slots: usize) -> io::Result<Self::CollectionBuffer> {
@@ -116,7 +118,7 @@ struct TestHost(Arc<Controls>);
 
 impl TestHost {
     fn map(&self, budget: &mut Budget, capacity: usize) -> (Collections<Self>, CollectionId) {
-        let mut tables = Collections::new();
+        let mut tables = KeyedTables::new();
         ready(tables.reserve(self, budget, capacity)).unwrap();
         let id = tables
             .map_entry(self, budget, Value::Null, Value::Null, |_, _| {
@@ -135,6 +137,7 @@ impl Host for TestHost {
 }
 
 impl CollectionHost for TestHost {
+    type Error = <Self as Host>::Error;
     type CollectionBuffer = Buffer;
     async fn collection_buffer(&self, n: usize) -> io::Result<Self::CollectionBuffer> {
         Ok(Buffer {
@@ -147,8 +150,7 @@ impl CollectionHost for TestHost {
 
 #[derive(Default)]
 struct PausedStore<const N: usize> {
-    pause: AtomicBool,
-    refuse: AtomicBool,
+    entries: Entries<N>,
     cancelled: AtomicBool,
 }
 
@@ -160,7 +162,23 @@ impl<const N: usize> Host for PausedStore<N> {
     }
 }
 
-impl<const N: usize> CollectionHost for PausedStore<N> {
+impl<const N: usize> CollectionAccess for PausedStore<N> {
+    type CollectionError = <Self as Host>::Error;
+    type Tables = Entries<N>;
+
+    fn collection_provider(&self) -> &Self::Tables {
+        &self.entries
+    }
+}
+
+#[derive(Default)]
+struct Entries<const N: usize> {
+    pause: AtomicBool,
+    refuse: AtomicBool,
+}
+
+impl<const N: usize> CollectionHost for Entries<N> {
+    type Error = std::sync::mpsc::SendError<[u8; N]>;
     type CollectionBuffer = Vec<CollectionSlot>;
 
     async fn collection_buffer(&self, n: usize) -> Result<Self::CollectionBuffer, Self::Error> {
@@ -194,7 +212,7 @@ impl Fields {
         cursor: CollectionIterator,
     ) -> Result<Checkpoint, SnapshotError<H::Error, io::Error>>
     where
-        H: CollectionHost,
+        H: Host + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
         let mut out = Encoder::new(host, self, budget, 1)?;
         tables.write_snapshot(&mut out)?;
@@ -230,7 +248,7 @@ fn save<H>(
     cursor: CollectionIterator,
 ) -> (Checkpoint, Fields)
 where
-    H: CollectionHost<Error = io::Error>,
+    H: Host<Error = io::Error> + CollectionAccess<CollectionError = io::Error>,
 {
     let mut fields = Fields::default();
     let checkpoint = fields.encode(host, budget, tables, cursor).unwrap();
@@ -252,7 +270,7 @@ fn create<H>(
     index: u32,
 ) -> CollectionId
 where
-    H: CollectionHost<Error = io::Error>,
+    H: CollectionAccess<CollectionError = io::Error>,
 {
     ready(tables.reserve(host, budget, 1)).unwrap();
     let mut id = None;
@@ -271,7 +289,7 @@ where
 fn key_identity() {
     let host = Store::default();
     let mut budget = Budget::new(&Policy::default());
-    let mut tables = Collections::new();
+    let mut tables = KeyedTables::new();
     let id = create(&mut tables, &host, &mut budget, Kind::Map, 10);
     let nan = Value::Number(f64::from_bits(0xfff8_1212_3456_7890));
     let keys = [
@@ -325,7 +343,7 @@ fn key_identity() {
 fn live_order() {
     let host = Store::default();
     let mut budget = Budget::new(&Policy::default());
-    let mut tables = Collections::new();
+    let mut tables = KeyedTables::new();
     let id = create(&mut tables, &host, &mut budget, Kind::Map, 10);
     let [a, b, c] = [Value::Null, Value::Number(1.0), Value::Undefined];
     let mut iter = CollectionIterator::new(id, Mode::Entries);
@@ -365,7 +383,7 @@ fn live_order() {
 fn bounded_lookup() {
     let host = Store::default();
     let mut budget = Budget::new(&Policy::default());
-    let mut tables = Collections::new();
+    let mut tables = KeyedTables::new();
     let id = create(&mut tables, &host, &mut budget, Kind::Set, 3);
     let other = create(&mut tables, &host, &mut budget, Kind::Map, 4);
     let keys = (0..512)
@@ -403,7 +421,7 @@ fn growth_failures() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Store::default();
         let mut budget = Budget::new(&policy);
-        let mut tables = Collections::new();
+        let mut tables = KeyedTables::new();
         let id = create(&mut tables, &host, &mut budget, Kind::Map, 10);
         let key = Value::Null;
         for response in [
@@ -465,7 +483,7 @@ fn exact_peak() {
         Limit::Finite(5 * size_of::<CollectionSlot>()),
     );
     let mut budget = Budget::new(&policy);
-    let mut tables = Collections::new();
+    let mut tables = KeyedTables::new();
     let id = create(&mut tables, &host, &mut budget, Kind::Map, 3);
     for key in [Value::Null, Value::Undefined, Value::Null] {
         ready(tables.set(&host, &mut budget, id, key, Value::Null)).unwrap();
@@ -488,7 +506,7 @@ fn resume_snapshot() {
     let host = Store::default();
     let policy = Policy::default();
     let mut budget = Budget::new(&policy);
-    let mut tables = Collections::new();
+    let mut tables = KeyedTables::new();
     let id = create(&mut tables, &host, &mut budget, Kind::Map, 8);
     let mut cursor = CollectionIterator::new(id, Mode::Entries);
     let stale = Value::Number(998.0);
@@ -507,7 +525,7 @@ fn resume_snapshot() {
     assert!(!fields.atoms.contains(&Atom::U64(998.0_f64.to_bits())));
     let (mut input, mut resumed) =
         Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
-    let mut copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    let mut copy = ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
     let mut restored = CollectionIterator::read_snapshot(&mut input).unwrap();
     copy.validate(
         &mut input,
@@ -569,7 +587,7 @@ fn refused_export_preserves_links() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Store::default();
         let mut budget = Budget::new(&policy);
-        let mut tables = Collections::new();
+        let mut tables = KeyedTables::new();
         let map = create(&mut tables, &host, &mut budget, Kind::Map, 0);
         let set = create(&mut tables, &host, &mut budget, Kind::Set, 1);
         let weak = create(&mut tables, &host, &mut budget, Kind::WeakMap, 2);
@@ -605,7 +623,7 @@ fn refused_export_preserves_links() {
         assert_eq!(fields.atoms, original.atoms);
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
-        let mut copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        let mut copy = ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
         let mut done = CollectionIterator::read_snapshot(&mut input).unwrap();
         copy.validate(
             &mut input,
@@ -645,7 +663,7 @@ fn reject_malformed_snapshots() {
 fn reject_records(policy: &Policy) {
     let host = Store::default();
     let mut budget = Budget::new(policy);
-    let mut tables = Collections::new();
+    let mut tables = KeyedTables::new();
     let id = create(&mut tables, &host, &mut budget, Kind::Map, 0);
     for key in [Value::Null, Value::Undefined] {
         ready(tables.set(&host, &mut budget, id, key, Value::Null)).unwrap();
@@ -684,7 +702,7 @@ fn reject_records(policy: &Policy) {
         fields.atoms[offset] = bad;
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut fields, &checkpoint, policy, 1).unwrap();
-        let error = ready(Collections::read_snapshot(&host, &mut resumed, &mut input))
+        let error = ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input))
             .err()
             .unwrap();
         match record {
@@ -705,7 +723,7 @@ fn reject_records(policy: &Policy) {
         fields.atoms[start + offset] = bad;
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut fields, &checkpoint, policy, 1).unwrap();
-        let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        let copy = ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
         assert!(matches!(
             CollectionIterator::read_snapshot(&mut input),
             Err(SnapshotError::Invalid)
@@ -721,7 +739,7 @@ fn reject_records(policy: &Policy) {
         *fields.atoms.last_mut().unwrap() = Atom::U32(slot);
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut fields, &checkpoint, policy, 1).unwrap();
-        let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        let copy = ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
         let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
         assert!(matches!(
             copy.snapshot_iterator_owner::<io::Error>(cursor),
@@ -731,7 +749,7 @@ fn reject_records(policy: &Policy) {
     let mut fields = original;
     let (mut input, mut resumed) =
         Decoder::new(&host, &mut fields, &checkpoint, policy, 1).unwrap();
-    let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    let copy = ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
     let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
     assert_eq!(cursor, iter);
     assert!(matches!(
@@ -776,7 +794,7 @@ fn compound_reservation() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Store::default();
         let mut budget = Budget::new(&policy);
-        let mut tables = Collections::new();
+        let mut tables = KeyedTables::new();
         let id = create(&mut tables, &host, &mut budget, Kind::Map, 1);
         let old = budget.used(Resource::MemoryBytes);
         let result = ready(
@@ -819,7 +837,7 @@ fn compound_reservation() {
 fn atomic_set_copy() {
     let host = Store::default();
     let mut budget = Budget::new(&Policy::default());
-    let mut tables = Collections::new();
+    let mut tables = KeyedTables::new();
     let id = create(&mut tables, &host, &mut budget, Kind::Set, 0);
     let keys = [Value::Undefined, Value::Null, Value::Number(1.0)];
     for key in keys {
@@ -872,7 +890,7 @@ fn published_mutations_recheck_cancellation() {
         ] {
             let host = TestHost::default();
             let mut budget = Budget::new(&policy);
-            let mut tables = Collections::new();
+            let mut tables = KeyedTables::new();
             ready(tables.reserve(&host, &mut budget, 3)).unwrap();
             let mut id = None;
             tables
@@ -919,7 +937,7 @@ fn atomic_first_map_entry() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Store::default();
         let mut budget = Budget::new(&policy);
-        let mut tables = Collections::new();
+        let mut tables = KeyedTables::new();
         ready(tables.reserve(&host, &mut budget, 1)).unwrap();
         let mut attempted = None;
         let owner = ObjectId::new(123);
@@ -1009,7 +1027,7 @@ fn shifted_links() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = TestHost::default();
         let mut budget = Budget::new(&policy);
-        let mut tables = Collections::new();
+        let mut tables = KeyedTables::new();
         ready(tables.reserve(&host, &mut budget, 6)).unwrap();
         let a = create(&mut tables, &host, &mut budget, Kind::Map, 0);
         let b = create(&mut tables, &host, &mut budget, Kind::Map, 1);
@@ -1077,7 +1095,7 @@ fn shifted_snapshot_header() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = TestHost::default();
         let mut budget = Budget::new(&policy);
-        let mut tables = Collections::new();
+        let mut tables = KeyedTables::new();
         let id = create(&mut tables, &host, &mut budget, Kind::Set, 5);
         let (checkpoint, mut fields) = save(
             &host,
@@ -1087,7 +1105,7 @@ fn shifted_snapshot_header() {
         );
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
-        let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        let copy = ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
         let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
         let owner = |o, t| Ok(o == ObjectId::new(5) && t == id);
         *host.0.read.lock().unwrap() = Some(1..2);
@@ -1132,7 +1150,7 @@ fn restore_extent() {
                 let (mut input, mut resumed) =
                     Decoder::new(&host, &mut source, &checkpoint, &policy, 1).unwrap();
                 assert!(matches!(
-                    ready(Collections::read_snapshot(&host, &mut resumed, &mut input)),
+                    ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input)),
                     Err(SnapshotError::Fault(Fault::Capacity))
                 ));
                 assert_eq!(resumed.used(Resource::MemoryBytes), 0);
@@ -1141,7 +1159,7 @@ fn restore_extent() {
         }
         let (mut input, mut resumed) =
             Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
-        let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        let copy = ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
         let cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
         assert_eq!(
             copy.snapshot_iterator_owner::<io::Error>(cursor).unwrap(),
@@ -1190,7 +1208,7 @@ fn weak_tables_reject_strong_operations() {
     for policy in [Policy::default(), Policy::permissive()] {
         for kind in [Kind::WeakMap, Kind::WeakSet] {
             let mut budget = Budget::new(&policy);
-            let mut tables = Collections::default();
+            let mut tables = KeyedTables::default();
             let weak = create(&mut tables, &host, &mut budget, kind, 1);
             let key = Value::Object(ObjectId::new(2));
             ready(tables.set(&host, &mut budget, weak, key, Value::Null)).unwrap();
@@ -1282,7 +1300,7 @@ fn suspended_reinsertion_with_inline_host_errors() {
 fn reinsert<const N: usize>(policy: &Policy) {
     let host = PausedStore::<N>::default();
     let mut budget = Budget::new(policy);
-    let mut tables = Collections::new();
+    let mut tables = KeyedTables::new();
     let (a, b) = (Value::Null, Value::Undefined);
     ready(tables.reserve(&host, &mut budget, 3)).unwrap();
     let id = tables
@@ -1298,8 +1316,8 @@ fn reinsert<const N: usize>(policy: &Policy) {
     let before = budget.used(Resource::MemoryBytes);
     let mut cx = Context::from_waker(Waker::noop());
     for refuse in [false, true] {
-        host.pause.store(true, Relaxed);
-        host.refuse.store(refuse, Relaxed);
+        host.entries.pause.store(true, Relaxed);
+        host.entries.refuse.store(refuse, Relaxed);
         {
             let mut f = pin!(tables.set(&host, &mut budget, id, a, b));
             assert!(f.as_mut().poll(&mut cx).is_pending());
@@ -1313,7 +1331,7 @@ fn reinsert<const N: usize>(policy: &Policy) {
         assert_eq!(tables.get(&host, &mut budget, id, a).unwrap(), None);
         assert_eq!(budget.used(Resource::MemoryBytes), before);
     }
-    host.pause.store(true, Relaxed);
+    host.entries.pause.store(true, Relaxed);
     {
         let mut f = pin!(tables.set(&host, &mut budget, id, a, b));
         assert!(f.as_mut().poll(&mut cx).is_pending());
@@ -1322,7 +1340,7 @@ fn reinsert<const N: usize>(policy: &Policy) {
     let mut fields = Fields::default();
     let saved = fields.encode(&host, &budget, &tables, cursor).unwrap();
     let (mut input, mut resumed) = Decoder::new(&host, &mut fields, &saved, policy, 1).unwrap();
-    let copy = ready(Collections::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    let copy = ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
     let position = CollectionIterator::read_snapshot(&mut input).unwrap();
     input.reconcile(&resumed).unwrap();
     input.finish().unwrap();
@@ -1343,9 +1361,9 @@ fn reinsert<const N: usize>(policy: &Policy) {
     assert_eq!(resumed.used(Resource::Fuel), budget.used(Resource::Fuel));
     fields.position = 0;
     let (mut input, mut resumed) = Decoder::new(&host, &mut fields, &saved, policy, 1).unwrap();
-    host.pause.store(true, Relaxed);
+    host.entries.pause.store(true, Relaxed);
     {
-        let mut f = pin!(Collections::read_snapshot(&host, &mut resumed, &mut input));
+        let mut f = pin!(KeyedTables::read_snapshot(&host, &mut resumed, &mut input));
         assert!(f.as_mut().poll(&mut cx).is_pending());
         host.cancelled.store(true, Relaxed);
         assert!(matches!(
@@ -1354,4 +1372,117 @@ fn reinsert<const N: usize>(policy: &Policy) {
         ));
     }
     assert_eq!(resumed.used(Resource::MemoryBytes), 0);
+}
+
+/// Selection happens only for admitted growth. A storage-only provider's
+/// refusal survives conversion and a retry on the same table.
+#[test]
+fn independent_entry_provider() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc::TrySendError;
+
+    #[derive(Default)]
+    struct Services {
+        entries: Entries<24>,
+        selections: AtomicUsize,
+        cancel_on_selection: bool,
+    }
+
+    impl Cancellation for Services {
+        fn is_cancelled(&self) -> bool {
+            self.cancel_on_selection && self.selections.load(Relaxed) != 0
+        }
+    }
+
+    impl CollectionAccess for Services {
+        type CollectionError = TrySendError<[u8; 24]>;
+        type Tables = Entries<24>;
+
+        fn collection_provider(&self) -> &Self::Tables {
+            self.selections.fetch_add(1, Relaxed);
+            &self.entries
+        }
+    }
+
+    struct Signal(bool);
+
+    impl Cancellation for Signal {
+        fn is_cancelled(&self) -> bool {
+            self.0
+        }
+    }
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let interrupted = Services {
+            cancel_on_selection: true,
+            ..Services::default()
+        };
+        interrupted.entries.pause.store(true, Relaxed);
+        let mut tables = Collections::<Services>::new();
+        let mut budget = Budget::new(&policy);
+        assert_eq!(
+            ready(tables.reserve(&interrupted, &mut budget, 1)),
+            Err(Fault::Cancelled)
+        );
+        assert_eq!(interrupted.selections.load(Relaxed), 1);
+        assert!(interrupted.entries.pause.load(Relaxed));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+
+        let host = Services::default();
+        {
+            let resource = Resource::MemoryBytes;
+            let mut limits = policy.clone();
+            limits.set(resource, Limit::Finite(0));
+            let mut budget = Budget::new(&limits);
+            assert_eq!(
+                ready(tables.reserve(&host, &mut budget, 1)),
+                Err(Fault::Exhausted(resource))
+            );
+            assert_eq!(host.selections.load(Relaxed), 0);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
+        let mut budget = Budget::new(&policy);
+        let signal = Signal(false);
+        let (a, b) = (Value::Null, Value::Undefined);
+        ready(tables.reserve(&host, &mut budget, 2)).unwrap();
+        let id = tables
+            .map_entry(&signal, &mut budget, a, b, |_, _| Ok(ObjectId::new(0)))
+            .unwrap();
+        ready(tables.set(&host, &mut budget, id, a, a)).unwrap();
+        assert_eq!(host.selections.load(Relaxed), 1);
+        let memory = budget.used(Resource::MemoryBytes);
+        host.entries.pause.store(true, Relaxed);
+        host.entries.refuse.store(true, Relaxed);
+        {
+            let mut request = pin!(tables.set(&host, &mut budget, id, b, a));
+            assert!(
+                request
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            let result = std::thread::scope(|s| s.spawn(move || ready(request)).join().unwrap());
+            assert_eq!(
+                result,
+                Err(Fault::Host(TrySendError::Disconnected([7; 24])))
+            );
+        }
+        assert_eq!(host.selections.load(Relaxed), 2);
+        assert_eq!(budget.used(Resource::MemoryBytes), memory);
+
+        assert_eq!(tables.get(&signal, &mut budget, id, a).unwrap(), Some(a));
+        assert_eq!(tables.get(&signal, &mut budget, id, b).unwrap(), None);
+        ready(tables.set(&host, &mut budget, id, b, a)).unwrap();
+        assert_eq!(tables.get(&signal, &mut budget, id, b).unwrap(), Some(a));
+        assert_eq!(
+            tables.clear(&Signal(true), &mut budget, id),
+            Err(Fault::Cancelled)
+        );
+        assert_eq!(
+            ready(tables.reserve(&host, &mut budget, 4)),
+            Err(Fault::Cancelled)
+        );
+        assert_eq!(tables.size(id).unwrap(), 2);
+        assert_eq!(host.selections.load(Relaxed), 3);
+    }
 }

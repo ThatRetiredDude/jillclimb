@@ -23,10 +23,15 @@ pub enum Locale {
     Chinese,
     TraditionalChinese,
     Taiwan,
+    Arabic,
+    SouthSudaneseArabic,
+    Turkish,
 }
 
 impl Locale {
     pub const ALL: &'static [Self] = &[
+        Self::Arabic,
+        Self::SouthSudaneseArabic,
         Self::German,
         Self::English,
         Self::IndianEnglish,
@@ -39,6 +44,7 @@ impl Locale {
         Self::EuropeanPortuguese,
         Self::Serbian,
         Self::LatinSerbian,
+        Self::Turkish,
         Self::Chinese,
         Self::TraditionalChinese,
         Self::Taiwan,
@@ -61,6 +67,8 @@ impl Locale {
 
     pub const fn name(self) -> &'static str {
         match self {
+            Self::Arabic => "ar",
+            Self::SouthSudaneseArabic => "ar-SS",
             Self::German => "de",
             Self::English => "en",
             Self::IndianEnglish => "en-IN",
@@ -73,9 +81,22 @@ impl Locale {
             Self::EuropeanPortuguese => "pt-PT",
             Self::Serbian => "sr",
             Self::LatinSerbian => "sr-Latn",
+            Self::Turkish => "tr",
             Self::Chinese => "zh",
             Self::TraditionalChinese => "zh-Hant",
             Self::Taiwan => "zh-TW",
+        }
+    }
+
+    /// A supported extension takes precedence over the locale default.
+    /// The CLDR table generator checks each default against the LDML.
+    pub const fn system(self, extension: Option<System>) -> System {
+        if let Some(requested) = extension {
+            requested
+        } else if matches!(self, Self::SouthSudaneseArabic) {
+            System::Arab
+        } else {
+            System::Latn
         }
     }
 
@@ -117,6 +138,8 @@ impl Locale {
 /// A generated table for each distinct CLDR pattern family. The compiler
 /// requires every generator to supply the same language and script keys.
 pub struct Families<T> {
+    pub ar: T,
+    pub ar_ss: T,
     pub de: T,
     pub en: T,
     pub en_in: T,
@@ -128,6 +151,7 @@ pub struct Families<T> {
     pub pt_pt: T,
     pub sr: T,
     pub sr_latn: T,
+    pub tr: T,
     pub zh: T,
     pub zh_hant: T,
 }
@@ -137,6 +161,8 @@ impl<T> Families<T> {
     /// while inheriting the English and traditional Chinese patterns.
     pub const fn get(&self, locale: Locale) -> &T {
         match locale {
+            Locale::Arabic => &self.ar,
+            Locale::SouthSudaneseArabic => &self.ar_ss,
             Locale::German => &self.de,
             Locale::English | Locale::AmericanEnglish => &self.en,
             Locale::IndianEnglish => &self.en_in,
@@ -148,6 +174,7 @@ impl<T> Families<T> {
             Locale::EuropeanPortuguese => &self.pt_pt,
             Locale::Serbian => &self.sr,
             Locale::LatinSerbian => &self.sr_latn,
+            Locale::Turkish => &self.tr,
             Locale::Chinese => &self.zh,
             Locale::TraditionalChinese | Locale::Taiwan => &self.zh_hant,
         }

@@ -75,6 +75,22 @@ impl CodePoint {
     }
 }
 
+/// A borrowed sequence of code units, including unpaired surrogates.
+/// Every traversal decodes the same immutable bytes.
+#[derive(Clone, Copy)]
+pub struct EncodedUnits<'a>(&'a [[u8; 2]]);
+
+impl<'a> EncodedUnits<'a> {
+    pub fn from_le_bytes(bytes: &'a [u8]) -> Option<Self> {
+        let (pairs, rest) = bytes.as_chunks::<2>();
+        rest.is_empty().then_some(Self(pairs))
+    }
+
+    pub fn units(self) -> impl ExactSizeIterator<Item = u16> + DoubleEndedIterator + Clone + 'a {
+        self.0.iter().copied().map(u16::from_le_bytes)
+    }
+}
+
 /// ASCII hexadecimal digits in ECMAScript strings.
 #[derive(Clone, Copy)]
 pub enum Hex {

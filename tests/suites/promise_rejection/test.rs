@@ -46,7 +46,7 @@ struct Controls {
     short_at: AtomicUsize,
     cancel_at: AtomicUsize,
     cancelled: AtomicBool,
-    imports: AtomicBool,
+    imports: jillclimb_host::Imports,
 }
 
 impl Host for Probe {
@@ -55,14 +55,18 @@ impl Host for Probe {
     fn cancelled(&self) -> bool {
         self.controls.cancelled.load(Ordering::Relaxed)
     }
-
-    fn allow_dynamic_import(&self) -> bool {
-        self.controls.imports.load(Ordering::Relaxed)
-    }
 }
 
 impl ExtensionHost for Probe {}
-jillclimb_host::implement_storage!(Probe => storage);
+impl jillclimb_interpreter::ImportHost for Probe {
+    type Imports = jillclimb_host::Imports;
+
+    fn imports(&self) -> &Self::Imports {
+        &self.controls.imports
+    }
+}
+
+jillclimb_host::implement_storage!(Probe => storage; imports);
 
 struct Slots<T> {
     data: Vec<T>,
@@ -454,9 +458,9 @@ fn passive_inspection_preserves_async_effects() {
 fn ready_import_still_requires_authority() {
     let host = Probe::default();
     let realm = Realm::new(&host, &Policy::default());
-    host.controls.imports.store(true, Ordering::Relaxed);
+    host.controls.imports.set(true);
     execute(&realm, &program("import('dep')")).unwrap();
-    host.controls.imports.store(false, Ordering::Relaxed);
+    host.controls.imports.set(false);
     assert!(realm.has_ready_job().unwrap());
     assert!(matches!(
         realm.pending_module(|_| panic!("revoked grant")),
@@ -471,7 +475,7 @@ fn ready_import_still_requires_authority() {
         )))
     ));
     assert!(realm.has_ready_job().unwrap());
-    host.controls.imports.store(true, Ordering::Relaxed);
+    host.controls.imports.set(true);
     assert_eq!(
         realm
             .pending_module(|request| request.specifier().iter().copied().eq("dep".encode_utf16()))

@@ -1,34 +1,4 @@
-builtins/Iterator/Iterator.concat.js::errors::called with non-Object
-builtins/Iterator/Iterator.concat.js::errors::iterator method returns a non-function
-builtins/Iterator/Iterator.concat.js::errors::next method returns a non-Object
-builtins/Iterator/Iterator.from.js::errors::called with non-Object
-builtins/Iterator/Iterator.from.js::errors::@@iterator is not callable
-builtins/Iterator/Iterator.from.js::errors::@@iterator return a non-Object
-builtins/Iterator/Iterator.prototype.flatMap.js::errors::called with non-callable object
-builtins/Iterator/Iterator.prototype.flatMap.js::errors::argument validation closes underlying iterator
-builtins/Iterator/Iterator.prototype.flatMap.js::errors::iterator's next method throws
-builtins/Iterator/Iterator.prototype.flatMap.js::errors::value returned by iterator's next method throws
-builtins/Iterator/Iterator.prototype.flatMap.js::errors::iterator's return method throws
-builtins/Iterator/Iterator.prototype.flatMap.js::errors::mapper function throws
 builtins/Iterator/Iterator.prototype.flatMap.js::errors::inner mapper value is not an object
-builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::length is 1
-builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::many empty inner iterators are exhausted without overflowing the stack
-builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::many empty inner iterators can precede the first value
-builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::many empty inner iterators can separate and follow yielded values
-builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::mapper function sees every value
-builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::inner values are yielded one at a time
-builtins/Iterator/Iterator.prototype.flatMap.js::normal behavior::return is forwarded to the underlying iterator's return method
-builtins/Iterator/Iterator.prototype.reduce.js::errors::no available initial value
-builtins/Iterator/Iterator.zip.js::errors::called with non-Object
-builtins/Iterator/Iterator.zip.js::errors::mode is not valid
-builtins/Iterator/Iterator.zip.js::errors::padding is not valid
-builtins/Iterator/Iterator.zip.js::errors::@@iterator is not callable
-builtins/Iterator/Iterator.zip.js::errors::@@iterator returns a non-Object
-builtins/Iterator/Iterator.zipKeyed.js::errors::called with non-Object
-builtins/Iterator/Iterator.zipKeyed.js::errors::mode is not valid
-builtins/Iterator/Iterator.zipKeyed.js::errors::padding is not valid
-builtins/Iterator/Iterator.zipKeyed.js::errors::@@iterator is not callable
-builtins/Iterator/Iterator.zipKeyed.js::errors::@@iterator returns a non-Object
 builtins/Proxy/Proxy.handler-apply.js::[[Call]] invariants::target must have a [[Call]] slot
 builtins/Proxy/Proxy.handler-construct.js::[[Construct]] invariants::target must have a [[Construct]] slot
 builtins/Proxy/Proxy.handler-defineProperty.js::[[DefineProperty]] invariants::trap can't return false
@@ -51,7 +21,4 @@ builtins/Proxy/Proxy.revocable.js::errors::constructor requires objects
 builtins/Proxy/Proxy.revocable.js::normal behavior::'revoke' function revokes Proxy
 iterators/builtin-step-throw-marks-done.js::__$$TOP_LEVEL$$__::a builtin step that throws marks the iterator record as done
 iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::a generator that throws is not closed
-iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::stepping a generator that is executing throws
 iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::a yield* result with a throwing getter marks the iteration as done
-iterators/generator-builtin-step.js::__$$TOP_LEVEL$$__::%GeneratorPrototype%.next rejects iterator helpers
-iterators/string-iterator.js::__$$TOP_LEVEL$$__::casts |this| to string

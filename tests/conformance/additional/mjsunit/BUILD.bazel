@@ -10,10 +10,7 @@ additional_suite(
     count = 22,
     digest = "941d1f002e96ff7c0dbfdb901e9541f8bb063b5152577cff7c2400c90695af63",
     known_failures = [
-        "es6/generator-destructuring",
         "es6/iteration-semantics",
         "es6/iterator-prototype",
-        "es6/regress-for-of-async-property",
-        "es6/regress-yield-expression-scope",
     ],
 )

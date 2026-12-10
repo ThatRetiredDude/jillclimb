@@ -2,14 +2,38 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::convert::Infallible;
 use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, SnapshotError,
-    SnapshotReader, SnapshotRecordError, SnapshotWriter, Value, compile,
+    Atom, Budget, Cancellation, Checkpoint, CompileOptions, ExecutionError, Fault, Limit, Policy,
+    Realm, Resource, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Stop,
+    Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Input, Output};
+
+// This signal provides no storage, codec, clock or realm services.
+struct Signal {
+    calls: AtomicUsize,
+    cancel_after: usize,
+}
+
+impl Signal {
+    fn new(cancel_after: usize) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            cancel_after,
+        }
+    }
+}
+
+impl Cancellation for Signal {
+    fn is_cancelled(&self) -> bool {
+        self.calls.fetch_add(1, Ordering::Relaxed) >= self.cancel_after
+    }
+}
 
 /// Both formats resume with the original spent fuel and enforce tighter
 /// ceilings. The new host and the protected checkpoint come from the caller.
@@ -77,6 +101,84 @@ fn snapshots_resume_in_isolation() {
             )),
             Err(SnapshotError::Codec(_))
         ));
+    }
+}
+
+/// Interleaved generated suffixes do not alias their copied prefixes. Both
+/// codecs restore the original property keys, characters and spent fuel.
+#[test]
+fn interleaved_strings() {
+    let initial = r"
+        let text = '', prefix = '', lookup = {};
+        for (let i = 0; i < 16; ++i) {
+            text += String.fromCodePoint(65536 + i, 0xdfff, 0).repeat(32);
+            if (i === 7) prefix = text;
+        }
+        lookup[prefix] = text;
+    ";
+    let more = r"
+        let branched = prefix + String.fromCharCode(64, 65);
+        lookup[text.slice(0, 1024)] === text && text.length === 2048
+            && branched.length === 1026 && branched.endsWith('@A')
+            && text.codePointAt(1024) === 65544 && text.codePointAt(2044) === 65551
+            && text.charCodeAt(2046) === 0xdfff && text.charCodeAt(2047) === 0
+            && prefix + text.slice(1024) === text
+    ";
+    let policy = Policy::default();
+    let start = run(compile(&Local, initial, CompileOptions::default(), &policy)).unwrap();
+    let resume = run(compile(&Local, more, CompileOptions::default(), &policy)).unwrap();
+    for policy in [policy, Policy::permissive()] {
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            run(realm.execute(&start)).unwrap();
+            let mut data = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut data).unwrap();
+            let restored = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut data.input(),
+            ))
+            .unwrap();
+            let [original, resumed] = [&realm, &restored].map(|target| {
+                assert_eq!(run(target.execute(&resume)).unwrap(), Value::Boolean(true));
+                let end = target.snapshot(&mut Output::new(encoding)).unwrap();
+                end.budget().used(Resource::Fuel)
+            });
+            assert!(original > checkpoint.budget().used(Resource::Fuel));
+            assert_eq!(original, resumed);
+        }
+    }
+}
+
+/// The newest string can be a view that ends before the storage cursor.
+/// Appending must keep both the original and its view intact across restore.
+#[test]
+fn append_to_an_interior_string_view() {
+    let policy = Policy::default();
+    let source = "const raw = 'abc', view = raw.slice(0, 2);";
+    let resume = r"
+        let key = view + 'x';
+        let another = 'xyz'.substring(0, 2) + 'w';
+        key === 'abx' && view === 'ab' && raw === 'abc' && another === 'xyw'
+    ";
+    let start = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let resume = run(compile(&Local, resume, CompileOptions::default(), &policy)).unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        run(realm.execute(&start)).unwrap();
+        let mut data = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut data).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut data.input(),
+        ))
+        .unwrap();
+        for target in [&realm, &restored] {
+            assert_eq!(run(target.execute(&resume)).unwrap(), Value::Boolean(true));
+        }
     }
 }
 
@@ -281,6 +383,73 @@ fn aliases_survive_in_isolation() {
             assert_eq!(run(restored.execute(&step)).unwrap(), Value::Number(42.0));
         }
         assert_eq!(run(original.execute(&step)).unwrap(), Value::Number(43.0));
+    }
+}
+
+/// Recreating array indices can point back to the array or forward to a
+/// fresh getter. Both encodings preserve these aliases and numeric key order.
+#[test]
+fn refilled_indices_survive_two_snapshots() {
+    let policy = Policy::default();
+    let script = |text| run(compile(&Local, text, CompileOptions::default(), &policy)).unwrap();
+    let setup = script(
+        "
+        const items = [0, 1, 2], alias = items, tag = Symbol();
+        items.a = 10;
+        items[4294967295] = 20;
+        items[tag] = 30;
+        delete items[1];
+        items[1] = 4;
+        items.length = 1;
+        items.length === 1 && !('1' in alias) && !('2' in alias)
+    ",
+    );
+    let refill = script(
+        "
+        const box = { ref: alias };
+        Object.defineProperty(alias, '1', { get() { return box; }, configurable: true });
+        alias[2] = alias;
+        delete alias.a;
+        alias.a = 40;
+        items.length === 3 && items[1] === box && items[2] === alias
+    ",
+    );
+    let verify = script(
+        "
+        const keys = Reflect.ownKeys(items);
+        items === alias && items[1].ref === alias[2] && items[1] === box &&
+          items.a === 40 && items[4294967295] === 20 && items[tag] === 30 &&
+          keys.length === 7 && keys[6] === tag &&
+          keys.slice(0, 6).join() === '0,1,2,length,4294967295,a' &&
+          Object.keys(items).join() === '0,2,4294967295,a'
+    ",
+    );
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let original = Realm::new(&Local, &policy);
+        assert_eq!(run(original.execute(&setup)).unwrap(), Value::Boolean(true));
+        let mut data = Output::new(encoding);
+        let checkpoint = original.snapshot(&mut data).unwrap();
+        let restored = run(Realm::restore(
+            &Local,
+            &policy,
+            &checkpoint,
+            &mut data.input(),
+        ))
+        .unwrap();
+        for realm in [&original, &restored] {
+            assert_eq!(run(realm.execute(&refill)).unwrap(), Value::Boolean(true));
+            let mut next = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut next).unwrap();
+            let again = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut next.input(),
+            ))
+            .unwrap();
+            assert_eq!(run(realm.execute(&verify)).unwrap(), Value::Boolean(true));
+            assert_eq!(run(again.execute(&verify)).unwrap(), Value::Boolean(true));
+        }
     }
 }
 
@@ -913,5 +1082,40 @@ fn constructor_scope_and_wrong_target() {
                 Err(SnapshotError::Record(SnapshotRecordError::Reference))
             ));
         }
+    }
+}
+
+/// Reconstructing protected current metadata needs only cancellation.
+/// Every interrupted copy leaves the original usable and preserves the first stop.
+#[test]
+fn checkpoint_construction_needs_only_cancellation() {
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Fuel, Limit::Finite(1));
+        let mut used = Budget::new(&policy);
+        let running = Signal::new(usize::MAX);
+        used.spend(&running, Resource::Jobs, 3).unwrap();
+        used.spend(&running, Resource::Fuel, 1).unwrap();
+        for count in 0..Resource::ALL.len() {
+            let result = Checkpoint::from_trusted_parts(&Signal::new(count), &used, 4);
+            let error: Fault<Infallible> = result.unwrap_err();
+            assert_eq!(error, Fault::Cancelled);
+        }
+        let copy = Checkpoint::from_trusted_parts(&running, &used, 4).unwrap();
+        assert_eq!(copy.budget().policy(), &policy);
+        assert_eq!(copy.budget().used(Resource::Fuel), 1);
+        assert_eq!(copy.bytes(), 4);
+        for &resource in Resource::ALL {
+            assert_eq!(copy.budget().used(resource), used.used(resource));
+        }
+        assert_eq!(
+            used.spend(&running, Resource::Fuel, 1),
+            Err(Stop::Exhausted(Resource::Fuel))
+        );
+        let cancelled = Signal::new(0);
+        assert_eq!(
+            Checkpoint::from_trusted_parts(&cancelled, &used, 4).unwrap_err(),
+            Fault::Exhausted(Resource::Fuel)
+        );
+        assert_eq!(cancelled.calls.load(Ordering::Relaxed), 0);
     }
 }

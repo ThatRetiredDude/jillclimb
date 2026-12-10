@@ -3,8 +3,10 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{CodeHost, Constant, ConstantId, Declaration, Instruction, Register};
-use jillclimb_lower_core::{Pass, PatternMode, Slot, Task};
+use jillclimb_lower_core::{
+    Constant, ConstantId, Declaration, Emitter, Instruction, Pass, PatternMode, Register, Slot,
+    Task,
+};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Legacy, Node};
 
@@ -20,14 +22,14 @@ pub enum Scope {
 
 impl Scope {
     /// The VM checks a contiguous group before publishing any bindings.
-    pub fn start<H, F>(
+    pub fn start<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
         node: Node,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
     {
         let mut resources = None;
@@ -74,14 +76,14 @@ impl Scope {
         Ok(())
     }
 
-    fn instantiate<H, F>(
+    fn instantiate<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
         items: Items,
     ) -> Result<Option<Id>, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
     {
         let mut entered = self != Self::Block;
@@ -166,9 +168,9 @@ impl Scope {
         }
     }
 
-    fn variable<H, F>(self, pass: &mut Pass<'_, H, F>, item: Node) -> Result<(), Fault<Infallible>>
+    fn variable<W, F>(self, pass: &mut Pass<'_, W, F>, item: Node) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
     {
         if item.legacy == Legacy::BodyVar {
@@ -192,15 +194,15 @@ impl Scope {
         Ok(())
     }
 
-    fn functions<H, F>(
+    fn functions<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
         mut items: Items,
         mut script_name: Option<ConstantId>,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
     {
         let src = pass.after(dst)?;
@@ -239,12 +241,12 @@ struct Items {
 }
 
 impl Items {
-    fn next<H, F>(
+    fn next<W, F>(
         &mut self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
     ) -> Result<Option<(Id, Node)>, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         while self.item.is_none() {
@@ -273,13 +275,13 @@ impl Items {
 
 /// A `CaseBlock` has one shared lexical environment. Instantiate it after
 /// the discriminant and before the first selector, keeping both live values.
-pub fn case_block<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn case_block<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     first: Id,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
 {
     let discriminant = pass.after(dst)?;
@@ -300,13 +302,13 @@ where
 
 /// Normal block functions are instantiated at scope entry. The additional
 /// Annex B assignment occurs only if execution reaches the declaration.
-pub fn evaluate_function<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn evaluate_function<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     if matches!(
@@ -316,7 +318,11 @@ where
         let name = declared_name(pass, node)?;
         let src = pass.after(dst)?;
         // Earlier statements may have replaced the closure in its binding.
-        pass.emit(Instruction::LoadName { dst: src, name })?;
+        pass.emit(Instruction::LoadName {
+            dst: src,
+            name,
+            strict: pass.strict_read(node.strict),
+        })?;
         pass.emit(Instruction::StoreBlockFunction { name, src })?;
     }
     Ok(())
@@ -335,15 +341,15 @@ const fn lexical(kind: Kind) -> bool {
 }
 
 /// Class and function initializers consume their binding identifier later.
-fn declared_name<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn declared_name<W, F>(
+    pass: &mut Pass<'_, W, F>,
     node: Node,
 ) -> Result<ConstantId, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
-    let identifier = pass.node(pass.definition_head(node)?)?;
+    let identifier = pass.node(node.first_child.ok_or(Fault::InvalidState)?)?;
     if identifier.kind != Kind::BindingIdentifier {
         return Err(Fault::InvalidState);
     }
@@ -351,9 +357,9 @@ where
 }
 
 /// Emit all names of one declaration without evaluating its initializers.
-pub fn declare<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<(), Fault<Infallible>>
+pub fn declare<W, F>(pass: &mut Pass<'_, W, F>, node: Node) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     if node.kind == Kind::ClassDeclaration {
@@ -376,13 +382,13 @@ where
     bindings(pass, node, kind)
 }
 
-fn bindings<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn bindings<W, F>(
+    pass: &mut Pass<'_, W, F>,
     node: Node,
     kind: Declaration,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     let mut item = node.first_child;
@@ -398,13 +404,13 @@ where
 
 /// A declaration has an empty completion. Keep the preceding statement's
 /// value intact, including while evaluating initializers with side effects.
-pub fn initialize<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn initialize<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     binding: Node,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<jillclimb_lower_try::Step>,
 {
     let declaration = pass.node(binding.parent.ok_or(Fault::InvalidState)?)?;
@@ -450,13 +456,13 @@ where
 
 /// Visit statement containers in source order. Expression subtrees, classes
 /// and function bodies cannot contribute var names to this scope.
-fn var_declarations<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn var_declarations<W, F>(
+    pass: &mut Pass<'_, W, F>,
     first: Id,
-    mut visit: impl FnMut(&mut Pass<'_, H, F>, Node) -> Result<(), Fault<Infallible>>,
+    mut visit: impl FnMut(&mut Pass<'_, W, F>, Node) -> Result<(), Fault<Infallible>>,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
 {
     let scope = pass.node(first)?.parent.ok_or(Fault::InvalidState)?;

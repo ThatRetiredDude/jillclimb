@@ -5,12 +5,13 @@
 use core::pin::pin;
 
 use jillclimb_call::{Call, CallStep};
+use jillclimb_clock::ClockHost;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{
     Builtin, DateTimeFormatMethod, DisplayNamesMethod, IntlMethod, LocaleMethod,
     RelativeTimeFormatMethod, StringMethod,
 };
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_value::{ObjectId, Value};
 
 // Poll into one result slot, including in unoptimized builds.
@@ -79,7 +80,7 @@ impl Method {
         call: Call<'_>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost,
+        H: HeapHost + ClockHost<<H as Host>::Error>,
     {
         let mut output = Err(Fault::InvalidState);
         match self.0 {

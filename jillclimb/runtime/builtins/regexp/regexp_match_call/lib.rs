@@ -8,8 +8,8 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault};
-use jillclimb_regexp_exec::MatchHost;
+use jillclimb_policy::{Budget, Fault, Host};
+use jillclimb_regexp_exec::RegExpAccess;
 use jillclimb_regexp_index::Modes;
 use jillclimb_regexp_result::List;
 use jillclimb_regexp_steps::Op;
@@ -199,7 +199,7 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
@@ -223,7 +223,7 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let required = match state.0 {
@@ -290,7 +290,7 @@ async fn drive<H>(
     mut action: Action,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     loop {
         budget.charge_fuel(host, 1).await?;

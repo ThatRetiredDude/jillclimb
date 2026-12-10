@@ -19,6 +19,10 @@ The ordered IDs include `tests/` and a final LF per file. Their SHA-256 is
 
 ## What earns a pass
 
+Use the [shared conformance policy](../README.md) in each realm, including
+the replay. The BigInt test builds, reads and deletes a 1,337-entry Map
+in full.
+
 The unmodified source and reachable fixtures must complete in a fresh realm
 and drain its jobs. The host then repeats the test in a second fresh realm.
 This replay increments a counter on entry to the original assertion helper

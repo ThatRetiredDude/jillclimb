@@ -18,7 +18,10 @@ platform(
     parents = ["@platforms//host"],
 )
 
-exports_files(["check_layout.sh"])
+exports_files([
+    "check_layout.sh",
+    "upstream_memory.sh",
+])
 
 tool_checks(
     name = "tool_checks",
@@ -41,6 +44,19 @@ config_setting(
 
 config_setting(
     name = "source_coverage",
+    values = {"features": "jillclimb_source_coverage"},
+)
+
+# Exec tools use the same compiler and safety checks. Only targets are profiled.
+config_setting(
+    name = "branch_toolchain",
+    flag_values = {"@rules_rust//rust/toolchain/channel": "nightly"},
+    values = {"features": "jillclimb_branch_coverage"},
+)
+
+config_setting(
+    name = "branch_coverage",
+    flag_values = {"@rules_rust//rust/toolchain/channel": "nightly"},
     values = {"features": "jillclimb_source_coverage"},
 )
 

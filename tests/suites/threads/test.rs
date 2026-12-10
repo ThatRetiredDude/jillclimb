@@ -28,7 +28,7 @@ const IMPORT: &str = "var count = 0; import('dep').then(m => count += m.step); c
 struct Agent {
     pump: FuelPump<RealmSlot<FuelState>>,
     cancelled: AtomicBool,
-    allow_import: AtomicBool,
+    allow_import: jillclimb_host::Imports,
     resolutions: AtomicUsize,
     started: AtomicUsize,
     finished: AtomicUsize,
@@ -48,13 +48,17 @@ impl Host for Agent {
     fn cancelled(&self) -> bool {
         self.cancelled.load(SeqCst)
     }
+}
 
-    fn allow_dynamic_import(&self) -> bool {
-        self.allow_import.load(SeqCst)
+impl jillclimb_interpreter::ImportHost for Agent {
+    type Imports = jillclimb_host::Imports;
+
+    fn imports(&self) -> &Self::Imports {
+        &self.allow_import
     }
 }
 
-jillclimb_host::implement_storage!(Agent);
+jillclimb_host::implement_storage!(Agent; imports);
 
 impl ExtensionHost for Agent {
     async fn extension(
@@ -647,7 +651,7 @@ fn transfer_suspended_import() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Agent::default();
         let realm = Realm::new(&host, &policy);
-        host.allow_import.store(true, SeqCst);
+        host.allow_import.set(true);
         assert_eq!(
             run(pin!(realm.execute(&enqueue))).unwrap(),
             Value::Number(0.0)
@@ -662,14 +666,14 @@ fn transfer_suspended_import() {
                     }
                     busy(&realm, &read);
                     if revoke {
-                        host.allow_import.store(false, SeqCst);
+                        host.allow_import.set(false);
                         assert!(matches!(
                             run(job),
                             Err(ExecutionError::Fault(Fault::MissingCapability(
                                 Capability::ModuleLoader
                             )))
                         ));
-                        host.allow_import.store(true, SeqCst);
+                        host.allow_import.set(true);
                     }
                 }
                 assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
@@ -704,7 +708,7 @@ fn cancel_transferred_import() {
         for at_storage in [false, true] {
             let host = Agent::default();
             let realm = Realm::new(&host, &policy);
-            host.allow_import.store(true, SeqCst);
+            host.allow_import.set(true);
             assert_eq!(
                 run(pin!(realm.execute(&enqueue))).unwrap(),
                 Value::Number(0.0)

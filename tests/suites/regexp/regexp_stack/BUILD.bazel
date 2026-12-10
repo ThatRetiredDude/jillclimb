@@ -1,0 +1,22 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "regexp_stack_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/regexp",
+        "//jillclimb/runtime/builtins/regexp/regexp_stack",
+        "//jillclimb/runtime/policy",
+    ],
+)
+
+host_test(
+    name = "growth_test",
+    size = "small",
+    src = "growth.rs",
+    deps = [
+        "//jillclimb/runtime/builtins/regexp/regexp_stack",
+        "//jillclimb/runtime/policy",
+    ],
+)

@@ -14,7 +14,7 @@ use jillclimb_value::{ObjectId, StringId, Value};
 
 /// Return exclusively owned, initialized slots. Both slice views must expose
 /// the same stable storage. A pending request must release storage on drop.
-pub trait ProgramHost: CodeHost {
+pub trait ProgramHost: Host + CodeHost<CodeError = <Self as Host>::Error> {
     type ProgramBuffer: AsRef<[ProgramSlot<Self::BytecodeBuffer>]>
         + AsMut<[ProgramSlot<Self::BytecodeBuffer>]>
         + Send

@@ -1,13 +1,16 @@
 //! Iterator arguments validated before reading next or closing the source.
 #![no_std]
 
+use core::convert::Infallible;
 use core::num::NonZeroU32;
 use core::pin::pin;
 
+use jillclimb_coerce::Text;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_intrinsic::WellKnownSymbol;
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
 
 /// The specified parameter identifies the failure without inspecting or
@@ -53,6 +56,129 @@ pub enum Callback {
     Rejected(ObjectId),
 }
 
+/// Only a protocol check may supply a reason. Getter and method throws
+/// retain their original values, including errors of the same class.
+pub enum Rejection {
+    Object(Value),
+    StringOrObject(Value),
+    Callable(Value),
+    Options,
+    Mode(Value),
+    Padding(Value),
+    Next,
+}
+
+impl Rejection {
+    pub async fn create<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        // Room for the longest well-known symbol, primitive Number or
+        // short option word and the longest reason. No guest heap view
+        // survives a reservation.
+        let mut bytes = [0; 80];
+        let text = self.message(host, budget, heap, &mut bytes)?;
+        pin!(Diagnostic::Type(text).create(host, budget, heap)).await
+    }
+
+    fn message<'a, H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        bytes: &'a mut [u8],
+    ) -> Result<&'a str, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (value, suffix) = match self {
+            Self::Object(value) => (value, " is not an object"),
+            Self::StringOrObject(value) => (value, " is not a string or an object"),
+            Self::Callable(value) => (value, " is not a function"),
+            Self::Options => return Ok("Options is not an object"),
+            Self::Mode(value) => (value, " is not a valid value for option mode"),
+            Self::Padding(value) => (value, " is not a valid value for option padding"),
+            Self::Next => return Ok("iterator.next() returned a non-object value"),
+        };
+        budget.charge(host, Resource::Fuel, 1)?;
+        heap.check_value(value)?;
+        let spelling;
+        let subject = match value {
+            Value::Object(_) => Subject::Name("object"),
+            Value::BigInt(_) => Subject::Name("bigint"),
+            Value::Symbol(id) => {
+                let mut label = Subject::Name("symbol");
+                for &symbol in WellKnownSymbol::ALL {
+                    budget.charge(host, Resource::Fuel, 1)?;
+                    if heap.well_known(symbol)? == id {
+                        label = Subject::Symbol(symbol);
+                        break;
+                    }
+                }
+                label
+            }
+            Value::String(id) => {
+                let units = heap.string(id)?;
+                if matches!(self, Self::Mode(_))
+                    && !units.is_empty()
+                    && units.len() <= Text::INLINE_UNITS
+                    && units
+                        .iter()
+                        .all(|&c| u8::try_from(c).is_ok_and(|b| b.is_ascii_alphabetic()))
+                {
+                    Subject::Units(units)
+                } else {
+                    Subject::Name("string")
+                }
+            }
+            Value::Undefined | Value::Null | Value::Boolean(_) | Value::Number(_) => {
+                spelling = Text::converted::<Infallible>(value).map_err(Fault::widen)?;
+                Subject::Units(spelling.inline().ok_or(Fault::InvalidState)?)
+            }
+        };
+        subject.render(bytes, suffix).map_err(Fault::widen)
+    }
+}
+
+/// No guest properties or conversion hooks, private symbol descriptions
+/// or arbitrary string contents. Only short alphabetic mode names are echoed.
+enum Subject<'a> {
+    Name(&'static str),
+    Symbol(WellKnownSymbol),
+    Units(&'a [u16]),
+}
+
+impl Subject<'_> {
+    fn render<'a>(self, bytes: &'a mut [u8], suffix: &str) -> Result<&'a str, Fault<Infallible>> {
+        let mut out = bytes.iter_mut();
+        let words = match self {
+            Self::Name(name) => [name, "", ""],
+            Self::Symbol(symbol) => ["Symbol(", symbol.description(), ")"],
+            Self::Units(units) => {
+                for &unit in units {
+                    let byte = u8::try_from(unit).map_err(|_| Fault::InvalidState)?;
+                    *out.next().ok_or(Fault::Capacity)? = byte;
+                }
+                ["", "", ""]
+            }
+        };
+        for word in words.into_iter().chain([suffix]) {
+            for byte in word.bytes() {
+                *out.next().ok_or(Fault::Capacity)? = byte;
+            }
+        }
+        let spare = out.len();
+        let len = bytes.len().checked_sub(spare).ok_or(Fault::Overflow)?;
+        core::str::from_utf8(bytes.get(..len).ok_or(Fault::Capacity)?)
+            .map_err(|_| Fault::InvalidState)
+    }
+}
+
 /// A nonnegative exact count or positive infinity. Only take and drop
 /// truncate fractional arguments. Includes performs no argument coercion.
 #[derive(Clone, Copy, Debug)]
@@ -60,7 +186,7 @@ pub struct Count(f64);
 
 impl Count {
     /// Use only after `ToNumber` has completed.
-    pub fn limit(number: f64) -> Result<Self, Diagnostic> {
+    pub fn limit(number: f64) -> Result<Self, Diagnostic<'static>> {
         if number.is_nan() {
             return Err(Diagnostic::Range("limit must not be NaN"));
         }
@@ -71,7 +197,7 @@ impl Count {
         })
     }
 
-    pub fn skipped(value: Value) -> Result<Self, Diagnostic> {
+    pub fn skipped(value: Value) -> Result<Self, Diagnostic<'static>> {
         if matches!(value, Value::Undefined) {
             return Ok(Self(0.0));
         }
@@ -110,7 +236,7 @@ pub enum Width {
 }
 
 impl Width {
-    pub fn read(&self, value: Value) -> Result<NonZeroU32, Diagnostic> {
+    pub fn read(&self, value: Value) -> Result<NonZeroU32, Diagnostic<'static>> {
         if let Value::Number(n) = value
             && n.is_finite()
             && n % 1.0 == 0.0

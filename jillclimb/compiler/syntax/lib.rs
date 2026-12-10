@@ -2,7 +2,21 @@
 
 #![no_std]
 
+use core::error::Error;
+use core::future::Future;
 use core::num::NonZeroU32;
+
+/// Storage for postorder syntax nodes. Both views must expose the same
+/// initialized, exclusively owned slots. Drop must release the storage.
+pub trait NodeHost: Sync {
+    type Error: Error + Send + 'static;
+    type ParseNodes: AsRef<[Node]> + AsMut<[Node]> + Send;
+
+    fn parse_nodes(
+        &self,
+        slots: usize,
+    ) -> impl Future<Output = Result<Self::ParseNodes, Self::Error>> + Send;
+}
 
 /// Child and sibling links follow source order. Token spans locate operators or
 /// literal spellings, even when the enclosing node covers an entire expression.
@@ -21,27 +35,6 @@ pub struct Node {
     pub subtree_start: u32,
     /// Temporary name table entry for static semantics. Cleared before lowering.
     pub scratch: Option<Id>,
-}
-
-impl Node {
-    /// The head of a declaration or class expression follows its optional
-    /// prefix. The children themselves always stay in source order.
-    pub fn definition_head(self, nodes: &[Self]) -> Option<Id> {
-        let first = self.first_child?;
-        if matches!(
-            self.kind,
-            Kind::ClassDeclaration
-                | Kind::ClassExpression
-                | Kind::ExportDeclaration
-                | Kind::ExportDefault
-        ) {
-            let prefix = nodes.get(first.index())?;
-            if prefix.kind == Kind::Decorators {
-                return prefix.next;
-            }
-        }
-        Some(first)
-    }
 }
 
 /// Strict token restrictions and function declaration semantics.
@@ -212,8 +205,6 @@ pub enum Kind {
     DeferredImport,
     SourceImportCall,
     DeferredImportCall,
-    AutoAccessor,
-    Decorators,
 }
 
 impl Kind {

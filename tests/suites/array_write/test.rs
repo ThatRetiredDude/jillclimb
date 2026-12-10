@@ -4,7 +4,7 @@
 use jillclimb_array_write::{Action, Resume, begin, define, length};
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind};
-use jillclimb_heap_test_host::{Local, ready};
+use jillclimb_heap_test_host::{Local, assert_intrinsic_error, ready};
 use jillclimb_intrinsic::{ArrayMethod, Builtin};
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
@@ -190,7 +190,10 @@ fn length_bounds() {
         length: 100,
         writable: false,
     };
-    let (mut heap, mut budget, frozen) = fixture(kind);
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    ready(heap.reserve(&Local, &mut budget, 16, 48)).unwrap();
+    let frozen = heap.create_object(&Local, &mut budget, kind, None).unwrap();
     for len in [Length::new(100).unwrap(), Length::MAX] {
         assert_eq!(
             error(ready(length(&Local, &mut budget, &mut heap, frozen, len)).unwrap()),
@@ -258,10 +261,12 @@ fn length_bounds() {
             None,
         )
         .unwrap();
-    assert_eq!(
-        error(ready(length(&Local, &mut budget, &mut heap, array, Length::MAX)).unwrap()),
-        ErrorKind::Range
-    );
+    let Some(CallStep::Complete(step)) =
+        ready(length(&Local, &mut budget, &mut heap, array, Length::MAX)).unwrap()
+    else {
+        panic!("expected an abrupt completion")
+    };
+    assert_intrinsic_error(&heap, step, ErrorKind::Range);
 }
 
 /// A failed shrink removes higher indices but stops at the first

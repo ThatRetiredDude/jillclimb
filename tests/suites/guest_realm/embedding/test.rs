@@ -5,7 +5,6 @@
 use std::collections::TryReserveError;
 use std::future::poll_fn;
 use std::pin::pin;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
@@ -44,7 +43,7 @@ struct Services {
     pause: AtomicBool,
     cancelled: AtomicBool,
     revoked: AtomicBool,
-    clock: Mutex<Option<i64>>,
+    clock: jillclimb_host::ManualClock,
 }
 
 impl Services {
@@ -59,23 +58,27 @@ impl Services {
     }
 }
 
+impl jillclimb_interpreter::SecondaryRealmHost for Services {
+    type Realms = jillclimb_host::ChildGrant;
+
+    fn secondary_realms(&self) -> &Self::Realms {
+        Self::Realms::select(!self.revoked.load(Relaxed))
+    }
+}
+
+impl jillclimb_interpreter::StringCompilationHost for Services {
+    type Compilation = jillclimb_host::ScriptGrant;
+
+    fn string_compilation(&self) -> &Self::Compilation {
+        Self::Compilation::select(true)
+    }
+}
+
 impl Host for Services {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
-    }
-
-    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        Ok(*self.clock.lock().unwrap())
-    }
-
-    fn allow_secondary_realms(&self) -> bool {
-        !self.revoked.load(Relaxed)
-    }
-
-    fn allow_string_compilation(&self) -> bool {
-        true
     }
 }
 
@@ -92,7 +95,15 @@ impl ExtensionHost for Services {
     }
 }
 
-jillclimb_host::implement_storage!(Services => storage);
+impl jillclimb_interpreter::ClockHost<TryReserveError> for Services {
+    type Clock = jillclimb_host::ManualClock;
+
+    fn clock(&self) -> &Self::Clock {
+        &self.clock
+    }
+}
+
+jillclimb_host::implement_storage!(Services => storage; clock, realms, scripts);
 
 fn program(source: &str) -> Program<Vec<u8>> {
     run(compile(
@@ -619,6 +630,8 @@ fn parse_work_boundary() {
 /// during provisional storage must prevent publication in either preset.
 #[test]
 fn interrupted_creation() {
+    use jillclimb_interpreter::{SecondaryRealmHost, SecondaryRealmPermission};
+
     let program = program("try { create(true) } catch(e) { 1 }");
     for policy in [Policy::default(), Policy::permissive()] {
         for cancel in [true, false] {
@@ -631,8 +644,11 @@ fn interrupted_creation() {
                 run(realm.execute(&program)),
                 Err(ExecutionError::Busy)
             ));
+            let prior = host.secondary_realms();
             host.cancelled.store(cancel, Relaxed);
             host.revoked.store(!cancel, Relaxed);
+            assert!(prior.granted());
+            assert_eq!(host.secondary_realms().granted(), cancel);
             host.pause.store(false, Relaxed);
             let result = pending.poll(&mut cx);
             assert!(
@@ -655,6 +671,47 @@ fn interrupted_creation() {
                 run(realm.execute(&program)),
                 Err(ExecutionError::Fault(Fault::InvalidState))
             ));
+        }
+    }
+}
+
+/// A suspended creation can publish distinct globals on another thread.
+/// Dropping it retires the instance and permits retry with a fresh one.
+#[test]
+fn resume_or_drop_child_creation() {
+    let script = program("let child = create(true); child.Array !== Array");
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        for resume in [false, true] {
+            let realm = host.start(&policy);
+            {
+                let mut pending = pin!(realm.execute(&script));
+                let mut cx = Context::from_waker(Waker::noop());
+                assert!(pending.as_mut().poll(&mut cx).is_pending());
+                assert!(matches!(
+                    run(realm.execute(&script)),
+                    Err(ExecutionError::Busy)
+                ));
+                if resume {
+                    host.pause.store(false, Relaxed);
+                    let result = std::thread::scope(|scope| {
+                        scope.spawn(move || run(pending)).join().unwrap()
+                    });
+                    assert_eq!(result.unwrap(), Value::Boolean(true));
+                }
+            }
+            if resume {
+                check(
+                    &realm,
+                    "Array.isArray(new child.Array()) && child.globalThis === child",
+                );
+            } else {
+                host.pause.store(false, Relaxed);
+                assert!(matches!(
+                    run(realm.execute(&script)),
+                    Err(ExecutionError::Fault(Fault::InvalidState))
+                ));
+            }
         }
     }
 }
@@ -906,7 +963,7 @@ fn tail_calls_restore_the_remaining_caller() {
 fn atomic_wait_reaction_realms() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
-        *host.clock.lock().unwrap() = Some(0);
+        host.clock.set(0);
         let realm = host.start(&policy);
         check(
             &realm,
@@ -935,7 +992,7 @@ fn atomic_wait_reaction_realms() {
             ",
         );
         assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::PendingAt(1));
-        *host.clock.lock().unwrap() = Some(1);
+        host.clock.set(1);
         assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
         check(&realm, "late.revoke(); trace === ''");
         for _ in 0..6 {

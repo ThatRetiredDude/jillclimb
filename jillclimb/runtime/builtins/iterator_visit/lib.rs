@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::IteratorMethod;
 use jillclimb_iterator_argument::{Callback, Count, Role};
@@ -19,11 +20,11 @@ type Step = CallStep<Resume>;
 pub struct Resume(State);
 
 impl Resume {
-    pub fn resume<H>(
+    pub async fn resume<H>(
         self,
         host: &H,
         budget: &mut Budget,
-        heap: &Heap<H>,
+        heap: &mut Heap<H>,
         result: Result<Value, Value>,
     ) -> Result<Step, Fault<H::Error>>
     where
@@ -38,7 +39,16 @@ impl Resume {
             }
             State::Read(visit, next) => match next.resume(host, cx.budget, heap, result)? {
                 Progress::Value(value) => cx.value(visit, value),
-                Progress::Done => Ok(Step::Complete(visit.op.done())),
+                Progress::Done => {
+                    let result = match visit.op.done() {
+                        Ok(value) => BuiltinStep::Return(value),
+                        Err(issue) => {
+                            let id = pin!(issue.create(host, budget, heap)).await?;
+                            BuiltinStep::Throw(Value::Object(id))
+                        }
+                    };
+                    Ok(Step::Complete(result))
+                }
                 Progress::Step(step) => Ok(step.map_resume(|r| Self(State::Read(visit, r)))),
                 Progress::Opened(_) => Err(Fault::InvalidState),
             },
@@ -75,13 +85,17 @@ enum Operation {
 }
 
 impl Operation {
-    const fn done(self) -> BuiltinStep {
-        BuiltinStep::Return(match self {
+    const fn done(self) -> Result<Value, Diagnostic<'static>> {
+        Ok(match self {
             Self::Every(_) => Value::Boolean(true),
             Self::Some(_) | Self::Includes(..) => Value::Boolean(false),
             Self::Find(_) | Self::ForEach(_) => Value::Undefined,
             Self::Reduce(_, Some(value)) => value,
-            Self::Reduce(_, None) => return TYPE_ERROR,
+            Self::Reduce(_, None) => {
+                return Err(Diagnostic::Type(
+                    "Reduce of empty array with no initial value",
+                ));
+            }
         })
     }
 }

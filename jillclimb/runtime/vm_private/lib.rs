@@ -9,12 +9,12 @@ use jillclimb_bytecode::{
 };
 use jillclimb_call::{Arguments, ErrorKind, Source};
 use jillclimb_cursor::Cursor;
-use jillclimb_environment::{EnvironmentHost, EnvironmentId, Environments};
+use jillclimb_environment::{EnvironmentAccess, EnvironmentArena, EnvironmentId, ScopeBuffer};
 use jillclimb_functions::{Closure, Invocation};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, PrivateBinding, PrivateElement, PrivateSet};
 use jillclimb_lexical::Bindings;
 use jillclimb_method::Definition;
-use jillclimb_policy::Fault;
+use jillclimb_policy::{Fault, Host};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
 use jillclimb_value::{ObjectId, PrivateId, StringId, Value};
 use jillclimb_vm_flow::{Input, Step};
@@ -37,7 +37,7 @@ impl Private {
         receiver: Value,
     ) -> Result<Step<Infallible>, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
         B: AsRef<[u8]>,
     {
         let id = bindings.private_operand(program, name)?;
@@ -120,12 +120,12 @@ struct Class {
 impl Class {
     fn declaring<H>(
         heap: &Heap<H>,
-        env: &Environments<H>,
+        env: &EnvironmentArena<impl ScopeBuffer, H::Error>,
         class: ObjectId,
         id: PrivateId,
     ) -> Result<Self, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost,
+        H: HeapHost,
     {
         let (scope, spelling) = env.check_private(id)?;
         let ObjectKind::Function {
@@ -168,11 +168,11 @@ impl Class {
 pub fn check_binding<H>(
     binding: PrivateBinding,
     heap: &Heap<H>,
-    env: &Environments<H>,
+    env: &EnvironmentArena<impl ScopeBuffer, H::Error>,
     programs: &Programs<H>,
 ) -> Result<(), Fault<H::Error>>
 where
-    H: HeapHost + EnvironmentHost + ProgramHost,
+    H: HeapHost + ProgramHost,
 {
     let (class, element) = match binding {
         PrivateBinding::Field(name) | PrivateBinding::Instance(name) => {

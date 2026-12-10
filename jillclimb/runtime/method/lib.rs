@@ -165,7 +165,7 @@ impl Name {
 
     fn capacity<E>(&self, meta: Function) -> Result<(usize, usize), Fault<E>> {
         // Closure capacity already includes the slot for the name.
-        let (slots, units) = Closure::capacity(meta)?;
+        let (slots, units) = Closure::capacity(meta.kind);
         Ok((slots, units.checked_add(self.units).ok_or(Fault::Overflow)?))
     }
 
@@ -238,7 +238,7 @@ where
     let (slots, units) = if let Some(inferred) = &inferred {
         inferred.capacity(meta)?
     } else {
-        Closure::capacity(meta)?
+        Closure::capacity(meta.kind)
     };
     pin!(heap.reserve(host, budget, slots, units)).await?;
     let mut batch = heap.batch();

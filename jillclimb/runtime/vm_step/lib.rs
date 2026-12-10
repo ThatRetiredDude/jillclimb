@@ -6,23 +6,25 @@ use core::pin::pin;
 
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
-use jillclimb_builtin::BuiltinHost;
 use jillclimb_bytecode::{
     BinaryOp, BytecodeError, CallKind, Condition, Constant, ConstantId, FunctionId, ImportPhase,
     Instruction, Limbs, MethodKind, Program, Register, Target, Text, UnaryOp,
 };
 use jillclimb_call::ErrorKind;
 use jillclimb_cursor::{Block, Cursor};
-use jillclimb_environment::{EnvironmentHost, Environments};
+use jillclimb_environment::{EnvironmentAccess, Environments};
+use jillclimb_error_object::Diagnostic;
 use jillclimb_functions::{Heritage, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost};
+use jillclimb_import_permission::{ImportHost, ImportPermission};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_jobs::{JobHost, Jobs};
 use jillclimb_lexical::Bindings;
 use jillclimb_method::Definition;
 use jillclimb_operators::{binary, to_boolean, unary};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host};
 use jillclimb_programs::{ProgramHost, Programs};
+use jillclimb_regexp_host::PatternAccess;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 use jillclimb_vm_flow::{Input, Resume, Step, SuperCall, read};
 use jillclimb_vm_function::{FunctionAction, Initializer};
@@ -42,6 +44,10 @@ pub enum Action<'a> {
 }
 
 impl<'a> Action<'a> {
+    const fn property(op: Property) -> Self {
+        Self::Heap(HeapAction::Property(PropertySource::Direct(op)))
+    }
+
     pub fn select<H, B>(
         instruction: Instruction,
         slots: &'a [Value],
@@ -103,10 +109,9 @@ impl<'a> Action<'a> {
             Instruction::Handler { .. } | Instruction::DerivedStart { .. } => {
                 Self::Direct(Step::Next)
             }
-            // TODO(anp) Supply the remaining object and iteration operations.
-            Instruction::EnterWith { .. } => {
-                return Err(Fault::Unsupported);
-            }
+            Instruction::EnterWith { object } => Self::Heap(HeapAction::Context(
+                ContextAction::EnterWith(read(slots, object)?),
+            )),
             Instruction::PrepareHeritage { .. }
             | Instruction::DerivedClosure { .. }
             | Instruction::StaticInitializer { .. } => {
@@ -154,16 +159,14 @@ impl<'a> Action<'a> {
                 dst,
                 pattern,
                 flags,
-            } => Self::Heap(HeapAction::Literal(dst, Literal::RegExp(pattern, flags))),
+            } => Self::Heap(HeapAction::Value(dst, ValueSource::RegExp(pattern, flags))),
             Instruction::Template { dst, .. } => {
-                Self::Heap(HeapAction::Literal(dst, Literal::Template))
+                Self::Heap(HeapAction::Value(dst, ValueSource::Template))
             }
-            Instruction::NewObject { dst } => {
-                Self::Heap(HeapAction::Property(Property::Object(dst)))
-            }
-            Instruction::NewArray { dst } => Self::Heap(HeapAction::Property(Property::Array(dst))),
+            Instruction::NewObject { dst } => Self::property(Property::Object(dst)),
+            Instruction::NewArray { dst } => Self::property(Property::Array(dst)),
             Instruction::ToPropertyKey { dst, src } => {
-                Self::Heap(HeapAction::Property(Property::Key(dst, read(slots, src)?)))
+                Self::property(Property::Key(dst, read(slots, src)?))
             }
             Instruction::GetProperty { dst, object, key }
             | Instruction::DeleteProperty {
@@ -176,7 +179,7 @@ impl<'a> Action<'a> {
                 } else {
                     Property::Get(dst, object, key)
                 };
-                Self::Heap(HeapAction::Property(op))
+                Self::property(op)
             }
             Instruction::SetProperty {
                 object, key, value, ..
@@ -190,9 +193,9 @@ impl<'a> Action<'a> {
                 } else {
                     Property::Define(object, key, value)
                 };
-                Self::Heap(HeapAction::Property(op))
+                Self::property(op)
             }
-            Instruction::Declare { .. } => Self::Heap(HeapAction::Declare),
+            Instruction::Declare { .. } => Self::Heap(HeapAction::Context(ContextAction::Declare)),
             Instruction::DefinePrivateMethod {
                 class,
                 name,
@@ -237,11 +240,11 @@ impl<'a> Action<'a> {
             Instruction::StoreScriptFunction { name, src } => {
                 Self::binding(Binding::StoreScriptFunction(name, read(slots, src)?))
             }
-            Instruction::LoadName { name, dst } => {
-                Self::binding(Binding::Name(name, Name::Read(dst)))
+            Instruction::LoadName { name, dst, strict } => {
+                Self::binding(Binding::Name(name, Name::Read(dst, strict)))
             }
-            Instruction::TypeofName { name, dst } => {
-                Self::binding(Binding::Name(name, Name::Typeof(dst)))
+            Instruction::TypeofName { name, dst, strict } => {
+                Self::binding(Binding::Name(name, Name::Typeof(dst, strict)))
             }
             Instruction::DeleteName { name, dst } => {
                 Self::binding(Binding::Name(name, Name::Delete(dst)))
@@ -249,9 +252,15 @@ impl<'a> Action<'a> {
             Instruction::ResolveName { dst, name } => {
                 Self::binding(Binding::Name(name, Name::Resolve(dst)))
             }
-            Instruction::GetResolved { dst, reference } => {
-                Self::binding(Binding::Resolved(reference, Resolved::Read(dst), slots))
-            }
+            Instruction::GetResolved {
+                dst,
+                reference,
+                strict,
+            } => Self::binding(Binding::Resolved(
+                reference,
+                Resolved::Read(dst, strict),
+                slots,
+            )),
             Instruction::WithBase { dst, reference } => {
                 Self::binding(Binding::Resolved(reference, Resolved::Receiver(dst), slots))
             }
@@ -266,7 +275,7 @@ impl<'a> Action<'a> {
             )),
             Instruction::StartList { list } => {
                 let slot = private_cursor(slots, list)?;
-                Self::Heap(HeapAction::List(slot, None))
+                Self::Heap(HeapAction::Value(slot, ValueSource::List(None)))
             }
             Instruction::ForInStart {
                 dst: cursor,
@@ -443,16 +452,22 @@ impl<'a> Action<'a> {
             let Value::Object(iterator) = read(slots, iterator)? else {
                 return Err(Fault::InvalidState);
             };
-            HeapAction::Iteration(dst, Operation::AsyncFromSync(iterator, read(slots, next)?))
+            HeapAction::Value(
+                dst,
+                ValueSource::Iteration(Operation::AsyncFromSync(iterator, read(slots, next)?)),
+            )
         } else if let Instruction::SuppressedError {
             dst,
             error,
             suppressed,
         } = instruction
         {
-            HeapAction::Iteration(
+            HeapAction::Value(
                 dst,
-                Operation::SuppressedError(read(slots, error)?, read(slots, suppressed)?),
+                ValueSource::Iteration(Operation::SuppressedError(
+                    read(slots, error)?,
+                    read(slots, suppressed)?,
+                )),
             )
         } else if let Instruction::DisposeResult { dst, rejected } = instruction {
             let result = if rejected {
@@ -460,7 +475,10 @@ impl<'a> Action<'a> {
             } else {
                 Ok(())
             };
-            HeapAction::Iteration(dst, Operation::DisposeResult(result))
+            HeapAction::Value(
+                dst,
+                ValueSource::Iteration(Operation::DisposeResult(result)),
+            )
         } else if let Instruction::IteratorKey { dst } = instruction {
             HeapAction::Direct(Synchronous::Symbol(dst, WellKnownSymbol::Iterator))
         } else if let Instruction::AsyncIteratorKey { dst } = instruction {
@@ -493,7 +511,10 @@ impl<'a> Action<'a> {
         match usage {
             ListUse::Append(value) => {
                 let item = read(slots, value)?;
-                Ok(Self::Heap(HeapAction::List(slot, Some((list, item)))))
+                Ok(Self::Heap(HeapAction::Value(
+                    slot,
+                    ValueSource::List(Some((list, item))),
+                )))
             }
             ListUse::Call { dst, callee, kind } => {
                 invoke(slots, dst, callee, Operands::List(kind, list)).map_err(Fault::widen)
@@ -540,7 +561,9 @@ impl<'a> Action<'a> {
                 return Ok(Self::Direct(Step::Write(dst, Value::Null)));
             }
             if let Value::Object(id) = value {
-                return Ok(Self::Heap(HeapAction::Heritage(dst, id)));
+                return Ok(Self::Heap(HeapAction::Property(PropertySource::Heritage(
+                    dst, id,
+                ))));
             }
             return Ok(Self::Direct(Step::Error(ErrorKind::Type)));
         }
@@ -666,12 +689,15 @@ impl<'a> Action<'a> {
             Constant::Boolean(value) => Value::Boolean(value),
             Constant::Number(value) => Value::Number(value),
             Constant::String(text) => {
-                return Ok(Self::Heap(HeapAction::Literal(dst, Literal::String(text))));
+                return Ok(Self::Heap(HeapAction::Value(
+                    dst,
+                    ValueSource::String(text),
+                )));
             }
             Constant::BigInt(limbs) => {
-                return Ok(Self::Heap(HeapAction::Literal(
+                return Ok(Self::Heap(HeapAction::Value(
                     dst,
-                    Literal::Integer(limbs),
+                    ValueSource::Integer(limbs),
                 )));
             }
             _ => return Err(Fault::InvalidState),
@@ -696,9 +722,9 @@ impl Scope {
         env: &mut Environments<H>,
         context: &mut Cursor,
         program: &Program<B>,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<H::EnvironmentError>>
     where
-        H: EnvironmentHost,
+        H: Cancellation + EnvironmentAccess,
         B: AsRef<[u8]>,
     {
         match self {
@@ -720,32 +746,34 @@ impl Scope {
 }
 
 pub enum HeapAction<'a> {
-    Declare,
+    Context(ContextAction),
     Binding(Binding<'a>),
-    Property(Property),
+    Property(PropertySource),
     Expression(Register, Expression),
-    Literal(Register, Literal),
+    Value(Register, ValueSource),
     Direct(Synchronous),
     Super(Super, &'a [Value]),
     Function(FunctionAction),
-    Heritage(Register, ObjectId),
     Copy(Value, Value, &'a [Value]),
     ForInNext(Register, Value),
-    Iteration(Register, Operation),
-    List(Register, Option<(ArgumentList, Value)>),
 }
 
 /// Current code and the retained programs of callable guest objects.
 pub struct Code<'a, H: ProgramHost, B> {
     pub active: &'a Program<B>,
     pub retained: &'a Programs<H>,
-    pub context: &'a Cursor,
+    pub context: &'a mut Cursor,
 }
 
-impl HeapAction<'_> {
-    // Property reads, including a constructor's prototype getter, use
-    // one resumable operation and the same guest call continuation.
-    fn property<H>(
+/// A class heritage read uses the same resumable operation as ordinary
+/// property access once the constructor's prototype key has been resolved.
+pub enum PropertySource {
+    Direct(Property),
+    Heritage(Register, ObjectId),
+}
+
+impl PropertySource {
+    fn resolve<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -755,11 +783,9 @@ impl HeapAction<'_> {
     where
         H: HeapHost + ProgramHost,
     {
-        if let Self::Property(op) = self {
-            return Ok(Some(op));
-        }
-        let Self::Heritage(dst, parent) = self else {
-            return Err(Fault::InvalidState);
+        let (dst, parent) = match self {
+            Self::Direct(op) => return Ok(Some(op)),
+            Self::Heritage(dst, parent) => (dst, parent),
         };
         let Some(key) = jillclimb_vm_function::prototype_key(host, budget, heap, programs, parent)?
         else {
@@ -771,7 +797,9 @@ impl HeapAction<'_> {
             Value::String(key),
         )))
     }
+}
 
+impl HeapAction<'_> {
     pub async fn run<H, B>(
         self,
         mut bindings: Bindings<'_, H>,
@@ -782,7 +810,14 @@ impl HeapAction<'_> {
         jobs: &mut Jobs<H>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: BuiltinHost + EnvironmentHost + BigIntHost + BufferHost + ProgramHost + JobHost,
+        H: HeapHost
+            + PatternAccess<PatternError = <H as Host>::Error>
+            + EnvironmentAccess<EnvironmentError = <H as Host>::Error>
+            + BigIntHost
+            + BufferHost
+            + ProgramHost
+            + JobHost
+            + ImportHost,
         B: AsRef<[u8]>,
     {
         let host = bindings.host;
@@ -791,25 +826,19 @@ impl HeapAction<'_> {
         let program = code.active;
         let programs = code.retained;
         let context = code.context;
-        let direct: Step<Infallible> = match self {
-            Self::Declare => match pin!(bindings.instantiate(program, context.pc)).await? {
-                Ok(next) => Step::Jump(next),
-                Err(kind) => Step::Error(kind),
+        match self {
+            Self::Context(action) => finish(pin!(action.run(bindings, context, program)).await),
+            Self::Super(op, slots) => pin!(op.run(&mut bindings, slots, integers, buffers)).await,
+            Self::Binding(op) => pin!(op.run(bindings, program, context)).await,
+            Self::Property(source) => match source.resolve(host, budget, heap, programs) {
+                Ok(Some(op)) => pin!(op.run(host, budget, heap, integers, buffers)).await,
+                Ok(None) => Ok(Step::Error(ErrorKind::Type)),
+                Err(error) => Err(error),
             },
-            Self::Super(op, slots) => {
-                return pin!(op.run(&mut bindings, slots, integers, buffers)).await;
-            }
-            Self::Binding(op) => return pin!(op.run(bindings, program, context)).await,
-            Self::Property(_) | Self::Heritage(..) => {
-                if let Some(op) = self.property(host, budget, heap, programs)? {
-                    return pin!(op.run(host, budget, heap, integers, buffers)).await;
-                }
-                Step::Error(ErrorKind::Type)
-            }
             Self::Expression(dst, op) => {
                 let referrer = if matches!(op, Expression::Import(..))
                     && heap.realm() == jillclimb_value::RealmId::PRIMARY
-                    && host.allow_dynamic_import()
+                    && host.imports().granted()
                     && let Some(id) = context.code
                 {
                     programs.source_of(id)?.map(|source| source.0)
@@ -817,37 +846,60 @@ impl HeapAction<'_> {
                     None
                 };
                 let caller = jillclimb_module_import::Caller { referrer, jobs };
-                return pin!(op.run(host, budget, heap, integers, dst, caller)).await;
+                pin!(op.run(host, budget, heap, integers, dst, caller)).await
             }
-            Self::Literal(dst, literal) => {
-                let value =
-                    pin!(literal.value(host, budget, heap, integers, program, context)).await?;
-                Step::Write(dst, value)
+            Self::Value(dst, source) => {
+                match pin!(source.read(host, budget, heap, integers, program, context)).await {
+                    Ok(value) => Ok(Step::Write(dst, value)),
+                    Err(error) => Err(error),
+                }
             }
             Self::Function(op) => {
-                return finish(pin!(op.run(bindings, program, context, args, programs)).await);
+                finish(pin!(op.run(bindings, program, context, args, programs)).await)
             }
-            Self::Direct(op) => return finish(op.run(&mut bindings)),
+            Self::Direct(op) => finish(op.run(&mut bindings)),
             Self::Copy(target, source, excluded) => {
-                return pin!(copy(host, budget, heap, target, source, excluded)).await;
+                pin!(copy(host, budget, heap, target, source, excluded)).await
             }
             Self::ForInNext(dst, cursor) => {
-                return pin!(for_in_next(host, budget, heap, cursor, dst)).await;
+                pin!(for_in_next(host, budget, heap, cursor, dst)).await
             }
-            Self::Iteration(dst, operation) => {
-                let value = pin!(operation.run(host, budget, heap, integers)).await?;
-                Step::Write(dst, value)
-            }
-            Self::List(dst, item) => {
-                if let Some((_, Value::BigInt(id))) = item {
-                    integers.get(id)?;
+        }
+    }
+}
+
+/// Establish the environments for the next instruction. Keep storage
+/// futures off the poll stack of ordinary property operations.
+pub enum ContextAction {
+    Declare,
+    EnterWith(Value),
+}
+
+impl ContextAction {
+    async fn run<H, B>(
+        self,
+        mut bindings: Bindings<'_, H>,
+        context: &mut Cursor,
+        program: &Program<B>,
+    ) -> Result<Step<Infallible>, Fault<H::Error>>
+    where
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
+        B: AsRef<[u8]>,
+    {
+        match self {
+            Self::EnterWith(value) => {
+                if jillclimb_vm_reference::strict_frame(program, context.function)? {
+                    return Err(Fault::Bytecode(BytecodeError::Operand));
                 }
-                pin!(heap.reserve(host, budget, 1, 0)).await?;
-                let list = heap.extend_list(host, budget, item)?;
-                Step::Write(dst, list.token())
+                pin!(enter_with(bindings, context, value)).await
             }
-        };
-        Ok(direct.into())
+            Self::Declare => Ok(
+                match pin!(bindings.instantiate(program, context.pc)).await? {
+                    Ok(next) => Step::Jump(next),
+                    Err(kind) => Step::Error(kind),
+                },
+            ),
+        }
     }
 }
 
@@ -862,7 +914,7 @@ pub enum Synchronous {
 impl Synchronous {
     fn run<H>(self, bindings: &mut Bindings<'_, H>) -> Result<Step<Infallible>, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
     {
         let step = match self {
             Self::Symbol(dst, key) => {
@@ -913,16 +965,19 @@ impl Synchronous {
     }
 }
 
-/// Literals backed by the realm's stores.
-pub enum Literal {
+/// Operations that produce one register value without calling guest code.
+/// Keep their fallible growth paths off the heap dispatcher's poll stack.
+pub enum ValueSource {
+    Iteration(Operation),
+    List(Option<(ArgumentList, Value)>),
     String(Text),
     Integer(Limbs),
     RegExp(ConstantId, ConstantId),
     Template,
 }
 
-impl Literal {
-    async fn value<H, B>(
+impl ValueSource {
+    async fn read<H, B>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -932,46 +987,56 @@ impl Literal {
         context: &Cursor,
     ) -> Result<Value, Fault<H::Error>>
     where
-        H: BuiltinHost + BigIntHost,
+        H: HeapHost + PatternAccess<PatternError = <H as Host>::Error> + BigIntHost,
         B: AsRef<[u8]>,
     {
         match self {
-            Self::RegExp(pattern, flags) => {
-                let id = pin!(jillclimb_regexp_literal::create(
-                    host, budget, heap, program, pattern, flags
-                ))
-                .await?;
-                Ok(Value::Object(id))
+            Self::Iteration(op) => pin!(op.run(host, budget, heap, integers)).await,
+            Self::List(item) => {
+                if let Some((_, Value::BigInt(id))) = item {
+                    integers.get(id)?;
+                }
+                pin!(heap.reserve(host, budget, 1, 0)).await?;
+                let list = heap.extend_list(host, budget, item)?;
+                Ok(list.token())
             }
+            Self::RegExp(pattern, flags) => pin!(jillclimb_regexp_literal::create(
+                host, budget, heap, program, pattern, flags
+            ))
+            .await
+            .map(Value::Object),
             Self::Template => {
-                let code = context.code.ok_or(Fault::InvalidState)?;
-                let object = pin!(jillclimb_template::get(
+                let Some(code) = context.code else {
+                    return Err(Fault::InvalidState);
+                };
+                pin!(jillclimb_template::get(
                     host, budget, heap, program, code, context.pc
                 ))
-                .await?;
-                Ok(Value::Object(object))
+                .await
+                .map(Value::Object)
             }
-            Self::String(text) => {
-                let id = pin!(jillclimb_lexical::intern_text(
-                    host, budget, heap, program, text
-                ))
-                .await?;
-                Ok(Value::String(id))
-            }
+            Self::String(text) => pin!(jillclimb_lexical::intern_text(
+                host, budget, heap, program, text
+            ))
+            .await
+            .map(Value::String),
             Self::Integer(limbs) => {
-                let words = program.limbs(limbs).ok_or(Fault::InvalidState)?;
-                let id = pin!(jillclimb_bigint_ops::constant(
+                let Some(words) = program.limbs(limbs) else {
+                    return Err(Fault::InvalidState);
+                };
+                pin!(jillclimb_bigint_ops::constant(
                     host, budget, integers, words
                 ))
-                .await?;
-                Ok(Value::BigInt(id))
+                .await
+                .map(Value::BigInt)
             }
         }
     }
 }
 
-/// These expressions can request guest coercions after reading their operands.
+/// Expressions that can allocate or request guest coercions after reading their operands.
 pub enum Expression {
+    PrimitiveCallee,
     Unary(UnaryOp, Value),
     Binary(BinaryOp, Value, Value),
     Import(jillclimb_module_import::Request),
@@ -989,9 +1054,14 @@ impl Expression {
         caller: jillclimb_module_import::Caller<'_, H>,
     ) -> Result<Step, Fault<H::Error>>
     where
-        H: HeapHost + BigIntHost + JobHost,
+        H: HeapHost + BigIntHost + JobHost + ImportHost,
     {
         let step = match self {
+            Self::PrimitiveCallee => {
+                let issue = Diagnostic::Type("Function expected");
+                let id = pin!(issue.create(host, budget, heap)).await?;
+                return Ok(Step::Throw(Value::Object(id)));
+            }
             Self::Unary(op, arg) => {
                 pin!(jillclimb_operand::begin_unary(
                     host, budget, heap, integers, op, arg
@@ -1065,7 +1135,10 @@ fn enumeration<E>(
 ) -> Result<Action<'_>, Fault<E>> {
     let cursor = private_cursor(slots, cursor)?;
     let operation = if start {
-        HeapAction::Iteration(cursor, Operation::ForInStart(read(slots, value)?))
+        HeapAction::Value(
+            cursor,
+            ValueSource::Iteration(Operation::ForInStart(read(slots, value)?)),
+        )
     } else {
         HeapAction::ForInNext(value, read(slots, cursor)?)
     };
@@ -1113,9 +1186,7 @@ fn invoke(
     callee: Register,
     args: Operands,
 ) -> Result<Action<'_>, Fault<Infallible>> {
-    let Value::Object(id) = read(slots, callee)? else {
-        return Ok(Action::Direct(Step::Error(ErrorKind::Type)));
-    };
+    let value = read(slots, callee)?;
     let kind = match args {
         Operands::Window(kind, _) | Operands::List(kind, _) => kind,
         Operands::ForwardSuper => CallKind::Super,
@@ -1124,6 +1195,15 @@ fn invoke(
         CallKind::Call | CallKind::Eval | CallKind::StrictEval => false,
         CallKind::Construct | CallKind::Super => true,
         _ => return Err(Fault::Bytecode(BytecodeError::Operand)),
+    };
+    let Value::Object(id) = value else {
+        if construct {
+            return Ok(Action::Direct(Step::Error(ErrorKind::Type)));
+        }
+        return Ok(Action::Heap(HeapAction::Expression(
+            dst,
+            Expression::PrimitiveCallee,
+        )));
     };
     let mut first = usize::try_from(callee.0)
         .map_err(|_| Fault::Overflow)?
@@ -1168,11 +1248,49 @@ async fn import<H>(
     request: jillclimb_module_import::Request,
 ) -> Result<Step, Fault<H::Error>>
 where
-    H: HeapHost + BigIntHost + JobHost,
+    H: HeapHost + BigIntHost + JobHost + ImportHost,
 {
     let step = pin!(jillclimb_module_import::begin(
         host, budget, heap, integers, caller, request
     ))
     .await?;
     Ok(Step::operation(Some(dst), step.map_resume(Resume::from)))
+}
+
+/// Stage a fresh primitive wrapper and its object environment together.
+/// A failed `ToObject` must leave the cursor at its original handler depth.
+async fn enter_with<H>(
+    bindings: Bindings<'_, H>,
+    context: &mut Cursor,
+    value: Value,
+) -> Result<Step<Infallible>, Fault<H::Error>>
+where
+    H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
+{
+    if matches!(value, Value::Null | Value::Undefined) {
+        return Ok(Step::Error(ErrorKind::Type));
+    }
+    let depth = context.depth.checked_add(1).ok_or(Fault::Overflow)?;
+    let Bindings {
+        host,
+        budget,
+        heap,
+        env,
+        scope,
+    } = bindings;
+    pin!(env.reserve_with(host, budget, 1, async |budget| {
+        if !matches!(value, Value::Object(_)) {
+            pin!(heap.reserve(host, budget, 1, 0)).await?;
+        }
+        Ok(())
+    }))
+    .await?;
+    let mut batch = heap.batch();
+    let object = jillclimb_to_object::to_object_in(host, budget, &mut batch, value)?
+        .ok_or(Fault::InvalidState)?;
+    let current = env.nest_with(host, budget, scope, object)?;
+    batch.commit();
+    context.current = current;
+    context.depth = depth;
+    Ok(Step::Next)
 }

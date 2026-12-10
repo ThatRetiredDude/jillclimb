@@ -5,8 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::io;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, Policy, Realm, Value, compile};
+use jillclimb_host::{Local, conformance_policy, run};
+use jillclimb_interpreter::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 use jillclimb_support::{Support, frontmatter_lines, skipped_checks};
 
 /// Exact features, dotted clauses and prototype sections all reflect
@@ -456,4 +456,16 @@ fn enumeration_consumers() -> Result<(), Box<dyn Error>> {
         assert_eq!(support.missing_in(section, &[], &tags, description)?, all);
     }
     Ok(())
+}
+
+/// Every upstream quota is unlimited, including future additions.
+/// The public policy for untrusted programs must still have finite defaults.
+#[test]
+fn upstream_quotas_are_unlimited() {
+    let original = Policy::default();
+    let upstream = conformance_policy();
+    for &resource in Resource::ALL {
+        assert!(matches!(original.limit(resource), Limit::Finite(_)));
+        assert_eq!(upstream.limit(resource), Limit::Unlimited, "{resource:?}");
+    }
 }

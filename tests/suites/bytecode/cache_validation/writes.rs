@@ -11,8 +11,9 @@ use jillclimb_interpreter::bytecode::{
     ModuleEntryId, Register, Target, Text,
 };
 use jillclimb_interpreter::{
-    Budget, CacheReader, CodeHost, CompileOptions, Fault, Goal, Host, PatternHost, PatternSlot,
-    Policy, Program, Realm, Resource, Value, VerificationSlot, compile, export_cache,
+    Budget, CacheReader, CompileOptions, Fault, Goal, Host, ImageHost, PatternHost, PatternSlot,
+    Policy, Program, Realm, Resource, Value, VerificationHost, VerificationSlot, compile,
+    export_cache,
 };
 
 struct Changing<'a>(&'a AtomicUsize);
@@ -39,6 +40,7 @@ impl Host for Changing<'_> {
 }
 
 impl PatternHost for Changing<'_> {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Vec<PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -46,16 +48,20 @@ impl PatternHost for Changing<'_> {
     }
 }
 
-impl<'a> CodeHost for Changing<'a> {
+impl<'a> ImageHost for Changing<'a> {
+    type Error = <Self as Host>::Error;
     type BytecodeBuffer = View<'a>;
-    type VerificationSlots = Vec<VerificationSlot>;
-
     async fn bytecode_buffer(&self, count: usize) -> Result<View<'a>, Self::Error> {
         Ok(View {
             bytes: storage(count.checked_add(1).unwrap())?,
             hidden: self.0,
         })
     }
+}
+
+impl VerificationHost for Changing<'_> {
+    type Error = <Self as Host>::Error;
+    type VerificationSlots = Vec<VerificationSlot>;
 
     async fn verification_slots(
         &self,

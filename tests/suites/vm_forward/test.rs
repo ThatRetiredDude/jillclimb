@@ -15,7 +15,7 @@ use jillclimb_programs::Programs;
 fn constructor_work() {
     let mut budget = Budget::new(&Policy::default());
     let mut heap = run(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
-    let programs = Programs::new();
+    let programs = Programs::<Local>::new();
     for (target, expected) in [
         (Intrinsic::Object, true),
         (Intrinsic::FunctionPrototype, false),
@@ -28,12 +28,12 @@ fn constructor_work() {
                 .unwrap();
         }
         assert_eq!(
-            jillclimb_vm_forward::is_constructor(&Local, &mut budget, &heap, &programs, id)
+            jillclimb_constructors::is_constructor(&Local, &mut budget, &heap, &programs, id)
                 .unwrap(),
             expected
         );
         let mut remaining = 1000_u32;
-        let result = jillclimb_vm_forward::is_constructor_with(&heap, &programs, id, || {
+        let result = jillclimb_constructors::is_constructor_with(&heap, &programs, id, || {
             remaining = remaining.checked_sub(1).ok_or(Fault::Cancelled)?;
             Ok(())
         });
@@ -232,6 +232,41 @@ fn bound_metadata() {
         order * 10 + g();
         "#,
         Value::Number(125.0),
+    );
+}
+
+/// A Proxy may run another bind while reporting its length descriptor.
+/// Resumption keeps the outer target and skips Get if the descriptor is absent.
+#[test]
+fn bind_during_structure_query() {
+    check(
+        r#"
+        let seen = "", inner;
+        const reason = {}, bind = Function.prototype.bind;
+        function h(a, b) { return a - b; }
+        const proxy = new Proxy(x => x + 1, {
+            getPrototypeOf() { seen += "p"; return null; },
+            getOwnPropertyDescriptor(t, k) {
+                if (k !== "length") throw reason;
+                seen += "d";
+                inner = h.bind(null, 9);
+            },
+            get(t, k, receiver) {
+                if (k !== "name" || receiver !== proxy) throw reason;
+                seen += "n";
+                if (seen.length > 3) throw reason;
+                return inner.name;
+            }
+        });
+        const outer = bind.call(proxy, null, 4);
+        if (outer.name !== "bound bound h" || outer.length !== 0 ||
+            Object.getPrototypeOf(outer) !== null || outer() !== 5 ||
+            inner.length !== 1 || inner(5) !== 4) throw 1;
+        let caught;
+        try { bind.call(proxy); } catch (e) { caught = e; }
+        seen === "pdnpdn" && caught === reason;
+        "#,
+        Value::Boolean(true),
     );
 }
 

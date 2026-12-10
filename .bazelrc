@@ -37,6 +37,12 @@ build:hermetic --sandbox_add_mount_pair=../../../../../external/+sandbox_root+sa
 build --@rules_rust//rust/settings:rustfmt.toml=//:rustfmt.toml
 test --test_env=USER=sandbox
 test --test_output=errors
+# Only conformance test runfiles consume this value. Recheck the cgroup
+# outside the test namespace, where its controllers may be hidden.
+test --workspace_status_command="/bin/bash build/upstream_memory.sh"
+# Reserve eternal for upstream inventories. A shard may run many long
+# requests with independent wall deadlines. Keep the other three defaults.
+test --test_timeout=-1,-1,-1,172800
 test:strict --test_env=JILLCLIMB_STRICT=1
 
 # Preserve fresh samples and avoid competing local benchmark processes.
@@ -61,3 +67,9 @@ test:callgrind-cache --test_env=JILLCLIMB_SIMULATE=1
 # Source instrumentation is independent of the uninstrumented grading profiles.
 build:source_coverage --features=jillclimb_source_coverage
 test:source_coverage --run_under=//build/coverage:launch
+
+# Branch coverage is opt-in. Its test launcher and action policy are shared.
+build:branch_coverage --config=source_coverage
+build:branch_coverage --features=jillclimb_branch_coverage
+build:branch_coverage --host_features=jillclimb_branch_coverage
+build:branch_coverage --@rules_rust//rust/toolchain/channel=nightly

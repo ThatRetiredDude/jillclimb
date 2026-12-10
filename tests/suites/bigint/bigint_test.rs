@@ -309,3 +309,148 @@ fn unbounded_exponent() {
         Err(Error::SizeOverflow)
     ));
 }
+
+/// Binary powers reserve exactly the result and charge once per word,
+/// including zeros, across limb boundaries and both sign parities.
+#[test]
+fn binary_powers() {
+    let wide = Power::new(
+        BigInt::new(false, &[2]).unwrap(),
+        BigInt::new(false, &[0, 1]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(wide.capacity(), (1 << 27) + 1);
+    assert_eq!(wide.minimum(), wide.capacity());
+    for bit in 1..64 {
+        for exponent in [2, 3, 31, 32, 33, 513] {
+            for negative in [false, true] {
+                let mut limbs = [0; 4];
+                let sign = if negative { -1 } else { 1 };
+                let base = integer(sign << bit, &mut limbs);
+                let n = [exponent];
+                let power = Power::new(base, BigInt::new(false, &n).unwrap()).unwrap();
+                let target = usize::try_from(bit * exponent).unwrap();
+                let count = target / 32 + 1;
+                assert_eq!(power.capacity(), count);
+                assert_eq!(power.minimum(), count);
+                let mut output = vec![17; count + 1];
+                let mut ticks = 0;
+                let mut tick = || {
+                    ticks += 1;
+                    Ok::<_, Infallible>(())
+                };
+                let result = run(power.apply(&mut output, &mut tick)).unwrap();
+                assert_eq!(ticks, 1 + count);
+                assert_eq!(result.negative(), negative && exponent % 2 != 0);
+                assert_eq!(result.limbs().len(), count);
+                let (top, zeros) = result.limbs().split_last().unwrap();
+                assert_eq!(*top, 1 << (target % 32));
+                assert!(zeros.iter().all(|&word| word == 0));
+                assert_eq!(output[count], 17);
+            }
+        }
+    }
+}
+
+/// A rejected step leaves the unpaid portion of the output untouched,
+/// and the same plan remains usable with a new scratch reservation.
+#[test]
+fn binary_power_interrupted() {
+    let power = Power::new(
+        BigInt::new(true, &[0, 1]).unwrap(),
+        BigInt::new(false, &[5]).unwrap(),
+    )
+    .unwrap();
+    for paid in 0usize..=6 {
+        let mut output = [17; 6];
+        let mut remaining = paid;
+        let mut tick = || {
+            remaining = remaining.checked_sub(1).ok_or(paid)?;
+            Ok(())
+        };
+        assert_eq!(
+            run(power.apply(&mut output, &mut tick)).unwrap_err(),
+            Error::Interrupted(paid),
+        );
+        let (written, untouched) = output.split_at(paid.saturating_sub(1));
+        assert!(written.iter().all(|&word| word == 0));
+        assert!(untouched.iter().all(|&word| word == 17));
+    }
+    let mut output = [17; 6];
+    let mut tick = || Ok::<_, Infallible>(());
+    let result = run(power.apply(&mut output, &mut tick)).unwrap();
+    assert!(result.negative());
+    assert_eq!(result.limbs(), [0, 0, 0, 0, 0, 1]);
+}
+
+/// The square of Bⁿ−1 has a closed-form carry chain across every
+/// result word. Every transform phase can also be interrupted.
+#[test]
+fn dense_square() {
+    let base = vec![u32::MAX; 1024];
+    let power = Power::new(
+        BigInt::new(true, &base).unwrap(),
+        BigInt::new(false, &[2]).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(power.capacity(), 8192);
+    let mut scratch = vec![17; power.capacity() + 1];
+    let steps = 2 + 1024 + 2048 + 4096 * 13 + 2048;
+    for stop in [1027, 3201, 29_000, 40_000, steps - 1, steps] {
+        let mut calls = 0;
+        let mut tick = || {
+            if calls == stop {
+                return Err(stop);
+            }
+            calls += 1;
+            Ok(())
+        };
+        let result = run(power.apply(&mut scratch, &mut tick));
+        assert_eq!(calls, stop);
+        if stop < steps {
+            assert_eq!(result.unwrap_err(), Error::Interrupted(stop));
+        } else {
+            let square = result.unwrap();
+            assert!(!square.negative());
+            let words = square.limbs();
+            assert_eq!(words.len(), 2048);
+            assert_eq!(words[0], 1);
+            assert!(words[1..1024].iter().all(|&word| word == 0));
+            assert_eq!(words[1024], u32::MAX - 1);
+            assert!(words[1025..].iter().all(|&word| word == u32::MAX));
+        }
+        assert_eq!(scratch[power.capacity()], 17);
+    }
+}
+
+/// Squaring B^k + 1 leaves one unused high word. Canonicalize that
+/// result on either side of the crossover and of a padding boundary.
+#[test]
+fn padded_power() {
+    for (len, expected) in [(1023, 4092), (1024, 8192), (1025, 16_384)] {
+        let mut base = vec![0; len];
+        base[0] = 1;
+        base[len - 1] = 1;
+        let power = Power::new(
+            BigInt::new(true, &base).unwrap(),
+            BigInt::new(false, &[2]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(power.capacity(), expected);
+        let mut scratch = vec![u32::MAX; expected];
+        let mut tick = || Ok::<_, Infallible>(());
+        assert_eq!(
+            run(power.apply(&mut scratch[..expected - 1], &mut tick)).unwrap_err(),
+            Error::Capacity
+        );
+        assert!(scratch.iter().all(|&n| n == u32::MAX));
+        let result = run(power.apply(&mut scratch, &mut tick)).unwrap();
+        let mut want = vec![0; len * 2 - 1];
+        want[0] = 1;
+        want[len - 1] = 2;
+        want[2 * len - 2] = 1;
+        assert!(!result.negative());
+        assert_eq!(result.limbs(), want);
+        assert_eq!(result.limbs().len(), power.minimum());
+    }
+}

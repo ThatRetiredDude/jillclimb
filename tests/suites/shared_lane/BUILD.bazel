@@ -5,7 +5,7 @@ host_test(
     size = "small",
     src = "test.rs",
     deps = [
-        "//jillclimb",
+        "//jillclimb/runtime/policy",
         "//jillclimb/runtime/shared_lane",
     ],
 )

@@ -2,12 +2,14 @@
 
 #![no_std]
 
+use core::convert::Infallible;
 use core::fmt;
 
 use jillclimb_lexer::{Goal, Lexer, Token};
-use jillclimb_policy::Fault;
+use jillclimb_policy::{Fault, Stop};
 use jillclimb_syntax::{Id, Kind, Legacy, Node, Span};
 
+pub use jillclimb_lexer::LiteralSyntax;
 pub use jillclimb_regexp_text::Syntax as RegExpSyntax;
 
 /// One grammar step sees the existing forest and may append one root. The
@@ -310,8 +312,6 @@ pub enum Form {
     Declaration,
     Expression,
     Default,
-    /// A class prefix at the top level of a module may precede export.
-    ModuleClass,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -362,6 +362,8 @@ pub struct Mark {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Syntax(usize),
+    Grammar { offset: usize, cause: GrammarSyntax },
+    Literal { offset: usize, cause: LiteralSyntax },
     Unsupported,
     Overflow,
     InvalidState,
@@ -371,6 +373,7 @@ impl From<jillclimb_lexer::Error> for Error {
     fn from(error: jillclimb_lexer::Error) -> Self {
         match error {
             jillclimb_lexer::Error::Syntax(offset) => Self::Syntax(offset),
+            jillclimb_lexer::Error::Literal { offset, cause } => Self::Literal { offset, cause },
             jillclimb_lexer::Error::Unsupported(_) => Self::Unsupported,
         }
     }
@@ -379,7 +382,9 @@ impl From<jillclimb_lexer::Error> for Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax(offset) => write!(f, "syntax error at byte {offset}"),
+            Self::Syntax(offset) | Self::Grammar { offset, .. } | Self::Literal { offset, .. } => {
+                write!(f, "syntax error at byte {offset}")
+            }
             Self::Unsupported => f.write_str("unsupported syntax"),
             Self::Overflow => f.write_str("syntax representation overflow"),
             Self::InvalidState => f.write_str("invalid parser state"),
@@ -387,24 +392,56 @@ impl fmt::Display for Error {
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Grammar { cause, .. } => Some(cause),
+            Self::Literal { cause, .. } => Some(cause),
+            Self::Syntax(_) | Self::Unsupported | Self::Overflow | Self::InvalidState => None,
+        }
+    }
+}
 
 /// Syntax failure is distinct from terminal host, policy and implementation faults.
 #[derive(Debug, Eq, PartialEq)]
 pub enum ParseError<E> {
     Syntax(usize),
+    Grammar { offset: usize, cause: GrammarSyntax },
+    Literal { offset: usize, cause: LiteralSyntax },
     RegExp { offset: usize, cause: RegExpSyntax },
     Fault(Fault<E>),
+}
+
+impl ParseError<Infallible> {
+    /// Forward a synchronous parse error when entering a phase that can also
+    /// fail with a host payload.
+    pub const fn widen<E>(self) -> ParseError<E> {
+        match self {
+            Self::Syntax(offset) => ParseError::Syntax(offset),
+            Self::Grammar { offset, cause } => ParseError::Grammar { offset, cause },
+            Self::Literal { offset, cause } => ParseError::Literal { offset, cause },
+            Self::RegExp { offset, cause } => ParseError::RegExp { offset, cause },
+            Self::Fault(fault) => ParseError::Fault(fault.widen()),
+        }
+    }
 }
 
 impl<E> From<Error> for ParseError<E> {
     fn from(error: Error) -> Self {
         match error {
             Error::Syntax(offset) => Self::Syntax(offset),
+            Error::Grammar { offset, cause } => Self::Grammar { offset, cause },
+            Error::Literal { offset, cause } => Self::Literal { offset, cause },
             Error::Unsupported => Self::Fault(Fault::Unsupported),
             Error::Overflow => Self::Fault(Fault::Overflow),
             Error::InvalidState => Self::Fault(Fault::InvalidState),
         }
+    }
+}
+
+impl<E> From<Stop> for ParseError<E> {
+    fn from(stop: Stop) -> Self {
+        Self::Fault(stop.fault())
     }
 }
 
@@ -417,7 +454,10 @@ impl<E> From<Fault<E>> for ParseError<E> {
 impl<E: fmt::Display> fmt::Display for ParseError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax(offset) | Self::RegExp { offset, .. } => Error::Syntax(*offset).fmt(f),
+            Self::Syntax(offset)
+            | Self::Grammar { offset, .. }
+            | Self::Literal { offset, .. }
+            | Self::RegExp { offset, .. } => Error::Syntax(*offset).fmt(f),
             Self::Fault(fault) => fault.fmt(f),
         }
     }
@@ -427,11 +467,39 @@ impl<E: core::error::Error + 'static> core::error::Error for ParseError<E> {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Syntax(_) => None,
+            Self::Grammar { cause, .. } => Some(cause),
+            Self::Literal { cause, .. } => Some(cause),
             Self::RegExp { cause, .. } => Some(cause),
             Self::Fault(fault) => Some(fault),
         }
     }
 }
+
+/// A grammar error that can be reported without retaining any source text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrammarSyntax {
+    AsyncForOf,
+    InvalidForTarget,
+    ShorthandInitializer,
+}
+
+impl GrammarSyntax {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::AsyncForOf => "The left-hand side of a for-of loop may not be 'async'.",
+            Self::InvalidForTarget => "Invalid left-hand side in for-loop",
+            Self::ShorthandInitializer => "Invalid shorthand property initializer",
+        }
+    }
+}
+
+impl fmt::Display for GrammarSyntax {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl core::error::Error for GrammarSyntax {}
 
 /// Unconditionally reserved spellings per ECMA-262 §12.7.2. Grammar
 /// lookahead supplies raw text. Identifier validation supplies decoded text.

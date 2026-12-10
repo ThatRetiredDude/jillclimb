@@ -8,15 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use jillclimb_host::run;
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy, Pristine, Realm,
-    SnapshotError, Value, compile,
+    CollectionAccess, CollectionHost, CollectionSlot, CompileOptions, ExecutionError,
+    ExtensionHost, Fault, Host, Policy, Pristine, Realm, SnapshotError, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
 macro_rules! storage {
-    (CollectionBuffer, $request:ident, $ty:ty) => {
-        storage!(checked CollectionBuffer, $request, $ty);
-    };
     (JsonBuffer, $request:ident, $ty:ty) => {
         storage!(checked JsonBuffer, $request, $ty);
     };
@@ -108,8 +105,31 @@ impl<T> Drop for Buffer<T> {
     }
 }
 
-#[derive(Default)]
-struct Checked(Arc<State>);
+struct Slots(Arc<State>);
+
+impl CollectionHost for Slots {
+    type Error = TryReserveError;
+
+    storage!(checked CollectionBuffer, collection_buffer, CollectionSlot);
+}
+
+struct Checked(Arc<State>, Slots);
+
+impl Default for Checked {
+    fn default() -> Self {
+        let state = Arc::new(State::default());
+        Self(Arc::clone(&state), Slots(state))
+    }
+}
+
+impl CollectionAccess for Checked {
+    type CollectionError = TryReserveError;
+    type Tables = Slots;
+
+    fn collection_provider(&self) -> &Slots {
+        &self.1
+    }
+}
 
 impl Host for Checked {
     type Error = TryReserveError;
@@ -120,7 +140,7 @@ impl Host for Checked {
 
 impl ExtensionHost for Checked {}
 
-jillclimb_host::implement_storage!(Checked => storage);
+jillclimb_host::implement_storage!(Checked => storage; collections = custom);
 
 fn check_execution(body: &str) {
     let host = Checked::default();
@@ -194,4 +214,39 @@ fn restore_views() {
             assert_eq!(run(replay.execute(&check)).unwrap(), Value::Boolean(true));
         }
     }
+}
+
+/// A nested computed insertion rechecks both tables after guest calls.
+/// An incorrect view anywhere in the lookup, callback or update must escape.
+#[test]
+fn computed_insertion_views() {
+    check_execution(
+        "const m = new Map(), w = new WeakMap(), k = {};
+         let calls = 0;
+         function insert(key) {
+             ++calls;
+             if (!Object.is(key, 0)) throw 'key';
+             return w.getOrInsertComputed(k, obj => {
+                 m.set(key, 1);
+                 w.set(obj, 2);
+                 return undefined;
+             });
+         }
+         m.getOrInsertComputed(-0, insert) === undefined &&
+         m.has(0) && m.size === 1 && w.has(k) && w.get(k) === undefined &&
+         m.getOrInsertComputed(0, insert) === undefined && calls === 1;",
+    );
+}
+
+/// Grouping checks every view when creating, extending and looking up
+/// groups. After refusal a fresh realm must preserve the input identities.
+#[test]
+fn grouping_views() {
+    check_execution(
+        "const key = {}, a = {key}, b = {key}, c = {key: {}};
+         const groups = Map.groupBy([a, c, b], obj => obj.key);
+         const first = groups.getOrInsert(key, false);
+         groups.size === 2 && first.length === 2 &&
+         first[0] === a && first[1] === b && groups.get(c.key)[0] === c;",
+    );
 }

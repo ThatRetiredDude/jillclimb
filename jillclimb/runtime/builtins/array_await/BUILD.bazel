@@ -3,6 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "array_await",
     src = "lib.rs",
+    uses_services = [
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/entropy",
+    ],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/array_await:__pkg__",
@@ -12,6 +16,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/array_from_async",
         "//jillclimb/runtime/builtins/iterator_record",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/constructors",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",
@@ -23,6 +28,5 @@ interpreter_library(
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/vm_call",
-        "//jillclimb/runtime/vm_forward",
     ],
 )

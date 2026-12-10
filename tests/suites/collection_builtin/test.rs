@@ -23,11 +23,15 @@ struct Test {
 
 impl Test {
     fn new() -> Self {
-        let mut budget = Budget::new(&Policy::default());
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
         let heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
         Self {
             heap,
-            tables: Collections::new(),
+            tables: Collections::<Local>::new(),
             budget,
         }
     }
@@ -588,6 +592,10 @@ fn set_record_order() {
     t.getter(other, "has", callback);
     t.getter(other, "keys", callback);
     let args = [Value::Object(other)];
+    assert_eq!(
+        outcome(t.begin(Method::SetIsSubsetOf, call(a, &[]))),
+        TYPE_ERROR
+    );
     let c = call(a, &args);
     let r = requested(t.begin(Method::SetIsSubsetOf, c), callback, args[0], &[]);
     let hint = Value::String(t.heap.intern_str(&Local, &mut t.budget, "number").unwrap());
@@ -609,6 +617,7 @@ fn set_record_order() {
         &[],
     );
     assert_eq!(outcome(t.resume(r, c, Ok(Value::Null))), TYPE_ERROR);
+    assert_eq!(outcome(t.resume(r, c, Ok(args[0]))), TYPE_ERROR);
     let r = requested(
         t.resume(r, c, Ok(Value::Object(callback))),
         callback,
@@ -616,10 +625,116 @@ fn set_record_order() {
         &[],
     );
     assert_eq!(outcome(t.resume(r, c, Ok(Value::Null))), TYPE_ERROR);
+    assert_eq!(outcome(t.resume(r, c, Ok(args[0]))), TYPE_ERROR);
     assert_eq!(
         returned(t.resume(r, c, Ok(Value::Object(callback)))),
         Value::Boolean(false)
     );
+}
+
+/// The last `GetSetRecord` getter must finish before an iterator call is
+/// admitted. A fuel stop there cannot create a copy or return a guest step.
+#[test]
+fn set_keys_admission() {
+    check_fuel_admission(|policy| {
+        let mut t = Test::with_policy(policy);
+        let source = set(&mut t, &[1]);
+        let other = t.object();
+        let f = t.heap.intrinsic(Intrinsic::Number).unwrap();
+        t.data(other, "size", Value::Number(0.0));
+        t.data(other, "has", Value::Object(f));
+        t.getter(other, "keys", f);
+        let args = [Value::Object(other)];
+        let c = call(source, &args);
+        let r = requested(t.begin(Method::SetUnion, c), f, args[0], &[]);
+        let start = t.budget.used(Resource::Fuel);
+        let memory = t.budget.used(Resource::MemoryBytes);
+        let slots = t.heap.slot_count().unwrap();
+        let result = ready(resume(
+            &Local,
+            &mut t.budget,
+            &mut t.heap,
+            &mut t.tables,
+            r,
+            c,
+            Ok(Value::Object(f)),
+        ));
+        assert_eq!(t.heap.slot_count().unwrap(), slots);
+        assert_eq!(t.budget.used(Resource::MemoryBytes), memory);
+        let issued = match result {
+            Ok(step) => {
+                requested(step, f, args[0], &[]);
+                true
+            }
+            Err(cause) => {
+                assert!(matches!(cause, Fault::Exhausted(Resource::Fuel)));
+                assert!(matches!(
+                    t.budget.check(&Local),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                ));
+                false
+            }
+        };
+        (start, t.budget.used(Resource::Fuel), issued)
+    });
+}
+
+fn check_fuel_admission(attempt: impl Fn(&Policy) -> (usize, usize, bool)) {
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let (start, end, issued) = attempt(&policy);
+        assert!(issued && start < end);
+        for limit in start..=end {
+            policy.set(Resource::Fuel, Limit::Finite(limit));
+            let (before, spent, issued) = attempt(&policy);
+            assert_eq!(before, start);
+            assert!(spent <= limit);
+            assert_eq!(issued, limit == end);
+            if issued {
+                assert_eq!(spent, end);
+            }
+        }
+    }
+}
+
+/// Intersection checks membership after both result getters. Changes from
+/// the value getter are visible, and the last done getter skips value entirely.
+#[test]
+fn intersection_result_getters() {
+    let mut t = Test::new();
+    let source = set(&mut t, &[1]);
+    let other = t.object();
+    let f = t.heap.intrinsic(Intrinsic::Number).unwrap();
+    let read = t.heap.intrinsic(Intrinsic::String).unwrap();
+    t.data(other, "size", Value::Number(0.0));
+    for name in ["has", "keys", "next"] {
+        t.data(other, name, Value::Object(f));
+    }
+    let item = t.object();
+    t.getter(item, "done", f);
+    t.getter(item, "value", read);
+    let item = Value::Object(item);
+    let args = [Value::Object(other)];
+    let c = call(source, &args);
+    let keys = requested(t.begin(Method::SetIntersection, c), f, args[0], &[]);
+    let mut step = t.resume(keys, c, Ok(args[0]));
+    for (method, key) in [(Method::SetDelete, 1.0), (Method::SetAdd, 2.0)] {
+        let next = requested(step, f, args[0], &[]);
+        let done = requested(t.resume(next, c, Ok(item)), f, item, &[]);
+        let value = requested(
+            t.resume(done, c, Ok(Value::Boolean(false))),
+            read,
+            item,
+            &[],
+        );
+        let entry = Value::Number(key);
+        t.invoke(method, source, &[entry]);
+        step = t.resume(value, c, Ok(entry));
+    }
+    let next = requested(step, f, args[0], &[]);
+    let done = requested(t.resume(next, c, Ok(item)), f, item, &[]);
+    let output = returned(t.resume(done, c, Ok(Value::Boolean(true))));
+    assert_ne!(output, source);
+    assert_eq!(members(&mut t, output), [Value::Number(2.0)]);
 }
 
 /// Difference copies before calling keys. Union and symmetricDifference
@@ -810,6 +925,61 @@ fn map_group_failures() {
         outcome(t.resume(r, c, Err(Value::Null))),
         BuiltinStep::Throw(items)
     );
+}
+
+/// Creating the first group is atomic across the result array and its Map.
+/// A fuel stop must discard the heap batch before the next guest request.
+#[test]
+fn first_group_admission() {
+    check_fuel_admission(|policy| {
+        let mut t = Test::with_policy(policy);
+        let items = t.object();
+        let f = t.heap.intrinsic(Intrinsic::Number).unwrap();
+        let iter = PropertyKey::Symbol(t.heap.well_known(WellKnownSymbol::Iterator).unwrap());
+        t.define(items, iter, Descriptor::data(Value::Object(f)));
+        t.data(items, "next", Value::Object(f));
+        t.data(items, "value", Value::Object(items));
+        let items = Value::Object(items);
+        let args = [items, Value::Object(f)];
+        let c = call(Value::Undefined, &args);
+        let r = requested(t.begin(Method::MapGroupBy, c), f, items, &[]);
+        let r = requested(t.resume(r, c, Ok(items)), f, items, &[]);
+        let r = requested(
+            t.resume(r, c, Ok(items)),
+            f,
+            Value::Undefined,
+            &[items, Value::Number(0.0)],
+        );
+        let before = t.heap.slot_count().unwrap();
+        let start = t.budget.used(Resource::Fuel);
+        let result = ready(resume(
+            &Local,
+            &mut t.budget,
+            &mut t.heap,
+            &mut t.tables,
+            r,
+            c,
+            Ok(items),
+        ));
+
+        let issued = match result {
+            Ok(step) => {
+                requested(step, f, items, &[]);
+                assert!(t.heap.slot_count().unwrap() > before);
+                true
+            }
+            Err(cause) => {
+                assert!(matches!(cause, Fault::Exhausted(Resource::Fuel)));
+                assert!(matches!(
+                    t.budget.check(&Local),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                ));
+                assert_eq!(t.heap.slot_count().unwrap(), before);
+                false
+            }
+        };
+        (start, t.budget.used(Resource::Fuel), issued)
+    });
 }
 
 /// Revoking a constructor while its prototype is read prevents a fallback

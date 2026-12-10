@@ -5,12 +5,11 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{
-    CodeHost, Constant, ConstantId, Declaration, Function, FunctionId, FunctionKind, Instruction,
-    Register, Target,
-};
 use jillclimb_lexer::identifier_chars;
-use jillclimb_lower_core::{Pass, PatternMode, Slot, Task};
+use jillclimb_lower_core::{
+    Constant, ConstantId, Declaration, Emitter, Function, FunctionId, FunctionKind, Instruction,
+    Pass, PatternMode, Register, Slot, Target, Task,
+};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Node};
 
@@ -75,9 +74,9 @@ struct Body {
 }
 
 impl Body {
-    fn defer<H, F>(self, pass: &mut Pass<'_, H, F>) -> Result<FunctionId, Fault<Infallible>>
+    fn defer<W, F>(self, pass: &mut Pass<'_, W, F>) -> Result<FunctionId, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task> + Slot<Step>,
     {
         if pass.node(self.parameters)?.kind != Kind::Parameters {
@@ -86,9 +85,9 @@ impl Body {
         pass.defer(Register(0), Step(Operation::Begin(self)))
     }
 
-    fn begin<H, F>(self, pass: &mut Pass<'_, H, F>, dst: Register) -> Result<(), Fault<Infallible>>
+    fn begin<W, F>(self, pass: &mut Pass<'_, W, F>, dst: Register) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task> + Slot<Step>,
     {
         let parameters = pass.take(self.parameters)?;
@@ -187,15 +186,15 @@ impl Body {
         Ok(())
     }
 
-    fn end<H, F>(
+    fn end<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
         entry: Target,
         length: u32,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let parameters = pass.node(self.parameters)?;
@@ -257,14 +256,14 @@ enum Parameter {
 }
 
 impl Parameter {
-    fn declare<H, F>(
-        pass: &mut Pass<'_, H, F>,
+    fn declare<W, F>(
+        pass: &mut Pass<'_, W, F>,
         id: Id,
         simple: bool,
         strict: bool,
     ) -> Result<Self, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         if simple {
@@ -285,14 +284,14 @@ impl Parameter {
         }
     }
 
-    fn initialize<H, F>(
+    fn initialize<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
         index: u32,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let argument = if matches!(self, Self::Rest(_)) {
@@ -320,14 +319,14 @@ impl Parameter {
 }
 
 /// The enclosing declaration prologue stores the closure in its existing binding.
-pub fn declaration<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn declaration<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
     name: ConstantId,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     start(pass, dst, node, Name::Binding(name))
@@ -335,13 +334,13 @@ where
 
 /// Reserve an anonymous method for a property definition. The method's
 /// caller supplies the receiver and computed property key at definition time.
-pub fn method<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn method<W, F>(
+    pass: &mut Pass<'_, W, F>,
     id: Id,
     name: Option<ConstantId>,
 ) -> Result<FunctionId, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let node = pass.take(id)?;
@@ -350,14 +349,14 @@ where
 }
 
 /// Reserve an explicit constructor and record its instance element count.
-pub fn constructor<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn constructor<W, F>(
+    pass: &mut Pass<'_, W, F>,
     id: Id,
     name: Option<ConstantId>,
     constructor: Constructor,
 ) -> Result<FunctionId, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let node = pass.take(id)?;
@@ -370,13 +369,13 @@ where
     .defer(pass)
 }
 
-pub fn resume<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn resume<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     step: Step,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     match step.0 {
@@ -405,14 +404,14 @@ where
 
 /// Create a closure in its declaration scope or infer an expression's name.
 /// A named expression introduces its own immutable binding.
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn start<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
     mut name: Name,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let mut parameters = node.first_child.ok_or(Fault::InvalidState)?;
@@ -461,13 +460,13 @@ pub const fn is_declaration(kind: Kind) -> bool {
 }
 
 /// Queue a function body whose enclosing scope owns its creation.
-pub fn defer<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn defer<W, F>(
+    pass: &mut Pass<'_, W, F>,
     parameters: Id,
     name: Option<ConstantId>,
 ) -> Result<FunctionId, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     Body {
@@ -478,14 +477,14 @@ where
     .defer(pass)
 }
 
-fn initialize_arguments<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn initialize_arguments<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     name: ConstantId,
     mapped: bool,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     pass.emit(Instruction::Arguments { dst, mapped })?;
@@ -495,12 +494,12 @@ where
 
 // With no parameter expressions, a top-level function or lexical
 // declaration of arguments replaces the implicit binding (§10.2.11).
-fn body_binds_arguments<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn body_binds_arguments<W, F>(
+    pass: &mut Pass<'_, W, F>,
     body: Id,
 ) -> Result<bool, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     let mut statement = pass.node(body)?.first_child;
@@ -510,7 +509,7 @@ where
         statement = node.next;
         let node = pass.unlabel(node)?;
         if is_declaration(node.kind) || node.kind == Kind::ClassDeclaration {
-            let name = pass.definition_head(node)?;
+            let name = node.first_child.ok_or(Fault::InvalidState)?;
             if jillclimb_lower_pattern::inspect(pass, name)?.binds_arguments {
                 return Ok(true);
             }
@@ -534,13 +533,13 @@ where
 
 // Arrows and direct eval can observe the enclosing arguments object.
 // Other functions have their own binding and form disjoint subtrees.
-fn uses_arguments<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn uses_arguments<W, F>(
+    pass: &mut Pass<'_, W, F>,
     parameters: Node,
     body: Id,
 ) -> Result<bool, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     let start = usize::try_from(parameters.subtree_start).map_err(|_| Fault::Overflow)?;

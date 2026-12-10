@@ -58,12 +58,15 @@ impl<'a> Relative<'a> {
                 .ok_or(Fault::InvalidState)?,
             ..PluralSelector::default()
         };
-        let pattern = forms.get(amount.select(rules, charge)?);
-        Ok(Self(Body::Number {
-            amount,
-            pattern,
-            unit: unit.name,
-        }))
+        let body = match forms.get(amount.select(rules, charge)?) {
+            Pattern::Literal(text) => Body::Literal(text),
+            Pattern::Number(pattern) => Body::Number {
+                amount,
+                pattern,
+                unit: unit.name,
+            },
+        };
+        Ok(Self(body))
     }
 
     /// Only number parts carry the canonical singular unit.
@@ -132,6 +135,13 @@ struct Widths {
 
 struct Fields {
     names: &'static [(i8, &'static str)],
-    past: Forms<Label>,
-    future: Forms<Label>,
+    past: Forms<Pattern>,
+    future: Forms<Pattern>,
+}
+
+/// Inflected phrases can express the count without a numeric part.
+#[derive(Clone, Copy)]
+enum Pattern {
+    Literal(&'static str),
+    Number(Label),
 }

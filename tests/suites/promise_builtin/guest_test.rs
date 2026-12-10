@@ -162,6 +162,76 @@ fn settlement_enforces_the_ready_quota() {
     }
 }
 
+/// A suspended chain that constructs and iterates a new Promise consumes
+/// its original budget. Guest catch cannot turn exhaustion into completion.
+#[test]
+fn restored_combinator_job_respects_the_exact_remaining_fuel() {
+    use std::pin::pin;
+
+    let setup = run(compile(
+        &Local,
+        "let seen=0; Promise.resolve().then(() => {
+            try {
+                Promise.all([8]).then(values => { seen += values[0] });
+                seen=1;
+            } catch(e) { seen=-1 }
+        }); seen",
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for codec in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            assert_eq!(
+                run(pin!(realm.execute(&setup))).unwrap(),
+                Value::Number(0.0)
+            );
+            let mut before = Output::new(codec);
+            let cut = realm.snapshot(&mut before).unwrap();
+            let start = cut.budget().used(Resource::Fuel);
+            assert!(run(pin!(realm.run_next_job())).unwrap());
+            let mut after = Output::new(codec);
+            let boundary = realm
+                .snapshot(&mut after)
+                .unwrap()
+                .budget()
+                .used(Resource::Fuel);
+            assert!(boundary > start + 1);
+            for _ in 0..2 {
+                assert!(run(pin!(realm.run_next_job())).unwrap());
+            }
+            assert!(!run(pin!(realm.run_next_job())).unwrap());
+            assert_eq!(eval(&realm, "seen"), Value::Number(9.0));
+            for ceiling in [
+                start,
+                start + (boundary - start) / 2,
+                boundary - 1,
+                boundary,
+                boundary + 1,
+            ] {
+                let mut stricter = policy.clone();
+                stricter.set(Resource::Fuel, Limit::Finite(ceiling));
+                let restored = run(pin!(Realm::restore(
+                    &Local,
+                    &stricter,
+                    &cut,
+                    &mut before.input()
+                )))
+                .unwrap();
+                if ceiling >= boundary {
+                    assert!(run(pin!(restored.run_next_job())).unwrap());
+                    let mut actual = Output::new(codec);
+                    let state = restored.snapshot(&mut actual).unwrap();
+                    assert_eq!(actual.bytes(), after.bytes());
+                    assert_eq!(state.budget().used(Resource::Fuel), boundary);
+                }
+                assert!(jillclimb_host::poll(pin!(restored.run_next_job())).is_pending());
+            }
+        }
+    }
+}
+
 /// Repeated adoption makes progress one job at a time with a constant
 /// guest-frame quota and a 128 KiB native stack.
 #[test]

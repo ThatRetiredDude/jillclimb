@@ -34,6 +34,7 @@ interpreter_library(
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/property_index",
         "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/utf16",
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/weak_cell",
     ],

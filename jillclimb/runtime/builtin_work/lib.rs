@@ -5,16 +5,17 @@ use core::pin::pin;
 
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
-use jillclimb_builtin::BuiltinHost;
 use jillclimb_call::{Call, CallStep, WorkStep};
+use jillclimb_constructors::Constructors;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{
     ArrayMethod, Builtin, DurationMethod, IteratorMethod, MathMethod, RegExpMethod, StringMethod,
     TypedArrayMethod,
 };
 use jillclimb_iterator_state::State;
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_programs::{ProgramHost, Programs};
+use jillclimb_regexp_exec::RegExpAccess;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
 
@@ -45,7 +46,7 @@ where
 
 impl<'a, H> Context<'a, H>
 where
-    H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+    H: HeapHost + BigIntHost + BufferHost + ProgramHost,
 {
     /// Borrow live backing blocks and exact integers until this native step returns.
     pub const fn views(self, budget: &'a mut Budget, heap: &'a mut Heap<H>) -> Views<'a, H> {
@@ -58,11 +59,8 @@ where
         }
     }
 
-    // Use the same closure type for initial and resumed species construction.
-    fn constructor_check(
-        &self,
-    ) -> impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>> {
-        move |budget, heap, id| self.is_constructor(budget, heap, id)
+    const fn constructors(&self) -> Constructors<'a, H, H> {
+        Constructors::new(self.host, self.programs)
     }
 
     pub fn is_constructor(
@@ -71,7 +69,7 @@ where
         heap: &Heap<H>,
         object: ObjectId,
     ) -> Result<bool, Fault<H::Error>> {
-        jillclimb_vm_forward::is_constructor(self.host, budget, heap, self.programs, object)
+        jillclimb_constructors::is_constructor(self.host, budget, heap, self.programs, object)
     }
 }
 
@@ -142,7 +140,7 @@ impl IteratorResume {
         result: Result<Value, Value>,
     ) -> Result<WorkStep<Self>, Fault<H::Error>>
     where
-        H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+        H: HeapHost,
     {
         let mut output = Err(Fault::InvalidState);
         match self {
@@ -194,7 +192,7 @@ impl TypedResume {
         result: Result<Value, Value>,
         output: &mut Result<WorkStep<Resume>, Fault<H::Error>>,
     ) where
-        H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+        H: HeapHost + BigIntHost + BufferHost,
     {
         match self {
             Self::Transform(next) => invoke!(
@@ -228,16 +226,16 @@ pub enum RegExpResume {
 
 impl RegExpResume {
     async fn begin<H>(
-        context: &Context<'_, H>,
+        constructors: Constructors<'_, H, H>,
         budget: &mut Budget,
         heap: &mut Heap<H>,
         method: RegExpMethod,
         call: Call<'_>,
         output: &mut Result<WorkStep<Resume>, Fault<H::Error>>,
     ) where
-        H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+        H: HeapHost + ProgramHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
-        let host = context.host;
+        let host = constructors.host();
         match method {
             RegExpMethod::Match => invoke!(
                 *output,
@@ -252,13 +250,7 @@ impl RegExpResume {
             RegExpMethod::Split => invoke!(
                 *output,
                 |next| Resume::RegExp(Self::Split(next)),
-                jillclimb_regexp_split_call::begin(
-                    host,
-                    budget,
-                    heap,
-                    call,
-                    context.constructor_check()
-                )
+                jillclimb_regexp_split_call::begin(host, budget, heap, call, constructors.check())
             ),
             RegExpMethod::Constructor
             | RegExpMethod::Escape
@@ -285,7 +277,7 @@ impl RegExpResume {
                         heap,
                         method,
                         call,
-                        context.constructor_check()
+                        constructors.check()
                     )),
                     protocol,
                     output
@@ -297,16 +289,16 @@ impl RegExpResume {
 
     async fn resume<H>(
         self,
-        context: &Context<'_, H>,
+        constructors: Constructors<'_, H, H>,
         budget: &mut Budget,
         heap: &mut Heap<H>,
         registers: &mut [Value],
         result: Result<Value, Value>,
         output: &mut Result<WorkStep<Resume>, Fault<H::Error>>,
     ) where
-        H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+        H: HeapHost + ProgramHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
-        let host = context.host;
+        let host = constructors.host();
         match self {
             Self::Match(next) => invoke!(
                 *output,
@@ -328,7 +320,7 @@ impl RegExpResume {
                     registers,
                     next,
                     result,
-                    context.constructor_check()
+                    constructors.check()
                 )
             ),
             Self::Protocol(next) => {
@@ -339,7 +331,7 @@ impl RegExpResume {
                         heap,
                         next,
                         result,
-                        context.constructor_check()
+                        constructors.check()
                     )),
                     protocol,
                     output
@@ -487,7 +479,11 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+    H: HeapHost
+        + BigIntHost
+        + BufferHost
+        + ProgramHost
+        + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     let host = context.host;
     let mut output = Err(Fault::InvalidState);
@@ -556,7 +552,7 @@ where
         ),
         Method::RegExp(method) => {
             pin!(RegExpResume::begin(
-                &context,
+                context.constructors(),
                 budget,
                 heap,
                 method,
@@ -566,13 +562,9 @@ where
             .await;
         }
         Method::From(method) => {
-            let mut factory = jillclimb_array_from::Factory::new(
-                host,
-                budget,
-                heap,
-                call,
-                context.constructor_check(),
-            );
+            let constructors = context.constructors();
+            let mut factory =
+                jillclimb_array_from::Factory::new(host, budget, heap, call, constructors.check());
             pin!(jillclimb_call::map_into(
                 pin!(factory.begin(method)),
                 factory_result,
@@ -631,7 +623,11 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: BuiltinHost + BigIntHost + BufferHost + ProgramHost,
+    H: HeapHost
+        + BigIntHost
+        + BufferHost
+        + ProgramHost
+        + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     let host = context.host;
     let mut output = Err(Fault::InvalidState);
@@ -688,16 +684,20 @@ where
             return Ok(step.map_resume(Resume::Sum));
         }
         Resume::RegExp(next) => {
-            pin!(next.resume(&context, budget, heap, registers, result, &mut output)).await;
-        }
-        Resume::From(next) => {
-            let mut factory = jillclimb_array_from::Factory::new(
-                host,
+            pin!(next.resume(
+                context.constructors(),
                 budget,
                 heap,
-                call,
-                context.constructor_check(),
-            );
+                registers,
+                result,
+                &mut output
+            ))
+            .await;
+        }
+        Resume::From(next) => {
+            let constructors = context.constructors();
+            let mut factory =
+                jillclimb_array_from::Factory::new(host, budget, heap, call, constructors.check());
             pin!(jillclimb_call::map_into(
                 pin!(factory.resume(next, result)),
                 factory_result,

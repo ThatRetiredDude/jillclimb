@@ -4,7 +4,7 @@
 use jillclimb_array_builtin::{Resume, begin, resume};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind};
-use jillclimb_heap_test_host::{Local, ready};
+use jillclimb_heap_test_host::{Local, assert_intrinsic_error, ready};
 use jillclimb_intrinsic::{ArrayMethod, Intrinsic};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
@@ -123,7 +123,7 @@ fn sparse_moves() {
 #[test]
 fn strict_writes() {
     let mut budget = Budget::new(&Policy::default());
-    let mut heap = Heap::new();
+    let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
     ready(heap.reserve(&Local, &mut budget, 2, 0)).unwrap();
     let full = heap
         .create_object(
@@ -147,16 +147,14 @@ fn strict_writes() {
             None,
         )
         .unwrap();
-    assert_eq!(
-        run(
-            &mut heap,
-            &mut budget,
-            ArrayMethod::Push,
-            full,
-            &[Value::Null]
-        ),
-        BuiltinStep::Error(ErrorKind::Range)
+    let step = run(
+        &mut heap,
+        &mut budget,
+        ArrayMethod::Push,
+        full,
+        &[Value::Null],
     );
+    assert_intrinsic_error(&heap, step, ErrorKind::Range);
     assert_eq!(
         own(&heap, &mut budget, full, 4_294_967_295),
         Some(Value::Null)

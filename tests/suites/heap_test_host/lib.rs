@@ -7,16 +7,34 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_buffers::{BufferHost, BufferSlot};
+use jillclimb_call::{BuiltinStep, ErrorKind};
 use jillclimb_collection::{CollectionHost, CollectionSlot};
-use jillclimb_environment::{EnvironmentHost, EnvironmentSlot};
-use jillclimb_heap::{HeapHost, HeapSlot};
+use jillclimb_environment::{EnvironmentAccess, EnvironmentHost, EnvironmentSlot};
+use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_jobs::{JobHost, JobSlot};
 use jillclimb_json_builtin::{JsonHost, JsonRecord};
 use jillclimb_policy::Host;
 use jillclimb_regexp_exec::{MatchFrame, MatchHost};
 use jillclimb_regexp_host::{PatternHost, PatternSlot};
+use jillclimb_value::Value;
 
 pub struct Local;
+
+impl jillclimb_clock::ClockHost<TryReserveError> for Local {
+    type Clock = jillclimb_clock::NoClock<TryReserveError>;
+
+    fn clock(&self) -> &Self::Clock {
+        &Self::Clock::DENIED
+    }
+}
+
+impl jillclimb_entropy::EntropyHost<TryReserveError> for Local {
+    type Entropy = jillclimb_entropy::NoEntropy<TryReserveError>;
+
+    fn entropy(&self) -> &Self::Entropy {
+        &Self::Entropy::DENIED
+    }
+}
 
 impl Host for Local {
     type Error = TryReserveError;
@@ -26,7 +44,17 @@ impl Host for Local {
     }
 }
 
+impl EnvironmentAccess for Local {
+    type EnvironmentError = <Self as Host>::Error;
+    type EnvironmentStorage = Self;
+
+    fn environment_provider(&self) -> &Self::EnvironmentStorage {
+        self
+    }
+}
+
 impl EnvironmentHost for Local {
+    type Error = <Self as Host>::Error;
     type EnvironmentBuffer = Vec<EnvironmentSlot>;
 
     async fn environment_buffer(
@@ -67,6 +95,7 @@ impl BigIntHost for Local {
 }
 
 impl CollectionHost for Local {
+    type Error = TryReserveError;
     type CollectionBuffer = Vec<CollectionSlot>;
 
     async fn collection_buffer(&self, count: usize) -> Result<Self::CollectionBuffer, Self::Error> {
@@ -96,6 +125,7 @@ impl JsonHost for Local {
 }
 
 impl PatternHost for Local {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Vec<PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -104,6 +134,7 @@ impl PatternHost for Local {
 }
 
 impl MatchHost for Local {
+    type Error = <Self as Host>::Error;
     type MatchBuffer = Vec<MatchFrame>;
 
     async fn regexp_match(&self, count: usize) -> Result<Self::MatchBuffer, Self::Error> {
@@ -134,4 +165,21 @@ where
         panic!("test host unexpectedly suspended");
     };
     value
+}
+
+/// Check the brand and original prototype of an already materialized error.
+///
+/// # Panics
+///
+/// Panics unless the completion throws the required intrinsic error.
+#[track_caller]
+pub fn assert_intrinsic_error(heap: &Heap<Local>, step: BuiltinStep, kind: ErrorKind) {
+    let BuiltinStep::Throw(Value::Object(id)) = step else {
+        panic!("expected a thrown {kind}, got {step:?}")
+    };
+    assert_eq!(heap.kind(id).unwrap(), ObjectKind::Error);
+    assert_eq!(
+        heap.prototype(id).unwrap(),
+        Some(heap.intrinsic(kind.prototype()).unwrap())
+    );
 }

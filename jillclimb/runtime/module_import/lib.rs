@@ -7,6 +7,7 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bytecode::ImportPhase;
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_import_permission::ImportHost;
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::{Import, JobHost, Jobs, Promise};
 use jillclimb_own_properties::Properties;
@@ -90,7 +91,7 @@ pub async fn begin<H>(
     request: Request,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BigIntHost + JobHost,
+    H: HeapHost + BigIntHost + JobHost + ImportHost,
 {
     let prototype = heap.intrinsic(Intrinsic::PromisePrototype)?;
     pin!(heap.reserve(host, budget, 1, 0)).await?;
@@ -130,7 +131,7 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BigIntHost + JobHost,
+    H: HeapHost + BigIntHost + JobHost + ImportHost,
 {
     let next = match state.conversion {
         Conversion::Specifier(options, next) => {
@@ -178,7 +179,7 @@ async fn advance<H>(
     mut next: Next,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + JobHost,
+    H: HeapHost + JobHost + ImportHost,
 {
     let reason = loop {
         budget.charge_fuel(host, 1).await?;
@@ -239,7 +240,7 @@ where
                 {
                     return Err(Fault::MissingCapability(Capability::ModuleLoader));
                 }
-                jillclimb_policy::require_dynamic_import(host)?;
+                jillclimb_import_permission::require(host.imports())?;
                 budget.check_charge(host, Resource::Jobs, 1)?;
                 pin!(caller.jobs.reserve(host, budget)).await?;
                 let ObjectKind::Promise(mut state) = heap.kind(promise)? else {
@@ -250,10 +251,10 @@ where
                     referrer,
                     specifier: name,
                 };
-                jillclimb_policy::require_dynamic_import(host)?;
+                jillclimb_import_permission::require(host.imports())?;
                 caller.jobs.import(host, budget, &mut state, request)?;
                 heap.set_kind(promise, ObjectKind::Promise(state))?;
-                jillclimb_policy::require_dynamic_import(host)?;
+                jillclimb_import_permission::require(host.imports())?;
                 return Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
                     promise,
                 ))));

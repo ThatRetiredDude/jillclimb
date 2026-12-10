@@ -5,6 +5,11 @@ host_library(
     testonly = True,
     src = "lib.rs",
     visibility = ["//tests/conformance:__pkg__"],
+    deps = [
+        "//tests/conformance/disputed_matches",
+        "//tests/conformance/harness/case_worker",
+        "//tests/conformance/worker_limits",
+    ],
 )
 
 # A controllable protocol peer for the transport test only.
@@ -22,13 +27,20 @@ host_test(
     data = [
         "empty.txt",
         ":peer",
+        "//tests/conformance:capacity",
     ],
     env = {
         "BASELINE": "$(rootpath empty.txt)",
         "CASE_COUNT": "9",
         "CASE_DIGEST": "7fb4d19c6e34b88a",
         "EMBEDDER": "$(rootpath :peer)",
+        "JILLCLIMB_WORKER_CAPACITY": "$(rootpath //tests/conformance:capacity)",
+        "JILLCLIMB_WORKER_MEMORY_MIB": "12288",
         "SUITE": "transport_test",
     },
-    deps = [":harness"],
+    deps = [
+        ":harness",
+        "//tests/conformance/harness/case_worker",
+        "//tests/conformance/worker_limits",
+    ],
 )

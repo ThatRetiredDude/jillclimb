@@ -3,8 +3,9 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{CodeHost, Constant, Instruction, MethodKind, Register, UnaryOp};
-use jillclimb_lower_core::{Pass, Slot, Task};
+use jillclimb_lower_core::{
+    Constant, Emitter, Instruction, MethodKind, Pass, Register, Slot, Task, UnaryOp,
+};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Node};
 
@@ -16,13 +17,13 @@ pub enum Step {
     Property(Id),
 }
 
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn start<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     if node.kind == Kind::Array {
@@ -41,13 +42,13 @@ where
     Ok(())
 }
 
-pub fn resume<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn resume<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     step: Step,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
 {
     match step {
@@ -60,14 +61,14 @@ where
 
 // The next index is known up to the first spread. Thereafter the
 // register immediately above the array holds the count across elements.
-fn element<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn element<W, F>(
+    pass: &mut Pass<'_, W, F>,
     object: Register,
     id: Id,
     fixed: Option<u32>,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let node = pass.node(id)?;
@@ -135,9 +136,9 @@ where
     pass.push(value, Task::Node(id))
 }
 
-fn spread<H, F>(pass: &mut Pass<'_, H, F>, object: Register) -> Result<(), Fault<Infallible>>
+fn spread<W, F>(pass: &mut Pass<'_, W, F>, object: Register) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     let key = pass.after(object)?;
@@ -157,13 +158,13 @@ const fn increment(index: Register) -> Instruction {
     }
 }
 
-fn property<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn property<W, F>(
+    pass: &mut Pass<'_, W, F>,
     object: Register,
     id: Id,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step> + Slot<jillclimb_lower_function::Step>,
 {
     let node = pass.take(id)?;
@@ -227,6 +228,7 @@ where
         pass.emit(Instruction::LoadName {
             dst: value,
             name: constant,
+            strict: pass.strict_read(identifier.strict),
         })?;
         return Ok(());
     }
@@ -244,13 +246,13 @@ where
     property_key(pass, key, name)
 }
 
-fn property_key<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn property_key<W, F>(
+    pass: &mut Pass<'_, W, F>,
     key: Register,
     name: Id,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     if !matches!(pass.node(name)?.kind, Kind::String | Kind::PropertyName) {

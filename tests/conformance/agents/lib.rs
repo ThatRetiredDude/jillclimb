@@ -15,6 +15,7 @@ use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use jillclimb_host::Deadline;
 use jillclimb_interpreter::{
     CompileError, ExecutionError, ExtensionHost, ExtensionId, Fault, HostCall, HostResult,
     IsolatedShared, ObjectId, SharedArgument, SharedError, SharedId, SharedMemory, Value,
@@ -22,7 +23,7 @@ use jillclimb_interpreter::{
 };
 
 // Limits on this test host's external work. Guest compilation, execution
-// and attachment are also subject to each interpreter's finite policy.
+// and attachment are also subject to each interpreter's resource policy.
 const WORKERS: usize = 8;
 const BLOCKS: usize = 8;
 const WORDS: usize = 8192;
@@ -85,6 +86,15 @@ pub enum AgentGrant {
     Concurrent { can_block: bool },
 }
 
+/// Elapsed cluster time without access to agent messages or mutable state.
+pub struct ElapsedClock(Instant);
+
+impl ElapsedClock {
+    pub fn millis(&self) -> u32 {
+        u32::try_from(self.0.elapsed().as_millis()).unwrap_or(u32::MAX)
+    }
+}
+
 pub struct Agent<'a, 'b> {
     cluster: &'a Cluster<'b>,
     role: Role<'a>,
@@ -134,15 +144,15 @@ impl<'a, 'b> Agent<'a, 'b> {
         if self.cluster.error.get().is_some() {
             return true;
         }
-        if self.cluster.start.elapsed() >= self.cluster.timeout {
+        if self.cluster.deadline.expired() {
             self.cluster.fail(AgentError::Timeout);
             return true;
         }
         false
     }
 
-    pub fn millis(&self) -> u32 {
-        u32::try_from(self.cluster.start.elapsed().as_millis()).unwrap_or(u32::MAX)
+    pub fn clock(&self) -> ElapsedClock {
+        ElapsedClock(self.cluster.start)
     }
 
     pub fn can_block(&self) -> bool {
@@ -165,7 +175,7 @@ impl<'a, 'b> Agent<'a, 'b> {
             return None;
         }
         self.until(|| {
-            let due = deadline.is_some_and(|at| at <= i64::from(self.millis()));
+            let due = deadline.is_some_and(|at| at <= i64::from(self.clock().millis()));
             Ok((signal.notified() || due).then_some(()))
         })
         .await
@@ -258,7 +268,7 @@ impl<'a, 'b> Agent<'a, 'b> {
             .copied()
             .unwrap_or(Value::Undefined);
         let value = match (self.role, service) {
-            (_, NOW) => Value::Number(f64::from(self.millis())),
+            (_, NOW) => Value::Number(f64::from(self.clock().millis())),
             (_, SLEEP) => {
                 let sleep = duration(first)?;
                 let start = Instant::now();
@@ -464,7 +474,7 @@ struct Cluster<'a> {
     queue: &'a WaitQueue<'a>,
     parent: thread::Thread,
     threads: [OnceLock<thread::Thread>; WORKERS],
-    timeout: Duration,
+    deadline: Deadline,
     state: Mutex<State>,
     words: Mutex<&'a mut [AtomicU64]>,
     blocks: [OnceLock<Block<'a>>; BLOCKS],
@@ -733,7 +743,7 @@ impl Error for AgentError {
 /// parent's negative test.
 pub fn request<T>(
     grant: AgentGrant,
-    timeout: Duration,
+    deadline: Deadline,
     parent: impl FnOnce(Agent<'_, '_>) -> T,
     worker: impl Fn(Agent<'_, '_>, &str) -> Result<(), AgentError> + Sync,
 ) -> Result<T, AgentError> {
@@ -750,7 +760,7 @@ pub fn request<T>(
         queue: &queue,
         parent: thread::current(),
         threads: [const { OnceLock::new() }; WORKERS],
-        timeout,
+        deadline,
         state: Mutex::default(),
         words: Mutex::new(&mut words),
         blocks: [const { OnceLock::new() }; BLOCKS],

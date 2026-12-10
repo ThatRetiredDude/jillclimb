@@ -11,11 +11,14 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_frames::{Arguments, Frame, FrameHost, Stack};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_frames::{Arguments, Frame, FrameHost, RegisterAccess, RegisterHost, StackHost};
+use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource, Stop};
+use jillclimb_registers::WindowLayout;
 use jillclimb_value::Value;
 
 const NONE: Arguments<'static> = Arguments::Values(&[]);
+
+type Stack<'a> = jillclimb_frames::Stack<'a, TestHost, usize>;
 
 #[derive(Default)]
 struct TestHost {
@@ -73,21 +76,37 @@ impl TestHost {
     }
 }
 
-impl Host for TestHost {
-    type Error = io::Error;
-
-    fn cancelled(&self) -> bool {
+impl Cancellation for TestHost {
+    fn is_cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
 }
 
 impl FrameHost<usize> for TestHost {
     type Frames = Buffer<Frame<usize>>;
-    type Registers = Buffer<Value>;
+    type Error = io::Error;
 
     async fn frames(&self, slots: usize) -> io::Result<Self::Frames> {
         self.request(Request::Frames, slots, Frame::default()).await
     }
+}
+impl RegisterAccess for TestHost {
+    type StackError = io::Error;
+    type Values = Self;
+    fn register_provider(&self) -> &Self::Values {
+        self
+    }
+}
+
+impl StackHost<usize> for TestHost {
+    type Callers = Self;
+    fn frame_provider(&self) -> &Self::Callers {
+        self
+    }
+}
+impl RegisterHost for TestHost {
+    type Registers = Buffer<Value>;
+    type Error = io::Error;
 
     async fn registers(&self, slots: usize) -> io::Result<Self::Registers> {
         self.request(Request::Registers, slots, Value::Null).await
@@ -158,7 +177,7 @@ where
     value
 }
 
-fn prepare_reused_window(host: &TestHost, stack: &mut Stack<'_, TestHost, usize>) {
+fn prepare_reused_window(host: &TestHost, stack: &mut Stack<'_>) {
     ready(stack.push(host, 1, 1, NONE)).unwrap();
     stack.top().unwrap().registers[0] = Value::Null;
     ready(stack.push(host, 2, 6, NONE)).unwrap();
@@ -283,7 +302,7 @@ fn cancellation_at_suspension() {
             drop(stack);
             clean(&host, &budget);
             host.cancelled.store(false, Relaxed);
-            assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+            assert!(matches!(budget.poll(&host), Err(Stop::Cancelled)));
         }
     }
 }
@@ -955,10 +974,10 @@ fn cancellation_on_stack_replacement() {
                 _ => ready(stack.prepare(&host, 16)),
             };
             assert!(host.cancelled.swap(false, Relaxed));
-            let stopped = stack.budget().check(&host);
+            let stopped = stack.budget().poll(&host);
             if !matches!(
                 (result, stopped),
-                (Err(Fault::Cancelled), Err(Fault::Cancelled))
+                (Err(Fault::Cancelled), Err(Stop::Cancelled))
             ) {
                 missed.push(action);
             }
@@ -996,5 +1015,37 @@ fn nearest_live_context() {
         }
         drop(stack);
         clean(&host, &budget);
+    }
+}
+
+/// Both halves belong to one checked view. A saved layout rejects a
+/// changed buffer length even if the argument prefix would still fit.
+#[test]
+fn parked_window_rechecks_extent() {
+    assert!(WindowLayout::new(1, usize::MAX).is_none());
+    let all = WindowLayout::new(usize::MAX, 0).unwrap();
+    assert_eq!(all.slots(), usize::MAX);
+    assert!(all.split(&[]).is_none());
+
+    let empty = WindowLayout::new(0, 0).unwrap();
+    let (arguments, registers) = empty.split(&[]).unwrap();
+    assert!(arguments.is_empty() && registers.is_empty());
+    assert!(empty.split_mut(&mut [Value::Undefined]).is_none());
+
+    let mut buffer = [Value::Null, Value::Undefined, Value::Undefined];
+    for n in 0..=2 {
+        let window = WindowLayout::new(n, 2 - n).unwrap();
+        assert_eq!(window.slots(), 2);
+        assert!(window.split(&buffer[..1]).is_none());
+        assert!(window.split(&buffer).is_none());
+        assert!(window.split_mut(&mut buffer[..1]).is_none());
+        assert!(window.split_mut(&mut buffer).is_none());
+        let (inputs, outputs) = window.split_mut(&mut buffer[..2]).unwrap();
+        inputs.fill(Value::Boolean(true));
+        outputs.fill(Value::Boolean(false));
+        let (arguments, registers) = window.split(&buffer[..2]).unwrap();
+        assert_eq!(arguments, &[Value::Boolean(true); 2][..n]);
+        assert_eq!(registers, &[Value::Boolean(false); 2][..2 - n]);
+        assert_eq!(buffer[2], Value::Undefined);
     }
 }

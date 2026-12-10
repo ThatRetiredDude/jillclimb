@@ -483,7 +483,7 @@ where
         Ok(length) => length,
         Err(error) => return Err(normalization_fault(&error)),
     };
-    heap.reserve(host, budget, 1, length).await?;
+    pin!(heap.reserve(host, budget, 1, length)).await?;
     let result = heap.create_string(host, budget, length, |strings, output, budget| {
         let source = input.units(strings)?;
         let used = match form.write(source, output, || budget.spend(host, Resource::Fuel, 1)) {

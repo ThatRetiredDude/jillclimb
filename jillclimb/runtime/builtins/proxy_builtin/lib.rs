@@ -34,7 +34,7 @@ where
     heap.kind(handler)?;
     let kind = if !heap.kind(target)?.is_callable() {
         ProxyKind::Object
-    } else if jillclimb_vm_forward::is_constructor(host, budget, heap, programs, target)? {
+    } else if jillclimb_constructors::is_constructor(host, budget, heap, programs, target)? {
         ProxyKind::Constructor
     } else {
         ProxyKind::Function

@@ -4,7 +4,7 @@
 use core::convert::Infallible;
 use core::error::Error;
 use core::fmt::{self, Display, Formatter};
-use core::future::{Future, pending, poll_fn, ready};
+use core::future::{Future, pending, poll_fn};
 use core::num::NonZeroUsize;
 use core::ops::{Deref, DerefMut};
 use core::pin::pin;
@@ -15,8 +15,46 @@ use jillclimb_shared_binding::BindingError;
 
 pub use climb_credit::{Limit, Policy, PumpError, Request, Resource};
 
+// Keep widening const-callable and share the exhaustive forwarding rules with
+// provider conversion, whose callback may only run at runtime.
+macro_rules! map_host {
+    ($fault:expr, $error:ident => $host:expr) => {
+        match $fault {
+            Self::Host($error) => $host,
+            Self::Bytecode(error) => Fault::Bytecode(error),
+            Self::SharedBinding(error) => Fault::SharedBinding(error),
+            Self::MissingCapability(capability) => Fault::MissingCapability(capability),
+            Self::Cancelled => Fault::Cancelled,
+            Self::Exhausted(resource) => Fault::Exhausted(resource),
+            Self::Capacity => Fault::Capacity,
+            Self::Overflow => Fault::Overflow,
+            Self::InvalidState => Fault::InvalidState,
+            Self::Unsupported => Fault::Unsupported,
+        }
+    };
+}
+
+/// Poll a cancellation signal without granting other runtime capabilities.
+/// Wake suspended tasks when the signal changes.
+pub trait Cancellation: Sync {
+    fn is_cancelled(&self) -> bool;
+
+    /// The default supplies no additional credit. Running hosts forward
+    /// the request to their scheduler without exposing other services.
+    fn credit(
+        &self,
+        _request: Request,
+    ) -> impl Future<Output = Result<NonZeroUsize, PumpError>> + Send {
+        pending()
+    }
+}
+
 /// Services shared by all host interfaces.
 pub trait Host: Sync {
+    /// This type affects native stack use even when every host call succeeds.
+    /// Keep large diagnostics in host-owned storage and return a small typed
+    /// handle. Test the linked client on its actual executor stack, including
+    /// polling and dropping suspended operations.
     type Error: Error + Send + 'static;
 
     /// Polled even when every quota is unlimited. Wake suspended tasks when
@@ -32,37 +70,18 @@ pub trait Host: Sync {
     ) -> impl Future<Output = Result<NonZeroUsize, PumpError>> + Send {
         pending()
     }
+}
 
-    /// Opt into guest-initiated string compilation in the executing realm.
-    /// This authority is independent of resource limits and never serialized.
-    fn allow_string_compilation(&self) -> bool {
-        false
+impl<H: Host> Cancellation for H {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled()
     }
 
-    /// Permit creation or restore of additional ECMAScript realms
-    /// sharing this instance's services, budget, heap and job queue.
-    /// Use separate running instances for security isolation. Revocation
-    /// affects future creation and restore, never existing object aliases.
-    fn allow_secondary_realms(&self) -> bool {
-        false
-    }
-
-    /// Allow guest import calls to enqueue load requests. Each load still
-    /// requires an explicit loader, including after snapshot restore.
-    fn allow_dynamic_import(&self) -> bool {
-        false
-    }
-
-    /// Opt into a clock by returning UTC milliseconds since the Unix epoch.
-    /// `None` denies the request. Only the executing realm may ask.
-    fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> + Send {
-        ready(Ok(None))
-    }
-
-    /// Opt into `Math.random` by providing uniform bits for the current
-    /// realm. `None` denies the request. The host owns the random source.
-    fn random_bits(&self) -> impl Future<Output = Result<Option<u64>, Self::Error>> + Send {
-        ready(Ok(None))
+    fn credit(
+        &self,
+        request: Request,
+    ) -> impl Future<Output = Result<NonZeroUsize, PumpError>> + Send {
+        self.refill(request)
     }
 }
 
@@ -120,7 +139,7 @@ impl Budget {
     /// stage. The stage must still charge for the work it actually does.
     pub async fn admit_fuel<H>(&mut self, host: &H, amount: usize) -> Result<(), Stop>
     where
-        H: Host,
+        H: Cancellation,
     {
         if self.needs(Resource::Fuel, amount) {
             pin!(self.wait(host, Resource::Fuel, amount)).await?;
@@ -132,7 +151,7 @@ impl Budget {
     /// needs a grant, preserve its cursor and await `enter` before retrying.
     pub fn try_fuel<H>(&mut self, host: &H) -> Result<bool, Stop>
     where
-        H: Host,
+        H: Cancellation,
     {
         if self.needs(Resource::Fuel, 1) {
             self.poll(host)?;
@@ -146,7 +165,7 @@ impl Budget {
     /// No work is replayed if the scheduler parks the current future.
     pub async fn fuel<H>(&mut self, host: &H, amount: usize) -> Result<(), Stop>
     where
-        H: Host,
+        H: Cancellation,
     {
         if self.needs(Resource::Fuel, amount) {
             pin!(self.wait(host, Resource::Fuel, amount)).await?;
@@ -164,7 +183,7 @@ impl Budget {
     /// Check peak admission before reserving bytes or starting an allocator.
     pub async fn memory<H>(&mut self, host: &H, amount: usize) -> Result<(), Stop>
     where
-        H: Host,
+        H: Cancellation,
     {
         if self.needs(Resource::Fuel, 0) {
             pin!(self.wait(host, Resource::Fuel, 0)).await?;
@@ -183,7 +202,7 @@ impl Budget {
 
     async fn wait<H>(&mut self, host: &H, resource: Resource, amount: usize) -> Result<(), Stop>
     where
-        H: Host,
+        H: Cancellation,
     {
         let target = self
             .used(resource)
@@ -197,7 +216,7 @@ impl Budget {
             let grant = {
                 let maximum = NonZeroUsize::new(usize::MAX.saturating_sub(limit))
                     .ok_or_else(|| self.latch(Stop::Overflow))?;
-                let mut future = pin!(host.refill(Request {
+                let mut future = pin!(host.credit(Request {
                     resource,
                     minimum,
                     maximum
@@ -251,6 +270,22 @@ impl Budget {
         self.poll(host).map_err(Stop::fault)
     }
 
+    /// Poll before selecting a synchronous grant. A denial is the first
+    /// failure. On success, poll again before publishing guest state.
+    /// The caller supplies the capability-specific predicate.
+    pub fn check_grant(
+        &mut self,
+        cancellation: &impl Cancellation,
+        capability: Capability,
+        granted: impl FnOnce() -> bool,
+    ) -> Result<(), Fault<Infallible>> {
+        self.poll(cancellation).map_err(Stop::fault)?;
+        if !granted() {
+            return Err(Fault::MissingCapability(capability));
+        }
+        self.poll(cancellation).map_err(Stop::fault)
+    }
+
     /// Charge before doing work or reserving storage. A failed charge is atomic.
     pub fn charge<H>(
         &mut self,
@@ -268,7 +303,7 @@ impl Budget {
     /// through the caller's stack. Even a zero charge polls cancellation.
     pub fn spend<H>(&mut self, host: &H, resource: Resource, amount: usize) -> Result<(), Stop>
     where
-        H: Host,
+        H: Cancellation,
     {
         let next = self.projected(host, resource, amount)?;
         self.used.set(resource, next);
@@ -355,7 +390,7 @@ impl Budget {
         amount: usize,
     ) -> Result<Reservation<'_>, Stop>
     where
-        H: Host,
+        H: Cancellation,
     {
         if !resource.is_live() {
             return Err(self.latch(Stop::InvalidState));
@@ -388,33 +423,38 @@ impl Budget {
 
     /// The host service owns admission and concurrency. Poll cancellation
     /// on both sides of each host poll, including polls which return pending.
-    pub async fn host_call<H, F, T>(
+    pub async fn host_call<H, F, T, E>(
         &mut self,
         host: &H,
         start: impl FnOnce() -> F + Send,
-    ) -> Result<T, Fault<H::Error>>
+    ) -> Result<T, Fault<E>>
     where
-        H: Host,
-        F: Future<Output = Result<T, H::Error>> + Send,
+        H: Cancellation,
+        E: Error + Send + 'static,
+        F: Future<Output = Result<T, E>> + Send,
     {
         if self.needs(Resource::Fuel, 0) {
             pin!(self.wait(host, Resource::Fuel, 0))
                 .await
                 .map_err(Stop::fault)?;
         }
-        self.check(host)?;
+        self.poll(host).map_err(Stop::fault)?;
         let result = {
             let mut request = pin!(start());
             poll_fn(|cx| {
                 checked_poll(
-                    || self.check(host),
+                    || self.poll(host).map_err(Stop::fault),
                     || request.as_mut().poll(cx).map_err(Fault::Host),
                 )
             })
             .await
         };
-        // The completed request's destructor is also host code.
-        self.check(host)?;
+        // Latch cancellation from the request's destructor even after a
+        // refusal. An error accepted before cleanup remains the first cause.
+        let cleanup = self.poll(host);
+        if result.is_ok() {
+            cleanup.map_err(Stop::fault)?;
+        }
         result
     }
 
@@ -425,29 +465,32 @@ impl Budget {
     /// Keep the reservation alive as long as the buffer, or transfer and
     /// later release its charge. On growth, count both buffers until the old
     /// buffer has been freed.
-    pub async fn storage<H, F, T, B>(
+    pub async fn storage<H, F, T, B, E>(
         &mut self,
         host: &H,
         slots: usize,
         start: impl FnOnce() -> F + Send,
-    ) -> Result<(B, Reservation<'_>), Fault<H::Error>>
+    ) -> Result<(B, Reservation<'_>), Fault<E>>
     where
-        H: Host,
-        F: Future<Output = Result<B, H::Error>> + Send,
+        H: Cancellation,
+        E: Error + Send + 'static,
+        F: Future<Output = Result<B, E>> + Send,
         B: AsRef<[T]> + AsMut<[T]>,
     {
         let bytes = storage_bytes::<T>(slots).map_err(|stop| self.stop(stop))?;
         pin!(self.memory(host, bytes)).await.map_err(Stop::fault)?;
-        let mut guard = self.reserve(host, Resource::MemoryBytes, bytes)?;
+        let mut guard = self
+            .reserve_live(host, Resource::MemoryBytes, bytes)
+            .map_err(Stop::fault)?;
         let mut buffer = pin!(guard.host_call(host, start)).await?;
         let read = buffer.as_ref();
-        guard.check(host)?;
+        guard.poll(host).map_err(Stop::fault)?;
         if read.len() != slots {
             return Err(Fault::Capacity);
         }
         let ptr = read.as_ptr();
         let write = buffer.as_mut();
-        guard.check(host)?;
+        guard.poll(host).map_err(Stop::fault)?;
         if write.len() != slots || (slots != 0 && write.as_ptr() != ptr) {
             return Err(Fault::Capacity);
         }
@@ -458,21 +501,28 @@ impl Budget {
     /// repeat its original cause without calling the host again.
     pub fn poll<H>(&mut self, host: &H) -> Result<(), Stop>
     where
-        H: Host,
+        H: Cancellation,
     {
         if let Some(stop) = self.stopped {
             return Err(stop);
         }
-        if host.cancelled() {
+        if host.is_cancelled() {
             self.stopped = Some(Stop::Cancelled);
             return Err(Stop::Cancelled);
         }
         Ok(())
     }
 
-    fn projected<H>(&mut self, host: &H, resource: Resource, amount: usize) -> Result<usize, Stop>
+    /// Return the usage a charge would require without reserving anything.
+    /// Like spending, this polls cancellation and latches a terminal failure.
+    pub fn projected<H>(
+        &mut self,
+        host: &H,
+        resource: Resource,
+        amount: usize,
+    ) -> Result<usize, Stop>
     where
-        H: Host,
+        H: Cancellation,
     {
         self.poll(host)?;
         // Synchronous helpers run to the next resumable boundary. Preserve
@@ -553,15 +603,16 @@ impl Reservation<'_> {
 
     /// Add a purpose-specific buffer to this memory reservation. On failure
     /// or cancellation only the new request is rolled back.
-    pub async fn extend_storage<H, F, T, B>(
+    pub async fn extend_storage<H, F, T, B, E>(
         &mut self,
         host: &H,
         slots: usize,
         start: impl FnOnce() -> F + Send,
-    ) -> Result<B, Fault<H::Error>>
+    ) -> Result<B, Fault<E>>
     where
-        H: Host,
-        F: Future<Output = Result<B, H::Error>> + Send,
+        H: Cancellation,
+        E: Error + Send + 'static,
+        F: Future<Output = Result<B, E>> + Send,
         B: AsRef<[T]> + AsMut<[T]>,
     {
         if self.resource != Resource::MemoryBytes {
@@ -610,7 +661,7 @@ impl Reservation<'_> {
 
     fn grow_live<H>(&mut self, host: &H, amount: usize) -> Result<(), Stop>
     where
-        H: Host,
+        H: Cancellation,
     {
         let Some(next) = self.amount.checked_add(amount) else {
             return Err(self.budget.latch(Stop::Overflow));
@@ -720,22 +771,19 @@ pub enum Fault<E> {
     Unsupported,
 }
 
+impl<E> Fault<E> {
+    /// Convert a provider's own error at a composition boundary. Interpreter
+    /// failures pass through without calling the host conversion.
+    pub fn map_host<F>(self, map: impl FnOnce(E) -> F) -> Fault<F> {
+        map_host!(self, error => Fault::Host(map(error)))
+    }
+}
+
 impl Fault<Infallible> {
     /// Forward a synchronous failure at a boundary that also admits host
     /// errors. Pure inner operations need no space for the host's payload.
     pub const fn widen<E>(self) -> Fault<E> {
-        match self {
-            Self::Host(never) => match never {},
-            Self::Bytecode(error) => Fault::Bytecode(error),
-            Self::SharedBinding(error) => Fault::SharedBinding(error),
-            Self::MissingCapability(capability) => Fault::MissingCapability(capability),
-            Self::Cancelled => Fault::Cancelled,
-            Self::Exhausted(resource) => Fault::Exhausted(resource),
-            Self::Capacity => Fault::Capacity,
-            Self::Overflow => Fault::Overflow,
-            Self::InvalidState => Fault::InvalidState,
-            Self::Unsupported => Fault::Unsupported,
-        }
+        map_host!(self, never => match never {})
     }
 }
 
@@ -786,18 +834,6 @@ pub enum Capability {
     SecondaryRealms,
     SharedMemory,
     AtomicWait,
-}
-
-/// Admission and lazy resolution require live consent even after a
-/// suspension. The caller must still supply a loader for each request.
-pub fn require_dynamic_import<H>(host: &H) -> Result<(), Fault<H::Error>>
-where
-    H: Host,
-{
-    if !host.allow_dynamic_import() {
-        return Err(Fault::MissingCapability(Capability::ModuleLoader));
-    }
-    Ok(())
 }
 
 fn storage_bytes<T>(slots: usize) -> Result<usize, Stop> {

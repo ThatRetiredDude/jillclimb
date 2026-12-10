@@ -5,6 +5,7 @@ use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_coerce::to_number;
+use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, PropertyRead};
 use jillclimb_intrinsic::{Intrinsic, ReflectMethod};
 use jillclimb_length::array_length;
@@ -17,12 +18,38 @@ pub const SLOTS: usize = 9;
 /// The two accessor names are shorter than the two data names.
 pub const UNITS: usize = "valuewritableenumerableconfigurable".len();
 
+/// `ArraySetLength` accepts all `u32` lengths, including zero despite the
+/// traditional wording of this diagnostic.
+pub const INVALID_ARRAY_LENGTH: Diagnostic =
+    Diagnostic::Range("Array length must be assigned a finite positive integer");
+
 /// Reflect returns false for a rejected definition. Object throws instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Definition {
     Applied,
     Rejected,
     Error(ErrorKind),
+    Throw(ObjectId),
+}
+
+impl Definition {
+    /// `[[DefineOwnProperty]]` reports refusal as false.
+    pub const fn reflected(self) -> BuiltinStep {
+        if let Self::Rejected = self {
+            return BuiltinStep::Return(Value::Boolean(false));
+        }
+        self.required(Value::Boolean(true))
+    }
+
+    /// `DefinePropertyOrThrow` converts a normal refusal into a `TypeError`.
+    pub const fn required(self, value: Value) -> BuiltinStep {
+        match self {
+            Self::Applied => BuiltinStep::Return(value),
+            Self::Rejected => BuiltinStep::Error(ErrorKind::Type),
+            Self::Error(kind) => BuiltinStep::Error(kind),
+            Self::Throw(id) => BuiltinStep::Throw(Value::Object(id)),
+        }
+    }
 }
 
 /// Only a descriptor passed to guest code inherits from Object.prototype.
@@ -32,6 +59,13 @@ pub enum Definition {
 pub enum Exposure {
     Guest,
     Internal,
+}
+
+/// Distinguish an abrupt `ToNumber` from an invalid array length.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LengthError {
+    CannotConvertToNumber,
+    OutOfRange,
 }
 
 /// These objects cannot answer all own-property operations from an
@@ -149,8 +183,13 @@ where
     {
         return Ok(Definition::Error(ErrorKind::Reference));
     }
-    if let Some(error) = normalize_length(host, budget, heap, object, key, &mut update)? {
-        return Ok(Definition::Error(error));
+    match normalize_length(host, budget, heap, object, key, &mut update)? {
+        Some(LengthError::CannotConvertToNumber) => return Ok(Definition::Error(ErrorKind::Type)),
+        Some(LengthError::OutOfRange) => {
+            let id = pin!(INVALID_ARRAY_LENGTH.create(host, budget, heap)).await?;
+            return Ok(Definition::Throw(id));
+        }
+        None => {}
     }
     if heap.extensible(object)? && heap.own(host, budget, object, key)?.is_none() {
         pin!(heap.reserve(host, budget, 1, 0)).await?;
@@ -172,7 +211,7 @@ pub fn normalize_length<H>(
     object: ObjectId,
     key: PropertyKey,
     descriptor: &mut Partial,
-) -> Result<Option<ErrorKind>, Fault<H::Error>>
+) -> Result<Option<LengthError>, Fault<H::Error>>
 where
     H: HeapHost,
 {
@@ -191,10 +230,10 @@ where
         return Err(Fault::Unsupported);
     }
     let Some(number) = to_number(host, budget, heap, *value)? else {
-        return Ok(Some(ErrorKind::Type));
+        return Ok(Some(LengthError::CannotConvertToNumber));
     };
     let Some(length) = array_length(number) else {
-        return Ok(Some(ErrorKind::Range));
+        return Ok(Some(LengthError::OutOfRange));
     };
     *value = Value::Number(f64::from(length));
     Ok(None)

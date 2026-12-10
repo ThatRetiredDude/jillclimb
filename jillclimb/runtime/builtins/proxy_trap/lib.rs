@@ -8,7 +8,7 @@ use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind, PropertyRead, ProxySlots};
 use jillclimb_intrinsic::{Builtin, ReflectMethod};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Cancellation, Fault};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
@@ -110,16 +110,42 @@ impl Read {
     where
         H: HeapHost,
     {
-        let operation = match self.by_name(host, budget, heap, units)? {
-            Named::Ready(step) => return Ok(step),
-            Named::Unstored(operation) => operation,
+        let operation = match self.by_name(host, budget, heap, units) {
+            Ok(Named::Ready(step)) => return Ok(step),
+            Ok(Named::Unstored(operation)) => operation,
+            Err(error) => return Err(error),
         };
-        pin!(heap.reserve(host, budget, 1, units.len())).await?;
-        let mut batch = heap.batch();
-        let id = batch.intern(host, budget, units)?;
-        let step = operation.request(&batch, Value::String(id))?;
-        budget.check(host)?;
-        batch.commit();
+        let reserved = pin!(heap.reserve(host, budget, 1, units.len())).await;
+        let mut batch = match reserved {
+            Ok(()) => heap.batch(),
+            Err(error) => return Err(error),
+        };
+        match batch.intern(host, budget, units) {
+            Ok(id) => Self::Proxy(operation).staged(host, budget, batch, id),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Only a proxy request exposes the staged string. An integer-indexed
+    /// request already carries its index, so its spelling can be released.
+    fn staged<H>(
+        self,
+        cancel: &impl Cancellation,
+        budget: &mut Budget,
+        batch: Batch<'_, H>,
+        name: StringId,
+    ) -> Result<CallStep<()>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let retain = matches!(self, Self::Proxy(_));
+        let step = self.key(&batch, PropertyKey::String(name))?;
+        if let Err(stop) = budget.poll(cancel) {
+            return Err(stop.fault());
+        }
+        if retain {
+            batch.commit();
+        }
         Ok(step)
     }
 }
@@ -335,13 +361,7 @@ where
 {
     let key = PropertyKey::String(name);
     let read = Read::presence(jillclimb_access::select(host, budget, &batch, target, key)?);
-    let retain = matches!(read, Read::Proxy(_));
-    let step = read.key(&batch, key)?;
-    budget.check(host)?;
-    if retain {
-        batch.commit();
-    }
-    Ok(step)
+    read.staged(host, budget, batch, name)
 }
 
 /// Test presence by UTF-16 spelling. Ordinary hits, misses and invalid

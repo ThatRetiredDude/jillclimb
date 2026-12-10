@@ -10,7 +10,6 @@ interpreter_library(
         "//jillclimb/compiler/lower_iterator",
         "//jillclimb/compiler/syntax",
         "//jillclimb/runtime/builtins/number_parse",
-        "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/policy",
     ],
 )

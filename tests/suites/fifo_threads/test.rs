@@ -238,10 +238,7 @@ where
     })
 }
 
-/// Resume preserves reaction order and charges. Cancellation and drop on a
-/// distinct thread release storage and retire the partly modified realm.
-#[test]
-fn restored_job_handoff_keeps_exclusive_state() {
+fn check_restored_queue(source: &str) {
     let original = Service::default();
     let compile_script = |source: &str| {
         run(pin!(compile(
@@ -252,7 +249,7 @@ fn restored_job_handoff_keeps_exclusive_state() {
         )))
         .unwrap()
     };
-    let setup = compile_script(QUEUE);
+    let setup = compile_script(source);
     let read = compile_script("trace;");
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
@@ -285,4 +282,36 @@ fn restored_job_handoff_keeps_exclusive_state() {
             }
         }
     }
+}
+
+/// Resume preserves reaction order and charges. Cancellation and drop on a
+/// distinct thread release storage and retire the partly modified realm.
+#[test]
+fn restored_job_handoff_keeps_exclusive_state() {
+    check_restored_queue(QUEUE);
+}
+
+/// An aggregate may suspend inside its result capability after consuming the
+/// final input. Recovery must restore that input and deliver exactly once.
+#[test]
+fn restored_aggregate_delivery_keeps_exclusive_state() {
+    check_restored_queue(
+        r#"
+        var trace=0;
+        const reason={};
+        function C(exec) {
+            exec(result => {
+                if (result[0].status !== "rejected" || result[0].reason !== reason)
+                    throw 1;
+                trace++;
+                try { trace += new ArrayBuffer(8).byteLength; } catch (e) { trace=101; }
+                Promise.resolve().then(() => {trace++;});
+            }, e => {trace=201;});
+        }
+        C.resolve = value => value;
+        Promise.allSettled.call(C, [Promise.reject(reason)]);
+        Promise.resolve().then(() => {trace*=2;});
+        trace;
+    "#,
+    );
 }

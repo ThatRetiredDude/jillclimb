@@ -45,13 +45,17 @@ impl Resume {
                 let step = pin!(next.resume(views.host, views.budget, views.heap, result)).await?;
                 pin!(plan.selected(views, step)).await
             }
-            Phase::Created { minimum, exemplar } => {
-                views.budget.charge_fuel(views.host, 1).await?;
+            Phase::Created(destination) => {
+                if let Err(stop) = views.budget.spend(views.host, Resource::Fuel, 1) {
+                    return Err(stop.fault());
+                }
                 let value = match result {
                     Ok(value) => value,
                     Err(error) => {
-                        views.heap.check_value(error)?;
-                        return Ok(Complete(Throw(error)));
+                        return views
+                            .heap
+                            .check_value(error)
+                            .map(|()| Complete(Throw(error)));
                     }
                 };
                 let Value::Object(id) = value else {
@@ -63,13 +67,15 @@ impl Resume {
                 let Some(length) = views.length(id)? else {
                     return Ok(TYPE_ERROR);
                 };
-                // Length-based factories request a writable destination,
-                // even for zero elements. Subarray only needs read access.
-                if let Some(minimum) = minimum
-                    && (length.get() < minimum.get() || views.is_immutable(id)?)
-                {
-                    return Ok(TYPE_ERROR);
-                }
+                let exemplar = match destination {
+                    Destination::Writable { minimum, exemplar } => {
+                        if length.get() < minimum.get() || views.is_immutable(id)? {
+                            return Ok(TYPE_ERROR);
+                        }
+                        exemplar
+                    }
+                    Destination::Subarray(element) => Some(element),
+                };
                 if let Some(element) = exemplar
                     && element.is_bigint() != view.element().is_bigint()
                 {
@@ -84,10 +90,18 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Selecting(Plan, jillclimb_species_constructor::Resume),
-    Created {
-        minimum: Option<Length>,
+    Created(Destination),
+}
+
+/// A length request requires a writable destination even at zero.
+/// Only an explicit factory lacks an exemplar.
+#[derive(Clone, Copy, Debug)]
+enum Destination {
+    Writable {
+        minimum: Length,
         exemplar: Option<ElementType>,
     },
+    Subarray(ElementType),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -109,10 +123,14 @@ impl Plan {
         let Complete(Return(Value::Object(callee))) = step else {
             return Ok(step.map_resume(|next| Resume(Phase::Selecting(self, next))));
         };
-        let (args, minimum) = match self.request {
-            Request::Length(length) => {
-                (Arguments::One(Value::Number(length.number())), Some(length))
-            }
+        let (args, destination) = match self.request {
+            Request::Length(length) => (
+                Arguments::One(Value::Number(length.number())),
+                Destination::Writable {
+                    minimum: length,
+                    exemplar: Some(self.element),
+                },
+            ),
             Request::Subarray {
                 byte_offset,
                 length,
@@ -123,7 +141,7 @@ impl Plan {
                     Some(n) => Arguments::Three([buffer, offset, Value::Number(n.number())]),
                     None => Arguments::Two([buffer, offset]),
                 };
-                (args, None)
+                (args, Destination::Subarray(self.element))
             }
         };
         // The intrinsic's own prototype is fixed. Its arguments are
@@ -137,15 +155,14 @@ impl Plan {
             };
             let creation = match jillclimb_typed_create::construct(views, self.element, call) {
                 Ok(creation) => creation,
-                Err(error) => return Ok(Complete(error.completion()?)),
+                Err(error) => return error.completion().map(Complete),
             };
-            let result = match pin!(creation.finish(views)).await {
-                Ok(id) => Return(Value::Object(id)),
-                Err(error) => error.completion()?,
+            return match pin!(creation.finish(views)).await {
+                Ok(id) => Ok(Complete(Return(Value::Object(id)))),
+                Err(error) => error.completion().map(Complete),
             };
-            return Ok(Complete(result));
         }
-        Ok(forward(callee, args, minimum, Some(self.element)))
+        Ok(forward(callee, args, destination))
     }
 }
 
@@ -198,20 +215,19 @@ where
     views.budget.charge(views.host, Resource::Fuel, 1)?;
     views.heap.check_value(Value::Object(callee))?;
     let args = Arguments::One(Value::Number(length.number()));
-    Ok(forward(callee, args, Some(length), None))
+    let destination = Destination::Writable {
+        minimum: length,
+        exemplar: None,
+    };
+    Ok(forward(callee, args, destination))
 }
 
-const fn forward(
-    callee: ObjectId,
-    args: Arguments,
-    minimum: Option<Length>,
-    exemplar: Option<ElementType>,
-) -> CallStep<Resume> {
+const fn forward(callee: ObjectId, args: Arguments, destination: Destination) -> CallStep<Resume> {
     CallStep::Forward {
         callee,
         receiver: Value::Undefined,
         new_target: Some(callee),
         args: Source::Values(args),
-        resume: Resume(Phase::Created { minimum, exemplar }),
+        resume: Resume(Phase::Created(destination)),
     }
 }

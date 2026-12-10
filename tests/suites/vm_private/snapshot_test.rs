@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::fmt::Write;
+use std::pin::pin;
+
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Atom, CompileOptions, Limit, Policy, Realm, Resource, SnapshotError, SnapshotReader,
@@ -142,6 +145,45 @@ fn captured_brands() {
          a.count() === 3 && b.count() === 4 && c.count() === 3",
         0,
     );
+}
+
+/// Fresh fields in a large class fit a finite budget. An already interned
+/// spelling remains distinct, including after both snapshot encodings.
+#[test]
+fn large_private_class() {
+    let mut source = String::from("let spelling = '#middle'; class C { static #first = 11;");
+    for i in 0..1500 {
+        write!(source, "#field{i};").unwrap();
+    }
+    source.push_str(
+        "static #middle = 13; static #last = 17;
+                     static sum() { return this.#first + this.#middle + this.#last }
+                     } C.sum()",
+    );
+    let options = CompileOptions::default();
+    let policy = Policy::default();
+    let setup = run(pin!(compile(&Local, &source, options, &policy))).unwrap();
+    let read = run(pin!(compile(&Local, "C.sum()", options, &policy))).unwrap();
+    for mut limits in [policy, Policy::permissive()] {
+        limits.set(Resource::Fuel, Limit::Finite(1_000_000));
+        let realm = Realm::new(&Local, &limits);
+        assert_eq!(
+            run(pin!(realm.execute(&setup))).unwrap(),
+            Value::Number(41.0)
+        );
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut output = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut output).unwrap();
+            let copy = run(pin!(Realm::restore(
+                &Local,
+                &limits,
+                &checkpoint,
+                &mut output.input()
+            )))
+            .unwrap();
+            assert_eq!(run(pin!(copy.execute(&read))).unwrap(), Value::Number(41.0));
+        }
+    }
 }
 
 /// Shared methods, private accessor pairs and super homes survive a

@@ -245,6 +245,15 @@ fn failed_selection() {
         Relative::new(2.0001, unit("day"), options, &mut digits, stop),
         Err(Fault::Cancelled)
     ));
+    // An inflected literal still depends on metered plural selection.
+    let options = Options {
+        locale: Locale::Arabic,
+        ..Options::default()
+    };
+    assert!(matches!(
+        Relative::new(2.0, unit("year"), options, &mut digits, stop),
+        Err(Fault::Cancelled)
+    ));
 }
 
 /// Polish distinguishes integral, fractional and teen forms. Both Serbian

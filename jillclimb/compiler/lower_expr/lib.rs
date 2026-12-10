@@ -3,10 +3,10 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{
-    BinaryOp, CodeHost, Condition, Constant, Forward, ImportPhase, Instruction, Register, UnaryOp,
+use jillclimb_lower_core::{
+    BinaryOp, Condition, Constant, Emitter, Exit, Forward, ImportPhase, Instruction, Pass, Pending,
+    Register, Slot, Task, UnaryOp,
 };
-use jillclimb_lower_core::{Exit, Pass, Pending, Slot, Task};
 use jillclimb_lower_iterator::{IteratorKind, Protocol};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Node};
@@ -20,13 +20,13 @@ pub enum Step {
     Delegate(IteratorKind),
 }
 
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn start<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let token = pass.token(node)?;
@@ -50,13 +50,13 @@ where
     control(pass, dst, node)
 }
 
-fn control<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn control<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let first = || node.first_child.ok_or(Fault::InvalidState);
@@ -133,14 +133,14 @@ where
     Err(Fault::Unsupported)
 }
 
-fn primary<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn primary<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
     token: &str,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     if node.kind == Kind::Number {
@@ -175,7 +175,11 @@ where
     }
     if node.kind == Kind::Identifier {
         let name = pass.name(node)?;
-        pass.emit(Instruction::LoadName { dst, name })?;
+        pass.emit(Instruction::LoadName {
+            dst,
+            name,
+            strict: pass.strict_read(node.strict),
+        })?;
         return Ok(());
     }
     if matches!(
@@ -199,14 +203,14 @@ where
     Err(Fault::InvalidState)
 }
 
-fn operator<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn operator<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
     token: &str,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let first = || node.first_child.ok_or(Fault::InvalidState);
@@ -217,7 +221,11 @@ where
             if pass.node(operand)?.kind == Kind::Identifier {
                 let id = pass.take(operand)?;
                 let name = pass.name(id)?;
-                pass.emit(Instruction::TypeofName { dst, name })?;
+                pass.emit(Instruction::TypeofName {
+                    dst,
+                    name,
+                    strict: pass.strict_read(id.strict),
+                })?;
                 return Ok(());
             }
         }
@@ -277,13 +285,13 @@ where
     Err(Fault::InvalidState)
 }
 
-pub fn resume<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn resume<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     step: Step,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     match step {
@@ -329,12 +337,12 @@ where
 
 /// A nested ordinary function has its own return semantics even when
 /// enclosed by an asynchronous generator.
-pub fn async_generator<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn async_generator<W, F>(
+    pass: &mut Pass<'_, W, F>,
     mut node: Node,
 ) -> Result<bool, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     while !node.kind.is_function() {

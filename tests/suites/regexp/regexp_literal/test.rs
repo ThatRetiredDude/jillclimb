@@ -6,8 +6,8 @@ use std::error::Error as _;
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileError, CompileOptions, Goal, Policy, Realm, RegExpSyntax, Value, compile, export_cache,
-    import_cache, parse,
+    CompileError, CompileOptions, Goal, Policy, Realm, RegExpSyntax, SyntaxCause, Value, compile,
+    export_cache, import_cache, parse,
 };
 
 /// Parsing and compilation preserve the first rejected literal's byte
@@ -42,7 +42,7 @@ fn literal_syntax_causes() {
                     .unwrap();
                 for error in [parsed, compiled] {
                     assert!(
-                        matches!(error, CompileError::Syntax { offset, cause: Some(cause) }
+                        matches!(error, CompileError::Syntax { offset, cause: Some(SyntaxCause::RegExp(cause)) }
                             if offset == prefix.len() && cause == expected),
                         "{source}: {error:?}"
                     );

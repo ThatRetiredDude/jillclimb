@@ -5,7 +5,7 @@
 use std::future::{Future, poll_fn};
 use std::io;
 use std::num::NonZeroUsize;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
@@ -143,6 +143,43 @@ impl ModuleLoader for Loader {
             }
             _ => panic!("unexpected resolver response"),
         }
+    }
+}
+
+struct RefusingResolver<'a>(&'a Loader);
+
+impl ModuleLoader for RefusingResolver<'_> {
+    type Error = io::Error;
+    type ModuleBuffer = Scratch;
+
+    async fn module_buffer(&self, count: usize) -> io::Result<Scratch> {
+        self.0.module_buffer(count).await
+    }
+
+    fn resolve(
+        &self,
+        _: ModuleKey,
+        _: ModuleRequest<'_>,
+    ) -> impl Future<Output = io::Result<ModuleResolution>> + Send {
+        Refusal(self.0)
+    }
+}
+
+struct Refusal<'a>(&'a Loader);
+
+impl Future for Refusal<'_> {
+    type Output = io::Result<ModuleResolution>;
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Self::Output> {
+        assert!(self.0.live.load(Relaxed));
+        assert!(!self.0.cancelled.load(Relaxed));
+        Poll::Ready(Err(io::ErrorKind::PermissionDenied.into()))
+    }
+}
+
+impl Drop for Refusal<'_> {
+    fn drop(&mut self) {
+        self.0.cancelled.store(true, Relaxed);
     }
 }
 
@@ -346,6 +383,58 @@ fn suspended_requests() {
                 trial(&programs, &policy, boundary, action);
             }
         }
+    }
+}
+
+/// Cleanup after resolution preserves the loader's first typed refusal,
+/// releases live scratch and latches cancellation for all later requests.
+#[test]
+fn cancellation_after_resolution_refusal() {
+    let programs = registry();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Loader::default();
+        let realm = Realm::new(&host, &policy);
+        let resolver = RefusingResolver(&host);
+        Action::Refuse.check(run(realm.execute_module(ROOT, &programs, &resolver)));
+        assert!(!host.live.load(Relaxed));
+        assert!(host.cancelled.swap(false, Relaxed));
+        Action::Cancel.check(run(realm.execute_module(ROOT, &programs, &host)));
+        assert_eq!(host.visits.load(Relaxed), 1);
+
+        let fresh = Realm::new(&host, &policy);
+        run(fresh.execute_module(ROOT, &programs, &host)).unwrap();
+        assert_eq!(script(&fresh, "next()"), Value::Number(41.0));
+        assert!(!host.live.load(Relaxed));
+    }
+}
+
+/// A loader with no declared keys never sees an attributed dependency.
+/// A nested rejection releases graph scratch and permits a clean retry.
+#[test]
+fn default_attribute_set_is_empty() {
+    let mut programs = registry();
+    programs[1] = run(compile(
+        &Local,
+        "export {x,inc} from '2' with {a:'ok'};",
+        programs[1].options(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Loader::default();
+        let realm = Realm::new(&host, &policy);
+        assert!(matches!(
+            run(realm.execute_module(ROOT, &programs, &host)),
+            Err(ModuleError::Link(ErrorKind::Syntax))
+        ));
+        assert_eq!(host.visits.load(Relaxed), 2);
+        assert!(!host.live.load(Relaxed));
+        let saved = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+        for resource in [Resource::MemoryBytes, Resource::Modules] {
+            assert_eq!(saved.budget().used(resource), 0);
+        }
+        run(realm.execute_module(ROOT, &registry(), &host)).unwrap();
+        assert_eq!(script(&realm, "next(); read()"), Value::Number(41.0));
     }
 }
 

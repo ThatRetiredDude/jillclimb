@@ -9,7 +9,7 @@ use jillclimb_records::{
 };
 
 /// Format of packed program images and typed bytecode cache records.
-pub const BYTECODE_VERSION: u32 = 15;
+pub const BYTECODE_VERSION: u32 = 18;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CompileOptions {

@@ -4,9 +4,9 @@
 
 use core::pin::pin;
 
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp::{Error, Flags};
-use jillclimb_regexp_host::{PatternExtent, PatternHost};
+use jillclimb_regexp_host::{PatternAccess, PatternExtent};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
 
 pub async fn check<H, R>(
@@ -17,16 +17,14 @@ pub async fn check<H, R>(
     flags: &[u16],
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
 where
-    H: PatternHost,
+    H: Host + PatternAccess<PatternError = <H as Host>::Error>,
     R: Reader,
 {
     input.check()?;
     let flags = Flags::parse(flags).ok_or(SnapshotError::Invalid)?;
-    let extent = PatternExtent::for_units(source.len()).map_err(Fault::widen)?;
-    let count = extent.slots();
-    input.check()?;
-    let (mut buffer, mut guard) =
-        pin!(budget.storage(host, count, move || host.regexp_pattern(count))).await?;
+    let extent = PatternExtent::for_pattern(source, flags, || input.traversal().check())
+        .map_err(Fault::widen)?;
+    let (mut buffer, mut guard) = pin!(extent.reserve(host, budget)).await?;
     let slots = buffer.as_mut();
     guard.check(host)?;
     let slots = extent.view(slots).map_err(Fault::widen)?;

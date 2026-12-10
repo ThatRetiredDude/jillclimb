@@ -3,12 +3,12 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "date_format_call",
     src = "lib.rs",
+    uses_services = ["//jillclimb/runtime/clock"],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/date_format_builtin:__pkg__",
     ],
     deps = [
-        "//jillclimb/runtime/builtins/date_builtin",
         "//jillclimb/runtime/builtins/date_format_builtin",
         "//jillclimb/runtime/builtins/date_locale",
         "//jillclimb/runtime/builtins/date_operand",
@@ -19,6 +19,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/locale_list",
         "//jillclimb/runtime/builtins/temporal_object",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/clock",
         "//jillclimb/runtime/coerce",
         "//jillclimb/runtime/constructor_prototype",
         "//jillclimb/runtime/heap",

@@ -3,6 +3,7 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "date_builtin",
     src = "lib.rs",
+    uses_services = ["//jillclimb/runtime/clock"],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/date_builtin:__pkg__",
@@ -13,6 +14,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/date_locale",
         "//jillclimb/runtime/builtins/date_string",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/clock",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

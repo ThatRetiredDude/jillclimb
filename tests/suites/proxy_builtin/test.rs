@@ -93,7 +93,7 @@ fn eligibility_and_revocation() {
         };
         assert!(heap.string(name).unwrap().is_empty());
         assert!(
-            !jillclimb_vm_forward::is_constructor(&Local, &mut budget, &heap, &programs, revoke)
+            !jillclimb_constructors::is_constructor(&Local, &mut budget, &heap, &programs, revoke)
                 .unwrap()
         );
         heap.revoke_proxy(&Local, &mut budget, revoke).unwrap();
@@ -102,7 +102,7 @@ fn eligibility_and_revocation() {
             kind != ProxyKind::Object
         );
         assert_eq!(
-            jillclimb_vm_forward::is_constructor(&Local, &mut budget, &heap, &programs, proxy)
+            jillclimb_constructors::is_constructor(&Local, &mut budget, &heap, &programs, proxy)
                 .unwrap(),
             kind == ProxyKind::Constructor
         );

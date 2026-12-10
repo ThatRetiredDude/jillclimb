@@ -2,10 +2,12 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_lexer::{Kind as TokenKind, Token};
 use jillclimb_parse_core::{Action, Error, Form, Mark, ParseError, Reader, Rule, span};
 use jillclimb_parse_name::units;
-use jillclimb_policy::{Budget, Host, Resource};
+use jillclimb_policy::{Budget, Cancellation, Resource};
 use jillclimb_syntax::{Id, Kind, Node, Span};
 
 /// Resumes after each emitted node or delegated declaration or expression.
@@ -182,7 +184,7 @@ impl State {
         };
         let first = reader.peek()?;
         let rule = match first.raw {
-            "class" | "@" => Rule::Class(form),
+            "class" => Rule::Class(form),
             "function" => Rule::Function(form),
             "async" if async_function(reader)? => Rule::Function(form),
             "var" | "let" | "const" if form == Form::Declaration => Rule::Item,
@@ -265,8 +267,8 @@ struct Names<'a, H> {
     nodes: &'a mut [Node],
 }
 
-impl<H: Host> Names<'_, H> {
-    fn check(&mut self) -> Result<(), ParseError<H::Error>> {
+impl<H: Cancellation> Names<'_, H> {
+    fn check(&mut self) -> Result<(), ParseError<Infallible>> {
         for index in 0..self.nodes.len() {
             self.work(1)?;
             let id = Id::new(index).ok_or(Error::Overflow)?;
@@ -297,7 +299,7 @@ impl<H: Host> Names<'_, H> {
 
     /// Recognize only the bound names of an exported declaration. Never follow
     /// initializers, computed names, parameter lists or nested bodies.
-    fn exported(&mut self, mut id: Id) -> Result<bool, ParseError<H::Error>> {
+    fn exported(&mut self, mut id: Id) -> Result<bool, ParseError<Infallible>> {
         while let Some(parent) = self.node(id)?.parent {
             self.work(1)?;
             if parent <= id {
@@ -316,7 +318,7 @@ impl<H: Host> Names<'_, H> {
                     | Kind::AsyncFunctionDeclaration
                     | Kind::AsyncGeneratorDeclaration
                     | Kind::ClassDeclaration
-            ) && node.definition_head(self.nodes) == Some(id);
+            ) && node.first_child == Some(id);
             if !first
                 && !matches!(
                     node.kind,
@@ -337,7 +339,7 @@ impl<H: Host> Names<'_, H> {
         Ok(false)
     }
 
-    fn insert(&mut self, id: Id, node: Node) -> Result<(), ParseError<H::Error>> {
+    fn insert(&mut self, id: Id, node: Node) -> Result<(), ParseError<Infallible>> {
         let raw = node.token.text(self.source).ok_or(Error::InvalidState)?;
         self.work(raw.len())?;
         let decoded = units(raw)?;
@@ -380,8 +382,8 @@ impl<H: Host> Names<'_, H> {
             .ok_or(Error::InvalidState)
     }
 
-    fn work(&mut self, amount: usize) -> Result<(), ParseError<H::Error>> {
-        self.budget.charge(self.host, Resource::ParseWork, amount)?;
+    fn work(&mut self, amount: usize) -> Result<(), ParseError<Infallible>> {
+        self.budget.spend(self.host, Resource::ParseWork, amount)?;
         Ok(())
     }
 }
@@ -393,14 +395,14 @@ pub fn check<H>(
     budget: &mut Budget,
     source: &str,
     nodes: &mut [Node],
-) -> Result<(), ParseError<H::Error>>
+) -> Result<(), ParseError<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
     if nodes.last().ok_or(Error::InvalidState)?.kind != Kind::Module {
         return Ok(());
     }
-    budget.charge(
+    budget.spend(
         host,
         Resource::ParseWork,
         nodes.len().checked_mul(2).ok_or(Error::Overflow)?,

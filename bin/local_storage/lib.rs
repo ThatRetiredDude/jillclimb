@@ -10,42 +10,77 @@ use jillclimb_interpreter::{FuelLock, FuelState, Lock};
 /// provides its own capabilities and cancellation policy. The optional
 /// `Host => storage` form calls a supplied macro with the associated buffer
 /// name, request name and element type for every storage purpose.
+/// Unlisted grants default to denial. A client supplying providers
+/// adds their names, as in `; imports, realms, scripts, clock, entropy`.
+/// In the storage form, `stack = custom` and `environments = custom`
+/// select independent providers.
+/// Include `sources` when supplying a separate guest source provider.
 #[macro_export]
 macro_rules! implement_storage {
-    ($host:ty) => {
-        $crate::implement_storage!($host => $crate::implement_storage, $crate::ADDRESSABLE_BYTES);
+    ($host:ty $(; $($service:ident),+)?) => {
+        $crate::implement_storage!($host => $crate::implement_storage,
+            $crate::ADDRESSABLE_BYTES $(; $($service),+)?
+        );
     };
 
-    ($host:ty => $storage:path $(, $addressable:expr)?) => {
-        impl jillclimb_interpreter::PatternHost for $host {
-            $storage!(PatternBuffer, regexp_pattern, jillclimb_interpreter::PatternSlot);
-        }
-
+    ($host:ty => $storage:path $(, $addressable:expr)? $(; $($service:ident $(= $mode:ident)?),+)?) => {
         impl jillclimb_interpreter::MatchHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
             $storage!(MatchBuffer, regexp_match, jillclimb_interpreter::MatchFrame);
         }
 
-        impl jillclimb_interpreter::ParseHost for $host {
-            $storage!(ParseNodes, parse_nodes, jillclimb_interpreter::Node);
-            $storage!(ParseFrames, parse_frames, jillclimb_interpreter::ParseFrame);
+        $crate::implement_storage!(@parse $host => $storage);
+        $crate::implement_storage!(@code $host => $storage);
+        $crate::implement_storage!(@without_code $host => $storage $(, $addressable)? $(; $($service $(= $mode)?),+)?);
+    };
+
+    (@code $host:ty => $storage:path) => {
+        impl jillclimb_interpreter::PatternHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
+            $storage!(PatternBuffer, regexp_pattern, jillclimb_interpreter::PatternSlot);
         }
 
         impl jillclimb_interpreter::LowerHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
             $storage!(LowerFrames, lower_frames, jillclimb_interpreter::LowerFrame);
         }
 
-        impl jillclimb_interpreter::DynamicHost for $host {
-            $storage!(SourceBuffer, source_buffer, u8);
+        impl jillclimb_interpreter::ImageHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
+            $storage!(BytecodeBuffer, bytecode_buffer, u8);
         }
 
-        impl jillclimb_interpreter::CodeHost for $host {
-            $storage!(BytecodeBuffer, bytecode_buffer, u8);
+        impl jillclimb_interpreter::VerificationHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
             $storage!(
                 VerificationSlots,
                 verification_slots,
                 jillclimb_interpreter::VerificationSlot
             );
         }
+    };
+
+    (@parse $host:ty => $storage:path) => {
+        impl jillclimb_interpreter::NodeHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
+            $storage!(ParseNodes, parse_nodes, jillclimb_interpreter::Node);
+        }
+
+        impl jillclimb_interpreter::ParseFrameHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
+            $storage!(ParseFrames, parse_frames, jillclimb_interpreter::ParseFrame);
+        }
+    };
+
+    (@without_code $host:ty => $storage:path $(, $addressable:expr)? $(; $($service:ident $(= $mode:ident)?),+)?) => {
+        $($( $crate::implement_storage!(@service $service $(= $mode)?); )+)?
+        $crate::implement_storage!(@entropy $host $($(; $service)+)?);
+        $crate::implement_storage!(@clock $host $($(; $service)+)?);
+        $crate::implement_storage!(@scripts $host $($(; $service)+)?);
+        $crate::implement_storage!(@realms $host $($(; $service)+)?);
+        $crate::implement_storage!(@imports $host $($(; $service)+)?);
+
+        $crate::implement_storage!(@sources $host => $storage $($(; $service)+)?);
 
         impl jillclimb_interpreter::HeapHost for $host {
             $storage!(HeapSlots, heap_slots, jillclimb_interpreter::HeapSlot);
@@ -66,21 +101,9 @@ macro_rules! implement_storage {
             $storage!(BigIntBuffer, bigint_buffer, u32);
         }
 
-        impl jillclimb_interpreter::CollectionHost for $host {
-            $storage!(
-                CollectionBuffer,
-                collection_buffer,
-                jillclimb_interpreter::CollectionSlot
-            );
-        }
+        $crate::implement_storage!(@collections $host => $storage $($(; $service)+)?);
 
-        impl jillclimb_interpreter::EnvironmentHost for $host {
-            $storage!(
-                EnvironmentBuffer,
-                environment_buffer,
-                jillclimb_interpreter::EnvironmentSlot
-            );
-        }
+        $crate::implement_storage!(@environment $host => $storage $($(; $service)+)?);
 
         impl jillclimb_interpreter::ProgramHost for $host {
             $storage!(
@@ -98,27 +121,181 @@ macro_rules! implement_storage {
             $storage!(JsonBuffer, json_buffer, jillclimb_interpreter::JsonRecord);
         }
 
+        $crate::implement_storage!(@stack $host => $storage $($(; $service)+)?);
+
+        impl jillclimb_interpreter::Runtime for $host {
+            type Lock<T: Send> = $crate::RealmSlot<T>;
+        }
+    };
+
+    // A custom collection accessor selects a separately typed entry provider.
+    (@service collections = custom) => {};
+    (@collections $host:ty => $storage:path; collections $(; $rest:ident)*) => {};
+    (@collections $host:ty => $storage:path; $skip:ident $(; $rest:ident)*) => {
+        $crate::implement_storage!(@collections $host => $storage $(; $rest)*);
+    };
+    (@collections $host:ty => $storage:path) => {
+        impl jillclimb_interpreter::CollectionHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
+            $storage!(
+                CollectionBuffer,
+                collection_buffer,
+                jillclimb_interpreter::CollectionSlot
+            );
+        }
+    };
+
+    (@sources $host:ty => $storage:path; sources $(; $rest:ident)*) => {};
+    (@sources $host:ty => $storage:path; $skip:ident $(; $rest:ident)*) => {
+        $crate::implement_storage!(@sources $host => $storage $(; $rest)*);
+    };
+    (@sources $host:ty => $storage:path) => {
+        impl jillclimb_interpreter::DynamicHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
+            $storage!(SourceBuffer, source_buffer, u8);
+        }
+    };
+
+    (@service sources) => {};
+    (@service stack = custom) => {};
+    (@service environments = custom) => {};
+    (@service entropy) => {};
+    (@service clock) => {};
+    (@service scripts) => {};
+    (@service realms) => {};
+    (@service imports) => {};
+
+    (@entropy $host:ty; entropy $(; $rest:ident)*) => {};
+    (@clock $host:ty; clock $(; $rest:ident)*) => {};
+    (@imports $host:ty; imports $(; $rest:ident)*) => {};
+    (@realms $host:ty; realms $(; $rest:ident)*) => {};
+    (@scripts $host:ty; scripts $(; $rest:ident)*) => {};
+    (@$grant:ident $host:ty; $skip:ident $(; $rest:ident)*) => {
+        $crate::implement_storage!(@$grant $host $(; $rest)*);
+    };
+
+    (@imports $host:ty) => {
+        impl jillclimb_interpreter::ImportHost for $host {
+            type Imports = jillclimb_interpreter::NoImports;
+
+            fn imports(&self) -> &Self::Imports {
+                &jillclimb_interpreter::NoImports
+            }
+        }
+    };
+
+    (@realms $host:ty) => {
+        impl jillclimb_interpreter::SecondaryRealmHost for $host {
+            type Realms = jillclimb_interpreter::NoSecondaryRealms;
+
+            fn secondary_realms(&self) -> &Self::Realms {
+                &jillclimb_interpreter::NoSecondaryRealms
+            }
+        }
+    };
+
+    (@scripts $host:ty) => {
+        impl jillclimb_interpreter::StringCompilationHost for $host {
+            type Compilation = jillclimb_interpreter::NoStringCompilation;
+
+            fn string_compilation(&self) -> &Self::Compilation {
+                &jillclimb_interpreter::NoStringCompilation
+            }
+        }
+    };
+
+    (@clock $host:ty) => {
+        impl jillclimb_interpreter::ClockHost<<Self as jillclimb_interpreter::Host>::Error> for $host {
+            type Clock = jillclimb_interpreter::NoClock<<Self as jillclimb_interpreter::Host>::Error>;
+
+            fn clock(&self) -> &Self::Clock {
+                &Self::Clock::DENIED
+            }
+        }
+    };
+
+    (@entropy $host:ty) => {
+        impl jillclimb_interpreter::EntropyHost<<Self as jillclimb_interpreter::Host>::Error> for $host {
+            type Entropy = jillclimb_interpreter::NoEntropy<<Self as jillclimb_interpreter::Host>::Error>;
+
+            fn entropy(&self) -> &Self::Entropy {
+                &Self::Entropy::DENIED
+            }
+        }
+    };
+
+    (@environment $host:ty => $storage:path) => {
+        impl jillclimb_interpreter::EnvironmentHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
+            $storage!(
+                EnvironmentBuffer,
+                environment_buffer,
+                jillclimb_interpreter::EnvironmentSlot
+            );
+        }
+
+        impl jillclimb_interpreter::EnvironmentAccess for $host {
+            type EnvironmentError = <Self as jillclimb_interpreter::Host>::Error;
+            type EnvironmentStorage = Self;
+
+            fn environment_provider(&self) -> &Self::EnvironmentStorage {
+                self
+            }
+        }
+    };
+
+    (@stack $host:ty => $storage:path; stack $(; $rest:ident)*) => {};
+    (@environment $host:ty => $storage:path; environments $(; $rest:ident)*) => {};
+    (@$provider:ident $host:ty => $storage:path; $skip:ident $(; $rest:ident)*) => {
+        $crate::implement_storage!(@$provider $host => $storage $(; $rest)*);
+    };
+
+    (@stack $host:ty => $storage:path) => {
         impl<C> jillclimb_interpreter::FrameHost<C> for $host
         where
             C: Copy + Send,
         {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
             $storage!(Frames, frames, jillclimb_interpreter::Frame<C>);
+        }
+
+        impl jillclimb_interpreter::RegisterHost for $host {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
             $storage!(Registers, registers, jillclimb_interpreter::Value);
         }
 
-        impl<C> jillclimb_interpreter::SuspensionHost<C> for $host
+        impl jillclimb_interpreter::RegisterAccess for $host {
+            type StackError = <Self as jillclimb_interpreter::Host>::Error;
+            type Values = Self;
+            fn register_provider(&self) -> &Self::Values {
+                self
+            }
+        }
+
+        impl<C: Copy + Send> jillclimb_interpreter::StackHost<C> for $host {
+            type Callers = Self;
+            fn frame_provider(&self) -> &Self::Callers {
+                self
+            }
+        }
+
+        impl<C> jillclimb_interpreter::SuspensionHost<C, jillclimb_interpreter::RegisterBuffer<Self>> for $host
         where
             C: Copy + Send,
         {
+            type Error = <Self as jillclimb_interpreter::Host>::Error;
             $storage!(
                 Suspensions,
                 suspensions,
-                jillclimb_interpreter::SuspensionSlot<C, Self::Registers>
+                jillclimb_interpreter::SuspensionSlot<C, jillclimb_interpreter::RegisterBuffer<Self>>
             );
         }
 
-        impl jillclimb_interpreter::Runtime for $host {
-            type Lock<T: Send> = $crate::RealmSlot<T>;
+        impl<C: Copy + Send> jillclimb_interpreter::SuspensionAccess<C> for $host {
+            type Parked = Self;
+            fn suspension_provider(&self) -> &Self::Parked {
+                self
+            }
         }
     };
 

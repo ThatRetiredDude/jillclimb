@@ -3,8 +3,9 @@
 
 use core::cmp::Ordering;
 use core::future::Future;
-use core::mem::size_of_val;
+use core::mem::{size_of, size_of_val};
 use core::pin::pin;
+use core::ptr;
 
 use jillclimb_bigint::{BigInt, Error, Work};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource};
@@ -34,7 +35,7 @@ pub trait BigIntHost: Host {
 /// single allocation owns both parts and any lookup index. Offsets address
 /// at most 2³¹−1 limbs.
 pub struct BigInts<H: BigIntHost> {
-    words: Option<H::BigIntBuffer>,
+    words: Option<Stored<H::BigIntBuffer>>,
     last: u32,
     used: usize,
     indexed: bool,
@@ -228,7 +229,7 @@ impl<H: BigIntHost> BigInts<H> {
         let mut next = Layout::new(last, used, last > u32::BITS)?;
         if self.indexed && old.size == next.size {
             let buffer = self.words.as_mut().ok_or(Fault::InvalidState)?;
-            let mut pending = next.split(writable(buffer, next.size)?)?;
+            let mut pending = next.split(buffer.write(next.size)?)?;
             pending
                 .append(word, value, &mut Fuel::new(host, budget))
                 .await?;
@@ -251,7 +252,8 @@ impl<H: BigIntHost> BigInts<H> {
         budget.charge_fuel(host, next.size).await?;
         let (mut replacement, mut guard) =
             pin!(budget.storage(host, next.size, || host.bigint_buffer(next.size))).await?;
-        let mut parts = next.split(writable(&mut replacement, next.size)?)?;
+        let (location, payload) = Location::bind(&mut replacement, next.size)?;
+        let mut parts = next.split(payload)?;
         let (view, _) = self.parts(old)?;
         let mut tick = Fuel::new(host, &mut guard);
         for (dest, source) in parts
@@ -267,7 +269,11 @@ impl<H: BigIntHost> BigInts<H> {
         if next.indexed && !parts.index::<H::Error, _>(&mut tick).await? {
             return Err(Fault::InvalidState);
         }
-        if replacement.as_ref().len() != next.size {
+        let replacement = Stored {
+            buffer: replacement,
+            location,
+        };
+        if replacement.read()?.len() != next.size {
             return Err(Fault::Capacity);
         }
         guard.check(host)?;
@@ -344,7 +350,8 @@ impl<H: BigIntHost> BigInts<H> {
         let (mut buffer, mut guard) = budget
             .storage(host, size, || host.bigint_buffer(size))
             .await?;
-        let mut parts = layout.split(writable(&mut buffer, size)?)?;
+        let (location, payload) = Location::bind(&mut buffer, size)?;
+        let mut parts = layout.split(payload)?;
         let mut remaining = &mut *parts.limbs;
         for end in &mut *parts.ends {
             let negative = input.flag()?;
@@ -372,7 +379,7 @@ impl<H: BigIntHost> BigInts<H> {
             return Err(SnapshotError::Invalid);
         }
         let store = Self {
-            words: Some(buffer),
+            words: Some(Stored { buffer, location }),
             last,
             used,
             indexed,
@@ -395,7 +402,7 @@ impl<H: BigIntHost> BigInts<H> {
 
     fn parts(&self, layout: Layout) -> Result<(View<'_>, &[u32]), Fault<H::Error>> {
         let words: &[u32] = if let Some(buf) = &self.words {
-            buf.as_ref()
+            buf.read()?
         } else {
             &[]
         };
@@ -452,7 +459,8 @@ impl<H: BigIntHost> Prepared<'_, H> {
                 used,
                 indexed,
             } => {
-                if self.guard.storage_bytes() != Some(size_of_val(words.as_ref())) {
+                self.table.view()?;
+                if self.guard.storage_bytes() != Some(size_of_val(words.read()?)) {
                     return Err(Fault::Capacity);
                 }
                 // Protect both charges before the irreversible write. Drop the
@@ -475,7 +483,7 @@ impl<H: BigIntHost> Prepared<'_, H> {
                 let layout = Layout::new(self.id.index(), used, true)?;
                 self.table.parts(layout)?.0.get(self.id)?;
                 let words = self.table.words.as_mut().ok_or(Fault::InvalidState)?;
-                let parts = layout.split(writable(words, layout.size)?)?;
+                let parts = layout.split(words.write(layout.size)?)?;
                 let entry = parts.slots.get_mut(slot).ok_or(Fault::Capacity)?;
                 if *entry != 0 {
                     return Err(Fault::InvalidState);
@@ -519,10 +527,65 @@ enum Pending<H: BigIntHost> {
     },
     Replace {
         old_bytes: usize,
-        words: H::BigIntBuffer,
+        words: Stored<H::BigIntBuffer>,
         used: usize,
         indexed: bool,
     },
+}
+
+/// The witness belongs to the buffer and never enters the snapshot stream.
+struct Stored<B> {
+    buffer: B,
+    location: Location,
+}
+
+impl<B: AsRef<[u32]>> Stored<B> {
+    fn read<E>(&self) -> Result<&[u32], Fault<E>> {
+        let words = self.buffer.as_ref();
+        if Location::of::<B>(ptr::from_ref(&self.buffer).addr(), words) != self.location {
+            return Err(Fault::Capacity);
+        }
+        Ok(words)
+    }
+}
+
+impl<B: AsMut<[u32]>> Stored<B> {
+    fn write<E>(&mut self, count: usize) -> Result<&mut [u32], Fault<E>> {
+        let (location, words) = Location::bind(&mut self.buffer, count)?;
+        if location != self.location {
+            return Err(Fault::Capacity);
+        }
+        Ok(words)
+    }
+}
+
+/// Addresses are compared only. Each access uses the freshly borrowed
+/// slice and checks its extent independently.
+#[derive(PartialEq)]
+enum Location {
+    Inline(usize),
+    External(usize),
+}
+
+impl Location {
+    fn bind<B, E>(buffer: &mut B, count: usize) -> Result<(Self, &mut [u32]), Fault<E>>
+    where
+        B: AsMut<[u32]>,
+    {
+        let owner = ptr::from_ref(buffer).addr();
+        let words = writable(buffer, count)?;
+        Ok((Self::of::<B>(owner, words), words))
+    }
+
+    fn of<B>(owner: usize, words: &[u32]) -> Self {
+        let start = words.as_ptr().addr();
+        if let Some(offset) = start.checked_sub(owner)
+            && offset < size_of::<B>()
+        {
+            return Self::Inline(offset);
+        }
+        Self::External(start)
+    }
 }
 
 /// Read-only access to a realm's integer table. Each lookup checks its ID,

@@ -15,6 +15,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/regexp/regexp_index",
         "//jillclimb/runtime/builtins/regexp/regexp_instance",
         "//jillclimb/runtime/builtins/regexp/regexp_match",
+        "//jillclimb/runtime/builtins/regexp/regexp_stack",
         "//jillclimb/runtime/builtins/substitution",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/coerce",

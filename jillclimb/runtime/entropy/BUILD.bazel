@@ -1,0 +1,23 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "entropy",
+    src = "lib.rs",
+    expected_deps = [
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/bytecode/errors",
+        "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/shared_binding",
+        "//lib/runtime/credit",
+        "//lib/runtime/float",
+    ],
+    host_service = True,
+    visibility = [
+        "//jillclimb:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/policy",
+    ],
+)

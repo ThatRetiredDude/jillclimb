@@ -2,6 +2,8 @@
 
 #![no_std]
 
+use core::pin::pin;
+
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault};
@@ -38,7 +40,7 @@ where
     }
     let prototype = heap.intrinsic(Intrinsic::FunctionPrototype)?;
     // One function, two properties, their names and the empty name value.
-    heap.reserve(host, budget, 6, 10).await?;
+    pin!(heap.reserve(host, budget, 6, 10)).await?;
     let mut batch = heap.batch();
     let function = batch.create_object(
         host,

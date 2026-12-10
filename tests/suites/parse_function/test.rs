@@ -1,21 +1,17 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use std::convert::Infallible;
-
 use jillclimb_parse_core::{
     Action, Context, Cursor, Error, Form, FunctionKind, ParseError, Reader, Rule,
 };
 use jillclimb_parse_function::{State, check};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource};
 use jillclimb_syntax::{Id, Kind, Node, Span};
 
 struct TestHost;
 
-impl Host for TestHost {
-    type Error = Infallible;
-
-    fn cancelled(&self) -> bool {
+impl Cancellation for TestHost {
+    fn is_cancelled(&self) -> bool {
         false
     }
 }

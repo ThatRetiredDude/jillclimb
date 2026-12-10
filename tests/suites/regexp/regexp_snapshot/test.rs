@@ -32,6 +32,7 @@ impl Host for Provider {
 }
 
 impl PatternHost for Provider {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Scratch;
 
     async fn regexp_pattern(&self, slots: usize) -> Result<Scratch, Error> {
@@ -130,7 +131,8 @@ fn verify(
     flags: &str,
 ) -> Result<(), SnapshotError<Error, Infallible>> {
     let mut header = Header(Some(Atom::U32(1)));
-    let checkpoint = Checkpoint::from_trusted_parts(host, &Budget::new(policy), 4)?;
+    let checkpoint =
+        Checkpoint::from_trusted_parts(host, &Budget::new(policy), 4).map_err(Fault::widen)?;
     let (mut input, mut budget) = Decoder::new(host, &mut header, &checkpoint, policy, 1)?;
     let text: Vec<_> = text.encode_utf16().collect();
     let flags: Vec<_> = flags.encode_utf16().collect();

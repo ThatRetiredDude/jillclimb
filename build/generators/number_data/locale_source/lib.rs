@@ -15,6 +15,8 @@ use jillclimb_cldr_xml::without_comments;
 /// inherit directly from root.
 /// `en_US` and `zh_Hant_TW` contribute no overrides to these families.
 pub const SOURCES: &[(&[&str], &str)] = &[
+    (&["ar"], "ar"),
+    (&["ar_SS", "ar"], "ar"),
     (&["de"], "de"),
     (&["en"], "en"),
     (&["en_IN", "en_001", "en"], "en"),
@@ -26,6 +28,7 @@ pub const SOURCES: &[(&[&str], &str)] = &[
     (&["pt_PT", "pt"], "pt-PT"),
     (&["sr"], "sr"),
     (&["sr_Latn"], "sr"),
+    (&["tr"], "tr"),
     (&["zh"], "zh"),
     (&["zh_Hant"], "zh"),
 ];

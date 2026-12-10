@@ -12,9 +12,10 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_host::{Local, run, storage};
 use jillclimb_interpreter::{
-    CacheReader, CodeHost, CompileError, CompileOptions, ExecutionError, Fault, Goal, Host,
-    LowerFrame, LowerHost, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, Policy, Realm,
-    Value, VerificationSlot, compile, export_cache, import_cache,
+    CacheReader, Cancellation, CompileError, CompileOptions, ExecutionError, Fault, Goal,
+    ImageHost, LowerFrame, LowerHost, Node, NodeHost, ParseFrame, ParseFrameHost, PatternHost,
+    PatternSlot, Policy, Realm, Value, VerificationHost, VerificationSlot, compile, export_cache,
+    import_cache,
 };
 
 macro_rules! slots {
@@ -40,30 +41,35 @@ struct Changing {
     refuse: bool,
 }
 
-impl Host for Changing {
-    type Error = Refused;
-    fn cancelled(&self) -> bool {
+impl Cancellation for Changing {
+    fn is_cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
 }
 
 impl PatternHost for Changing {
+    type Error = Refused;
     slots!(PatternBuffer, PatternSlot, regexp_pattern);
 }
 
-impl ParseHost for Changing {
+impl ParseFrameHost for Changing {
+    type Error = Refused;
     slots!(ParseFrames, ParseFrame, parse_frames);
+}
+
+impl NodeHost for Changing {
+    type Error = Refused;
     slots!(ParseNodes, Node, parse_nodes);
 }
 
 impl LowerHost for Changing {
+    type Error = Refused;
     slots!(LowerFrames, LowerFrame, lower_frames);
 }
 
-impl CodeHost for Changing {
+impl ImageHost for Changing {
+    type Error = Refused;
     type BytecodeBuffer = Image;
-    slots!(VerificationSlots, VerificationSlot, verification_slots);
-
     async fn bytecode_buffer(&self, count: usize) -> Result<Image, Refused> {
         let refusal = || Refused {
             purpose: "bytecode",
@@ -89,6 +95,11 @@ impl CodeHost for Changing {
         }
         Ok(image)
     }
+}
+
+impl VerificationHost for Changing {
+    type Error = Refused;
+    slots!(VerificationSlots, VerificationSlot, verification_slots);
 }
 
 struct Image {

@@ -6,6 +6,7 @@ interpreter_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/json:__pkg__",
+        "//tests/suites/module_graph:__pkg__",
     ],
     deps = ["//jillclimb/runtime/utf16"],
 )

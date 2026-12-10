@@ -4,8 +4,10 @@
 #![no_std]
 
 use core::cmp::Ordering;
+use core::error::Error;
+use core::fmt;
 
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_value::Value;
 
 #[derive(Clone, Copy, Debug)]
@@ -35,54 +37,50 @@ pub struct Resume {
 
 impl Resume {
     /// Accept a completed comparison. Equality takes the earlier item.
-    pub fn accept<H>(
+    pub fn accept(
         self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         values: &mut [Value],
         order: Ordering,
-    ) -> Result<Step, Fault<H::Error>>
-    where
-        H: Host,
-    {
-        self.merge(host, budget, values, Some(order))
+    ) -> Result<Step, SortError> {
+        self.merge(cancel, budget, values, Some(order))
     }
 
-    fn merge<H>(
+    fn merge(
         mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         values: &mut [Value],
         mut order: Option<Ordering>,
-    ) -> Result<Step, Fault<H::Error>>
-    where
-        H: Host,
-    {
-        budget.check(host)?;
-        let size = slots(self.count).ok_or(Fault::Overflow)?;
-        let window = values.get_mut(..size).ok_or(Fault::Capacity)?;
+    ) -> Result<Step, SortError> {
+        budget.poll(cancel).map_err(SortError::Stopped)?;
+        let size = slots(self.count).ok_or(SortError::Overflow)?;
+        let window = values.get_mut(..size).ok_or(SortError::Capacity)?;
         let (low, high) = window
             .split_at_mut_checked(self.count)
-            .ok_or(Fault::Capacity)?;
+            .ok_or(SortError::Capacity)?;
         while self.width < self.count {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget
+                .spend(cancel, Resource::Fuel, 1)
+                .map_err(SortError::Stopped)?;
             let (source, dest) = if self.upper {
                 (&*high, &mut *low)
             } else {
                 (&*low, &mut *high)
             };
-            let tail = source.get(self.base..).ok_or(Fault::InvalidState)?;
+            let tail = source.get(self.base..).ok_or(SortError::InvalidCursor)?;
             let (left, right) = tail
                 .split_at_checked(tail.len().min(self.width))
-                .ok_or(Fault::InvalidState)?;
+                .ok_or(SortError::InvalidCursor)?;
             let right = right
                 .get(..right.len().min(self.width))
-                .ok_or(Fault::InvalidState)?;
+                .ok_or(SortError::InvalidCursor)?;
             let next = self
                 .base
                 .checked_add(self.left)
                 .and_then(|n| n.checked_add(self.right))
-                .ok_or(Fault::Overflow)?;
+                .ok_or(SortError::Overflow)?;
             let (value, used) = match (left.get(self.left), right.get(self.right)) {
                 (Some(&left), Some(&right)) => match order.take() {
                     None => {
@@ -104,18 +102,58 @@ impl Resume {
                     if next == self.count {
                         self.base = 0;
                         self.upper = !self.upper;
-                        self.width = self.width.checked_mul(2).ok_or(Fault::Overflow)?;
+                        self.width = self.width.checked_mul(2).ok_or(SortError::Overflow)?;
                     }
                     continue;
                 }
             };
-            *dest.get_mut(next).ok_or(Fault::InvalidState)? = value;
-            *used = used.checked_add(1).ok_or(Fault::Overflow)?;
+            *dest.get_mut(next).ok_or(SortError::InvalidCursor)? = value;
+            *used = used.checked_add(1).ok_or(SortError::Overflow)?;
         }
         Ok(Step::Done {
             first: if self.upper { self.count } else { 0 },
             count: self.count,
         })
+    }
+}
+
+/// A merge step cannot call a host service or produce a guest exception.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SortError {
+    Capacity,
+    Overflow,
+    InvalidCursor,
+    Stopped(Stop),
+}
+
+impl<E> From<SortError> for Fault<E> {
+    fn from(error: SortError) -> Self {
+        match error {
+            SortError::Capacity => Self::Capacity,
+            SortError::Overflow => Self::Overflow,
+            SortError::InvalidCursor => Self::InvalidState,
+            SortError::Stopped(stop) => stop.fault(),
+        }
+    }
+}
+
+impl fmt::Display for SortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capacity => f.write_str("sort workspace too short"),
+            Self::Overflow => f.write_str("sort workspace size overflow"),
+            Self::InvalidCursor => f.write_str("invalid merge cursor"),
+            Self::Stopped(stop) => stop.fmt(f),
+        }
+    }
+}
+
+impl Error for SortError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Stopped(stop) => Some(stop),
+            Self::Capacity | Self::Overflow | Self::InvalidCursor => None,
+        }
     }
 }
 
@@ -130,15 +168,12 @@ pub const fn slots(count: usize) -> Option<usize> {
 
 /// The first `count` slots must contain the collected items. Any other
 /// slots are overwritten before being read. No borrows escape a step.
-pub fn start<H>(
-    host: &H,
+pub fn start(
+    cancel: &impl Cancellation,
     budget: &mut Budget,
     values: &mut [Value],
     count: usize,
-) -> Result<Step, Fault<H::Error>>
-where
-    H: Host,
-{
+) -> Result<Step, SortError> {
     Resume {
         count,
         width: 1,
@@ -147,5 +182,5 @@ where
         right: 0,
         upper: false,
     }
-    .merge(host, budget, values, None)
+    .merge(cancel, budget, values, None)
 }

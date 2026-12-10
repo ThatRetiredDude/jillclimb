@@ -5,7 +5,16 @@ use jillclimb_heap::{ClassField, Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::Partial;
-use jillclimb_value::{PropertyKey, Value};
+use jillclimb_string_index::{Index, Placement, Probe};
+use jillclimb_utf16::EncodedUnits;
+use jillclimb_value::{PropertyKey, StringId, Value};
+
+struct Signal(bool);
+impl jillclimb_policy::Cancellation for Signal {
+    fn is_cancelled(&self) -> bool {
+        self.0
+    }
+}
 
 fn colliding_strings() -> (Vec<u16>, Vec<u16>) {
     // Both hashes are 0x178bab1c.
@@ -16,7 +25,174 @@ fn colliding_strings() -> (Vec<u16>, Vec<u16>) {
     (first, second)
 }
 
-/// Insertion-order identities survive all ten radix branches and collisions
+/// A decoded operand must match the entire stored spelling, even on a
+/// full hash collision. Lookup needs only cancellation and meters both scans.
+#[test]
+fn decoded_operand_probes() {
+    let (a, b) = colliding_strings();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&Local, &mut budget, 2, a.len() + b.len())).unwrap();
+        let first = heap.intern(&Local, &mut budget, &a).unwrap();
+        let view = heap.strings().unwrap();
+        assert_eq!(
+            view.find_iter(&Signal(false), &mut budget, b.iter().copied()),
+            Ok(None)
+        );
+        // This shorter spelling has the same full hash too.
+        assert_eq!(
+            view.find_iter(&Signal(false), &mut budget, [16105, 55216].into_iter()),
+            Ok(None)
+        );
+        let second = heap.intern(&Local, &mut budget, &b).unwrap();
+        let view = heap.strings().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            view.find_iter(&Signal(false), &mut budget, a.iter().copied()),
+            Ok(Some(first))
+        );
+        assert_eq!(
+            view.find_iter(&Signal(true), &mut budget, b.iter().copied()),
+            Err(Fault::Cancelled)
+        );
+        let exact = 2 * b.len() + 1;
+        for fuel in [0, b.len(), exact - 1, exact] {
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut meter = Budget::new(&policy);
+            let outcome = view.find_iter(&Signal(false), &mut meter, b.iter().copied());
+            if fuel == exact {
+                assert_eq!(outcome, Ok(Some(second)));
+            } else {
+                assert_eq!(outcome, Err(Fault::Exhausted(Resource::Fuel)));
+            }
+            assert_eq!(meter.used(Resource::Fuel), fuel);
+        }
+        assert_eq!(heap.slot_count().unwrap(), 2);
+    }
+}
+
+/// A hash belongs to the decoded units alone. After a miss, an equal
+/// key in a new view takes precedence over insertion, even on collision.
+#[test]
+fn staged_spelling_rechecks_the_current_index() {
+    let (a, b) = colliding_strings();
+    let bytes: Vec<_> = b.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    assert!(EncodedUnits::from_le_bytes(&bytes[1..]).is_none());
+    let text = EncodedUnits::from_le_bytes(&bytes).unwrap();
+    assert!(text.units().rev().eq(b.iter().copied().rev()));
+
+    let id = StringId::new(0);
+    let work = |_| Ok::<_, Fault<std::convert::Infallible>>(());
+    let Placement::Vacant(index) = Index::search(None, &a, None, |_| None, work).unwrap() else {
+        panic!("empty index");
+    };
+    let miss = || {
+        let Probe::Copy(spelling) =
+            Index::probe(text, Some(id), |_| Some((&index, &a)), work).unwrap()
+        else {
+            panic!("collision reported as a match");
+        };
+        spelling
+    };
+    let mut short = [0x1234];
+    assert!(matches!(
+        miss().stage(&mut short, None, |_| None, work),
+        Err(Fault::Capacity)
+    ));
+    assert_eq!(short, [0x1234]);
+    let mut dest = vec![0; b.len()];
+    let result = miss().stage(&mut dest, Some(id), |_| Some((&index, &b)), work);
+    assert!(matches!(result, Ok(Placement::Existing(key)) if key == id));
+    assert_eq!(dest, b);
+}
+
+/// Faults while hashing, staging or rechecking a colliding literal leave
+/// the prefix and identity intact. The operation requires only cancellation.
+#[test]
+fn interrupted_literal_can_be_retried() {
+    let (a, b) = colliding_strings();
+    let bytes: Vec<_> = b.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    let text = EncodedUnits::from_le_bytes(&bytes).unwrap();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&Local, &mut budget, 2, a.len() + b.len())).unwrap();
+        let first = heap.intern(&Local, &mut budget, &a).unwrap();
+        let mut stopped = Budget::new(&policy);
+        for signal in [Signal(true), Signal(false)] {
+            assert_eq!(
+                heap.intern_literal(&signal, &mut stopped, text),
+                Err(Fault::Cancelled)
+            );
+        }
+        for fuel in [0, b.len(), 2 * b.len(), 3 * b.len()] {
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut meter = Budget::new(&policy);
+            assert_eq!(
+                heap.intern_literal(&Signal(false), &mut meter, text),
+                Err(Fault::Exhausted(Resource::Fuel))
+            );
+            assert_eq!(heap.slot_count().unwrap(), 1);
+            assert_eq!(heap.string(first).unwrap(), a);
+        }
+        let second = heap
+            .intern_literal(&Signal(false), &mut budget, text)
+            .unwrap();
+        assert_ne!(second, first);
+        assert_eq!(heap.string(second).unwrap(), b);
+        assert_eq!(
+            heap.intern_literal(&Signal(false), &mut budget, text),
+            Ok(second)
+        );
+        assert_eq!(heap.slot_count().unwrap(), 2);
+    }
+}
+
+/// A length claim cannot authorize a match when either the implicit key or
+/// the ordinary hash input is truncated or overlong.
+#[test]
+fn inconsistent_operand_lengths() {
+    #[derive(Clone)]
+    struct Reported {
+        units: std::ops::Range<u16>,
+        length: usize,
+    }
+
+    impl Iterator for Reported {
+        type Item = u16;
+
+        fn next(&mut self) -> Option<u16> {
+            self.units.next()
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (self.length, Some(self.length))
+        }
+    }
+
+    impl ExactSizeIterator for Reported {}
+
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = Heap::new();
+    ready(heap.reserve(&Local, &mut budget, 1, 2)).unwrap();
+    let first = heap.intern(&Local, &mut budget, &[0, 1]).unwrap();
+    let view = heap.strings().unwrap();
+    for (length, end) in [(1, 0), (1, 2), (2, 1), (2, 3)] {
+        let units = Reported {
+            units: 0..end,
+            length,
+        };
+        assert_eq!(
+            view.find_iter(&Local, &mut budget, units),
+            Err(Fault::InvalidState)
+        );
+    }
+    assert_eq!(view.find_iter(&Local, &mut budget, 0..2), Ok(Some(first)));
+    assert_eq!(heap.slot_count().unwrap(), 1);
+}
+
+/// Insertion-order identities survive radix branches and collisions
 /// with non-string records interspersed. Repeated lookups cost finite fuel.
 #[test]
 fn interleaved() {
@@ -64,6 +240,42 @@ fn high_utf16_bits() {
     for (text, id) in entries {
         assert_eq!(heap.find(&host, &mut budget, &text), Ok(Some(id)));
         assert_eq!(heap.string(id).unwrap(), text);
+    }
+}
+
+/// Repeated UTF-16 units, including lone surrogates, are distinct keys.
+/// A short prefix must stay searchable with many similar pairs in the index.
+#[test]
+fn repeated_units_and_prefixed_keys() {
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(500_000));
+    let mut budget = Budget::new(&policy);
+    let mut heap = Heap::new();
+    let range = 0xc800u16..0xe800;
+    let count = range.len();
+    ready(heap.reserve(&Local, &mut budget, count * 2, count * 5)).unwrap();
+    let mut entries = Vec::new();
+    for unit in range {
+        let plain = heap.intern(&Local, &mut budget, &[unit, unit]).unwrap();
+        let marked = heap.intern(&Local, &mut budget, &[37, unit, unit]).unwrap();
+        assert_ne!(plain, marked);
+        entries.push((unit, plain, marked));
+    }
+    assert_eq!(
+        heap.slot_count().unwrap(),
+        u32::try_from(count * 2).unwrap()
+    );
+    for (unit, plain, marked) in entries {
+        assert_eq!(
+            heap.find(&Local, &mut budget, &[unit, unit]).unwrap(),
+            Some(plain)
+        );
+        assert_eq!(
+            heap.find(&Local, &mut budget, &[37, unit, unit]).unwrap(),
+            Some(marked)
+        );
+        assert_eq!(heap.string(plain).unwrap(), [unit, unit]);
+        assert_eq!(heap.string(marked).unwrap(), [37, unit, unit]);
     }
 }
 
@@ -128,6 +340,57 @@ fn prefix_hash_collision() {
         heap.write_string(&host, &mut budget, Some(prefix), 0, |_, _, _| Ok(0)),
         Err(Fault::InvalidState)
     ));
+}
+
+/// A colliding key is distinct even when the search compares a shared
+/// prefix. No partial comparison may publish or replace the original ID.
+#[test]
+fn colliding_prefixes_preserve_identity_at_every_fuel_cut() {
+    // The first two units of either key give the FNV state 0x65d199a5.
+    let left = [0x5d19, 0x40b3, 0xd801];
+    let right = [0x8018, 0xd800, 0xd801];
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Local;
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        ready(heap.reserve(&host, &mut budget, 4, 9)).unwrap();
+        let a = heap.intern(&host, &mut budget, &left).unwrap();
+        assert_eq!(heap.find(&host, &mut budget, &right), Ok(None));
+        let b = heap.intern(&host, &mut budget, &right).unwrap();
+        assert_ne!(a, b);
+        let prefix = heap.intern(&host, &mut budget, &left[..2]).unwrap();
+        let append = |heap: &mut Heap<Local>, budget: &mut Budget| {
+            heap.write_string(&host, budget, Some(prefix), 1, |_, tail, _| {
+                tail[0] = left[2];
+                Ok(1)
+            })
+        };
+
+        let before = budget.used(Resource::Fuel);
+        assert_eq!(append(&mut heap, &mut budget), Ok(a));
+        let cost = budget.used(Resource::Fuel) - before;
+        assert!(cost > 0);
+        for limit in 0..=cost {
+            let mut limited = policy.clone();
+            limited.set(Resource::Fuel, Limit::Finite(limit));
+            let mut attempt = Budget::new(&limited);
+            let result = append(&mut heap, &mut attempt);
+            if limit < cost {
+                assert_eq!(result, Err(Fault::Exhausted(Resource::Fuel)));
+                assert_eq!(
+                    heap.find(&host, &mut attempt, &[0xd801]),
+                    Err(Fault::Exhausted(Resource::Fuel))
+                );
+            } else {
+                assert_eq!(result, Ok(a));
+            }
+            assert!(attempt.used(Resource::Fuel) <= limit);
+            assert_eq!(heap.slot_count(), Ok(3));
+            assert!(heap.strings().unwrap().can_extend(prefix));
+        }
+        assert_eq!(heap.find(&host, &mut budget, &left), Ok(Some(a)));
+        assert_eq!(heap.find(&host, &mut budget, &right), Ok(Some(b)));
+    }
 }
 
 /// Discarding a field initializer also discards its new name. Reusing
@@ -234,5 +497,225 @@ fn registered_key_order() {
             );
             assert_eq!(exact.used(Resource::Fuel), fuel);
         }
+    }
+}
+
+/// Interning meters one copy and one hash of the initialized UTF-16 units,
+/// even when the UTF-8 input reserves a longer tail. Failure publishes nothing.
+#[test]
+fn exact_copy_budget() {
+    let text = "a💡é".repeat(70);
+    let units: Vec<_> = text.encode_utf16().collect();
+    let fuel = 1 + 2 * units.len();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&Local, &mut budget, 2, 2 * text.len())).unwrap();
+        policy.set(Resource::Fuel, Limit::Finite(fuel - 1));
+        let mut short = Budget::new(&policy);
+        assert_eq!(
+            heap.intern_str(&Local, &mut short, &text),
+            Err(Fault::Exhausted(Resource::Fuel))
+        );
+        assert_eq!(heap.slot_count().unwrap(), 0);
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let mut exact = Budget::new(&policy);
+        let id = heap.intern_str(&Local, &mut exact, &text).unwrap();
+        assert_eq!(exact.used(Resource::Fuel), fuel);
+        assert_eq!(heap.string(id).unwrap(), units);
+
+        // A borrowed spelling needs one hash, one root visit and one
+        // comparison. An arbitrary iterator must also fill the scratch tail.
+        let borrowed = fuel + 1;
+        policy.set(Resource::Fuel, Limit::Finite(borrowed - 1));
+        assert_eq!(
+            heap.intern(&Local, &mut Budget::new(&policy), &units),
+            Err(Fault::Exhausted(Resource::Fuel))
+        );
+        policy.set(Resource::Fuel, Limit::Finite(borrowed));
+        let mut exact = Budget::new(&policy);
+        assert_eq!(heap.intern(&Local, &mut exact, &units).unwrap(), id);
+        assert_eq!(exact.used(Resource::Fuel), borrowed);
+        let duplicate = borrowed + units.len();
+        policy.set(Resource::Fuel, Limit::Finite(duplicate));
+        let mut exact = Budget::new(&policy);
+        assert_eq!(
+            heap.intern_iter(&Local, &mut exact, units.iter().copied())
+                .unwrap(),
+            id
+        );
+        assert_eq!(exact.used(Resource::Fuel), duplicate);
+        assert_eq!(heap.slot_count().unwrap(), 1);
+    }
+}
+
+/// Insertion can fail partway through copying a colliding spelling. The
+/// checked reservation, original key and first terminal cause must survive.
+#[test]
+fn borrowed_spelling_commits_only_after_the_last_copy() {
+    let (a, b) = colliding_strings();
+    let signal = Signal(false);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&Local, &mut budget, 2, 2 * a.len())).unwrap();
+        let first = heap.intern(&signal, &mut budget, &a).unwrap();
+        // Admission and one index visit, then a hash, comparison and copy.
+        let required = 2 + 3 * b.len();
+        policy.set(Resource::Fuel, Limit::Finite(required - 1));
+        let mut short = Budget::new(&policy);
+        assert_eq!(
+            heap.intern(&signal, &mut short, &b),
+            Err(Fault::Exhausted(Resource::Fuel))
+        );
+        assert_eq!(
+            heap.intern(&Signal(true), &mut short, &a),
+            Err(Fault::Exhausted(Resource::Fuel))
+        );
+        assert_eq!(heap.slot_count().unwrap(), 1);
+        assert_eq!(heap.find(&Local, &mut budget, &b), Ok(None));
+        assert_eq!(heap.intern(&signal, &mut budget, &a), Ok(first));
+        policy.set(Resource::Fuel, Limit::Finite(required));
+        let mut exact = Budget::new(&policy);
+        let second = heap.intern(&signal, &mut exact, &b).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(exact.used(Resource::Fuel), required);
+        assert_eq!(heap.string(first).unwrap(), a);
+        assert_eq!(heap.string(second).unwrap(), b);
+        assert_eq!(heap.intern(&signal, &mut budget, &a), Err(Fault::Capacity));
+        assert_eq!(heap.slot_count().unwrap(), 2);
+    }
+}
+
+/// A short or overlong iterator cannot publish data or reveal its discarded
+/// writes to the next suffix writer, even one that only fills part of the tail.
+#[test]
+fn discarded_units_are_private() {
+    struct ClaimsTwo(std::ops::Range<u16>);
+
+    impl Iterator for ClaimsTwo {
+        type Item = u16;
+
+        fn next(&mut self) -> Option<u16> {
+            self.0.next()
+        }
+
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            (2, Some(2))
+        }
+    }
+
+    impl ExactSizeIterator for ClaimsTwo {}
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        ready(heap.reserve(&Local, &mut budget, 2, 4)).unwrap();
+        let prefix = heap.intern(&Local, &mut budget, &[97, 0xd800]).unwrap();
+        for n in [1, 3] {
+            assert_eq!(
+                heap.intern_iter(&Local, &mut budget, ClaimsTwo(1..1 + n)),
+                Err(Fault::InvalidState)
+            );
+            assert_eq!(heap.slot_count().unwrap(), 1);
+            assert_eq!(heap.find(&Local, &mut budget, &[1, 2]).unwrap(), None);
+        }
+        let id = heap
+            .write_string(&Local, &mut budget, Some(prefix), 2, |_, tail, _| {
+                assert_eq!(tail, [0, 0]);
+                tail[0] = 0xdc00;
+                Ok(2)
+            })
+            .unwrap();
+        assert_eq!(heap.string(prefix).unwrap(), [97, 0xd800]);
+        assert_eq!(heap.string(id).unwrap(), [97, 0xd800, 0xdc00, 0]);
+    }
+}
+
+/// An exact-length producer cannot publish a short write or expose discarded
+/// data. A fresh producer can reuse the entire reservation after either error.
+#[test]
+fn generated_units_are_private_until_complete() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        ready(heap.reserve(&Local, &mut budget, 1, 2)).unwrap();
+        for (units, error) in [(1, Fault::InvalidState), (3, Fault::Capacity)] {
+            let result = heap.generate_string(&Local, &mut budget, None, 2, |_, output, budget| {
+                for _ in 0..units {
+                    budget.charge(&Local, Resource::Fuel, 1)?;
+                    output.push(0xffff).map_err(Fault::widen)?;
+                }
+                Ok(())
+            });
+            assert_eq!(result, Err(error));
+            assert_eq!(heap.slot_count().unwrap(), 0);
+        }
+        let before = budget.used(Resource::Fuel);
+        let id = heap
+            .generate_string(&Local, &mut budget, None, 2, |_, output, budget| {
+                budget.charge(&Local, Resource::Fuel, 2)?;
+                output.push(0xd800).map_err(Fault::widen)?;
+                assert_eq!(output.remaining(), 1);
+                output.push(0).map_err(Fault::widen)
+            })
+            .unwrap();
+        assert_eq!(heap.string(id).unwrap(), [0xd800, 0]);
+        // One admission, two writes, and two units of hashing.
+        assert_eq!(budget.used(Resource::Fuel) - before, 5);
+    }
+}
+
+/// Reusing an older prefix hash still compares the complete text and charges
+/// every chunk of a new copy. No partial copy can advance the root or cursor.
+#[test]
+fn interleaved_prefix_at_every_fuel_cut() {
+    let (left, right) = colliding_strings();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut heap = Heap::new();
+        let mut budget = Budget::new(&policy);
+        ready(heap.reserve(&Local, &mut budget, 4, 4 * right.len())).unwrap();
+        let prefix = heap.intern(&Local, &mut budget, &right[..302]).unwrap();
+        let old = heap.intern(&Local, &mut budget, &left).unwrap();
+        let append = |heap: &mut Heap<Local>, budget: &mut Budget| {
+            heap.generate_string(
+                &Local,
+                budget,
+                Some(prefix),
+                right.len(),
+                |_, output, budget| {
+                    assert_eq!(output.remaining(), 1);
+                    budget.charge(&Local, Resource::Fuel, 1)?;
+                    output.push(right[302]).map_err(Fault::widen)
+                },
+            )
+        };
+        assert_eq!(
+            heap.generate_string(&Local, &mut budget, Some(prefix), 1, |_, _, _| Ok(())),
+            Err(Fault::Capacity)
+        );
+        let before = budget.used(Resource::Fuel);
+        let expected = append(&mut heap.batch(), &mut budget).unwrap();
+        let cost = budget.used(Resource::Fuel) - before;
+        assert_ne!(expected, old);
+        assert!(cost >= 2 * 302);
+        for fuel in 0..cost {
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let mut attempt = Budget::new(&policy);
+            assert_eq!(
+                append(&mut heap, &mut attempt),
+                Err(Fault::Exhausted(Resource::Fuel))
+            );
+            assert_eq!(heap.slot_count().unwrap(), 2);
+            assert!(heap.strings().unwrap().can_extend(old));
+        }
+        policy.set(Resource::Fuel, Limit::Finite(cost));
+        let id = append(&mut heap, &mut Budget::new(&policy)).unwrap();
+        assert_eq!(id, expected);
+        assert_eq!(append(&mut heap, &mut budget), Ok(id));
+        assert_eq!(heap.slot_count().unwrap(), 3);
+        assert_eq!(heap.string(prefix).unwrap(), &right[..302]);
+        assert_eq!(heap.find(&Local, &mut budget, &left), Ok(Some(old)));
+        assert_eq!(heap.find(&Local, &mut budget, &right), Ok(Some(id)));
     }
 }

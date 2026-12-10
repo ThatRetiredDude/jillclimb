@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
-    BYTECODE_VERSION, BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition,
-    Constant, Function, FunctionKind, Instruction, Layout, PatternHost, PatternSlot, Program,
-    Register, Sections, Target, Text, VerificationSlot,
+    BYTECODE_VERSION, BinaryOp, Builder, BytecodeError, CompileOptions, Condition, Constant,
+    Function, FunctionKind, ImageHost, Instruction, Layout, PatternHost, PatternSlot, Program,
+    Register, Sections, Target, Text, VerificationHost, VerificationSlot,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{Atom, Decoder, Encoder, Reader, SnapshotError, Writer};
@@ -164,6 +164,7 @@ impl Host for Storage {
 }
 
 impl PatternHost for Storage {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Slots<PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> io::Result<Self::PatternBuffer> {
@@ -171,16 +172,20 @@ impl PatternHost for Storage {
     }
 }
 
-impl CodeHost for Storage {
+impl ImageHost for Storage {
+    type Error = <Self as Host>::Error;
     type BytecodeBuffer = Vec<u8>;
-    type VerificationSlots = Slots<VerificationSlot>;
-
     async fn bytecode_buffer(&self, count: usize) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(count).map_err(io::Error::other)?;
         bytes.resize(count, 0xff);
         Ok(bytes)
     }
+}
+
+impl VerificationHost for Storage {
+    type Error = <Self as Host>::Error;
+    type VerificationSlots = Slots<VerificationSlot>;
 
     async fn verification_slots(&self, count: usize) -> io::Result<Self::VerificationSlots> {
         self.request(count).await

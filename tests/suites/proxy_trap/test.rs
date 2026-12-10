@@ -2,20 +2,48 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use jillclimb_binary::ElementType;
 use jillclimb_buffers::Buffers;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
-use jillclimb_heap::{ObjectKind, ProxyKind, ProxySlots};
+use jillclimb_heap::{HeapHost, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, ReflectMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_proxy_trap::{
-    Method, descriptor, has_key, has_named, lookup, method, read_key, read_key_v, read_named,
-    read_named_as, read_named_v, reflect,
+    Method, descriptor, has_key, has_named, has_staged, lookup, method, read_key, read_key_v,
+    read_named, read_named_as, read_named_v, reflect, try_read_named,
 };
 use jillclimb_typed_array::{Buffer, TypedArray};
 use jillclimb_value::{BigIntId, PropertyKey, Value};
+
+struct Signal {
+    polls: AtomicUsize,
+    stop: usize,
+}
+
+impl Host for Signal {
+    type Error = <Local as Host>::Error;
+
+    fn cancelled(&self) -> bool {
+        self.polls.fetch_add(1, Ordering::Relaxed) == self.stop
+    }
+}
+
+impl HeapHost for Signal {
+    type HeapSlots = <Local as HeapHost>::HeapSlots;
+    type StringUnits = <Local as HeapHost>::StringUnits;
+
+    async fn heap_slots(&self, count: usize) -> Result<Self::HeapSlots, Self::Error> {
+        Local.heap_slots(count).await
+    }
+
+    async fn string_units(&self, count: usize) -> Result<Self::StringUnits, Self::Error> {
+        Local.string_units(count).await
+    }
+}
 
 /// Own properties precede exotic ancestors. An inherited getter or
 /// intercepted Get still receives the original handler as receiver.
@@ -192,6 +220,62 @@ fn own_only_descriptor() {
             ));
         }
     }
+}
+
+/// Decode absence separately from malformed internal descriptor results.
+/// A complete accessor needs both flags and callable or undefined endpoints.
+#[test]
+fn descriptor_admission() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let has = heap.intrinsic(Intrinsic::ReflectHas).unwrap();
+    assert!(
+        descriptor(&Local, &mut budget, &heap, Value::Undefined)
+            .unwrap()
+            .is_none()
+    );
+    for invalid in [Value::Null, Value::Object(has)] {
+        assert!(matches!(
+            descriptor(&Local, &mut budget, &heap, invalid),
+            Err(Fault::InvalidState)
+        ));
+    }
+    ready(heap.reserve(&Local, &mut budget, 16, 48)).unwrap();
+    let id = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    for (name, value) in [
+        ("enumerable", Value::Boolean(false)),
+        ("configurable", Value::Boolean(true)),
+        ("get", Value::Undefined),
+        ("set", Value::Object(id)),
+        ("set", Value::Object(has)),
+    ] {
+        assert!(matches!(
+            descriptor(&Local, &mut budget, &heap, Value::Object(id)),
+            Err(Fault::InvalidState)
+        ));
+        let name = heap.intern_str(&Local, &mut budget, name).unwrap();
+        assert!(
+            heap.define(
+                &Local,
+                &mut budget,
+                id,
+                PropertyKey::String(name),
+                Descriptor::data(value).into(),
+            )
+            .unwrap()
+        );
+    }
+    let actual = descriptor(&Local, &mut budget, &heap, Value::Object(id)).unwrap();
+    assert!(matches!(
+        actual,
+        Some(Descriptor {
+            enumerable: false,
+            configurable: true,
+            kind: Kind::Accessor { get: None, set: Some(setter) },
+        }) if setter == has
+    ));
 }
 
 /// An absent ordinary property needs no allocation. An inherited proxy
@@ -615,6 +699,126 @@ fn inherited_module_binding() {
                 ready(read_named(&Local, &mut budget, &mut heap, target, &[120])).unwrap(),
                 CallStep::Complete(BuiltinStep::Return(actual)) if actual == value
             ));
+        }
+    }
+}
+
+/// A staged Has request must validate its original Reflect method before
+/// publishing the spelling. Failure leaves the key available for retry.
+#[test]
+fn retry_staged_has() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+        let units = [0x123, 0xdc00, 0];
+        ready(heap.reserve(&Local, &mut budget, 2, units.len())).unwrap();
+        let proxy = heap
+            .create_object(
+                &Local,
+                &mut budget,
+                ObjectKind::Proxy {
+                    kind: ProxyKind::Object,
+                    slots: None,
+                },
+                None,
+            )
+            .unwrap();
+        let has = heap.intrinsic(Intrinsic::ReflectHas).unwrap();
+        let original = heap.kind(has).unwrap();
+        heap.set_kind(has, ObjectKind::Ordinary).unwrap();
+        let count = heap.slot_count().unwrap();
+        assert!(
+            try_read_named(&Local, &mut budget, &heap, proxy, &units)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(heap.slot_count().unwrap(), count);
+        let mut batch = heap.batch();
+        let key = batch.intern(&Local, &mut budget, &units).unwrap();
+        assert!(matches!(
+            has_staged(&Local, &mut budget, batch, proxy, key),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(heap.slot_count().unwrap(), count);
+        assert!(heap.find(&Local, &mut budget, &units).unwrap().is_none());
+        heap.set_kind(has, original).unwrap();
+        let CallStep::Call { callee, args, .. } =
+            ready(has_named(&Local, &mut budget, &mut heap, proxy, &units)).unwrap()
+        else {
+            panic!("missing proxy request")
+        };
+        assert_eq!(callee, has);
+        let Arguments::Two([owner, Value::String(name)]) = args else {
+            panic!("missing staged spelling")
+        };
+        assert_eq!(owner, Value::Object(proxy));
+        assert_eq!(heap.string(name).unwrap(), units);
+        let spelling = heap.string(name).unwrap();
+        let Some(CallStep::Call { callee, args, .. }) =
+            try_read_named(&Local, &mut budget, &heap, proxy, spelling).unwrap()
+        else {
+            panic!("missing existing key")
+        };
+        assert_eq!(callee, heap.intrinsic(Intrinsic::ReflectGet).unwrap());
+        assert_eq!(args.as_ref(), [owner, Value::String(name), owner]);
+        heap.set_kind(has, ObjectKind::Ordinary).unwrap();
+        assert!(matches!(
+            ready(has_named(&Local, &mut budget, &mut heap, proxy, &units)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(heap.string(name).unwrap(), units);
+        assert_eq!(heap.slot_count().unwrap(), count + 1);
+    }
+}
+
+/// A one-shot stop at the final check of named Get or staged Has
+/// must keep the fuel charge and roll back the newly interned key.
+#[test]
+fn cancellation_before_key_commit() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        for staged in [false, true] {
+            let mut host = Signal {
+                polls: AtomicUsize::new(0),
+                stop: usize::MAX,
+            };
+            let mut fuel = 0;
+            for cancel in [false, true] {
+                host.polls.store(0, Ordering::Relaxed);
+                let mut budget = Budget::new(&policy);
+                let mut heap = ready(jillclimb_bootstrap::initialize(&host, &mut budget)).unwrap();
+                let units = [0xd801, 0x2f];
+                ready(heap.reserve(&host, &mut budget, 2, units.len())).unwrap();
+                let proxy = heap
+                    .create_object(
+                        &host,
+                        &mut budget,
+                        ObjectKind::Proxy {
+                            kind: ProxyKind::Object,
+                            slots: None,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                let count = heap.slot_count().unwrap();
+                let result = if staged {
+                    let mut batch = heap.batch();
+                    let key = batch.intern(&host, &mut budget, &units).unwrap();
+                    has_staged(&host, &mut budget, batch, proxy, key)
+                } else {
+                    ready(read_named(&host, &mut budget, &mut heap, proxy, &units))
+                };
+                if cancel {
+                    assert!(matches!(result, Err(Fault::Cancelled)));
+                    assert_eq!(heap.slot_count().unwrap(), count);
+                    assert_eq!(budget.used(Resource::Fuel), fuel);
+                    assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
+                } else {
+                    assert!(matches!(result, Ok(CallStep::Call { .. })));
+                    assert_eq!(heap.slot_count().unwrap(), count + 1);
+                    fuel = budget.used(Resource::Fuel);
+                    host.stop = host.polls.load(Ordering::Relaxed) - 1;
+                }
+            }
         }
     }
 }

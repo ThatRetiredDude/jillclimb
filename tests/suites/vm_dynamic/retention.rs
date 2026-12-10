@@ -11,8 +11,8 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy, Program, Realm,
-    Value, compile,
+    Capability, CompileOptions, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
+    HostBinding, HostCall, HostResult, Policy, Program, Realm, Value, compile,
 };
 
 macro_rules! storage {
@@ -33,6 +33,8 @@ macro_rules! storage {
     };
 }
 
+const SCRIPT: ExtensionId = ExtensionId::new(1);
+
 #[derive(Default)]
 struct Provider {
     target: usize,
@@ -43,6 +45,19 @@ struct Provider {
 }
 
 impl Provider {
+    fn realm(&self, policy: &Policy, script: bool) -> Realm<'_, Self> {
+        let realm = Realm::new(self, policy);
+        if script {
+            let binding = HostBinding::Function {
+                arity: 1,
+                service: SCRIPT,
+            };
+            run(realm.install(None, "script", binding)).unwrap();
+            assert_eq!(self.calls.load(Relaxed), 0);
+        }
+        realm
+    }
+
     async fn allocate<T>(&self, mut count: usize) -> Result<Buffer<T>, TryReserveError>
     where
         T: Default,
@@ -83,6 +98,8 @@ impl Provider {
         Ok(buffer)
     }
     fn probe(&self, realm: &Realm<'_, Self>, code: &Program<Vec<u8>>) {
+        use jillclimb_interpreter::{StringCompilationHost, StringCompilationPermission};
+
         let mut operation = pin!(realm.execute(code));
         let mut cx = Context::from_waker(Waker::noop());
         let first = operation.as_mut().poll(&mut cx);
@@ -108,7 +125,13 @@ impl Provider {
         if matches!(self.mode, Mode::Drop) {
             return;
         }
+        let prior = self.string_compilation();
         self.resume.store(true, Relaxed);
+        assert!(prior.granted());
+        assert_eq!(
+            self.string_compilation().granted(),
+            !matches!(self.mode, Mode::Revoke)
+        );
         let result = run(operation);
         if matches!(self.mode, Mode::Cancel) {
             assert!(matches!(
@@ -128,17 +151,34 @@ impl Provider {
     }
 }
 
+impl jillclimb_interpreter::StringCompilationHost for Provider {
+    type Compilation = jillclimb_host::ScriptGrant;
+
+    fn string_compilation(&self) -> &Self::Compilation {
+        Self::Compilation::select(!(self.resume.load(Relaxed) && matches!(self.mode, Mode::Revoke)))
+    }
+}
+
 impl Host for Provider {
     type Error = TryReserveError;
-    fn allow_string_compilation(&self) -> bool {
-        !(self.resume.load(Relaxed) && matches!(self.mode, Mode::Revoke))
-    }
     fn cancelled(&self) -> bool {
         self.resume.load(Relaxed) && matches!(self.mode, Mode::Cancel)
     }
 }
-impl ExtensionHost for Provider {}
-jillclimb_host::implement_storage!(Provider => storage);
+impl ExtensionHost for Provider {
+    async fn extension(
+        &self,
+        service: ExtensionId,
+        call: HostCall<'_, Self>,
+    ) -> Result<Option<HostResult>, Self::Error> {
+        assert_eq!(service, SCRIPT);
+        let [Value::String(source)] = call.arguments() else {
+            panic!("the script request must supply its source");
+        };
+        Ok(Some(HostResult::EvaluateScript(*source)))
+    }
+}
+jillclimb_host::implement_storage!(Provider => storage; scripts);
 
 #[derive(Clone, Copy, Default)]
 enum Mode {
@@ -184,50 +224,68 @@ fn first_generation() {
         "try { eval('42') } catch { -1 }",
         "try { Function('return 42')() } catch { -1 }",
     ] {
-        let code = run(compile(
-            &Local,
-            source,
-            CompileOptions::default(),
-            &Policy::default(),
-        ))
-        .unwrap();
-        for policy in [Policy::default(), Policy::permissive()] {
-            let control = Provider::default();
-            let realm = Realm::new(&control, &policy);
-            assert_eq!(
-                run(pin!(realm.execute(&code))).unwrap(),
-                Value::Number(42.0)
-            );
+        check_requests(source, false);
+    }
+}
+
+/// Host-requested scripts have global lexical bindings, even when called
+/// from a nested scope. They require live authority until publication.
+#[test]
+fn host_script_admission() {
+    let source =
+        "let x = 42; { let x = 0; try { script('let y = x; y') === y && y } catch { -1 } }";
+    check_requests(source, true);
+}
+
+fn check_requests(source: &str, script: bool) {
+    let code = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let control = Provider::default();
+        let realm = control.realm(&policy, script);
+        assert_eq!(
+            run(pin!(realm.execute(&code))).unwrap(),
+            Value::Number(42.0)
+        );
+        if script {
+            // A global script is adopted without retaining the caller.
+            assert!(control.calls.load(Relaxed) >= 2);
+        } else {
             assert!(control.calls.load(Relaxed) >= 3);
-            drop(realm);
-            assert_eq!(control.live.load(Relaxed), 0);
-            for target in 1..=control.calls.load(Relaxed) {
-                for mode in [
-                    Mode::Short,
-                    Mode::Long,
-                    Mode::Refuse,
-                    Mode::Drop,
-                    Mode::Cancel,
-                    Mode::Revoke,
-                    Mode::Resume,
-                ] {
-                    let host = Provider {
-                        target,
-                        mode,
-                        ..Provider::default()
-                    };
-                    let realm = Realm::new(&host, &policy);
-                    host.probe(&realm, &code);
-                    if !matches!(mode, Mode::Resume) {
-                        assert_eq!(host.live.load(Relaxed), 0);
-                        assert!(matches!(
-                            run(pin!(realm.execute(&code))),
-                            Err(ExecutionError::Fault(Fault::InvalidState))
-                        ));
-                    }
-                    drop(realm);
+        }
+        drop(realm);
+        assert_eq!(control.live.load(Relaxed), 0);
+        for target in 1..=control.calls.load(Relaxed) {
+            for mode in [
+                Mode::Short,
+                Mode::Long,
+                Mode::Refuse,
+                Mode::Drop,
+                Mode::Cancel,
+                Mode::Revoke,
+                Mode::Resume,
+            ] {
+                let host = Provider {
+                    target,
+                    mode,
+                    ..Provider::default()
+                };
+                let realm = host.realm(&policy, script);
+                host.probe(&realm, &code);
+                if !matches!(mode, Mode::Resume) {
                     assert_eq!(host.live.load(Relaxed), 0);
+                    assert!(matches!(
+                        run(pin!(realm.execute(&code))),
+                        Err(ExecutionError::Fault(Fault::InvalidState))
+                    ));
                 }
+                drop(realm);
+                assert_eq!(host.live.load(Relaxed), 0);
             }
         }
     }

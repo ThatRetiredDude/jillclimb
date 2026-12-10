@@ -11,8 +11,8 @@
 use std::fs;
 use std::sync::Arc;
 
-use jillclimb_observations::{Outcome, Result, Sha256};
-use jillclimb_subject::{Grants, Observed, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256, call_batch};
+use jillclimb_subject::{Observed, Subject};
 
 // SHA-256 over an independent extraction of the input and the two
 // expectations. Columns are ID, signed epoch seconds, hour, minute,
@@ -269,33 +269,26 @@ fn probe(zone: &str) -> String {
 fn evaluate(subject: &Subject, rows: &[Transition]) -> Vec<Outcome> {
     let mut outcomes = Vec::with_capacity(rows.len());
     for zone in rows.chunk_by(|a, b| a.zone == b.zone) {
-        let run = subject.run(Grants::default(), |session| {
-            let value = session.script(&probe(&zone[0].zone))?;
-            let Observed::Object(function) = value else {
-                return Err(jillclimb_subject::Error::Setup(format!(
-                    "missing zone projection {value:?}"
-                )));
-            };
-            let mut results = Vec::with_capacity(zone.len());
-            for row in zone {
-                let result = match session.call(&function, &[row.millis]) {
-                    Ok(observed) => row.compare(observed),
-                    Err(error) => error.into(),
+        outcomes.extend(call_batch(
+            subject,
+            zone,
+            |session| {
+                let value = session.script(&probe(&zone[0].zone))?;
+                let Observed::Object(function) = value else {
+                    return Err(jillclimb_subject::Error::Setup(format!(
+                        "missing zone projection {value:?}"
+                    )));
                 };
-                results.push(result);
-            }
-            Ok(results)
-        });
-        match run.result {
-            Ok(results) => outcomes.extend(results),
-            Err(error) => outcomes.extend(vec![Outcome::from(error); zone.len()]),
-        }
+                Ok(function)
+            },
+            |session, function, row| Ok(row.compare(session.call(function, &[row.millis])?)),
+        ));
     }
     outcomes
 }
 
 /// Each instant in the complete generated zone tree needs both official
-/// assertions. Fresh finite realms share only the unmodified probe per batch.
+/// assertions. Fresh realms share only the unmodified probe per batch.
 #[test]
 fn transitions() -> Result<()> {
     let cases = inventory()?;

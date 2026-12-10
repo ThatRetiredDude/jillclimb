@@ -10,10 +10,11 @@ use core::task::Poll;
 use jillclimb_atomics::Address;
 use jillclimb_buffers::{BufferHost, BufferId, Buffers};
 use jillclimb_call::{Arguments, BuiltinStep, CallStep};
+use jillclimb_clock::ClockHost;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::{Deadline, Function, Promise, Waiter};
-use jillclimb_policy::{Budget, Capability, Fault, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
 use jillclimb_property::Descriptor;
 use jillclimb_shared_wait::{Agent, Delivery, Place, Reason, Sleep, WaitSignal};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
@@ -154,7 +155,7 @@ impl Outcome {
     /// Recheck the expected value under the monitor after suspension.
     pub async fn publish<H>(self, cx: &mut Context<'_, H>) -> Result<Value, Fault<H::Error>>
     where
-        H: HeapHost + BufferHost,
+        H: HeapHost + BufferHost + ClockHost<<H as Host>::Error>,
     {
         let message = match self {
             Self::NotEqual => NOT_EQUAL,
@@ -169,7 +170,7 @@ impl Outcome {
     /// another agent's notify. Publish one primitive result on completion.
     pub async fn sleep<H>(self, cx: &mut Context<'_, H>) -> Result<Value, Fault<H::Error>>
     where
-        H: HeapHost + BufferHost,
+        H: HeapHost + BufferHost + ClockHost<<H as Host>::Error>,
     {
         pin!(cx.heap.reserve(cx.host, cx.budget, 1, 9)).await?;
         let message = match self {
@@ -194,7 +195,7 @@ pub struct Comparison {
 impl Comparison {
     async fn schedule<H>(self, cx: &mut Context<'_, H>) -> Result<Value, Fault<H::Error>>
     where
-        H: HeapHost + BufferHost,
+        H: HeapHost + BufferHost + ClockHost<<H as Host>::Error>,
     {
         let Self {
             address,
@@ -243,7 +244,7 @@ impl Comparison {
 
     async fn park<H>(self, cx: &mut Context<'_, H>) -> Result<&'static str, Fault<H::Error>>
     where
-        H: HeapHost + BufferHost,
+        H: HeapHost + BufferHost + ClockHost<<H as Host>::Error>,
     {
         let Self {
             address,
@@ -547,7 +548,7 @@ pub async fn poll<H>(
     agent: Option<&Agent<'_>>,
 ) -> Result<NextTimeout, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + ClockHost<<H as Host>::Error>,
 {
     if let Err(stop) = budget.poll(host) {
         return Err(stop.fault());
@@ -586,7 +587,7 @@ where
         }
         return Ok(NextTimeout::Idle);
     };
-    let now = pin!(jillclimb_date_builtin::now(host, budget)).await?;
+    let now = pin!(jillclimb_clock::now(host, budget)).await?;
     if now.as_millis() < at.as_millis() {
         Ok(NextTimeout::PendingAt(at.as_millis()))
     } else {
@@ -625,13 +626,14 @@ where
     Ok(waiter.resolve)
 }
 
-async fn deadline<H>(
+async fn deadline<H, E>(
     host: &H,
     budget: &mut Budget,
     delay: f64,
-) -> Result<Option<Deadline>, Fault<H::Error>>
+) -> Result<Option<Deadline>, Fault<E>>
 where
-    H: HeapHost,
+    H: jillclimb_policy::Cancellation + ClockHost<E>,
+    E: core::error::Error + Send + 'static,
 {
     if !delay.is_finite() {
         return Ok(None);
@@ -639,9 +641,7 @@ where
     if delay <= 0.0 {
         return Err(Fault::InvalidState);
     }
-    let now = pin!(jillclimb_date_builtin::now(host, budget))
-        .await?
-        .as_millis();
+    let now = pin!(jillclimb_clock::now(host, budget)).await?.as_millis();
     // Pad a fractional delay up to the next millisecond. Add as integers
     // so even subnormal delays at a large epoch cannot round down.
     let duration = jillclimb_binary::to_integer_saturating(jillclimb_math::ceil(delay));
@@ -702,7 +702,7 @@ async fn suspend<H>(
     recheck: impl Fn() -> Result<(), Fault<Infallible>>,
 ) -> Result<(), Fault<H::Error>>
 where
-    H: HeapHost + BufferHost,
+    H: BufferHost + ClockHost<<H as Host>::Error>,
 {
     loop {
         if let Err(stop) = budget.fuel(host, 1).await {
@@ -727,10 +727,7 @@ where
             return Ok(());
         }
         if let Some(at) = at
-            && pin!(jillclimb_date_builtin::now(host, budget))
-                .await?
-                .as_millis()
-                >= at
+            && pin!(jillclimb_clock::now(host, budget)).await?.as_millis() >= at
         {
             return Ok(());
         }

@@ -7,6 +7,7 @@ use std::fs;
 
 use jillclimb_cldr_xml::{Element, select, without_comments};
 use jillclimb_locale_source::SOURCES;
+use jillclimb_number_locale::Locale;
 use jillclimb_number_unit::{Currency, Unit, available_units};
 
 #[derive(Default)]
@@ -87,7 +88,17 @@ impl<'a> Measures<'a> {
                 let per = measure(&per);
                 let forms = jillclimb_locale_source::forms(
                     &other,
-                    |count| field("unitPattern", Some(count)),
+                    |count| {
+                        let mut text = field("unitPattern", Some(count))?;
+                        // ECMA-402 NumberFormat Patterns require the number.
+                        // Retain the inflected unit in the locale's usual
+                        // position when CLDR would omit a one or two.
+                        if !text.contains("{0}") {
+                            assert!(!text.is_empty() && other.starts_with("{0} "));
+                            text.insert_str(0, "{0} ");
+                        }
+                        Some(text)
+                    },
                     measure,
                 );
                 println!("{width}: Patterns {{ forms: {forms}, per: {per} }},");
@@ -123,6 +134,14 @@ fn main() {
             }
             measures.read(source);
         }
+        let name = parents[0].replace('_', "-");
+        let locale = Locale::lookup(&name.encode_utf16().collect::<Vec<_>>()).unwrap();
+        let default = numbers
+            .iter()
+            .flat_map(|n| select(n, "defaultNumberingSystem"))
+            .find(|s| s.attr("alt").is_none())
+            .unwrap();
+        assert_eq!(default.text(), locale.system(None).name());
         jillclimb_layout_source::emit(&numbers);
         let named = currencies(&numbers, &digits);
         if field == "en" {

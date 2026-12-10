@@ -53,18 +53,15 @@ impl Resume {
                 .await?;
                 pin!(cx.limit(iterator, operation, step)).await
             }
-            Next::Open(op, count, next) => {
-                opened(op, count, next.resume(host, cx.budget, cx.heap, result)?)
-            }
-            Next::Read(visit, next) => {
+            Next::Record(read, next) => {
                 let item = next.resume(host, cx.budget, cx.heap, result)?;
-                cx.item(visit, item)
+                match read {
+                    Read::Open(op, count) => opened(op, count, item),
+                    Read::Item(visit) => cx.item(visit, item),
+                    Read::OpenInner(visit) => cx.inner(visit, item),
+                }
             }
             Next::Callback(visit, value) => cx.callback(visit, value, result),
-            Next::Inner(visit, next) => {
-                let item = next.resume(host, cx.budget, cx.heap, result)?;
-                cx.inner(visit, item)
-            }
             Next::Close(close, next) => {
                 let step = next.resume(host, cx.budget, cx.heap, result, |n| Ok(close.at(n)))?;
                 cx.closed(close, step)
@@ -77,11 +74,16 @@ impl Resume {
 #[derive(Clone, Copy, Debug)]
 enum Next {
     Limit(ObjectId, Operation, jillclimb_primitive::Resume),
-    Open(Operation, f64, jillclimb_iterator_record::Resume),
-    Read(Visit, jillclimb_iterator_record::Resume),
+    Record(Read, jillclimb_iterator_record::Resume),
     Callback(Visit, Value),
-    Inner(Visit, jillclimb_iterator_record::Resume),
     Close(Close, jillclimb_iterator_close::Resume),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Read {
+    Open(Operation, f64),
+    Item(Visit),
+    OpenInner(Visit),
 }
 
 /// While executing, only this native frame retains the cursor.
@@ -267,7 +269,9 @@ where
             self.set(visit.helper, State::Completed)?;
             return Ok(Work::Step(CallStep::Complete(error)));
         }
-        Ok(Work::Step(step.map_resume(|r| Next::Read(visit, r))))
+        Ok(Work::Step(
+            step.map_resume(|r| Next::Record(Read::Item(visit), r)),
+        ))
     }
 
     fn item(&mut self, mut visit: Visit, item: Progress) -> Result<Work, Fault<H::Error>> {
@@ -350,7 +354,9 @@ where
                 self.read(visit)
             }
             Progress::Step(CallStep::Complete(error)) => self.close(visit.outer(), error),
-            Progress::Step(step) => Ok(Work::Step(step.map_resume(|r| Next::Inner(visit, r)))),
+            Progress::Step(step) => Ok(Work::Step(
+                step.map_resume(|r| Next::Record(Read::OpenInner(visit), r)),
+            )),
             Progress::Value(_) | Progress::Done => Err(Fault::InvalidState),
         }
     }
@@ -455,7 +461,7 @@ where
         method,
         IteratorMethod::HelperNext | IteratorMethod::HelperReturn
     ) {
-        cx.helper(iterator, method == IteratorMethod::HelperReturn)?
+        cx.helper(iterator, method == IteratorMethod::HelperReturn)
     } else if matches!(method, IteratorMethod::Take | IteratorMethod::Drop) {
         let op = if method == IteratorMethod::Take {
             Operation::Take
@@ -470,7 +476,7 @@ where
             Hint::Number
         ))
         .await?;
-        pin!(cx.limit(iterator, op, step)).await?
+        pin!(cx.limit(iterator, op, step)).await
     } else {
         let role = if method == IteratorMethod::Filter {
             Role::Predicate
@@ -482,7 +488,7 @@ where
         let argument = pin!(role.read(host, cx.budget, cx.heap, call.arg(0))).await?;
         match argument {
             Callback::Rejected(error) => {
-                cx.invalid(iterator, BuiltinStep::Throw(Value::Object(error)))?
+                cx.invalid(iterator, BuiltinStep::Throw(Value::Object(error)))
             }
             Callback::Callable(callback) => {
                 let op = if method == IteratorMethod::Map {
@@ -492,10 +498,10 @@ where
                 } else {
                     Operation::FlatMap(callback)
                 };
-                cx.open(iterator, op, 0.0)?
+                cx.open(iterator, op, 0.0)
             }
         }
-    };
+    }?;
     pin!(cx.finish(work)).await
 }
 
@@ -508,9 +514,11 @@ fn opened<E>(operation: Operation, count: f64, item: Progress) -> Result<Work, F
             count,
             yielded: false,
         })),
-        Progress::Step(step) => Ok(Work::Step(
-            step.map_resume(|r| Next::Open(operation, count, r)),
-        )),
+        Progress::Step(step) => {
+            Ok(Work::Step(step.map_resume(|r| {
+                Next::Record(Read::Open(operation, count), r)
+            })))
+        }
         Progress::Value(_) | Progress::Done => Err(Fault::InvalidState),
     }
 }

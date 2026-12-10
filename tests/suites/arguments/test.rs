@@ -6,8 +6,8 @@ use std::collections::TryReserveError;
 
 use jillclimb_arguments::create;
 use jillclimb_bytecode::{
-    Builder, CodeHost, CompileOptions, Constant, Declaration, Function, FunctionId, FunctionKind,
-    Instruction, Layout, Program, Register, Sections, Target, Text,
+    Builder, CompileOptions, Constant, Declaration, Function, FunctionId, FunctionKind, ImageHost,
+    Instruction, Layout, Program, Register, Sections, Target, Text, VerificationHost,
 };
 use jillclimb_environment::{EnvironmentId, Environments};
 use jillclimb_functions::{Closure, Invocation};
@@ -33,6 +33,7 @@ impl Host for Code {
 }
 
 impl jillclimb_bytecode::PatternHost for Code {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Vec<jillclimb_bytecode::PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -43,8 +44,19 @@ impl jillclimb_bytecode::PatternHost for Code {
     }
 }
 
-impl CodeHost for Code {
+impl ImageHost for Code {
+    type Error = <Self as Host>::Error;
     type BytecodeBuffer = Vec<u8>;
+    async fn bytecode_buffer(&self, size: usize) -> Result<Vec<u8>, Self::Error> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(size)?;
+        buffer.resize(size, 0);
+        Ok(buffer)
+    }
+}
+
+impl VerificationHost for Code {
+    type Error = <Self as Host>::Error;
     type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
 
     async fn verification_slots(
@@ -55,13 +67,6 @@ impl CodeHost for Code {
         slots.try_reserve_exact(count)?;
         slots.resize_with(count, jillclimb_bytecode::VerificationSlot::default);
         Ok(slots)
-    }
-
-    async fn bytecode_buffer(&self, size: usize) -> Result<Vec<u8>, Self::Error> {
-        let mut buffer = Vec::new();
-        buffer.try_reserve_exact(size)?;
-        buffer.resize(size, 0);
-        Ok(buffer)
     }
 }
 
@@ -77,7 +82,7 @@ impl Realm {
     fn new(program: &Program<Vec<u8>>) -> Self {
         let mut budget = Budget::new(&Policy::default());
         let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
-        let mut env = Environments::new();
+        let mut env = Environments::<Local>::new();
         let closure = Closure {
             code: CodeId(0),
             function: FUNCTION,

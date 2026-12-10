@@ -7,41 +7,47 @@ use jillclimb_activation_site::{Site, YieldSource, site};
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_bytecode::{FunctionId, Instruction, Program, Target};
 use jillclimb_cursor::{AsyncBody, Cursor};
-use jillclimb_environment::{EnvironmentHost, Environments, ScopeKind};
+use jillclimb_environment::{EnvironmentArena, ScopeBuffer, ScopeKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_jobs::{Job, JobHost, Jobs, Reactions};
 use jillclimb_parked_owner::Role;
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_suspension::{ContextReader, Saved, SuspensionHost, Suspensions};
+use jillclimb_suspension::{
+    ContextReader, ParkedFrames, Saved, Slot, SuspensionAccess, Suspensions,
+};
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_vm_call::{Activation, Native};
 
 pub use jillclimb_parked_owner::Coverage;
 
-pub struct Links<'a, H>
+pub struct Links<'a, H, B>
 where
-    H: HeapHost + ProgramHost + EnvironmentHost + BigIntHost + JobHost,
+    B: ScopeBuffer,
+    H: HeapHost + ProgramHost + BigIntHost + JobHost,
 {
     pub heap: &'a Heap<H>,
     pub programs: &'a Programs<H>,
-    pub environments: &'a Environments<H>,
+    pub environments: &'a EnvironmentArena<B, H::Error>,
     pub integers: &'a BigInts<H>,
     pub jobs: &'a Jobs<H>,
 }
 
-impl<H> Links<'_, H>
+impl<H, B> Links<'_, H, B>
 where
-    H: HeapHost + ProgramHost + EnvironmentHost + BigIntHost + JobHost + SuspensionHost<Activation>,
+    B: ScopeBuffer,
+    H: HeapHost + ProgramHost + BigIntHost + JobHost,
 {
-    pub fn write<W>(
+    pub fn write<W, V, S>(
         &self,
         out: &mut Encoder<'_, H, W>,
-        frames: &Suspensions<H, Activation>,
+        frames: &ParkedFrames<Activation, V, S>,
     ) -> Result<(), SnapshotError<H::Error, W::Error>>
     where
         W: Writer,
+        V: AsRef<[Value]>,
+        S: AsRef<[Slot<Activation, V>]>,
     {
         frames.write_snapshot(out, |out, saved| {
             let role = Role::derive(
@@ -104,9 +110,10 @@ where
         input: &mut Decoder<'_, H, R>,
     ) -> Result<Suspensions<H, Activation>, SnapshotError<H::Error, R::Error>>
     where
+        H: SuspensionAccess<Activation, StackError = <H as Host>::Error>,
         R: Reader,
     {
-        let result = pin!(Suspensions::read_snapshot(
+        let result = pin!(ParkedFrames::read_snapshot(
             host,
             budget,
             input,
@@ -359,19 +366,21 @@ where
         Ok(())
     }
 
-    fn check_values<R>(
+    fn check_values<R, V, S>(
         &self,
         input: &mut Decoder<'_, H, R>,
-        earlier: &Suspensions<H, Activation>,
+        earlier: &ParkedFrames<Activation, V, S>,
         saved: &Saved<'_, Activation>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
+        V: AsRef<[Value]>,
+        S: AsRef<[Slot<Activation, V>]>,
     {
         let origin = jillclimb_parked_owner::origin(self.heap, &saved.context)?;
         for index in 0..earlier.len() {
             input.check()?;
-            let prior = earlier.entry(index)?;
+            let prior = earlier.entry(index).map_err(Fault::widen)?;
             if jillclimb_parked_owner::generator(&prior.context) == Some(origin)
                 || matches!((&prior.context, &saved.context),
                     (Activation::Guest(a), Activation::Guest(b)) if a.base == b.base)
@@ -456,9 +465,10 @@ where
     }
 }
 
-impl<H> ContextReader<H, Activation> for Links<'_, H>
+impl<H, B> ContextReader<H, Activation> for Links<'_, H, B>
 where
-    H: HeapHost + ProgramHost + EnvironmentHost + BigIntHost + JobHost + SuspensionHost<Activation>,
+    B: ScopeBuffer,
+    H: HeapHost + ProgramHost + BigIntHost + JobHost,
 {
     async fn context<R>(
         &self,

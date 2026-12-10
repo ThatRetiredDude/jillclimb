@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "request_limits",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/conformance:__subpackages__"],
+)

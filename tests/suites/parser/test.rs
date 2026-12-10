@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed}
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_parser::{
-    EvalScope, Kind, Node, ParseError, ParseFrame, ParseHost, PatternHost, PatternSlot,
-    RegExpSyntax, parse, parse_eval,
+    EvalScope, GrammarSyntax, Kind, Node, NodeHost, ParseError, ParseFrame, ParseFrameHost,
+    PatternHost, PatternSlot, RegExpSyntax, parse, parse_eval,
 };
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource};
 
 #[derive(Default)]
 struct Storage {
@@ -62,27 +62,31 @@ impl Storage {
     }
 }
 
-impl Host for Storage {
-    type Error = io::Error;
-
-    fn cancelled(&self) -> bool {
+impl Cancellation for Storage {
+    fn is_cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
 }
 
 impl PatternHost for Storage {
+    type Error = io::Error;
     type PatternBuffer = Vec<PatternSlot>;
     async fn regexp_pattern(&self, slots: usize) -> io::Result<Self::PatternBuffer> {
         self.slots(slots).await
     }
 }
 
-impl ParseHost for Storage {
+impl NodeHost for Storage {
+    type Error = io::Error;
     type ParseNodes = Views<Node>;
-    type ParseFrames = Views<ParseFrame>;
     async fn parse_nodes(&self, slots: usize) -> io::Result<Self::ParseNodes> {
         self.syntax(slots).await
     }
+}
+
+impl ParseFrameHost for Storage {
+    type Error = io::Error;
+    type ParseFrames = Views<ParseFrame>;
     async fn parse_frames(&self, slots: usize) -> io::Result<Self::ParseFrames> {
         self.syntax(slots).await
     }
@@ -319,6 +323,67 @@ fn captured_private_lookup() {
     }
 }
 
+/// Grammar scratch must be gone before private lookup. A resolver fault or
+/// exhaustion during the following regexp check must release the whole tree.
+#[test]
+fn private_lookup_and_regexp_share_the_grammar_budget() {
+    let host = Storage::default();
+    let source = "this.#p && /(?<x>a+)b/u";
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let read = |budget: &mut Budget| {
+            run(parse_eval(
+                &host,
+                budget,
+                source,
+                true,
+                EvalScope::Method,
+                |_, name| Ok(name == "#p"),
+            ))
+        };
+        let mut budget = Budget::new(&policy);
+        let bytes = read(&mut budget).unwrap().storage_bytes();
+        let total = budget.used(Resource::ParseWork);
+
+        let mut budget = Budget::new(&policy);
+        let refused = run(parse_eval(
+            &host,
+            &mut budget,
+            source,
+            true,
+            EvalScope::Method,
+            |budget, name| {
+                assert_eq!(name, "#p");
+                assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+
+                Err(Fault::Host(io::ErrorKind::Interrupted.into()))
+            },
+        ));
+        assert!(
+            matches!(refused, Err(ParseError::Fault(Fault::Host(e))) if e.kind() == io::ErrorKind::Interrupted)
+        );
+        let spent = budget.used(Resource::ParseWork);
+        assert!(spent > 0 && spent < total);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+
+        for cap in [spent, total - 1] {
+            policy.set(Resource::ParseWork, Limit::Finite(cap));
+            let mut budget = Budget::new(&policy);
+            assert!(matches!(
+                read(&mut budget),
+                Err(ParseError::Fault(Fault::Exhausted(Resource::ParseWork)))
+            ));
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
+        policy.set(Resource::ParseWork, Limit::Finite(total));
+        let mut budget = Budget::new(&policy);
+        let tree = read(&mut budget).unwrap();
+        assert_eq!(tree.storage_bytes(), bytes);
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(budget.used(Resource::ParseWork), total);
+        assert_eq!(tree.nodes().unwrap().last().unwrap().kind, Kind::Script);
+    }
+}
+
 /// Binary precedence, source ranges and child order survive stack unwinding.
 #[test]
 fn arithmetic() {
@@ -434,7 +499,6 @@ fn statement_contexts() {
         "function f() { 'use strict'; with(x); }",
         "for (a\nb\nc);",
         "for (a of x,y);",
-        "for (async of list);",
         "for (let.x of list);",
         "for (let x=1 in obj);",
         "for (var [x]=a in obj);",
@@ -730,6 +794,52 @@ fn changed_views() {
                 let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
                 assert_eq!(budget.used(Resource::MemoryBytes), tree.storage_bytes());
             }
+        }
+    }
+}
+
+/// The resolver can change the host's next immutable node view. Publication
+/// must recheck the entire reservation, even when all used nodes still fit.
+#[test]
+fn changed_nodes_during_private_resolution() {
+    let source = "this.#p;";
+    for policy in [Policy::default(), Policy::permissive()] {
+        for delta in [-1, 1] {
+            let change = Arc::new(AtomicIsize::new(0));
+            let host = Storage {
+                resize: Some((1, Arc::clone(&change))),
+                ..Storage::default()
+            };
+            let mut budget = Budget::new(&policy);
+            let result = run(parse_eval(
+                &host,
+                &mut budget,
+                source,
+                true,
+                EvalScope::Method,
+                |_, name| {
+                    assert_eq!(name, "#p");
+                    change.store(delta, Relaxed);
+                    Ok(true)
+                },
+            ));
+            assert!(matches!(result, Err(ParseError::Fault(Fault::Capacity))));
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+
+            let spent = budget.used(Resource::ParseWork);
+            change.store(0, Relaxed);
+            let tree = run(parse_eval(
+                &host,
+                &mut budget,
+                source,
+                true,
+                EvalScope::Method,
+                |_, name| Ok(name == "#p"),
+            ))
+            .unwrap();
+            assert_eq!(budget.used(Resource::ParseWork), 2 * spent);
+            assert_eq!(budget.used(Resource::MemoryBytes), tree.storage_bytes());
+            assert!(tree.nodes().unwrap().len() < tree.storage_bytes() / size_of::<Node>());
         }
     }
 }
@@ -1502,9 +1612,6 @@ fn cover_grammar_errors() {
     for source in [
         r"({__proto__: x, '\x5f_proto__': y})",
         r"({\u005f_proto__: x, __proto__: y})",
-        "({x = 1})",
-        "({x = {y = 1}} = o)",
-        "({[{x = 1}]: y} = o)",
         "({m(){}} = o)",
         "({...{x}} = o)",
         "({...o.x}) => 0",
@@ -1528,6 +1635,66 @@ fn cover_grammar_errors() {
             "{source}"
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Cover expressions reject initialized names in nested expressions.
+/// A bare contextual loop head is rejected at the separator.
+#[test]
+fn typed_early_errors() {
+    let host = Storage::default();
+    for (source, offset, cause) in [
+        ("for (async of list);", 11, GrammarSyntax::AsyncForOf),
+        ("({x = 1})", 2, GrammarSyntax::ShorthandInitializer),
+        (
+            "({x = {y = 1}} = o)",
+            7,
+            GrammarSyntax::ShorthandInitializer,
+        ),
+        (
+            "({[{x = 1}]: y} = o)",
+            4,
+            GrammarSyntax::ShorthandInitializer,
+        ),
+    ] {
+        for strict in [false, true] {
+            let mut budget = Budget::new(&Policy::default());
+            let error = run(parse(&host, &mut budget, source, false, strict))
+                .err()
+                .unwrap();
+            assert!(
+                matches!(error, ParseError::Grammar { offset: actual, cause: reason }
+                    if actual == offset && reason == cause),
+                "{source:?} {error:?}"
+            );
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
+    }
+}
+
+/// A well-formed yield operand cannot make yield an assignment target.
+/// Nested and delegated yield remain invalid after checking the operand.
+#[test]
+fn yield_is_not_a_target() {
+    for source in [
+        "function* f() { [yield] = [] }",
+        "function* f() { [yield {ok}] = [] }",
+        "function* f() { [yield* [ok]] = [] }",
+        "function* f() { [yield ({ok = 1} = {})] = [] }",
+        "function* f() { [[yield [1]]] = [] }",
+    ] {
+        for policy in [Policy::default(), Policy::permissive()] {
+            let host = Storage::default();
+            let mut budget = Budget::new(&policy);
+            let error = run(parse(&host, &mut budget, source, false, true))
+                .err()
+                .unwrap();
+            assert!(
+                matches!(error, ParseError::Syntax(offset) if Some(offset) == source.find("yield")),
+                "{source:?} {error:?}"
+            );
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
     }
 }
 
@@ -1562,74 +1729,33 @@ fn class_elements() {
     assert!(!nodes.last().unwrap().strict);
 }
 
-/// A class auto-accessor modifier must be unescaped and share a line
-/// with the property name. Other uses of the identifier remain ordinary.
+/// Class fields and methods may be named "accessor". A second name
+/// needs a separator. Decorator prefixes are outside the language grammar.
 #[test]
-fn class_auto_accessors() {
+fn ordinary_class_member_names() {
     for module in [false, true] {
-        for head in ["class C", "let C = class"] {
-            for prefix in ["", "static "] {
-                for (element, accepted) in [
-                    ("accessor x;", true),
-                    ("accessor #x = 3;", true),
-                    ("accessor [k] = super.x;", true),
-                    ("accessor accessor;", true),
-                    ("accessor get;", true),
-                    ("accessor() {}", true),
-                    ("accessor = 5;", true),
-                    (r"accessor \u0078;", true),
-                    (r"acc\u0065ssor;", true),
-                    (r"acc\u0065ssor x;", false),
-                    ("accessor x() {}", false),
-                    ("accessor get x() {}", false),
-                    ("accessor constructor;", false),
-                    ("accessor #constructor;", false),
-                    ("accessor #x; #x;", false),
-                    ("accessor #x; get #x() {}", false),
-                    ("accessor x = arguments;", false),
-                    ("accessor x = super();", false),
-                ] {
-                    let source = format!("{head} {{ {prefix}{element} }}");
-                    scope_cases(module, &[(accepted, &source)]);
-                }
-            }
-        }
         scope_cases(
             module,
             &[
-                (false, "class C { static accessor prototype; }"),
-                (true, "class C { accessor #p; f() { return this.#p; } }"),
-                (
-                    true,
-                    "function f() { return class { accessor [arguments[0]] = 1; } }",
-                ),
+                (true, "class C { accessor; static accessor() {} }"),
+                (true, r"class C { acc\u0065ssor = 5; }"),
+                (true, "class C { accessor\r\nx = 5; }"),
+                (true, "class C { static accessor/*\n*/#x }"),
+                (false, "class C { accessor x; }"),
+                (false, "class C { static accessor #x = 5; }"),
+                (false, "@d class C {}"),
+                (false, "class C { @d f() {} }"),
+                (false, "const C = @d class {}"),
             ],
         );
     }
-    let host = Storage::default();
-    for (separator, auto, ordinary) in [
-        (" ", 1, 0),
-        ("/*prefix*/", 1, 0),
-        ("\r\n", 0, 2),
-        ("\u{2028}", 0, 2),
-        ("/*\n*/", 0, 2),
-    ] {
-        let source = format!("class C {{ static accessor{separator}name }}");
-        let mut budget = Budget::new(&Policy::default());
-        let tree = run(parse(&host, &mut budget, &source, false, false)).unwrap();
-        let nodes = tree.nodes().unwrap();
-        assert_eq!(
-            nodes
-                .iter()
-                .filter(|n| n.kind == Kind::AutoAccessor)
-                .count(),
-            auto
-        );
-        assert_eq!(
-            nodes.iter().filter(|n| n.kind == Kind::Field).count(),
-            ordinary
-        );
-    }
+    scope_cases(
+        true,
+        &[
+            (false, "@d export class C {}"),
+            (false, "export default @d class {}"),
+        ],
+    );
 }
 
 /// Private names allow forward and outer references, and only a matched

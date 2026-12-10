@@ -15,9 +15,9 @@ use std::thread;
 use jillclimb_cache::import_with_budget;
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Budget, CacheError, CacheReader, CacheRecord, CodeHost, CompileOptions, Fault, Host, Limit,
-    PatternHost, PatternSlot, Policy, Program, Resource, VerificationSlot, compile, export_cache,
-    import_cache,
+    Budget, CacheError, CacheReader, CacheRecord, Cancellation, CodeHost, CompileOptions, Fault,
+    ImageHost, Limit, PatternHost, PatternSlot, Policy, Program, Resource, VerificationHost,
+    VerificationSlot, compile, export_cache, import_cache,
 };
 
 const SOURCE: &str = "{ let x = '🪁'; /abc/; /(🪁)+/du; x; }";
@@ -75,15 +75,14 @@ impl Storage {
     }
 }
 
-impl Host for Storage {
-    type Error = Injected;
-
-    fn cancelled(&self) -> bool {
+impl Cancellation for Storage {
+    fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
 }
 
 impl PatternHost for Storage {
+    type Error = Injected;
     type PatternBuffer = Buffer<PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -94,13 +93,17 @@ impl PatternHost for Storage {
     }
 }
 
-impl CodeHost for Storage {
+impl ImageHost for Storage {
+    type Error = Injected;
     type BytecodeBuffer = Buffer<u8>;
-    type VerificationSlots = Buffer<VerificationSlot>;
-
     async fn bytecode_buffer(&self, count: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
         self.request(Request::Code, count).await
     }
+}
+
+impl VerificationHost for Storage {
+    type Error = Injected;
+    type VerificationSlots = Buffer<VerificationSlot>;
 
     async fn verification_slots(
         &self,
@@ -347,7 +350,10 @@ fn suspension() {
                 host.check_cleanup(&budget);
                 if stop == Stop::Cancel {
                     host.cancelled.store(false, Ordering::Relaxed);
-                    assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+                    assert_eq!(
+                        budget.poll(&host),
+                        Err(jillclimb_interpreter::Stop::Cancelled)
+                    );
                 } else {
                     retry(&host, &mut budget, &original);
                 }
@@ -455,7 +461,10 @@ fn interrupted_reader() {
                 if cancel {
                     assert_eq!(error, CacheError::Fault(Fault::Cancelled));
                     host.cancelled.store(false, Ordering::Relaxed);
-                    assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+                    assert_eq!(
+                        budget.poll(&host),
+                        Err(jillclimb_interpreter::Stop::Cancelled)
+                    );
                 } else {
                     let cause = error.source().unwrap().downcast_ref::<Injected>();
                     assert_eq!(cause, Some(&Injected::Codec(stop)));

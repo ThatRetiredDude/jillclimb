@@ -129,6 +129,9 @@ fn preserve_causes() {
         let message = compact.to_string();
         let wide = compact.widen::<ParseBoolError>();
         assert_eq!(wide, expected);
+        let remapped: Fault<Infallible> = wide.map_host(|_| panic!("unexpected conversion"));
+        let wide = remapped.widen::<ParseBoolError>();
+        assert_eq!(wide, expected);
         assert_eq!(wide.to_string(), message);
         if wide == Fault::Bytecode(bytecode) {
             assert_eq!(
@@ -155,7 +158,8 @@ fn rejected_grant_preserves_its_cause() {
         Some(&reason)
     );
     assert_eq!(wide, Fault::SharedBinding(reason));
-    let error = SnapshotError::<_, Infallible>::require_link(Err(wide)).unwrap_err();
+    let remapped: Fault<Infallible> = wide.map_host(|_| panic!("unexpected conversion"));
+    let error = SnapshotError::<_, Infallible>::require_link(Err(remapped)).unwrap_err();
     assert_eq!(error.to_string(), message);
     assert!(matches!(
         error,
@@ -190,4 +194,21 @@ fn binding_adapts_only_faults() {
         Some(&expected)
     );
     assert_eq!(error.reason().unwrap_err(), expected);
+}
+
+/// Converting an owned provider error preserves its concrete cause and
+/// redacted display. Compact interpreter faults can still widen in const code.
+#[test]
+fn provider_error_conversion() {
+    const LIMIT: Fault<ParseBoolError> = Fault::Exhausted(Resource::Frames).widen();
+    assert_eq!(LIMIT, Fault::Exhausted(Resource::Frames));
+    let refusal = "invalid".parse::<bool>().unwrap_err();
+    let mapped = Fault::Host(refusal).map_host(std::io::Error::other);
+    assert_eq!(mapped.to_string(), "host failure");
+    let cause = mapped
+        .source()
+        .unwrap()
+        .downcast_ref::<std::io::Error>()
+        .unwrap();
+    assert!(cause.get_ref().unwrap().is::<ParseBoolError>());
 }

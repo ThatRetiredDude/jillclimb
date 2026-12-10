@@ -3,6 +3,10 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "vm_call",
     src = "lib.rs",
+    uses_services = [
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/entropy",
+    ],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/array_await:__pkg__",
@@ -25,7 +29,9 @@ interpreter_library(
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/collection",
+        "//jillclimb/runtime/compile_permission",
         "//jillclimb/runtime/constructor_prototype",
+        "//jillclimb/runtime/constructors",
         "//jillclimb/runtime/copy_properties",
         "//jillclimb/runtime/cursor",
         "//jillclimb/runtime/derived",
@@ -37,6 +43,7 @@ interpreter_library(
         "//jillclimb/runtime/functions",
         "//jillclimb/runtime/guest_realm",
         "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/import_permission",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/module_import",
@@ -44,6 +51,8 @@ interpreter_library(
         "//jillclimb/runtime/operand",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
+        "//jillclimb/runtime/realm_permission",
+        "//jillclimb/runtime/reference_slot",
         "//jillclimb/runtime/shared_wait",
         "//jillclimb/runtime/tail_call",
         "//jillclimb/runtime/value",
@@ -52,5 +61,6 @@ interpreter_library(
         "//jillclimb/runtime/view_vm",
         "//jillclimb/runtime/vm_dynamic",
         "//jillclimb/runtime/vm_forward",
+        "//jillclimb/runtime/vm_name",
     ],
 )

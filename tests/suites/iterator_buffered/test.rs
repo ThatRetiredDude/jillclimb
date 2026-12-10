@@ -270,16 +270,68 @@ fn snapshot() {
         }catch(err){false;}
 "#,
     );
+    check_restore(&setup, &resume);
+}
+
+/// After a suspended inner iterator finishes, the next window retains its
+/// aliases. Join preserves its conversion error through both failing closes.
+#[test]
+fn join_closes_restored_inner_and_window_in_order() {
+    let setup = program(
+        r#"
+        const marker = {}, bad = {toString(){log += 'x'; throw marker}};
+        let log = '', calls = 0, reads = 0, first;
+        const src = {
+            next(){
+                if (++calls > 4) throw 1;
+                return {value: calls === 2 ? marker : calls};
+            },
+            return(){log += 'o'; throw 2}
+        };
+        const w = Iterator.prototype.windows.call(src, 3);
+        const f = w.flatMap(function(row, index){
+            if (index === 0) { first = row; return [row[0]] }
+            if (index !== 1 || row[0] !== marker || row[1] !== 3 || row[2] !== 4) throw 3;
+            return {
+                get next(){
+                    let blocked = false;
+                    try { f.next() } catch(e) { blocked = e instanceof TypeError }
+                    if (!blocked) throw 4;
+                    log += 'g';
+                    return function(){
+                        if (++reads > 2) throw 5;
+                        log += 'n';
+                        return {value: reads === 1 ? undefined : bad};
+                    };
+                },
+                return(){log += 'i'; throw 6}
+            };
+        });
+        const alias = f, value = f.next().value;
+        first[1] = null;
+        value === 1 && calls === 3 && log === '';
+        "#,
+    );
+    let resume = program(
+        r#"
+        let caught = false;
+        try { alias.join({toString(){log += 's'; return ','}}) }
+        catch(e) { caught = e === marker }
+        caught && alias === f && first[1] === null && calls === 4 && reads === 2 &&
+            f.next().done && w.next().done && log === 'sgnnxio';
+        "#,
+    );
+    check_restore(&setup, &resume);
+}
+
+fn check_restore(setup: &Program<Vec<u8>>, resume: &Program<Vec<u8>>) {
     for policy in [Policy::default(), Policy::permissive()] {
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let original = Realm::new(&Local, &policy);
-            assert_eq!(run(original.execute(&setup)).unwrap(), Value::Boolean(true));
+            assert_eq!(run(original.execute(setup)).unwrap(), Value::Boolean(true));
             let mut output = Output::new(encoding);
             let checkpoint = original.snapshot(&mut output).unwrap();
-            assert_eq!(
-                run(original.execute(&resume)).unwrap(),
-                Value::Boolean(true)
-            );
+            assert_eq!(run(original.execute(resume)).unwrap(), Value::Boolean(true));
             let used = original
                 .snapshot(&mut Output::new(encoding))
                 .unwrap()
@@ -296,14 +348,11 @@ fn snapshot() {
                 ))
                 .unwrap();
                 if fuel == used {
-                    assert_eq!(
-                        run(restored.execute(&resume)).unwrap(),
-                        Value::Boolean(true)
-                    );
+                    assert_eq!(run(restored.execute(resume)).unwrap(), Value::Boolean(true));
                     let final_state = restored.snapshot(&mut Output::new(encoding)).unwrap();
                     assert_eq!(used, final_state.budget().used(Resource::Fuel));
                 } else {
-                    assert!(jillclimb_host::poll(restored.execute(&resume)).is_pending());
+                    assert!(jillclimb_host::poll(restored.execute(resume)).is_pending());
                 }
             }
         }

@@ -19,17 +19,21 @@ struct Services {
 impl Host for Services {
     type Error = TryReserveError;
 
-    fn allow_dynamic_import(&self) -> bool {
-        true
-    }
-
     fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
     }
 }
 
 impl ExtensionHost for Services {}
-jillclimb_host::implement_storage!(Services);
+impl jillclimb_interpreter::ImportHost for Services {
+    type Imports = jillclimb_host::AllowImports;
+
+    fn imports(&self) -> &Self::Imports {
+        &jillclimb_host::AllowImports
+    }
+}
+
+jillclimb_host::implement_storage!(Services; imports);
 
 struct Loader<'a>(&'a Services);
 

@@ -1,0 +1,16 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "json_module",
+    src = "lib.rs",
+    visibility = ["//jillclimb:__pkg__"],
+    deps = [
+        "//jillclimb/compiler/default_export",
+        "//jillclimb/runtime/builtins/json",
+        "//jillclimb/runtime/builtins/number_parse",
+        "//jillclimb/runtime/bytecode",
+        "//jillclimb/runtime/bytecode/image_storage",
+        "//jillclimb/runtime/bytecode/patches",
+        "//jillclimb/runtime/policy",
+    ],
+)

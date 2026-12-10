@@ -5,7 +5,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ObjectMethod, RegExpMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind, Partial};
 use jillclimb_regexp_instance::{PatternSource, Resume, begin, reset, resume};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -122,7 +122,8 @@ fn pattern_view_must_match_reservation() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         for larger in [false, true] {
-            let (mut slots, mut guard) = ready(source.reserve(&Local, &mut budget)).unwrap();
+            let (source, mut slots, mut guard) =
+                ready(source.reserve(&Local, &mut budget)).unwrap();
             let expected = slots.len();
             let fuel = guard.used(Resource::Fuel);
             slots.resize_with(
@@ -136,13 +137,70 @@ fn pattern_view_must_match_reservation() {
             assert_eq!(guard.used(Resource::Fuel), fuel);
         }
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        let (mut slots, mut guard) = ready(source.reserve(&Local, &mut budget)).unwrap();
+        let (prepared, mut slots, mut guard) = ready(source.reserve(&Local, &mut budget)).unwrap();
         assert!(
-            source
+            prepared
                 .parse(&Local, &mut guard, &mut slots)
                 .unwrap()
                 .is_some()
         );
+    }
+}
+
+/// Compact reservations still prepay the full spelling. A later host
+/// resize, even back to the uncompressed size, cannot replace the lease.
+#[test]
+fn padded_pattern_limits() {
+    let text = format!(r"[\u{{{}61}}]", "0".repeat(512));
+    let units: Vec<_> = text.encode_utf16().collect();
+    let source = PatternSource::new(&units, &[u16::from(b'v')]).unwrap();
+    let raw = 3 * units.len() + 1;
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let (bytes, fuel) = {
+            let (measured, mut slots, mut guard) =
+                ready(source.reserve(&Local, &mut budget)).unwrap();
+            assert!(slots.len() < raw);
+            assert_eq!(guard.used(Resource::Fuel), raw);
+            let bytes = size_of_val(slots.as_slice());
+            assert_eq!(guard.used(Resource::MemoryBytes), bytes);
+            measured
+                .parse_original(&Local, &mut guard, &mut slots)
+                .unwrap();
+            (bytes, guard.used(Resource::Fuel))
+        };
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        let (measured, mut slots, mut guard) = ready(source.reserve(&Local, &mut budget)).unwrap();
+        slots.resize_with(raw, Default::default);
+        assert!(matches!(
+            measured.parse(&Local, &mut guard, &mut slots),
+            Err(Fault::Capacity)
+        ));
+        drop((slots, guard));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        for (memory, work, expected) in [
+            (
+                bytes - 1,
+                fuel,
+                Err(Fault::Exhausted(Resource::MemoryBytes)),
+            ),
+            (bytes, raw - 1, Err(Fault::Exhausted(Resource::Fuel))),
+            (bytes, fuel - 1, Err(Fault::Exhausted(Resource::Fuel))),
+            (bytes, fuel, Ok(())),
+        ] {
+            policy.set(Resource::MemoryBytes, Limit::Finite(memory));
+            policy.set(Resource::Fuel, Limit::Finite(work));
+            let mut budget = Budget::new(&policy);
+            let actual = match ready(source.reserve(&Local, &mut budget)) {
+                Ok((measured, mut slots, mut guard)) => measured
+                    .parse_original(&Local, &mut guard, &mut slots)
+                    .map(|_| ())
+                    .map_err(Fault::widen),
+                Err(error) => Err(error),
+            };
+            assert_eq!(actual, expected);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
     }
 }
 
@@ -166,7 +224,7 @@ fn malformed_stored_pattern() {
         ));
         let saved = PatternSource::original(&r.heap, source, flags).unwrap();
         let memory = r.budget.used(Resource::MemoryBytes);
-        let (mut slots, mut guard) = ready(saved.reserve(&Local, &mut r.budget)).unwrap();
+        let (saved, mut slots, mut guard) = ready(saved.reserve(&Local, &mut r.budget)).unwrap();
         assert!(matches!(
             saved.parse_original(&Local, &mut guard, &mut slots),
             Err(Fault::InvalidState)

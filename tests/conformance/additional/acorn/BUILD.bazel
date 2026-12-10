@@ -5,10 +5,13 @@ additional_suite(
     src = "test.rs",
     count = 157,
     digest = "e0b7403a3010f230b4e431646251c60ee639c856fafcfe7602de7df0618120ca",
-    # These ES12 negatives have ES13 positive twins at lines 10 and 1568.
-    # ECMA-262 §15.7 permits uninitialized public and private fields, and
-    # §12.10.1 inserts the required semicolon before the closing brace.
     known_failures = [
+        # Disputed initializer context (tc39/ecma262#3333).
+        "tests-class-features-2022.js:1398",
+        "tests-class-features-2022.js:1469",
+        # These ES12 negatives have ES13 positive twins at lines 10 and 1568.
+        # ECMA-262 §15.7 permits uninitialized public and private fields, and
+        # §12.10.1 inserts the required semicolon before the closing brace.
         "tests-class-features-2022.js:1531",
         "tests-class-features-2022.js:2036",
     ],

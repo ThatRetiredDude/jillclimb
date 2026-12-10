@@ -11,7 +11,9 @@ use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_heap_storage::Storage;
-use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource, Stop};
+use jillclimb_policy::{
+    Budget, Cancellation, Capability, Fault, Host, Reservation, Resource, Stop,
+};
 use jillclimb_shared_lane::Lane;
 use jillclimb_shared_memory::Grant;
 use jillclimb_shared_wait::WaitSignal;
@@ -141,7 +143,9 @@ impl<H: BufferHost> Buffers<H> {
         };
         memory.charge_fuel(host, shape.byte_length()).await?;
         let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
-        copy_and_zero(host, &mut memory, &[], entry.bytes_mut()?)?;
+        entry
+            .copy_from(host, &mut memory, &[])
+            .map_err(Fault::widen)?;
         Ok(Prepared {
             buffers: self,
             host,
@@ -292,7 +296,9 @@ impl<H: BufferHost> Buffers<H> {
         memory.charge_fuel(host, shape.byte_length()).await?;
         let mut entry = pin!(Self::allocate(host, &mut memory, shape)).await?;
         let old = self.entry_mut(id)?;
-        copy_and_zero(host, &mut memory, old.bytes()?, entry.bytes_mut()?)?;
+        entry
+            .copy_from(host, &mut memory, old.bytes()?)
+            .map_err(Fault::widen)?;
         memory.check(host)?;
         memory.release(Resource::MemoryBytes, original.byte_length())?;
         *old = entry;
@@ -317,7 +323,7 @@ impl<H: BufferHost> Buffers<H> {
         let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;
         let mut replacement = pin!(Self::allocate(host, &mut memory, original)).await?;
         let bytes = replacement.bytes_mut()?;
-        copy_and_zero(host, &mut memory, self.get(id)?.1, bytes)?;
+        copy_and_zero(host, &mut memory, self.get(id)?.1, bytes).map_err(Stop::fault)?;
         let result = write(self, bytes, &mut memory)?;
         if matches!(self.slot(id)?, Slot::Fixed(_) | Slot::Prefix { .. }) {
             // An older wrapper can only overwrite its own visible prefix.
@@ -420,7 +426,7 @@ impl<H: BufferHost> Buffers<H> {
         src: &[u8],
     ) -> Result<(), Fault<H::Error>> {
         if let Some(block) = self.shared(host, id)? {
-            return block.write(host, budget, range, src);
+            return block.write(host, budget, range, src).map_err(Fault::widen);
         }
         let bytes = self.get_mut(id)?.1.get_mut(range).ok_or(Fault::Capacity)?;
         if bytes.len() != src.len() || src.len() > 8 {
@@ -938,7 +944,9 @@ impl<H: BufferHost> Prepared<'_, H> {
             return Err(Fault::InvalidState);
         }
         self.memory.charge(self.host, Resource::Fuel, length)?;
-        copy_and_zero(self.host, &mut self.memory, bytes, self.entry.bytes_mut()?)?;
+        self.entry
+            .copy_from(self.host, &mut self.memory, bytes)
+            .map_err(Fault::widen)?;
         self.publish(Some(source))
     }
 
@@ -1078,6 +1086,15 @@ impl<B: AsRef<[u8]> + AsMut<[u8]>> Entry<B> {
         Ok(bytes)
     }
 
+    fn copy_from(
+        &mut self,
+        signal: &impl Cancellation,
+        budget: &mut Budget,
+        source: &[u8],
+    ) -> Result<(), Fault<Infallible>> {
+        copy_and_zero(signal, budget, source, self.bytes_mut()?).map_err(Stop::fault)
+    }
+
     fn install<E>(
         self,
         budget: &mut Budget,
@@ -1116,18 +1133,15 @@ fn fixed_shape<E>(length: usize) -> Result<Buffer, Fault<E>> {
 }
 
 // Work is charged before allocation. Check cancellation during large copies.
-fn copy_and_zero<H>(
-    host: &H,
+fn copy_and_zero(
+    signal: &impl Cancellation,
     budget: &mut Budget,
     source: &[u8],
     target: &mut [u8],
-) -> Result<(), Fault<H::Error>>
-where
-    H: Host,
-{
+) -> Result<(), Stop> {
     let mut input = source.iter();
     for chunk in target.chunks_mut(1024) {
-        budget.check(host)?;
+        budget.poll(signal)?;
         for byte in chunk {
             *byte = input.next().copied().unwrap_or(0);
         }

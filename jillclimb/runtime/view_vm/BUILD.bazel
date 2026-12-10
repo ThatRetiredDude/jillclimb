@@ -3,6 +3,7 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "view_vm",
     src = "lib.rs",
+    uses_services = ["//jillclimb/runtime/clock"],
     visibility = ["//jillclimb:__subpackages__"],
     deps = [
         "//jillclimb/runtime/bigint_store",
@@ -17,6 +18,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/uint8_builtin",
         "//jillclimb/runtime/builtins/view_builtin",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/clock",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

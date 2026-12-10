@@ -234,6 +234,64 @@ impl Input<'_> {
         (parts.weekday == weekday && parts.day == day).then_some(time)
     }
 
+    /// ECMA-262 Date.parse permits implementation-specific formats. Accept
+    /// slash-separated numbers or two numbers and an English month abbreviation
+    /// separated by single spaces. A first number outside 1 through 31 denotes
+    /// the year. With slashes, 13 through 31 are invalid leading months.
+    /// Years below 100 map to 1950 through 2049. ISO years keep their full value.
+    fn short_date(self) -> Option<Time> {
+        use DateField::{Month, Number};
+
+        let sep = if self.0.contains(&u16::from(b'/')) {
+            b'/'
+        } else {
+            b' '
+        };
+        let mut fields = self.0.split(|u| *u == u16::from(sep));
+        let first = DateField::parse(fields.next()?)?;
+        let second = DateField::parse(fields.next()?)?;
+        let last = DateField::parse(fields.next()?)?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let (year, month, day) = match (sep, first, second, last) {
+            (b'/', Number(a), Number(b), Number(c)) => {
+                if (1..=31).contains(&a) {
+                    (c, a, b)
+                } else {
+                    (a, b, c)
+                }
+            }
+            (b' ', Month(m), Number(a), Number(b))
+            | (b' ', Number(a), Month(m), Number(b))
+            | (b' ', Number(a), Number(b), Month(m)) => {
+                if (1..=31).contains(&a) {
+                    (b, m, a)
+                } else {
+                    (a, m, b)
+                }
+            }
+            _ => return None,
+        };
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        let year = match year {
+            0..=49 => year.checked_add(2000)?,
+            50..=99 => year.checked_add(1900)?,
+            _ => year,
+        };
+        Time::make(
+            f64::from(year),
+            f64::from(month) - 1.0,
+            f64::from(day),
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        )
+    }
+
     fn consume(&mut self, ascii: &str) -> bool {
         let Some((prefix, rest)) = self.0.split_at_checked(ascii.len()) else {
             return false;
@@ -335,6 +393,32 @@ impl Input<'_> {
     }
 }
 
+enum DateField {
+    Number(u32),
+    Month(u32),
+}
+
+impl DateField {
+    fn parse(units: &[u16]) -> Option<Self> {
+        if units.is_empty() || units.len() > 6 {
+            return None;
+        }
+        if let Some(n) = Input(units).number(units.len()) {
+            return Some(Self::Number(n));
+        }
+        let [a, b, c] = *units else { return None };
+        let name = [
+            u8::try_from(a).ok()?,
+            u8::try_from(b).ok()?,
+            u8::try_from(c).ok()?,
+        ];
+        let i = MONTHS
+            .iter()
+            .position(|m| name.eq_ignore_ascii_case(m.as_bytes()))?;
+        Some(Self::Month(u32::try_from(i).ok()?.checked_add(1)?))
+    }
+}
+
 /// Interpret a `Date.parse` argument after `ToString`. Unrecognized strings yield an invalid date.
 pub fn parse(units: &[u16]) -> Option<Time> {
     // The longest ISO form, including an offset, is shorter than the longest local form.
@@ -342,9 +426,12 @@ pub fn parse(units: &[u16]) -> Option<Time> {
         return None;
     }
     let input = Input(units);
-    match u8::try_from(*units.first()?).ok()? {
-        b'0'..=b'9' if units.contains(&u16::from(b'/')) => input.month_first(),
+    let time = match u8::try_from(*units.first()?).ok()? {
+        b'0'..=b'9' if units.contains(&u16::from(b'/')) && units.contains(&u16::from(b' ')) => {
+            input.month_first()
+        }
         b'+' | b'-' | b'0'..=b'9' => input.year_first(),
         _ => input.named(),
-    }
+    };
+    time.or_else(|| Input(units).short_date())
 }

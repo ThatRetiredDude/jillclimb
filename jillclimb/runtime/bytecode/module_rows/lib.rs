@@ -4,7 +4,7 @@
 use core::convert::Infallible;
 
 use jillclimb_errors::BytecodeError;
-use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_records::{
     Constant, ConstantId, Declaration, Encoding, Function, FunctionKind, ModuleEntry, ModuleEntryId,
 };
@@ -19,7 +19,7 @@ struct ModuleVerifier<'a, H> {
     budget: &'a mut Budget,
 }
 
-impl<'a, H: Host> ModuleVerifier<'a, H> {
+impl<'a, H: Cancellation> ModuleVerifier<'a, H> {
     fn verify(&mut self) -> Result<(), Fault<Infallible>> {
         let mut group = Group::Closed;
         for index in 0..self.image.sections.module_entries {
@@ -224,7 +224,7 @@ pub fn verify<H>(
     bytes: &[u8],
 ) -> Result<(), Fault<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
     ModuleVerifier {
         host,

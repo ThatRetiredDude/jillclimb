@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
-    BinaryOp, Builder, BytecodeError, CodeHost, CompileOptions, Condition, Constant, ConstantId,
-    Cursor, Declaration, Forward, Function, FunctionKind, Instruction, Layout, Program, Register,
-    Sections, Target, Text, UnaryOp,
+    BinaryOp, Builder, BytecodeError, CompileOptions, Condition, Constant, ConstantId, Cursor,
+    Declaration, Forward, Function, FunctionKind, ImageHost, Instruction, Layout, Program,
+    Register, Sections, Target, Text, UnaryOp, VerificationHost,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Reservation, Resource};
 
@@ -62,6 +62,7 @@ impl Host for Storage {
 }
 
 impl jillclimb_bytecode::PatternHost for Storage {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Vec<jillclimb_bytecode::PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -72,20 +73,9 @@ impl jillclimb_bytecode::PatternHost for Storage {
     }
 }
 
-impl CodeHost for Storage {
+impl ImageHost for Storage {
+    type Error = <Self as Host>::Error;
     type BytecodeBuffer = Buffer;
-    type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
-
-    async fn verification_slots(
-        &self,
-        count: usize,
-    ) -> Result<Self::VerificationSlots, Self::Error> {
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(count).map_err(io::Error::other)?;
-        rows.resize_with(count, jillclimb_bytecode::VerificationSlot::default);
-        Ok(rows)
-    }
-
     async fn bytecode_buffer(&self, bytes: usize) -> Result<Buffer, Self::Error> {
         self.requests.fetch_add(1, Relaxed);
         if self.mode == Mode::Refuse {
@@ -106,6 +96,21 @@ impl CodeHost for Storage {
             pending::<()>().await;
         }
         Ok(buffer)
+    }
+}
+
+impl VerificationHost for Storage {
+    type Error = <Self as Host>::Error;
+    type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(count).map_err(io::Error::other)?;
+        rows.resize_with(count, jillclimb_bytecode::VerificationSlot::default);
+        Ok(rows)
     }
 }
 

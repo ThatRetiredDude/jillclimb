@@ -13,7 +13,7 @@ use std::fs;
 use jillclimb_observations::{Outcome, Result, Sha256};
 use jillclimb_subject::{
     CompileError, CompileOptions, Error, ErrorKind, Grants, Observed, RegExpSyntax, Session,
-    Subject,
+    Subject, SyntaxCause,
 };
 
 // Independently expanded language actions, in upstream order.
@@ -45,18 +45,21 @@ impl Action {
 
     fn evaluate(
         &self,
-        subject: &Subject,
         session: &Session<'_>,
         trace: &mut String,
     ) -> std::result::Result<Step, Error> {
-        let observed = match subject.compile_detailed(&self.source, CompileOptions::default()) {
+        let observed = match session.compile_detailed(&self.source, CompileOptions::default()) {
             Ok(code) => session.execute(&code),
             Err(error @ CompileError::Syntax { offset, cause }) => {
                 write!(trace, " #{}=Err({error:?})", self.ordinal).unwrap();
                 let Expected::Native(ErrorKind::Syntax, text) = &self.expected else {
                     return Err(error.into());
                 };
-                let Some(message) = literal_message(&self.source, offset, cause)? else {
+                let pattern = match cause {
+                    Some(SyntaxCause::RegExp(cause)) => Some(cause),
+                    None | Some(SyntaxCause::Grammar(_) | SyntaxCause::Literal(_)) => None,
+                };
+                let Some(message) = literal_message(&self.source, offset, pattern)? else {
                     return Ok(Step::Diagnostic(Outcome::Unsupported(format!(
                         "no diagnostic for {:?}",
                         self.expected
@@ -421,7 +424,7 @@ fn sequence(subject: &Subject, actions: &[Action]) -> Outcome {
             if diagnostic.is_some() {
                 trace.push_str(" post-failure");
             }
-            match action.evaluate(subject, session, &mut trace)? {
+            match action.evaluate(session, &mut trace)? {
                 Step::Matched => {}
                 Step::Diagnostic(failure) => {
                     write!(trace, " diagnostic={failure:?}").unwrap();

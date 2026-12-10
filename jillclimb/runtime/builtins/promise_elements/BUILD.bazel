@@ -6,6 +6,7 @@ interpreter_library(
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/job_snapshot:__pkg__",
+        "//tests/suites/promise_builtin:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/policy",

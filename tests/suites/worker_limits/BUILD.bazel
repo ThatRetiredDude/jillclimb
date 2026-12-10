@@ -1,0 +1,24 @@
+load("//build:rust.bzl", "host_binary", "host_test")
+
+host_binary(
+    name = "probe",
+    testonly = True,
+    src = "probe.rs",
+    deps = ["//tests/conformance/worker_limits"],
+)
+
+host_test(
+    name = "worker_limits_test",
+    size = "small",
+    src = "test.rs",
+    data = [
+        ":probe",
+        "//build:upstream_memory.sh",
+    ],
+    env = {
+        "JILLCLIMB_TEST_PROGRAM": "WORKER_PROBE",
+        "WORKER_PROBE": "$(rootpath :probe)",
+        "WORKER_STATUS_SCRIPT": "$(rootpath //build:upstream_memory.sh)",
+    },
+    deps = ["//tests/conformance/worker_limits"],
+)

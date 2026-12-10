@@ -4,16 +4,18 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::Heap;
+use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{
     ArrayMethod, AsyncIteratorMethod, Builtin, ErrorMethod, FunctionMethod, IteratorMethod, Key,
-    ModuleSourceMethod, Role, WellKnownSymbol,
+    MathMethod, ModuleSourceMethod, Role, WellKnownSymbol,
 };
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_value::{ObjectId, Value};
 
+pub use jillclimb_clock::{Clock, ClockHost, NoClock};
+pub use jillclimb_entropy::{Entropy, EntropyHost, NoEntropy};
 pub use jillclimb_json_builtin::{JsonHost, JsonRecord};
-pub use jillclimb_regexp_builtin::{MatchFrame, MatchHost};
+pub use jillclimb_regexp_builtin::{MatchAccess, MatchFrame, MatchHost, RegExpAccess};
 
 // Mutually exclusive operations use the storage of the active future.
 // A nested poll returns only unit, avoiding a separate CallStep temporary
@@ -35,9 +37,12 @@ macro_rules! invoke {
 }
 
 /// Storage services used by built-ins, always supplied by the executing realm.
-pub trait BuiltinHost: JsonHost + MatchHost {}
+pub trait BuiltinHost: JsonHost + RegExpAccess<MatchError = Self::Error> {}
 
-impl<H> BuiltinHost for H where H: JsonHost + MatchHost {}
+impl<H> BuiltinHost for H where
+    H: JsonHost + RegExpAccess<MatchError = <H as jillclimb_policy::Host>::Error>
+{
+}
 
 /// An instruction for the VM to retain in the initiating native frame.
 #[derive(Clone, Copy, Debug)]
@@ -201,6 +206,36 @@ impl ArrayResume {
     }
 }
 
+// Perform the synchronous checks together. Propagating each failure in
+// the dispatch future separately reserves stack for multiple host errors.
+enum Start {
+    Complete(BuiltinStep),
+    Random,
+    Dispatch(Builtin),
+}
+
+impl Start {
+    fn select<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        builtin: Builtin,
+        call: Call<'_>,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        check_call(host, budget, heap, call)?;
+        if let Some(step) = immediate(builtin, call) {
+            return Ok(Self::Complete(step));
+        }
+        if builtin == Builtin::Math(MathMethod::Random) && call.new_target.is_none() {
+            return Ok(Self::Random);
+        }
+        Ok(Self::Dispatch(builtin))
+    }
+}
+
 /// Single-step adapter for callers without a guest callback stack.
 pub async fn dispatch<H>(
     host: &H,
@@ -210,7 +245,7 @@ pub async fn dispatch<H>(
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: BuiltinHost,
+    H: BuiltinHost + ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
 {
     let step = pin!(begin(host, budget, heap, builtin, call)).await?;
     match step {
@@ -232,12 +267,18 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: BuiltinHost,
+    H: BuiltinHost + ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
 {
-    check_call(host, budget, heap, call)?;
-    if let Some(result) = immediate(builtin, call) {
-        return Ok(CallStep::Complete(result));
-    }
+    let builtin = match Start::select(host, budget, heap, builtin, call)? {
+        Start::Complete(result) => return Ok(CallStep::Complete(result)),
+        Start::Random => {
+            let value = pin!(jillclimb_entropy::random(host, budget)).await?;
+            return Ok(CallStep::Complete(BuiltinStep::Return(Value::Number(
+                value,
+            ))));
+        }
+        Start::Dispatch(builtin) => builtin,
+    };
     if let Builtin::Function(
         method @ (FunctionMethod::Call | FunctionMethod::Apply | FunctionMethod::HasInstance),
     ) = builtin
@@ -472,7 +513,7 @@ pub async fn format<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: BuiltinHost,
+    H: BuiltinHost + ClockHost<<H as Host>::Error>,
 {
     check_call(host, budget, heap, call)?;
     let method = jillclimb_intl_dispatch::Method::bound(heap, formatter)?;
@@ -487,7 +528,7 @@ pub fn check_call<H>(
     call: Call<'_>,
 ) -> Result<(), Fault<H::Error>>
 where
-    H: BuiltinHost,
+    H: HeapHost,
 {
     budget.charge(host, Resource::Fuel, 1)?;
     // Check all incoming handles before any heap growth can make a stale

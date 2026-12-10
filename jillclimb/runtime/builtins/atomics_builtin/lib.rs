@@ -9,9 +9,10 @@ use jillclimb_bigint_store::BigIntHost;
 use jillclimb_buffer_builtin::Failure;
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_clock::ClockHost;
 use jillclimb_heap::HeapHost;
 use jillclimb_intrinsic::AtomicsMethod as Method;
-use jillclimb_policy::Fault;
+use jillclimb_policy::{Fault, Host};
 use jillclimb_primitive::Hint;
 use jillclimb_shared_wait::Agent;
 use jillclimb_value::Value;
@@ -48,7 +49,7 @@ impl Pending {
         agent: Option<&Agent<'_>>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + BufferHost + BigIntHost,
+        H: HeapHost + BufferHost + BigIntHost + ClockHost<<H as Host>::Error>,
     {
         loop {
             let CallStep::Complete(BuiltinStep::Return(value)) = step else {
@@ -234,7 +235,7 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BufferHost + BigIntHost,
+    H: HeapHost + BufferHost + BigIntHost + ClockHost<<H as Host>::Error>,
 {
     state.budget.charge_fuel(state.host, 1).await?;
     if call.new_target.is_some() {
@@ -285,7 +286,7 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BufferHost + BigIntHost,
+    H: HeapHost + BufferHost + BigIntHost + ClockHost<<H as Host>::Error>,
 {
     let (primitive, pending) = match resume.0 {
         Next::Convert(primitive, pending) => (primitive, pending),

@@ -3,8 +3,10 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{BinaryOp, CodeHost, Condition, Constant, Forward, Instruction, Register};
-use jillclimb_lower_core::{Pass, Pending, Slot, Task};
+use jillclimb_lower_core::{
+    BinaryOp, Condition, Constant, Emitter, Forward, Instruction, Pass, Pending, Register, Slot,
+    Task,
+};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind};
 
@@ -27,13 +29,13 @@ pub struct Records {
 }
 
 impl Records {
-    pub fn open<H, F>(
-        pass: &mut Pass<'_, H, F>,
+    pub fn open<W, F>(
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
         declarations: Resources,
     ) -> Result<Self, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let tag = pass.after(dst)?;
@@ -86,14 +88,14 @@ impl Records {
 
     /// Capture the method once, while the binding is still uninitialized.
     /// A failed lookup or callable check leaves this record inactive.
-    pub fn acquire<H, F>(
+    pub fn acquire<W, F>(
         &mut self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         src: Register,
         asynchronous: bool,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let record = Record::take(pass, &mut self.next, asynchronous)?;
@@ -144,13 +146,13 @@ impl Records {
 
     /// Dispose in reverse order, accumulating errors even after a
     /// disposer throws. Only a pending throw needs a `SuppressedError`.
-    pub fn dispose<H, F>(
+    pub fn dispose<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         if self.next != self.body {
@@ -230,13 +232,13 @@ struct Record {
 }
 
 impl Record {
-    fn take<H, F>(
-        pass: &mut Pass<'_, H, F>,
+    fn take<W, F>(
+        pass: &mut Pass<'_, W, F>,
         next: &mut Register,
         asynchronous: bool,
     ) -> Result<Self, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let method = *next;
@@ -257,8 +259,8 @@ impl Record {
     }
 }
 
-struct Disposal<'p, 'a, H: CodeHost, F: Slot<Task>> {
-    pass: &'p mut Pass<'a, H, F>,
+struct Disposal<'p, 'a, W: Emitter, F: Slot<Task>> {
+    pass: &'p mut Pass<'a, W, F>,
     dst: Register,
     tag: Register,
     scopes: u32,
@@ -267,9 +269,9 @@ struct Disposal<'p, 'a, H: CodeHost, F: Slot<Task>> {
     awaiting: Option<Awaiting>,
 }
 
-impl<H, F> Disposal<'_, '_, H, F>
+impl<W, F> Disposal<'_, '_, W, F>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     fn synchronous(&mut self, method: Register) -> Result<(), Fault<Infallible>> {
@@ -403,14 +405,14 @@ struct Awaiting {
     awaited: Register,
 }
 
-fn get_method<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn get_method<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     object: Register,
     asynchronous: bool,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     pass.emit(Instruction::DisposeKey { dst, asynchronous })?;

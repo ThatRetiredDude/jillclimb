@@ -63,6 +63,7 @@ fn wrap(realm: &Realm<'_, Local>, setup: &str) {
         Instruction::LoadName {
             dst: object,
             name: source,
+            strict: false,
         },
         Instruction::LoadConstant {
             dst: next,

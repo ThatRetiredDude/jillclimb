@@ -6,7 +6,6 @@ use core::pin::pin;
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, Call, CallStep, ErrorKind};
-use jillclimb_descriptor_value::Definition;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{Builtin, ErrorMethod, IteratorMethod, Key, ReflectMethod};
@@ -191,9 +190,5 @@ where
         Descriptor::data(write.value).into()
     ))
     .await?;
-    Ok(match result {
-        Definition::Applied => DONE,
-        Definition::Rejected => TYPE,
-        Definition::Error(kind) => Complete(Error(kind)),
-    })
+    Ok(Complete(result.required(Value::Undefined)))
 }

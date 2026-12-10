@@ -28,8 +28,6 @@ pub fn emit(numbers: &[&str]) {
             .unwrap();
         println!("{field}: {value:?},");
     }
-    marks(numbers, "arab");
-    marks(numbers, "arabext");
     let range = sections(numbers, "miscPatterns", "latn")
         .iter()
         .find_map(|s| s.field("pattern", "type", Some("range")))
@@ -66,13 +64,13 @@ pub fn emit(numbers: &[&str]) {
 
     let percent = sections(numbers, "percentFormats", "latn");
     let pattern = standard(&percent, "percentFormat", None).unwrap();
-    let space = pattern
-        .strip_prefix(whole)
-        .unwrap()
-        .strip_suffix('%')
-        .unwrap();
-    assert!(matches!(space, "" | "\u{a0}"));
-    println!("percent_space: {space:?},");
+    let placement = match pattern.split_once(whole).unwrap() {
+        ("%", "") => "Prefix",
+        ("", "%") => "Suffix",
+        ("", "\u{a0}%") => "SpacedSuffix",
+        _ => panic!("unsupported percent pattern {pattern}"),
+    };
+    println!("percent: PercentPlacement::{placement},");
     let arab = sections(numbers, "percentFormats", "arab");
     assert_eq!(
         standard(&arab, "percentFormat", None).as_deref(),
@@ -93,13 +91,22 @@ pub fn emit(numbers: &[&str]) {
     println!("name_space: {space:?},");
     let plain = standard(&monetary, "currencyFormat", Some("standard")).unwrap();
     let accounting = standard(&monetary, "currencyFormat", Some("accounting"));
-    currency("standard", &plain);
-    currency("accounting", accounting.as_deref().unwrap_or(&plain));
+    // Compact currencies inherit the positive placement with an
+    // implicit sign. A full negative subpattern can put the sign
+    // inside a directional mark or use parentheses.
+    let scaled = plain.split(';').next().unwrap();
+    for system in ["latn", "arabext"] {
+        marks(
+            numbers,
+            system,
+            &plain,
+            accounting.as_deref().unwrap_or(&plain),
+            scaled,
+        );
+    }
     let arabic = sections(numbers, "currencyFormats", "arab");
-    currency(
-        "arabic",
-        &standard(&arabic, "currencyFormat", Some("standard")).unwrap(),
-    );
+    let monetary = standard(&arabic, "currencyFormat", Some("standard")).unwrap();
+    marks(numbers, "arab", &monetary, &monetary, scaled);
 
     let short = compact(&decimal, "short");
     let long = compact(&decimal, "long");
@@ -108,25 +115,36 @@ pub fn emit(numbers: &[&str]) {
     scales("long", if long.is_empty() { &short } else { &long });
 }
 
-fn marks(numbers: &[&str], system: &str) {
+fn marks(numbers: &[&str], system: &str, standard: &str, accounting: &str, scaled: &str) {
     let symbols = sections(numbers, "symbols", system);
-    println!("{system}: Signs {{");
-    for (key, ch) in [("plus", '+'), ("minus", '-')] {
-        let name = format!("{key}Sign");
-        let sign = symbols
+    let symbol = |name: &str| {
+        symbols
             .iter()
-            .find_map(|entry| entry.field(&name, "alt", None))
-            .unwrap();
-        let (before, after) = sign.split_once(ch).unwrap();
-        assert!(
-            before
-                .chars()
-                .chain(after.chars())
-                .all(|c| matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}'))
-        );
-        println!("{key}: Label {{ before: {before:?}, after: {after:?} }},");
-    }
+            .find_map(|entry| entry.field(name, "alt", None))
+            .unwrap()
+    };
+    let plus = symbol("plusSign");
+    let minus = symbol("minusSign");
+    let percent = if system == "latn" { '%' } else { '٪' };
+    println!("{system}: Symbols {{");
+    println!("plus: {},", sign(&plus, '+'));
+    println!("minus: {},", sign(&minus, '-'));
+    println!("percent: {},", sign(&symbol("percentSign"), percent));
+    println!("exponential: {:?},", symbol("exponential"));
+    currency("standard", standard, &plus, &minus);
+    currency("accounting", accounting, &plus, &minus);
+    currency("compact", scaled, &plus, &minus);
     println!("}},");
+}
+
+fn sign(text: &str, symbol: char) -> String {
+    let (before, after) = text.split_once(symbol).unwrap();
+    assert!(before.chars().chain(after.chars()).all(directional));
+    format!("Label {{ before: {before:?}, after: {after:?} }}")
+}
+
+fn directional(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}')
 }
 
 fn sections<'a>(numbers: &[&'a str], field: &str, system: &str) -> Vec<Element<'a>> {
@@ -157,23 +175,42 @@ fn secondary(skeleton: &str) -> usize {
     }
 }
 
-fn currency(field: &str, pattern: &str) {
-    let (positive, parentheses) = if let Some((positive, negative)) = pattern.split_once(';') {
-        assert_eq!(negative, format!("({positive})"));
-        (positive, true)
-    } else {
-        (pattern, false)
-    };
-    let (placement, amount) = if let Some(amount) = positive.strip_suffix("\u{a0}¤") {
+fn currency(field: &str, pattern: &str, plus: &str, minus: &str) {
+    let mut parts = pattern.split(';');
+    let positive = parts.next().unwrap();
+    let unsigned = positive.trim_start_matches(directional);
+    let prefix = positive.strip_suffix(unsigned).unwrap();
+    let (placement, amount) = if let Some(amount) = unsigned.strip_suffix("\u{a0}¤") {
+        ("SpacedSuffix", amount)
+    } else if let Some(amount) = unsigned.strip_suffix('¤') {
         ("Suffix", amount)
-    } else if let Some(amount) = positive.strip_prefix("¤\u{a0}") {
+    } else if let Some(amount) = unsigned.strip_prefix("¤\u{a0}") {
         ("SpacedPrefix", amount)
     } else {
-        ("Prefix", positive.strip_prefix('¤').unwrap())
+        ("Prefix", unsigned.strip_prefix('¤').unwrap())
     };
     let secondary = secondary(amount.strip_suffix(".00").unwrap());
+    let negative = parts.next();
+    assert!(parts.next().is_none());
+    let parentheses = negative.is_some_and(|p| p == format!("({positive})"));
+    let insert = |symbol| {
+        if let Some(explicit) = negative
+            && !parentheses
+        {
+            assert_eq!(explicit, format!("{prefix}-{unsigned}"));
+            format!("{prefix}{symbol}")
+        } else {
+            format!("{symbol}{prefix}")
+        }
+    };
+    let plus = sign(&insert(plus), '+');
+    let negative = if parentheses {
+        format!("Negative::Parentheses({:?})", format!("({prefix}"))
+    } else {
+        format!("Negative::Minus({})", sign(&insert(minus), '-'))
+    };
     println!(
-        "{field}: CurrencyPattern {{ placement: Placement::{placement}, parentheses: {parentheses}, secondary: {secondary} }},"
+        "{field}: &CurrencyPattern {{ placement: Placement::{placement}, secondary: {secondary}, unsigned: {prefix:?}, plus: {plus}, negative: {negative} }},"
     );
 }
 

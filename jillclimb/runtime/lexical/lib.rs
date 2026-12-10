@@ -9,15 +9,16 @@ use jillclimb_bytecode::{
 };
 use jillclimb_call::ErrorKind;
 use jillclimb_environment::{
-    Assignment, BindingId, BindingKind, EnvironmentHost, EnvironmentId, Environments,
+    Assignment, BindingId, BindingKind, Declarations, EnvironmentAccess, EnvironmentId,
+    Environments, NameOperand, NameSource, ScopeBuffer,
 };
 use jillclimb_error_object::Diagnostic;
-use jillclimb_heap::{Heap, HeapHost};
+use jillclimb_heap::{GlobalBatch, Heap, HeapHost};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource, Stop};
 use jillclimb_value::{ExportId, ObjectId, PrivateId, PropertyKey, StringId, Value};
 
-pub struct Bindings<'a, H: HeapHost + EnvironmentHost> {
+pub struct Bindings<'a, H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> {
     pub host: &'a H,
     pub budget: &'a mut Budget,
     pub heap: &'a mut Heap<H>,
@@ -25,7 +26,7 @@ pub struct Bindings<'a, H: HeapHost + EnvironmentHost> {
     pub scope: EnvironmentId,
 }
 
-impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
+impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bindings<'_, H> {
     fn global_object(&self, scope: EnvironmentId) -> Result<ObjectId, Fault<H::Error>> {
         self.heap
             .intrinsic_in(self.env.realm(scope)?, Intrinsic::Global)
@@ -81,151 +82,46 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         {
             return Err(Fault::InvalidState);
         }
-        let mut end = start;
-        let mut slots = 0usize;
-        let mut units = 0usize;
-        let mut bindings = 0usize;
-        while let Instruction::Declare { name, kind } =
-            program.instruction(end).ok_or(Fault::InvalidState)?
-        {
-            self.budget.charge_fuel(self.host, 1).await?;
-            let Some(Constant::String(text)) = program.constant(name) else {
-                return Err(Fault::InvalidState);
-            };
-            slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
-            units = units
-                .checked_add(usize::try_from(text.len).map_err(|_| Fault::Overflow)?)
-                .ok_or(Fault::Overflow)?;
-            if global && variable(kind) {
-                slots = slots.checked_add(1).ok_or(Fault::Overflow)?;
-            } else {
-                bindings = bindings.checked_add(1).ok_or(Fault::Overflow)?;
-            }
-            end.0 = end.0.checked_add(1).ok_or(Fault::Overflow)?;
-        }
-        if start == end {
+        let size = match Prologue::measure(self.host, self.budget, program, start, global) {
+            Ok(size) => size,
+            Err(stop) => return Err(stop.fault()),
+        };
+        if start == size.end {
             return if eval.is_some() {
-                Ok(Ok(end))
+                Ok(Ok(start))
             } else {
                 Err(Fault::InvalidState)
             };
         }
         pin!(
             self.env
-                .reserve_with(self.host, self.budget, bindings, async |budget| {
-                    pin!(self.heap.reserve(self.host, budget, slots, units)).await
+                .reserve_with(self.host, self.budget, size.bindings, async |budget| {
+                    pin!(self.heap.reserve(self.host, budget, size.slots, size.units)).await
                 })
         )
         .await?;
-        let mut declarations = if let Some(scope) = eval {
-            self.env
-                .eval_declarations(self.host, self.budget, self.scope, scope)?
+        let (declarations, origin) = if let Some(scope) = eval {
+            let declarations =
+                self.env
+                    .eval_declarations(self.host, self.budget, self.scope, scope)?;
+            (declarations, Origin::Eval)
         } else {
-            self.env.declarations(self.scope)?
+            let origin = if global_script {
+                Origin::GlobalScript
+            } else {
+                Origin::Local
+            };
+            (self.env.declarations(self.scope)?, origin)
         };
-        let mut properties = self.heap.batch().globals()?;
-        let mut prohibited = false;
-        // Check every lexical conflict before reporting an uncreatable
-        // global. In a shared local scope deduplicate vars first.
-        let split = global || destination != self.scope;
-        for vars in [!split, split] {
-            for pc in start.0..end.0 {
-                self.budget.charge_fuel(self.host, 1).await?;
-                let Some(Instruction::Declare { name, kind }) = program.instruction(Target(pc))
-                else {
-                    return Err(Fault::InvalidState);
-                };
-                if vars != variable(kind) {
-                    continue;
-                }
-                let Some(Constant::String(text)) = program.constant(name) else {
-                    return Err(Fault::InvalidState);
-                };
-                let units = program.text(text).ok_or(Fault::InvalidState)?;
-                let name = properties.intern_iter(self.host, self.budget, units)?;
-                if vars && split && declarations.variable_conflict(self.host, self.budget, name)? {
-                    if kind == Declaration::LegacyVar {
-                        continue;
-                    }
-                    return Ok(Err(ErrorKind::Syntax));
-                }
-                if vars && global {
-                    let accepted = if kind == Declaration::GlobalFunction {
-                        properties.stage_global_function(
-                            self.host,
-                            self.budget,
-                            name,
-                            eval.is_some(),
-                        )?
-                    } else if !matches!(kind, Declaration::LegacyVar | Declaration::Var) {
-                        return Err(Fault::InvalidState);
-                    } else if eval.is_some() {
-                        properties.stage_eval_var(self.host, self.budget, name)?
-                    } else {
-                        properties.stage_global_var(self.host, self.budget, name)?
-                    };
-                    prohibited |= !accepted && kind != Declaration::LegacyVar;
-                    continue;
-                }
-                if global_script {
-                    let object = properties.intrinsic(Intrinsic::Global)?;
-                    if properties
-                        .own(self.host, self.budget, object, PropertyKey::String(name))?
-                        .is_some_and(|p| !p.configurable)
-                    {
-                        return Ok(Err(ErrorKind::Syntax));
-                    }
-                }
-                let mode = match kind {
-                    Declaration::Var | Declaration::GlobalFunction | Declaration::LegacyVar
-                        if eval.is_some() =>
-                    {
-                        BindingKind::EvalVar
-                    }
-                    Declaration::Var | Declaration::Let => BindingKind::Mutable,
-                    Declaration::Const => BindingKind::Immutable,
-                    Declaration::BodyVarCopy | Declaration::BodyVarShared => {
-                        declarations.body_var(
-                            self.host,
-                            self.budget,
-                            name,
-                            kind == Declaration::BodyVarCopy,
-                        )?;
-                        continue;
-                    }
-                    Declaration::FunctionName if !global => BindingKind::FunctionName,
-                    Declaration::PrivateName if !global && eval.is_none() => {
-                        if declarations
-                            .private(self.host, self.budget, name)?
-                            .is_none()
-                        {
-                            return Ok(Err(ErrorKind::Syntax));
-                        }
-                        continue;
-                    }
-                    Declaration::GlobalFunction
-                    | Declaration::LegacyVar
-                    | Declaration::FunctionName
-                    | Declaration::PrivateName => {
-                        return Err(Fault::InvalidState);
-                    }
-                    _ => return Err(Fault::Unsupported),
-                };
-                let value = vars.then_some(Value::Undefined);
-                if declarations
-                    .create(self.host, self.budget, name, mode, value)?
-                    .is_none()
-                    && !vars
-                {
-                    return Ok(Err(ErrorKind::Syntax));
-                }
-            }
+        DeclarationBatch {
+            host: self.host,
+            budget: self.budget,
+            properties: self.heap.batch().globals()?,
+            declarations,
+            global,
+            origin,
         }
-        if prohibited {
-            return Ok(Err(ErrorKind::Type));
-        }
-        declarations.commit_with(|| properties.commit(self.host, self.budget))?;
-        Ok(Ok(end))
+        .publish(program, start, size.end, destination != self.scope)
     }
 
     pub fn initialize(&mut self, name: StringId, value: Value) -> Result<(), Fault<H::Error>> {
@@ -249,6 +145,76 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
             .ok_or(Fault::InvalidState)
     }
 
+    /// Reuse a nearby declaration or own global key with identical text.
+    /// The caller still resolves the reference on every access.
+    pub async fn operand_name<B>(
+        &mut self,
+        program: &Program<B>,
+        name: ConstantId,
+    ) -> Result<StringId, Fault<H::Error>>
+    where
+        B: AsRef<[u8]>,
+    {
+        Ok(pin!(self.operand(program, name)).await?.name())
+    }
+
+    /// Return a name and, when the spelling probe itself read an
+    /// initialized direct local, its value for an immediate read.
+    pub async fn operand<B>(
+        &mut self,
+        program: &Program<B>,
+        name: ConstantId,
+    ) -> Result<NameOperand, Fault<H::Error>>
+    where
+        B: AsRef<[u8]>,
+    {
+        let Some(Constant::String(text)) = program.constant(name) else {
+            return Err(Fault::InvalidState);
+        };
+        let Some(mut units) = program.text(text) else {
+            return Err(Fault::InvalidState);
+        };
+        if units.len() == 1 {
+            let Some(unit) = units.next() else {
+                return Err(Fault::InvalidState);
+            };
+            let id = self.heap.intern(self.host, self.budget, &[unit])?;
+            return Ok(NameOperand::spelling(id));
+        }
+        // Staging a duplicate clears and then writes each UTF-16 unit.
+        let Some(staging) = units.len().checked_mul(2) else {
+            return Err(Fault::Overflow);
+        };
+        let matches = |budget: &mut Budget, candidate: &[u16]| {
+            matches_operand(units.clone(), candidate, || {
+                budget.spend(self.host, Resource::Fuel, 1)
+            })
+        };
+        match self.env.nearby_name(
+            self.host,
+            self.budget,
+            self.scope,
+            staging,
+            |budget, key| matches(budget, self.heap.string(key)?).map_err(Stop::fault),
+        )? {
+            NameSource::Declared(operand) => return Ok(operand),
+            NameSource::Global { realm, fallback } => {
+                if let Some(id) = self.heap.nearby_global_name(
+                    self.host,
+                    self.budget,
+                    realm,
+                    fallback,
+                    matches,
+                )? {
+                    return Ok(NameOperand::spelling(id));
+                }
+            }
+            NameSource::Unknown => {}
+        }
+        let id = pin!(intern_units(self.host, self.budget, self.heap, units)).await?;
+        Ok(NameOperand::spelling(id))
+    }
+
     /// A private operand can only name an existing declaration. Reading
     /// it never adds a guest string, property, or environment record.
     pub fn private_operand<B>(
@@ -265,17 +231,10 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
         let units = program.text(text).ok_or(Fault::InvalidState)?;
         self.env
             .resolve_private_by(self.host, self.budget, self.scope, |budget, key| {
-                let candidate = self.heap.string(key)?;
-                if units.len() != candidate.len() {
-                    return Ok(false);
-                }
-                for (a, b) in units.clone().zip(candidate) {
-                    budget.charge(self.host, Resource::Fuel, 1)?;
-                    if a != *b {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
+                matches_operand(units.clone(), self.heap.string(key)?, || {
+                    budget.spend(self.host, Resource::Fuel, 1)
+                })
+                .map_err(Stop::fault)
             })?
             .ok_or(Fault::InvalidState)
     }
@@ -330,11 +289,12 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
                 target: Some(scope),
             };
             if let Some(object) = self.env.with_object(scope)? {
-                if self
-                    .heap
-                    .lookup(self.host, self.budget, object, PropertyKey::String(name))?
-                    .is_some()
-                {
+                // A proxy in the chain can report any name. Defer its
+                // HasProperty trap and exotic presence checks to the VM.
+                let key = PropertyKey::String(name);
+                let found =
+                    jillclimb_access::select(self.host, self.budget, self.heap, object, key)?;
+                if !matches!(found, jillclimb_access::Selection::Absent) {
                     return Ok(Candidate::With(r, object));
                 }
             } else if self.env.own(self.host, self.budget, scope, name)?.is_some() {
@@ -633,6 +593,211 @@ impl<H: HeapHost + EnvironmentHost> Bindings<'_, H> {
     }
 }
 
+/// Extents for one reservation. Publication rereads every declaration.
+struct Prologue {
+    end: Target,
+    slots: usize,
+    units: usize,
+    bindings: usize,
+}
+
+impl Prologue {
+    fn measure<B>(
+        cancel: &impl Cancellation,
+        budget: &mut Budget,
+        program: &Program<B>,
+        start: Target,
+        global: bool,
+    ) -> Result<Self, Stop>
+    where
+        B: AsRef<[u8]>,
+    {
+        let mut end = start;
+        let mut slots = 0usize;
+        let mut units = 0usize;
+        let mut bindings = 0usize;
+        while let Instruction::Declare { name, kind } =
+            program.instruction(end).ok_or(Stop::InvalidState)?
+        {
+            budget.spend(cancel, Resource::Fuel, 1)?;
+            let Some(Constant::String(text)) = program.constant(name) else {
+                return Err(Stop::InvalidState);
+            };
+            slots = slots.checked_add(1).ok_or(Stop::Overflow)?;
+            units = units
+                .checked_add(usize::try_from(text.len).map_err(|_| Stop::Overflow)?)
+                .ok_or(Stop::Overflow)?;
+            if global && variable(kind) {
+                slots = slots.checked_add(1).ok_or(Stop::Overflow)?;
+            } else {
+                bindings = bindings.checked_add(1).ok_or(Stop::Overflow)?;
+            }
+            end.0 = end.0.checked_add(1).ok_or(Stop::Overflow)?;
+        }
+        Ok(Self {
+            end,
+            slots,
+            units,
+            bindings,
+        })
+    }
+}
+
+/// The property and binding batches commit together or roll back on drop.
+struct DeclarationBatch<'a, H: HeapHost, S> {
+    host: &'a H,
+    budget: &'a mut Budget,
+    properties: GlobalBatch<'a, H>,
+    declarations: Declarations<'a, S, H::Error>,
+    global: bool,
+    origin: Origin,
+}
+
+impl<H: HeapHost, S: ScopeBuffer> DeclarationBatch<'_, H, S> {
+    fn publish<B>(
+        mut self,
+        program: &Program<B>,
+        start: Target,
+        end: Target,
+        outer: bool,
+    ) -> Result<Result<Target, ErrorKind>, Fault<H::Error>>
+    where
+        B: AsRef<[u8]>,
+    {
+        let mut prohibited = false;
+        // Check every lexical conflict before reporting an uncreatable
+        // global. In a shared local scope deduplicate vars first.
+        let split = self.global || outer;
+        for vars in [!split, split] {
+            for pc in start.0..end.0 {
+                self.budget.charge(self.host, Resource::Fuel, 1)?;
+                let Some(Instruction::Declare { name, kind }) = program.instruction(Target(pc))
+                else {
+                    return Err(Fault::InvalidState);
+                };
+                if vars != variable(kind) {
+                    continue;
+                }
+                let name = intern_declaration(
+                    self.host,
+                    self.budget,
+                    &mut self.properties,
+                    program,
+                    name,
+                )?;
+                if vars
+                    && split
+                    && self
+                        .declarations
+                        .variable_conflict(self.host, self.budget, name)?
+                {
+                    if kind == Declaration::LegacyVar {
+                        continue;
+                    }
+                    return Ok(Err(ErrorKind::Syntax));
+                }
+                if vars && self.global {
+                    let accepted = self.global_variable(name, kind)?;
+                    prohibited |= !accepted && kind != Declaration::LegacyVar;
+                } else if !self.binding(name, kind, vars)? {
+                    return Ok(Err(ErrorKind::Syntax));
+                }
+            }
+        }
+        if prohibited {
+            return Ok(Err(ErrorKind::Type));
+        }
+        self.declarations
+            .commit_with(|| self.properties.commit(self.host, self.budget))?;
+        Ok(Ok(end))
+    }
+
+    fn global_variable(
+        &mut self,
+        name: StringId,
+        kind: Declaration,
+    ) -> Result<bool, Fault<H::Error>> {
+        if kind == Declaration::GlobalFunction {
+            self.properties.stage_global_function(
+                self.host,
+                self.budget,
+                name,
+                self.origin == Origin::Eval,
+            )
+        } else if !matches!(kind, Declaration::LegacyVar | Declaration::Var) {
+            Err(Fault::InvalidState)
+        } else if self.origin == Origin::Eval {
+            self.properties.stage_eval_var(self.host, self.budget, name)
+        } else {
+            self.properties
+                .stage_global_var(self.host, self.budget, name)
+        }
+    }
+
+    fn binding(
+        &mut self,
+        name: StringId,
+        kind: Declaration,
+        vars: bool,
+    ) -> Result<bool, Fault<H::Error>> {
+        if self.origin == Origin::GlobalScript {
+            let object = self.properties.intrinsic(Intrinsic::Global)?;
+            if self
+                .properties
+                .own(self.host, self.budget, object, PropertyKey::String(name))?
+                .is_some_and(|p| !p.configurable)
+            {
+                return Ok(false);
+            }
+        }
+        let mode = match kind {
+            Declaration::Var | Declaration::GlobalFunction | Declaration::LegacyVar
+                if self.origin == Origin::Eval =>
+            {
+                BindingKind::EvalVar
+            }
+            Declaration::Var | Declaration::Let => BindingKind::Mutable,
+            Declaration::Const => BindingKind::Immutable,
+            Declaration::BodyVarCopy | Declaration::BodyVarShared => {
+                self.declarations.body_var(
+                    self.host,
+                    self.budget,
+                    name,
+                    kind == Declaration::BodyVarCopy,
+                )?;
+                return Ok(true);
+            }
+            Declaration::FunctionName if !self.global => BindingKind::FunctionName,
+            Declaration::PrivateName if !self.global && self.origin != Origin::Eval => {
+                return Ok(self
+                    .declarations
+                    .private(self.host, self.budget, name)?
+                    .is_some());
+            }
+            Declaration::GlobalFunction
+            | Declaration::LegacyVar
+            | Declaration::FunctionName
+            | Declaration::PrivateName => {
+                return Err(Fault::InvalidState);
+            }
+            _ => return Err(Fault::Unsupported),
+        };
+        let value = vars.then_some(Value::Undefined);
+        let id = self
+            .declarations
+            .create(self.host, self.budget, name, mode, value)?;
+        Ok(id.is_some() || vars)
+    }
+}
+
+/// Eval has its own lexical scope even when its variables are global.
+#[derive(Eq, PartialEq)]
+enum Origin {
+    GlobalScript,
+    Local,
+    Eval,
+}
+
 /// ECMA-262 name reference. A missing base remains unresolvable even if
 /// evaluating the right-hand side subsequently introduces that name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -677,6 +842,29 @@ pub enum Access {
     },
 }
 
+// The declaration batch already reserved space for misses. Repeated
+// activations can reuse a spelling without writing to the unpublished tail.
+fn intern_declaration<H, B>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    program: &Program<B>,
+    name: ConstantId,
+) -> Result<StringId, Fault<H::Error>>
+where
+    H: HeapHost,
+    B: AsRef<[u8]>,
+{
+    let Some(Constant::String(text)) = program.constant(name) else {
+        return Err(Fault::InvalidState);
+    };
+    let Some(literal) = program.literal(text) else {
+        return Err(Fault::InvalidState);
+    };
+    heap.intern_literal(host, budget, literal)
+        .map_err(Fault::widen)
+}
+
 pub async fn intern_text<H, B>(
     host: &H,
     budget: &mut Budget,
@@ -689,8 +877,7 @@ where
     B: AsRef<[u8]>,
 {
     let units = program.text(text).ok_or(Fault::InvalidState)?;
-    pin!(heap.reserve(host, budget, 1, units.len())).await?;
-    heap.intern_iter(host, budget, units)
+    pin!(intern_units(host, budget, heap, units)).await
 }
 
 pub async fn intern_name<H, B>(
@@ -708,6 +895,55 @@ where
         return Err(Fault::InvalidState);
     };
     pin!(intern_text(host, budget, heap, program, text)).await
+}
+
+async fn intern_units<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    units: impl ExactSizeIterator<Item = u16> + Clone + Send,
+) -> Result<StringId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    if let Err(stop) = budget.poll(host) {
+        return Err(stop.fault());
+    }
+    match heap.strings()?.find_iter(host, budget, units.clone()) {
+        Ok(Some(id)) => return Ok(id),
+        Ok(None) => (),
+        Err(error) => return Err(error.widen()),
+    }
+    // A reservation may change the backing storage. Use the normal checked
+    // insertion path and never retain the old index across suspension.
+    pin!(heap.reserve(host, budget, 1, units.len())).await?;
+    heap.intern_iter(host, budget, units)
+}
+
+fn matches_operand(
+    mut units: impl ExactSizeIterator<Item = u16> + DoubleEndedIterator,
+    candidate: &[u16],
+    mut work: impl FnMut() -> Result<(), Stop>,
+) -> Result<bool, Stop> {
+    if units.len() != candidate.len() {
+        return Ok(false);
+    }
+    // Compare the last unit first, so names with a shared prefix can
+    // differ without traversing that prefix on every candidate.
+    let Some((last, rest)) = candidate.split_last() else {
+        return Ok(true);
+    };
+    work()?;
+    if units.next_back() != Some(*last) {
+        return Ok(false);
+    }
+    for &expected in rest {
+        work()?;
+        if units.next() != Some(expected) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 const fn variable(kind: Declaration) -> bool {

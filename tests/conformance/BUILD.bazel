@@ -1,4 +1,11 @@
+load(":resources.bzl", "upstream_capacity")
 load(":suite.bzl", "suite")
+
+upstream_capacity(
+    name = "capacity",
+    testonly = True,
+    visibility = ["//tests/conformance:__subpackages__"],
+)
 
 suite(
     name = "harness_test",
@@ -70,6 +77,7 @@ suite(
     data = ["@test262_data//:suite"],
     digest = "58e9dbafeeadeb02",
     paths = {"LICENSE": "@test262_data//:LICENSE"},
+    proposal_inventory = (1481, "93892a421e5c7ee0"),
 )
 
 test_suite(

@@ -2,6 +2,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
+use std::time::Duration;
+
+use jillclimb_host::{Local, conformance_policy, run};
+use jillclimb_interpreter::{Policy, Realm, export_cache, import_cache};
 use jillclimb_subject::{
     Capability, CompileOptions, Error, ErrorKind, Fault, Grants, Observed, Resource, Subject,
 };
@@ -140,10 +144,12 @@ fn phases() {
         engine.script("throw { name: 'SyntaxError' }"),
         Err(Error::Throw(None, _))
     ));
+    let source = " ".repeat(1_048_577);
     assert!(matches!(
         Subject::with_parse_work(4).unwrap().script("false"),
         Err(Error::Quota(Resource::ParseWork))
     ));
+    assert!(matches!(engine.script(&source), Ok(Observed::Undefined)));
 }
 
 /// Module imports use only exact, explicit fixture keys. Denied imports,
@@ -231,6 +237,28 @@ fn static_grant() {
     }
 }
 
+/// The supplemental fixture host grants only source modules. Neither
+/// granted bytes nor eval permission admit a JSON or text import.
+#[test]
+fn static_data_imports_stay_denied() {
+    let engine = Subject::new().unwrap();
+    for eval in [false, true] {
+        for source in [
+            "import './a.json';",
+            "import './a.json' with {type:'json'};",
+            "import './a.json' with {type:'text'};",
+        ] {
+            let run = engine.run(Grants { eval, print: false }, |s| {
+                s.module(source, &[("./a.json", "true")])
+            });
+            assert!(
+                matches!(run.result, Err(Error::Denied(Capability::ModuleLoader))),
+                "{run:?}"
+            );
+        }
+    }
+}
+
 /// Exhaustion during a resumed evaluation remains a typed, uncatchable
 /// quota failure. Preserve effects up to that point and allow a fresh case.
 #[test]
@@ -253,6 +281,82 @@ fn resumed_module_quota() {
     );
     assert_eq!(run.output, b"ready\n".map(u16::from));
     assert!(matches!(engine.script("42"), Ok(Observed::Number(42.0))));
+}
+
+/// Wall expiry cannot satisfy a negative or a late host completion.
+/// Keep the raw outcome and preserve an independent infrastructure fault.
+#[test]
+fn expired_observations() {
+    let subject = Subject::with_timeout(Duration::ZERO).unwrap();
+    let options = CompileOptions::default();
+    for source in ["function", "42"] {
+        assert!(matches!(
+            subject.parse(source, options),
+            Err(Error::Timeout)
+        ));
+        assert!(matches!(
+            subject.compile(source, options),
+            Err(Error::Timeout)
+        ));
+    }
+    let run = subject.run(Grants::default(), |session| {
+        assert!(matches!(
+            session.script("throw 1"),
+            Err(Error::Fault(Fault::Cancelled))
+        ));
+        Ok(42)
+    });
+    assert!(matches!(run.result, Err(Error::Timeout)));
+    assert!(matches!(run.withheld(), Some(Ok(42))));
+    let fault = subject.run(Grants::default(), |_| {
+        Err::<(), _>(Error::Fault(Fault::Capacity))
+    });
+    assert!(matches!(fault.result, Err(Error::Fault(Fault::Capacity))));
+}
+
+/// A module job that never completes is cancelled outside guest handlers.
+/// Retain earlier output and permit the next independent request to complete.
+#[test]
+fn resumed_module_timeout() {
+    let subject = Subject::with_timeout(Duration::from_secs(2)).unwrap();
+    let run = subject.run(
+        Grants {
+            eval: false,
+            print: true,
+        },
+        |session| {
+            session.module(
+                "import { ready } from './dep.js'; await 1; print(ready); \
+             try { while (true) {} } catch (_) { print('caught'); } finally { print('late'); }",
+                &[("./dep.js", "export const ready = 'ready';")],
+            )
+        },
+    );
+    assert!(matches!(run.result, Err(Error::Timeout)), "{run:?}");
+    assert_eq!(run.output, b"ready\n".map(u16::from));
+    assert!(matches!(
+        subject.script("6 * 7"),
+        Ok(Observed::Number(42.0))
+    ));
+}
+
+/// A batch can identify the call that timed out and retain prior replies.
+/// Returning a completed batch despite that fault cannot grant credit.
+#[test]
+fn timed_out_call_preserves_its_position() {
+    let subject = Subject::with_timeout(Duration::from_secs(2)).unwrap();
+    let run = subject.run(Grants::default(), |session| {
+        let Observed::Object(callee) = session.script("(n => { while (n === 2) {} return n; })")?
+        else {
+            panic!("missing callable")
+        };
+        Ok([session.call(&callee, &[1.0]), session.call(&callee, &[2.0])])
+    });
+    assert!(matches!(run.result, Err(Error::Timeout)), "{run:?}");
+    assert!(matches!(
+        run.withheld(),
+        Some(Ok([Ok(Observed::Number(1.0)), Err(Error::Timeout)]))
+    ));
 }
 
 /// An unrelated pending Promise is never mistaken for a module
@@ -718,6 +822,68 @@ fn failed_prelude() {
     assert!(matches!(run.result, Err(Error::Setup(_))), "{run:?}");
 }
 
+/// Bulk buffer work exceeds the largest former profile allowance. A cached
+/// program uses the receiving session's fuel and cannot bypass a hard limit.
+#[test]
+fn upstream_fuel_follows_the_session() {
+    let source = r"
+        const b = new ArrayBuffer(1, {maxByteLength: 1048576});
+        const view = new Uint8Array(b);
+        for (let i = 0; i < 50; i++) {
+            b.resize(1048576);
+            view[0]++;
+            b.resize(1);
+        }
+        view[0];";
+    let options = CompileOptions::default();
+    let upstream = Subject::new().unwrap();
+    let compiled = upstream.compile(source, options).unwrap();
+    let cached = run(import_cache(
+        &Local,
+        source,
+        options,
+        &conformance_policy(),
+        &mut export_cache(&compiled),
+    ))
+    .unwrap();
+    let bounded = Subject::with_fuel(50_000_000).unwrap();
+    for code in [&compiled, &cached] {
+        let limited = bounded.run(Grants::default(), |session| session.execute(code));
+        assert!(matches!(limited.result, Err(Error::Quota(Resource::Fuel))));
+        let complete = upstream.run(Grants::default(), |session| session.execute(code));
+        assert!(matches!(complete.result, Ok(Observed::Number(50.0))));
+    }
+}
+
+/// Each kind of credit parks the same program outside its catch clause.
+/// Reusing that program in an upstream realm retains no fault or authority.
+#[test]
+fn upstream_memory_and_fuel_are_independent() {
+    let upstream = Subject::new().unwrap();
+    let program = upstream
+        .compile(
+            r"try {
+                const a = new Uint8Array(67108865);
+                a[67108864] = 37;
+                a[67108864];
+            } catch (_) { -1; }",
+            CompileOptions::default(),
+        )
+        .unwrap();
+    for limit in [Resource::MemoryBytes, Resource::Fuel] {
+        let mut policy = conformance_policy();
+        policy.set(limit, Policy::default().limit(limit));
+        let realm = Realm::new(&Local, &policy);
+        assert!(jillclimb_host::poll(realm.execute(&program)).is_pending());
+    }
+    let complete = upstream.run(Grants::default(), |session| session.execute(&program));
+    assert!(matches!(complete.result, Ok(Observed::Number(37.0))));
+    assert!(matches!(
+        upstream.script("eval('37')"),
+        Err(Error::Denied(Capability::StringCompilation))
+    ));
+}
+
 /// Long conformance assertions and sources still respect capability checks.
 /// Zero CPU credit allows setup and prevents guest execution.
 #[test]
@@ -735,6 +901,11 @@ fn profile_fuel() {
         subject.script("eval('1')"),
         Err(Error::Denied(Capability::StringCompilation))
     ));
+    let source = " ".repeat(1_048_577);
+    assert!(matches!(subject.script(&source), Ok(Observed::Undefined)));
+
+    let bounded = Subject::with_fuel(50_000_001).unwrap();
+    assert!(matches!(bounded.script("1+2"), Ok(Observed::Number(3.0))));
     assert!(matches!(
         subject.script(&format!("{}3", " ".repeat(1 << 20))),
         Ok(Observed::Number(3.0))

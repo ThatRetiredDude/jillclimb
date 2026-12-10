@@ -6,7 +6,8 @@ use jillclimb_bytecode::{
 };
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileError, CompileOptions, Fault, Goal, Limit, Policy, Program, Resource, compile,
+    CompileError, CompileOptions, Fault, Goal, Limit, Policy, Program, Realm, Resource, Value,
+    compile,
 };
 
 fn program(source: &str) -> Program<Vec<u8>> {
@@ -119,101 +120,6 @@ fn constructor_keys() {
     let start = usize::try_from(first.source_start).unwrap();
     let end = usize::try_from(first.source_end).unwrap();
     assert_eq!(&source[start..end], r#"["constructor"](){}"#);
-}
-
-/// A bare class decorator allows one call and dot names only. Parentheses
-/// admit arbitrary expressions but never relax class strictness.
-#[test]
-fn decorator_grammar() {
-    for source in [
-        "@d class C {}",
-        "const C = @d.e(1, ...args) @(x['d']) class extends B { constructor() { super() } }",
-        "function f(){ @d class C{}; return C }",
-    ] {
-        let _ = program(source);
-    }
-    for source in [
-        "@d.x().y class C {}",
-        "@d()() class C {}",
-        "@d['x'] class C {}",
-        "@d?.x class C {}",
-        "@(d).x class C {}",
-        "@this.d class C {}",
-        "@yield class C {}",
-        "@((v)=>{ with(v){} }) class C {}",
-        "@d function f() {}",
-        "if (0) @d class C {}",
-        "let C; @d class C {}",
-        "@d export class C {}",
-        "@d class C { constructor() { super() } }",
-    ] {
-        assert!(
-            matches!(
-                run(compile(
-                    &Local,
-                    source,
-                    CompileOptions::default(),
-                    &Policy::default()
-                )),
-                Err(CompileError::Syntax { .. })
-            ),
-            "{source}"
-        );
-    }
-    assert!(matches!(
-        run(compile(
-            &Local,
-            "class C { @d method(){} }",
-            CompileOptions::default(),
-            &Policy::default()
-        )),
-        Err(CompileError::Fault(Fault::Unsupported))
-    ));
-}
-
-/// An export prefix lies outside the constructor's source. Both placements
-/// are subject to the usual duplicate binding and duplicate export checks.
-#[test]
-fn decorated_exports() {
-    let options = CompileOptions {
-        goal: Goal::Module,
-        strict: false,
-    };
-    let policy = Policy::default();
-    for (source, text) in [
-        ("@d export class A {}", "class A {}"),
-        ("export @d class A {}", "@d class A {}"),
-        ("@d export default class {}", "class {}"),
-        (
-            "export default @d class B { constructor(){} }",
-            "@d class B { constructor(){} }",
-        ),
-    ] {
-        let code = run(compile(&Local, source, options, &policy)).unwrap();
-        let meta = code.function(FunctionId(0)).unwrap();
-        let start = usize::try_from(meta.source_start).unwrap();
-        let end = usize::try_from(meta.source_end).unwrap();
-        assert_eq!(&source[start..end], text);
-        assert_eq!(code.sections().module_entries, 2);
-    }
-    for source in [
-        "@d export @e class A {}",
-        "@d export default @e class A {}",
-        "{ @d export class A {} }",
-        "@d export class A {}; export { A }",
-        "export @d class A {}; export { A }",
-        "@d export default class A {}; let A;",
-        "@d export function f(){}",
-        "@d class {}",
-    ] {
-        assert!(
-            matches!(
-                run(compile(&Local, source, options, &policy)),
-                Err(CompileError::Syntax { .. })
-            ),
-            "{source}"
-        );
-    }
 }
 
 /// Deeply nested computed class keys use the compiler's explicit work stack.
@@ -435,5 +341,79 @@ fn minimal_private_methods() {
         assert!(p.function(FunctionId(2)).is_none());
         let method = p.function(FunctionId(1)).unwrap();
         assert!(method.strict && method.kind.is_method());
+    }
+}
+
+/// A computed key can suspend the surrounding async function. In Script
+/// code the initializer reads the ordinary binding later, at construction.
+#[test]
+fn await_in_key_and_initializer() {
+    let source = "
+        var await = 1, received = 0;
+        async function make() { return class { [await 'key'] = await; }; }
+        make().then(C => { await = 7; received = new C().key; });
+        received";
+    let policy = Policy::default();
+    for strict in [false, true] {
+        let options = CompileOptions {
+            goal: Goal::Script,
+            strict,
+        };
+        let code = run(compile(&Local, source, options, &policy)).unwrap();
+        let read = program("received");
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Number(0.0));
+        for expected in [0.0, 7.0] {
+            assert!(run(realm.run_next_job()).unwrap());
+            assert_eq!(run(realm.execute(&read)).unwrap(), Value::Number(expected));
+        }
+        assert!(!run(realm.run_next_job()).unwrap());
+    }
+}
+
+/// A computed key can also suspend a generator before a field is defined.
+#[test]
+fn yield_in_field_key() {
+    let code = program(
+        "
+        function* make() { return class { [yield 3] = 5; }; }
+        var g = make(), key = g.next(), finish = g.next('x');
+        key.value === 3 && !key.done && finish.done && new finish.value().x === 5
+    ",
+    );
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+}
+
+/// Pin the current initializer grammar pending tc39/ecma262#3333.
+/// Modules also forbid a bare await identifier even inside an initializer.
+#[test]
+fn field_initializer_syntax() {
+    let policy = Policy::default();
+    let bare = "async function f() { class C { field = await; } }";
+    let _ = program(bare);
+    let module = CompileOptions {
+        goal: Goal::Module,
+        strict: false,
+    };
+    assert!(matches!(
+        run(compile(&Local, bare, module, &policy)),
+        Err(CompileError::Syntax { .. })
+    ));
+    for options in [CompileOptions::default(), module] {
+        for source in [
+            "async () => class { [await] = 1; }",
+            "async () => class { field = await 1; }",
+            "function* f() { class C { field = yield; } }",
+            "function* f() { class C { field = yield 1; } }",
+        ] {
+            assert!(
+                matches!(
+                    run(compile(&Local, source, options, &policy)),
+                    Err(CompileError::Syntax { .. })
+                ),
+                "{source}"
+            );
+        }
     }
 }

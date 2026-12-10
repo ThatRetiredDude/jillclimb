@@ -4,7 +4,7 @@
 use core::convert::Infallible;
 
 use jillclimb_errors::BytecodeError;
-use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_records::{BinaryOp, Encoding, Function, FunctionId, INSTRUCTION_BYTES, Instruction};
 use jillclimb_sections::Image;
 
@@ -196,7 +196,7 @@ pub fn verify<H>(
     slots: &mut [VerificationSlot],
 ) -> Result<(), Fault<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
     walk(image, bytes, slots, |units| {
         if units == 0 {

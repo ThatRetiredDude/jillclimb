@@ -2,10 +2,16 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_lexer::identifier_chars;
 use jillclimb_parse_core::ParseError;
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Resource};
 use jillclimb_syntax::{Id, Kind, Legacy, Node};
+
+/// Synchronous name checks can stop the meter or report syntax errors.
+/// Host payloads belong only to the resolver boundary.
+type NameError = ParseError<Infallible>;
 
 struct Scopes<'a, H> {
     host: &'a H,
@@ -14,11 +20,27 @@ struct Scopes<'a, H> {
     nodes: &'a mut [Node],
 }
 
-impl<'a, H: Host> Scopes<'a, H> {
-    fn check(
+impl<'a, H: Cancellation> Scopes<'a, H> {
+    fn check<E>(
         &mut self,
-        private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::Error>>,
-    ) -> Result<(), ParseError<H::Error>> {
+        private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<E>>,
+    ) -> Result<(), ParseError<E>> {
+        let declarations = self.collect().map_err(ParseError::widen)?;
+        if declarations.deferred {
+            for index in 0..self.nodes.len() {
+                if let Some((node, name)) = self
+                    .reference(index, declarations.blocks)
+                    .map_err(ParseError::widen)?
+                    && !private(self.budget, name)?
+                {
+                    return Err(syntax(node));
+                }
+            }
+        }
+        self.finish(&declarations).map_err(ParseError::widen)
+    }
+
+    fn collect(&mut self) -> Result<Declarations, NameError> {
         let root =
             Id::new(self.nodes.len().checked_sub(1).ok_or_else(invalid)?).ok_or_else(invalid)?;
         let module = self.node(root)?.kind == Kind::Module;
@@ -41,24 +63,36 @@ impl<'a, H: Host> Scopes<'a, H> {
                 None => deferred |= kind == Kind::PrivateIdentifier,
             }
         }
-        if deferred {
-            for i in 0..self.nodes.len() {
-                let id = Id::new(i).ok_or_else(invalid)?;
-                let node = self.node(id)?;
-                if node.kind == Kind::BindingIdentifier
-                    && let Some((scope, Binding::Var)) = self.declaration(id)?
-                {
-                    self.check_var(id, scope, blocks)?;
-                } else if node.kind == Kind::PrivateIdentifier
-                    && self.private_declaration(id, node)?.is_none()
-                    && let Some(name) = self.outer_private(node)?
-                    && !private(self.budget, name)?
-                {
-                    return Err(syntax(node));
-                }
-            }
+        Ok(Declarations {
+            module: module.then_some(root),
+            deferred,
+            blocks,
+        })
+    }
+
+    /// Only an unresolved private name can invoke the caller of direct eval.
+    fn reference(
+        &mut self,
+        index: usize,
+        blocks: bool,
+    ) -> Result<Option<(Node, &'a str)>, NameError> {
+        let id = Id::new(index).ok_or_else(invalid)?;
+        let node = self.node(id)?;
+        if node.kind == Kind::BindingIdentifier
+            && let Some((scope, Binding::Var)) = self.declaration(id)?
+        {
+            self.check_var(id, scope, blocks)?;
+        } else if node.kind == Kind::PrivateIdentifier
+            && self.private_declaration(id, node)?.is_none()
+            && let Some(name) = self.outer_private(node)?
+        {
+            return Ok(Some((node, name)));
         }
-        if blocks {
+        Ok(None)
+    }
+
+    fn finish(&mut self, declarations: &Declarations) -> Result<(), NameError> {
+        if declarations.blocks {
             // The script's explicit variables are known now, including
             // declarations nested in later statements.
             for i in 0..self.nodes.len() {
@@ -69,7 +103,7 @@ impl<'a, H: Host> Scopes<'a, H> {
                 }
             }
         }
-        if module {
+        if let Some(root) = declarations.module {
             let mut item = self.node(root)?.first_child;
             while let Some(id) = item {
                 let node = self.node(id)?;
@@ -84,7 +118,7 @@ impl<'a, H: Host> Scopes<'a, H> {
 
     /// A catch parameter and the block it guards share a name check. The
     /// same applies to the parameters and top-level body of a function.
-    fn scope(&mut self, from: Id) -> Result<Id, ParseError<H::Error>> {
+    fn scope(&mut self, from: Id) -> Result<Id, NameError> {
         let mut current = self.node(from)?.parent;
         while let Some(id) = current {
             let node = self.node(id)?;
@@ -116,7 +150,7 @@ impl<'a, H: Host> Scopes<'a, H> {
 
     /// `BindingIdentifier` leaves exclude property names, references and the
     /// assignment-target forms of destructuring patterns.
-    fn declaration(&mut self, id: Id) -> Result<Option<(Id, Binding)>, ParseError<H::Error>> {
+    fn declaration(&mut self, id: Id) -> Result<Option<(Id, Binding)>, NameError> {
         let key = self.node(id)?;
         if key.kind == Kind::PrivateIdentifier {
             return self.private_declaration(id, key);
@@ -203,13 +237,13 @@ impl<'a, H: Host> Scopes<'a, H> {
         &mut self,
         id: Id,
         key: Node,
-    ) -> Result<Option<(Id, Binding)>, ParseError<H::Error>> {
+    ) -> Result<Option<(Id, Binding)>, NameError> {
         let node = self.node(key.parent.ok_or_else(invalid)?)?;
         let first = node.first_child == Some(id);
         if first
             && matches!(
                 node.kind,
-                Kind::Method | Kind::Getter | Kind::Setter | Kind::Field | Kind::AutoAccessor
+                Kind::Method | Kind::Getter | Kind::Setter | Kind::Field
             )
         {
             let mut scope = node.parent.ok_or_else(invalid)?;
@@ -246,7 +280,7 @@ impl<'a, H: Host> Scopes<'a, H> {
 
     // Only ClassBody introduces private names. The extends expression sees
     // enclosing class bodies, but cannot refer to its own declarations.
-    fn outer_private(&mut self, key: Node) -> Result<Option<&'a str>, ParseError<H::Error>> {
+    fn outer_private(&mut self, key: Node) -> Result<Option<&'a str>, NameError> {
         let name = self.name(key)?;
         let mut parent = key.parent;
         while let Some(id) = parent {
@@ -261,7 +295,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         Ok(Some(name))
     }
 
-    fn declare(&mut self, id: Id, scope: Id, kind: Binding) -> Result<(), ParseError<H::Error>> {
+    fn declare(&mut self, id: Id, scope: Id, kind: Binding) -> Result<(), NameError> {
         let node = self.node(id)?;
         let name = self.name(node)?;
         if kind == Binding::Lexical && identifier_chars(name).eq("let".chars()) {
@@ -296,7 +330,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         }
     }
 
-    fn allows_duplicates(&mut self, scope: Id, list: Id) -> Result<bool, ParseError<H::Error>> {
+    fn allows_duplicates(&mut self, scope: Id, list: Id) -> Result<bool, NameError> {
         let function = self.node(scope)?;
         let parameters = self.node(list)?;
         let body = self.node(parameters.next.ok_or_else(invalid)?)?;
@@ -322,12 +356,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         Ok(true)
     }
 
-    fn check_var(
-        &mut self,
-        id: Id,
-        mut scope: Id,
-        blocks: bool,
-    ) -> Result<(), ParseError<H::Error>> {
+    fn check_var(&mut self, id: Id, mut scope: Id, blocks: bool) -> Result<(), NameError> {
         let node = self.node(id)?;
         let name = self.name(node)?;
         loop {
@@ -362,7 +391,7 @@ impl<'a, H: Host> Scopes<'a, H> {
 
     /// Annex B.3.2 tests whether replacing this direct declaration by a var
     /// would be free of early errors. B.3.3 supplies a block for an if clause.
-    fn block_function(&mut self, id: Id, node: Node) -> Result<(), ParseError<H::Error>> {
+    fn block_function(&mut self, id: Id, node: Node) -> Result<(), NameError> {
         let parent = self.node(node.parent.ok_or_else(invalid)?)?;
         if parent.strict
             || node.legacy == Legacy::RepeatedFunction
@@ -404,12 +433,12 @@ impl<'a, H: Host> Scopes<'a, H> {
         }
     }
 
-    fn annotate(&mut self, id: Id, legacy: Legacy) -> Result<(), ParseError<H::Error>> {
+    fn annotate(&mut self, id: Id, legacy: Legacy) -> Result<(), NameError> {
         self.nodes.get_mut(id.index()).ok_or_else(invalid)?.legacy = legacy;
         Ok(())
     }
 
-    fn check_export(&mut self, root: Id, export: Node) -> Result<(), ParseError<H::Error>> {
+    fn check_export(&mut self, root: Id, export: Node) -> Result<(), NameError> {
         let mut child = export.first_child;
         while let Some(id) = child {
             let node = self.node(id)?;
@@ -441,7 +470,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         scope: Id,
         name: &str,
         inserting: Option<Binding>,
-    ) -> Result<Entry, ParseError<H::Error>> {
+    ) -> Result<Entry, NameError> {
         self.charge(name.len())?;
         let mut hash = scope.index();
         for ch in identifier_chars(name) {
@@ -480,7 +509,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         Err(invalid())
     }
 
-    fn store(&mut self, slot: Id, id: Id) -> Result<(), ParseError<H::Error>> {
+    fn store(&mut self, slot: Id, id: Id) -> Result<(), NameError> {
         self.nodes
             .get_mut(slot.index())
             .ok_or_else(invalid)?
@@ -488,7 +517,7 @@ impl<'a, H: Host> Scopes<'a, H> {
         Ok(())
     }
 
-    fn node(&mut self, id: Id) -> Result<Node, ParseError<H::Error>> {
+    fn node(&mut self, id: Id) -> Result<Node, NameError> {
         self.charge(1)?;
         let node = self.nodes.get(id.index()).ok_or_else(invalid)?;
         // Every parent and sibling traversal must advance, even if a link
@@ -501,17 +530,23 @@ impl<'a, H: Host> Scopes<'a, H> {
         Ok(*node)
     }
 
-    fn name(&mut self, node: Node) -> Result<&'a str, ParseError<H::Error>> {
+    fn name(&mut self, node: Node) -> Result<&'a str, NameError> {
         let name = node.token.text(self.source).ok_or_else(invalid)?;
         self.charge(name.len())?;
         Ok(name)
     }
 
-    fn charge(&mut self, amount: usize) -> Result<(), ParseError<H::Error>> {
+    fn charge(&mut self, amount: usize) -> Result<(), NameError> {
         self.budget
-            .charge(self.host, Resource::ParseWork, amount)
-            .map_err(ParseError::Fault)
+            .spend(self.host, Resource::ParseWork, amount)
+            .map_err(ParseError::from)
     }
+}
+
+struct Declarations {
+    module: Option<Id>,
+    deferred: bool,
+    blocks: bool,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -561,25 +596,25 @@ pub fn check<H>(
     budget: &mut Budget,
     source: &str,
     nodes: &mut [Node],
-) -> Result<(), ParseError<H::Error>>
+) -> Result<(), ParseError<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
     check_in(host, budget, source, nodes, |_, _| Ok(false))
 }
 
 /// Consult the caller of a direct eval only for free private names.
-pub fn check_in<H>(
+pub fn check_in<H, E>(
     host: &H,
     budget: &mut Budget,
     source: &str,
     nodes: &mut [Node],
-    private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::Error>>,
-) -> Result<(), ParseError<H::Error>>
+    private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<E>>,
+) -> Result<(), ParseError<E>>
 where
-    H: Host,
+    H: Cancellation,
 {
-    budget.charge(host, Resource::ParseWork, nodes.len())?;
+    budget.spend(host, Resource::ParseWork, nodes.len())?;
     let result = Scopes {
         host,
         budget,

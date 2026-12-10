@@ -18,8 +18,8 @@ use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Capability, Checkpoint, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
     Fault, Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleError, ModuleKey,
-    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ObjectHandle, PatternHost, Policy,
-    Program, Realm, Resource, Runtime, SnapshotError, Value, compile, export_cache, import_cache,
+    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ObjectHandle, Policy, Program,
+    Realm, Resource, Runtime, SnapshotError, Value, compile, export_cache, import_cache,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -136,7 +136,7 @@ impl Image {
 
     fn restore<'h, H>(&self, host: &'h H, policy: &Policy) -> Realm<'h, H>
     where
-        H: Runtime + PatternHost,
+        H: Runtime,
     {
         run(Realm::restore(
             host,

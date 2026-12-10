@@ -9,21 +9,31 @@ use std::task::{Context, Poll, Waker};
 use jillclimb_bytecode::FunctionId;
 use jillclimb_call::ErrorKind;
 use jillclimb_cursor::{Block, Cursor, Receiver};
-use jillclimb_environment::{EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_environment::{
+    EnvironmentAccess, EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments,
+};
+use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource};
 use jillclimb_value::{ObjectId, Value};
 
 struct Local;
 
-impl Host for Local {
-    type Error = Infallible;
-
-    fn cancelled(&self) -> bool {
+impl Cancellation for Local {
+    fn is_cancelled(&self) -> bool {
         false
     }
 }
 
+impl EnvironmentAccess for Local {
+    type EnvironmentError = Infallible;
+    type EnvironmentStorage = Self;
+
+    fn environment_provider(&self) -> &Self::EnvironmentStorage {
+        self
+    }
+}
+
 impl EnvironmentHost for Local {
+    type Error = Infallible;
     type EnvironmentBuffer = Vec<EnvironmentSlot>;
 
     async fn environment_buffer(
@@ -48,7 +58,7 @@ where
 /// when its base has a parent. Failed unwinds do not change the scope.
 #[test]
 fn bounded_unwind() {
-    let mut scopes = Environments::new();
+    let mut scopes = Environments::<Local>::new();
     let mut budget = Budget::new(&Policy::default());
     ready(scopes.reserve(&Local, &mut budget, 3)).unwrap();
     let mut cursor = Cursor::script();
@@ -100,7 +110,7 @@ fn function(scopes: &mut Environments<Local>, budget: &mut Budget) -> Cursor {
 /// Unwinding across the body restores the original variable environment.
 #[test]
 fn body_entry() {
-    let mut scopes = Environments::new();
+    let mut scopes = Environments::<Local>::new();
     let mut budget = Budget::new(&Policy::default());
     assert_eq!(
         ready(Cursor::script().enter_body(&Local, &mut budget, &mut scopes, false, false)),
@@ -149,7 +159,7 @@ fn body_growth_failure() {
     let bytes = 2 * size_of::<EnvironmentSlot>();
     policy.set(Resource::MemoryBytes, Limit::Finite(bytes));
     let mut budget = Budget::new(&policy);
-    let mut scopes = Environments::new();
+    let mut scopes = Environments::<Local>::new();
     ready(scopes.reserve(&Local, &mut budget, 2)).unwrap();
     let mut cursor = function(&mut scopes, &mut budget);
     ready(cursor.enter(&Local, &mut budget, &mut scopes, Block::Lexical)).unwrap();
@@ -169,7 +179,7 @@ fn body_growth_failure() {
 #[test]
 fn derived_returns() {
     let mut budget = Budget::new(&Policy::default());
-    let mut scopes = Environments::new();
+    let mut scopes = Environments::<Local>::new();
     ready(scopes.reserve(&Local, &mut budget, 2)).unwrap();
     let class = ObjectId::new(1);
     let object = ObjectId::new(2);
@@ -216,7 +226,7 @@ fn derived_returns() {
 /// child. It must retain the entire original frame, including the body scope.
 #[test]
 fn inconsistent_depth_cannot_publish_an_unwind() {
-    let mut scopes = Environments::new();
+    let mut scopes = Environments::<Local>::new();
     let mut budget = Budget::new(&Policy::default());
     let mut frame = function(&mut scopes, &mut budget);
     ready(frame.enter_body(&Local, &mut budget, &mut scopes, true, true)).unwrap();
@@ -252,7 +262,7 @@ fn derived_return_checks_the_retained_activation() {
     let other = ObjectId::new(2);
     let receiver = ObjectId::new(3);
     let object = Value::Object(receiver);
-    let mut scopes = Environments::new();
+    let mut scopes = Environments::<Local>::new();
     let mut budget = Budget::new(&Policy::default());
     ready(scopes.reserve(&Local, &mut budget, 4)).unwrap();
     let mut activation = |callee, this, target| {

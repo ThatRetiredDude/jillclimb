@@ -1,11 +1,11 @@
-//! Integer storage views that change length *after* admission.
+//! Integer storage views that change length or backing after admission.
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -27,6 +27,7 @@ enum Change {
 struct Services {
     next: Mutex<Option<(Change, isize)>>,
     retained: Arc<AtomicIsize>,
+    redirect: Arc<AtomicUsize>,
 }
 
 impl Host for Services {
@@ -46,6 +47,7 @@ impl BigIntHost for Services {
             count,
             change: self.next.lock().unwrap().take(),
             retained: Arc::clone(&self.retained),
+            redirect: Arc::clone(&self.redirect),
             writes: 0,
             prepared: AtomicBool::new(false),
         })
@@ -57,12 +59,21 @@ struct Buffer {
     count: usize,
     change: Option<(Change, isize)>,
     retained: Arc<AtomicIsize>,
+    redirect: Arc<AtomicUsize>,
     writes: usize,
     prepared: AtomicBool,
 }
 
 impl AsRef<[u32]> for Buffer {
     fn as_ref(&self) -> &[u32] {
+        // Switch a single allocation to a plausible table after the fill.
+        if self.writes > 1 && self.redirect.load(Ordering::Relaxed) == self.count {
+            match self.count {
+                2 => return &[2, 19],
+                4 => return &[2, 4, 7, 19],
+                _ => {}
+            }
+        }
         let delta = match self.change {
             Some((Change::Read, n)) if self.writes > 1 => n,
             Some((Change::Commit, n))
@@ -100,6 +111,25 @@ impl Reader for Stream {
     type Error = Infallible;
     fn read(&mut self) -> Result<Option<Atom>, Infallible> {
         Ok(self.0.pop_front())
+    }
+}
+
+struct Inline;
+
+impl Host for Inline {
+    type Error = Infallible;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+impl BigIntHost for Inline {
+    type BigIntBuffer = [u32; 2];
+
+    async fn bigint_buffer(&self, count: usize) -> Result<[u32; 2], Infallible> {
+        assert_eq!(count, 2);
+        Ok([0; 2])
     }
 }
 
@@ -271,5 +301,99 @@ fn changed_retained_extent_prevents_publication() {
             assert!(!store.contains(BigIntId::new(2)));
             assert_eq!(budget.used(Resource::MemoryBytes), 8);
         }
+    }
+}
+
+/// Neither growth nor restore can accept a different, correctly sized
+/// table in place of the one that received the words.
+#[test]
+fn bind_appended_and_restored_words() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let mut budget = Budget::new(&policy);
+        let mut store = BigInts::new();
+        host.redirect.store(2, Ordering::Relaxed);
+        assert_eq!(
+            ready(store.intern64(&host, &mut budget, 7, false)),
+            Err(Fault::Capacity)
+        );
+        assert!(!store.contains(BigIntId::new(1)));
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+
+        host.redirect.store(0, Ordering::Relaxed);
+        let id = ready(store.intern64(&host, &mut budget, 7, false)).unwrap();
+        let mut stream = Stream::default();
+        let mut out = Encoder::new(&host, &mut stream, &budget, 1).unwrap();
+        store.write_snapshot(&mut out).unwrap();
+        let checkpoint = out.finish().unwrap();
+        let mut copy = stream.clone();
+        host.redirect.store(2, Ordering::Relaxed);
+        let (mut input, mut target) =
+            Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            ready(BigInts::read_snapshot(&host, &mut target, &mut input)),
+            Err(SnapshotError::Fault(Fault::Capacity))
+        ));
+        assert_eq!(target.used(Resource::MemoryBytes), 0);
+
+        host.redirect.store(0, Ordering::Relaxed);
+        let (mut input, mut target) =
+            Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+        let restored = ready(BigInts::read_snapshot(&host, &mut target, &mut input)).unwrap();
+        input.finish().unwrap();
+        assert_eq!(restored.bits64(id), Ok(7));
+        host.redirect.store(2, Ordering::Relaxed);
+        assert_eq!(restored.bits64(id), Err(Fault::Capacity));
+    }
+}
+
+/// Recheck the reused ID or both sides of a storage transfer immediately
+/// before publication. A refused transfer keeps the old charge and ID.
+#[test]
+fn staged_writes_require_both_backings() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let mut budget = Budget::new(&policy);
+        let mut store = BigInts::new();
+        let id = ready(store.intern64(&host, &mut budget, 7, false)).unwrap();
+        for (value, size) in [(7, 2), (8, 2), (8, 4)] {
+            let staged = ready(store.prepare64(&host, &mut budget, value, false)).unwrap();
+            let mut published = false;
+            host.redirect.store(size, Ordering::Relaxed);
+            let result = staged.commit_if(|| {
+                published = true;
+                true
+            });
+            assert_eq!(result, Err(Fault::Capacity));
+            assert!(!published);
+            assert_eq!(budget.used(Resource::MemoryBytes), 8);
+
+            host.redirect.store(0, Ordering::Relaxed);
+            assert!(!store.contains(BigIntId::new(2)));
+            assert_eq!(store.bits64(id), Ok(7));
+        }
+        assert_eq!(ready(store.intern64(&host, &mut budget, 7, false)), Ok(id));
+        let next = ready(store.intern64(&host, &mut budget, 8, false)).unwrap();
+        assert_eq!(next, BigIntId::new(2));
+        assert_eq!(store.bits64(next), Ok(8));
+    }
+}
+
+/// Inline storage moves with a provisional result and again when its owner
+/// changes threads. The move preserves the interned identity and charge.
+#[test]
+fn moved_inline_table_reuses_its_id() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut store = BigInts::new();
+        let staged = ready(store.prepare64(&Inline, &mut budget, 7, false)).unwrap();
+        let id = std::thread::scope(|s| s.spawn(|| staged.commit(|| {})).join().unwrap()).unwrap();
+        let mut moved = Box::new(store);
+        assert_eq!(moved.bits64(id), Ok(7));
+        assert_eq!(
+            ready(moved.intern64(&Inline, &mut budget, 7, false)),
+            Ok(id)
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 8);
     }
 }

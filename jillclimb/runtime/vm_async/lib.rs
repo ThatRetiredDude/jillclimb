@@ -8,20 +8,20 @@ use jillclimb_await_pair::Handlers;
 use jillclimb_bytecode::{Register, Target};
 use jillclimb_call::{Arguments, CallStep};
 use jillclimb_cursor::{AsyncBody, Cursor};
-use jillclimb_frames::Stack;
+use jillclimb_frames::{Stack, StackHost};
 use jillclimb_heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::{JobHost, Jobs, Reactions, Resumption, Settlement};
-use jillclimb_policy::Fault;
+use jillclimb_policy::{Fault, Host};
 use jillclimb_programs::{ProgramHost, Programs};
-use jillclimb_suspension::{SuspensionHost, Suspensions};
+use jillclimb_suspension::{SuspensionAccess, Suspensions};
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_vm_call::{Activation, AfterAsync, Async, Flow, Resume};
 use jillclimb_vm_flow::write;
 
 pub struct Functions<'a, H>
 where
-    H: HeapHost + JobHost + ProgramHost + SuspensionHost<Activation>,
+    H: HeapHost + JobHost + ProgramHost + SuspensionAccess<Activation>,
 {
     pub host: &'a H,
     pub heap: &'a mut Heap<H>,
@@ -32,7 +32,11 @@ where
 
 impl<H> Functions<'_, H>
 where
-    H: HeapHost + JobHost + ProgramHost + SuspensionHost<Activation>,
+    H: HeapHost
+        + JobHost
+        + ProgramHost
+        + StackHost<Activation, StackError = <H as Host>::Error>
+        + SuspensionAccess<Activation>,
 {
     pub async fn run(
         &mut self,

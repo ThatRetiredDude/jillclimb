@@ -7,9 +7,10 @@ use core::pin::pin;
 use jillclimb_bigint_store::BigIntHost;
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{Call, CallStep};
+use jillclimb_clock::ClockHost;
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::Builtin;
-use jillclimb_policy::Fault;
+use jillclimb_policy::{Fault, Host};
 use jillclimb_shared_wait::Agent;
 use jillclimb_value::Value;
 use jillclimb_view_access::Views;
@@ -57,7 +58,7 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BufferHost + BigIntHost,
+    H: HeapHost + BufferHost + BigIntHost + ClockHost<<H as Host>::Error>,
 {
     let mut output = Err(Fault::InvalidState);
     if let Some(target) = jillclimb_view_reflect::Target::select(state.heap, method, call)? {
@@ -138,7 +139,7 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + BufferHost + BigIntHost,
+    H: HeapHost + BufferHost + BigIntHost + ClockHost<<H as Host>::Error>,
 {
     let mut output = Err(Fault::InvalidState);
     match next {

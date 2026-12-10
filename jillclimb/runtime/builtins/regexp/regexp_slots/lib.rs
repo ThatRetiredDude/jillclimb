@@ -1,6 +1,7 @@
 //! Validation and atomic changes to the internal slots of regular expressions.
 #![no_std]
 
+use core::convert::Infallible;
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, ErrorKind};
@@ -9,10 +10,10 @@ use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_regexp::{Error, Flags, Pattern, Syntax};
-use jillclimb_regexp_host::{PatternExtent, PatternHost, PatternSlot};
+use jillclimb_regexp_host::{PatternAccess, PatternBuffer, PatternExtent, PatternSlot, fault};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -52,25 +53,51 @@ impl<'a> PatternSource<'a> {
         &self,
         host: &H,
         budget: &'b mut Budget,
-    ) -> Result<(H::PatternBuffer, Reservation<'b>), Fault<H::Error>>
+    ) -> Result<(Prepared<'a>, PatternBuffer<H>, Reservation<'b>), Fault<H::PatternError>>
     where
-        H: PatternHost,
+        H: PatternAccess,
     {
-        let count = PatternExtent::for_units(self.units.len())
-            .map_err(Fault::widen)?
-            .slots();
-        budget.charge_fuel(host, count).await?;
-        pin!(budget.storage(host, count, || host.regexp_pattern(count))).await
+        let prepared = match pin!(self.prepare(host, budget)).await {
+            Ok(prepared) => prepared,
+            Err(error) => return Err(error.widen()),
+        };
+        match pin!(prepared.extent.reserve(host, budget)).await {
+            Ok((slots, guard)) => Ok((prepared, slots, guard)),
+            Err(error) => Err(error),
+        }
     }
 
+    async fn prepare(
+        self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+    ) -> Result<Prepared<'a>, Fault<Infallible>> {
+        // Prepay for the full spelling, including the sizing scan.
+        let work = PatternExtent::for_units(self.units.len())?;
+        budget.fuel(host, work.slots()).await.map_err(Stop::fault)?;
+        let extent = PatternExtent::for_pattern(self.units, self.flags, || budget.poll(host))?;
+        Ok(Prepared {
+            source: self,
+            extent,
+        })
+    }
+}
+
+/// Keep the measured extent with the same borrowed source across suspension.
+pub struct Prepared<'a> {
+    source: PatternSource<'a>,
+    extent: PatternExtent,
+}
+
+impl Prepared<'_> {
     pub fn parse_original<'n, H>(
         self,
         host: &H,
         budget: &mut Budget,
         slots: &'n mut [PatternSlot],
-    ) -> Result<Pattern<'n>, Fault<H::Error>>
+    ) -> Result<Pattern<'n>, Fault<Infallible>>
     where
-        H: Host,
+        H: Cancellation,
     {
         self.parse(host, budget, slots)?.ok_or(Fault::InvalidState)
     }
@@ -81,9 +108,9 @@ impl<'a> PatternSource<'a> {
         host: &H,
         budget: &mut Budget,
         slots: &'n mut [PatternSlot],
-    ) -> Result<Option<Pattern<'n>>, Fault<H::Error>>
+    ) -> Result<Option<Pattern<'n>>, Fault<Infallible>>
     where
-        H: Host,
+        H: Cancellation,
     {
         Ok(self.check(host, budget, slots)?.ok())
     }
@@ -93,21 +120,20 @@ impl<'a> PatternSource<'a> {
         host: &H,
         budget: &mut Budget,
         slots: &'n mut [PatternSlot],
-    ) -> Result<Result<Pattern<'n>, Syntax>, Fault<H::Error>>
+    ) -> Result<Result<Pattern<'n>, Syntax>, Fault<Infallible>>
     where
-        H: Host,
+        H: Cancellation,
     {
-        budget.check(host)?;
+        budget.poll(host).map_err(Stop::fault)?;
         // The host supplied a new mutable view after reserve checked the
         // buffer. The pattern borrows this exact view for its whole lifetime.
-        let extent = PatternExtent::for_units(self.units.len()).map_err(Fault::widen)?;
-        let slots = extent.view(slots).map_err(Fault::widen)?;
-        match jillclimb_regexp::parse(self.units, self.flags, slots, || {
+        let slots = self.extent.view(slots)?;
+        match jillclimb_regexp::parse(self.source.units, self.source.flags, slots, || {
             budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
         }) {
             Ok(pattern) => Ok(Ok(pattern)),
             Err(Error::Syntax(cause)) => Ok(Err(cause)),
-            Err(error) => Err(fault(error).widen()),
+            Err(error) => Err(fault(error)),
         }
     }
 }
@@ -207,7 +233,7 @@ impl Target {
         flags: Option<Value>,
     ) -> Result<BuiltinStep, Fault<H::Error>>
     where
-        H: HeapHost + PatternHost,
+        H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
     {
         let Some(source) = Argument::new(source)? else {
             return Ok(TYPE_ERROR);
@@ -217,8 +243,11 @@ impl Target {
         };
         let syntax = if let Some(text) = PatternSource::new(source.units(heap)?, flags.units(heap)?)
         {
-            let (mut storage, mut guard) = pin!(text.reserve(host, budget)).await?;
-            text.check(host, &mut guard, storage.as_mut())?.err()
+            let (text, mut storage, mut guard) = pin!(text.reserve(host, budget)).await?;
+            match text.check(host, &mut guard, storage.as_mut()) {
+                Ok(result) => result.err(),
+                Err(error) => return Err(error.widen()),
+            }
         } else {
             Some(Syntax::Pattern)
         };
@@ -384,7 +413,7 @@ pub async fn create<H>(
     flags: StringId,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + PatternHost,
+    H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
 {
     budget.check(host)?;
     let prototype = heap.intrinsic(Intrinsic::RegExpPrototype)?;
@@ -402,14 +431,4 @@ where
         )
     )
     .await
-}
-
-pub fn fault<E>(error: Error<Fault<E>>) -> Fault<E> {
-    match error {
-        Error::Work(fault) => fault,
-        Error::Syntax(_) | Error::InvalidState => Fault::InvalidState,
-        Error::Capacity => Fault::Capacity,
-        Error::Overflow => Fault::Overflow,
-        Error::Unsupported => Fault::Unsupported,
-    }
 }

@@ -129,22 +129,43 @@ where
     H: HeapHost,
 {
     budget.charge_fuel(host, 1).await?;
+    let mut step = Err(Fault::InvalidState);
     match next.0 {
         Next::Lazy(next) => {
-            let step = pin!(next.resume(host, budget, heap, result)).await?;
-            Ok(step.map_resume(|r| Resume(Next::Lazy(r))))
+            pin!(jillclimb_call::wrap(
+                pin!(next.resume(host, budget, heap, result)),
+                |r| Resume(Next::Lazy(r)),
+                &mut step
+            ))
+            .await;
+            step
         }
         Next::Visit(next) => {
-            let step = next.resume(host, budget, heap, result)?;
-            Ok(step.map_resume(|r| Resume(Next::Visit(r))))
+            pin!(jillclimb_call::wrap(
+                pin!(next.resume(host, budget, heap, result)),
+                |r| Resume(Next::Visit(r)),
+                &mut step
+            ))
+            .await;
+            step
         }
         Next::Write(next) => {
-            let step = pin!(next.resume(host, budget, heap, result)).await?;
-            Ok(step.map_resume(|r| Resume(Next::Write(r))))
+            pin!(jillclimb_call::wrap(
+                pin!(next.resume(host, budget, heap, result)),
+                |r| Resume(Next::Write(r)),
+                &mut step
+            ))
+            .await;
+            step
         }
         Next::Wrap(next) => {
-            let step = pin!(next.resume(host, budget, heap, result)).await?;
-            Ok(step.map_resume(|r| Resume(Next::Wrap(r))))
+            pin!(jillclimb_call::wrap(
+                pin!(next.resume(host, budget, heap, result)),
+                |r| Resume(Next::Wrap(r)),
+                &mut step
+            ))
+            .await;
+            step
         }
         Next::Prototype(target) => match result {
             Ok(value) => {

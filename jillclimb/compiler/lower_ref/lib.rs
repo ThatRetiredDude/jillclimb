@@ -3,10 +3,10 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{
-    BinaryOp, CodeHost, Condition, ConstantId, Cursor, Forward, Instruction, Register, UnaryOp,
+use jillclimb_lower_core::{
+    BinaryOp, Condition, ConstantId, Cursor, Emitter, Forward, Instruction, Pass, PatternMode,
+    Register, Slot, Task, UnaryOp,
 };
-use jillclimb_lower_core::{Pass, PatternMode, Slot, Task};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Id, Kind, Node};
 
@@ -17,21 +17,22 @@ pub struct Step {
     action: Action,
     strict: bool,
     reference: Reference,
+    result: ResultUse,
 }
 
 impl Step {
-    pub fn resume<H, F>(
+    pub fn resume<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let reference = self.reference;
         let value = reference.value(pass, dst)?;
-        if value != dst {
+        if value != dst && self.result == ResultUse::Value {
             pass.push(dst, Task::Emit(Instruction::Move { dst, src: value }))?;
         }
         // Only a read-modify-write performs GetValue before the RHS. It also
@@ -51,7 +52,7 @@ impl Step {
                 pass.emit(Instruction::ToPropertyKey { dst: key, src: key })?;
                 pass.patch(skip, pass.current())?;
             }
-            pass.emit(reference.get(value))?;
+            pass.emit(reference.get(value, pass.strict_read(self.strict)))?;
         }
         match self.action {
             Action::Set(rhs) | Action::Logical(_, rhs) => {
@@ -86,12 +87,18 @@ impl Step {
                 pass.push(right, Task::Node(rhs))
             }
             Action::Update { op, postfix } => {
-                let next = if postfix { pass.after(value)? } else { value };
-                pass.emit(Instruction::Unary {
-                    dst: value,
-                    op: UnaryOp::ToNumeric,
-                    src: value,
-                })?;
+                // Increment and decrement already perform ToNumeric. Preserve
+                // the converted old value only when the caller needs it.
+                let next = if postfix && self.result == ResultUse::Value {
+                    pass.emit(Instruction::Unary {
+                        dst: value,
+                        op: UnaryOp::ToNumeric,
+                        src: value,
+                    })?;
+                    pass.after(value)?
+                } else {
+                    value
+                };
                 pass.emit(Instruction::Unary {
                     dst: next,
                     op,
@@ -102,6 +109,12 @@ impl Step {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum ResultUse {
+    Value,
+    Discard,
 }
 
 #[derive(Clone, Copy)]
@@ -127,13 +140,13 @@ pub enum Reference {
 
 impl Reference {
     /// Leave the receiver and any evaluated key live across the store.
-    pub fn value<H, F>(
+    pub fn value<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
     ) -> Result<Register, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         match self {
@@ -144,9 +157,13 @@ impl Reference {
         }
     }
 
-    pub const fn get(self, dst: Register) -> Instruction {
+    pub const fn get(self, dst: Register, strict: bool) -> Instruction {
         match self {
-            Self::Name { reference, .. } => Instruction::GetResolved { dst, reference },
+            Self::Name { reference, .. } => Instruction::GetResolved {
+                dst,
+                reference,
+                strict,
+            },
             Self::Property { object, key } => Instruction::GetProperty { dst, object, key },
             Self::Private { object, name } => Instruction::GetPrivate { dst, object, name },
             Self::Super { receiver, .. } => Instruction::GetSuper {
@@ -191,13 +208,14 @@ enum Action {
     Update { op: UnaryOp, postfix: bool },
 }
 
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn start<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
+    result: ResultUse,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let lhs = node.first_child.ok_or(Fault::InvalidState)?;
@@ -237,6 +255,7 @@ where
         action,
         strict: node.strict,
         reference,
+        result,
     };
     let id = pass.ungroup(lhs)?;
     if pass.node(id)?.kind == Kind::Call {
@@ -270,14 +289,14 @@ where
 
 /// Evaluate the receiver and any public key before resuming a write or
 /// pattern transfer. A private spelling always stays in the constant pool.
-pub fn member<H, F, T>(
-    pass: &mut Pass<'_, H, F>,
+pub fn member<W, F, T>(
+    pass: &mut Pass<'_, W, F>,
     object: Register,
     node: Node,
     then: impl FnOnce(Reference) -> T,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<T>,
 {
     let base = node.first_child.ok_or(Fault::InvalidState)?;

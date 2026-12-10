@@ -7,15 +7,13 @@ use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use jillclimb_parse_core::ParseError;
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
-use jillclimb_syntax::{Id, Kind, Node, Span};
+use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource};
+use jillclimb_syntax::{Id, Kind, Legacy, Node, Span};
 
 struct CancelAfter(AtomicUsize);
 
-impl Host for CancelAfter {
-    type Error = Infallible;
-
-    fn cancelled(&self) -> bool {
+impl Cancellation for CancelAfter {
+    fn is_cancelled(&self) -> bool {
         self.0
             .fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1))
             .is_err()
@@ -264,7 +262,7 @@ fn private_membership_scope() {
             nodes[5].kind = owner;
             let original = nodes;
             let seen = AtomicUsize::new(0);
-            let result = jillclimb_parse_scope::check_in(
+            let result = jillclimb_parse_scope::check_in::<_, Infallible>(
                 &host,
                 &mut budget,
                 source,
@@ -279,5 +277,85 @@ fn private_membership_scope() {
             assert_eq!(seen.load(Relaxed), calls);
             assert_eq!(nodes, original);
         }
+    }
+}
+
+/// An unresolved private name or a failing resolver rolls back even an
+/// earlier overridden function. Retry may reuse the same tree and budget.
+#[test]
+fn private_lookup_after_overrides() {
+    let source = "f f #key in o";
+    let mut tree = [Node::default(); 8];
+    for (index, kind, start, end, parent) in [
+        (0, Kind::BindingIdentifier, 0, 1, 1),
+        (2, Kind::BindingIdentifier, 2, 3, 3),
+        (4, Kind::PrivateIdentifier, 4, 8, 6),
+        (5, Kind::Identifier, 12, 13, 6),
+    ] {
+        tree[index].kind = kind;
+        tree[index].token = Span { start, end };
+        tree[index].parent = Id::new(parent);
+    }
+    for (index, child, next) in [(1, 0, 3), (3, 2, 6)] {
+        tree[index].kind = Kind::FunctionDeclaration;
+        tree[index].first_child = Id::new(child);
+        tree[index].next = Id::new(next);
+        tree[index].parent = Id::new(7);
+    }
+    tree[4].next = Id::new(5);
+    tree[6].kind = Kind::Binary;
+    tree[6].token = Span { start: 9, end: 11 };
+    tree[6].first_child = Id::new(4);
+    tree[6].parent = Id::new(7);
+    tree[7].kind = Kind::Script;
+    tree[7].first_child = Id::new(1);
+    let host = CancelAfter(AtomicUsize::new(usize::MAX));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut nodes = tree;
+        let missing = jillclimb_parse_scope::check(&host, &mut budget, source, &mut nodes);
+        assert_eq!(missing, Err(ParseError::Syntax(4)));
+        assert_eq!(nodes, tree);
+        let spent = budget.used(Resource::ParseWork);
+
+        let refused = jillclimb_parse_scope::check_in::<_, Infallible>(
+            &host,
+            &mut budget,
+            source,
+            &mut nodes,
+            |_, name| {
+                assert_eq!(name, "#key");
+                Err(Fault::Capacity)
+            },
+        );
+        assert_eq!(refused, Err(ParseError::Fault(Fault::Capacity)));
+        assert_eq!(nodes, tree);
+        assert_eq!(budget.used(Resource::ParseWork), 2 * spent);
+
+        let resolver =
+            jillclimb_parse_scope::check_in(&host, &mut budget, source, &mut nodes, |_, _| {
+                Err(Fault::Host(std::io::ErrorKind::PermissionDenied))
+            });
+        assert_eq!(
+            resolver,
+            Err(ParseError::Fault(Fault::Host(
+                std::io::ErrorKind::PermissionDenied
+            )))
+        );
+        assert_eq!(nodes, tree);
+        assert_eq!(budget.used(Resource::ParseWork), 3 * spent);
+
+        jillclimb_parse_scope::check_in::<_, Infallible>(
+            &host,
+            &mut budget,
+            source,
+            &mut nodes,
+            |_, name| Ok(name == "#key"),
+        )
+        .unwrap();
+        assert!(budget.used(Resource::ParseWork) > 3 * spent);
+        assert_eq!(nodes[1].legacy, Legacy::Overridden);
+        nodes[1].legacy = Legacy::None;
+        assert_eq!(nodes, tree);
     }
 }

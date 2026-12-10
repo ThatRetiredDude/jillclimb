@@ -7,6 +7,7 @@ host_test(
         "//jillclimb",
         "//jillclimb/runtime/bytecode/cache",
         "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
     ],
 )
 

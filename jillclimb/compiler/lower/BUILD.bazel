@@ -10,9 +10,7 @@ interpreter_library(
     deps = [
         "//jillclimb/compiler/lower_binding",
         "//jillclimb/compiler/lower_class",
-        "//jillclimb/compiler/lower_class_method",
         "//jillclimb/compiler/lower_core",
-        "//jillclimb/compiler/lower_decorator",
         "//jillclimb/compiler/lower_expr",
         "//jillclimb/compiler/lower_function",
         "//jillclimb/compiler/lower_literal",

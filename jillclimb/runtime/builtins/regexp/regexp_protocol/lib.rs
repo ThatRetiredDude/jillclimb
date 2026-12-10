@@ -9,8 +9,8 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::RegExpMethod;
-use jillclimb_policy::{Budget, Fault};
-use jillclimb_regexp_exec::MatchHost;
+use jillclimb_policy::{Budget, Fault, Host};
+use jillclimb_regexp_exec::RegExpAccess;
 use jillclimb_regexp_index::Modes;
 use jillclimb_regexp_steps::Op;
 use jillclimb_regexp_symbols::TextProtocol;
@@ -50,7 +50,7 @@ impl Input {
         check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let step = if let Some(after) = after {
             pin!(jillclimb_regexp_steps::resume(
@@ -275,7 +275,7 @@ pub async fn begin<H>(
     check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
@@ -325,7 +325,7 @@ pub async fn resume<H>(
     check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let value = match result {
@@ -398,7 +398,7 @@ async fn drive<H>(
     mut action: Action,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     loop {
         if !matches!(action, Action::Call(_)) {

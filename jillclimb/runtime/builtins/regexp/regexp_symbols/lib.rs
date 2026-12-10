@@ -8,9 +8,9 @@ use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::RegExpMethod;
-use jillclimb_policy::{Budget, Fault, Reservation};
+use jillclimb_policy::{Budget, Fault, Host, Reservation};
 use jillclimb_regexp::Pattern;
-use jillclimb_regexp_exec::{Match, MatchHost, MatchStack, native_exec};
+use jillclimb_regexp_exec::{Match, MatchStack, RegExpAccess, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
 use jillclimb_regexp_index::{Modes, advance};
 use jillclimb_regexp_instance::{LastIndex, PatternSource, read, reset};
@@ -65,7 +65,7 @@ impl Operation {
         mut size: List,
     ) -> Result<BuiltinStep, Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let ObjectKind::RegExp { source, flags, .. } = heap.kind(receiver)? else {
             let write = match self {
@@ -86,8 +86,11 @@ impl Operation {
         }
         native_exec(host, budget, heap, receiver)?;
         let original = PatternSource::original(heap, source, flags)?;
-        let (mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
-        let pattern = original.parse_original(host, &mut guard, slots.as_mut())?;
+        let (original, mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
+        let pattern = match original.parse_original(host, &mut guard, slots.as_mut()) {
+            Ok(pattern) => pattern,
+            Err(error) => return Err(error.widen()),
+        };
         let mut stack = MatchStack::empty();
         let mut scan = Scan {
             pattern,
@@ -234,12 +237,12 @@ impl Scan<'_> {
         host: &H,
         guard: &mut Reservation<'_>,
         heap: &mut Heap<H>,
-        stack: &mut MatchStack<H>,
+        stack: &mut MatchStack<H::MatchBuffer>,
         list: &mut List,
         total: u32,
     ) -> Result<(), Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let mut index = 0;
         loop {
@@ -275,7 +278,7 @@ pub async fn collect<H>(
     unicode: bool,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     if !matches!(heap.kind(receiver)?, ObjectKind::RegExp { .. }) {
         return Err(Fault::Unsupported);
@@ -316,7 +319,7 @@ pub async fn call<H>(
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = call.receiver else {

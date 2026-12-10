@@ -9,12 +9,12 @@ use jillclimb_heap::{
     Heap, HeapHost, JointItem, JointKind, ObjectKind, PropertyRead, ZipMode, snapshot_keys,
 };
 use jillclimb_intrinsic::{IteratorMethod, ReflectMethod, WellKnownSymbol};
-use jillclimb_iterator_record::{Progress, Protocol, Record};
+use jillclimb_iterator_argument::Rejection;
+use jillclimb_iterator_record::{Checked, Progress, Protocol, Record};
 use jillclimb_key_list::Array;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
-const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const NORMAL: BuiltinStep = BuiltinStep::Return(Value::Undefined);
 const WIDTH: usize = 4;
 
@@ -74,17 +74,10 @@ impl Resume {
                     } else {
                         Protocol::Iterable
                     };
-                    let progress = protocol.object(host, budget, heap, source)?;
-                    Action::Progress(phase, progress)
+                    build.checked(phase, protocol.check(host, budget, heap, source)?)
                 }
-                Request::Publish => {
-                    let slots = size(build.count)?.checked_add(1).ok_or(Fault::Overflow)?;
-                    pin!(heap.reserve(host, budget, slots, 0)).await?;
-                    let id =
-                        heap.create_joint_iterator(host, budget, build.kind(), build.count, |i| {
-                            captured(rows, i)
-                        })?;
-                    return Ok(complete(BuiltinStep::Return(Value::Object(id))));
+                Request::Finish(outcome) => {
+                    return pin!(build.finish(host, budget, heap, rows, outcome)).await;
                 }
                 Request::Step(step) => return Ok(step),
             };
@@ -124,8 +117,8 @@ impl Resume {
                 (build, action)
             }
             Pending::Iterator(build, phase, pending) => {
-                let progress = pending.resume(host, budget, heap, result)?;
-                (build, Action::Progress(phase, progress))
+                let progress = pending.check(host, budget, heap, result)?;
+                (build, build.checked(phase, progress))
             }
             Pending::Close(outer, next) => {
                 let step = next.resume(host, budget, heap, result, |i| closing(rows, outer, i))?;
@@ -194,54 +187,41 @@ impl Build {
         H: HeapHost,
     {
         loop {
-            budget.charge(host, Resource::Fuel, 1)?;
+            if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+                return Err(stop.fault());
+            }
+            // One result slot for transitions carrying a typed host error.
             action = match action {
                 Action::Collect => match self.shape {
                     Shape::Concat => {
                         if !call.args.is_empty() {
                             return self.prepare(call.args.len(), Prepared::Concat);
                         }
-                        Action::Finish
+                        Ok(Action::Finish)
                     }
-                    Shape::Zip => Action::Open(Phase::Outer, call.arg(0)),
-                    Shape::Keyed => {
-                        let source = object(call.arg(0))?;
-                        if protected(heap.kind(source)?) {
-                            Action::Read(Field::OwnKeys(source))
-                        } else {
-                            Action::KeyList(Keys::Ordinary(source))
-                        }
-                    }
+                    Shape::Zip => Ok(Action::Open(Phase::Outer, call.arg(0))),
+                    Shape::Keyed => Keys::collect(heap, call.arg(0)),
                 },
                 Action::KeyList(keys) => {
                     let n = match keys {
-                        Keys::Ordinary(source) => heap.own_key_count(host, budget, source)?,
-                        Keys::Captured(array) => size(array.length())?,
-                    };
+                        Keys::Ordinary(source) => heap.own_key_count(host, budget, source),
+                        Keys::Captured(array) => size(array.length()),
+                    }?;
                     if n != 0 {
                         return self.prepare(n, Prepared::Keys(keys));
                     }
-                    Action::Finish
+                    Ok(Action::Finish)
                 }
                 Action::Keys(keys) => return Ok(Request::Keys(keys)),
-                Action::Input => self.input(host, budget, heap, call, rows)?,
+                Action::Input => self.input(host, budget, heap, call, rows),
                 Action::Read(field) => return Ok(Request::Read(field)),
-                Action::Value(field, value) => {
-                    self.value(host, budget, heap, rows, field, value)?
-                }
+                Action::Value(field, value) => self.value(host, budget, heap, rows, field, value),
                 Action::Open(phase, source) => return Ok(Request::Open(phase, source)),
                 Action::Progress(phase, Progress::Step(CallStep::Complete(outcome))) => {
                     if phase == Phase::ClosePadding && matches!(outcome, BuiltinStep::Return(_)) {
-                        Action::Finish
+                        Ok(Action::Finish)
                     } else {
-                        // An abrupt inner acquisition also closes the still-open
-                        // outer iterator, after closing the acquired inputs.
-                        let outer = if phase == Phase::Inner {
-                            self.outer.map(Record::iterator)
-                        } else {
-                            None
-                        };
-                        Action::Fail(outcome, outer)
+                        Ok(Action::Fail(outcome, self.close_outer(phase)))
                     }
                 }
                 Action::Progress(phase, Progress::Step(step)) => {
@@ -253,33 +233,81 @@ impl Build {
                         let count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
                         return self.prepare(size(count)?, Prepared::Append(record));
                     }
-                    Action::Append(record)
+                    Ok(Action::Append(record))
                 }
-                Action::Progress(phase, progress) => self.iterated(rows, phase, progress)?,
-                Action::Append(record) => {
-                    self.append(rows, record.iterator(), record.next_method())?;
-                    Action::Input
-                }
+                Action::Progress(phase, progress) => self.iterated(rows, phase, progress),
+                Action::Append(record) => self
+                    .append(rows, record.iterator(), record.next_method())
+                    .map(|()| Action::Input),
                 Action::Padding => {
                     self.cursor = 0;
                     if let Some(padding) = self.padding {
                         if self.shape == Shape::Keyed {
-                            Action::Pad
+                            Ok(Action::Pad)
                         } else {
-                            Action::Open(Phase::Padding, Value::Object(padding))
+                            Ok(Action::Open(Phase::Padding, Value::Object(padding)))
                         }
                     } else {
-                        Action::Finish
+                        Ok(Action::Finish)
                     }
                 }
-                Action::Pad => self.pad(host, budget, heap, rows)?,
-                Action::Finish => return Ok(Request::Publish),
-                Action::Fail(error, outer) => {
-                    return Ok(Request::Step(
-                        self.fail(host, budget, heap, rows, error, outer)?,
-                    ));
+                Action::Pad => self.pad(host, budget, heap, rows),
+                Action::Finish => return Ok(Request::Finish(Finish::Publish)),
+                Action::Reject(issue, outer) => {
+                    return Ok(Request::Finish(Finish::Reject(issue, outer)));
                 }
-            };
+                Action::Fail(error, outer) => {
+                    return self
+                        .fail(host, budget, heap, rows, error, outer)
+                        .map(Request::Step);
+                }
+            }?;
+        }
+    }
+
+    async fn finish<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        rows: &Rows,
+        outcome: Finish,
+    ) -> Result<WorkStep<Resume>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match outcome {
+            Finish::Reject(reason, outer) => {
+                let error = pin!(reason.create(host, budget, heap)).await?;
+                let throw = BuiltinStep::Throw(Value::Object(error));
+                self.fail(host, budget, heap, rows, throw, outer)
+            }
+            Finish::Publish => {
+                let slots = size(self.count)?.checked_add(1).ok_or(Fault::Overflow)?;
+                pin!(heap.reserve(host, budget, slots, 0)).await?;
+                let id =
+                    heap.create_joint_iterator(host, budget, self.kind(), self.count, |i| {
+                        captured(rows, i)
+                    })?;
+                Ok(complete(BuiltinStep::Return(Value::Object(id))))
+            }
+        }
+    }
+
+    fn checked(self, phase: Phase, checked: Checked) -> Action {
+        match checked {
+            Checked::Ready(progress) => Action::Progress(phase, progress),
+            Checked::Rejected(issue) => Action::Reject(issue, self.close_outer(phase)),
+        }
+    }
+
+    /// An abrupt inner acquisition closes the still-open outer iterator
+    /// after closing the acquired inputs.
+    fn close_outer(self, phase: Phase) -> Option<ObjectId> {
+        if phase == Phase::Inner {
+            self.outer.map(Record::iterator)
+        } else {
+            None
         }
     }
 
@@ -327,7 +355,7 @@ impl Build {
                     return Ok(Action::Finish);
                 };
                 let Value::Object(source) = value else {
-                    return Ok(Action::Fail(TYPE_ERROR, None));
+                    return Ok(Action::Reject(Rejection::Object(value), None));
                 };
                 Ok(Action::Read(Field::Method(source)))
             }
@@ -381,7 +409,7 @@ impl Build {
         match field {
             Field::Mode(options) => {
                 let Some(mode) = mode(heap, value)? else {
-                    return Ok(Action::Fail(TYPE_ERROR, None));
+                    return Ok(Action::Reject(Rejection::Mode(value), None));
                 };
                 self.mode = mode;
                 if mode == ZipMode::Longest {
@@ -393,7 +421,7 @@ impl Build {
                 if let Value::Object(id) = value {
                     self.padding = Some(id);
                 } else if !matches!(value, Value::Undefined) {
-                    return Ok(Action::Fail(TYPE_ERROR, None));
+                    return Ok(Action::Reject(Rejection::Padding(value), None));
                 }
                 Ok(Action::Collect)
             }
@@ -404,7 +432,7 @@ impl Build {
                     self.append(rows, source, Some(method))?;
                     return Ok(Action::Input);
                 }
-                Ok(Action::Fail(TYPE_ERROR, None))
+                Ok(Action::Reject(Rejection::Callable(value), None))
             }
             Field::OwnKeys(_) => Ok(Action::KeyList(Keys::Captured(Array::new(heap, value)?))),
             Field::Descriptor(source, key) => {
@@ -617,6 +645,7 @@ enum Action {
     Padding,
     Pad,
     Finish,
+    Reject(Rejection, Option<ObjectId>),
     Fail(BuiltinStep, Option<ObjectId>),
 }
 
@@ -624,8 +653,13 @@ enum Request {
     Keys(Keys),
     Read(Field),
     Open(Phase, Value),
-    Publish,
+    Finish(Finish),
     Step(WorkStep<Resume>),
+}
+
+enum Finish {
+    Publish,
+    Reject(Rejection, Option<ObjectId>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -637,6 +671,18 @@ enum Keys {
 }
 
 impl Keys {
+    fn collect<H>(heap: &Heap<H>, input: Value) -> Result<Action, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let source = object(input)?;
+        if protected(heap.kind(source)?) {
+            Ok(Action::Read(Field::OwnKeys(source)))
+        } else {
+            Ok(Action::KeyList(Self::Ordinary(source)))
+        }
+    }
+
     /// Stage every key before invoking guest code, including keys that
     /// become enumerable later. Never consult the array's prototype.
     async fn save<H>(
@@ -697,12 +743,12 @@ fn start<E>(method: IteratorMethod, call: Call<'_>) -> Result<(Build, Action), F
     let mut first = Action::Collect;
     if shape != Shape::Concat {
         if !matches!(call.arg(0), Value::Object(_)) {
-            return Ok((build, Action::Fail(TYPE_ERROR, None)));
+            return Ok((build, Action::Reject(Rejection::Object(call.arg(0)), None)));
         }
         if let Value::Object(id) = call.arg(1) {
             first = Action::Read(Field::Mode(id));
         } else if !matches!(call.arg(1), Value::Undefined) {
-            return Ok((build, Action::Fail(TYPE_ERROR, None)));
+            return Ok((build, Action::Reject(Rejection::Options, None)));
         }
     }
     Ok((build, first))

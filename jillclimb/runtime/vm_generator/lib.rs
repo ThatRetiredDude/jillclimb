@@ -4,16 +4,18 @@
 use core::pin::pin;
 
 use jillclimb_activation_site::{Site, SyncResume, YieldSource, site};
+use jillclimb_bytecode::Register;
 use jillclimb_call::ErrorKind;
 use jillclimb_cursor::Cursor;
-use jillclimb_frames::Stack;
+use jillclimb_error_object::Diagnostic;
+use jillclimb_frames::{Stack, StackHost};
 use jillclimb_functions::Invocation;
 use jillclimb_heap::{AsyncGenerator, GeneratorState, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::Resumption;
-use jillclimb_policy::Fault;
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_programs::{ProgramHost, Programs};
-use jillclimb_suspension::{SuspensionHost, Suspensions};
+use jillclimb_suspension::{SuspensionAccess, Suspensions};
 use jillclimb_to_object::get_prototype_from_constructor;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_vm_call::{Activation, Async, Flow, Generator, Pull};
@@ -21,7 +23,7 @@ use jillclimb_vm_flow::{read, write};
 
 pub struct Generators<'a, H>
 where
-    H: HeapHost + ProgramHost + SuspensionHost<Activation>,
+    H: HeapHost + ProgramHost + SuspensionAccess<Activation>,
 {
     pub host: &'a H,
     pub heap: &'a mut Heap<H>,
@@ -31,7 +33,10 @@ where
 
 impl<H> Generators<'_, H>
 where
-    H: HeapHost + ProgramHost + SuspensionHost<Activation>,
+    H: HeapHost
+        + ProgramHost
+        + StackHost<Activation, StackError = <H as Host>::Error>
+        + SuspensionAccess<Activation>,
 {
     /// Only the outer dispatch loop drives guest code. An interruption
     /// during a transfer retires the realm like any other guest mutation.
@@ -42,7 +47,17 @@ where
     ) -> Result<Flow, Fault<H::Error>> {
         match action {
             Generator::Park => pin!(self.park(stack)).await,
-            Generator::Resume(target, request) => pin!(self.resume(stack, target, request)).await,
+            Generator::Resume(target, request) => {
+                let receiver = match pin!(self.validate(stack.budget(), target)).await {
+                    Ok(Validation::Ready(receiver)) => receiver,
+                    Ok(Validation::Incompatible) => return Ok(Flow::Error(ErrorKind::Type)),
+                    Ok(Validation::Rejected(error)) => {
+                        return Ok(Flow::Complete(None, Err(Value::Object(error))));
+                    }
+                    Err(fault) => return Err(fault),
+                };
+                pin!(self.resume(stack, receiver, request)).await
+            }
             Generator::Finish(completion) => {
                 let Activation::Guest(cursor) = stack.pop()? else {
                     return Err(Fault::InvalidState);
@@ -187,22 +202,17 @@ where
     async fn resume(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
-        target: Invocation,
+        target: Receiver,
         request: Resumption,
     ) -> Result<Flow, Fault<H::Error>> {
-        let Value::Object(owner) = target.receiver else {
-            return Ok(Flow::Error(ErrorKind::Type));
-        };
-        let ObjectKind::Generator(mut state) = self.heap.kind(owner)? else {
-            return Ok(Flow::Error(ErrorKind::Type));
-        };
-        if target.new_target.is_some() || state == GeneratorState::Executing {
-            return Ok(Flow::Error(ErrorKind::Type));
-        }
+        let owner = target.owner;
+        let mut state = target.state;
         if state == GeneratorState::SuspendedStart && !matches!(request, Resumption::Next(_)) {
             self.heap
                 .transition(self.host, stack.budget(), owner, |budget| {
-                    self.suspensions.discard(self.host, budget, owner)?;
+                    self.suspensions
+                        .discard(self.host, budget, owner)
+                        .map_err(Fault::widen)?;
                     Ok(ObjectKind::Generator(GeneratorState::Completed))
                 })?;
             state = GeneratorState::Completed;
@@ -276,4 +286,55 @@ where
         }
         Ok(owner)
     }
+
+    /// `GeneratorValidate` checks the internal brand before execution state.
+    /// Only rejection can suspend. No guest properties enter the diagnostic.
+    async fn validate(
+        &mut self,
+        budget: &mut Budget,
+        target: Invocation,
+    ) -> Result<Validation, Fault<H::Error>> {
+        let Value::Object(owner) = target.receiver else {
+            return Ok(Validation::Incompatible);
+        };
+        let kind = self.heap.kind(owner)?;
+        if target.new_target.is_some() {
+            return Ok(Validation::Incompatible);
+        }
+        let message = if matches!(
+            kind,
+            ObjectKind::IteratorHelper(_) | ObjectKind::JointIterator(_)
+        ) {
+            "Generator brand 'Iterator Helper' does not match generator brand '<empty>'"
+        } else if let ObjectKind::Generator(state) = kind {
+            match state {
+                GeneratorState::Executing => "Generator is already executing",
+                GeneratorState::SuspendedStart
+                | GeneratorState::SuspendedYield
+                | GeneratorState::Completed => {
+                    return Ok(Validation::Ready(Receiver {
+                        owner,
+                        state,
+                        destination: target.destination,
+                    }));
+                }
+            }
+        } else {
+            return Ok(Validation::Incompatible);
+        };
+        let error = pin!(Diagnostic::Type(message).create(self.host, budget, self.heap)).await?;
+        Ok(Validation::Rejected(error))
+    }
+}
+
+struct Receiver {
+    owner: ObjectId,
+    state: GeneratorState,
+    destination: Option<Register>,
+}
+
+enum Validation {
+    Ready(Receiver),
+    Incompatible,
+    Rejected(ObjectId),
 }

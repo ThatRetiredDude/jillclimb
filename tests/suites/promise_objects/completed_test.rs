@@ -1,4 +1,4 @@
-//! Publication of newly settled intrinsic promises.
+//! Publication of intrinsic promises, captured executors and native reactions.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -10,11 +10,11 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
-use jillclimb_heap_test_host::ready;
+use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
-use jillclimb_jobs::Settlement;
+use jillclimb_jobs::{Capture, Function, Job, Jobs, Reactions, Settlement};
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
-use jillclimb_promise_objects::completed;
+use jillclimb_promise_objects::{Functions, attach, capture, completed};
 use jillclimb_value::{ObjectId, Value};
 
 #[derive(Default)]
@@ -63,7 +63,10 @@ enum Mode {
     Cancel,
 }
 
-fn full_heap(host: &Store, budget: &mut Budget) -> Heap<Store> {
+fn full_heap<H>(host: &H, budget: &mut Budget) -> Heap<H>
+where
+    H: HeapHost,
+{
     let mut heap = Heap::new();
     let slots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len() + 1;
     ready(heap.reserve(host, budget, slots, 0)).unwrap();
@@ -72,6 +75,17 @@ fn full_heap(host: &Store, budget: &mut Budget) -> Heap<Store> {
         .create_object(host, budget, ObjectKind::Ordinary, None)
         .unwrap();
     heap.install_intrinsic(Intrinsic::PromisePrototype, proto)
+        .unwrap();
+    heap
+}
+
+fn callback_heap(budget: &mut Budget) -> Heap<Local> {
+    let mut heap = full_heap(&Local, budget);
+    ready(heap.reserve(&Local, budget, 16, 10)).unwrap();
+    let prototype = heap
+        .create_object(&Local, budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    heap.install_intrinsic(Intrinsic::FunctionPrototype, prototype)
         .unwrap();
     heap
 }
@@ -161,4 +175,96 @@ fn growth() {
             }
         }
     }
+}
+
+/// Reactions without a result capability require both handlers and a
+/// branded source. Denying admission must roll back the staged handler.
+#[test]
+fn invalid_reactions_rollback_the_native_handler() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = callback_heap(&mut budget);
+    let source = ready(completed(&Local, &mut budget, &mut heap, Ok(()))).unwrap();
+    let original = heap.kind(source).unwrap();
+    let ordinary = heap.intrinsic(Intrinsic::PromisePrototype).unwrap();
+    let mut jobs = Jobs::new();
+    ready(jobs.reserve(&Local, &mut budget)).unwrap();
+    let slots = heap.slot_count().unwrap();
+    for (id, fulfill, reject) in [
+        (ordinary, true, true),
+        (source, false, true),
+        (source, true, false),
+        (source, true, true),
+    ] {
+        let mut batch = heap.batch();
+        let mut functions = Functions::new(&Local, &mut budget, &mut batch).unwrap();
+        assert!(matches!(
+            functions.reaction(ObjectKind::Ordinary),
+            Err(Fault::InvalidState)
+        ));
+        let outcome = Settlement::Fulfilled(Value::Null);
+        let handler = functions.thunk(outcome).unwrap();
+        let reactions = Reactions {
+            fulfilled: fulfill.then_some(handler),
+            rejected: reject.then_some(handler),
+            capability: None,
+        };
+        let result = attach(&Local, &mut budget, batch, &mut jobs, id, reactions);
+        if id == source && fulfill && reject {
+            result.unwrap();
+            assert_eq!(
+                heap.kind(handler).unwrap(),
+                ObjectKind::PromiseFunction(Function::Thunk(outcome))
+            );
+            assert_eq!(budget.used(Resource::Jobs), 1);
+            let queued = jobs.peek().unwrap().unwrap();
+            assert_eq!(queued.realm, heap.realm());
+            assert_eq!(jobs.pop(&Local, &mut budget).unwrap(), Some(queued.job));
+            assert_eq!(
+                queued.job,
+                Job::Reaction {
+                    promise: source,
+                    reactions
+                }
+            );
+        } else {
+            assert!(matches!(result, Err(Fault::InvalidState)));
+            assert_eq!(heap.kind(source).unwrap(), original);
+            assert_eq!(heap.slot_count().unwrap(), slots);
+        }
+        assert!(jobs.peek().unwrap().is_none());
+        assert_eq!(budget.used(Resource::Jobs), 0);
+    }
+}
+
+/// Only the original executor can acquire the resolving functions.
+/// An unrelated object or a copy with a stale owner must leave it empty.
+#[test]
+fn capability_capture_checks_the_executor_owner() {
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = callback_heap(&mut budget);
+    let mut functions = Functions::new(&Local, &mut budget, &mut heap).unwrap();
+    let executor = functions.executor().unwrap();
+    let yes = functions.thunk(Settlement::Fulfilled(Value::Null)).unwrap();
+    let no = functions.thunk(Settlement::Rejected(Value::Null)).unwrap();
+    let original = heap.kind(executor).unwrap();
+    let other = heap
+        .create_object(&Local, &mut budget, ObjectKind::Ordinary, None)
+        .unwrap();
+    let args = (Value::Object(yes), Value::Object(no));
+    for kind in [ObjectKind::Ordinary, original] {
+        heap.set_kind(other, kind).unwrap();
+        assert!(matches!(
+            capture(&Local, &mut budget, &mut heap, other, args.0, args.1),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(heap.kind(other).unwrap(), kind);
+        assert_eq!(heap.kind(executor).unwrap(), original);
+    }
+    heap.set_kind(other, ObjectKind::Ordinary).unwrap();
+    assert!(capture(&Local, &mut budget, &mut heap, executor, args.0, args.1).unwrap());
+    assert!(!capture(&Local, &mut budget, &mut heap, executor, args.1, args.0).unwrap());
+    assert!(matches!(heap.kind(executor).unwrap(),
+        ObjectKind::PromiseFunction(Function::Executor { id, capture: Capture::Ready(pair) })
+        if id == executor && pair.resolve == yes && pair.reject == no
+    ));
 }

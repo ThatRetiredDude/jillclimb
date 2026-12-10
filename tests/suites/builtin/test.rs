@@ -134,6 +134,47 @@ fn invalid_argument() {
     ));
 }
 
+/// Invalid arguments and attempts to construct Math.random must fail before
+/// requesting entropy. One missing unit of fuel prevents an ordinary call.
+#[test]
+fn random_admission_order() {
+    let random = Builtin::Math(MathMethod::Random);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let mut heap = ready(initialize(&Local, &mut Budget::new(&policy))).unwrap();
+        policy.set(Resource::Fuel, Limit::Finite(4));
+        let mut budget = Budget::new(&policy);
+        let construct = Call {
+            receiver: Value::Null,
+            new_target: Some(heap.intrinsic(Intrinsic::Object).unwrap()),
+            args: &[],
+        };
+        let invalid = Call {
+            args: &[Value::Object(ObjectId::new(u32::MAX))],
+            ..construct
+        };
+        assert!(matches!(
+            ready(dispatch(&Local, &mut budget, &mut heap, random, invalid)),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(budget.used(Resource::Fuel), 2);
+        assert_eq!(
+            ready(dispatch(&Local, &mut budget, &mut heap, random, construct)).unwrap(),
+            BuiltinStep::Error(ErrorKind::Type)
+        );
+        assert_eq!(budget.used(Resource::Fuel), 3);
+        let ordinary = Call {
+            new_target: None,
+            ..construct
+        };
+        assert!(matches!(
+            ready(dispatch(&Local, &mut budget, &mut heap, random, ordinary)),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+
+        assert_eq!(budget.used(Resource::Fuel), 4);
+    }
+}
+
 /// Normalization, segmentation and regular expression dispatch use the current realm.
 #[test]
 fn unicode_methods() {

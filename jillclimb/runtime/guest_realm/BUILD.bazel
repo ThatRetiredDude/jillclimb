@@ -10,6 +10,7 @@ interpreter_library(
         "//jillclimb/runtime/extension",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/realm_permission",
         "//jillclimb/runtime/value",
     ],
 )

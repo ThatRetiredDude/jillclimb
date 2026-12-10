@@ -5,7 +5,7 @@
 use jillclimb_call::BuiltinStep::{Error, Return};
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
 use jillclimb_heap::{Heap, NamespaceTarget, ObjectKind, ProxyKind, ProxySlots};
-use jillclimb_heap_test_host::{Local, ready};
+use jillclimb_heap_test_host::{Local, assert_intrinsic_error, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ReflectMethod, WellKnownSymbol};
 use jillclimb_policy::{Budget, Policy, Resource};
 use jillclimb_reflect_builtin::Resume;
@@ -297,10 +297,8 @@ fn descriptor_and_length_failures() {
         realm.call(ReflectMethod::Set, &[descriptor, value, Value::Number(1.5)]),
         TRUE
     );
-    assert_eq!(
-        realm.call(ReflectMethod::DefineProperty, &[array, length, descriptor]),
-        Error(ErrorKind::Range)
-    );
+    let step = realm.call(ReflectMethod::DefineProperty, &[array, length, descriptor]);
+    assert_intrinsic_error(&realm.heap, step, ErrorKind::Range);
     assert_eq!(
         realm.call(ReflectMethod::Get, &[array, length]),
         Return(Value::Number(0.0))

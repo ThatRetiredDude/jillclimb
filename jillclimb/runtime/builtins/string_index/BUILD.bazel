@@ -3,9 +3,13 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "string_index",
     src = "lib.rs",
-    visibility = ["//jillclimb/runtime/heap:__pkg__"],
+    visibility = [
+        "//jillclimb/runtime/heap:__pkg__",
+        "//tests/suites/heap/strings:__pkg__",
+    ],
     deps = [
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/utf16",
         "//jillclimb/runtime/value",
     ],
 )

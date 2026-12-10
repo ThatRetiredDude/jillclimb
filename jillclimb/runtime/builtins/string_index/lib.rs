@@ -3,19 +3,21 @@
 //! recovers the old index without rewriting earlier records.
 #![no_std]
 
+use core::convert::Infallible;
 use core::num::NonZeroU32;
 
 use jillclimb_policy::Fault;
+use jillclimb_utf16::EncodedUnits;
 use jillclimb_value::StringId;
 
-const DEPTH: usize = 10;
-const RADIX: usize = 7;
-const STRIDE: usize = 3;
+const FOLDED_BITS: usize = 10;
+const HIGH_BITS: usize = 4;
+const DEPTH: usize = FOLDED_BITS + HIGH_BITS;
+const OFFSET_BASIS: u32 = 2_166_136_261;
 
-/// The first seven links distinguish opposite branches of the radix tree.
-/// Within a branch, the other links lead to the nearest predecessors that
-/// share 7, 10, 13 and 16 bits. This keeps large arrays of decimal keys
-/// from forming long collision chains without increasing the heap slot size.
+/// For each bucket bit, retain the newest older string whose bucket first
+/// differs at that bit, starting with the low bit. The final link is the
+/// previous string in the same bucket. A link encodes a slot index plus one.
 #[derive(Clone, Copy)]
 pub struct Index {
     hash: u32,
@@ -29,7 +31,7 @@ impl Index {
     pub fn search<'a, E, F>(
         prefix: Option<(&Self, &[u16])>,
         text: &[u16],
-        mut next: Option<StringId>,
+        next: Option<StringId>,
         read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
         mut work: impl FnMut(usize) -> Result<(), F>,
     ) -> Result<Placement, F>
@@ -41,14 +43,98 @@ impl Index {
         let (mut hash, head) = if let Some((prefix, units)) = prefix {
             (prefix.hash, units)
         } else {
-            (2_166_136_261u32, &[][..])
+            (OFFSET_BASIS, &[][..])
         };
         for chunk in text.chunks(256) {
             work(chunk.len())?;
             for &unit in chunk {
-                hash = (hash ^ u32::from(unit)).wrapping_mul(16_777_619);
+                hash = extend_hash(hash, unit);
             }
         }
+        Self::walk(hash, next, read, work, |candidate, work| {
+            let Some((start, tail)) = candidate.split_at_checked(head.len()) else {
+                return Ok(false);
+            };
+            Ok(tail.len() == text.len() && equal(head, start, work)? && equal(text, tail, work)?)
+        })
+    }
+
+    /// Look up a decoded operand without staging it in writable heap space.
+    /// The iterator and its clones borrow the same immutable code units.
+    pub fn find_iter<'a>(
+        text: &(impl ExactSizeIterator<Item = u16> + Clone),
+        root: StringId,
+        read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
+        work: impl FnMut(usize) -> Result<(), Fault<Infallible>>,
+    ) -> Result<Option<StringId>, Fault<Infallible>> {
+        Ok(match Self::locate(text, Some(root), read, work)? {
+            Placement::Existing(id) => Some(id),
+            Placement::Vacant(_) => None,
+        })
+    }
+
+    /// A miss retains only the hash of this immutable UTF-16 source.
+    /// Its index links would belong to the current heap view.
+    pub fn probe<'text, 'heap>(
+        text: EncodedUnits<'text>,
+        root: Option<StringId>,
+        read: impl Fn(StringId) -> Option<(&'heap Self, &'heap [u16])>,
+        work: impl FnMut(usize) -> Result<(), Fault<Infallible>>,
+    ) -> Result<Probe<'text>, Fault<Infallible>> {
+        Ok(match Self::locate(&text.units(), root, read, work)? {
+            Placement::Existing(id) => Probe::Existing(id),
+            Placement::Vacant(index) => Probe::Copy(Spelling {
+                text,
+                hash: index.hash,
+            }),
+        })
+    }
+
+    fn locate<'a>(
+        text: &(impl ExactSizeIterator<Item = u16> + Clone),
+        root: Option<StringId>,
+        read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
+        mut work: impl FnMut(usize) -> Result<(), Fault<Infallible>>,
+    ) -> Result<Placement, Fault<Infallible>> {
+        let mut hash = OFFSET_BASIS;
+        let mut units = text.clone();
+        let len = text.len();
+        for _ in 0..len {
+            work(1)?;
+            hash = extend_hash(hash, units.next().ok_or(Fault::InvalidState)?);
+        }
+        if units.next().is_some() {
+            return Err(Fault::InvalidState);
+        }
+        Self::walk(hash, root, read, work, |candidate, work| {
+            if candidate.len() != len {
+                return Ok(false);
+            }
+            let mut units = text.clone();
+            for &unit in candidate {
+                work(1)?;
+                if units.next().ok_or(Fault::InvalidState)? != unit {
+                    return Ok(false);
+                }
+            }
+            if units.next().is_some() {
+                return Err(Fault::InvalidState);
+            }
+            Ok(true)
+        })
+    }
+
+    fn walk<'a, E, F, W>(
+        hash: u32,
+        mut next: Option<StringId>,
+        read: impl Fn(StringId) -> Option<(&'a Self, &'a [u16])>,
+        mut work: W,
+        matches: impl Fn(&[u16], &mut W) -> Result<bool, F>,
+    ) -> Result<Placement, F>
+    where
+        F: From<Fault<E>>,
+        W: FnMut(usize) -> Result<(), F>,
+    {
         let mut root = Self {
             hash,
             links: [None; DEPTH + 1],
@@ -57,42 +143,36 @@ impl Index {
         while let Some(id) = next {
             work(1)?;
             let (older, candidate) = read(id).ok_or(Fault::InvalidState)?;
-            if hash == older.hash
-                && let Some((start, tail)) = candidate.split_at_checked(head.len())
-                && tail.len() == text.len()
-                && equal(head, start, &mut work)?
-                && equal(text, tail, &mut work)?
-            {
+            if hash == older.hash && matches(candidate, &mut work)? {
                 return Ok(Placement::Existing(id));
             }
-            // The low ten FNV bits ignore the high six bits of every
-            // UTF-16 unit. XOR-fold all 32 bits to select the radix path.
+            // Keep the original ten-bit path, which folds in the high bits
+            // of UTF-16 units. Split a former bucket by the top four hash
+            // bits. These links only skip records a full comparison rejects.
             let diff = hash ^ older.hash;
-            let folded = diff ^ (diff >> (2 * DEPTH));
-            let bits = folded ^ (folded >> DEPTH);
-            let common = usize::try_from(bits.trailing_zeros()).map_err(|_| Fault::Overflow)?;
-            let radix = common.min(RADIX);
-            let branch = shared.min(RADIX)..radix;
-            let inherited = older.links.get(branch.clone()).ok_or(Fault::InvalidState)?;
-            let target = root.links.get_mut(branch).ok_or(Fault::InvalidState)?;
-            for (dst, src) in target.iter_mut().zip(inherited) {
+            let folded = diff ^ (diff >> (2 * FOLDED_BITS));
+            let prefix = (folded ^ (folded >> FOLDED_BITS)) & ((1 << FOLDED_BITS) - 1);
+            let bits = prefix | ((diff >> (32 - HIGH_BITS)) << FOLDED_BITS);
+            let bit = usize::try_from(bits.trailing_zeros())
+                .map_err(|_| Fault::Overflow)?
+                .min(DEPTH);
+            let inherited = older.links.get(shared..bit).ok_or(Fault::InvalidState)?;
+            for (dst, src) in root
+                .links
+                .get_mut(shared..bit)
+                .ok_or(Fault::InvalidState)?
+                .iter_mut()
+                .zip(inherited)
+            {
                 *dst = *src;
             }
-            // Every older match also shares these complete groups of bits.
-            // A partial group cannot exclude any of its other branches.
-            let groups = common
-                .saturating_sub(RADIX)
-                .checked_div(STRIDE)
-                .ok_or(Fault::InvalidState)?;
-            let level = radix.saturating_add(groups).min(DEPTH);
-            let end = level.checked_add(1).ok_or(Fault::Overflow)?;
-            let encoded = NonZeroU32::new(id.index().checked_add(1).ok_or(Fault::Overflow)?);
-            root.links
-                .get_mut(shared.max(radix)..end)
-                .ok_or(Fault::InvalidState)?
-                .fill(encoded);
-            shared = end;
-            next = match *older.links.get(level).ok_or(Fault::InvalidState)? {
+            let link = root.links.get_mut(bit).ok_or(Fault::InvalidState)?;
+            // On a bucket collision retain only the newest predecessor.
+            if link.is_none() {
+                *link = NonZeroU32::new(id.index().checked_add(1).ok_or(Fault::Overflow)?);
+            }
+            shared = bit.checked_add(1).ok_or(Fault::Overflow)?.min(DEPTH);
+            next = match *older.links.get(bit).ok_or(Fault::InvalidState)? {
                 Some(encoded) => {
                     let index = encoded.get().checked_sub(1).ok_or(Fault::InvalidState)?;
                     if index >= id.index() {
@@ -110,6 +190,44 @@ impl Index {
 pub enum Placement {
     Existing(StringId),
     Vacant(Index),
+}
+
+pub enum Probe<'a> {
+    Existing(StringId),
+    Copy(Spelling<'a>),
+}
+
+pub struct Spelling<'a> {
+    text: EncodedUnits<'a>,
+    hash: u32,
+}
+
+impl Spelling<'_> {
+    /// Initialize exactly this source in one pass. Compare collisions and
+    /// build all links from the newly borrowed view.
+    pub fn stage<'a>(
+        self,
+        tail: &mut [u16],
+        root: Option<StringId>,
+        read: impl Fn(StringId) -> Option<(&'a Index, &'a [u16])>,
+        mut work: impl FnMut(usize) -> Result<(), Fault<Infallible>>,
+    ) -> Result<Placement, Fault<Infallible>> {
+        let units = self.text.units();
+        if units.len() != tail.len() {
+            return Err(Fault::Capacity);
+        }
+        for (slot, unit) in tail.iter_mut().zip(units) {
+            work(1)?;
+            *slot = unit;
+        }
+        Index::walk(self.hash, root, read, work, |candidate, work| {
+            equal(tail, candidate, work)
+        })
+    }
+}
+
+fn extend_hash(hash: u32, unit: u16) -> u32 {
+    (hash ^ u32::from(unit)).wrapping_mul(16_777_619)
 }
 
 fn equal<F>(

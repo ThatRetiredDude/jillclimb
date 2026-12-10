@@ -7,7 +7,7 @@ use jillclimb_heap::{Heap, ObjectKind, ProxySlots};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_key_list::Array;
-use jillclimb_policy::{Budget, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Policy, Resource};
 use jillclimb_property::Descriptor;
 use jillclimb_proxy_keys::{Resume, begin, resume};
 use jillclimb_value::{PropertyKey, Value};
@@ -250,6 +250,54 @@ fn later_throw() {
         matches!(test.next(token,Err(thrown)),CallStep::Complete(BuiltinStep::Throw(v)) if v==thrown)
     );
     assert!(!test.heap.has_work());
+}
+
+/// A malformed isExtensible reply releases only the inner key list. Neither
+/// an out-of-order nor an expired continuation may release another list.
+#[test]
+fn nested_list_ownership() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut test = Test::new(&policy);
+        let a = test.text("a");
+        let target = [Value::Object(test.slots.target)];
+        let step = test.length(1.0);
+        let token = test.read(step, 0);
+        let bytes = test.budget.used(Resource::MemoryBytes);
+        let step = test.next(token, Ok(a));
+        let outer = test.request(step, Intrinsic::ReflectIsExtensible, &target);
+        assert!(test.budget.used(Resource::MemoryBytes) > bytes);
+
+        let step = test.length(1.0);
+        let token = test.read(step, 0);
+        let step = test.next(token, Ok(a));
+        let inner = test.request(step, Intrinsic::ReflectIsExtensible, &target);
+        assert!(matches!(
+            outer.abandon(&mut test.budget, &mut test.heap),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            ready(resume(
+                &Local,
+                &mut test.budget,
+                &mut test.heap,
+                inner,
+                Ok(Value::Null)
+            )),
+            Err(Fault::InvalidState)
+        ));
+        assert!(matches!(
+            inner.abandon(&mut test.budget, &mut test.heap),
+            Err(Fault::InvalidState)
+        ));
+
+        let step = test.next(outer, Ok(Value::Boolean(true)));
+        let next = test.request(step, Intrinsic::ReflectOwnKeys, &target);
+        next.abandon(&mut test.budget, &mut test.heap).unwrap();
+        assert!(!test.heap.has_work());
+        assert_eq!(test.budget.used(Resource::MemoryBytes), bytes);
+        let step = test.report(&[a], true, &[]);
+        test.finish(step, &[a]);
+    }
 }
 
 /// An abandoned getter or an unpolled resume releases the current list.

@@ -2,9 +2,11 @@
 
 #![no_std]
 
+use core::convert::Infallible;
+
 use jillclimb_lexer::identifier_chars;
 use jillclimb_parse_core::{Context, Error, FunctionKind, ParseError, reserved};
-use jillclimb_policy::{Budget, Host, Resource};
+use jillclimb_policy::{Budget, Cancellation, Resource};
 use jillclimb_syntax::{Id, Kind, Node};
 
 /// The caller's lexical `this` environment for direct eval (§19.2.1.1).
@@ -29,9 +31,9 @@ struct Checker<'a, H> {
 
 impl<H> Checker<'_, H>
 where
-    H: Host,
+    H: Cancellation,
 {
-    fn valid(&mut self, id: Id, node: &Node) -> Result<bool, ParseError<H::Error>> {
+    fn valid(&mut self, id: Id, node: &Node) -> Result<bool, ParseError<Infallible>> {
         let usage = match (node.kind, node.strict) {
             (Kind::Identifier | Kind::BindingIdentifier, _) => return self.identifier(id, node),
             (Kind::Unary, true) => {
@@ -64,10 +66,10 @@ where
 
     // ECMA-262 §13.1.1 applies to the StringValue, including Unicode escapes.
     // Property names are IdentifierNames and are deliberately absent here.
-    fn identifier(&mut self, id: Id, node: &Node) -> Result<bool, ParseError<H::Error>> {
+    fn identifier(&mut self, id: Id, node: &Node) -> Result<bool, ParseError<Infallible>> {
         let raw = node.token.text(self.source).ok_or(Error::InvalidState)?;
         self.budget
-            .charge(self.host, Resource::ParseWork, raw.len())?;
+            .spend(self.host, Resource::ParseWork, raw.len())?;
         let mut buffer = [0; 10];
         let Some(name) = short_name(raw, &mut buffer) else {
             return Ok(true);
@@ -95,9 +97,9 @@ where
         self.in_context(id, usage)
     }
 
-    fn in_context(&mut self, mut child: Id, usage: Usage) -> Result<bool, ParseError<H::Error>> {
+    fn in_context(&mut self, mut child: Id, usage: Usage) -> Result<bool, ParseError<Infallible>> {
         while let Some(id) = self.node(Some(child))?.parent {
-            self.budget.charge(self.host, Resource::ParseWork, 1)?;
+            self.budget.spend(self.host, Resource::ParseWork, 1)?;
             if id <= child {
                 return Err(Error::InvalidState.into());
             }
@@ -125,9 +127,9 @@ where
                     None
                 }
                 // A computed field name is evaluated outside the initializer.
-                (Kind::Field | Kind::AutoAccessor, _) if node.first_child == Some(child) => None,
+                (Kind::Field, _) if node.first_child == Some(child) => None,
                 (Kind::Script | Kind::Module, _) => Some(FunctionKind::None),
-                (Kind::Field | Kind::AutoAccessor, _) => Some(FunctionKind::Field),
+                (Kind::Field, _) => Some(FunctionKind::Field),
                 (Kind::StaticBlock, _) => Some(FunctionKind::StaticBlock),
                 (Kind::FunctionDeclaration | Kind::FunctionExpression, _) => {
                     Some(FunctionKind::Normal)
@@ -188,10 +190,7 @@ where
     }
 
     fn allows_super(&self, node: &Node, usage: Usage) -> Result<bool, Error> {
-        if matches!(
-            node.kind,
-            Kind::Field | Kind::AutoAccessor | Kind::StaticBlock
-        ) {
+        if matches!(node.kind, Kind::Field | Kind::StaticBlock) {
             return Ok(usage == Usage::SuperProperty);
         }
         if !node.kind.is_function() {
@@ -215,7 +214,7 @@ where
         {
             return Err(Error::InvalidState);
         }
-        let mut first = self.node(class.definition_head(self.nodes))?;
+        let mut first = self.node(class.first_child)?;
         if first.kind == Kind::BindingIdentifier {
             first = self.node(first.next)?;
         }
@@ -223,9 +222,9 @@ where
     }
 
     // ECMA-262 §13.5.1.1 looks through parentheses at the final reference.
-    fn deletable(&mut self, mut parent: Id) -> Result<bool, ParseError<H::Error>> {
+    fn deletable(&mut self, mut parent: Id) -> Result<bool, ParseError<Infallible>> {
         while let Some(id) = self.node(Some(parent))?.first_child {
-            self.budget.charge(self.host, Resource::ParseWork, 1)?;
+            self.budget.spend(self.host, Resource::ParseWork, 1)?;
             if id >= parent {
                 return Err(Error::InvalidState.into());
             }
@@ -278,9 +277,9 @@ pub fn check<H>(
     source: &str,
     nodes: &[Node],
     eval: EvalScope,
-) -> Result<(), ParseError<H::Error>>
+) -> Result<(), ParseError<Infallible>>
 where
-    H: Host,
+    H: Cancellation,
 {
     let root = nodes.last().ok_or(Error::InvalidState)?;
     if !matches!(root.kind, Kind::Module | Kind::Script) {
@@ -295,7 +294,7 @@ where
         eval,
     };
     for (index, node) in nodes.iter().enumerate() {
-        checker.budget.charge(host, Resource::ParseWork, 1)?;
+        checker.budget.spend(host, Resource::ParseWork, 1)?;
         let id = Id::new(index).ok_or(Error::Overflow)?;
         if !checker.valid(id, node)? {
             let offset = usize::try_from(node.token.start).map_err(|_| Error::Overflow)?;

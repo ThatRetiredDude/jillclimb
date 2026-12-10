@@ -8,6 +8,8 @@ use jillclimb_character::{
     LiteralRadix, is_identifier_part, is_identifier_start, is_line_terminator, is_white_space,
 };
 
+pub use jillclimb_literal::Error as LiteralSyntax;
+
 /// Copying a lexer preserves its position for lookahead under a different lexical goal.
 #[derive(Clone, Copy, Debug)]
 pub struct Lexer<'a> {
@@ -55,7 +57,10 @@ impl<'a> Lexer<'a> {
                     || (ch == '}'
                         && matches!(goal, Goal::TemplateTail | Goal::RegExpOrTemplateTail)) =>
             {
-                let literal = jillclimb_literal::scan(input).map_err(|_| Error::Syntax(start))?;
+                let literal = jillclimb_literal::scan(input).map_err(|cause| Error::Literal {
+                    offset: start,
+                    cause,
+                })?;
                 self.remaining = input
                     .get(literal.raw().len()..)
                     .ok_or(Error::Syntax(start))?;
@@ -198,19 +203,29 @@ pub enum Kind {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     Syntax(usize),
+    Literal { offset: usize, cause: LiteralSyntax },
     Unsupported(usize),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax(offset) => write!(f, "invalid token at byte {offset}"),
+            Self::Syntax(offset) | Self::Literal { offset, .. } => {
+                write!(f, "invalid token at byte {offset}")
+            }
             Self::Unsupported(offset) => write!(f, "unsupported token at byte {offset}"),
         }
     }
 }
 
-impl core::error::Error for Error {}
+impl core::error::Error for Error {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Literal { cause, .. } => Some(cause),
+            Self::Syntax(_) | Self::Unsupported(_) => None,
+        }
+    }
+}
 
 /// Decode a previously scanned identifier, including the # of a private name.
 pub fn identifier_chars(raw: &str) -> impl Iterator<Item = char> + Clone {
@@ -387,8 +402,7 @@ fn punctuator(input: &str) -> Option<&str> {
         | [b'<', b'<', ..] => 2,
         [
             b'{' | b'}' | b'(' | b')' | b'[' | b']' | b'.' | b';' | b',' | b'~' | b':' | b'?'
-            | b'+' | b'-' | b'!' | b'=' | b'*' | b'/' | b'%' | b'^' | b'&' | b'|' | b'<' | b'>'
-            | b'@',
+            | b'+' | b'-' | b'!' | b'=' | b'*' | b'/' | b'%' | b'^' | b'&' | b'|' | b'<' | b'>',
             ..,
         ] => 1,
         _ => return None,

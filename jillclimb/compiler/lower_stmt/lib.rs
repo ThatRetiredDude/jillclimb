@@ -2,18 +2,18 @@
 //!
 //! The destination holds the value that ECMA-262's `UpdateEmpty` would
 //! substitute for an empty completion. Statement lists and labels inherit
-//! it. If, loops and switch start with undefined and preserve subsequent
+//! it. If, with, loops and switch start with undefined and preserve subsequent
 //! nonempty completions across breaks, continues and case fallthrough.
 
 #![no_std]
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{
-    BinaryOp, CodeHost, Condition, Constant, Forward, Instruction, Register, Target,
-};
 use jillclimb_lexer::identifier_chars;
-use jillclimb_lower_core::{Exit, Jump, Pass, Pending, Slot, Task};
+use jillclimb_lower_core::{
+    BinaryOp, Condition, Constant, Emitter, Exit, Forward, Instruction, Jump, Pass, Pending,
+    Register, Slot, Target, Task,
+};
 use jillclimb_lower_iteration::{Head, Tail};
 use jillclimb_lower_try::Resources;
 use jillclimb_policy::Fault;
@@ -26,6 +26,7 @@ pub struct Step(Action);
 #[derive(Clone, Copy, Debug)]
 enum Action {
     If(Id),
+    With(Id),
     Else(Id, Pending),
     LabelEnd {
         name: Id,
@@ -76,14 +77,14 @@ struct Switch {
     default: Option<Target>,
 }
 
-struct Flow<'p, 'a, H: CodeHost, F: Slot<Task> + Slot<Step>> {
-    pass: &'p mut Pass<'a, H, F>,
+struct Flow<'p, 'a, W: Emitter, F: Slot<Task> + Slot<Step>> {
+    pass: &'p mut Pass<'a, W, F>,
     dst: Register,
 }
 
-impl<H, F> Flow<'_, '_, H, F>
+impl<W, F> Flow<'_, '_, W, F>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>
         + Slot<Step>
         + Slot<jillclimb_lower_function::Step>
@@ -101,7 +102,9 @@ where
             self.push(Action::Iterate(head))?;
             return head.rhs(self.pass, self.dst);
         }
-        self.pass.load(self.dst, Constant::Undefined)?;
+        if node.kind != Kind::If || !self.pass.in_function() {
+            self.pass.load(self.dst, Constant::Undefined)?;
+        }
         let first = node.first_child.ok_or(Fault::InvalidState)?;
         if matches!(node.kind, Kind::While | Kind::DoWhile) {
             let second = self.sibling(first)?;
@@ -120,6 +123,8 @@ where
         if node.kind == Kind::If {
             let then = self.sibling(first)?;
             self.push(Action::If(then))?;
+        } else if node.kind == Kind::With {
+            self.push(Action::With(self.sibling(first)?))?;
         } else if node.kind == Kind::For {
             let init = self.pass.node(first)?;
             if matches!(
@@ -140,8 +145,9 @@ where
             let test = self.sibling(first)?;
             let update = self.sibling(test)?;
             let body = self.sibling(update)?;
+            let per_iteration = init.kind == Kind::Let && self.needs_cells(first, body)?;
             self.push(Action::For {
-                per_iteration: init.kind == Kind::Let,
+                per_iteration,
                 test,
                 update,
                 body,
@@ -159,6 +165,13 @@ where
 
     fn resume(&mut self, action: Action) -> Result<(), Fault<Infallible>> {
         match action {
+            Action::With(body) => {
+                let object = self.pass.after(self.dst)?;
+                self.pass.emit(Instruction::EnterWith { object })?;
+                self.pass
+                    .push(self.dst, Task::Emit(Instruction::LeaveScope))?;
+                self.pass.push(self.dst, Task::Node(body))
+            }
             Action::If(then) => {
                 let test = self.pass.after(self.dst)?;
                 let miss = self.pass.forward(Forward::Branch {
@@ -205,7 +218,7 @@ where
                     paths,
                 })?;
                 let arg = self.pass.after(self.dst)?;
-                self.pass.push(arg, Task::Node(update))
+                self.pass.push(arg, Task::Discard(update))
             }
             Action::Updated {
                 test,
@@ -293,6 +306,72 @@ where
                 }
             }
         }
+    }
+
+    /// Separate let cells are observable if a clause retains its environment.
+    /// Check the entire postorder interval, including initializer and update.
+    /// Unclassified syntax (including nested loops) keeps the original clones.
+    fn needs_cells(&mut self, first: Id, body: Id) -> Result<bool, Fault<Infallible>> {
+        let start =
+            usize::try_from(self.pass.node(first)?.subtree_start).map_err(|_| Fault::Overflow)?;
+        if start > first.index() || first >= body {
+            return Err(Fault::InvalidState);
+        }
+        for index in (start..=body.index()).rev() {
+            self.pass.charge(1)?;
+            let id = Id::new(index).ok_or(Fault::Overflow)?;
+            let node = self.pass.node(id)?;
+            // The interval must contain every descendant lowering could visit.
+            if node.first_child.is_some_and(|child| child.index() < start)
+                || node.next.is_some_and(|sibling| sibling > body)
+            {
+                return Err(Fault::InvalidState);
+            }
+            if node.kind == Kind::Identifier {
+                let raw = self.pass.token(node)?;
+                self.pass.charge(raw.len())?;
+                if identifier_chars(raw).eq("eval".chars()) {
+                    return Ok(true);
+                }
+            } else if !matches!(
+                node.kind,
+                Kind::Empty
+                    | Kind::Let
+                    | Kind::Binding
+                    | Kind::BindingIdentifier
+                    | Kind::Block
+                    | Kind::ExpressionStatement
+                    | Kind::If
+                    | Kind::Break
+                    | Kind::Continue
+                    | Kind::Return
+                    | Kind::Throw
+                    | Kind::Number
+                    | Kind::String
+                    | Kind::BigInt
+                    | Kind::Boolean
+                    | Kind::Null
+                    | Kind::This
+                    | Kind::Group
+                    | Kind::Sequence
+                    | Kind::Conditional
+                    | Kind::Assignment
+                    | Kind::PrefixUpdate
+                    | Kind::PostfixUpdate
+                    | Kind::Unary
+                    | Kind::Binary
+                    | Kind::Array
+                    | Kind::Object
+                    | Kind::Property
+                    | Kind::PropertyName
+                    | Kind::ComputedName
+                    | Kind::Member
+                    | Kind::Call
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn loop_test(
@@ -459,13 +538,13 @@ where
 }
 
 /// Start a control-flow statement after the caller takes its syntax node.
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn start<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>
         + Slot<Step>
         + Slot<jillclimb_lower_function::Step>
@@ -475,13 +554,13 @@ where
 }
 
 /// Resume after lowering one child of a control-flow statement.
-pub fn resume<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn resume<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     step: Step,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>
         + Slot<Step>
         + Slot<jillclimb_lower_function::Step>

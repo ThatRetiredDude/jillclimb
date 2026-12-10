@@ -8,7 +8,10 @@ use std::sync::{Mutex, OnceLock};
 
 use extension_wasm::{Bridge, Modules};
 use jillclimb_host::{implement_storage, storage};
-use jillclimb_interpreter::{ExtensionHost, ExtensionId, Host, HostCall, HostResult, Value};
+use jillclimb_interpreter::{
+    Clock, ClockHost, Entropy, EntropyHost, ExtensionHost, ExtensionId, Host, HostCall, HostResult,
+    Value,
+};
 use jillclimb_services::Services;
 use jillclimb_wasm_host::{Local, Slots};
 use willclimb_interpreter::{self as wasm, Limits, Module, Policy, PumpError, Request, Storage};
@@ -131,30 +134,62 @@ impl<'a> Javascript<'a> {
 impl Host for Javascript<'_> {
     type Error = Error;
 
-    fn allow_string_compilation(&self) -> bool {
-        self.benchmark.is_some()
-    }
-
-    async fn utc_millis(&self) -> Result<Option<i64>, Error> {
-        match self.benchmark {
-            Some((services, _)) => services.utc_millis().await.map_err(Error::Storage),
-            None => Ok(None),
-        }
-    }
-
-    async fn random_bits(&self) -> Result<Option<u64>, Error> {
-        match self.benchmark {
-            Some((services, _)) => services.random_bits().await.map_err(Error::Storage),
-            None => Ok(None),
-        }
-    }
-
     fn cancelled(&self) -> bool {
         false
     }
 }
 
-implement_storage!(Javascript<'_> => js_storage);
+impl jillclimb_interpreter::StringCompilationHost for Javascript<'_> {
+    type Compilation = jillclimb_host::ScriptGrant;
+
+    fn string_compilation(&self) -> &Self::Compilation {
+        Self::Compilation::select(self.benchmark.is_some())
+    }
+}
+
+impl ClockHost<Error> for Javascript<'_> {
+    type Clock = Self;
+
+    fn clock(&self) -> &Self {
+        self
+    }
+}
+
+impl Clock for Javascript<'_> {
+    type Error = Error;
+
+    async fn utc_millis(&self) -> Result<Option<i64>, Error> {
+        match self.benchmark {
+            Some((services, _)) => services.clock().utc_millis().await.map_err(Error::Storage),
+            None => Ok(None),
+        }
+    }
+}
+
+impl EntropyHost<Error> for Javascript<'_> {
+    type Entropy = Self;
+
+    fn entropy(&self) -> &Self {
+        self
+    }
+}
+
+impl Entropy for Javascript<'_> {
+    type Error = Error;
+
+    async fn random_bits(&self) -> Result<Option<u64>, Error> {
+        match self.benchmark {
+            Some((services, _)) => services
+                .entropy()
+                .random_bits()
+                .await
+                .map_err(Error::Storage),
+            None => Ok(None),
+        }
+    }
+}
+
+implement_storage!(Javascript<'_> => js_storage; scripts, clock, entropy);
 
 impl ExtensionHost for Javascript<'_> {
     async fn extension(

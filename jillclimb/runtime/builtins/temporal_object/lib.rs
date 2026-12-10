@@ -3,6 +3,7 @@
 #![no_std]
 
 use core::fmt::{self, Write};
+use core::pin::pin;
 
 use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
@@ -61,7 +62,7 @@ where
         } else {
             1
         };
-        self.heap.reserve(self.host, self.budget, count, 0).await?;
+        pin!(self.heap.reserve(self.host, self.budget, count, 0)).await?;
         let id = match instance {
             Instance::Duration(duration) => {
                 self.heap
@@ -78,9 +79,7 @@ where
     }
 
     pub async fn text(&mut self, units: &[u16]) -> Result<Value, Fault<H::Error>> {
-        self.heap
-            .reserve(self.host, self.budget, 1, units.len())
-            .await?;
+        pin!(self.heap.reserve(self.host, self.budget, 1, units.len())).await?;
         Ok(Value::String(self.heap.intern(
             self.host,
             self.budget,
@@ -89,9 +88,7 @@ where
     }
 
     pub async fn name(&mut self, text: &'static str) -> Result<Value, Fault<H::Error>> {
-        self.heap
-            .reserve(self.host, self.budget, 1, text.len())
-            .await?;
+        pin!(self.heap.reserve(self.host, self.budget, 1, text.len())).await?;
         Ok(Value::String(self.heap.intern_str(
             self.host,
             self.budget,
@@ -109,8 +106,8 @@ where
             .len()
             .checked_sub(remaining)
             .ok_or(Fault::InvalidState)?;
-        self.text(scratch.get(..count).ok_or(Fault::InvalidState)?)
-            .await
+        let units = scratch.get(..count).ok_or(Fault::InvalidState)?;
+        pin!(self.text(units)).await
     }
 
     /// Both integer conversions require a finite Number. The origin of an

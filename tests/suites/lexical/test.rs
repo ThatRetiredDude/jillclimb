@@ -4,20 +4,21 @@
 use std::fmt;
 use std::future::pending;
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
-    Builder, CodeHost, CompileOptions, Constant, ConstantId, Goal, Instruction, Layout, Program,
-    Register, Text,
+    Builder, CompileOptions, Constant, ConstantId, Goal, ImageHost, Instruction, Layout, Program,
+    Register, Text, VerificationHost,
 };
 use jillclimb_call::ErrorKind;
 use jillclimb_environment::{
-    BindingKind, EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments,
+    BindingKind, EnvironmentAccess, EnvironmentHost, EnvironmentId, EnvironmentSlot, Environments,
 };
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_lexical::{Access, Bindings, intern_name, intern_text};
-use jillclimb_policy::{Budget, Fault, Host, Policy};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Policy};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{PropertyKey, Value};
 
@@ -30,19 +31,36 @@ enum Local {
     PendingUnits,
 }
 
+struct Children(bool);
+
+impl jillclimb_realm_permission::SecondaryRealmPermission for Children {
+    fn granted(&self) -> bool {
+        self.0
+    }
+}
+
+impl jillclimb_realm_permission::SecondaryRealmHost for Local {
+    type Realms = Children;
+
+    fn secondary_realms(&self) -> &Self::Realms {
+        if matches!(self, Self::Ready) {
+            &Children(true)
+        } else {
+            &Children(false)
+        }
+    }
+}
+
 impl Host for Local {
     type Error = fmt::Error;
 
     fn cancelled(&self) -> bool {
         false
     }
-
-    fn allow_secondary_realms(&self) -> bool {
-        matches!(self, Self::Ready)
-    }
 }
 
 impl jillclimb_bytecode::PatternHost for Local {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Vec<jillclimb_bytecode::PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -53,8 +71,16 @@ impl jillclimb_bytecode::PatternHost for Local {
     }
 }
 
-impl CodeHost for Local {
+impl ImageHost for Local {
+    type Error = <Self as Host>::Error;
     type BytecodeBuffer = Vec<u8>;
+    async fn bytecode_buffer(&self, bytes: usize) -> Result<Vec<u8>, Self::Error> {
+        Ok(vec![0; bytes])
+    }
+}
+
+impl VerificationHost for Local {
+    type Error = <Self as Host>::Error;
     type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
 
     async fn verification_slots(
@@ -65,10 +91,6 @@ impl CodeHost for Local {
         rows.try_reserve_exact(count).map_err(|_| fmt::Error)?;
         rows.resize_with(count, jillclimb_bytecode::VerificationSlot::default);
         Ok(rows)
-    }
-
-    async fn bytecode_buffer(&self, bytes: usize) -> Result<Vec<u8>, Self::Error> {
-        Ok(vec![0; bytes])
     }
 }
 
@@ -91,13 +113,31 @@ impl HeapHost for Local {
     }
 }
 
+impl EnvironmentAccess for Local {
+    type EnvironmentError = <Self as Host>::Error;
+    type EnvironmentStorage = Self;
+
+    fn environment_provider(&self) -> &Self::EnvironmentStorage {
+        self
+    }
+}
+
 impl EnvironmentHost for Local {
+    type Error = <Self as Host>::Error;
     type EnvironmentBuffer = Vec<EnvironmentSlot>;
     async fn environment_buffer(
         &self,
         slots: usize,
     ) -> Result<Self::EnvironmentBuffer, Self::Error> {
         Ok(vec![EnvironmentSlot::default(); slots])
+    }
+}
+
+struct Signal(AtomicBool);
+
+impl Cancellation for Signal {
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Relaxed)
     }
 }
 
@@ -185,6 +225,344 @@ fn decoded_names_and_literals() {
     assert_eq!(heap.string(first), other.string(third));
 }
 
+/// A duplicate literal needs no growth, even without a nearby declaration.
+/// A different last unit must still acquire both buffers and roll back on drop.
+#[test]
+fn literal_without_spare_storage() {
+    use jillclimb_policy::Resource;
+
+    let units = [0xd804, 0, 0xdfff, 0xd804, 0, 0xdffe];
+    let first = Text { start: 0, len: 3 };
+    let other = Text { start: 3, len: 3 };
+    let lone = Text { start: 0, len: 1 };
+    let code = program(Goal::Script, &units, &[Constant::String(first)], &[]);
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let unit = run(intern_text(
+            &Local::RefuseSlots,
+            &mut budget,
+            &mut heap,
+            &code,
+            lone,
+        ))
+        .unwrap();
+        assert_eq!(heap.string(unit).unwrap(), &units[..1]);
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        let id = run(intern_text(&READY, &mut budget, &mut heap, &code, first)).unwrap();
+        let memory = budget.used(Resource::MemoryBytes);
+        for host in [
+            &Local::RefuseSlots,
+            &Local::ShortUnits,
+            &Local::PendingUnits,
+        ] {
+            assert_eq!(
+                run(intern_name(
+                    host,
+                    &mut budget,
+                    &mut heap,
+                    &code,
+                    ConstantId(0)
+                )),
+                Ok(id)
+            );
+            {
+                let next = pin!(intern_text(host, &mut budget, &mut heap, &code, other));
+                let outcome = next.poll(&mut Context::from_waker(Waker::noop()));
+                match host {
+                    Local::RefuseSlots => {
+                        assert_eq!(outcome, Poll::Ready(Err(Fault::Host(fmt::Error))))
+                    }
+                    Local::ShortUnits => assert_eq!(outcome, Poll::Ready(Err(Fault::Capacity))),
+                    Local::PendingUnits => assert!(outcome.is_pending()),
+                    Local::Ready => unreachable!(),
+                }
+            }
+            assert_eq!(heap.slot_count().unwrap(), 1);
+            assert_eq!(heap.string(id).unwrap(), &units[..3]);
+            assert_eq!(budget.used(Resource::MemoryBytes), memory);
+        }
+        let next = run(intern_text(&READY, &mut budget, &mut heap, &code, other)).unwrap();
+        assert_ne!(next, id);
+        assert_eq!(heap.string(next).unwrap(), &units[3..]);
+    }
+}
+
+/// An exact declaration can reuse full storage. A one-unit difference
+/// must take the ordinary fallible path and preserve rollback on drop.
+#[test]
+fn declared_name_with_no_spare_storage() {
+    use jillclimb_policy::Resource;
+
+    let units = [0xd800, 0, 0xdfff, 65, 0xd800, 0, 0xdfff, 66];
+    let code = program(
+        Goal::Script,
+        &units,
+        &[
+            Constant::String(Text { start: 0, len: 4 }),
+            Constant::String(Text { start: 4, len: 4 }),
+        ],
+        &[],
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let key = run(intern_name(
+            &READY,
+            &mut budget,
+            &mut heap,
+            &code,
+            ConstantId(0),
+        ))
+        .unwrap();
+        let mut env = Environments::<Local>::new();
+        run(env.reserve(&READY, &mut budget, 1)).unwrap();
+        let scope = EnvironmentId::GLOBAL;
+        env.create(&READY, &mut budget, scope, key, BindingKind::Mutable)
+            .unwrap();
+        let bytes = budget.used(Resource::MemoryBytes);
+        let mut b = Bindings {
+            host: &READY,
+            budget: &mut budget,
+            heap: &mut heap,
+            env: &mut env,
+            scope,
+        };
+        for host in [
+            &Local::RefuseSlots,
+            &Local::ShortUnits,
+            &Local::PendingUnits,
+        ] {
+            b.host = host;
+            assert_eq!(run(b.operand_name(&code, ConstantId(0))), Ok(key));
+            {
+                let next = pin!(b.operand_name(&code, ConstantId(1)));
+                let result = next.poll(&mut Context::from_waker(Waker::noop()));
+                match host {
+                    Local::RefuseSlots => {
+                        assert_eq!(result, Poll::Ready(Err(Fault::Host(fmt::Error))))
+                    }
+                    Local::ShortUnits => assert_eq!(result, Poll::Ready(Err(Fault::Capacity))),
+                    Local::PendingUnits => assert!(result.is_pending()),
+                    Local::Ready => unreachable!(),
+                }
+            }
+            assert_eq!(b.budget.used(Resource::MemoryBytes), bytes);
+
+            assert_eq!(b.heap.find(b.host, b.budget, &units[4..]).unwrap(), None);
+        }
+        b.host = &READY;
+        let other = run(b.operand_name(&code, ConstantId(1))).unwrap();
+        assert_ne!(other, key);
+        assert_eq!(b.heap.string(other).unwrap(), &units[4..]);
+    }
+}
+
+/// A live own global key can serve nested operands without a reservation.
+/// A different interior unit must reach the checked, cancellable host path.
+#[test]
+fn global_name_with_no_spare_units() {
+    use jillclimb_policy::Resource;
+
+    let mut units = [65; 24];
+    units[5] = 0xd800;
+    units[17] = 0xd801;
+    let code = program(
+        Goal::Script,
+        &units,
+        &[
+            Constant::String(Text { start: 0, len: 12 }),
+            Constant::String(Text { start: 12, len: 12 }),
+        ],
+        &[],
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut heap, mut env, mut budget) = global_with(&policy);
+        let key = heap.intern(&READY, &mut budget, &units[..12]).unwrap();
+        let global = heap.intrinsic(Intrinsic::Global).unwrap();
+        assert!(
+            heap.define(
+                &READY,
+                &mut budget,
+                global,
+                PropertyKey::String(key),
+                Descriptor::data(Value::Null).into()
+            )
+            .unwrap()
+        );
+        run(env.reserve(&READY, &mut budget, 1)).unwrap();
+        let scope = env
+            .nest_checked(&READY, &mut budget, EnvironmentId::GLOBAL)
+            .unwrap();
+        let bytes = budget.used(Resource::MemoryBytes);
+        let mut b = Bindings {
+            host: &Local::ShortUnits,
+            budget: &mut budget,
+            heap: &mut heap,
+            env: &mut env,
+            scope,
+        };
+        let start = b.budget.used(Resource::Fuel);
+        assert_eq!(run(b.operand_name(&code, ConstantId(0))), Ok(key));
+        assert!(b.budget.used(Resource::Fuel) - start >= 12);
+        assert_eq!(
+            run(b.operand_name(&code, ConstantId(1))),
+            Err(Fault::Capacity)
+        );
+        b.host = &Local::PendingUnits;
+        {
+            let next = pin!(b.operand_name(&code, ConstantId(1)));
+            assert!(
+                next.poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(b.budget.used(Resource::MemoryBytes), bytes);
+
+        b.host = &READY;
+        let other = run(b.operand_name(&code, ConstantId(1))).unwrap();
+        assert_ne!(other, key);
+        assert_eq!(b.heap.string(key).unwrap(), &units[..12]);
+        assert_eq!(b.heap.string(other).unwrap(), &units[12..]);
+    }
+}
+
+/// A read-only key comparison needs only a cancellation signal.
+/// Cancellation inside the comparison stays terminal and leaves storage alone.
+#[test]
+fn cancel_during_global_name_comparison() {
+    use jillclimb_policy::Resource;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut heap, _, mut budget) = global_with(&policy);
+        let key = heap.intern(&READY, &mut budget, &[65, 66]).unwrap();
+        let global = heap.intrinsic(Intrinsic::Global).unwrap();
+        assert!(
+            heap.define(
+                &READY,
+                &mut budget,
+                global,
+                PropertyKey::String(key),
+                Descriptor::data(Value::Null).into()
+            )
+            .unwrap()
+        );
+        let cancel = Signal(AtomicBool::new(false));
+        let bytes = budget.used(Resource::MemoryBytes);
+        let slots = heap.slot_count().unwrap();
+        let result = heap.nearby_global_name(
+            &cancel,
+            &mut budget,
+            heap.realm(),
+            usize::MAX,
+            |budget, candidate| {
+                assert_eq!(candidate, [65, 66]);
+                budget.spend(&cancel, Resource::Fuel, 1)?;
+                cancel.0.store(true, Relaxed);
+                budget.spend(&cancel, Resource::Fuel, 1)?;
+                Ok(true)
+            },
+        );
+        assert_eq!(result, Err(Fault::Cancelled));
+        cancel.0.store(false, Relaxed);
+        assert_eq!(budget.check(&READY), Err(Fault::Cancelled));
+        assert_eq!(heap.slot_count().unwrap(), slots);
+        assert_eq!(heap.string(key).unwrap(), [65, 66]);
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    }
+}
+
+/// A true final comparison cannot publish a value once cancelled.
+#[test]
+fn cancel_after_local_name_comparison() {
+    use jillclimb_policy::Resource;
+
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut heap, mut env, mut budget) = global_with(&policy);
+        let name = heap.intern_str(&READY, &mut budget, "local").unwrap();
+        let scope = EnvironmentId::GLOBAL;
+        run(env.reserve(&READY, &mut budget, 1)).unwrap();
+        let id = env
+            .create(&READY, &mut budget, scope, name, BindingKind::Mutable)
+            .unwrap();
+        env.initialize(&READY, &mut budget, id, Value::Null)
+            .unwrap();
+        let bytes = budget.used(Resource::MemoryBytes);
+        let cancel = Signal(AtomicBool::new(false));
+        let result = env.nearby_name(&cancel, &mut budget, scope, 10, |_, candidate| {
+            assert_eq!(candidate, name);
+            cancel.0.store(true, Relaxed);
+            Ok(true)
+        });
+        assert!(matches!(result, Err(Fault::Cancelled)));
+        cancel.0.store(false, Relaxed);
+        assert_eq!(budget.check(&READY), Err(Fault::Cancelled));
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+        assert_eq!(env.get(id), Ok(Some(Value::Null)));
+    }
+}
+
+/// A matching current declaration supplies its direct value only after
+/// initialization. Changing it to a live export ends direct reads.
+#[test]
+fn current_value_follows_initialization_and_linkage() {
+    let units = [65, 66, 67];
+    let code = program(
+        Goal::Module,
+        &units,
+        &[Constant::String(Text { start: 0, len: 3 })],
+        &[],
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut heap, mut env, mut budget) = global_with(&policy);
+        let key = heap.intern(&READY, &mut budget, &units).unwrap();
+        run(env.reserve(&READY, &mut budget, 4)).unwrap();
+        let scope = env.nest_module(&READY, &mut budget, 0).unwrap();
+        let id = env
+            .create(&READY, &mut budget, scope, key, BindingKind::Mutable)
+            .unwrap();
+        let mut b = Bindings {
+            host: &READY,
+            budget: &mut budget,
+            heap: &mut heap,
+            env: &mut env,
+            scope,
+        };
+        let current = |b: &mut Bindings<'_, Local>| {
+            let operand = run(b.operand(&code, ConstantId(0))).unwrap();
+            assert_eq!(operand.name(), key);
+            operand.into_local()
+        };
+        assert_eq!(current(&mut b), None);
+        b.initialize(key, Value::Undefined).unwrap();
+        assert_eq!(current(&mut b), Some(Value::Undefined));
+        let before = Value::Number(3.0);
+        assert_eq!(
+            run(b.store(key, before, true)).unwrap(),
+            Access::Value(before)
+        );
+        assert_eq!(current(&mut b), Some(before));
+        let mut batch = b.heap.batch();
+        let cell = batch
+            .create_export(b.host, b.budget, id.index(), Some(before))
+            .unwrap();
+        b.env.link_export(b.host, b.budget, id, cell).unwrap();
+        batch.commit();
+        assert_eq!(current(&mut b), None);
+        let after = Value::Number(7.0);
+        assert_eq!(
+            run(b.store(key, after, true)).unwrap(),
+            Access::Value(after)
+        );
+        b.scope = b.env.nest_module(b.host, b.budget, 1).unwrap();
+        b.env
+            .create(b.host, b.budget, b.scope, key, BindingKind::Import(id))
+            .unwrap();
+        assert_eq!(current(&mut b), None);
+        assert_eq!(b.load(key, false).unwrap(), Access::Value(after));
+    }
+}
+
 fn callee(heap: &mut Heap<Local>, budget: &mut Budget) -> jillclimb_value::ObjectId {
     heap.create_object(
         &READY,
@@ -206,7 +584,11 @@ fn global() -> (Heap<Local>, Environments<Local>, Budget) {
 
 fn global_with(policy: &Policy) -> (Heap<Local>, Environments<Local>, Budget) {
     let mut budget = Budget::new(policy);
-    (rooted_heap(&mut budget), Environments::new(), budget)
+    (
+        rooted_heap(&mut budget),
+        Environments::<Local>::new(),
+        budget,
+    )
 }
 
 fn rooted_heap(budget: &mut Budget) -> Heap<Local> {
@@ -408,7 +790,7 @@ fn live_module_bindings() {
     for limits in [Policy::default(), Policy::permissive()] {
         for kind in [BindingKind::Mutable, BindingKind::Immutable] {
             let mut budget = Budget::new(&limits);
-            let mut env = Environments::new();
+            let mut env = Environments::<Local>::new();
             run(env.reserve(&READY, &mut budget, 6)).unwrap();
             let module = env.nest_module(&READY, &mut budget, 0).unwrap();
             let caller = env.nest_module(&READY, &mut budget, 1).unwrap();
@@ -483,7 +865,7 @@ fn live_module_bindings() {
 fn module_cell_requires_the_owning_binding() {
     for limits in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&limits);
-        let mut env = Environments::new();
+        let mut env = Environments::<Local>::new();
         run(env.reserve(&READY, &mut budget, 4)).unwrap();
         let first = env.nest_module(&READY, &mut budget, 0).unwrap();
         let second = env.nest_module(&READY, &mut budget, 1).unwrap();
@@ -661,6 +1043,94 @@ fn script_prologues() {
     );
 }
 
+/// An already interned declaration needs a hash and a full comparison,
+/// but no third pass to stage a writable copy. Its binding is still fresh.
+#[test]
+fn reused_declaration_spelling_does_not_copy() {
+    use jillclimb_bytecode::{Declaration, Target};
+    use jillclimb_policy::Resource;
+
+    let units = [u16::from(b'x'); 257];
+    let code = program(
+        Goal::Script,
+        &units,
+        &[Constant::String(Text { start: 0, len: 257 })],
+        &[Instruction::Declare {
+            name: ConstantId(0),
+            kind: Declaration::Let,
+        }],
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut heap, mut env, mut budget) = global_with(&policy);
+        run(heap.reserve(&READY, &mut budget, 2, 2 * units.len())).unwrap();
+        let name = heap.intern(&READY, &mut budget, &units).unwrap();
+        let count = heap.slot_count().unwrap();
+        let before = budget.used(Resource::Fuel);
+        let mut b = Bindings {
+            host: &READY,
+            budget: &mut budget,
+            heap: &mut heap,
+            env: &mut env,
+            scope: EnvironmentId::GLOBAL,
+        };
+        assert_eq!(run(b.instantiate(&code, Target(0))), Ok(Ok(Target(1))));
+        let spent = b.budget.used(Resource::Fuel) - before;
+        assert!(spent < 3 * units.len(), "{spent}");
+        assert_eq!(b.heap.slot_count(), Ok(count));
+        assert_eq!(b.load(name, false), Ok(Access::Error(ErrorKind::Reference)));
+        b.initialize(name, Value::Null).unwrap();
+        assert_eq!(
+            run(b.instantiate(&code, Target(0))),
+            Ok(Err(ErrorKind::Syntax))
+        );
+        assert_eq!(b.load(name, false), Ok(Access::Value(Value::Null)));
+    }
+}
+
+/// A new declaration hashes and stages one immutable spelling. An unrelated
+/// key of equal length cannot force another hash or acquire the new binding.
+#[test]
+fn new_declaration_spelling_is_hashed_once() {
+    use jillclimb_bytecode::{Declaration, Target};
+    use jillclimb_policy::Resource;
+
+    let units = [u16::from(b'x'); 257];
+    let other = [u16::from(b'y'); 257];
+    let code = program(
+        Goal::Script,
+        &units,
+        &[Constant::String(Text { start: 0, len: 257 })],
+        &[Instruction::Declare {
+            name: ConstantId(0),
+            kind: Declaration::Let,
+        }],
+    );
+    for policy in [Policy::default(), Policy::permissive()] {
+        let (mut heap, mut env, mut budget) = global_with(&policy);
+        run(heap.reserve(&READY, &mut budget, 2, 2 * units.len())).unwrap();
+        let prior = heap.intern(&READY, &mut budget, &other).unwrap();
+        let count = heap.slot_count().unwrap();
+        let before = budget.used(Resource::Fuel);
+        let mut b = Bindings {
+            host: &READY,
+            budget: &mut budget,
+            heap: &mut heap,
+            env: &mut env,
+            scope: EnvironmentId::GLOBAL,
+        };
+        assert_eq!(run(b.instantiate(&code, Target(0))), Ok(Ok(Target(1))));
+        let spent = b.budget.used(Resource::Fuel) - before;
+        assert!(spent < 3 * units.len(), "{spent}");
+        assert_eq!(b.heap.slot_count(), Ok(count + 1));
+        assert_eq!(b.heap.string(prior).unwrap(), other);
+        let name = b.heap.find(b.host, b.budget, &units).unwrap().unwrap();
+        assert_ne!(name, prior);
+        assert_eq!(b.env.own(b.host, b.budget, b.scope, prior), Ok(None));
+        b.initialize(name, Value::Null).unwrap();
+        assert_eq!(b.load(name, false), Ok(Access::Value(Value::Null)));
+    }
+}
+
 /// Failure at the second or third host request drops all staged storage
 /// and restores live charges before a retry of the entire declaration group.
 #[test]
@@ -686,7 +1156,7 @@ fn failed_instantiation_releases_all_replacements() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
-        let mut env = Environments::new();
+        let mut env = Environments::<Local>::new();
         let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
         run(heap.reserve(&READY, &mut budget, roots + 1, 0)).unwrap();
         heap.initialize_roots(&READY, &mut budget).unwrap();
@@ -777,6 +1247,7 @@ fn shrinking_code_cannot_publish_a_partial_prologue() {
     }
 
     impl PatternHost for &Reads {
+        type Error = <Self as Host>::Error;
         type PatternBuffer = <Local as PatternHost>::PatternBuffer;
 
         async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -784,22 +1255,26 @@ fn shrinking_code_cannot_publish_a_partial_prologue() {
         }
     }
 
-    impl<'a> CodeHost for &'a Reads {
+    impl<'a> ImageHost for &'a Reads {
+        type Error = <Self as Host>::Error;
         type BytecodeBuffer = View<'a>;
-        type VerificationSlots = <Local as CodeHost>::VerificationSlots;
+        async fn bytecode_buffer(&self, bytes: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
+            Ok(View {
+                bytes: READY.bytecode_buffer(bytes).await?,
+                reads: self,
+            })
+        }
+    }
+
+    impl VerificationHost for &Reads {
+        type Error = <Self as Host>::Error;
+        type VerificationSlots = <Local as VerificationHost>::VerificationSlots;
 
         async fn verification_slots(
             &self,
             n: usize,
         ) -> Result<Self::VerificationSlots, Self::Error> {
             READY.verification_slots(n).await
-        }
-
-        async fn bytecode_buffer(&self, bytes: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
-            Ok(View {
-                bytes: READY.bytecode_buffer(bytes).await?,
-                reads: self,
-            })
         }
     }
 

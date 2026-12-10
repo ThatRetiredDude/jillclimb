@@ -3,12 +3,12 @@
 
 use core::pin::pin;
 
-use jillclimb_bytecode::{Function, FunctionId, FunctionKind, Register};
+use jillclimb_bytecode::{Function, FunctionId, FunctionKind, FunctionShape, Register};
 use jillclimb_cursor::{Cursor, Receiver};
-use jillclimb_environment::{EnvironmentHost, EnvironmentId, Environments};
+use jillclimb_environment::{EnvironmentAccess, EnvironmentId, Environments};
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_programs::CodeId;
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_to_object::to_object;
@@ -53,7 +53,7 @@ impl Closure {
     where
         H: HeapHost,
     {
-        let (slots, units) = Self::capacity(meta)?;
+        let (slots, units) = Self::capacity(meta.kind);
         pin!(heap.reserve(host, budget, slots, units)).await?;
         let mut batch = heap.batch();
         let object = self.create_reserved(host, budget, &mut batch, meta, name)?;
@@ -64,12 +64,12 @@ impl Closure {
 
     /// Slot and UTF-16 unit bounds for staging this function and its
     /// properties in an outer transaction. A nonempty name is pre-interned.
-    pub fn capacity<E>(meta: Function) -> Result<(usize, usize), Fault<E>> {
-        Ok(match Prototypes::for_kind(meta.kind)? {
+    pub const fn capacity(kind: FunctionKind) -> (usize, usize) {
+        match Prototypes::for_kind(kind) {
             Prototypes::Plain(_) => (PLAIN_SLOTS, PLAIN_UNITS),
             Prototypes::Generator(_, _) => (PROTOTYPE_SLOTS, PROTOTYPE_UNITS),
             Prototypes::Constructor => (PROTOTYPE_SLOTS + 2, CONSTRUCTOR_UNITS),
-        })
+        }
     }
 
     /// Stage a closure inside a larger heap transaction, such as a method
@@ -105,21 +105,8 @@ impl Closure {
         if (meta.kind == FunctionKind::DerivedClass) != heritage.is_some() {
             return Err(Fault::InvalidState);
         }
-        let prototypes = Prototypes::for_kind(meta.kind)?;
-        let (parent, root) = match heritage {
-            Some(Heritage::Null) => (batch.intrinsic(Intrinsic::FunctionPrototype)?, None),
-            Some(Heritage::Constructor { parent, prototype }) => (parent, prototype),
-            None => match prototypes {
-                Prototypes::Plain(parent) => (batch.intrinsic(parent)?, None),
-                Prototypes::Constructor => (
-                    batch.intrinsic(Intrinsic::FunctionPrototype)?,
-                    Some(batch.intrinsic(Intrinsic::ObjectPrototype)?),
-                ),
-                Prototypes::Generator(parent, root) => {
-                    (batch.intrinsic(parent)?, Some(batch.intrinsic(root)?))
-                }
-            },
-        };
+        let prototypes = Prototypes::for_kind(meta.kind);
+        let (parent, root) = prototypes.parents(batch, heritage)?;
         let object = batch.create_object(host, budget, self.kind(None), Some(parent))?;
         let name = if let Some(id) = name {
             id
@@ -177,7 +164,7 @@ impl Closure {
         call: Invocation<Construction>,
     ) -> Result<Option<Cursor>, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
     {
         budget.check(host)?;
         let kind = heap.kind(call.callee)?;
@@ -295,26 +282,50 @@ enum Prototypes {
 }
 
 impl Prototypes {
-    const fn for_kind<E>(kind: FunctionKind) -> Result<Self, Fault<E>> {
-        if kind.is_constructor() {
-            Ok(Self::Constructor)
-        } else if kind.is_async() && kind.is_generator() {
-            Ok(Self::Generator(
-                Intrinsic::AsyncGeneratorFunctionPrototype,
-                Intrinsic::AsyncGeneratorPrototype,
-            ))
-        } else if kind.is_async() {
-            Ok(Self::Plain(Intrinsic::AsyncFunctionPrototype))
-        } else if kind.is_generator() {
-            Ok(Self::Generator(
+    const fn for_kind(kind: FunctionKind) -> Self {
+        match kind.shape() {
+            FunctionShape::Constructor => Self::Constructor,
+            FunctionShape::Plain => Self::Plain(Intrinsic::FunctionPrototype),
+            FunctionShape::Async => Self::Plain(Intrinsic::AsyncFunctionPrototype),
+            FunctionShape::Generator => Self::Generator(
                 Intrinsic::GeneratorFunctionPrototype,
                 Intrinsic::GeneratorPrototype,
-            ))
-        } else if kind.is_method() || kind.is_arrow() || matches!(kind, FunctionKind::Initializer) {
-            Ok(Self::Plain(Intrinsic::FunctionPrototype))
-        } else {
-            Err(Fault::InvalidState)
+            ),
+            FunctionShape::AsyncGenerator => Self::Generator(
+                Intrinsic::AsyncGeneratorFunctionPrototype,
+                Intrinsic::AsyncGeneratorPrototype,
+            ),
         }
+    }
+
+    /// Resolve intrinsic parents in the active realm. An explicit superclass
+    /// already supplied both links during class evaluation.
+    fn parents<H>(
+        self,
+        heap: &Heap<H>,
+        heritage: Option<Heritage>,
+    ) -> Result<(ObjectId, Option<ObjectId>), Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (parent, root) = match heritage {
+            Some(Heritage::Constructor { parent, prototype }) => return Ok((parent, prototype)),
+            Some(Heritage::Null) => (Intrinsic::FunctionPrototype, None),
+            None => match self {
+                Self::Plain(parent) => (parent, None),
+                Self::Constructor => (
+                    Intrinsic::FunctionPrototype,
+                    Some(Intrinsic::ObjectPrototype),
+                ),
+                Self::Generator(parent, root) => (parent, Some(root)),
+            },
+        };
+        let parent = heap.intrinsic(parent)?;
+        let root = match root {
+            Some(id) => Some(heap.intrinsic(id)?),
+            None => None,
+        };
+        Ok((parent, root))
     }
 }
 

@@ -66,6 +66,52 @@ fn definitions() {
     ]);
 }
 
+/// A getter can perform a direct descriptor query on its own receiver while
+/// entries are staged. Nested results keep aliases and never invoke the getter.
+#[test]
+fn nested_descriptors_during_entries() {
+    check(&[r#"
+        const symbol = Symbol(), value = {}, source = {
+            get first() {
+                const names = Reflect.ownKeys(this);
+                const all = Object.getOwnPropertyDescriptors(this);
+                if (names.length !== 3 || names[2] !== symbol || all[symbol].value !== value ||
+                    typeof all.first.get !== 'function' || all.next.value !== 4) throw 1;
+                this.next = value;
+                this.extra = 8;
+                return all;
+            },
+            next: 4, [symbol]: value
+        };
+        const entries = Object.entries(source);
+        entries.length === 2 && entries[0][0] === 'first' && entries[1][0] === 'next' &&
+            entries[0][1].next.value === 4 && entries[1][1] === value && source.extra === 8
+    "#]);
+}
+
+/// Boxed strings merge virtual UTF-16 indices with ordinary own keys.
+/// A setter-only entry contributes undefined without invoking the setter.
+#[test]
+fn string_wrapper_entries() {
+    check(&[r#"
+        const text = new String('\uD800\uDC00');
+        const tag = Symbol(), setter = v => { throw v };
+        text[3] = 8;
+        text['03'] = 9;
+        text[tag] = text;
+        Object.defineProperty(text, 'write', {set: setter, enumerable: true});
+        const all = Object.getOwnPropertyDescriptors(text);
+        const names = Object.getOwnPropertyNames(text);
+        const entries = Object.entries(text);
+        names.join() === '0,1,3,length,03,write' && all[tag].value === text &&
+            all.write.set === setter && all.write.get === undefined &&
+            all.length.value === 2 && !all.length.enumerable &&
+            entries.length === 5 && entries[0][1] === '\uD800' &&
+            entries[1][1] === '\uDC00' && entries[2][1] === 8 &&
+            entries[3][1] === 9 && entries[4][0] === 'write' && entries[4][1] === undefined
+    "#]);
+}
+
 /// Getter effects can change later descriptors during enumeration.
 /// Assignment invokes inherited setters before collecting the next source.
 #[test]

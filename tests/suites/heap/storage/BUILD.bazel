@@ -8,6 +8,7 @@ host_test(
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/property",
+        "//jillclimb/runtime/utf16",
         "//jillclimb/runtime/value",
         "//tests/suites/heap_test_host",
     ],

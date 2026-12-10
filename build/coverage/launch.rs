@@ -9,7 +9,7 @@ use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{self, Command, ExitCode};
 
-use jillclimb_coverage::{Action, declare_child, register_child, sha256};
+use jillclimb_coverage::{Action, declare_child, profile_executable, register_child, sha256};
 
 const DIRECTORY: &str = "JILLCLIMB_COVERAGE_DIRECTORY";
 
@@ -53,6 +53,21 @@ fn main() -> Result<ExitCode, Box<dyn Error>> {
     command.env("LLVM_PROFILE_FILE", dir.join("%p-%b.profraw"));
     let key = env::var("JILLCLIMB_TEST_PROGRAM").unwrap_or_else(|_| "EMBEDDER".into());
     let child = env::var_os(&key);
+    if key == "PROFILE_WORKER" {
+        let worker = child
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .ok_or("missing supplemental worker")?;
+        // The explicit strict label is a symlink to the ordinary executable.
+        let label = target.strip_suffix("_strict").unwrap_or(&target);
+        if !profile_executable(label, worker)
+            || fs::canonicalize(worker)? != fs::canonicalize(&binary)?
+        {
+            return Err("supplemental worker must be the profile executable".into());
+        }
+    } else if child.as_ref() == Some(&binary) {
+        return Err("undeclared supplemental worker".into());
+    }
     let names = std::iter::once(&binary).chain(child.as_ref());
     File::create_new(dir.join("programs.sha256"))?
         .write_all(&sha256(&env::current_dir()?, names)?)?;

@@ -370,8 +370,10 @@ fn profile() -> Result<()> {
     let source =
         fs::read_to_string(jillclimb_observations::upstream()?.join("tests/javascript_fmt.cpp"))?;
     let cases = extract(&source)?;
-    let output = PathBuf::from(env::var("TEST_UNDECLARED_OUTPUTS_DIR")?);
-    fs::write(output.join("inventory.tsv"), inventory(&cases)?)?;
+    if !jillclimb_observations::is_worker() {
+        let output = PathBuf::from(env::var("TEST_UNDECLARED_OUTPUTS_DIR")?);
+        fs::write(output.join("inventory.tsv"), inventory(&cases)?)?;
+    }
     let subject = Subject::new()?;
     jillclimb_observations::run(cases, |case| case.evaluate(&subject))
 }

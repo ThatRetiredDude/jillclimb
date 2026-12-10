@@ -4,6 +4,8 @@ interpreter_library(
     name = "records",
     src = "lib.rs",
     visibility = [
+        "//jillclimb/compiler/default_export:__pkg__",
+        "//jillclimb/compiler/lower_core:__pkg__",
         "//jillclimb/runtime/bytecode:__subpackages__",
         "//tests/suites/bytecode:__pkg__",
         "//tests/suites/bytecode/records:__pkg__",

@@ -6,13 +6,16 @@ use std::fmt;
 use std::io::{self, BufRead, Read, Write};
 
 use jillclimb_fixtures::Fixtures;
-use jillclimb_host::{Local, conformance_policy, run};
+use jillclimb_host::{Deadline, Local, conformance_policy, run};
 use jillclimb_interpreter::{
-    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit, ModuleError,
-    ObjectId, Policy, Pristine, Program, Realm, Resource, UnhandledRejections, Value, compile,
-    parse,
+    CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, ModuleError, ObjectId,
+    Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile, parse,
 };
 use jillclimb_services::{AgentError, AgentGrant, HarnessError, Services, Signal, with_agents};
+
+/// Limit retained helper images across cases. A full cache still allows
+/// every helper to compile and execute under the same guest policy.
+const HELPER_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Keep only verified code. Every helper still executes in the new realm.
 /// Helper options and compilation policy are fixed throughout a suite.
@@ -22,13 +25,10 @@ struct Helpers {
 }
 
 impl Helpers {
-    fn new(policy: &Policy) -> Self {
+    fn new() -> Self {
         Self {
             programs: Vec::new(),
-            remaining: match policy.limit(Resource::MemoryBytes) {
-                Limit::Finite(bytes) => bytes,
-                Limit::Unlimited => usize::MAX,
-            },
+            remaining: HELPER_CACHE_BYTES,
         }
     }
 
@@ -44,7 +44,7 @@ impl Helpers {
                 return Reply::execution(realm, services.execute(realm, program));
             }
         }
-        let program = match run(compile(&Local, source, CompileOptions::default(), policy)) {
+        let program = match run(compile(services, source, CompileOptions::default(), policy)) {
             Ok(program) => program,
             Err(error) => return Reply::compilation(error),
         };
@@ -78,6 +78,7 @@ enum Reply {
     Agent(AgentError, Option<Completion>),
     NoCompletion,
     PendingModule,
+    Timeout,
     Withheld(Completion, PostError),
     Failure,
 }
@@ -114,6 +115,37 @@ impl Reply {
         }
     }
 
+    /// Keep the original diagnostic but veto late results, including
+    /// an early syntax error or a completion followed by a stuck job.
+    fn report(self, ordinal: u64, deadline: Deadline) -> io::Result<Self> {
+        let expired = deadline.expired();
+        let detail = match &self {
+            Self::Terminal(error) => Some(error.to_string()),
+            Self::Agent(error, None) => Some(error.to_string()),
+            Self::Agent(error, Some(completion)) => {
+                Some(format!("{error} after {}", completion.reply()))
+            }
+            Self::NoCompletion => Some("missing async completion".to_owned()),
+            Self::PendingModule => Some("missing module completion".to_owned()),
+            Self::Withheld(completion, post) => {
+                Some(format!("{post} after {}", completion.reply()))
+            }
+            _ => None,
+        };
+        if expired {
+            let detail = detail.unwrap_or_else(|| self.to_string());
+            diagnostic(
+                ordinal,
+                format_args!("request deadline exceeded ({detail})"),
+            )?;
+            return Ok(Self::Timeout);
+        }
+        if let Some(detail) = detail {
+            diagnostic(ordinal, detail)?;
+        }
+        Ok(self)
+    }
+
     /// Failures outside the subject never provide an expected guest error.
     fn setup(self) -> Self {
         match self {
@@ -126,6 +158,16 @@ impl Reply {
 impl fmt::Display for Reply {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Timeout | Self::Agent(AgentError::Timeout, _) => f.write_str("timeout"),
+            Self::Terminal(Fault::Host(_))
+            | Self::Withheld(_, PostError::Execution(ExecutionError::Fault(Fault::Host(_))))
+            | Self::Agent(
+                AgentError::Fault(Fault::Host(_))
+                | AgentError::Execution(ExecutionError::Fault(Fault::Host(_)))
+                | AgentError::Compilation(CompileError::Fault(Fault::Host(_)))
+                | AgentError::Thread(_),
+                _,
+            ) => f.write_str("host-resource"),
             Self::Greeting => f.write_str("hello world"),
             Self::Ok => f.write_str("ok"),
             Self::Parsed(hash) => write!(f, "ok {hash:016x}"),
@@ -287,7 +329,7 @@ impl<'a> Parts<'a> {
             return Ok(None);
         };
         let path = str::from_utf8(path).map_err(|_| invalid())?;
-        if !path.starts_with("harness/") && !path.starts_with("./") {
+        if !path.starts_with("harness/") && !path.starts_with("./") && path != "module-directory" {
             return Err(invalid());
         }
         let content = self.next()?.ok_or_else(invalid)?;
@@ -303,7 +345,7 @@ fn main() -> io::Result<()> {
     let mut args = env::args_os().skip(1);
     match args.next() {
         None => {
-            let policy = Policy::default();
+            let policy = conformance_policy();
             let program = run(compile(
                 &Local,
                 "1 + 2 * 3;",
@@ -318,43 +360,45 @@ fn main() -> io::Result<()> {
             };
             println!("{number}");
         }
-        Some(arg) if arg == "--conformance" => {
-            let (first, stride) = match (args.next(), args.next(), args.next()) {
-                (None, None, None) => (1, 1),
-                (Some(first), Some(stride), None) => {
-                    let first = first
-                        .to_str()
-                        .ok_or_else(invalid)?
-                        .parse()
-                        .map_err(io::Error::other)?;
-                    let stride = stride
-                        .to_str()
-                        .ok_or_else(invalid)?
-                        .parse()
-                        .map_err(io::Error::other)?;
-                    if first == 0 || first > stride {
-                        return Err(invalid());
-                    }
-                    (first, stride)
-                }
+        Some(arg) if arg == "--conformance" || arg == "--conformance-worker" => {
+            let mut number = || {
+                args.next()
+                    .map(|arg| {
+                        arg.to_str()
+                            .ok_or_else(invalid)?
+                            .parse::<u64>()
+                            .map_err(io::Error::other)
+                    })
+                    .transpose()
+            };
+            let (first, stride) = match (number()?, number()?) {
+                (None, None) => (1, 1),
+                (Some(first), Some(stride)) => (first, stride),
                 _ => return Err(invalid()),
             };
-            run_cases(first, stride)?;
+            let completed = number()?.unwrap_or(0);
+            if args.next().is_some() {
+                return Err(invalid());
+            }
+            let ordinal =
+                jillclimb_request_limits::ordinal(first, stride, completed).ok_or_else(invalid)?;
+            run_cases(ordinal, stride, arg == "--conformance-worker")?;
         }
         Some(_) => {
             return Err(io::Error::other(
-                "usage: embedder [--conformance [first stride]]",
+                "usage: embedder [--conformance|--conformance-worker [first stride [completed]]]",
             ));
         }
     }
     Ok(())
 }
 
-/// Each request is a little-endian u32 byte count followed by an opaque payload.
-fn run_cases(mut ordinal: u64, stride: u64) -> io::Result<()> {
+/// An ordered worker acknowledges the request number before processing its
+/// payload. The ordinary executable protocol still returns just one text line.
+fn run_cases(mut ordinal: u64, stride: u64, supervised: bool) -> io::Result<()> {
     let policy = conformance_policy();
-    let template = run(Pristine::new(&Services::default(), &policy)).map_err(io::Error::other)?;
-    let mut helpers = Helpers::new(&policy);
+    let mut template = None;
+    let mut helpers = Helpers::new();
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut payload = Vec::new();
@@ -362,35 +406,51 @@ fn run_cases(mut ordinal: u64, stride: u64) -> io::Result<()> {
         let mut header = [0; 4];
         input.read_exact(&mut header)?;
         let size = usize::try_from(u32::from_le_bytes(header)).map_err(io::Error::other)?;
-        if size > 64 * 1024 * 1024 {
+        if size > jillclimb_request_limits::MAX_BYTES {
             return Err(io::Error::other("oversized request"));
         }
+        if supervised {
+            output.write_all(&ordinal.to_le_bytes())?;
+            output.flush()?;
+        }
         payload.clear();
-        payload.try_reserve(size).map_err(io::Error::other)?;
+        if let Err(error) = payload.try_reserve(size) {
+            // Consume exactly this frame so the caller can still finish its
+            // write. A truncated request remains an invalid exchange.
+            let size = u64::try_from(size).map_err(io::Error::other)?;
+            if io::copy(&mut input.by_ref().take(size), &mut io::sink())? != size {
+                return Err(invalid());
+            }
+            diagnostic(ordinal, error)?;
+            writeln!(output, "host-resource")?;
+            return output.flush();
+        }
         payload.resize(size, 0);
         input.read_exact(&mut payload)?;
         let services = Services::default();
-        let realm = Realm::from_template(&services, &policy, &template);
-        let mut reply = request(&payload, &realm, &policy, &mut helpers, &services)?;
+        // Create the initial guest state under the first receipt too.
+        let pristine = if let Some(pristine) = &template {
+            pristine
+        } else {
+            match run(Pristine::new(&services, &policy)) {
+                Ok(pristine) => template.insert(pristine),
+                Err(error @ (Fault::Host(_) | Fault::Cancelled)) => {
+                    let reply = Reply::Terminal(error).report(ordinal, services.deadline())?;
+                    writeln!(output, "{reply}")?;
+                    return output.flush();
+                }
+                Err(error) => return Err(io::Error::other(error)),
+            }
+        };
+        let realm = Realm::from_template(&services, &policy, pristine);
+        let mut reply = match request(&payload, &realm, &policy, &mut helpers, &services) {
+            Ok(reply) => reply,
+            Err(error) => Reply::Terminal(Fault::Host(error.downcast::<TryReserveError>()?)),
+        };
         if let Some(error) = services.take_fault() {
             reply = Reply::Terminal(error);
         }
-        match &reply {
-            Reply::Terminal(error) => diagnostic(ordinal, error)?,
-            Reply::Agent(error, None) => diagnostic(ordinal, error)?,
-            Reply::Agent(error, Some(completion)) => {
-                diagnostic(
-                    ordinal,
-                    format_args!("{error} after {}", completion.reply()),
-                )?;
-            }
-            Reply::NoCompletion => diagnostic(ordinal, "missing async completion")?,
-            Reply::PendingModule => diagnostic(ordinal, "missing module completion")?,
-            Reply::Withheld(completion, post) => {
-                diagnostic(ordinal, format_args!("{post} after {}", completion.reply()))?;
-            }
-            _ => {}
-        }
+        let reply = reply.report(ordinal, services.deadline())?;
         writeln!(output, "{reply}")?;
         output.flush()?;
         ordinal = ordinal.checked_add(stride).ok_or_else(invalid)?;
@@ -425,7 +485,7 @@ fn request<'a, 'b>(
         ("greeting", None, None) => Ok(Reply::Greeting),
         ("script", Some(code), None) => {
             let source = str::from_utf8(code).map_err(|_| invalid())?;
-            Ok(script(realm, policy, source))
+            Ok(script(services, realm, policy, source))
         }
         ("parse-script" | "parse-module", Some(code), None) => {
             let goal = if mode == "parse-module" {
@@ -434,12 +494,12 @@ fn request<'a, 'b>(
                 Goal::Script
             };
             let source = str::from_utf8(code).map_err(|_| invalid())?;
-            Ok(syntax(source, goal, policy))
+            Ok(syntax(services, source, goal, policy))
         }
         ("json", Some(bytes), None) => Ok(Reply::execution(realm, run(realm.parse_json(bytes)))),
         ("promises", Some(code), None) => {
             let source = str::from_utf8(code).map_err(|_| invalid())?;
-            Ok(promises(realm, policy, source))
+            Ok(promises(services, realm, policy, source))
         }
         ("script" | "module" | "async-script" | "async-module", Some(code), Some(name)) => {
             let subject = Subject {
@@ -471,7 +531,7 @@ fn test262<'a, 'b, 'src>(
         return Err(invalid());
     }
     // A malformed frame must fail even if the subject has an early error.
-    let mut modules = Fixtures::new(subject.name)?;
+    let mut modules = Fixtures::new(subject.name)?.with_deadline(services.deadline());
     let files = parts.clone();
     let mut agents = false;
     while let Some((path, bytes)) = parts.file()? {
@@ -483,6 +543,8 @@ fn test262<'a, 'b, 'src>(
         }
         if let Some(name) = path.strip_prefix("./") {
             modules.add(name, bytes)?;
+        } else if path == "module-directory" {
+            modules.close_directory(bytes)?;
         }
     }
     let grant = if agents {
@@ -505,7 +567,7 @@ fn test262<'a, 'b, 'src>(
     };
     // Parse only the subject in its requested goal. The suite supplies any
     // strict directive. A prelude error must not satisfy a negative case.
-    let program = match run(compile(&Local, subject.source, options, policy)) {
+    let program = match run(compile(services, subject.source, options, policy)) {
         Ok(program) => program,
         Err(error) => return Ok(Reply::compilation(error)),
     };
@@ -520,7 +582,7 @@ fn test262<'a, 'b, 'src>(
         return match with_agents(
             policy,
             grant,
-            std::time::Duration::from_secs(12),
+            services.deadline(),
             |services, realm, global| {
                 evaluate(services, realm, global, policy, helpers, case, &mut parent)
             },
@@ -652,12 +714,12 @@ fn evaluate<'a, 'b>(
     Ok(completion.finish(realm, services, subject.asynchronous, rejected_root))
 }
 
-fn syntax(source: &str, goal: Goal, policy: &Policy) -> Reply {
+fn syntax(services: &Services, source: &str, goal: Goal, policy: &Policy) -> Reply {
     let options = CompileOptions {
         goal,
         ..CompileOptions::default()
     };
-    let tree = match run(parse(&Local, source, options, policy)) {
+    let tree = match run(parse(services, source, options, policy)) {
         Ok(tree) => tree,
         Err(error) => return Reply::compilation(error),
     };
@@ -670,26 +732,36 @@ fn syntax(source: &str, goal: Goal, policy: &Policy) -> Reply {
     }
 }
 
-fn script(realm: &Realm<'_, Services>, policy: &Policy, source: &str) -> Reply {
-    let program = match run(compile(&Local, source, CompileOptions::default(), policy)) {
+fn script(
+    services: &Services,
+    realm: &Realm<'_, Services>,
+    policy: &Policy,
+    source: &str,
+) -> Reply {
+    let program = match run(compile(services, source, CompileOptions::default(), policy)) {
         Ok(program) => program,
         Err(error) => return Reply::compilation(error),
     };
     Reply::execution(realm, run(realm.execute(&program)))
 }
 
-fn promises(realm: &Realm<'_, Services>, policy: &Policy, source: &str) -> Reply {
-    match script(realm, policy, source) {
+fn promises(
+    services: &Services,
+    realm: &Realm<'_, Services>,
+    policy: &Policy,
+    source: &str,
+) -> Reply {
+    match script(services, realm, policy, source) {
         Reply::Ok => {}
         other => return other,
     }
     let options = CompileOptions::default();
-    let step = match run(compile(&Local, "stepPromiseTest();", options, policy)) {
+    let step = match run(compile(services, "stepPromiseTest();", options, policy)) {
         Ok(program) => program,
         Err(error) => return Reply::compilation(error),
     };
     let check = "failed === false && completed === true && timers.length === 0;";
-    let finish = match run(compile(&Local, check, options, policy)) {
+    let finish = match run(compile(services, check, options, policy)) {
         Ok(program) => program,
         Err(error) => return Reply::compilation(error),
     };
@@ -702,6 +774,7 @@ fn promises(realm: &Realm<'_, Services>, policy: &Policy, source: &str) -> Reply
 
 /// The guest harness orders equal-deadline timers. Drain the realm's
 /// FIFO to quiescence before each timer and after the final hooks.
+/// Each iteration uses the original realm and its policy.
 fn drive_timers(
     realm: &Realm<'_, Services>,
     step: &Program<Vec<u8>>,

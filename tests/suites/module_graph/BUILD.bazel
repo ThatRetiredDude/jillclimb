@@ -6,8 +6,20 @@ host_test(
     src = "test.rs",
     deps = [
         "//jillclimb",
+        "//jillclimb/compiler/default_export",
+        "//jillclimb/runtime/builtins/json",
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "text_test",
+    size = "small",
+    src = "text_test.rs",
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
     ],
 )
 

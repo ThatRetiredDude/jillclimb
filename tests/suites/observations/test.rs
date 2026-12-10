@@ -7,11 +7,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use jillclimb_interpreter::BindingError;
 use jillclimb_interpreter::CompileError;
 use jillclimb_interpreter::bytecode::BytecodeError;
-use jillclimb_observations::{Outcome, text};
+use jillclimb_observations::{Outcome, call_batch, text};
 use jillclimb_subject::{Error, Fault, Observed, Subject};
 
 const DIGEST: &str = "880553fca8fcea94e325ee2cfb48e5a985cc797f39a14cc6d3cedecfeb2ae4d2";
@@ -60,6 +61,8 @@ fn rejects_drift() {
         ("duplicate", ""),
         ("invalid", ""),
         ("reorder", ""),
+        ("stale-dispute", ""),
+        ("duplicate-dispute", ""),
         ("single", "stale\n"),
         ("single", "b\nb\n"),
         ("single", "b"),
@@ -112,6 +115,39 @@ fn verdicts() {
     }
 }
 
+/// Only a supported match becomes ambiguous. A raw miss, empty response
+/// or host fault on a disputed case retains its outcome and full detail.
+#[test]
+fn disputed_expectations() {
+    for strict in [false, true] {
+        let mut probe = Probe::new("disputes", "a\nb\n");
+        if strict {
+            probe.peer.env("ADDITIONAL_STRICT", "1");
+        }
+        assert!(
+            probe
+                .run(!strict)
+                .contains("PASS=1 XPASS=0 XFAIL=2 FAIL=0 ERROR=0")
+        );
+        let report = probe.report();
+        assert!(report.contains("0\ta\tXFAIL\tambiguous\t\"Boolean(true)\""));
+        assert!(
+            report.contains("1\tb\tXFAIL\tmismatch\t\"Boolean(false)\\npartial\\toutput\\\\end\"")
+        );
+        assert_eq!(
+            fs::read_to_string(probe.dir.join("disputes.tsv")).unwrap(),
+            "case\twithheld\tobservation\treference\n\
+             a\ttrue\t\"Boolean(true)\"\tcontrol\n\
+             b\tfalse\t\"Boolean(false)\\npartial\\toutput\\\\end\"\tcontrol\n"
+        );
+    }
+    for mode in ["disputed-empty", "disputed-fault"] {
+        let mut probe = Probe::new(mode, "a\nb\n");
+        probe.run(false);
+        assert!(probe.report().contains("1\tb\tERROR\tinfrastructure\t"));
+    }
+}
+
 /// Neither missing evidence nor an entire malformed batch can become
 /// a known failure or a pass. The next complete batch still runs.
 #[test]
@@ -124,6 +160,113 @@ fn cannot_waive_errors() {
         assert_eq!(report.matches("\tERROR\tinfrastructure\t").count(), errors);
         assert!(report.contains("2\tc\tPASS\tpass"));
     }
+}
+
+/// No trial can turn a crash into a known failure, retry a partial
+/// script, or prevent an independent later case from running once.
+#[test]
+fn worker_exit_preserves_boundaries() {
+    for mode in ["exit-single", "exit-group", "exit-batch"] {
+        let mut probe = Probe::new(mode, "b\n");
+        let log = probe.run(false);
+        let evaluations: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("evaluating "))
+            .collect();
+        assert_eq!(evaluations, ["1 / -0 < 0", "2 * 2 === 5", "true"]);
+        let report = probe.report();
+        assert_eq!(report.lines().count(), 4);
+        if mode == "exit-single" {
+            assert!(report.contains("0\ta\tPASS\tpass"));
+        } else {
+            assert!(report.contains("0\ta\tERROR\tinfrastructure"));
+        }
+        assert!(report.contains("1\tb\tERROR\tinfrastructure"));
+        assert!(report.contains("exit status: 91"));
+        assert!(report.contains("2\tc\tPASS\tpass"));
+    }
+}
+
+/// Completed replies for a deadline or host fault retain their original
+/// cause. The next independent evaluation belongs to a fresh process.
+#[test]
+fn reported_fault_retires_worker() {
+    for (mode, expected) in [
+        ("reported-timeout", "1\tb\tXFAIL\ttimeout\t"),
+        ("reported-refusal", "1\tb\tERROR\tinfrastructure\t"),
+    ] {
+        let mut probe = Probe::new(mode, "b\n");
+        let log = probe.run(mode == "reported-timeout");
+        let workers: Vec<_> = log
+            .lines()
+            .filter_map(|line| line.strip_prefix("worker "))
+            .collect();
+        assert_eq!(workers.len(), 3);
+        assert_eq!(workers[0], workers[1]);
+        assert_ne!(workers[1], workers[2]);
+        let report = probe.report();
+        assert!(report.contains(expected) && report.contains("2\tc\tPASS\tpass"));
+    }
+}
+
+/// A final worker check matters even after transfer of the last raw match.
+#[test]
+fn failed_final_check_preserves_raw_evidence() {
+    let mut probe = Probe::new("exit-final", "b\n");
+    probe.run(false);
+    let report = probe.report();
+    assert!(report.contains("2\tc\tERROR\tinfrastructure"));
+    assert!(report.contains("final worker exit"));
+    assert!(report.contains("raw Pass") && report.contains("Boolean(true)"));
+}
+
+/// Missing replies, wrong IDs and unknown outcomes invalidate the entire
+/// message. Keep the validated prefix visible and advance only once.
+#[test]
+fn malformed_worker_group() {
+    for mode in ["wire-id", "wire-kind", "wire-short"] {
+        let mut probe = Probe::new(mode, "b\n");
+        probe.run(false);
+        let report = probe.report();
+        assert_eq!(report.lines().count(), 4);
+        assert!(report.contains("0\ta\tERROR\tinfrastructure"));
+        assert!(report.contains("partial sentinel"));
+        assert!(report.contains("1\tb\tERROR\tinfrastructure"));
+        assert!(report.contains("2\tc\tPASS\tpass"));
+    }
+}
+
+/// A failed host reservation blocks execution but preserves every ordinal.
+#[test]
+fn unavailable_supervisor_never_falls_back_to_unsupervised_execution() {
+    let mut probe = Probe::new("batch", "*\n");
+    probe.peer.env("JILLCLIMB_WORKER_MEMORY_MIB", "0");
+    assert!(!probe.run(false).contains("evaluating"));
+    let report = probe.report();
+    assert_eq!(report.lines().count(), 4);
+    assert_eq!(report.matches("\tERROR\tinfrastructure\t").count(), 3);
+}
+
+/// Startup failure delivers EOF before the watchdog expires. No case
+/// can be executed or waived when the worker never becomes ready.
+#[test]
+fn startup_exit_preserves_full_inventory() {
+    Probe::new("startup-eof", "").run(true);
+    let mut probe = Probe::new("exit-before-ready", "*\n");
+    assert!(!probe.run(false).contains("evaluating"));
+    let report = probe.report();
+    assert_eq!(report.lines().count(), 4);
+    for (ordinal, id) in ["a", "b", "c"].iter().enumerate() {
+        assert!(report.contains(&format!(
+            "{ordinal}\t{id}\tERROR\tinfrastructure\t\"supervisor unavailable: worker start exit status: 1"
+        )));
+    }
+}
+
+/// Even a clean exit after the watchdog fires cannot earn a pass.
+#[test]
+fn watchdog_restarts_after_stalled_request() {
+    Probe::new("watchdog", "").run(true);
 }
 
 /// Unequal shard sizes cover all ordinals exactly once in inventory order.
@@ -312,4 +455,111 @@ fn rejected_shared_request_invalidates_the_observation() {
         Error::Fault(Fault::SharedBinding(BindingError::WrongArgument))
     ));
     assert!(matches!(Outcome::from(error), Outcome::Infrastructure(_)));
+}
+
+fn three_calls(subject: &Subject, source: &str) -> Vec<Outcome> {
+    let mut visited = Vec::new();
+    let rows = [1.0, 2.0, 3.0];
+    let replies = call_batch(
+        subject,
+        &rows,
+        |s| {
+            let Observed::Object(function) = s.script(source)? else {
+                panic!("missing function")
+            };
+            Ok(function)
+        },
+        |session, function, &n| {
+            visited.push(n);
+            let actual = session.call(function, &[n])?;
+            Ok(Outcome::compare(Ok(actual), &Observed::Number(n)))
+        },
+    );
+    assert_eq!(visited, rows);
+    replies
+}
+
+/// A timeout at row two leaves the earlier match unconfirmed. The last
+/// row needs fresh globals, and no invoked row may be silently retried.
+#[test]
+fn interrupted_batch() {
+    let subject = Subject::with_timeout(Duration::from_secs(2)).unwrap();
+    let replies = three_calls(
+        &subject,
+        "n => { while (n === 2) {} if (globalThis.used) throw 7; globalThis.used = true; return n; }",
+    );
+    assert!(
+        matches!(
+            replies.as_slice(),
+            [Outcome::Ambiguous(raw), Outcome::Timeout(_), Outcome::Pass(last)]
+                if raw.contains("Number(0x3ff0000000000000)") && last == "Number(0x4008000000000000)"
+        ),
+        "{replies:?}"
+    );
+}
+
+/// Preserve each raw reply when the session has a detached rejection.
+/// Earlier matches still count when a guest throw passes final checks.
+#[test]
+fn batch_final_checks() {
+    let subject = Subject::new().unwrap();
+    let replies = three_calls(
+        &subject,
+        "n => { if (n === 2) Promise.reject(7); return n; }",
+    );
+    for (reply, n) in replies.iter().zip([1.0_f64, 2.0, 3.0]) {
+        assert!(matches!(reply, Outcome::Ambiguous(raw)
+            if raw.contains("UnhandledRejection") && raw.contains(&format!("{:016x}", n.to_bits()))));
+    }
+    let replies = three_calls(&subject, "n => { if (n === 2) throw 7; return n; }");
+    assert!(matches!(
+        replies.as_slice(),
+        [Outcome::Pass(_), Outcome::Mismatch(_), Outcome::Pass(_)]
+    ));
+    let replies = three_calls(
+        &subject,
+        "n => { if (n === 2) { Promise.reject(6); throw 7; } return n; }",
+    );
+    assert!(
+        matches!(
+            replies.as_slice(), [Outcome::Ambiguous(_), Outcome::Ambiguous(raw), Outcome::Pass(_)]
+            if raw.contains("UnhandledRejection") && raw.contains("withheld Throw")
+        ),
+        "{replies:?}"
+    );
+}
+
+/// A shared setup error accounts for each row without retrying. Batch
+/// failure details cannot hide missing observations or infrastructure errors.
+#[test]
+fn batch_infrastructure_failures() {
+    let expired = Subject::with_timeout(Duration::ZERO).unwrap();
+    let replies = call_batch(
+        &expired,
+        &[1, 2],
+        |s| s.script("n => n"),
+        |_, _, _| panic!("interrupted setup"),
+    );
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        assert!(matches!(reply, Outcome::Timeout(raw) if raw.contains("setup")));
+    }
+
+    let subject = Subject::new().unwrap();
+    let replies = call_batch(
+        &subject,
+        &[0, 1],
+        |s| s.script("n => n"),
+        |_, _, &n| {
+            if n == 0 {
+                Ok(Outcome::Pass(String::new()))
+            } else {
+                Err(Error::Fault(Fault::Capacity))
+            }
+        },
+    );
+    assert!(matches!(
+        replies.as_slice(), [Outcome::Infrastructure(blank), Outcome::Infrastructure(fault)]
+        if blank.contains("missing observation") && fault.contains("Capacity")
+    ));
 }

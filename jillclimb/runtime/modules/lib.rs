@@ -9,7 +9,7 @@ use jillclimb_bytecode::{
 };
 use jillclimb_cursor::Cursor;
 use jillclimb_environment::{
-    BindingKind, EnvironmentHost, EnvironmentId, Environments, ModuleBinding,
+    BindingKind, EnvironmentAccess, EnvironmentId, Environments, ModuleBinding,
 };
 use jillclimb_functions::Closure;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
@@ -40,7 +40,7 @@ impl Instance {
         code: CodeId,
     ) -> Result<Self, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost + ProgramHost,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error> + ProgramHost,
     {
         let program = &programs.borrowed(code)?;
         if program.options().goal != Goal::Module {

@@ -3,11 +3,11 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{
-    BinaryOp, CodeHost, Condition, Constant, Declaration, Forward, Instruction, Register,
-};
 use jillclimb_lexer::identifier_chars;
-use jillclimb_lower_core::{Pass, PatternMode, Slot, Task};
+use jillclimb_lower_core::{
+    BinaryOp, Condition, Constant, Declaration, Emitter, Forward, Instruction, Pass, PatternMode,
+    Register, Slot, Task,
+};
 use jillclimb_lower_elements::Elements;
 use jillclimb_lower_ref::Reference;
 use jillclimb_policy::Fault;
@@ -19,13 +19,13 @@ pub struct Step(Stage);
 impl Step {
     /// One array continuation stays on the stack throughout each element,
     /// including its computed target, initializer and nested patterns.
-    pub fn close_on_return<H, F>(
+    pub fn close_on_return<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         pending: Register,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         if let Stage::Array { elements, .. } = self.0 {
@@ -79,13 +79,13 @@ pub struct Bindings {
 
 /// Follow binding edges only. A computed key or default may itself
 /// contain a function with declarations in an unrelated scope.
-pub fn for_each_name<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn for_each_name<W, F>(
+    pass: &mut Pass<'_, W, F>,
     root: Id,
-    mut emit: impl FnMut(&mut Pass<'_, H, F>, Node) -> Result<(), Fault<Infallible>>,
+    mut emit: impl FnMut(&mut Pass<'_, W, F>, Node) -> Result<(), Fault<Infallible>>,
 ) -> Result<Bindings, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     let mut result = Bindings::default();
@@ -134,21 +134,21 @@ where
     }
 }
 
-pub fn inspect<H, F>(pass: &mut Pass<'_, H, F>, id: Id) -> Result<Bindings, Fault<Infallible>>
+pub fn inspect<W, F>(pass: &mut Pass<'_, W, F>, id: Id) -> Result<Bindings, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     for_each_name(pass, id, |_, _| Ok(()))
 }
 
-pub fn declare<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn declare<W, F>(
+    pass: &mut Pass<'_, W, F>,
     id: Id,
     kind: Declaration,
 ) -> Result<Bindings, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     for_each_name(pass, id, |pass, node| {
@@ -160,14 +160,14 @@ where
 
 /// Destructuring assignment returns its input. All temporary registers
 /// and all evaluations within the pattern therefore live above `src`.
-pub fn start<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn start<W, F>(
+    pass: &mut Pass<'_, W, F>,
     src: Register,
     id: Id,
     mode: PatternMode,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let kind = pass.node(id)?.kind;
@@ -219,13 +219,13 @@ where
     prepare(pass, scratch, Source::Value(src), id, mode)
 }
 
-pub fn resume<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn resume<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     step: Step,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     match step.0 {
@@ -366,15 +366,15 @@ where
 
 // ECMA-262 §13.15.5 evaluates the assignment reference before reading a
 // property or iterator element, but writes it after evaluating the default.
-fn prepare<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn prepare<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     source: Source,
     id: Id,
     mode: PatternMode,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<Step>,
 {
     let (target, initializer) = if pass.node(id)?.kind == Kind::DefaultValue {
@@ -427,15 +427,15 @@ where
     transfer(pass, dst, source, store, init)
 }
 
-fn transfer<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn transfer<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     source: Source,
     store: Task,
     init: Option<Task>,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     match source {

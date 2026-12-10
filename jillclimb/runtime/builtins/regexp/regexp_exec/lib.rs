@@ -6,32 +6,19 @@ use core::pin::pin;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_heap_storage::Storage;
 use jillclimb_intrinsic::{Builtin, RegExpMethod};
-use jillclimb_policy::{Budget, Fault, Reservation, Stop};
-use jillclimb_regexp::Pattern;
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp_get::immediate;
 use jillclimb_regexp_history::Tracking;
-use jillclimb_regexp_host::PatternHost;
-use jillclimb_regexp_instance::{LastIndex, PatternSource, fault, read};
-use jillclimb_regexp_match::{Matcher, Outcome};
+use jillclimb_regexp_instance::{LastIndex, PatternSource, read};
 use jillclimb_regexp_steps::Op;
 use jillclimb_value::{ObjectId, StringId, Value};
 
-pub use jillclimb_regexp_match::{Frame as MatchFrame, Match};
+pub use jillclimb_regexp_stack::{
+    Match, MatchAccess, MatchFrame, MatchHost, MatchStack, RegExpAccess,
+};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
-
-/// Scratch storage for one match.
-/// Each request must expose exactly the requested capacity in both views.
-pub trait MatchHost: PatternHost {
-    type MatchBuffer: AsRef<[MatchFrame]> + AsMut<[MatchFrame]> + Send;
-
-    fn regexp_match(
-        &self,
-        count: usize,
-    ) -> impl Future<Output = Result<Self::MatchBuffer, Self::Error>> + Send;
-}
 
 /// A guest frame awaiting a getter, an override, or primitive conversion.
 #[derive(Clone, Copy, Debug)]
@@ -66,7 +53,7 @@ impl Search {
         hook: Option<Value>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let value = if let Some(hook) = hook {
             hook
@@ -127,7 +114,7 @@ impl Search {
         last: LastIndex,
     ) -> Result<BuiltinStep, Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let Self { id, input, output } = self;
         let ObjectKind::RegExp { source, flags, .. } = heap.kind(id)? else {
@@ -140,8 +127,11 @@ impl Search {
         let original = PatternSource::original(heap, source, flags)?;
         let mut history = None;
         let finished = {
-            let (mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
-            let pattern = original.parse_original(host, &mut guard, slots.as_mut())?;
+            let (original, mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
+            let pattern = match original.parse_original(host, &mut guard, slots.as_mut()) {
+                Ok(pattern) => pattern,
+                Err(error) => return Err(error.widen()),
+            };
             let update = pattern.flags().global() || pattern.flags().sticky();
             let mut stack = MatchStack::empty();
             let text = Text::converted(input)?;
@@ -239,100 +229,6 @@ enum Finished<'a, H: HeapHost> {
     ReadOnly,
 }
 
-/// Reusable scratch under a single live pattern reservation. Every host
-/// view must expose exactly the extent accepted at the last growth.
-pub struct MatchStack<H>
-where
-    H: MatchHost,
-{
-    storage: Storage<H::MatchBuffer>,
-}
-
-impl<H> MatchStack<H>
-where
-    H: MatchHost,
-{
-    pub const fn empty() -> Self {
-        Self {
-            storage: Storage::empty(),
-        }
-    }
-
-    pub fn frames(
-        &mut self,
-        host: &H,
-        budget: &mut Budget,
-    ) -> Result<&mut [MatchFrame], Fault<H::Error>> {
-        let frames = self.storage.write();
-        budget.check(host)?;
-        frames
-    }
-
-    /// A successful match borrows the saved captures until the next search.
-    pub async fn run(
-        &mut self,
-        host: &H,
-        guard: &mut Reservation<'_>,
-        input: &[u16],
-        pattern: Pattern<'_>,
-        index: usize,
-    ) -> Result<Option<Match<'_>>, Fault<H::Error>> {
-        let mut matcher = Matcher::new(pattern, input, index);
-        let found = loop {
-            let frames = self.frames(host, guard)?;
-            match matcher
-                .advance(frames, || guard.try_fuel(host).map_err(Stop::fault))
-                .map_err(fault)?
-            {
-                None => guard.enter(host).await?,
-                Some(Outcome::NeedSpace(need)) => pin!(self.grow(host, guard, need)).await?,
-                Some(Outcome::NoMatch) => return Ok(None),
-                Some(Outcome::Matched(matched)) => break matched.descriptor(),
-            }
-        };
-        let frames = self.storage.read();
-        guard.check(host)?;
-        Ok(Some(found.bind(frames?).ok_or(Fault::Capacity)?))
-    }
-
-    /// Charge both buffers during transfer. On a failed view or copy, the
-    /// nested reservation drops with the replacement, preserving the prefix.
-    pub async fn grow(
-        &mut self,
-        host: &H,
-        guard: &mut Reservation<'_>,
-        need: usize,
-    ) -> Result<(), Fault<H::Error>> {
-        let previous = self.storage.capacity();
-        let old_bytes = previous
-            .checked_mul(size_of::<MatchFrame>())
-            .ok_or(Fault::Overflow)?;
-        if need <= previous || guard.storage_bytes().ok_or(Fault::InvalidState)? < old_bytes {
-            return Err(Fault::InvalidState);
-        }
-        let count = guard.growth::<MatchFrame, _>(previous, need, usize::MAX)?;
-        guard.charge_fuel(host, count).await?;
-        let (buffer, mut live) =
-            pin!(guard.storage(host, count, || host.regexp_match(count))).await?;
-        let mut fresh = Storage::accepted(buffer, count);
-        if previous != 0 {
-            let source = self.storage.read();
-            live.check(host)?;
-            let source = source?;
-            let target = fresh.write();
-            live.check(host)?;
-            jillclimb_heap_storage::copy(host, &mut live, source, target?)?;
-        }
-        live.check(host)?;
-        let bytes = live.storage_bytes().ok_or(Fault::InvalidState)?;
-        live.keep();
-        guard.reclaim_storage(bytes)?;
-        self.storage = fresh;
-        guard.shrink(old_bytes)?;
-        guard.check(host)
-    }
-}
-
 /// ECMA-262 `RegExpExec`. The result must be an object or null,
 /// even when the receiver has no `RegExp` internal slots.
 pub async fn begin<H>(
@@ -343,7 +239,7 @@ pub async fn begin<H>(
     input: StringId,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     pin!(begin_primitive(
         host,
@@ -366,7 +262,7 @@ pub async fn begin_primitive<H>(
     input: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let search = Search {
@@ -386,7 +282,7 @@ pub async fn method<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = call.receiver else {
@@ -429,7 +325,7 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let value = match result {
@@ -479,7 +375,7 @@ async fn input<H>(
     input: Value,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     // Intrinsic exec never gets the receiver's "exec" property.
     let hook = match output {
@@ -499,7 +395,7 @@ pub async fn exec<H>(
     input: StringId,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     immediate(pin!(begin(host, budget, heap, id, input)).await?)
 }
@@ -514,7 +410,7 @@ pub async fn call<H>(
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     immediate(pin!(method(host, budget, heap, action, call)).await?)
 }

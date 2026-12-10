@@ -15,9 +15,7 @@ use jillclimb_interpreter::{
 
 #[derive(Default)]
 struct Clock {
-    millis: i64,
-    calls: AtomicUsize,
-    waiting: AtomicBool,
+    timer: Timer,
     cancelled: AtomicBool,
 }
 
@@ -27,6 +25,25 @@ impl Host for Clock {
     fn cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
+}
+
+impl jillclimb_interpreter::ClockHost<TryReserveError> for Clock {
+    type Clock = Timer;
+
+    fn clock(&self) -> &Self::Clock {
+        &self.timer
+    }
+}
+
+#[derive(Default)]
+struct Timer {
+    millis: i64,
+    calls: AtomicUsize,
+    waiting: AtomicBool,
+}
+
+impl jillclimb_interpreter::Clock for Timer {
+    type Error = TryReserveError;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
         self.calls.fetch_add(1, Relaxed);
@@ -43,7 +60,7 @@ impl Host for Clock {
 
 impl ExtensionHost for Clock {}
 
-jillclimb_host::implement_storage!(Clock);
+jillclimb_host::implement_storage!(Clock; clock);
 
 /// Each Now method reads only its running host. Zone validation and
 /// timeZoneId require no clock, even on a host that offers one.
@@ -68,7 +85,10 @@ fn explicit_clock() {
     let script = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
     for (millis, expected) in [(-1, -1.), (1_710_054_000_123, 1_710_054_000_123.)] {
         let clock = Clock {
-            millis,
+            timer: Timer {
+                millis,
+                ..Timer::default()
+            },
             ..Clock::default()
         };
         let realm = Realm::new(&clock, &policy);
@@ -76,7 +96,7 @@ fn explicit_clock() {
             run(realm.execute(&script)).unwrap(),
             Value::Number(expected)
         );
-        assert_eq!(clock.calls.load(Relaxed), 5);
+        assert_eq!(clock.timer.calls.load(Relaxed), 5);
     }
 }
 
@@ -94,7 +114,10 @@ fn clock_interruptions() {
     .unwrap();
     for policy in [Policy::default(), Policy::permissive()] {
         let invalid = Clock {
-            millis: i64::MAX,
+            timer: Timer {
+                millis: i64::MAX,
+                ..Timer::default()
+            },
             ..Clock::default()
         };
         assert!(matches!(
@@ -103,7 +126,7 @@ fn clock_interruptions() {
         ));
         for cancelled in [false, true] {
             let clock = Clock::default();
-            clock.waiting.store(true, Relaxed);
+            clock.timer.waiting.store(true, Relaxed);
             let realm = Realm::new(&clock, &policy);
             let mut pending = pin!(realm.execute(&script));
             let mut cx = Context::from_waker(Waker::noop());
@@ -114,7 +137,7 @@ fn clock_interruptions() {
             ));
             clock.cancelled.store(cancelled, Relaxed);
             if !cancelled {
-                clock.waiting.store(false, Relaxed);
+                clock.timer.waiting.store(false, Relaxed);
             }
             let result = pending.as_mut().poll(&mut cx);
             if cancelled {
@@ -125,7 +148,7 @@ fn clock_interruptions() {
             } else {
                 assert!(matches!(result, Poll::Ready(Ok(Value::Number(0.)))));
             }
-            assert_eq!(clock.calls.load(Relaxed), 1);
+            assert_eq!(clock.timer.calls.load(Relaxed), 1);
         }
     }
 }

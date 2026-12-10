@@ -16,19 +16,36 @@ use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 #[derive(Default)]
-struct Entropy {
+struct Services {
+    cancel: AtomicBool,
+    source: Sample,
+}
+
+#[derive(Default)]
+struct Sample {
     bits: u64,
     suspend: bool,
-    cancel: AtomicBool,
     requests: AtomicUsize,
 }
 
-impl Host for Entropy {
+impl Host for Services {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Relaxed)
     }
+}
+
+impl jillclimb_entropy::EntropyHost<TryReserveError> for Services {
+    type Entropy = Sample;
+
+    fn entropy(&self) -> &Self::Entropy {
+        &self.source
+    }
+}
+
+impl jillclimb_entropy::Entropy for Sample {
+    type Error = TryReserveError;
 
     async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
         self.requests.fetch_add(1, Relaxed);
@@ -39,7 +56,7 @@ impl Host for Entropy {
     }
 }
 
-impl HeapHost for Entropy {
+impl HeapHost for Services {
     type HeapSlots = <Local as HeapHost>::HeapSlots;
     type StringUnits = <Local as HeapHost>::StringUnits;
 
@@ -53,9 +70,9 @@ impl HeapHost for Entropy {
 }
 
 struct Conversion {
-    host: Entropy,
+    host: Services,
     budget: Budget,
-    heap: Heap<Entropy>,
+    heap: Heap<Services>,
     left: Value,
     right: Value,
     hook: ObjectId,
@@ -63,7 +80,7 @@ struct Conversion {
 
 impl Conversion {
     fn new() -> Self {
-        let host = Entropy::default();
+        let host = Services::default();
         let mut budget = Budget::new(&Policy::permissive());
         let mut heap = Heap::new();
         let roots = Intrinsic::ALL.len() + WellKnownSymbol::ALL.len();
@@ -267,13 +284,7 @@ fn variadic_conversions() {
 #[test]
 fn random_capability() {
     let mut budget = Budget::new(&Policy::permissive());
-    let denied = ready(jillclimb_math_builtin::call(
-        &Local,
-        &mut budget,
-        &mut Heap::new(),
-        MathMethod::Random,
-        call(&[]),
-    ));
+    let denied = ready(jillclimb_entropy::random(&Local, &mut budget));
     assert!(matches!(
         denied,
         Err(Fault::MissingCapability(Capability::Random))
@@ -285,40 +296,29 @@ fn random_capability() {
         (1 << 63, 0.5),
         (u64::MAX, 1.0_f64.next_down()),
     ] {
-        let host = Entropy {
-            bits,
-            ..Entropy::default()
-        };
-        let result = ready(jillclimb_math_builtin::call(
-            &host,
-            &mut budget,
-            &mut Heap::new(),
-            MathMethod::Random,
-            call(&[]),
-        ));
-        check(result.unwrap(), expected);
-        assert_eq!(host.requests.load(Relaxed), 1);
+        let mut host = Services::default();
+        host.source.bits = bits;
+        let result = ready(jillclimb_entropy::random(&host, &mut budget));
+        assert_eq!(result.unwrap().to_bits(), expected.to_bits());
+        assert_eq!(host.source.requests.load(Relaxed), 1);
     }
 }
 
 /// Dropping a pending random request permits retry. Cancellation stops the retry.
 #[test]
-fn suspended_random() {
-    let host = Entropy {
-        suspend: true,
-        ..Entropy::default()
-    };
-    let mut heap = Heap::new();
+fn random_reservations() {
+    let mut host = Services::default();
+    host.source.suspend = true;
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let refused = ready(jillclimb_entropy::random(&host, &mut Budget::new(&policy)));
+    assert!(matches!(refused, Err(Fault::Exhausted(Resource::Fuel))));
+    assert_eq!(host.source.requests.load(Relaxed), 0);
+
     let mut budget = Budget::new(&Policy::permissive());
     for cancel in [false, true] {
         {
-            let mut task = pin!(jillclimb_math_builtin::call(
-                &host,
-                &mut budget,
-                &mut heap,
-                MathMethod::Random,
-                call(&[])
-            ));
+            let mut task = pin!(jillclimb_entropy::random(&host, &mut budget));
             let mut context = Context::from_waker(Waker::noop());
             assert!(task.as_mut().poll(&mut context).is_pending());
             if cancel {

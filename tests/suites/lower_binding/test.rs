@@ -145,7 +145,14 @@ fn legacy_assignment_order() {
     let Instruction::StoreBlockFunction { name, src } = code[copy] else {
         unreachable!()
     };
-    assert_eq!(code[copy - 1], Instruction::LoadName { dst: src, name });
+    assert_eq!(
+        code[copy - 1],
+        Instruction::LoadName {
+            dst: src,
+            name,
+            strict: false
+        }
+    );
     assert_eq!(code[copy + 1], Instruction::LeaveScope);
     assert!(code[..copy].iter().any(|i| matches!(i, Instruction::Branch {target, ..} if usize::try_from(target.0).unwrap() > copy)));
     let code = instructions("if (take) function f(){}");

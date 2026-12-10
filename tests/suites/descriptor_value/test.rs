@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
-use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, CallStep};
 use jillclimb_descriptor_read::Read;
 use jillclimb_descriptor_value::{
-    Exposure, SLOTS, UNITS, from_descriptor, normalize_length, publish,
+    Exposure, LengthError, SLOTS, UNITS, from_descriptor, normalize_length, publish,
 };
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind};
 use jillclimb_heap_test_host::{Local, ready};
@@ -41,11 +41,14 @@ fn array_length() {
         (Value::Number(-0.0), Ok(0.0)),
         (Value::Boolean(true), Ok(1.0)),
         (Value::Number(f64::from(u32::MAX)), Ok(f64::from(u32::MAX))),
-        (Value::Number(4_294_967_296.0), Err(ErrorKind::Range)),
-        (Value::Number(1.2), Err(ErrorKind::Range)),
-        (Value::Number(-1.0), Err(ErrorKind::Range)),
-        (Value::Undefined, Err(ErrorKind::Range)),
-        (Value::Symbol(symbol), Err(ErrorKind::Type)),
+        (Value::Number(4_294_967_296.0), Err(LengthError::OutOfRange)),
+        (Value::Number(1.2), Err(LengthError::OutOfRange)),
+        (Value::Number(-1.0), Err(LengthError::OutOfRange)),
+        (Value::Undefined, Err(LengthError::OutOfRange)),
+        (
+            Value::Symbol(symbol),
+            Err(LengthError::CannotConvertToNumber),
+        ),
     ] {
         let mut update = Partial::value(input);
         assert_eq!(

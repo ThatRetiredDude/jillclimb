@@ -3,6 +3,7 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "temporal_builtin",
     src = "lib.rs",
+    uses_services = ["//jillclimb/runtime/clock"],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/temporal_builtin:__pkg__",
@@ -11,7 +12,6 @@ interpreter_library(
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/binary",
         "//jillclimb/runtime/builtins/date",
-        "//jillclimb/runtime/builtins/date_builtin",
         "//jillclimb/runtime/builtins/duration",
         "//jillclimb/runtime/builtins/duration_format_builtin",
         "//jillclimb/runtime/builtins/temporal",
@@ -20,6 +20,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/temporal_method",
         "//jillclimb/runtime/builtins/temporal_object",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/clock",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

@@ -6,6 +6,7 @@ use core::pin::pin;
 
 use jillclimb_access::Selection;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use jillclimb_descriptor_value::INVALID_ARRAY_LENGTH;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, index_units};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_length::Length;
@@ -51,7 +52,7 @@ impl Resume {
 /// the assigned value as its only argument. Ignore its normal return.
 enum Set {
     Written,
-    Error(ErrorKind),
+    Rejected,
     Setter(ObjectId),
 }
 
@@ -59,7 +60,7 @@ impl Set {
     const fn step(self, receiver: ObjectId, value: Value) -> Option<CallStep<Resume>> {
         match self {
             Self::Written => None,
-            Self::Error(kind) => Some(CallStep::Complete(BuiltinStep::Error(kind))),
+            Self::Rejected => Some(TYPE_ERROR),
             Self::Setter(callee) => Some(CallStep::Call {
                 callee,
                 receiver: Value::Object(receiver),
@@ -70,11 +71,7 @@ impl Set {
     }
 
     const fn written(ok: bool) -> Self {
-        if ok {
-            Self::Written
-        } else {
-            Self::Error(ErrorKind::Type)
-        }
+        if ok { Self::Written } else { Self::Rejected }
     }
 }
 
@@ -162,14 +159,30 @@ where
     H: HeapHost,
 {
     budget.check(host)?;
+    budget.charge(host, Resource::Fuel, 1)?;
+    if let ObjectKind::Array { writable, .. } = heap.kind(object)? {
+        // OrdinarySet checks writability before ArraySetLength.
+        if !writable {
+            return Ok(Some(TYPE_ERROR));
+        }
+        let Ok(length) = u32::try_from(length.get()) else {
+            let id = pin!(INVALID_ARRAY_LENGTH.create(host, budget, heap)).await?;
+            return Ok(Some(CallStep::Complete(BuiltinStep::Throw(Value::Object(
+                id,
+            )))));
+        };
+        let written = heap.set_array_length(host, budget, object, length)?;
+        return Ok((!written).then_some(TYPE_ERROR));
+    }
+    let units = b"length".map(u16::from);
     let value = Value::Number(length.number());
-    let assignment = pin!(assign_length(host, budget, heap, object, length)).await?;
+    let assignment = pin!(assign(host, budget, heap, object, &units, value)).await?;
     match assignment {
         Assignment::Ordinary(set) => Ok(set.step(object, value)),
         Assignment::Intercept(owner) => {
             // The original Reflect methods themselves have an own length.
             let key = heap
-                .find(host, budget, &b"length".map(u16::from))?
+                .find(host, budget, &units)?
                 .ok_or(Fault::InvalidState)?;
             reflect_set(heap, owner, Value::String(key), value, object)
         }
@@ -272,41 +285,6 @@ where
     pin!(create(host, budget, heap, object, units, name, value)).await
 }
 
-async fn assign_length<H>(
-    host: &H,
-    budget: &mut Budget,
-    heap: &mut Heap<H>,
-    object: ObjectId,
-    length: Length,
-) -> Result<Assignment, Fault<H::Error>>
-where
-    H: HeapHost,
-{
-    budget.charge_fuel(host, 1).await?;
-    if let ObjectKind::Array { writable, .. } = heap.kind(object)? {
-        // OrdinarySet checks writability before ArraySetLength.
-        if !writable {
-            return Ok(Assignment::Ordinary(Set::Error(ErrorKind::Type)));
-        }
-        let Ok(length) = u32::try_from(length.get()) else {
-            return Ok(Assignment::Ordinary(Set::Error(ErrorKind::Range)));
-        };
-        return Ok(Assignment::Ordinary(Set::written(
-            heap.set_array_length(host, budget, object, length)?,
-        )));
-    }
-    let units = b"length".map(u16::from);
-    pin!(assign(
-        host,
-        budget,
-        heap,
-        object,
-        &units,
-        Value::Number(length.number())
-    ))
-    .await
-}
-
 /// Only an own property can prevent deletion. An absent key is never interned.
 fn delete<H>(
     host: &H,
@@ -350,7 +328,7 @@ where
             return Ok(Assignment::Intercept(owner));
         }
         Selection::Namespace(_) => {
-            return Ok(Assignment::Ordinary(Set::Error(ErrorKind::Type)));
+            return Ok(Assignment::Ordinary(Set::Rejected));
         }
         Selection::Own(desc) => Some(desc),
         Selection::Absent => None,
@@ -367,7 +345,7 @@ where
             Value::Object(object),
         )? {
             jillclimb_access::Set::Reject => {
-                return Ok(Assignment::Ordinary(Set::Error(ErrorKind::Type)));
+                return Ok(Assignment::Ordinary(Set::Rejected));
             }
             jillclimb_access::Set::Setter(id) => return Ok(Assignment::Ordinary(Set::Setter(id))),
             jillclimb_access::Set::Define {
@@ -384,7 +362,7 @@ where
         && !matches!(desc.kind, Kind::Data { writable: true, .. })
     {
         // A virtual index or length can also be inherited.
-        return Ok(Assignment::Ordinary(Set::Error(ErrorKind::Type)));
+        return Ok(Assignment::Ordinary(Set::Rejected));
     }
     let written = pin!(create(host, budget, heap, object, units, name, value)).await?;
     Ok(Assignment::Ordinary(Set::written(written)))

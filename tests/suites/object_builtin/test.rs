@@ -565,6 +565,127 @@ fn ordered_own_properties() {
     );
 }
 
+/// A direct descriptor result and a staged entries list both commit as one
+/// batch. Exhaustion before, during or at the last charge publishes nothing.
+#[test]
+fn enumeration_publication() {
+    for preset in [Policy::default(), Policy::permissive()] {
+        for selection in [Properties::Descriptors, Properties::Entries] {
+            let collect = |policy: &Policy, exhausted: bool| {
+                let mut realm = Realm::with_policy(policy);
+                let object = realm.object(Value::Null);
+                realm.put(object, "first", Value::Object(object));
+                realm.put(object, "__proto__", Value::Boolean(true));
+                ready(realm.heap.reserve(&Local, &mut realm.budget, 64, 128)).unwrap();
+                let slots = realm.heap.slot_count().unwrap();
+                let memory = realm.budget.used(Resource::MemoryBytes);
+                let start = realm.budget.used(Resource::Fuel);
+                let step = ready(jillclimb_own_properties::begin(
+                    &Local,
+                    &mut realm.budget,
+                    &mut realm.heap,
+                    Value::Object(object),
+                    selection,
+                ));
+                assert!(!realm.heap.has_work());
+                assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
+                if exhausted {
+                    assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
+                    assert!(matches!(
+                        realm.budget.status::<()>(),
+                        Err(Fault::Exhausted(Resource::Fuel))
+                    ));
+                    assert_eq!(realm.heap.slot_count().unwrap(), slots);
+                } else {
+                    let CallStep::Complete(Return(Value::Object(result))) = step.unwrap() else {
+                        panic!("missing enumeration result")
+                    };
+                    assert_ne!(object, result);
+                    assert!(realm.heap.slot_count().unwrap() > slots);
+                }
+                (start, realm.budget.used(Resource::Fuel))
+            };
+            let (start, total) = collect(&preset, false);
+            let mut policy = preset.clone();
+            let cost = total - start;
+            for remaining in [0, cost / 4, cost / 2, 3 * cost / 4, cost - 1] {
+                policy.set(Resource::Fuel, Limit::Finite(start + remaining));
+                collect(&policy, true);
+            }
+            policy.set(Resource::Fuel, Limit::Finite(total));
+            assert_eq!(collect(&policy, false), (start, total));
+        }
+    }
+}
+
+/// Only the current owner can release a staged list. An unstarted proxy
+/// key query and out-of-order or stale getters cannot discard the outer list.
+#[test]
+fn abandon_nested_enumeration() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut realm = Realm::with_policy(&policy);
+        let source = Value::Object(realm.object(Value::Null));
+        let key = realm.text("x");
+        let getter = Value::Object(realm.heap.intrinsic(Intrinsic::Object).unwrap());
+        assert_eq!(
+            realm.call(ObjectMethod::DefineGetter, source, &[key, getter]),
+            Return(Value::Undefined)
+        );
+        let mut begin = || {
+            let CallStep::Call {
+                receiver, resume, ..
+            } = ready(jillclimb_own_properties::begin(
+                &Local,
+                &mut realm.budget,
+                &mut realm.heap,
+                source,
+                Properties::Values,
+            ))
+            .unwrap()
+            else {
+                panic!("missing getter call")
+            };
+            assert_eq!(receiver, source);
+            resume
+        };
+        let outer = begin();
+        let inner = begin();
+        let proxy = realm.proxy();
+        let step = realm.begin(
+            ObjectMethod::Keys,
+            Call {
+                receiver: Value::Undefined,
+                new_target: None,
+                args: &[proxy],
+            },
+        );
+        let pending = realm.request(step, Intrinsic::ReflectOwnKeys, &[proxy]);
+        pending.abandon(&mut realm.budget, &mut realm.heap).unwrap();
+        assert_eq!(
+            outer.abandon(&mut realm.budget, &mut realm.heap),
+            Err(Fault::InvalidState)
+        );
+        inner.abandon(&mut realm.budget, &mut realm.heap).unwrap();
+        assert_eq!(
+            inner.abandon(&mut realm.budget, &mut realm.heap),
+            Err(Fault::InvalidState)
+        );
+        assert!(realm.heap.has_work());
+        let CallStep::Complete(Return(array)) = ready(jillclimb_own_properties::resume(
+            &Local,
+            &mut realm.budget,
+            &mut realm.heap,
+            outer,
+            Ok(source),
+        ))
+        .unwrap() else {
+            panic!("lost outer enumeration")
+        };
+        assert_eq!(realm.items(array), [source]);
+        assert!(!realm.heap.has_work());
+    }
+}
+
 /// Name-only queries retain the lexicographic order of uninitialized
 /// exports. An operation that needs their descriptors throws atomically.
 #[test]
@@ -652,12 +773,27 @@ fn primitive_enumeration() {
         realm.list(ObjectMethod::GetOwnPropertyNames, text),
         ["0", "1", "2", "length"].map(|name| realm.text(name))
     );
-    let values = realm.list(ObjectMethod::Values, text);
+    let mut values = realm.list(ObjectMethod::Values, text);
     assert_eq!(values.len(), units.len());
-    for (value, unit) in values.into_iter().zip(units) {
+    for (&value, unit) in values.iter().zip(units) {
         let Value::String(id) = value else { panic!() };
         assert_eq!(realm.heap.string(id).unwrap(), [unit]);
     }
+    let Return(boxed) = realm.call(ObjectMethod::Constructor, Value::Undefined, &[text]) else {
+        panic!("missing string wrapper")
+    };
+    let write = realm.text("write");
+    let setter = Value::Object(realm.heap.intrinsic(Intrinsic::Object).unwrap());
+    assert_eq!(
+        realm.call(ObjectMethod::DefineSetter, boxed, &[write, setter]),
+        Return(Value::Undefined)
+    );
+    assert_eq!(
+        realm.list(ObjectMethod::GetOwnPropertyNames, boxed),
+        ["0", "1", "2", "length", "write"].map(|name| realm.text(name))
+    );
+    values.push(Value::Undefined);
+    assert_eq!(realm.list(ObjectMethod::Values, boxed), values);
     assert!(
         realm
             .list(ObjectMethod::Keys, Value::Number(1.0))

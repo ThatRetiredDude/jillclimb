@@ -11,7 +11,7 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use core::task::Poll;
 
-use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_shared_lane::Lane;
 
 /// One cluster's fixed, exclusively initialized wait storage. Each grant
@@ -129,23 +129,22 @@ pub struct Agent<'a> {
 }
 
 impl<'a> Agent<'a> {
-    pub fn join<H>(
-        host: &H,
+    pub fn join(
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         queue: &'a WaitQueue<'a>,
-    ) -> Result<Self, Fault<Infallible>>
-    where
-        H: Host,
-    {
+    ) -> Result<Self, Fault<Infallible>> {
         WaitQueue::bytes(queue.capacity()).ok_or(Fault::Overflow)?;
         // Prepay cleanup. Destruction must work after cancellation or
         // exhaustion, and may never wait for the monitor.
         budget
-            .spend(host, Resource::Fuel, queue.slots.len())
+            .spend(cancel, Resource::Fuel, queue.slots.len())
             .map_err(Stop::fault)?;
         let mut previous = queue.agents.load(SeqCst);
         loop {
-            budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
+            budget
+                .spend(cancel, Resource::Fuel, 1)
+                .map_err(Stop::fault)?;
             let next = previous.checked_add(1).ok_or(Fault::Overflow)?;
             let owner = NonZeroU64::new(next).ok_or(Fault::Overflow)?;
             match queue
@@ -180,18 +179,15 @@ impl<'a> Agent<'a> {
 
     /// Commit only after the caller has prepared the entire result and
     /// job reservation. A mismatch leaves the queue unchanged.
-    pub async fn register<'w, H>(
+    pub async fn register<'w>(
         &self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         fresh: impl Fn() -> Result<Place<'w>, Fault<Infallible>>,
         expected: u64,
         token: NonZeroU32,
-    ) -> Result<bool, Fault<Infallible>>
-    where
-        H: Host,
-    {
-        pin!(self.under_monitor(host, budget, fresh, |place| {
+    ) -> Result<bool, Fault<Infallible>> {
+        pin!(self.under_monitor(cancel, budget, fresh, |place| {
             Ok(self.append(place, expected, Some(token))?.is_some())
         }))
         .await
@@ -199,17 +195,14 @@ impl<'a> Agent<'a> {
 
     /// A synchronous registration has no promise. Its lease unregisters
     /// even if the executor drops an unpolled suspension request.
-    pub async fn sleep<'w, H>(
+    pub async fn sleep<'w>(
         &self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         fresh: impl Fn() -> Result<Place<'w>, Fault<Infallible>>,
         expected: u64,
-    ) -> Result<Option<Sleep<'_>>, Fault<Infallible>>
-    where
-        H: Host,
-    {
-        pin!(self.under_monitor(host, budget, fresh, |place| {
+    ) -> Result<Option<Sleep<'_>>, Fault<Infallible>> {
+        pin!(self.under_monitor(cancel, budget, fresh, |place| {
             let Some(slot) = self.append(place, expected, None)? else {
                 return Ok(None);
             };
@@ -224,17 +217,14 @@ impl<'a> Agent<'a> {
     /// Select the entire FIFO prefix before another agent can register,
     /// expire a timer, or consume a notification. The caller signals
     /// the host only after this operation releases the monitor.
-    pub async fn notify<'w, H>(
+    pub async fn notify<'w>(
         &self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         fresh: impl Fn() -> Result<Place<'w>, Fault<Infallible>>,
         limit: u32,
-    ) -> Result<Batch, Fault<Infallible>>
-    where
-        H: Host,
-    {
-        pin!(self.under_monitor(host, budget, fresh, |place| {
+    ) -> Result<Batch, Fault<Infallible>> {
+        pin!(self.under_monitor(cancel, budget, fresh, |place| {
             if !self.belongs_to(place.queue) {
                 return Err(Fault::InvalidState);
             }
@@ -275,17 +265,14 @@ impl<'a> Agent<'a> {
 
     /// Same-agent delivery is immediate. Remote delivery
     /// follows notify order, then registration order within that batch.
-    pub async fn next<H>(
+    pub async fn next(
         &self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         delivery: Delivery,
-    ) -> Result<Option<NonZeroU32>, Fault<Infallible>>
-    where
-        H: Host,
-    {
+    ) -> Result<Option<NonZeroU32>, Fault<Infallible>> {
         pin!(self.under_monitor(
-            host,
+            cancel,
             budget,
             || Ok(()),
             |()| {
@@ -317,17 +304,14 @@ impl<'a> Agent<'a> {
 
     /// Ignore timers already selected for delivery. A concurrent notify
     /// can still race this observation. Removal checks the result again.
-    pub async fn selected<H>(
+    pub async fn selected(
         &self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         token: NonZeroU32,
-    ) -> Result<bool, Fault<Infallible>>
-    where
-        H: Host,
-    {
+    ) -> Result<bool, Fault<Infallible>> {
         budget
-            .fuel(host, self.capacity())
+            .fuel(cancel, self.capacity())
             .await
             .map_err(Stop::fault)?;
         Ok(self
@@ -337,18 +321,15 @@ impl<'a> Agent<'a> {
 
     /// An async timeout that loses the race leaves the selected record
     /// for the notification job. Neither path can deliver it twice.
-    pub async fn remove<'w, H>(
+    pub async fn remove<'w>(
         &self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         fresh: impl Fn() -> Result<Place<'w>, Fault<Infallible>>,
         token: NonZeroU32,
         reason: Reason,
-    ) -> Result<bool, Fault<Infallible>>
-    where
-        H: Host,
-    {
-        pin!(self.under_monitor(host, budget, fresh, |place| {
+    ) -> Result<bool, Fault<Infallible>> {
+        pin!(self.under_monitor(cancel, budget, fresh, |place| {
             let slot = self.find(token).ok_or(Fault::InvalidState)?;
             if !self.belongs_to(place.queue) || !place.matches(slot) {
                 return Err(Fault::InvalidState);
@@ -424,25 +405,24 @@ impl<'a> Agent<'a> {
     // Only private synchronous core operations run inside this section.
     // Host view lookup, cancellation checks and waker calls stay outside.
     // On contention yield, then revalidate the grant before trying again.
-    async fn under_monitor<H, I, T>(
+    async fn under_monitor<I, T>(
         &self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         fresh: impl Fn() -> Result<I, Fault<Infallible>>,
         mut operation: impl FnMut(I) -> Result<T, Fault<Infallible>>,
     ) -> Result<T, Fault<Infallible>>
     where
-        H: Host,
         I: Copy,
     {
         budget
-            .fuel(host, self.capacity())
+            .fuel(cancel, self.capacity())
             .await
             .map_err(Stop::fault)?;
         loop {
-            budget.fuel(host, 1).await.map_err(Stop::fault)?;
+            budget.fuel(cancel, 1).await.map_err(Stop::fault)?;
             let input = fresh()?;
-            budget.poll(host).map_err(Stop::fault)?;
+            budget.poll(cancel).map_err(Stop::fault)?;
             if self
                 .queue
                 .locked
@@ -525,16 +505,13 @@ impl Sleep<'_> {
 
     /// Re-enter the critical section after notification or a verified
     /// timeout. Notification wins if it removed this waiter first.
-    pub async fn finish<H>(
+    pub async fn finish(
         mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
-    ) -> Result<Reason, Fault<Infallible>>
-    where
-        H: Host,
-    {
+    ) -> Result<Reason, Fault<Infallible>> {
         pin!(self.agent.under_monitor(
-            host,
+            cancel,
             budget,
             || Ok(()),
             |()| {

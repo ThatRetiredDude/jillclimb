@@ -3,5 +3,9 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "subject_test",
     src = "test.rs",
-    deps = ["//tests/conformance/additional/subject"],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/additional/subject",
+        "//tests/conformance/host",
+    ],
 )

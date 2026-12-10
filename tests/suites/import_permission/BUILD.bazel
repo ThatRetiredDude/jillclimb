@@ -1,0 +1,10 @@
+load("//build/compile_fail:test.bzl", "compile_fail_test")
+
+compile_fail_test(
+    name = "clients_test",
+    src = "clients.rs",
+    deps = [
+        "//jillclimb/runtime/import_permission",
+        "//jillclimb/runtime/policy",
+    ],
+)

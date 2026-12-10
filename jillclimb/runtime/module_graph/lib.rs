@@ -5,9 +5,10 @@
 use core::pin::pin;
 
 use jillclimb_bytecode::{Goal, Program};
-use jillclimb_environment::{EnvironmentHost, Environments};
+use jillclimb_environment::{EnvironmentAccess, Environments};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_heap_storage::Storage;
+use jillclimb_import_permission::ImportHost;
 use jillclimb_modules::Instance;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
 use jillclimb_programs::{ProgramHost, Programs};
@@ -42,7 +43,7 @@ where
         loader: &L,
     ) -> Result<(Self, Reservation<'m>), LinkError<H::Error>>
     where
-        H: Host,
+        H: Host + ImportHost,
         L: ModuleLoader<Error = H::Error, ModuleBuffer = S>,
     {
         let index = usize::try_from(root.key().0).map_err(|_| Fault::Overflow)?;
@@ -97,7 +98,7 @@ where
         programs: &mut Programs<H>,
     ) -> Result<Evaluation<S>, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost + ProgramHost,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error> + ProgramHost,
     {
         let mut table = Table {
             host,

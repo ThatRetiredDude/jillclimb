@@ -4,10 +4,10 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{
-    CodeHost, Condition, Constant, Declaration, Instruction, Register, Target,
+use jillclimb_lower_core::{
+    Cleanup, Condition, Constant, Declaration, Emitter, Handler, Instruction, Jump, Pass,
+    PatternMode, Pending, Register, Slot, Target, Task,
 };
-use jillclimb_lower_core::{Cleanup, Handler, Jump, Pass, PatternMode, Pending, Slot, Task};
 use jillclimb_lower_iterator::{IteratorKind, Protocol};
 use jillclimb_lower_try::Resources;
 use jillclimb_policy::Fault;
@@ -24,9 +24,9 @@ pub struct Head {
 }
 
 impl Head {
-    pub fn new<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<Self, Fault<Infallible>>
+    pub fn new<W, F>(pass: &mut Pass<'_, W, F>, node: Node) -> Result<Self, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let first = node.first_child.ok_or(Fault::InvalidState)?;
@@ -91,13 +91,13 @@ impl Head {
 
     /// The lexical names have uninitialized, mutable temporary bindings
     /// while the right-hand expression is evaluated (ECMA-262 §14.7.5).
-    pub fn rhs<H, F>(
+    pub fn rhs<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let object = pass.after(dst)?;
@@ -125,13 +125,13 @@ impl Head {
     }
 
     /// Set up the private enumerator or the guest iterator and its cleanup.
-    pub fn enter<H, F>(
+    pub fn enter<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
     ) -> Result<Tail, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         let entry = pass.jump()?;
@@ -220,14 +220,14 @@ impl Head {
 
     /// Bind each retrieved value in a fresh lexical scope or re-evaluate
     /// the assignment target before running the body.
-    pub fn body<H, F>(
+    pub fn body<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
         tail: Tail,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task> + Slot<jillclimb_lower_try::Step>,
     {
         let (mut body, value) = if self.iterator.is_some() {
@@ -285,13 +285,13 @@ impl Tail {
         self.exit
     }
 
-    pub fn finish<H, F>(
+    pub fn finish<W, F>(
         self,
-        pass: &mut Pass<'_, H, F>,
+        pass: &mut Pass<'_, W, F>,
         dst: Register,
     ) -> Result<(), Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         pass.emit(Instruction::Jump {
@@ -386,9 +386,9 @@ struct Registers {
 }
 
 impl Registers {
-    fn new<H, F>(pass: &mut Pass<'_, H, F>, dst: Register) -> Result<Self, Fault<Infallible>>
+    fn new<W, F>(pass: &mut Pass<'_, W, F>, dst: Register) -> Result<Self, Fault<Infallible>>
     where
-        H: CodeHost,
+        W: Emitter,
         F: Slot<Task>,
     {
         // A body may clobber its completion register and all higher ones.

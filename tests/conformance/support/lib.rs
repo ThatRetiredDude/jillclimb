@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, TryReserveError};
 use std::error::Error;
 use std::io::Write;
 
-use jillclimb_host::{conformance_policy, run};
+use jillclimb_host::{Deadline, conformance_policy, run};
 use jillclimb_interpreter::{
     CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Kind, Node, Policy, Realm, Value,
     compile, parse,
@@ -140,8 +140,9 @@ impl Support {
     /// a fresh realm. None receives subject input or service grants.
     pub fn probe(mut report: impl Write, mut locales: impl Write) -> Result<Self, Box<dyn Error>> {
         let policy = conformance_policy();
-        let realm = Realm::new(&Probe, &policy);
-        let evaluate = |source: &str| boolean_probe(&realm, &policy, source);
+        let host = Probe(Deadline::default());
+        let realm = Realm::new(&host, &policy);
+        let evaluate = |source: &str| boolean_probe(&host, &realm, &policy, source);
         if !evaluate(&Function("Object.keys").source())?
             || evaluate(&Function("Object.absent").source())?
         {
@@ -299,13 +300,13 @@ enum LanguageProbe {
     Resolve,
 }
 
-struct Probe;
+struct Probe(Deadline);
 
 impl Host for Probe {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        false
+        self.0.cancelled()
     }
 }
 
@@ -348,13 +349,14 @@ pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<
     }
     let policy = conformance_policy();
     let options = CompileOptions::default();
-    let tree = run(parse(&Probe, body, options, &policy))?;
+    let host = Probe(Deadline::default());
+    let tree = run(parse(&host.0, body, options, &policy))?;
     let nodes = tree.nodes().ok_or("missing prerequisite syntax tree")?;
     if methods && let Some(names) = declared_methods(body, nodes) {
-        let realm = Realm::new(&Probe, &policy);
+        let realm = Realm::new(&host, &policy);
         let mut missing = Vec::new();
         for name in names {
-            if !boolean_probe(&realm, &policy, &Function(&name).source())? {
+            if !boolean_probe(&host, &realm, &policy, &Function(&name).source())? {
                 missing.push(name);
             }
         }
@@ -378,8 +380,8 @@ pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<
         return Ok(None);
     };
     let probe = format!("{prefix}\nif ({condition}) true; else false;");
-    let realm = Realm::new(&Probe, &policy);
-    if boolean_probe(&realm, &policy, &probe)? {
+    let realm = Realm::new(&host, &policy);
+    if boolean_probe(&host, &realm, &policy, &probe)? {
         Ok(None)
     } else {
         Ok(Some(format!("guard[{}]", condition.escape_debug())))
@@ -387,11 +389,12 @@ pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<
 }
 
 fn boolean_probe(
+    host: &Probe,
     realm: &Realm<'_, Probe>,
     policy: &Policy,
     source: &str,
 ) -> Result<bool, Box<dyn Error>> {
-    let code = run(compile(&Probe, source, CompileOptions::default(), policy))?;
+    let code = run(compile(&host.0, source, CompileOptions::default(), policy))?;
     let Value::Boolean(value) = run(realm.execute(&code))? else {
         return Err("missing boolean probe result".into());
     };
@@ -768,8 +771,14 @@ fn language_probe(
     };
     let source = format!("let C = globalThis.Intl?.{name}; {expression}");
     let policy = conformance_policy();
-    let realm = Realm::new(&Probe, &policy);
-    let code = run(compile(&Probe, &source, CompileOptions::default(), &policy))?;
+    let host = Probe(Deadline::default());
+    let realm = Realm::new(&host, &policy);
+    let code = run(compile(
+        &host.0,
+        &source,
+        CompileOptions::default(),
+        &policy,
+    ))?;
     match run(realm.execute(&code)) {
         Ok(Value::String(id)) => {
             let text = realm.with_string(id, String::from_utf16)??;

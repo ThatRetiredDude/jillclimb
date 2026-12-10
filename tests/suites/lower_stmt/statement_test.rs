@@ -2,6 +2,7 @@
 #![cfg(test)]
 
 use jillclimb_host::{Local, run};
+use jillclimb_interpreter::bytecode::{Instruction, Target};
 use jillclimb_interpreter::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 
 fn check(cases: &[(&str, Value)]) {
@@ -215,4 +216,49 @@ fn captured_loop_cells() {
             Value::Number(1.0),
         ),
     ]);
+}
+
+/// An outside callback can mutate an outer binding but cannot capture a
+/// private loop binding. Break and continue preserve the original scope.
+#[test]
+fn private_iteration_bindings() {
+    let source = r#"
+        var count=0, n=1, observed=0;
+        function visit(step) { n=20; observed+=step }
+        for (let n=0, step=7; n<9; n++, --step) {
+            if (n===2) continue;
+            if (n===5) break;
+            visit(step);
+            count+=n;
+        }
+        n*1000 + count*100 + observed"#;
+    for policy in [Policy::default(), Policy::permissive()] {
+        let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+        for pc in 0..program.layout().instructions {
+            assert_ne!(
+                program.instruction(Target(pc)).unwrap(),
+                Instruction::CloneScope
+            );
+        }
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(
+            run(realm.execute(&program)).unwrap(),
+            Value::Number(20820.0)
+        );
+    }
+}
+
+/// Direct eval, escaped identifiers and class-field initializers retain
+/// the loop environment even when the source contains no explicit function.
+#[test]
+fn implicit_iteration_captures() {
+    for body in [r#"(ev\u0061l)("() => i")"#, "class { value = i }"] {
+        let read = if body.starts_with("class") {
+            "new a[0]().value * 10 + new a[1]().value"
+        } else {
+            "a[0]() * 10 + a[1]()"
+        };
+        let source = format!("let a=[]; for(let i=3;i<5;++i) a[i-3]={body}; {read}");
+        check(&[(&source, Value::Number(34.0))]);
+    }
 }

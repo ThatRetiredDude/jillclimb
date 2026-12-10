@@ -132,6 +132,92 @@ fn replay(init: &str, checks: &[&str]) {
     replay_steps(init, &steps);
 }
 
+/// Two pending evaluations of one module retain separate catch bindings
+/// and settle their own promises even across repeated idle restores.
+#[test]
+fn module_handlers_keep_result_identity() {
+    use std::pin::pin;
+
+    let options = CompileOptions {
+        goal: Goal::Module,
+        strict: false,
+    };
+    let source = "const id = started++;
+        try {
+            try { throw tokens[id]; }
+            catch (reason) { reads[id] = () => reason; await 0; throw reason; }
+            finally { order += id; await 0; }
+        } catch (reason) {
+            order += id;
+            if (reason !== tokens[id]) throw 0;
+            if (id) throw reason;
+            reason = tokens[1];
+            reads[2] = () => reason;
+        }";
+    let module = run(pin!(compile(&Local, source, options, &Policy::default()))).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for codecs in [
+            [Encoding::Fixed, Encoding::Varint],
+            [Encoding::Varint, Encoding::Fixed],
+        ] {
+            let live = Realm::new(&Local, &policy);
+            let setup =
+                "const tokens = [{}, {}], reads = []; let order = '', started = 0; tokens[1]";
+            let reason = execute(&live, setup);
+            assert!(matches!(reason, Value::Object(_)));
+            let start = || run(pin!(live.execute(&module))).unwrap();
+            let (Value::Object(a), Value::Object(b)) = (start(), start()) else {
+                panic!("missing evaluation promises");
+            };
+            assert_ne!(a, b);
+            assert_eq!(live.promise_result(a).unwrap(), None);
+            assert_eq!(live.promise_result(b).unwrap(), None);
+            let mut stream = Output::new(codecs[0]);
+            let mut saved = live.snapshot(&mut stream).unwrap();
+            // Keep the restore and two job futures out of the frame that owns
+            // the codecs and checkpoints. Local completes each on the first poll.
+            let restore = |saved: &jillclimb_interpreter::Checkpoint, stream: &Output| {
+                let mut reader = stream.input();
+                run(pin!(Realm::restore(&Local, &policy, saved, &mut reader))).unwrap()
+            };
+            let next = |realm: &Realm<'_, Local>| run(pin!(realm.run_next_job())).unwrap();
+            let mut jobs = 0;
+            loop {
+                let copy = restore(&saved, &stream);
+                let ready = next(&live);
+                assert_eq!(next(&copy), ready);
+                if !ready {
+                    for realm in [&live, &copy] {
+                        assert_eq!(realm.promise_result(a).unwrap(), Some(Value::Undefined));
+                        assert!(matches!(realm.promise_result(b),
+                            Err(ExecutionError::Exception(value)) if value == reason));
+                        let result =
+                            "started === 2 && order === '0101' && tokens[0] !== tokens[1] &&
+                            reads[0]() === tokens[0] && reads[1]() === tokens[1] &&
+                            reads[1] !== reads[2] && reads[2]() === tokens[1]";
+                        assert_eq!(execute(realm, result), Value::Boolean(true));
+                    }
+                    break;
+                }
+                jobs += 1;
+                assert!(jobs <= 12);
+                let codec = codecs[jobs % 2];
+                let mut reference = Output::new(codec);
+                let expected = live.snapshot(&mut reference).unwrap();
+                stream = Output::new(codec);
+                saved = copy.snapshot(&mut stream).unwrap();
+                assert_eq!(stream.bytes(), reference.bytes());
+                for &resource in Resource::ALL {
+                    assert_eq!(
+                        saved.budget().used(resource),
+                        expected.budget().used(resource)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Identical pending module bodies still have distinct scopes and result
 /// capabilities. Neither their owners nor their windows are interchangeable.
 #[test]
@@ -312,6 +398,52 @@ fn start_yield_and_completion() {
             "a.throw('t').value===2 && log==='ft'",
             "a.next().done && log==='ftf'",
             "a.return(3).value===3 && read()===12",
+        ],
+    );
+}
+
+/// An injected throw crosses a suspended finally between two catches.
+/// A queued write to the outer catch must leave the inner closure alone.
+#[test]
+fn nested_catch_bindings_survive_rethrow() {
+    replay_steps(
+        "
+        const first = {}, second = {};
+        function* nested() {
+            try {
+                try { yield first; }
+                catch (reason) {
+                    yield () => reason;
+                    throw reason;
+                } finally { yield 'cleanup'; }
+            } catch (reason) {
+                yield next => { const old = reason; reason = next; return old; };
+                return reason;
+            }
+        }
+        const g = nested();
+        const start = g.next();
+        !start.done && start.value === first",
+        &[
+            Check::Script(
+                "const inner = g.throw(first);
+                 const read = inner.value;
+                 !inner.done && read() === first",
+            ),
+            Check::Script("const pending = g.next(); !pending.done && pending.value === 'cleanup'"),
+            Check::Script(
+                "const outer = g.next();
+                 const write = outer.value;
+                 let previous;
+                 Promise.resolve(second).then(v => { previous = write(v); });
+                 !outer.done && previous === undefined && read() === first",
+            ),
+            Check::Jobs,
+            Check::Script(
+                "const result = g.next();
+                 result.done && result.value === second && previous === first &&
+                 read() === first && first !== second",
+            ),
         ],
     );
 }
@@ -1474,6 +1606,97 @@ fn executing_and_draining_requests() {
             Check::Script("a.return(42).then(x=>{if(x.done&&x.value===42) got+='z'}); true"),
             Check::Jobs,
             Check::Script("got==='nrtdz' && closed===1"),
+        ],
+    );
+}
+
+/// A parked assignment retains the with environment and its original value.
+/// Mask changes affect fresh lookups. Strict writes recheck property existence.
+#[test]
+fn suspended_with_references() {
+    replay(
+        "
+        let x = 11, object = { x: 7 }, make;
+        with (object) {
+            make = function*() {
+                'use strict';
+                x += yield 2;
+                return x;
+            };
+        }
+        let a = make(), b = make();
+        a.next().value === 2 && b.next().value === 2",
+        &[
+            "object.x = 99;
+             object[Symbol.unscopables] = { x: true };
+             let result = a.next(5);
+             result.done && result.value === 11 && x === 11 && object.x === 12",
+            "delete object.x;
+             let missing = false;
+             try { b.next(5); } catch (e) { missing = e instanceof ReferenceError; }
+             missing && b.next().done && x === 11 && !('x' in object)",
+        ],
+    );
+}
+
+/// A sloppy for-in initializer captures its reference before yield. The
+/// first iteration then resolves the same name again (ECMA-262 B.3.5).
+#[test]
+fn parked_with_initializer_rechecks_only_the_iteration() {
+    replay(
+        "
+        const object = { x: 2 };
+        function* run() {
+            var x = 1;
+            with (object) for (var x = (yield 9) in { key: true }) yield x;
+            return x;
+        }
+        const g = run();
+        g.next().value === 9",
+        &[
+            "delete object.x;
+             object[Symbol.unscopables] = { x: true };
+             g.next(3).value === 'key' && object.x === 3",
+            "const last = g.next(); last.done && last.value === 'key' && object.x === 3",
+        ],
+    );
+}
+
+/// Both parked completions refer to the same private receiver. Restoring
+/// between resumes must preserve the iterator position, `RegExp` index and
+/// constructor links while distinguishing a pending throw from a return.
+#[test]
+fn parked_completions_share_live_heap_links() {
+    replay(
+        "
+        class Counter {
+            #n = 0;
+            mark(digit) {
+                this.#n = this.#n * 10 + digit;
+                return this.#n;
+            }
+        }
+        const Create = new Proxy(Counter.bind(null), {});
+        const cell = new Counter(), alias = cell;
+        const values = new Map([[cell, cell], ['other', cell]]).values();
+        const digit = /[24]/g;
+        let count = 0;
+        function* read(x) {
+            try { yield x; return null; }
+            finally {
+                if (yield values.next().value) count = x.mark(+digit.exec('42')[0]);
+            }
+        }
+        const a = read(alias), b = read(cell);
+        a.next().value === cell && b.next().value === cell &&
+        a.return(cell).value === alias && b.throw(alias).value === cell && count === 0",
+        &[
+            "let caught = false;
+             try { b.next(true); } catch (err) { caught = err === cell; }
+             caught && b.next().done && count === 4 && digit.lastIndex === 1",
+            "const result = a.next(true);
+             result.done && result.value === alias && alias === cell && count === 42 &&
+             digit.lastIndex === 2 && values.next().done && Counter.prototype.mark.call(new Create(), 3) === 3",
         ],
     );
 }

@@ -1,7 +1,7 @@
 //! Evidence produced by one instrumented Bazel test action.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -186,6 +186,19 @@ pub struct Measurement {
     pub hits: u128,
 }
 
+/// Only the named supplemental tests may launch their own test executable.
+/// Bazel supplies the same list it uses for the ordinary and strict suites.
+pub fn profile_executable(label: &str, short: &str) -> bool {
+    let Some((package, name)) = label.strip_prefix("//").and_then(|s| s.split_once(':')) else {
+        return false;
+    };
+    package.strip_prefix("tests/conformance/additional/") == Some(name)
+        && env!("JILLCLIMB_COVERAGE_PROFILES")
+            .split(' ')
+            .any(|n| n == name)
+        && short == format!("{package}/{name}")
+}
+
 /// The parent finishes writing the declaration before starting the test.
 pub fn declare_child(dir: &Path, path: &str) -> io::Result<()> {
     writeln!(File::create_new(dir.join("child.path"))?, "{path}")
@@ -251,4 +264,305 @@ pub fn sha256(dir: &Path, names: impl IntoIterator<Item = impl AsRef<OsStr>>) ->
         return Err("could not hash action outputs".into());
     }
     Ok(sums.stdout)
+}
+
+/// A conservative subset of already compiled, single-module Rust. Only
+/// public traits can open braces. Their members must end in semicolons.
+/// Reject macros, further attributes, const items and external modules.
+pub fn declaration_source(source: &str) -> bool {
+    let mut lines = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"));
+    if lines.next() != Some("#![no_std]") {
+        return false;
+    }
+    let mut text = String::new();
+    for line in lines {
+        text.push_str(line);
+        text.push(' ');
+    }
+    let text = text.replace("'static", "");
+    if !text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" _<>=&():,+-;{}[]".contains(&b))
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| matches!(word, "const" | "static" | "extern" | "mod" | "unsafe"))
+    {
+        return false;
+    }
+    let mut inside = false;
+    let mut found = false;
+    for part in text.trim().split_inclusive(['{', '}', ';']) {
+        let item = part.trim();
+        if !inside && item.starts_with("pub trait ") && item.ends_with('{') {
+            inside = true;
+            found = true;
+        } else if inside && item == "}" {
+            inside = false;
+        } else {
+            let valid = if inside {
+                item.starts_with("fn ") || item.starts_with("type ")
+            } else {
+                item.starts_with("use ") || item.starts_with("pub type ")
+            };
+            if !valid || !item.ends_with(';') {
+                return false;
+            }
+        }
+    }
+    found && !inside
+}
+
+/// Corroborate the immutable build using the pinned rustc file and link
+/// records. An unused macro and a bodyless trait may have identical objects.
+/// Require the unique paired paths, MD5, original and normalized lengths,
+/// line count and linked unit. Unknown metadata layouts fail closed.
+pub fn metadata_agrees(
+    metadata: &[u8],
+    link: &[u8],
+    source: &str,
+    text: &str,
+    member: &str,
+    md5: &str,
+) -> bool {
+    let Some(records) = metadata_payload(metadata, ".rmeta") else {
+        return false;
+    };
+    let Some(units) = metadata_payload(link, ".rmeta-link") else {
+        return false;
+    };
+    let mut expected = vec![1];
+    rust_string(&mut expected, member);
+    if units != expected {
+        return false;
+    }
+    source_record(records, source, text, md5)
+}
+
+/// Match one remapped `SourceFile` in the rustc metadata section. The
+/// supplied digest comes from the source file in the clean checkout.
+pub fn source_record(records: &[u8], source: &str, text: &str, md5: &str) -> bool {
+    let path = format!("./{source}");
+    if !records.starts_with(b"rust\0\0\0\x0a")
+        || records
+            .windows(path.len())
+            .filter(|s| *s == path.as_bytes())
+            .count()
+            != 2
+    {
+        return false;
+    }
+    let mut prefix = vec![0, 0];
+    rust_string(&mut prefix, &path);
+    rust_string(&mut prefix, ".");
+    rust_string(&mut prefix, &path);
+    prefix.extend_from_slice(&[0x3b, 0, 32]);
+    let Some(at) = records.windows(prefix.len()).position(|s| s == prefix) else {
+        return false;
+    };
+    let Some((raw, rest)) = records[at + prefix.len()..].split_at_checked(16) else {
+        return false;
+    };
+    let mut suffix = vec![0; 17];
+    for n in [text.len(), text.len(), text.lines().count()] {
+        rust_number(&mut suffix, n);
+    }
+    hex(raw) == md5 && rest.starts_with(&suffix)
+}
+
+fn rust_string(output: &mut Vec<u8>, data: &str) {
+    rust_number(output, data.len());
+    output.extend_from_slice(data.as_bytes());
+    output.push(0xc1);
+}
+
+fn rust_number(output: &mut Vec<u8>, mut n: usize) {
+    while n >= 128 {
+        output.push((n as u8) | 0x80);
+        n >>= 7;
+    }
+    output.push(n as u8);
+}
+
+/// Bind exact bodyless roots to the completed collector inputs. A seal
+/// detects stale or incomplete evidence. It cannot authenticate a build.
+pub fn declaration_seal(root: &Path, dir: &Path, sources: &BTreeSet<String>) -> Result<Vec<u8>> {
+    if sources.is_empty() {
+        return Err("empty declaration inventory".into());
+    }
+    let configured = fs::read_to_string(dir.join("objects.tsv"))?;
+    let members = fs::read_to_string(dir.join("members.tsv"))?;
+    let hashes = fs::read_to_string(dir.join("objects.sha256"))?;
+    let paths = hashes
+        .lines()
+        .filter_map(|s| s.split_once("  ").map(|(_, p)| p))
+        .collect::<BTreeSet<_>>();
+    let mut paired = Vec::new();
+    for source in sources {
+        let package = source
+            .strip_suffix("/lib.rs")
+            .ok_or("unexpected declaration root")?;
+        let name = package.rsplit('/').next().ok_or("missing package")?;
+        let label = format!("//{package}:{name}\t");
+        // cquery can repeat the same configured row. Different rows for
+        // one label or multiple extracted members cannot establish identity.
+        let mut rows = configured.lines().filter_map(|s| s.strip_prefix(&label));
+        let row = rows.next().ok_or("missing declaration library")?;
+        let fields: Vec<_> = row.split('\t').collect();
+        let ["library", crate_name, path, short, "0", "-"] = fields.as_slice() else {
+            return Err("invalid declaration library".into());
+        };
+        let mut entries = members.lines().filter_map(|s| s.strip_prefix(&label));
+        let member = entries
+            .next()
+            .and_then(|s| s.strip_prefix("-\t"))
+            .ok_or("missing declaration object")?;
+        let stem = short
+            .strip_prefix(&format!("{package}/lib"))
+            .and_then(|s| s.strip_suffix(".rlib"))
+            .ok_or("invalid archive name")?;
+        let object = root.join(member);
+        let filename = object
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("missing member name")?;
+        let unit = filename
+            .strip_prefix(&format!("{stem}."))
+            .and_then(|s| s.strip_suffix(".rcgu.o"))
+            .ok_or("wrong archive member")?;
+        if !package.starts_with("jillclimb/")
+            || *crate_name != format!("jillclimb_{name}")
+            || !stem.starts_with(&format!("{crate_name}-"))
+            || !unit.starts_with(&format!("{crate_name}."))
+            || !path.starts_with("bazel-out/")
+            || !path.ends_with(&format!("/bin/{short}"))
+            || rows.any(|other| other != row)
+            || entries.next().is_some()
+            || !paths.contains(path)
+            || !paths.contains(member)
+            || object.canonicalize()? != dir.join("archive").join(filename).canonicalize()?
+        {
+            return Err(format!("mismatched declaration inventory for {source}").into());
+        }
+        if !empty_unit(&fs::read(&object)?, unit) {
+            return Err(format!("unexpected declaration object for {source}").into());
+        }
+        paired.extend([source.as_str(), path]);
+    }
+    let mut seal = sha256(root, paired)?;
+    seal.extend(sha256(
+        dir,
+        [
+            "roots.txt",
+            "tracked.txt",
+            "run.txt",
+            "targets.txt",
+            "objects.tsv",
+            "members.tsv",
+            "objects.sha256",
+            "receipts.tsv",
+            "profiles.txt",
+            "archive.lcov",
+            "empty.lcov",
+            "coverage.lcov",
+            "llvm-report.txt",
+        ],
+    )?);
+    Ok(seal)
+}
+
+/// The pinned compiler emits ELF64 metadata and object members with
+/// different section names. Accept exactly the expected table with no
+/// other section, including non-allocated LLVM maps for generic functions.
+fn sections<'a>(
+    bytes: &'a [u8],
+    names_index: u8,
+    layout: [(&str, u32, u64); 5],
+) -> Option<[&'a [u8]; 5]> {
+    let header = bytes.first_chunk::<64>()?;
+    if !header.starts_with(b"\x7fELF\x02\x01\x01")
+        || header[16..18] != [1, 0]
+        || header[52..] != [64, 0, 0, 0, 0, 0, 64, 0, 6, 0, names_index, 0]
+    {
+        return None;
+    }
+    let offset = usize::try_from(u64::from_le_bytes(header[40..48].try_into().ok()?)).ok()?;
+    let (body, headers) = bytes.split_at_checked(offset)?;
+    let ([null, entries @ ..], []) = headers.as_chunks::<64>() else {
+        return None;
+    };
+    if *null != [0; 64] || entries.len() != 5 {
+        return None;
+    }
+    let mut data = [&[][..]; 5];
+    let mut offsets = [0; 5];
+    for (i, entry) in entries.iter().enumerate() {
+        let (_, kind, flags) = layout[i];
+        let (words, _) = entry.as_chunks::<8>();
+        let tag = u64::from_le_bytes(words[0]);
+        offsets[i] = tag as u32;
+        if tag >> 32 != u64::from(kind) || u64::from_le_bytes(words[1]) != flags {
+            return None;
+        }
+        let start = usize::try_from(u64::from_le_bytes(words[3])).ok()?;
+        let size = usize::try_from(u64::from_le_bytes(words[4])).ok()?;
+        data[i] = body.get(start..)?.get(..size)?;
+    }
+    let names = *data.get(usize::from(names_index.checked_sub(1)?))?;
+    for (offset, (name, _, _)) in offsets.into_iter().zip(layout) {
+        if string_at(names, offset)? != name.as_bytes() {
+            return None;
+        }
+    }
+    Some(data)
+}
+
+fn string_at(table: &[u8], pos: u32) -> Option<&[u8]> {
+    let tail = table.get(pos as usize..)?;
+    Some(&tail[..tail.iter().position(|&b| b == 0)?])
+}
+
+fn metadata_payload<'a>(bytes: &'a [u8], section: &str) -> Option<&'a [u8]> {
+    let [_, data, symbols, strings, _] = sections(
+        bytes,
+        5,
+        [
+            (".note.gnu.property", 7, 0),
+            (section, 1, 0x8000_0000),
+            (".symtab", 2, 0),
+            (".strtab", 3, 0),
+            (".shstrtab", 3, 0),
+        ],
+    )?;
+    if symbols != [0; 24] || strings != [0] {
+        return None;
+    }
+    data.strip_suffix(b"rust-end-file")
+}
+
+fn empty_unit(bytes: &[u8], unit: &str) -> bool {
+    let Some([strings, [], _, [], symbols]) = sections(
+        bytes,
+        1,
+        [
+            (".strtab", 3, 0),
+            (".text", 1, 6),
+            (".comment", 1, 48),
+            (".note.GNU-stack", 1, 0),
+            (".symtab", 2, 0),
+        ],
+    ) else {
+        return false;
+    };
+    // Only the null and file symbols are present.
+    let ([zero, file], []) = symbols.as_chunks::<24>() else {
+        return false;
+    };
+    let name = u32::from_le_bytes([file[0], file[1], file[2], file[3]]);
+    *zero == [0; 24]
+        && file[4..8] == [4, 0, 0xf1, 0xff]
+        && file[8..] == [0; 16]
+        && string_at(strings, name) == Some(unit.as_bytes())
 }

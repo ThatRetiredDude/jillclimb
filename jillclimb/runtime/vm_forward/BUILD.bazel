@@ -10,14 +10,12 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/builtins/array_length",
         "//jillclimb/runtime/builtins/function_builtin",
-        "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/forward",
         "//jillclimb/runtime/frames",
         "//jillclimb/runtime/functions",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/policy",
-        "//jillclimb/runtime/programs",
         "//jillclimb/runtime/value",
     ],
 )

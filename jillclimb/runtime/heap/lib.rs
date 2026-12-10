@@ -4,7 +4,7 @@
 
 use core::convert::Infallible;
 use core::num::NonZeroU32;
-use core::ops::{Deref, DerefMut, Range};
+use core::ops::{ControlFlow, Deref, DerefMut, Range};
 use core::pin::pin;
 
 use jillclimb_disposal::{Action, List, Mode, ResourceId, Stack};
@@ -13,13 +13,14 @@ use jillclimb_for_in::Replay;
 use jillclimb_heap_record::{KeyRole, Parameter, Record};
 use jillclimb_heap_storage::Storage;
 use jillclimb_intrinsic::{Builtin, Intrinsic, IteratorField, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_private_element::{Link, Member};
 use jillclimb_property::{Change, Descriptor, Kind, Partial, array_index};
-use jillclimb_property_index::Links;
+use jillclimb_property_index::{InvalidLink, Links};
 use jillclimb_segment::Segments;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Traversal, Writer};
-use jillclimb_string_index::{Index, Placement};
+use jillclimb_string_index::{Index, Placement, Probe};
+use jillclimb_utf16::EncodedUnits;
 use jillclimb_value::{
     ExportId, ObjectId, ParameterId, PrivateId, PropertyKey, RealmId, StringId, SymbolId, Value,
 };
@@ -116,6 +117,7 @@ impl<H: HeapHost> Heap<H> {
             cursor: Cursor {
                 realm: RealmId::PRIMARY,
                 last_global: None,
+                primary_shadow: None,
                 slots: 0,
                 replacements: 0,
                 parameters: 0,
@@ -137,8 +139,44 @@ impl<H: HeapHost> Heap<H> {
         slots: usize,
         units: usize,
     ) -> Result<(), Fault<H::Error>> {
-        budget.check(host)?;
-        let mut slots = Growth::new::<HeapSlot, _>(
+        if let Err(stop) = budget.poll(host) {
+            return Err(stop.fault());
+        }
+        let GrowthPlan {
+            old_bytes,
+            slots,
+            units,
+        } = match self.plan_growth(budget, slots, units) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => return budget.check(host),
+            Err(error) => return Err(error.widen()),
+        };
+        let mut guard = match budget.reserve_live(host, Resource::MemoryBytes, 0) {
+            Ok(guard) => guard,
+            Err(stop) => return Err(stop.fault()),
+        };
+        let replacement = pin!(self.replacement(host, &mut guard, slots, units)).await?;
+        if let Err(error) = guard.release::<Infallible>(Resource::MemoryBytes, old_bytes) {
+            return Err(error.widen());
+        }
+        if replacement.slots.capacity() != 0 {
+            self.slots = replacement.slots;
+        }
+        if replacement.units.capacity() != 0 {
+            self.units = replacement.units;
+        }
+        guard.keep();
+        Ok(())
+    }
+
+    /// Plan both buffers against the same peak before reserving storage.
+    fn plan_growth(
+        &self,
+        budget: &mut Budget,
+        slots: usize,
+        units: usize,
+    ) -> Result<Option<GrowthPlan>, Fault<Infallible>> {
+        let mut slots = Growth::new::<HeapSlot>(
             budget,
             self.slots.capacity(),
             self.cursor
@@ -148,7 +186,7 @@ impl<H: HeapHost> Heap<H> {
             slots,
             jillclimb_string_unit::BASE,
         )?;
-        let mut units = Growth::new::<u16, _>(
+        let mut units = Growth::new::<u16>(
             budget,
             self.units.capacity(),
             self.cursor.units,
@@ -156,7 +194,7 @@ impl<H: HeapHost> Heap<H> {
             u32::MAX,
         )?;
         if slots.next == 0 && units.next == 0 {
-            return budget.check(host);
+            return Ok(None);
         }
         if self.floor.is_some() {
             return Err(Fault::InvalidState);
@@ -169,19 +207,23 @@ impl<H: HeapHost> Heap<H> {
             if byte_size(slots.next, units.next)? > remaining {
                 slots.next = slots.minimum;
                 units.next = units.minimum;
+            } else if units.next == 0
+                && let Some(available) = remaining.checked_div(size_of::<HeapSlot>())
+                && let Some(doubled) = slots.old.checked_mul(2)
+                && available < doubled
+                && doubled <= offset(jillclimb_string_unit::BASE)?
+            {
+                // The general growth policy may already allow spare slots.
+                // Keep room for another buffer of this size after retiring the
+                // old one, unless the requested minimum itself needs more.
+                slots.next = slots.minimum.max(slots.old.midpoint(available));
             }
         }
-        let mut guard = budget.reserve(host, Resource::MemoryBytes, 0)?;
-        let replacement = pin!(self.replacement(host, &mut guard, slots.next, units.next)).await?;
-        guard.release(Resource::MemoryBytes, old_bytes)?;
-        if replacement.slots.capacity() != 0 {
-            self.slots = replacement.slots;
-        }
-        if replacement.units.capacity() != 0 {
-            self.units = replacement.units;
-        }
-        guard.keep();
-        Ok(())
+        Ok(Some(GrowthPlan {
+            old_bytes,
+            slots: slots.next,
+            units: units.next,
+        }))
     }
 
     /// Transient property lists can only exist inside an evaluation.
@@ -221,25 +263,46 @@ impl<H: HeapHost> Heap<H> {
         units: usize,
     ) -> Result<Replacement<H>, Fault<H::Error>> {
         // Check the combined peak before invoking either host service.
-        guard.growth::<u8, _>(0, byte_size(slots, units)?, usize::MAX)?;
+        let bytes = match byte_size::<Infallible>(slots, units) {
+            Ok(bytes) => bytes,
+            Err(error) => return Err(error.widen()),
+        };
+        if let Err(error) = guard.growth::<u8, Infallible>(0, bytes, usize::MAX) {
+            return Err(error.widen());
+        }
         let slots = if slots == 0 {
             Storage::empty()
         } else {
-            let buffer = pin!(guard.extend_storage(host, slots, || host.heap_slots(slots))).await?;
+            let buffer =
+                match pin!(guard.extend_storage(host, slots, || host.heap_slots(slots))).await {
+                    Ok(buffer) => buffer,
+                    Err(error) => return Err(error),
+                };
             let mut fresh = Storage::accepted(buffer, slots);
-            copy(host, guard, self.slots()?, fresh.write()?)?;
+            if let Err(error) = fresh.copy_prefix_from(host, guard, &self.slots, self.cursor.slots)
+            {
+                return Err(error.widen());
+            }
             fresh
         };
         let units = if units == 0 {
             Storage::empty()
         } else {
             let buffer =
-                pin!(guard.extend_storage(host, units, || host.string_units(units))).await?;
+                match pin!(guard.extend_storage(host, units, || host.string_units(units))).await {
+                    Ok(buffer) => buffer,
+                    Err(error) => return Err(error),
+                };
             let mut fresh = Storage::accepted(buffer, units);
-            copy(host, guard, self.units()?, fresh.write()?)?;
+            if let Err(error) = fresh.copy_prefix_from(host, guard, &self.units, self.cursor.units)
+            {
+                return Err(error.widen());
+            }
             fresh
         };
-        guard.check(host)?;
+        if let Err(stop) = guard.poll(host) {
+            return Err(stop.fault());
+        }
         Ok(Replacement { slots, units })
     }
 
@@ -260,7 +323,7 @@ impl<H: HeapHost> Heap<H> {
         all.get(..self.cursor.slots).ok_or(Fault::Capacity)
     }
 
-    fn units(&self) -> Result<&[u16], Fault<H::Error>> {
+    fn units<E>(&self) -> Result<&[u16], Fault<E>> {
         let all: &[u16] = self.units.read()?;
         all.get(..self.cursor.units).ok_or(Fault::Capacity)
     }
@@ -291,7 +354,7 @@ impl<H: HeapHost> Heap<H> {
     }
 
     /// The high end of the buffer may hold unpublished global replacements.
-    fn available_slots(&mut self) -> Result<&mut [HeapSlot], Fault<H::Error>> {
+    fn available_slots<E>(&mut self) -> Result<&mut [HeapSlot], Fault<E>> {
         let slots = self.slots.write()?;
         let end = slots
             .len()
@@ -306,6 +369,17 @@ impl<H: HeapHost> Heap<H> {
         budget: &mut Budget,
         entry: Entry,
     ) -> Result<u32, Fault<H::Error>> {
+        self.append_slot(host, budget, entry).map_err(Fault::widen)
+    }
+
+    /// Publish one reserved slot after checking its current mutable view.
+    /// Publication itself cannot return a host allocation error.
+    fn append_slot(
+        &mut self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        entry: Entry,
+    ) -> Result<u32, Fault<Infallible>> {
         let index = self.cursor.slots;
         let id = encode(index)?;
         let next = index.checked_add(1).ok_or(Fault::Overflow)?;
@@ -313,7 +387,7 @@ impl<H: HeapHost> Heap<H> {
             .available_slots()?
             .get_mut(index)
             .ok_or(Fault::Capacity)?;
-        budget.check(host)?;
+        budget.poll(host).map_err(Stop::fault)?;
         slot.0 = entry;
         self.cursor.slots = next;
         Ok(id)
@@ -636,6 +710,10 @@ impl<H: HeapHost> Heap<H> {
     }
 
     pub fn strings(&self) -> Result<Strings<'_>, Fault<H::Error>> {
+        self.string_view()
+    }
+
+    fn string_view<E>(&self) -> Result<Strings<'_>, Fault<E>> {
         Ok(Strings {
             slots: self.slots()?,
             units: self.units()?,
@@ -653,7 +731,15 @@ impl<H: HeapHost> Heap<H> {
         budget: &mut Budget,
         units: &[u16],
     ) -> Result<Option<StringId>, Fault<H::Error>> {
-        self.strings()?.find(host, budget, units)
+        let strings = self.strings()?;
+        if let Err(stop) = budget.poll(host) {
+            return Err(stop.fault());
+        }
+        match strings.placement(host, budget, None, units) {
+            Ok(Placement::Existing(id)) => Ok(Some(id)),
+            Ok(Placement::Vacant(_)) => Ok(None),
+            Err(error) => Err(error.widen()),
+        }
     }
 
     /// Read published strings while building a string in unpublished space.
@@ -668,6 +754,66 @@ impl<H: HeapHost> Heap<H> {
         self.write_string(host, budget, None, capacity, write)
     }
 
+    /// Generate a complete suffix without exposing discarded writes. Reserve
+    /// `capacity` units for the suffix plus any prefix that cannot be shared.
+    /// The producer meters its work and cannot read or skip a destination.
+    pub fn generate_string(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        prefix: Option<StringId>,
+        capacity: usize,
+        write: impl FnOnce(Strings<'_>, &mut UnitWriter<'_>, &mut Budget) -> Result<(), Fault<H::Error>>,
+    ) -> Result<StringId, Fault<H::Error>> {
+        self.build_string(
+            host,
+            budget,
+            prefix.map_or(Suffix::Copy, Suffix::Append),
+            capacity,
+            |strings, dest, budget| {
+                let mut output = UnitWriter(dest.iter_mut());
+                write(strings, &mut output, budget)?;
+                if output.remaining() != 0 {
+                    return Err(Fault::InvalidState);
+                }
+                Ok(dest.len())
+            },
+        )
+    }
+
+    /// Borrow one checked view. Clear the whole suffix before handing
+    /// scratch space to a caller that could read discarded writes.
+    fn string_space(
+        &mut self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        suffix: Suffix,
+        capacity: usize,
+    ) -> Result<(Strings<'_>, &mut [u16]), Fault<Infallible>> {
+        budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
+        let slots: &[HeapSlot] = self.slots.read()?;
+        let slots = slots.get(..self.cursor.slots).ok_or(Fault::Capacity)?;
+        let units: &mut [u16] = self.units.write()?;
+        let (units, tail) = units
+            .split_at_mut_checked(self.cursor.units)
+            .ok_or(Fault::Capacity)?;
+        let tail = tail.get_mut(..capacity).ok_or(Fault::Capacity)?;
+        if matches!(suffix, Suffix::Scratch(_)) {
+            for part in tail.chunks_mut(256) {
+                budget
+                    .spend(host, Resource::Fuel, part.len())
+                    .map_err(Stop::fault)?;
+                part.fill(0);
+            }
+        }
+        let strings = Strings {
+            slots,
+            units,
+            last: self.cursor.last_string,
+        };
+        Ok((strings, tail))
+    }
+
     /// Optionally share the last stored string as an immutable prefix. The
     /// reservation and writer cover only the unpublished suffix.
     pub fn write_string(
@@ -678,44 +824,92 @@ impl<H: HeapHost> Heap<H> {
         capacity: usize,
         write: impl FnOnce(Strings<'_>, &mut [u16], &mut Budget) -> Result<usize, Fault<H::Error>>,
     ) -> Result<StringId, Fault<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let slots: &[HeapSlot] = self.slots.read()?;
-        let slots = slots.get(..self.cursor.slots).ok_or(Fault::Capacity)?;
-        let units: &mut [u16] = self.units.write()?;
-        let (units, tail) = units
-            .split_at_mut_checked(self.cursor.units)
-            .ok_or(Fault::Capacity)?;
-        let tail = tail.get_mut(..capacity).ok_or(Fault::Capacity)?;
-        for part in tail.chunks_mut(256) {
-            budget.charge(host, Resource::Fuel, part.len())?;
-            part.fill(0);
-        }
-        let strings = Strings {
-            slots,
-            units,
-            last: self.cursor.last_string,
+        self.build_string(host, budget, Suffix::Scratch(prefix), capacity, write)
+    }
+
+    fn build_string(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        suffix: Suffix,
+        capacity: usize,
+        write: impl FnOnce(Strings<'_>, &mut [u16], &mut Budget) -> Result<usize, Fault<H::Error>>,
+    ) -> Result<StringId, Fault<H::Error>> {
+        let mut start = self.cursor.units;
+        let (strings, tail) = match self.string_space(host, budget, suffix, capacity) {
+            Ok(space) => space,
+            Err(error) => return Err(error.widen()),
         };
-        let head = if let Some(id) = prefix {
-            Some(strings.prefix(id).ok_or(Fault::InvalidState)?)
-        } else {
-            None
+        let mut copied = &[][..];
+        let head = match suffix {
+            Suffix::Append(id) if !strings.can_extend(id) => {
+                // Even the newest slot can be a view into older storage.
+                // Copy its prefix only when interning produces a new key.
+                let Some(head) = strings.stored(id) else {
+                    return Err(Fault::InvalidState);
+                };
+                copied = head.units;
+                Some(head)
+            }
+            Suffix::Scratch(Some(id)) | Suffix::Append(id) => {
+                let Some(head) = strings.prefix(id) else {
+                    return Err(Fault::InvalidState);
+                };
+                start = head.start;
+                Some(head)
+            }
+            Suffix::Scratch(None) | Suffix::Copy => None,
+        };
+        let Some((dest, tail)) = tail.split_at_mut_checked(copied.len()) else {
+            return Err(Fault::Capacity);
         };
         let len = write(strings, tail, budget)?;
-        let text = tail.get(..len).ok_or(Fault::Capacity)?;
-        let placement = strings
-            .find_by::<H::Error, _>(head, text, |n| budget.charge(host, Resource::Fuel, n))?;
-        budget.check(host)?;
-        let index = match placement {
-            Placement::Existing(id) => return Ok(id),
-            Placement::Vacant(index) => index,
+        let Some(text) = tail.get(..len) else {
+            return Err(Fault::Capacity);
         };
+        let placement = match strings.placement(host, budget, head, text) {
+            Ok(value) => value,
+            Err(error) => return Err(error.widen()),
+        };
+        if let Err(stop) = budget.poll(host) {
+            return Err(stop.fault());
+        }
+        match placement {
+            Placement::Existing(id) => Ok(id),
+            Placement::Vacant(index) => {
+                let Some(len) = copied.len().checked_add(len) else {
+                    return Err(Fault::Overflow);
+                };
+                // Older prefixes need contiguous storage only for a new key.
+                // Export it as a full string, never as a shared extension.
+                if !copied.is_empty()
+                    && let Err(error) = copy(host, budget, copied, dest)
+                {
+                    return Err(error);
+                }
+                self.publish_string(host, budget, start, len, index)
+                    .map_err(Fault::widen)
+            }
+        }
+    }
+
+    /// Append the root for a vacant key. When sharing a prefix, only the
+    /// suffix advances the published unit extent.
+    fn publish_string(
+        &mut self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        start: usize,
+        len: usize,
+        index: Index,
+    ) -> Result<StringId, Fault<Infallible>> {
         let end = self.cursor.units.checked_add(len).ok_or(Fault::Overflow)?;
         let entry = Entry::String {
-            start: encode(head.map_or(self.cursor.units, |h| h.start))?,
+            start: encode(start)?,
             end: encode(end)?,
             index,
         };
-        let id = StringId::new(self.push(host, budget, entry)?);
+        let id = StringId::new(self.append_slot(host, budget, entry)?);
         self.cursor.last_string = Some(id);
         self.cursor.units = end;
         Ok(id)
@@ -762,20 +956,43 @@ impl<H: HeapHost> Heap<H> {
         Ok(id)
     }
 
+    /// Match the supplied units before copying. Except for immediate
+    /// one-unit strings, even a match requires a checked reservation.
     pub fn intern(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         units: &[u16],
     ) -> Result<StringId, Fault<H::Error>> {
+        self.place_units(cancel, budget, units)
+            .map_err(Fault::widen)
+    }
+
+    fn place_units(
+        &mut self,
+        cancel: &impl Cancellation,
+        budget: &mut Budget,
+        units: &[u16],
+    ) -> Result<StringId, Fault<Infallible>> {
         if let [unit] = units {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget
+                .spend(cancel, Resource::Fuel, 1)
+                .map_err(Stop::fault)?;
             return Ok(jillclimb_string_unit::id(*unit));
         }
-        self.create_string(host, budget, units.len(), |_, dest, budget| {
-            copy(host, budget, units, dest)?;
-            Ok(units.len())
-        })
+        let start = self.cursor.units;
+        let (strings, dest) = self.string_space(cancel, budget, Suffix::Copy, units.len())?;
+        let placement = strings.placement(cancel, budget, None, units)?;
+        if matches!(placement, Placement::Vacant(_)) {
+            copy(cancel, budget, units, dest)?;
+        }
+        budget.poll(cancel).map_err(Stop::fault)?;
+        match placement {
+            Placement::Existing(id) => Ok(id),
+            Placement::Vacant(index) => {
+                self.publish_string(cancel, budget, start, units.len(), index)
+            }
+        }
     }
 
     /// Copy a declared number of UTF-16 units into reserved storage.
@@ -785,7 +1002,8 @@ impl<H: HeapHost> Heap<H> {
         budget: &mut Budget,
         mut units: impl ExactSizeIterator<Item = u16>,
     ) -> Result<StringId, Fault<H::Error>> {
-        self.create_string(host, budget, units.len(), |_, dest, budget| {
+        let size = units.len();
+        self.build_string(host, budget, Suffix::Copy, size, |_, dest, budget| {
             for slot in dest.iter_mut() {
                 budget.charge(host, Resource::Fuel, 1)?;
                 *slot = units.next().ok_or(Fault::InvalidState)?;
@@ -797,6 +1015,50 @@ impl<H: HeapHost> Heap<H> {
         })
     }
 
+    /// Look up a declaration before copying it into pre-reserved storage.
+    /// A fresh view must still establish the insertion point after a miss.
+    pub fn intern_literal(
+        &mut self,
+        cancel: &impl Cancellation,
+        budget: &mut Budget,
+        text: EncodedUnits<'_>,
+    ) -> Result<StringId, Fault<Infallible>> {
+        budget.status()?;
+        let strings = self.string_view()?;
+        let len = text.units().len();
+        if len == 1 {
+            return strings
+                .find_iter(cancel, budget, text.units())?
+                .ok_or(Fault::InvalidState);
+        }
+        budget.poll(cancel).map_err(Stop::fault)?;
+        let root = strings.last.filter(|_| len <= strings.units.len());
+        let probe = Index::probe(
+            text,
+            root,
+            |id| strings.indexed(id),
+            |n| budget.spend(cancel, Resource::Fuel, n).map_err(Stop::fault),
+        )?;
+        budget.poll(cancel).map_err(Stop::fault)?;
+        let spelling = match probe {
+            Probe::Existing(id) => return Ok(id),
+            Probe::Copy(spelling) => spelling,
+        };
+        let start = self.cursor.units;
+        let (strings, tail) = self.string_space(cancel, budget, Suffix::Copy, len)?;
+        let placement = spelling.stage(
+            tail,
+            strings.last,
+            |id| strings.indexed(id),
+            |n| budget.spend(cancel, Resource::Fuel, n).map_err(Stop::fault),
+        )?;
+        budget.poll(cancel).map_err(Stop::fault)?;
+        match placement {
+            Placement::Existing(id) => Ok(id),
+            Placement::Vacant(index) => self.publish_string(cancel, budget, start, len, index),
+        }
+    }
+
     /// UTF-8 byte length bounds the required UTF-16 capacity.
     pub fn intern_str(
         &mut self,
@@ -804,7 +1066,8 @@ impl<H: HeapHost> Heap<H> {
         budget: &mut Budget,
         text: &str,
     ) -> Result<StringId, Fault<H::Error>> {
-        self.create_string(host, budget, text.len(), |_, dest, budget| {
+        let size = text.len();
+        self.build_string(host, budget, Suffix::Copy, size, |_, dest, budget| {
             let mut written = 0usize;
             for unit in text.encode_utf16() {
                 budget.charge(host, Resource::Fuel, 1)?;
@@ -1561,6 +1824,7 @@ impl<H: HeapHost> Heap<H> {
             previous,
         };
         self.link_entry(host, budget, owner, object, Entry::Private(link))
+            .map_err(Fault::widen)
     }
 
     /// Install the constructor's private methods before running any fields.
@@ -2119,6 +2383,25 @@ impl<H: HeapHost> Heap<H> {
         }
     }
 
+    /// A global var is an own property. Offer its spelling from one
+    /// checked view, without reading the property value or its prototype.
+    pub fn nearby_global_name(
+        &self,
+        signal: &impl Cancellation,
+        budget: &mut Budget,
+        realm: RealmId,
+        fallback: usize,
+        matches: impl FnMut(&mut Budget, &[u16]) -> Result<bool, Stop>,
+    ) -> Result<Option<StringId>, Fault<H::Error>> {
+        budget
+            .spend(signal, Resource::Fuel, 1)
+            .map_err(Stop::fault)?;
+        self.global_scope(realm)?;
+        self.strings()?
+            .global_name(signal, budget, realm, fallback, matches)
+            .map_err(Fault::widen)
+    }
+
     /// Count all own keys without interning virtual names. This lets callers
     /// reserve their key snapshots before opening an unpublished batch.
     pub fn own_key_count(
@@ -2376,7 +2659,7 @@ impl<H: HeapHost> Heap<H> {
         descriptor: Partial,
     ) -> Result<bool, Fault<H::Error>> {
         self.writable(offset(id.index())?)?;
-        let mut object = self.object(id)?;
+        let object = self.object(id)?;
         if matches!(object.kind, ObjectKind::ModuleNamespace { .. })
             && matches!(key, PropertyKey::String(_))
         {
@@ -2397,12 +2680,14 @@ impl<H: HeapHost> Heap<H> {
             return self.define_length(host, budget, id, object, descriptor);
         }
         self.check_descriptor(descriptor.complete())?;
-        let Some(updated) =
-            descriptor.apply(current.map(|p| p.descriptor), object.extensible, |a, b| {
-                Ok(a.same_value(b))
-            })?
-        else {
-            return Ok(false);
+        let updated = match descriptor.apply::<Infallible>(
+            current.map(|p| p.descriptor),
+            object.extensible,
+            |a, b| Ok(a.same_value(b)),
+        ) {
+            Ok(Some(updated)) => updated,
+            Ok(None) => return Ok(false),
+            Err(never) => match never {},
         };
         if let Some(current) = current {
             if let Some(index) = current.index {
@@ -2413,27 +2698,55 @@ impl<H: HeapHost> Heap<H> {
             return Ok(true);
         }
 
-        if let ObjectKind::Array { length, writable } = object.kind
-            && let PropertyKey::String(id) = key
-            && let Some(index) = array_index(self.string(id)?)
-            && index >= length
-        {
-            if !writable {
-                return Ok(false);
-            }
-            let length = index.checked_add(1).ok_or(Fault::Overflow)?;
-            object.kind = ObjectKind::Array { length, writable };
-        }
-        let property = Property {
+        self.insert_property(host, budget, id, object, key, updated)
+            .map_err(Fault::widen)
+    }
+
+    /// Installing a new property may update a writable virtual length.
+    /// Publish both changes through one checked storage view.
+    fn insert_property(
+        &mut self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        id: ObjectId,
+        mut object: Object,
+        key: PropertyKey,
+        updated: Descriptor,
+    ) -> Result<bool, Fault<Infallible>> {
+        let mut property = Property {
             owner: id,
             key,
             descriptor: Some(updated),
             parameter: None,
             previous: object.last,
-            links: Property::links(self.slots()?, id, object.last, key, || {
-                budget.charge(host, Resource::Fuel, 1)
-            })?,
+            links: Links::EMPTY,
         };
+        if let ObjectKind::Array { length, writable } = object.kind
+            && let PropertyKey::String(name) = key
+            && let Some(index) =
+                array_index(self.string_view()?.get(name).ok_or(Fault::InvalidState)?)
+            && index >= length
+        {
+            if !writable {
+                return Ok(false);
+            }
+            let grown = index.checked_add(1).ok_or(Fault::Overflow)?;
+            let units: &[u16] = self.units.read()?;
+            let units = units.get(..self.cursor.units).ok_or(Fault::Capacity)?;
+            let slots = self.slots.write()?;
+            let slots = slots.get_mut(..self.cursor.slots).ok_or(Fault::Capacity)?;
+            if property.grow_index(host, budget, slots, units, length, grown)? {
+                return Ok(true);
+            }
+            object.kind = ObjectKind::Array {
+                length: grown,
+                writable,
+            };
+        } else {
+            property.links = Property::links(self.slots()?, id, object.last, key, || {
+                budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
+            })?;
+        }
         object.last = Some(encode(self.cursor.slots)?);
         self.link_entry(host, budget, id, object, Entry::Property(property))?;
         Ok(true)
@@ -2442,19 +2755,19 @@ impl<H: HeapHost> Heap<H> {
     /// Publish the new list head and its storage in one checked write.
     fn link_entry(
         &mut self,
-        host: &H,
+        host: &impl Cancellation,
         budget: &mut Budget,
         id: ObjectId,
         object: Object,
         entry: Entry,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<Infallible>> {
         let index = self.cursor.slots;
         let next = index.checked_add(1).ok_or(Fault::Overflow)?;
         let slots = self.available_slots()?;
         let [obj, prop] = slots
             .get_disjoint_mut([offset(id.index())?, index])
             .map_err(|_| Fault::Capacity)?;
-        budget.check(host)?;
+        budget.poll(host).map_err(Stop::fault)?;
         prop.0 = entry;
         obj.0 = Entry::Object(object);
         self.cursor.slots = next;
@@ -2978,6 +3291,10 @@ impl<H: HeapHost> Heap<H> {
     {
         if self.floor.is_some() || self.has_work() {
             return Err(SnapshotError::Busy);
+        }
+        // Callable realm boundaries require a fresh grant and validated crossings.
+        if self.cursor.primary_shadow.is_some() {
+            return Err(Fault::Unsupported.into());
         }
         out.u32(encode(self.slots.capacity())?)?;
         out.u32(encode(self.units.capacity())?)?;
@@ -5329,22 +5646,116 @@ impl<'a> Strings<'a> {
             .get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
     }
 
-    /// Only the latest nonempty physical string ends at the storage cursor.
+    /// Reuse an exact operand from this checked view without claiming heap
+    /// space. Clones must traverse the same immutable UTF-16 code units.
+    pub fn find_iter(
+        self,
+        cancel: &impl Cancellation,
+        budget: &mut Budget,
+        mut text: impl ExactSizeIterator<Item = u16> + Clone,
+    ) -> Result<Option<StringId>, Fault<Infallible>> {
+        budget.poll(cancel).map_err(Stop::fault)?;
+        let hit = if text.len() == 1 {
+            budget
+                .spend(cancel, Resource::Fuel, 1)
+                .map_err(Stop::fault)?;
+            let unit = text.next().ok_or(Fault::InvalidState)?;
+            if text.next().is_some() {
+                return Err(Fault::InvalidState);
+            }
+            Some(jillclimb_string_unit::id(unit))
+        } else if let Some(last) = self.last
+            && text.len() <= self.units.len()
+        {
+            Index::find_iter(
+                &text,
+                last,
+                |id| self.indexed(id),
+                |n| budget.spend(cancel, Resource::Fuel, n).map_err(Stop::fault),
+            )?
+        } else {
+            None
+        };
+        budget.poll(cancel).map_err(Stop::fault)?;
+        Ok(hit)
+    }
+
+    fn indexed(self, id: StringId) -> Option<(&'a Index, &'a [u16])> {
+        let slot = self.slots.get(usize::try_from(id.index()).ok()?)?;
+        let Entry::String { index, .. } = &slot.0 else {
+            return None;
+        };
+        Some((index, self.get(id)?))
+    }
+
+    /// A shared extension must follow the latest string at the unit cursor.
     pub fn can_extend(self, id: StringId) -> bool {
         self.prefix(id).is_some()
+    }
+
+    // No host failures can occur on the checked, borrowed view.
+    fn global_name(
+        self,
+        signal: &impl Cancellation,
+        budget: &mut Budget,
+        realm: RealmId,
+        fallback: usize,
+        mut matches: impl FnMut(&mut Budget, &[u16]) -> Result<bool, Stop>,
+    ) -> Result<Option<StringId>, Fault<Infallible>> {
+        let root = root_index(realm, Intrinsic::Global)?;
+        let Some(HeapSlot(Entry::Root(Some(index)))) = self.slots.get(root) else {
+            // A bare primary heap can hold strings without installed roots.
+            if realm == RealmId::PRIMARY {
+                return Ok(None);
+            }
+            return Err(Fault::InvalidState);
+        };
+        let owner = ObjectId::new(*index);
+        let Some(HeapSlot(Entry::Object(object))) = self.slots.get(offset(*index)?) else {
+            return Err(Fault::InvalidState);
+        };
+        if object.realm != realm || !matches!(object.kind, ObjectKind::Ordinary) {
+            return Err(Fault::InvalidState);
+        }
+        let mut next = object.last;
+        while let Some(index) = next {
+            if budget.used(Resource::Fuel) >= fallback {
+                break;
+            }
+            budget
+                .spend(signal, Resource::Fuel, 1)
+                .map_err(Stop::fault)?;
+            let property = Property::at(self.slots, owner, index)?;
+            if property.descriptor.is_some()
+                && let PropertyKey::String(id) = property.key
+                && matches(budget, self.get(id).ok_or(Fault::InvalidState)?).map_err(Stop::fault)?
+            {
+                return Ok(Some(id));
+            }
+            next = property.previous;
+        }
+        Ok(None)
     }
 
     fn prefix(self, id: StringId) -> Option<Prefix<'a>> {
         if self.last != Some(id) {
             return None;
         }
+        let head = self.stored(id)?;
+        if head.start.checked_add(head.units.len())? != self.units.len() {
+            return None;
+        }
+        Some(head)
+    }
+
+    fn stored(self, id: StringId) -> Option<Prefix<'a>> {
         let slot = self.slots.get(usize::try_from(id.index()).ok()?)?;
         let Entry::String { start, end, index } = &slot.0 else {
             return None;
         };
         let start = usize::try_from(*start).ok()?;
         let end = usize::try_from(*end).ok()?;
-        if start >= end || end != self.units.len() {
+        if start >= end {
             return None;
         }
         Some(Prefix {
@@ -5354,22 +5765,17 @@ impl<'a> Strings<'a> {
         })
     }
 
-    fn find<H>(
+    // Reading or interning a key searches the same checked view.
+    fn placement(
         self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
+        prefix: Option<Prefix<'_>>,
         units: &[u16],
-    ) -> Result<Option<StringId>, Fault<H::Error>>
-    where
-        H: Host,
-    {
-        budget.check(host)?;
-        match self
-            .find_by::<H::Error, _>(None, units, |n| budget.charge(host, Resource::Fuel, n))?
-        {
-            Placement::Existing(id) => Ok(Some(id)),
-            Placement::Vacant(_) => Ok(None),
-        }
+    ) -> Result<Placement, Fault<Infallible>> {
+        self.find_by::<Infallible, _>(prefix, units, |n| {
+            budget.spend(cancel, Resource::Fuel, n).map_err(Stop::fault)
+        })
     }
 
     fn find_snapshot<H>(
@@ -5402,13 +5808,7 @@ impl<'a> Strings<'a> {
             prefix.map(|p| (p.index, p.units)),
             units,
             self.last,
-            |id| {
-                let slot = self.slots.get(usize::try_from(id.index()).ok()?)?;
-                let Entry::String { index, .. } = &slot.0 else {
-                    return None;
-                };
-                Some((index, self.get(id)?))
-            },
+            |id| self.indexed(id),
             work,
         )
     }
@@ -5419,6 +5819,30 @@ struct Prefix<'a> {
     start: usize,
     index: &'a Index,
     units: &'a [u16],
+}
+
+/// Sequential, write-only access to the unpublished units of one string.
+pub struct UnitWriter<'a>(core::slice::IterMut<'a, u16>);
+
+impl UnitWriter<'_> {
+    pub fn remaining(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn push(&mut self, unit: u16) -> Result<(), Fault<Infallible>> {
+        *self.0.next().ok_or(Fault::Capacity)? = unit;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Suffix {
+    /// Caller-supplied writers can read the entire reservation.
+    Scratch(Option<StringId>),
+    /// Internal copies and write-only producers initialize every returned unit.
+    Copy,
+    /// Generate a suffix after a nonempty stored prefix.
+    Append(StringId),
 }
 
 #[must_use]
@@ -6190,6 +6614,7 @@ impl<H: HeapHost> DerefMut for GlobalBatch<'_, H> {
 struct Cursor {
     realm: RealmId,
     last_global: Option<NonZeroU32>,
+    primary_shadow: Option<NonZeroU32>,
     slots: usize,
     replacements: usize,
     parameters: u32,
@@ -6467,6 +6892,14 @@ struct Replacement<H: HeapHost> {
     units: Storage<H::StringUnits>,
 }
 
+/// A zero count retains that buffer. Only replaced buffers contribute
+/// to the old charge released after both replacements are ready.
+struct GrowthPlan {
+    old_bytes: usize,
+    slots: usize,
+    units: usize,
+}
+
 #[derive(Default)]
 struct Growth {
     old: usize,
@@ -6475,13 +6908,13 @@ struct Growth {
 }
 
 impl Growth {
-    fn new<T, E>(
+    fn new<T>(
         budget: &mut Budget,
         old: usize,
         used: usize,
         additional: usize,
         bound: u32,
-    ) -> Result<Self, Fault<E>> {
+    ) -> Result<Self, Fault<Infallible>> {
         if used > old {
             return Err(Fault::Capacity);
         }
@@ -6649,6 +7082,60 @@ impl<H: HeapHost> Heap<H> {
 }
 
 impl Property {
+    /// Array indices enumerate numerically. After a shrink, reuse the
+    /// newest deleted entry for the exact key, preserving its links. Other
+    /// keys must retain their insertion order. On a miss, leave this new
+    /// property ready to append.
+    fn grow_index(
+        &mut self,
+        host: &impl Cancellation,
+        budget: &mut Budget,
+        slots: &mut [HeapSlot],
+        units: &[u16],
+        length: u32,
+        grown: u32,
+    ) -> Result<bool, Fault<Infallible>> {
+        let mut visit = || budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault);
+        self.links = Self::links(slots, self.owner, self.previous, self.key, &mut visit)?;
+        // The longest prefix skips only other keys. Follow collisions and
+        // saturated links in the same checked view used to build the index.
+        let first = match self.links.next(self.key, self.key, self.previous) {
+            Ok(first) => first,
+            Err(InvalidLink) => return Err(Fault::InvalidState),
+        };
+        let Some((index, found)) = Self::find(slots, self.owner, first, self.key, |_| true, visit)?
+        else {
+            return Ok(false);
+        };
+        let expected = grown.checked_sub(1).ok_or(Fault::InvalidState)?;
+        if found.array_index(slots, units)? != Some(expected) {
+            return Err(Fault::InvalidState);
+        }
+        let [owner, element] = slots
+            .get_disjoint_mut([offset(self.owner.index())?, offset(index)?])
+            .map_err(|_| Fault::InvalidState)?;
+        let (Entry::Object(array), Entry::Property(entry)) = (&mut owner.0, &mut element.0) else {
+            return Err(Fault::InvalidState);
+        };
+        if array.last != self.previous
+            || !array.extensible
+            || !matches!(array.kind, ObjectKind::Array { length: old, writable: true } if old == length)
+            || entry.descriptor.is_some()
+            || entry.parameter.is_some()
+        {
+            return Err(Fault::InvalidState);
+        }
+        // find checks that the property follows its writable owner. Neither
+        // update can cross the batch floor. No host access follows the poll.
+        budget.poll(host).map_err(Stop::fault)?;
+        entry.descriptor = self.descriptor;
+        array.kind = ObjectKind::Array {
+            length: grown,
+            writable: true,
+        };
+        Ok(true)
+    }
+
     // Construct only from already-checked records belonging to this owner.
     // On rollback the original list head and all its links remain valid.
     fn links<E, F>(
@@ -6661,18 +7148,40 @@ impl Property {
     where
         F: From<Fault<E>>,
     {
-        Links::prepend::<E, F>(key, last, |index| {
+        let mut step = Links::prepend(key, last);
+        loop {
+            let builder = match step {
+                ControlFlow::Break(links) => return Ok(links),
+                ControlFlow::Continue(builder) => builder,
+            };
             work()?;
-            let p = Self::at::<E>(slots, owner, index)?;
-            Ok((p.key, p.previous, p.links))
-        })
+            let p = Self::at::<E>(slots, owner, builder.index())?;
+            step = match builder.visit(p.key, p.previous, p.links) {
+                Ok(step) => step,
+                Err(InvalidLink) => return Err(Fault::InvalidState.into()),
+            };
+        }
     }
 
     fn search<E, F>(
         slots: &[HeapSlot],
         owner: ObjectId,
+        next: Option<u32>,
+        key: PropertyKey,
+        work: impl FnMut() -> Result<(), F>,
+    ) -> Result<Option<(u32, &Self)>, F>
+    where
+        F: From<Fault<E>>,
+    {
+        Self::find(slots, owner, next, key, |p| p.descriptor.is_some(), work)
+    }
+
+    fn find<E, F>(
+        slots: &[HeapSlot],
+        owner: ObjectId,
         mut next: Option<u32>,
         key: PropertyKey,
+        accept: impl Fn(&Self) -> bool,
         mut work: impl FnMut() -> Result<(), F>,
     ) -> Result<Option<(u32, &Self)>, F>
     where
@@ -6681,12 +7190,13 @@ impl Property {
         while let Some(index) = next {
             work()?;
             let p = Self::at::<E>(slots, owner, index)?;
-            if p.key == key {
-                // Both define and snapshot import allow a new record for
-                // a key only after its last record has been deleted.
-                return Ok(p.descriptor.map(|_| (index, p)));
+            if p.key == key && accept(p) {
+                return Ok(Some((index, p)));
             }
-            next = p.links.next::<E>(key, p.key, p.previous)?;
+            next = match p.links.next(key, p.key, p.previous) {
+                Ok(next) => next,
+                Err(InvalidLink) => return Err(Fault::InvalidState.into()),
+            };
         }
         Ok(None)
     }

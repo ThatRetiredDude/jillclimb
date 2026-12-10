@@ -10,7 +10,7 @@ use jillclimb_heap::{Heap, HeapHost, Strings};
 use jillclimb_intrinsic::StringMethod;
 use jillclimb_locale_request::{ListResume, ListStep};
 use jillclimb_policy::{Budget, Fault, Host, Resource};
-use jillclimb_value::Value;
+use jillclimb_value::{StringId, Value};
 
 const TYPE: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
 
@@ -65,11 +65,15 @@ impl Transform {
             };
             step = pin!(jillclimb_locale_request::next(host, budget, heap, cursor)).await?;
         }
-        let length = self.render(host, budget, heap.strings()?, None)?;
+        let (length, original) = self.render(host, budget, heap.strings()?, None)?;
+        if let Some(id) = original {
+            budget.check(host)?;
+            return Ok(CallStep::Complete(BuiltinStep::Return(Value::String(id))));
+        }
         pin!(heap.reserve(host, budget, 1, length)).await?;
         let mut batch = heap.batch();
         let id = batch.create_string(host, budget, length, |strings, output, budget| {
-            let used = self.render(host, budget, strings, Some(output))?;
+            let (used, _) = self.render(host, budget, strings, Some(output))?;
             if used != length {
                 return Err(Fault::InvalidState);
             }
@@ -86,24 +90,39 @@ impl Transform {
         budget: &mut Budget,
         strings: Strings<'_>,
         mut output: Option<&mut [u16]>,
-    ) -> Result<usize, Fault<H::Error>>
+    ) -> Result<(usize, Option<StringId>), Fault<H::Error>>
     where
         H: Host,
     {
         let text = Text::new(self.subject)?.ok_or(Fault::InvalidState)?;
         let language = self.language.unwrap_or(Language::Default);
+        let input = text.units(strings)?;
+        let mut original = if let Value::String(id) = self.subject
+            && output.is_none()
+        {
+            Some(id)
+        } else {
+            None
+        };
         let mut used = 0usize;
-        for chunk in CaseMapping::new(text.units(strings)?, self.case, language) {
+        for chunk in CaseMapping::new(input, self.case, language) {
             // Contextual lookahead can produce an empty chunk.
             budget.charge(host, Resource::Fuel, 1)?;
             let end = used.checked_add(chunk.len()).ok_or(Fault::Overflow)?;
             if let Some(destination) = output.as_deref_mut() {
                 let part = destination.get_mut(used..end).ok_or(Fault::Capacity)?;
                 jillclimb_heap::copy(host, budget, chunk, part)?;
+            } else if original.is_some() && input.get(used..end) != Some(chunk) {
+                // A metered step emits at most three units. Compare at the
+                // output offset so lookahead and deletions can emit nothing.
+                original = None;
             }
             used = end;
         }
-        Ok(used)
+        if used != input.len() {
+            original = None;
+        }
+        Ok((used, original))
     }
 }
 

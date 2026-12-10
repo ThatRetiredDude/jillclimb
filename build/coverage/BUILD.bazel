@@ -1,9 +1,14 @@
 load("//build:rust.bzl", "host_binary", "host_library")
+load("//tests/conformance/additional:profiles.bzl", "PROFILES")
 
 host_library(
     name = "coverage",
     src = "lib.rs",
-    visibility = ["//tests/suites/coverage:__pkg__"],
+    rustc_env = {"JILLCLIMB_COVERAGE_PROFILES": " ".join(PROFILES)},
+    visibility = [
+        "//build/coverage_report:__pkg__",
+        "//tests/suites/coverage:__pkg__",
+    ],
 )
 
 host_binary(

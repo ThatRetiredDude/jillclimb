@@ -181,6 +181,26 @@ fn flattening() {
     );
 }
 
+/// Iterating empty results under a finite heap limit must leave enough
+/// fuel for every callback and for observing completion again.
+#[test]
+fn flattening_with_limited_heap() {
+    let code = program(
+        r#"(() => {
+            let calls = 0;
+            const entries = 2300;
+            const it = new Array(entries).values().flatMap(() => { ++calls; return []; });
+            return it.next().done && it.next().done && calls === entries;
+        })()"#,
+    );
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::MemoryBytes, Limit::Finite(4 * 1024 * 1024));
+        policy.set(Resource::Fuel, Limit::Finite(2_000_000));
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+    }
+}
+
 /// Flattened proxy methods retain the original receiver. Capture each
 /// inner next exactly once and never close an exhausted inner.
 #[test]

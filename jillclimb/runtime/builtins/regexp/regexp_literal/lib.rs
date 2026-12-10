@@ -6,8 +6,8 @@ use core::pin::pin;
 use jillclimb_bytecode::{Constant, ConstantId, Program};
 use jillclimb_call::BuiltinStep;
 use jillclimb_heap::{Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault};
-use jillclimb_regexp_host::PatternHost;
+use jillclimb_policy::{Budget, Fault, Host};
+use jillclimb_regexp_host::PatternAccess;
 use jillclimb_value::{ObjectId, Value};
 
 pub async fn create<H, B>(
@@ -19,7 +19,7 @@ pub async fn create<H, B>(
     flags: ConstantId,
 ) -> Result<ObjectId, Fault<H::Error>>
 where
-    H: HeapHost + PatternHost,
+    H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
     B: AsRef<[u8]>,
 {
     let Some(Constant::String(pattern)) = program.constant(pattern) else {

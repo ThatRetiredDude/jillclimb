@@ -8,16 +8,17 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_coerce::to_boolean;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, RegExpMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_regexp_get::immediate;
-use jillclimb_regexp_host::PatternHost;
+use jillclimb_regexp_host::PatternAccess;
 use jillclimb_regexp_slots::Target;
 use jillclimb_regexp_steps::Op;
 use jillclimb_to_object::get_prototype_from_constructor;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
 pub use jillclimb_regexp_get::read;
-pub use jillclimb_regexp_slots::{LastIndex, PatternSource, create, fault};
+pub use jillclimb_regexp_host::fault;
+pub use jillclimb_regexp_slots::{LastIndex, PatternSource, create};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
 const PROTOTYPE: Intrinsic = Intrinsic::RegExpPrototype;
@@ -122,7 +123,7 @@ impl Construction {
         mut next: Next,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + PatternHost,
+        H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
     {
         loop {
             budget.charge_fuel(host, 1).await?;
@@ -242,7 +243,7 @@ impl Operands {
         mut next: Option<Field>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + PatternHost,
+        H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
     {
         while let Some(field) = next {
             if let Some(value) = *self.at(field) {
@@ -334,7 +335,7 @@ impl IntrinsicClone {
         flags: StringId,
     ) -> impl Future<Output = Result<BuiltinStep, Fault<H::Error>>>
     where
-        H: HeapHost + PatternHost,
+        H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
     {
         let target = Target::Fresh {
             prototype: self.prototype,
@@ -388,7 +389,7 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + PatternHost,
+    H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let mut state = Construction {
@@ -434,7 +435,7 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + PatternHost,
+    H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let value = match result {
@@ -481,7 +482,7 @@ pub async fn compile<H>(
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + PatternHost,
+    H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
 {
     immediate(pin!(begin(host, budget, heap, RegExpMethod::Compile, call)).await?)
 }

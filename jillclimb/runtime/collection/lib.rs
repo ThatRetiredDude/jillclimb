@@ -3,15 +3,20 @@
 #![no_std]
 
 use core::convert::Infallible;
+use core::error::Error;
+use core::marker::PhantomData;
 use core::num::NonZeroU32;
 use core::pin::pin;
 
 use jillclimb_heap_storage::Storage;
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::{ObjectId, SymbolId, Value};
 
-pub trait CollectionHost: Host {
+/// Supply exclusive storage for Map, Set and weak collection entries.
+/// Both views must expose the same initialized slots. Initial contents are ignored.
+pub trait CollectionHost: Sync {
+    type Error: Error + Send + 'static;
     type CollectionBuffer: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]> + Send;
 
     fn collection_buffer(
@@ -20,63 +25,113 @@ pub trait CollectionHost: Host {
     ) -> impl Future<Output = Result<Self::CollectionBuffer, Self::Error>> + Send;
 }
 
+/// Select collection storage after memory and host-operation admission.
+/// The instance owns cancellation and the conversion of provider errors.
+pub trait CollectionAccess: Cancellation {
+    type CollectionError: Error + Send + 'static;
+    type Tables: CollectionHost<Error: Into<Self::CollectionError>>;
+
+    fn collection_provider(&self) -> &Self::Tables;
+}
+
+impl<P: CollectionHost + Cancellation> CollectionAccess for P {
+    type CollectionError = P::Error;
+    type Tables = P;
+
+    fn collection_provider(&self) -> &P {
+        self
+    }
+}
+
+/// Runtime projection. Stored tables depend only on the buffer and error types.
+pub type Collections<H> = KeyedTables<
+    <<H as CollectionAccess>::Tables as CollectionHost>::CollectionBuffer,
+    <H as CollectionAccess>::CollectionError,
+>;
+
 /// Flat storage shared by the realm's collections. The heap owns objects,
 /// interned strings and symbols. The integer store interns `BigInt` values.
 // TODO(anp) compact deleted and cleared entries when the realm can reclaim
 // object slots and update cursors. Weak keys must not mark their referents.
-pub struct Collections<H: CollectionHost> {
-    buffer: Storage<H::CollectionBuffer>,
+pub struct KeyedTables<B, E> {
+    buffer: Storage<B>,
     used: usize,
+    error: PhantomData<fn() -> E>,
 }
 
-impl<H: CollectionHost> Collections<H> {
+impl<B, E> KeyedTables<B, E>
+where
+    B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
+{
     pub const fn new() -> Self {
         Self {
             buffer: Storage::empty(),
             used: 0,
+            error: PhantomData,
         }
     }
 
     /// Reserve additional entries, charging both buffers throughout growth.
-    pub async fn reserve(
+    pub async fn reserve<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
         additional: usize,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<E>>
+    where
+        H: CollectionAccess<CollectionError = E, Tables: CollectionHost<CollectionBuffer = B>>,
+    {
         pin!(self.reserve_with_object(host, budget, additional, async |_| Ok(()))).await
     }
 
     /// Keep replacement collection storage provisional until the owning
     /// object's heap reservation also succeeds. Neither service publishes
     /// guest data. A failed or dropped second request drops this replacement.
-    pub async fn reserve_with_object(
+    pub async fn reserve_with_object<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
         additional: usize,
-        reserve_object: impl AsyncFnOnce(&mut Budget) -> Result<(), Fault<H::Error>>,
-    ) -> Result<(), Fault<H::Error>> {
-        budget.check(host)?;
+        reserve_object: impl AsyncFnOnce(&mut Budget) -> Result<(), Fault<E>>,
+    ) -> Result<(), Fault<E>>
+    where
+        H: CollectionAccess<CollectionError = E, Tables: CollectionHost<CollectionBuffer = B>>,
+    {
+        budget.poll(host).map_err(Stop::fault)?;
         let Some(Growth { count, old_bytes }) =
             self.growth(budget, additional).map_err(Fault::widen)?
         else {
             pin!(reserve_object(budget)).await?;
-            return budget.check(host);
+            return budget.poll(host).map_err(Stop::fault);
         };
-        let (buffer, mut guard) =
-            pin!(budget.storage(host, count, || host.collection_buffer(count))).await?;
+        let (buffer, mut guard) = pin!(Self::request(host, budget, count)).await?;
         let mut slots = Storage::accepted(buffer, count);
-        self.copy_entries(host, &mut guard, &mut slots)?;
+        self.copy_entries(host, &mut guard, &mut slots)
+            .map_err(Fault::widen)?;
         pin!(reserve_object(&mut guard)).await?;
-        guard.check(host)?;
+        guard.poll(host).map_err(Stop::fault)?;
         // Retiring the old host buffer can itself trigger cancellation.
         // Both buffers stay charged through its drop.
         self.buffer = slots;
         let retired = guard.release(Resource::MemoryBytes, old_bytes);
         guard.keep();
         retired?;
-        budget.check(host)
+        budget.poll(host).map_err(Stop::fault)
+    }
+
+    async fn request<'a, H>(
+        host: &H,
+        budget: &'a mut Budget,
+        count: usize,
+    ) -> Result<(B, Reservation<'a>), Fault<E>>
+    where
+        H: CollectionAccess<CollectionError = E, Tables: CollectionHost<CollectionBuffer = B>>,
+    {
+        pin!(budget.storage(host, count, || {
+            host.collection_provider().collection_buffer(count)
+        }))
+        .await
+        .map_err(|fault| fault.map_host(Into::into))
     }
 
     fn growth(
@@ -99,36 +154,38 @@ impl<H: CollectionHost> Collections<H> {
 
     fn copy_entries(
         &self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
-        slots: &mut Storage<H::CollectionBuffer>,
-    ) -> Result<(), Fault<H::Error>> {
+        slots: &mut Storage<B>,
+    ) -> Result<(), Fault<Infallible>> {
         let source = self
             .buffer
             .read()?
             .get(..self.used)
             .ok_or(Fault::Capacity)?;
-        jillclimb_heap_storage::copy(host, budget, source, slots.write()?)?;
-        budget.check(host)
+        jillclimb_heap_storage::copy(cancel, budget, source, slots.write()?)?;
+        budget.poll(cancel).map_err(Stop::fault)
     }
 
     /// Publish an empty table after reserving one slot. Create its owner
     /// inside a heap batch, committing the batch only on success.
     pub fn create(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         kind: Kind,
-        owner: impl FnOnce(CollectionId, &mut Budget) -> Result<ObjectId, Fault<H::Error>>,
-    ) -> Result<ObjectId, Fault<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
+        owner: impl FnOnce(CollectionId, &mut Budget) -> Result<ObjectId, Fault<E>>,
+    ) -> Result<ObjectId, Fault<E>> {
+        budget
+            .spend(cancel, Resource::Fuel, 1)
+            .map_err(Stop::fault)?;
         let next = self.used.checked_add(1).ok_or(Fault::Overflow)?;
         let id = CollectionId(u32::try_from(self.used).map_err(|_| Fault::Overflow)?);
         let slots = self.buffer.write()?;
         let slot = slots.get_mut(self.used).ok_or(Fault::Capacity)?;
-        budget.check(host)?;
+        budget.poll(cancel).map_err(Stop::fault)?;
         let object = owner(id, budget)?;
-        budget.check(host)?;
+        budget.poll(cancel).map_err(Stop::fault)?;
         slot.0 = Slot::Table(Table::new(object, kind));
         self.used = next;
         Ok(object)
@@ -139,52 +196,64 @@ impl<H: CollectionHost> Collections<H> {
     /// Every link written by this operation belongs to the new suffix.
     pub fn copy_set(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         source: CollectionId,
-        owner: impl FnOnce(CollectionId, &mut Budget) -> Result<ObjectId, Fault<H::Error>>,
-    ) -> Result<CollectionId, Fault<H::Error>> {
+        owner: impl FnOnce(CollectionId, &mut Budget) -> Result<ObjectId, Fault<E>>,
+    ) -> Result<CollectionId, Fault<E>> {
         if self.kind(source)? != Kind::Set {
             return Err(Fault::InvalidState);
         }
-        self.initialize(host, budget, Kind::Set, owner, |tables, budget, target| {
-            let mut iter = CollectionIterator::new(source, Mode::Values);
-            while let Some((key, value)) = tables.next(host, budget, &mut iter)? {
-                tables.set_reserved(host, budget, target, key, value)?;
-            }
-            Ok(())
-        })
+        self.initialize(
+            cancel,
+            budget,
+            Kind::Set,
+            owner,
+            |tables, budget, target| {
+                let mut iter = CollectionIterator::new(source, Mode::Values);
+                while let Some((key, value)) = tables.next(cancel, budget, &mut iter)? {
+                    tables.set_reserved(cancel, budget, target, key, value)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Atomically install a new Map and its first entry. Reserve two table
     /// slots and stage the value and owner together in a single heap batch.
     pub fn map_entry(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         key: Value,
         value: Value,
-        owner: impl FnOnce(CollectionId, &mut Budget) -> Result<ObjectId, Fault<H::Error>>,
-    ) -> Result<CollectionId, Fault<H::Error>> {
-        self.initialize(host, budget, Kind::Map, owner, |tables, budget, target| {
-            tables.set_reserved(host, budget, target, key, value)
-        })
+        owner: impl FnOnce(CollectionId, &mut Budget) -> Result<ObjectId, Fault<E>>,
+    ) -> Result<CollectionId, Fault<E>> {
+        self.initialize(
+            cancel,
+            budget,
+            Kind::Map,
+            owner,
+            |tables, budget, target| tables.set_reserved(cancel, budget, target, key, value),
+        )
     }
 
     /// Only write links into the new suffix so rollback leaves earlier
     /// tables, their cursors, and all published owners untouched.
     fn initialize(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         kind: Kind,
-        owner: impl FnOnce(CollectionId, &mut Budget) -> Result<ObjectId, Fault<H::Error>>,
-        fill: impl FnOnce(&mut Self, &mut Budget, CollectionId) -> Result<(), Fault<H::Error>>,
-    ) -> Result<CollectionId, Fault<H::Error>> {
+        owner: impl FnOnce(CollectionId, &mut Budget) -> Result<ObjectId, Fault<E>>,
+        fill: impl FnOnce(&mut Self, &mut Budget, CollectionId) -> Result<(), Fault<E>>,
+    ) -> Result<CollectionId, Fault<E>> {
         let start = self.used;
         let target = CollectionId(u32::try_from(start).map_err(|_| Fault::Overflow)?);
-        self.create(host, budget, kind, owner)?;
-        if let Err(fault) = fill(self, budget, target).and_then(|()| budget.check(host)) {
+        self.create(cancel, budget, kind, owner)?;
+        if let Err(fault) =
+            fill(self, budget, target).and_then(|()| budget.poll(cancel).map_err(Stop::fault))
+        {
             self.used = start;
             return Err(fault);
         }
@@ -195,53 +264,56 @@ impl<H: CollectionHost> Collections<H> {
     /// can publish this as the final operation of a pre-reserved transaction.
     pub fn set_reserved(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         id: CollectionId,
         key: Value,
         value: Value,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<E>> {
         if self.kind(id)?.is_weak() {
             return Err(Fault::InvalidState);
         }
-        let found = self.search(id, key, || budget.charge(host, Resource::Fuel, 1))?;
-        self.put(host, budget, id, &found, key, value)
+        let found = self.lookup(cancel, budget, id, key)?;
+        self.put(cancel, budget, id, &found, key, value)
     }
 
-    pub fn owner(&self, id: CollectionId) -> Result<ObjectId, Fault<H::Error>> {
+    pub fn owner(&self, id: CollectionId) -> Result<ObjectId, Fault<E>> {
         Ok(self.table(id)?.owner)
     }
 
-    pub fn kind(&self, id: CollectionId) -> Result<Kind, Fault<H::Error>> {
+    pub fn kind(&self, id: CollectionId) -> Result<Kind, Fault<E>> {
         Ok(self.table(id)?.kind)
     }
 
-    pub fn size(&self, id: CollectionId) -> Result<u32, Fault<H::Error>> {
+    pub fn size(&self, id: CollectionId) -> Result<u32, Fault<E>> {
         Ok(self.table(id)?.size)
     }
 
     pub fn get(
         &self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         id: CollectionId,
         key: Value,
-    ) -> Result<Option<Value>, Fault<H::Error>> {
-        let found = self.search(id, key, || budget.charge(host, Resource::Fuel, 1))?;
-        budget.check(host)?;
+    ) -> Result<Option<Value>, Fault<E>> {
+        let found = self.lookup(cancel, budget, id, key)?;
+        budget.poll(cancel).map_err(Stop::fault)?;
         Ok(found.value())
     }
 
     /// Weak keys must already have passed `CanBeHeldWeakly` in the realm.
-    pub async fn set(
+    pub async fn set<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
         id: CollectionId,
         key: Value,
         value: Value,
-    ) -> Result<(), Fault<H::Error>> {
-        let found = self.search(id, key, || budget.charge(host, Resource::Fuel, 1))?;
+    ) -> Result<(), Fault<E>>
+    where
+        H: CollectionAccess<CollectionError = E, Tables: CollectionHost<CollectionBuffer = B>>,
+    {
+        let found = self.lookup(host, budget, id, key)?;
         if self.kind(id)?.is_weak() && !matches!(key, Value::Symbol(_) | Value::Object(_)) {
             return Err(Fault::InvalidState);
         }
@@ -253,13 +325,13 @@ impl<H: CollectionHost> Collections<H> {
 
     pub fn delete(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         id: CollectionId,
         key: Value,
-    ) -> Result<bool, Fault<H::Error>> {
-        let found = self.search(id, key, || budget.charge(host, Resource::Fuel, 1))?;
-        budget.check(host)?;
+    ) -> Result<bool, Fault<E>> {
+        let found = self.lookup(cancel, budget, id, key)?;
+        budget.poll(cancel).map_err(Stop::fault)?;
         let Some((index, item)) = found.item else {
             return Ok(false);
         };
@@ -272,7 +344,7 @@ impl<H: CollectionHost> Collections<H> {
             .map_err(|_| Fault::InvalidState)?;
         let table = table.table_mut()?;
         let item = item.item_mut(id)?;
-        budget.check(host)?;
+        budget.poll(cancel).map_err(Stop::fault)?;
         table.size = table.size.checked_sub(1).ok_or(Fault::InvalidState)?;
         item.value = None;
         Ok(true)
@@ -280,11 +352,13 @@ impl<H: CollectionHost> Collections<H> {
 
     pub fn clear(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         id: CollectionId,
-    ) -> Result<(), Fault<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
+    ) -> Result<(), Fault<E>> {
+        budget
+            .spend(cancel, Resource::Fuel, 1)
+            .map_err(Stop::fault)?;
         let slot = self
             .slots_mut()?
             .get_mut(offset(id.0)?)
@@ -293,7 +367,7 @@ impl<H: CollectionHost> Collections<H> {
         if table.kind.is_weak() {
             return Err(Fault::InvalidState);
         }
-        budget.check(host)?;
+        budget.poll(cancel).map_err(Stop::fault)?;
         *table = Table::new(table.owner, table.kind);
         Ok(())
     }
@@ -302,17 +376,19 @@ impl<H: CollectionHost> Collections<H> {
     /// until exhaustion, even when clear has discarded the old list.
     pub fn next(
         &self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         iter: &mut CollectionIterator,
-    ) -> Result<Option<(Value, Value)>, Fault<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
+    ) -> Result<Option<(Value, Value)>, Fault<E>> {
+        budget
+            .spend(cancel, Resource::Fuel, 1)
+            .map_err(Stop::fault)?;
         let id = iter.collection;
         let table = self.table(id)?;
         if table.kind.is_weak() {
             return Err(Fault::InvalidState);
         }
-        budget.check(host)?;
+        budget.poll(cancel).map_err(Stop::fault)?;
         let mut next = match iter.cursor {
             Cursor::Done => return Ok(None),
             Cursor::Start => table.first,
@@ -325,16 +401,18 @@ impl<H: CollectionHost> Collections<H> {
             }
         };
         while let Some(index) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget
+                .spend(cancel, Resource::Fuel, 1)
+                .map_err(Stop::fault)?;
             let item = self.item(id, index)?;
             if let Some(value) = item.value {
-                budget.check(host)?;
+                budget.poll(cancel).map_err(Stop::fault)?;
                 iter.cursor = Cursor::After(index);
                 return Ok(Some((item.key, value)));
             }
             next = item.next;
         }
-        budget.check(host)?;
+        budget.poll(cancel).map_err(Stop::fault)?;
         iter.cursor = Cursor::Done;
         Ok(None)
     }
@@ -342,11 +420,12 @@ impl<H: CollectionHost> Collections<H> {
     /// Save logical positions and keys. Never accept tree or list links from
     /// the stream. Deleted keys in the current list still affect path length
     /// and therefore fuel. Older lists need only retain cursor ownership.
-    pub fn write_snapshot<W>(
+    pub fn write_snapshot<H, W>(
         &self,
         out: &mut Encoder<'_, H, W>,
-    ) -> Result<(), SnapshotError<H::Error, W::Error>>
+    ) -> Result<(), SnapshotError<E, W::Error>>
     where
+        H: Host<Error = E>,
         W: Writer,
     {
         let capacity = self.buffer.read()?.len();
@@ -384,12 +463,14 @@ impl<H: CollectionHost> Collections<H> {
 
     /// The isolated realm must validate both directions of heap references
     /// before publishing this store. Restore preserves exact growth capacity.
-    pub async fn read_snapshot<R>(
+    pub async fn read_snapshot<H, R>(
         host: &H,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
-    ) -> Result<Self, SnapshotError<H::Error, R::Error>>
+    ) -> Result<Self, SnapshotError<E, R::Error>>
     where
+        H: CollectionAccess<CollectionError = E, Tables: CollectionHost<CollectionBuffer = B>>
+            + Host<Error = E>,
         R: Reader,
     {
         let used = input.size()?;
@@ -407,27 +488,28 @@ impl<H: CollectionHost> Collections<H> {
         if capacity == 0 {
             return Ok(Self::new());
         }
-        let (slots, mut guard) =
-            pin!(budget.storage(host, capacity, || host.collection_buffer(capacity))).await?;
+        let (slots, mut guard) = pin!(Self::request(host, budget, capacity)).await?;
         let mut result = Self {
             buffer: Storage::accepted(slots, capacity),
             used: 0,
+            error: PhantomData,
         };
         for _ in 0..used {
             result.read_record(host, &mut guard, input)?;
         }
-        guard.check(host)?;
+        guard.poll(host).map_err(Stop::fault)?;
         guard.keep();
         Ok(result)
     }
 
-    fn read_record<R>(
+    fn read_record<H, R>(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         input: &mut Decoder<'_, H, R>,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+    ) -> Result<(), SnapshotError<E, R::Error>>
     where
+        H: Host<Error = E>,
         R: Reader,
     {
         let tag = input.u8()?;
@@ -469,7 +551,7 @@ impl<H: CollectionHost> Collections<H> {
                     if found.value().is_some() {
                         return Err(SnapshotError::Invalid);
                     }
-                    self.append(host, budget, id, &found, key, value)
+                    self.append(cancel, budget, id, &found, key, value)
                         .map_err(Fault::widen)?;
                     return Ok(());
                 }
@@ -484,14 +566,15 @@ impl<H: CollectionHost> Collections<H> {
 
     /// Check every outgoing heap reference. The realm checks the reverse
     /// links from each collection object and iterator before publication.
-    pub fn validate<R>(
+    pub fn validate<H, R>(
         &self,
         input: &mut Decoder<'_, H, R>,
-        owner: impl Fn(ObjectId, CollectionId) -> Result<bool, Fault<H::Error>>,
-        value: impl Fn(Value) -> Result<bool, Fault<H::Error>>,
-        weak_symbol: impl Fn(SymbolId) -> Result<bool, Fault<H::Error>>,
-    ) -> Result<(), SnapshotError<H::Error, R::Error>>
+        owner: impl Fn(ObjectId, CollectionId) -> Result<bool, Fault<E>>,
+        value: impl Fn(Value) -> Result<bool, Fault<E>>,
+        weak_symbol: impl Fn(SymbolId) -> Result<bool, Fault<E>>,
+    ) -> Result<(), SnapshotError<E, R::Error>>
     where
+        H: Host<Error = E>,
         R: Reader,
     {
         for position in 0..self.used {
@@ -520,10 +603,7 @@ impl<H: CollectionHost> Collections<H> {
     }
 
     /// Resolve a serialized collection link for the heap's owner check.
-    pub fn snapshot_owner<C>(
-        &self,
-        id: CollectionId,
-    ) -> Result<ObjectId, SnapshotError<H::Error, C>> {
+    pub fn snapshot_owner<C>(&self, id: CollectionId) -> Result<ObjectId, SnapshotError<E, C>> {
         self.owner(id).map_err(SnapshotError::link)
     }
 
@@ -532,7 +612,7 @@ impl<H: CollectionHost> Collections<H> {
     pub fn snapshot_iterator_owner<C>(
         &self,
         iter: CollectionIterator,
-    ) -> Result<ObjectId, SnapshotError<H::Error, C>> {
+    ) -> Result<ObjectId, SnapshotError<E, C>> {
         let table = self.table(iter.collection).map_err(SnapshotError::link)?;
         if table.kind.is_weak() || table.kind.is_set() && iter.mode == Mode::Keys {
             return Err(SnapshotError::Invalid);
@@ -550,7 +630,7 @@ impl<H: CollectionHost> Collections<H> {
         Ok(table.owner)
     }
 
-    fn slot<E>(&self, index: u32) -> Result<Slot, Fault<E>> {
+    fn slot<F>(&self, index: u32) -> Result<Slot, Fault<F>> {
         let index = offset(index)?;
         if index >= self.used {
             return Err(Fault::InvalidState);
@@ -559,21 +639,21 @@ impl<H: CollectionHost> Collections<H> {
         Ok(slots.get(index).ok_or(Fault::Capacity)?.0)
     }
 
-    fn slots_mut(&mut self) -> Result<&mut [CollectionSlot], Fault<H::Error>> {
+    fn slots_mut(&mut self) -> Result<&mut [CollectionSlot], Fault<E>> {
         self.buffer
             .write()?
             .get_mut(..self.used)
             .ok_or(Fault::Capacity)
     }
 
-    fn table<E>(&self, id: CollectionId) -> Result<Table, Fault<E>> {
+    fn table<F>(&self, id: CollectionId) -> Result<Table, Fault<F>> {
         let Slot::Table(table) = self.slot(id.0)? else {
             return Err(Fault::InvalidState);
         };
         Ok(table)
     }
 
-    fn item(&self, id: CollectionId, index: NonZeroU32) -> Result<Item, Fault<H::Error>> {
+    fn item(&self, id: CollectionId, index: NonZeroU32) -> Result<Item, Fault<E>> {
         let Slot::Item(item) = self.slot(index.get())? else {
             return Err(Fault::InvalidState);
         };
@@ -583,14 +663,28 @@ impl<H: CollectionHost> Collections<H> {
         Ok(item)
     }
 
-    fn search<E>(
+    /// Running a guest charges fuel for each table and entry visited.
+    /// Snapshot reconstruction instead charges the decoder's traversal meter.
+    fn lookup(
+        &self,
+        cancel: &impl Cancellation,
+        budget: &mut Budget,
+        id: CollectionId,
+        key: Value,
+    ) -> Result<Search, Fault<E>> {
+        self.search(id, key, || {
+            budget.spend(cancel, Resource::Fuel, 1).map_err(Stop::fault)
+        })
+    }
+
+    fn search<F>(
         &self,
         id: CollectionId,
         key: Value,
-        mut charge: impl FnMut() -> Result<(), E>,
-    ) -> Result<Search, E>
+        mut charge: impl FnMut() -> Result<(), F>,
+    ) -> Result<Search, F>
     where
-        E: From<Fault<H::Error>>,
+        F: From<Fault<E>>,
     {
         charge()?;
         let mut index = self.table(id)?.root;
@@ -624,13 +718,13 @@ impl<H: CollectionHost> Collections<H> {
 
     fn put(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         id: CollectionId,
         found: &Search,
         key: Value,
         value: Value,
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<E>> {
         let key = canonical_key(key);
         let is_set = self.kind(id)?.is_set();
         let value = if is_set { key } else { value };
@@ -638,18 +732,18 @@ impl<H: CollectionHost> Collections<H> {
             && item.value.is_some()
         {
             if is_set {
-                return budget.check(host);
+                return budget.poll(cancel).map_err(Stop::fault);
             }
             let entry = self
                 .slots_mut()?
                 .get_mut(offset(index.get())?)
                 .ok_or(Fault::InvalidState)?
                 .item_mut(id)?;
-            budget.check(host)?;
+            budget.poll(cancel).map_err(Stop::fault)?;
             entry.value = Some(value);
             return Ok(());
         }
-        self.append(host, budget, id, found, key, Some(value))
+        self.append(cancel, budget, id, found, key, Some(value))
             .map_err(Fault::widen)
     }
 
@@ -657,7 +751,7 @@ impl<H: CollectionHost> Collections<H> {
     /// inheriting its former children in the lookup tree.
     fn append(
         &mut self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         id: CollectionId,
         found: &Search,
@@ -711,7 +805,7 @@ impl<H: CollectionHost> Collections<H> {
                 .item
                 .map_or_else(Branches::default, |(_, item)| item.branches),
         };
-        budget.poll(host).map_err(jillclimb_policy::Stop::fault)?;
+        budget.poll(cancel).map_err(Stop::fault)?;
         slot.0 = Slot::Item(item);
         *tail.unwrap_or(&mut table.first) = Some(index);
         *parent.unwrap_or(&mut table.root) = Some(index);
@@ -722,7 +816,10 @@ impl<H: CollectionHost> Collections<H> {
     }
 }
 
-impl<H: CollectionHost> Default for Collections<H> {
+impl<B, E> Default for KeyedTables<B, E>
+where
+    B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
+{
     fn default() -> Self {
         Self::new()
     }

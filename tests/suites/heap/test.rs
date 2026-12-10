@@ -4509,7 +4509,14 @@ fn independent_copy() {
                 *boundary.lock().unwrap() = request;
                 let value = pin!(heap.duplicate(&target, &mut budget))
                     .poll(&mut Context::from_waker(Waker::noop()));
-                assert!(!matches!(value, Poll::Ready(Ok(_))));
+                match request {
+                    Request::Refuse => assert!(matches!(value, Poll::Ready(Err(Fault::Host(_))))),
+                    Request::Short | Request::Long => {
+                        assert!(matches!(value, Poll::Ready(Err(Fault::Capacity))))
+                    }
+                    Request::Delay => assert!(value.is_pending()),
+                    Request::Ready => unreachable!(),
+                }
                 *boundary.lock().unwrap() = Request::Ready;
                 assert_eq!(target.live.load(Relaxed), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
@@ -4533,6 +4540,59 @@ fn independent_copy() {
     ));
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
     assert_eq!(host.live.load(Relaxed), 2);
+}
+
+/// Duplication rechecks each live source view, charges only copied entries
+/// and releases both reservations on a changed view or a partial copy.
+#[test]
+fn duplicate_checks_each_live_prefix() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let source = Provider::default();
+        let mut original = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&source, &mut original, 5, 1024)).unwrap();
+        let units = [0xd800, 0x61, 0xdc00].repeat(171);
+        let id = heap.intern(&source, &mut original, &units).unwrap();
+        let target = Provider::default();
+        for read in [1, 2] {
+            let mut budget = Budget::new(&policy);
+            source.short_read.store(read, Relaxed);
+            assert!(matches!(
+                finish(heap.duplicate(&target, &mut budget)),
+                Err(Fault::Capacity)
+            ));
+            assert_eq!(source.short_read.load(Relaxed), 0);
+            assert_eq!(budget.used(Resource::Fuel), read - 1);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+
+            assert_eq!(target.live.load(Relaxed), 0);
+            assert_eq!(heap.string(id).unwrap(), units);
+        }
+        let mut limited = policy;
+        limited.set(Resource::Fuel, Limit::Finite(513));
+        let mut budget = Budget::new(&limited);
+        assert!(matches!(
+            finish(heap.duplicate(&target, &mut budget)),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+        assert_eq!(budget.used(Resource::Fuel), 513);
+
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        assert_eq!(target.live.load(Relaxed), 0);
+        limited.set(Resource::Fuel, Limit::Finite(514));
+        let mut budget = Budget::new(&limited);
+        let copy = finish(heap.duplicate(&target, &mut budget)).unwrap();
+        assert_eq!(budget.used(Resource::Fuel), 514);
+        assert_eq!(
+            budget.used(Resource::MemoryBytes),
+            original.used(Resource::MemoryBytes)
+        );
+        drop(heap);
+        assert_eq!(source.live.load(Relaxed), 0);
+        assert_eq!(copy.string(id).unwrap(), units);
+        drop(copy);
+        assert_eq!(target.live.load(Relaxed), 0);
+    }
 }
 
 /// Property names use exact unsigned decimal spellings through the largest
@@ -5472,6 +5532,71 @@ fn cancel_string_append() {
             .unwrap();
         assert_eq!(heap.string(id).unwrap(), &[65, 0xd800]);
         assert_eq!(heap.string(extended).unwrap(), &[65, 0xd800, 0xdfff]);
+    }
+}
+
+/// Partial initialization and refused or oversized writes publish nothing.
+/// Retrying starts with a zeroed suffix and the same immutable prefix.
+#[test]
+fn retry_string_append() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        finish(heap.reserve(&host, &mut budget, 2, 259)).unwrap();
+        let prefix = heap.intern(&host, &mut budget, &[65, 0xd800]).unwrap();
+        let mut restricted = policy;
+        restricted.set(Resource::Fuel, Limit::Finite(257));
+        let mut attempt = Budget::new(&restricted);
+        assert_eq!(
+            heap.write_string(&host, &mut attempt, Some(prefix), 257, |_, _, _| {
+                panic!("partial initialization reached the writer")
+            }),
+            Err(Fault::Exhausted(Resource::Fuel))
+        );
+        assert_eq!(attempt.used(Resource::Fuel), 257);
+        host.short_read.store(1, Relaxed);
+        assert_eq!(
+            heap.write_string(&host, &mut budget, Some(prefix), 257, |_, _, _| {
+                panic!("changed slot capacity reached the writer")
+            }),
+            Err(Fault::Capacity)
+        );
+        let refused = || Fault::Host("refuse".parse::<bool>().unwrap_err());
+        assert_eq!(
+            heap.write_string(&host, &mut budget, Some(prefix), 257, |_, suffix, _| {
+                suffix.fill(42);
+                Err(refused())
+            }),
+            Err(refused())
+        );
+        assert_eq!(
+            heap.write_string(&host, &mut budget, Some(prefix), 257, |_, suffix, _| {
+                assert!(suffix.iter().all(|&unit| unit == 0));
+                suffix[256] = 43;
+                Ok(258)
+            }),
+            Err(Fault::Capacity)
+        );
+        assert_eq!(heap.slot_count(), Ok(1));
+        let extended = heap
+            .write_string(
+                &host,
+                &mut budget,
+                Some(prefix),
+                257,
+                |strings, suffix, _| {
+                    assert_eq!(strings.get(prefix).unwrap(), &[65, 0xd800]);
+                    assert_eq!(suffix.len(), 257);
+                    assert!(suffix.iter().all(|&unit| unit == 0));
+                    suffix[0] = 0xdc00;
+                    Ok(1)
+                },
+            )
+            .unwrap();
+        assert_eq!(heap.slot_count(), Ok(2));
+        assert_eq!(heap.string(prefix).unwrap(), &[65, 0xd800]);
+        assert_eq!(heap.string(extended).unwrap(), &[65, 0xd800, 0xdc00]);
     }
 }
 

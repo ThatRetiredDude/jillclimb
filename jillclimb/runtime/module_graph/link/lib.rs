@@ -5,17 +5,17 @@
 use core::pin::pin;
 
 use jillclimb_bytecode::ModuleEntry;
-use jillclimb_environment::{BindingId, BindingKind, EnvironmentHost, Environments};
+use jillclimb_environment::{BindingId, BindingKind, EnvironmentAccess, Environments};
 use jillclimb_heap::{Heap, HeapHost, NamespaceTarget};
 use jillclimb_lexical::intern_name;
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_resolver::{Resolution, Search};
 use jillclimb_table::{Binding, ModuleKey, Name, Position, Table};
 use jillclimb_value::{ExportId, ObjectId, Value};
 
 struct Linker<'a, 't, H, B>
 where
-    H: EnvironmentHost + HeapHost,
+    H: EnvironmentAccess<EnvironmentError = <H as Host>::Error> + HeapHost,
 {
     table: &'a mut Table<'t, H, B>,
     budget: &'a mut Budget,
@@ -26,7 +26,7 @@ where
 
 impl<H, B> Linker<'_, '_, H, B>
 where
-    H: EnvironmentHost + HeapHost,
+    H: EnvironmentAccess<EnvironmentError = <H as Host>::Error> + HeapHost,
     B: AsRef<[u8]>,
 {
     async fn imports(&mut self, key: ModuleKey) -> Result<(), Fault<H::Error>> {
@@ -163,7 +163,7 @@ pub async fn attach<H, B>(
     dynamic: Option<ModuleKey>,
 ) -> Result<Option<ObjectId>, Fault<H::Error>>
 where
-    H: EnvironmentHost + HeapHost,
+    H: EnvironmentAccess<EnvironmentError = <H as Host>::Error> + HeapHost,
     B: AsRef<[u8]>,
 {
     let host = table.host;

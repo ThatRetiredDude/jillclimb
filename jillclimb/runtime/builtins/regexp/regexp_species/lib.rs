@@ -8,8 +8,8 @@ use jillclimb_access::Get;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind, Source};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Builtin, Intrinsic, RegExpMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Resource};
-use jillclimb_regexp_host::PatternHost;
+use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_regexp_host::PatternAccess;
 use jillclimb_regexp_index::Modes;
 use jillclimb_regexp_instance::IntrinsicClone;
 use jillclimb_regexp_steps::Op;
@@ -323,7 +323,7 @@ pub async fn construct<H>(
     force_sticky: bool,
 ) -> Result<Constructed, Fault<H::Error>>
 where
-    H: HeapHost + PatternHost,
+    H: HeapHost + PatternAccess<PatternError = <H as Host>::Error>,
 {
     // Nested resumable flag getters add an entire guest lookup path
     // to the native stack. Interceptions exit to the guest frame stack.

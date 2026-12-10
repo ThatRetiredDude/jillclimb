@@ -7,7 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
-use jillclimb_agents::{Agent, Task};
+use jillclimb_agents::{Agent, ElapsedClock, Task};
+use jillclimb_host::Deadline;
 use jillclimb_interpreter::{
     CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId, Fault, Host,
     HostBinding, HostCall, HostResult, ObjectId, OwnValue, Policy, Realm, RealmSetup, SharedId,
@@ -84,29 +85,48 @@ const CHILD: RealmSetup = RealmSetup::new(Some("$262"), GROUP)
 /// with fresh state and no authority to create secondary realms.
 #[derive(Default)]
 pub struct Services<'a, 'b> {
+    deadline: Deadline,
     agent: Option<Agent<'a, 'b>>,
     signal: Mutex<Signal>,
     fault: Mutex<Option<Fault<TryReserveError>>>,
-    clock: AtomicI64,
-    random: AtomicU64,
+    clock: TimeSource,
+    random: SplitMix64,
     secondary_realms: AtomicBool,
     cancelled: AtomicBool,
-    module_requests: AtomicBool,
+    module_requests: jillclimb_host::Imports,
 }
 
 impl<'a, 'b> Services<'a, 'b> {
-    /// Start the deterministic clock at the fixture's reference time.
-    pub fn with_clock(millis: i64) -> Self {
+    pub fn new(deadline: Deadline) -> Self {
         Self {
-            clock: AtomicI64::new(millis),
+            deadline,
             ..Self::default()
         }
     }
 
-    fn clustered(agent: Agent<'a, 'b>) -> Self {
+    /// Start the deterministic clock at the fixture's reference time.
+    pub fn with_clock(millis: i64) -> Self {
         Self {
-            agent: Some(agent),
+            clock: TimeSource {
+                counter: AtomicI64::new(millis),
+                ..TimeSource::default()
+            },
             ..Self::default()
+        }
+    }
+
+    pub const fn deadline(&self) -> Deadline {
+        self.deadline
+    }
+
+    fn clustered(agent: Agent<'a, 'b>, deadline: Deadline) -> Self {
+        Self {
+            clock: TimeSource {
+                elapsed: Some(agent.clock()),
+                ..TimeSource::default()
+            },
+            agent: Some(agent),
+            ..Self::new(deadline)
         }
     }
 
@@ -253,7 +273,7 @@ impl<'a, 'b> Services<'a, 'b> {
     /// Allow requests after harness setup. Each load still requires a
     /// separate grant from this subject's in-memory fixture registry.
     pub fn enable_module_requests(&self) {
-        self.module_requests.store(true, Ordering::Release);
+        self.module_requests.set(true);
     }
 
     /// Completion state for this request, including duplicate signals.
@@ -295,11 +315,35 @@ impl<'a, 'b> Services<'a, 'b> {
     }
 }
 
+impl jillclimb_interpreter::SecondaryRealmHost for Services<'_, '_> {
+    type Realms = jillclimb_host::ChildGrant;
+
+    fn secondary_realms(&self) -> &Self::Realms {
+        Self::Realms::select(self.secondary_realms.load(Ordering::Acquire))
+    }
+}
+
+impl jillclimb_interpreter::StringCompilationHost for Services<'_, '_> {
+    type Compilation = jillclimb_host::ScriptGrant;
+
+    /// Tests may invoke eval or a function constructor. Their source uses
+    /// the executing realm's cumulative budgets and grants no new services.
+    fn string_compilation(&self) -> &Self::Compilation {
+        Self::Compilation::select(true)
+    }
+}
+
 impl Host for Services<'_, '_> {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire) || self.agent.as_ref().is_some_and(Agent::cancelled)
+        // A clustered agent records the shared timeout and wakes its peers.
+        // Checking the local clock first would bypass both during realm setup.
+        let stopped = match &self.agent {
+            Some(agent) => agent.cancelled(),
+            None => self.deadline.cancelled(),
+        };
+        stopped || self.cancelled.load(Ordering::Acquire)
     }
 
     /// Terminate this case if it needs more memory. Preserve the reason
@@ -316,39 +360,58 @@ impl Host for Services<'_, '_> {
         self.cancelled.store(true, Ordering::Release);
         std::future::pending()
     }
+}
 
-    /// Tests may invoke eval or a function constructor. Their source uses
-    /// the executing realm's cumulative budgets and grants no new services.
-    fn allow_string_compilation(&self) -> bool {
-        true
+impl jillclimb_interpreter::ClockHost<TryReserveError> for Services<'_, '_> {
+    type Clock = TimeSource;
+
+    fn clock(&self) -> &Self::Clock {
+        &self.clock
     }
+}
 
-    fn allow_secondary_realms(&self) -> bool {
-        self.secondary_realms.load(Ordering::Acquire)
-    }
+/// Ordinary requests advance one virtual millisecond per read.
+/// Granted agents use their shared elapsed time for waits.
+#[derive(Default)]
+pub struct TimeSource {
+    elapsed: Option<ElapsedClock>,
+    counter: AtomicI64,
+}
 
-    fn allow_dynamic_import(&self) -> bool {
-        self.module_requests.load(Ordering::Acquire)
-    }
+impl jillclimb_interpreter::Clock for TimeSource {
+    type Error = TryReserveError;
 
-    /// Ordinary requests advance one virtual millisecond per read.
-    /// Granted agents use their shared elapsed time for waits.
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        if let Some(agent) = &self.agent {
-            return Ok(Some(i64::from(agent.millis())));
+        if let Some(clock) = &self.elapsed {
+            return Ok(Some(i64::from(clock.millis())));
         }
         Ok(self
-            .clock
+            .counter
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |millis| {
                 millis.checked_add(1)
             })
             .ok())
     }
+}
 
-    /// `SplitMix64` with the same initial seed in each request.
+impl jillclimb_interpreter::EntropyHost<TryReserveError> for Services<'_, '_> {
+    type Entropy = SplitMix64;
+
+    fn entropy(&self) -> &Self::Entropy {
+        &self.random
+    }
+}
+
+/// Deterministic per-request entropy, starting with a fresh zero seed.
+#[derive(Default)]
+pub struct SplitMix64(AtomicU64);
+
+impl jillclimb_interpreter::Entropy for SplitMix64 {
+    type Error = TryReserveError;
+
     async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
         const STEP: u64 = 0x9e37_79b9_7f4a_7c15;
-        let previous = self.random.fetch_add(STEP, Ordering::Relaxed);
+        let previous = self.0.fetch_add(STEP, Ordering::Relaxed);
         let mut bits = previous.wrapping_add(STEP);
         bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -406,7 +469,15 @@ impl ExtensionHost for Services<'_, '_> {
     }
 }
 
-jillclimb_host::implement_storage!(Services<'_, '_> => storage, jillclimb_host::Local::ADDRESSABLE_BYTES);
+impl jillclimb_interpreter::ImportHost for Services<'_, '_> {
+    type Imports = jillclimb_host::Imports;
+
+    fn imports(&self) -> &Self::Imports {
+        &self.module_requests
+    }
+}
+
+jillclimb_host::implement_storage!(Services<'_, '_> => storage, jillclimb_host::Local::ADDRESSABLE_BYTES; entropy, clock, imports, realms, scripts);
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub enum Signal {
@@ -492,14 +563,14 @@ enum Entry {
 pub fn with_agents<T>(
     policy: &Policy,
     grant: AgentGrant,
-    timeout: Duration,
+    deadline: Deadline,
     parent: impl for<'a, 'b> FnOnce(&Services<'a, 'b>, &Realm<'_, Services<'a, 'b>>, ObjectId) -> T,
 ) -> Result<T, AgentError> {
     jillclimb_agents::request(
         grant,
-        timeout,
+        deadline,
         |agent| {
-            let services = Services::clustered(agent);
+            let services = Services::clustered(agent, deadline);
             let (realm, Entry::Parent(global)) = services.agent_realm(policy)? else {
                 return Err(AgentError::Protocol);
             };
@@ -510,7 +581,7 @@ pub fn with_agents<T>(
             Ok(result)
         },
         |agent, source| {
-            let services = Services::clustered(agent);
+            let services = Services::clustered(agent, deadline);
             let code = jillclimb_host::run(compile(
                 &services,
                 source,

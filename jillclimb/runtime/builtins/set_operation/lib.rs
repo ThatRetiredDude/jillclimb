@@ -5,12 +5,13 @@ use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_collection::{
-    CollectionHost, CollectionId, CollectionIterator, Collections, Kind, Mode,
+    CollectionAccess, CollectionId, CollectionIterator, CollectionSlot, Collections, KeyedTables,
+    Kind, Mode,
 };
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_iterator_record::{Progress, Record};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -38,7 +39,7 @@ impl Method {
         other: Value,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + CollectionHost,
+        H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
         let Value::Object(other) = other else {
             return Ok(TYPE_ERROR);
@@ -48,10 +49,7 @@ impl Method {
             source,
             other,
         };
-        let resume = Resume {
-            task,
-            stage: Stage::Query(Query::Size(None)),
-        };
+        let resume = Resume(Stage::Query(task, Query::Size(None)));
         let step = pin!(jillclimb_proxy_trap::read_named(
             host,
             budget,
@@ -68,10 +66,7 @@ impl Method {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct Resume {
-    task: Task,
-    stage: Stage,
-}
+pub struct Resume(Stage);
 
 impl Resume {
     pub async fn resume<H>(
@@ -83,37 +78,34 @@ impl Resume {
         result: Result<Value, Value>,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
-        H: HeapHost + CollectionHost,
+        H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
         budget.charge_fuel(host, 1).await?;
-        let task = self.task;
         let value = match result {
             Ok(value) => value,
             Err(e) => return Ok(CallStep::Complete(BuiltinStep::Throw(e))),
         };
-        match self.stage {
+        match self.0 {
             Stage::Member(scan, entry) => {
-                pin!(task.accept_member(
+                pin!(scan.accept(
                     host,
                     budget,
                     tables,
-                    scan,
                     entry,
                     jillclimb_coerce::to_boolean(heap, value)?,
                 ))
                 .await
             }
-            Stage::Query(query) => {
+            Stage::Query(task, query) => {
                 pin!(Self::query(task, host, budget, heap, tables, query, value)).await
             }
             Stage::Visit(visit) => {
-                pin!(Self::visit(task, host, budget, heap, tables, visit, value)).await
+                pin!(Self::visit(host, budget, heap, tables, visit, value)).await
             }
         }
     }
 
     async fn visit<H>(
-        task: Task,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
@@ -122,34 +114,54 @@ impl Resume {
         value: Value,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
-        H: HeapHost + CollectionHost,
+        H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
         match visit {
-            Visit::Open(mut output, r) => {
+            Visit::Open(open, r) => {
                 let progress = r.resume(host, budget, heap, Ok(value))?;
                 let Progress::Opened(record) = progress else {
-                    return task.pending(progress, |r| Visit::Open(output, r));
+                    return Self::pending(progress, |r| Visit::Open(open, r));
                 };
-                if matches!(task.method, Method::Union | Method::SymmetricDifference) {
-                    // GetIteratorFromMethod includes reading next. Both
-                    // calls can mutate the receiver before the copy.
-                    output = Some(pin!(copy(host, budget, heap, tables, task.source)).await?);
-                }
-                task.step(host, budget, heap, Keys { record, output })
+                // GetIteratorFromMethod includes reading next. Both
+                // calls can mutate the receiver before the copy.
+                let method = match open {
+                    Open::Ready(method) => KeyMethod::Ready(method),
+                    Open::Copy(source, method) => {
+                        let output = pin!(copy(host, budget, heap, tables, source)).await?;
+                        match method {
+                            CopyMethod::Union => KeyMethod::Union(output),
+                            CopyMethod::SymmetricDifference => {
+                                KeyMethod::SymmetricDifference { source, output }
+                            }
+                        }
+                    }
+                };
+                Keys { record, method }.step(host, budget, heap)
             }
             Visit::Step(keys, r) => match r.resume(host, budget, heap, Ok(value))? {
                 Progress::Value(entry) => {
-                    pin!(task.key(host, budget, heap, tables, keys, entry)).await
+                    pin!(keys.accept(host, budget, heap, tables, entry)).await
                 }
-                Progress::Done => finish(tables, keys.output),
-                Progress::Step(step) => Ok(step.map_resume(|r| Self {
-                    task,
-                    stage: Stage::Visit(Visit::Step(keys, r)),
-                })),
+                Progress::Done => finish(tables, keys.method.output()),
+                Progress::Step(step) => {
+                    Ok(step.map_resume(|r| Self(Stage::Visit(Visit::Step(keys, r)))))
+                }
                 Progress::Opened(_) => Err(Fault::InvalidState),
             },
-            Visit::Close(r) => task.pending(r.resume(host, budget, heap, Ok(value))?, Visit::Close),
+            Visit::Close(r) => {
+                Self::pending(r.resume(host, budget, heap, Ok(value))?, Visit::Close)
+            }
         }
+    }
+
+    fn pending<E>(
+        progress: Progress,
+        stage: impl FnOnce(jillclimb_iterator_record::Resume) -> Visit,
+    ) -> Result<CallStep<Self>, Fault<E>> {
+        let Progress::Step(step) = progress else {
+            return Err(Fault::InvalidState);
+        };
+        Ok(step.map_resume(|r| Self(Stage::Visit(stage(r)))))
     }
 
     async fn query<H>(
@@ -162,7 +174,7 @@ impl Resume {
         mut value: Value,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
-        H: HeapHost + CollectionHost,
+        H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
         // GetSetRecord orders size conversion, has and keys before
         // comparing sizes. Each read can suspend on a getter or trap.
@@ -173,10 +185,9 @@ impl Resume {
                 Query::Size(resume) => {
                     let step = pin!(coerce_size(host, budget, heap, value, resume)).await?;
                     let CallStep::Complete(BuiltinStep::Return(raw)) = step else {
-                        return Ok(step.map_resume(|r| Self {
-                            task,
-                            stage: Stage::Query(Query::Size(Some(r))),
-                        }));
+                        return Ok(
+                            step.map_resume(|r| Self(Stage::Query(task, Query::Size(Some(r)))))
+                        );
                     };
                     let Some(number) = jillclimb_coerce::to_number(host, budget, heap, raw)? else {
                         return Ok(TYPE_ERROR);
@@ -219,10 +230,7 @@ impl Resume {
             ))
             .await?;
             let CallStep::Complete(BuiltinStep::Return(data)) = step else {
-                return Ok(step.map_resume(|()| Self {
-                    task,
-                    stage: Stage::Query(query),
-                }));
+                return Ok(step.map_resume(|()| Self(Stage::Query(task, query))));
             };
             value = data;
         }
@@ -246,200 +254,261 @@ impl Task {
         other: Other,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + CollectionHost,
+        H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
         let size = i64::from(tables.size(self.source)?);
-        let iterate_receiver = match self.method {
+        let source = self.source;
+        let members = |id, method| Scan {
+            cursor: CollectionIterator::new(id, Mode::Values),
+            receiver: self.other,
+            has: other.has,
+            method,
+        };
+        let open = match self.method {
             Method::Subset if size > other.size => return Ok(CallStep::Complete(FALSE)),
             Method::Superset if size < other.size => return Ok(CallStep::Complete(FALSE)),
-            Method::Subset => true,
-            Method::Union | Method::SymmetricDifference | Method::Superset => false,
-            Method::Disjoint | Method::Difference | Method::Intersection => size <= other.size,
+            Method::Subset => {
+                return members(source, MemberMethod::Subset).step(host, budget, tables);
+            }
+            Method::Superset => Open::Ready(Prepared::Superset(source)),
+            Method::Union => Open::Copy(source, CopyMethod::Union),
+            Method::SymmetricDifference => Open::Copy(source, CopyMethod::SymmetricDifference),
+            Method::Disjoint if size <= other.size => {
+                return members(source, MemberMethod::Disjoint).step(host, budget, tables);
+            }
+            Method::Disjoint => Open::Ready(Prepared::Disjoint(source)),
+            Method::Difference => {
+                // Difference snapshots the receiver before even opening the
+                // other iterator. The has path walks that frozen copy.
+                let output = pin!(copy(host, budget, heap, tables, source)).await?;
+                if size <= other.size {
+                    return members(output, MemberMethod::Difference).step(host, budget, tables);
+                }
+                Open::Ready(Prepared::Difference(output))
+            }
+            Method::Intersection => {
+                let proto = heap.intrinsic(Intrinsic::SetPrototype)?;
+                let obj = pin!(jillclimb_collection_constructor::create(
+                    host,
+                    budget,
+                    heap,
+                    tables,
+                    Kind::Set,
+                    proto
+                ))
+                .await?;
+                let ObjectKind::Collection(output) = heap.kind(obj)? else {
+                    return Err(Fault::InvalidState);
+                };
+                if size <= other.size {
+                    return members(source, MemberMethod::Intersection(output))
+                        .step(host, budget, tables);
+                }
+                Open::Ready(Prepared::Intersection { source, output })
+            }
         };
-        let mut source = self.source;
-        let mut output = None;
-        if self.method == Method::Difference {
-            // Difference snapshots the receiver before even opening the
-            // other iterator. The has path walks that frozen copy.
-            source = pin!(copy(host, budget, heap, tables, source)).await?;
-            output = Some(source);
-        } else if self.method == Method::Intersection {
-            let proto = heap.intrinsic(Intrinsic::SetPrototype)?;
-            let obj = pin!(jillclimb_collection_constructor::create(
-                host,
-                budget,
-                heap,
-                tables,
-                Kind::Set,
-                proto
-            ))
-            .await?;
-            let ObjectKind::Collection(id) = heap.kind(obj)? else {
-                return Err(Fault::InvalidState);
-            };
-            output = Some(id);
-        }
-        if iterate_receiver {
-            let scan = Scan {
-                cursor: CollectionIterator::new(source, Mode::Values),
-                has: other.has,
-                output,
-            };
-            self.member(host, budget, tables, scan)
-        } else {
-            let progress = Record::from_method(
-                host,
-                budget,
-                heap,
-                Value::Object(self.other),
-                Value::Object(other.keys),
-            )?;
-            self.pending(progress, |r| Visit::Open(output, r))
-        }
+        let progress = Record::from_method(
+            host,
+            budget,
+            heap,
+            Value::Object(self.other),
+            Value::Object(other.keys),
+        )?;
+        Resume::pending(progress, |r| Visit::Open(open, r))
     }
+}
 
-    async fn accept_member<H>(
+#[derive(Clone, Copy, Debug)]
+struct Scan {
+    cursor: CollectionIterator,
+    receiver: ObjectId,
+    has: ObjectId,
+    method: MemberMethod,
+}
+
+impl Scan {
+    async fn accept<H>(
         self,
         host: &H,
         budget: &mut Budget,
         tables: &mut Collections<H>,
-        scan: Scan,
         entry: Value,
         present: bool,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+    ) -> Result<CallStep<Resume>, Fault<H::CollectionError>>
     where
-        H: CollectionHost,
+        H: CollectionAccess,
     {
         match self.method {
-            Method::Disjoint | Method::Subset => {
-                if present == (self.method == Method::Disjoint) {
+            MemberMethod::Disjoint | MemberMethod::Subset => {
+                if present == matches!(self.method, MemberMethod::Disjoint) {
                     return Ok(CallStep::Complete(FALSE));
                 }
             }
-            Method::Difference => {
+            MemberMethod::Difference => {
                 if present {
-                    tables.delete(host, budget, scan.cursor.collection(), entry)?;
+                    tables.delete(host, budget, self.cursor.collection(), entry)?;
                 }
             }
-            Method::Intersection => {
+            MemberMethod::Intersection(id) => {
                 if present {
-                    let id = scan.output.ok_or(Fault::InvalidState)?;
                     pin!(tables.set(host, budget, id, entry, entry)).await?;
                 }
             }
-            Method::Union | Method::SymmetricDifference | Method::Superset => {
-                return Err(Fault::InvalidState);
-            }
         }
-        self.member(host, budget, tables, scan)
+        self.step(host, budget, tables)
     }
 
-    fn member<H>(
-        self,
-        host: &H,
+    fn step<B, E>(
+        mut self,
+        host: &impl Cancellation,
         budget: &mut Budget,
-        tables: &Collections<H>,
-        mut scan: Scan,
-    ) -> Result<CallStep<Resume>, Fault<H::Error>>
+        tables: &KeyedTables<B, E>,
+    ) -> Result<CallStep<Resume>, Fault<E>>
     where
-        H: CollectionHost,
+        B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
     {
-        let Some((entry, _)) = tables.next(host, budget, &mut scan.cursor)? else {
-            return finish(tables, scan.output);
+        let Some((entry, _)) = tables.next(host, budget, &mut self.cursor)? else {
+            let output = match self.method {
+                MemberMethod::Disjoint | MemberMethod::Subset => None,
+                MemberMethod::Difference => Some(self.cursor.collection()),
+                MemberMethod::Intersection(id) => Some(id),
+            };
+            return finish(tables, output);
         };
         Ok(CallStep::Call {
-            callee: scan.has,
-            receiver: Value::Object(self.other),
+            callee: self.has,
+            receiver: Value::Object(self.receiver),
             args: Arguments::One(entry),
-            resume: Resume {
-                task: self,
-                stage: Stage::Member(scan, entry),
-            },
+            resume: Resume(Stage::Member(self, entry)),
         })
     }
+}
 
+#[derive(Clone, Copy, Debug)]
+enum MemberMethod {
+    Disjoint,
+    Subset,
+    Difference,
+    Intersection(CollectionId),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Keys {
+    record: Record,
+    method: KeyMethod,
+}
+
+impl Keys {
     fn step<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
-        keys: Keys,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        self.pending(keys.record.step(host, budget, heap)?, |r| {
-            Visit::Step(keys, r)
+        Resume::pending(self.record.step(host, budget, heap)?, |r| {
+            Visit::Step(self, r)
         })
     }
 
-    async fn key<H>(
+    async fn accept<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &Heap<H>,
         tables: &mut Collections<H>,
-        keys: Keys,
         entry: Value,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + CollectionHost,
+        H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
     {
         heap.check_value(entry)?;
         let change = match self.method {
-            Method::Union => Change::Add,
-            Method::Difference => Change::Delete,
-            Method::Intersection => {
-                if tables.get(host, budget, self.source, entry)?.is_some() {
-                    Change::Add
+            KeyMethod::Union(id) => Change::Add(id),
+            KeyMethod::Ready(Prepared::Difference(id)) => Change::Delete(id),
+            KeyMethod::Ready(Prepared::Intersection { source, output }) => {
+                if tables.get(host, budget, source, entry)?.is_some() {
+                    Change::Add(output)
                 } else {
                     Change::None
                 }
             }
-            Method::SymmetricDifference => {
-                if tables.get(host, budget, self.source, entry)?.is_some() {
-                    Change::Delete
+            KeyMethod::SymmetricDifference { source, output } => {
+                if tables.get(host, budget, source, entry)?.is_some() {
+                    Change::Delete(output)
                 } else {
-                    Change::Add
+                    Change::Add(output)
                 }
             }
-            Method::Disjoint | Method::Superset => {
-                let present = tables.get(host, budget, self.source, entry)?.is_some();
-                if present == (self.method == Method::Disjoint) {
-                    return self
-                        .pending(keys.record.close(host, budget, heap, FALSE)?, Visit::Close);
+            KeyMethod::Ready(Prepared::Disjoint(source) | Prepared::Superset(source)) => {
+                let present = tables.get(host, budget, source, entry)?.is_some();
+                if present == matches!(self.method, KeyMethod::Ready(Prepared::Disjoint(_))) {
+                    return Resume::pending(
+                        self.record.close(host, budget, heap, FALSE)?,
+                        Visit::Close,
+                    );
                 }
                 Change::None
             }
-            Method::Subset => return Err(Fault::InvalidState),
         };
         match change {
             Change::None => {}
-            Change::Add => {
-                let id = keys.output.ok_or(Fault::InvalidState)?;
+            Change::Add(id) => {
                 pin!(tables.set(host, budget, id, entry, entry)).await?;
             }
-            Change::Delete => {
-                let id = keys.output.ok_or(Fault::InvalidState)?;
+            Change::Delete(id) => {
                 tables.delete(host, budget, id, entry)?;
             }
         }
-        self.step(host, budget, heap, keys)
+        self.step(host, budget, heap)
     }
+}
 
-    fn pending<E>(
-        self,
-        progress: Progress,
-        stage: impl FnOnce(jillclimb_iterator_record::Resume) -> Visit,
-    ) -> Result<CallStep<Resume>, Fault<E>> {
-        let Progress::Step(step) = progress else {
-            return Err(Fault::InvalidState);
-        };
-        Ok(step.map_resume(|r| Resume {
-            task: self,
-            stage: Stage::Visit(stage(r)),
-        }))
+#[derive(Clone, Copy, Debug)]
+enum KeyMethod {
+    Ready(Prepared),
+    Union(CollectionId),
+    SymmetricDifference {
+        source: CollectionId,
+        output: CollectionId,
+    },
+}
+
+impl KeyMethod {
+    const fn output(self) -> Option<CollectionId> {
+        match self {
+            Self::Ready(Prepared::Disjoint(_) | Prepared::Superset(_)) => None,
+            Self::Union(output)
+            | Self::Ready(Prepared::Difference(output) | Prepared::Intersection { output, .. })
+            | Self::SymmetricDifference { output, .. } => Some(output),
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Open {
+    Copy(CollectionId, CopyMethod),
+    Ready(Prepared),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CopyMethod {
+    Union,
+    SymmetricDifference,
+}
+
+/// These operations have every collection they need before calling keys.
+#[derive(Clone, Copy, Debug)]
+enum Prepared {
+    Disjoint(CollectionId),
+    Superset(CollectionId),
+    Difference(CollectionId),
+    Intersection {
+        source: CollectionId,
+        output: CollectionId,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -451,13 +520,13 @@ enum Query {
 
 #[derive(Clone, Copy, Debug)]
 enum Stage {
-    Query(Query),
+    Query(Task, Query),
     Visit(Visit),
     Member(Scan, Value),
 }
 #[derive(Clone, Copy, Debug)]
 enum Visit {
-    Open(Option<CollectionId>, jillclimb_iterator_record::Resume),
+    Open(Open, jillclimb_iterator_record::Resume),
     Step(Keys, jillclimb_iterator_record::Resume),
     Close(jillclimb_iterator_record::Resume),
 }
@@ -468,23 +537,10 @@ struct Other {
     keys: ObjectId,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Scan {
-    cursor: CollectionIterator,
-    has: ObjectId,
-    output: Option<CollectionId>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Keys {
-    record: Record,
-    output: Option<CollectionId>,
-}
-
 enum Change {
     None,
-    Add,
-    Delete,
+    Add(CollectionId),
+    Delete(CollectionId),
 }
 
 async fn coerce_size<H>(
@@ -526,7 +582,7 @@ async fn copy<H>(
     source: CollectionId,
 ) -> Result<CollectionId, Fault<H::Error>>
 where
-    H: HeapHost + CollectionHost,
+    H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
     let size = usize::try_from(tables.size(source)?).map_err(|_| Fault::Overflow)?;
     let slots = size.checked_add(1).ok_or(Fault::Overflow)?;
@@ -545,12 +601,12 @@ where
     Ok(id)
 }
 
-fn finish<H>(
-    tables: &Collections<H>,
+fn finish<B, E>(
+    tables: &KeyedTables<B, E>,
     output: Option<CollectionId>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<CallStep<Resume>, Fault<E>>
 where
-    H: CollectionHost,
+    B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
 {
     let value = if let Some(id) = output {
         Value::Object(tables.owner(id)?)

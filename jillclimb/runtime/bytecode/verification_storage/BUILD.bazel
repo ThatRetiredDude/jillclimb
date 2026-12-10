@@ -1,0 +1,14 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "verification_storage",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/bytecode:__subpackages__",
+        "//tests/suites:__subpackages__",
+    ],
+    deps = [
+        "//jillclimb/runtime/bytecode/flow",
+        "//jillclimb/runtime/policy",
+    ],
+)

@@ -5,8 +5,9 @@ use core::pin::pin;
 
 use jillclimb_bytecode::{Goal, ModuleEntry, ModuleEntryId, Program};
 use jillclimb_call::ErrorKind;
-use jillclimb_environment::{EnvironmentHost, Environments};
+use jillclimb_environment::{EnvironmentArena, ScopeBuffer};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_import_permission::ImportHost;
 use jillclimb_jobs::{Import, Job, JobHost, Jobs};
 use jillclimb_module_graph::{
     DynamicRequest, ModuleKey, ModuleLoader, ModuleResolution, module_specifier,
@@ -59,9 +60,9 @@ pub fn request<'a, H>(
     import: Import,
 ) -> Result<DynamicRequest<'a>, Fault<H::Error>>
 where
-    H: HeapHost + ProgramHost,
+    H: HeapHost + ProgramHost + ImportHost,
 {
-    jillclimb_policy::require_dynamic_import(host)?;
+    jillclimb_import_permission::require(host.imports())?;
     let id = CodeId(import.referrer);
     if heap.realm_of(import.promise)? != RealmId::PRIMARY || programs.source_of(id)? != Some(id) {
         return Err(Fault::InvalidState);
@@ -83,15 +84,15 @@ pub async fn resolve<H, B, L>(
     loader: &L,
 ) -> Result<Dispatch<ModuleKey>, Fault<H::Error>>
 where
-    H: HeapHost + ProgramHost,
+    H: HeapHost + ProgramHost + ImportHost,
     B: AsRef<[u8]> + Sync,
     L: ModuleLoader<Error = H::Error>,
 {
     let request = request(host, programs, heap, import)?;
     check_static(host, budget, &request)?;
-    jillclimb_policy::require_dynamic_import(host)?;
+    jillclimb_import_permission::require(host.imports())?;
     let resolution = pin!(budget.host_call(host, || loader.resolve_dynamic(request))).await?;
-    jillclimb_policy::require_dynamic_import(host)?;
+    jillclimb_import_permission::require(host.imports())?;
     let key = match resolution {
         ModuleResolution::Denied => return Err(Fault::MissingCapability(Capability::ModuleLoader)),
         ModuleResolution::Rejected(kind) => return Ok(Dispatch::Reject(kind)),
@@ -206,12 +207,12 @@ where
 pub fn check_links<H, R>(
     input: &mut Decoder<'_, H, R>,
     programs: &Programs<H>,
-    environments: &Environments<H>,
+    environments: &EnvironmentArena<impl ScopeBuffer, H::Error>,
     jobs: &Jobs<H>,
     heap: Option<&Heap<H>>,
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
 where
-    H: HeapHost + ProgramHost + JobHost + EnvironmentHost,
+    H: HeapHost + ProgramHost + JobHost,
     R: Reader,
 {
     jobs.check_snapshot(input, |input, job| {

@@ -182,9 +182,9 @@ records! {
     7 => Throw { src: Register },
     8 => Declare { name: ConstantId; kind: Declaration },
     9 => Initialize { name: ConstantId, src: Register },
-    10 => LoadName { dst: Register, name: ConstantId },
+    10 => LoadName { dst: Register, name: ConstantId; strict: bool },
     11 => StoreName { name: ConstantId, src: Register; strict: bool },
-    12 => TypeofName { dst: Register, name: ConstantId },
+    12 => TypeofName { dst: Register, name: ConstantId; strict: bool },
     13 => EnterScope,
     14 => LeaveScope,
     15 => CloneScope,
@@ -239,7 +239,7 @@ records! {
     55 => YieldResult { dst: Register, src: Register, returned: Target },
     // A reference retains the original name and base while the RHS runs.
     56 => ResolveName { dst: Cursor, name: ConstantId },
-    57 => GetResolved { dst: Register, reference: Cursor },
+    57 => GetResolved { dst: Register, reference: Cursor; strict: bool },
     58 => PutResolved { reference: Cursor, value: Register; strict: bool },
     59 => AddField { class: Register, key: Register, function: FunctionId },
     60 => RunField { index: u32 },
@@ -423,9 +423,30 @@ operators!(FunctionKind {
     AsyncGeneratorMethod = 9, Class = 10, Initializer = 11, DerivedClass = 12,
 });
 
+/// Function object shape derived from a decoded kind, independent of the
+/// realm's intrinsic objects. Only the original kind is persisted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FunctionShape {
+    Constructor,
+    Plain,
+    Async,
+    Generator,
+    AsyncGenerator,
+}
+
 impl FunctionKind {
+    pub const fn shape(self) -> FunctionShape {
+        match self {
+            Self::Normal | Self::Class | Self::DerivedClass => FunctionShape::Constructor,
+            Self::Method | Self::Arrow | Self::Initializer => FunctionShape::Plain,
+            Self::Async | Self::AsyncMethod | Self::AsyncArrow => FunctionShape::Async,
+            Self::Generator | Self::GeneratorMethod => FunctionShape::Generator,
+            Self::AsyncGenerator | Self::AsyncGeneratorMethod => FunctionShape::AsyncGenerator,
+        }
+    }
+
     pub const fn is_constructor(self) -> bool {
-        matches!(self, Self::Normal) || self.is_class()
+        matches!(self.shape(), FunctionShape::Constructor)
     }
 
     pub const fn is_class(self) -> bool {
@@ -434,22 +455,15 @@ impl FunctionKind {
 
     pub const fn is_generator(self) -> bool {
         matches!(
-            self,
-            Self::Generator
-                | Self::GeneratorMethod
-                | Self::AsyncGenerator
-                | Self::AsyncGeneratorMethod
+            self.shape(),
+            FunctionShape::Generator | FunctionShape::AsyncGenerator
         )
     }
 
     pub const fn is_async(self) -> bool {
         matches!(
-            self,
-            Self::Async
-                | Self::AsyncMethod
-                | Self::AsyncArrow
-                | Self::AsyncGenerator
-                | Self::AsyncGeneratorMethod
+            self.shape(),
+            FunctionShape::Async | FunctionShape::AsyncGenerator
         )
     }
 

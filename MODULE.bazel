@@ -14,9 +14,43 @@ toolchains.toolchain(
     use_rust_redist = False,
     version = "1.98.1",
 )
-use_repo(toolchains, "default_rust_toolchains")
+toolchains.toolchain(
+    name = "coverage_rust_toolchains",
+    edition = "2024",
+    rust_analyzer_version = "1.98.1",
+    rustfmt_version = "1.98.1",
+    use_rust_redist = False,
+    version = "nightly/2026-07-01",
+)
+use_repo(toolchains, "coverage_rust_toolchains", "default_rust_toolchains")
 
-register_toolchains("//build/toolchains:all", "@default_rust_toolchains//rustfmt:all")
+register_toolchains(
+    "//build/toolchains:all",
+    "@default_rust_toolchains//rustfmt:all",
+    "@coverage_rust_toolchains//rustfmt:all",
+)
+
+# Select this sysroot only in the coverage configuration. An unconditional
+# selector in the main repository would fetch it even for a normal //... build.
+coverage_std = use_repo_rule("@rules_rs//rs/private:stdlib_repository.bzl", "stdlib_repository")
+
+coverage_std(
+    name = "coverage_std",
+    iso_date = "2026-07-01",
+    sha256 = "3504125a71a2cfbee70478f058b2de96a36f6b4a81046d2cec73ce2b59cbc2c6",
+    triple = "x86_64-unknown-linux-gnu",
+    urls = ["https://static.rust-lang.org/dist/{}.tar.xz"],
+    version = "nightly",
+)
+
+# Branch maps and profiles use the LLVM release distributed with this rustc.
+rust_llvm_tools = use_repo_rule("//build/toolchains:llvm_tools.bzl", "rust_llvm_tools")
+
+rust_llvm_tools(
+    name = "coverage_llvm",
+    date = "2026-07-01",
+    sha256 = "5adf18f64c81ad1a94cbb4bbe4745683aad99f25db175742b9daa968062a4765",
+)
 
 register_toolchains("@llvm//toolchain:all")
 

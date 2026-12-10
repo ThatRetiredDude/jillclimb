@@ -100,21 +100,21 @@ impl Realm {
 }
 
 struct Clock {
-    reads: AtomicUsize,
-    millis: AtomicI64,
+    timer: Timer,
     cancelled: Arc<AtomicBool>,
     on_write: Arc<AtomicBool>,
-    pending: bool,
 }
 
 impl Clock {
     fn new(millis: i64) -> Self {
         Self {
-            reads: AtomicUsize::new(0),
-            millis: AtomicI64::new(millis),
+            timer: Timer {
+                reads: AtomicUsize::new(0),
+                millis: AtomicI64::new(millis),
+                pending: false,
+            },
             cancelled: Arc::default(),
             on_write: Arc::default(),
-            pending: false,
         }
     }
 }
@@ -125,8 +125,26 @@ impl Host for Clock {
     fn cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
+}
 
-    fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> {
+impl jillclimb_clock::ClockHost<<Local as Host>::Error> for Clock {
+    type Clock = Timer;
+
+    fn clock(&self) -> &Self::Clock {
+        &self.timer
+    }
+}
+
+struct Timer {
+    reads: AtomicUsize,
+    millis: AtomicI64,
+    pending: bool,
+}
+
+impl jillclimb_clock::Clock for Timer {
+    type Error = <Local as Host>::Error;
+
+    fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Self::Error>> + Send {
         self.reads.fetch_add(1, Relaxed);
         poll_fn(|_| {
             if self.pending {
@@ -368,8 +386,8 @@ fn explicit_clock() {
         .unwrap(),
         rendered
     );
-    assert_eq!(host.reads.load(Relaxed), 3);
-    host.millis.store(i64::MAX, Relaxed);
+    assert_eq!(host.timer.reads.load(Relaxed), 3);
+    host.timer.millis.store(i64::MAX, Relaxed);
     assert!(matches!(
         invoke(DateMethod::Now, Value::Undefined, None, &[]),
         Err(Fault::InvalidState)
@@ -401,10 +419,8 @@ fn denied_clock() {
 #[test]
 fn suspended_clock() {
     for policy in [Policy::default(), Policy::permissive()] {
-        let host = Clock {
-            pending: true,
-            ..Clock::new(0)
-        };
+        let mut host = Clock::new(0);
+        host.timer.pending = true;
         let mut budget = Budget::new(&policy);
         let mut heap = Heap::new();
         let call = Call {
@@ -433,7 +449,7 @@ fn suspended_clock() {
             }
         }
         assert_eq!(budget.used(Resource::Fuel), 2);
-        assert_eq!(host.reads.load(Relaxed), 2);
+        assert_eq!(host.timer.reads.load(Relaxed), 2);
     }
 }
 

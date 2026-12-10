@@ -61,31 +61,19 @@ impl Resume {
                 let prototype = heap.intrinsic(Intrinsic::IteratorHelperPrototype)?;
                 pin!(heap.reserve(host, budget, 1, 0)).await?;
                 let kind = ObjectKind::IteratorHelper(State::Buffered(buffer));
-                let id = heap.create_object(host, budget, kind, Some(prototype))?;
-                return Ok(return_object(id));
+                return heap
+                    .create_object(host, budget, kind, Some(prototype))
+                    .map(return_object);
             }
             Work::Report(helper, output) => (helper, output),
         };
-        let (slots, units) = output.capacity(registers.len()).ok_or(Fault::Overflow)?;
+        let Some((slots, units)) = output.capacity(registers.len()) else {
+            return Err(Fault::Overflow);
+        };
         pin!(heap.reserve(host, budget, slots, units)).await?;
-        let mut batch = heap.batch();
-        let done = matches!(output, Output::Done);
-        let value = if done {
-            Value::Undefined
-        } else {
-            Value::Object(array_from_list(host, budget, &mut batch, registers)?)
-        };
-        let result = realms.create(host, budget, &mut batch, value, done)?;
-        // A final partial row exhausts its source. Neither next nor
-        // return may step or close that source again.
-        let state = if let Output::Full(mut buffer) = output {
-            buffer.kind = retain(host, budget, &mut batch, buffer.kind, registers)?;
-            State::Buffered(buffer)
-        } else {
-            State::Completed
-        };
-        batch.commit_kind(host, budget, helper, ObjectKind::IteratorHelper(state))?;
-        Ok(return_object(result))
+        output
+            .publish(host, budget, heap, realms, helper, registers)
+            .map(return_object)
     }
 }
 
@@ -183,6 +171,39 @@ impl Output {
                 .checked_add(history)?,
             units.checked_add(jillclimb_iterator_result::UNITS)?,
         ))
+    }
+
+    /// Commit the row and its retained history together after storage is reserved.
+    fn publish<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        realms: Resumption,
+        helper: ObjectId,
+        registers: &[Value],
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let mut batch = heap.batch();
+        let done = matches!(self, Self::Done);
+        let value = if done {
+            Value::Undefined
+        } else {
+            Value::Object(array_from_list(host, budget, &mut batch, registers)?)
+        };
+        let result = realms.create(host, budget, &mut batch, value, done)?;
+        // A final partial row exhausts its source. Neither next nor
+        // return may step or close that source again.
+        let state = if let Self::Full(mut buffer) = self {
+            buffer.kind = retain(host, budget, &mut batch, buffer.kind, registers)?;
+            State::Buffered(buffer)
+        } else {
+            State::Completed
+        };
+        batch.commit_kind(host, budget, helper, ObjectKind::IteratorHelper(state))?;
+        Ok(result)
     }
 }
 

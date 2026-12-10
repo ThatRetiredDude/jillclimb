@@ -14,7 +14,9 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_binary::{ElementType, Numeric};
 use jillclimb_buffer_span::{Overlap, Span};
-use jillclimb_buffers::{BufferHost, BufferId, BufferSlot, Buffers, Prepared, SharedMemory};
+use jillclimb_buffers::{
+    BufferHost, BufferId, BufferSlot, Buffers, Prepared, Resized, SharedMemory,
+};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_snapshot::{
     Atom, Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer,
@@ -446,6 +448,61 @@ fn cancellation_at_every_transfer_boundary() {
                 }
             }
             assert!(succeeded);
+        }
+    }
+}
+
+/// Larger resizes still poll during the copy. An interrupted copy drops
+/// the replacement, preserves the live block and never refunds spent fuel.
+#[test]
+fn cancellation_during_resize() {
+    const OLD: usize = 1023;
+    let shape = Buffer::new(OLD, Some(4097)).unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut last = 0;
+        for size in [1024, 4097] {
+            let next = shape.resized(size).unwrap();
+            let mut completed = None;
+            let mut charged = false;
+            for cutoff in 0..64 {
+                let host = TestHost::default();
+                let mut budget = Budget::new(&policy);
+                let mut store = Buffers::new();
+                let id = finish(store.prepare(&host, &mut budget, shape))
+                    .unwrap()
+                    .commit()
+                    .unwrap();
+                store.get_mut(id).unwrap().1.fill(29);
+                let spent = budget.used(Resource::Fuel);
+                *host.cancel_after.lock().unwrap() = Some(cutoff);
+                let result = finish(store.resize(&host, &mut budget, id, next));
+                *host.cancel_after.lock().unwrap() = None;
+                let (current, bytes) = store.get(id).unwrap();
+                assert!(bytes[..OLD].iter().all(|b| *b == 29));
+                host.check(&budget, SLOT + bytes.len());
+                if result == Err(Fault::Cancelled) {
+                    assert_eq!(current, shape);
+                    assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+                    let fuel = budget.used(Resource::Fuel);
+                    if fuel == spent {
+                        assert!(!charged);
+                    } else {
+                        assert_eq!(fuel, spent + size);
+                        charged = true;
+                    }
+                } else {
+                    assert_eq!(result, Ok(Resized::Complete));
+                    assert!(charged);
+                    assert_eq!(current, next);
+                    assert!(bytes[OLD..].iter().all(|b| *b == 0));
+                    assert_eq!(budget.used(Resource::Fuel), spent + size);
+                    completed = Some(cutoff);
+                    break;
+                }
+            }
+            let checkpoints = completed.unwrap();
+            assert!(checkpoints > last);
+            last = checkpoints;
         }
     }
 }

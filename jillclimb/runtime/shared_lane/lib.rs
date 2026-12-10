@@ -4,7 +4,7 @@
 use core::ops::Range;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Cancellation, Resource, Stop};
 
 /// A nonempty byte range contained in one atomic word. All widths and
 /// ordinary guest accesses use the same underlying Rust atomics.
@@ -49,24 +49,26 @@ impl<'a> Lane<'a> {
 
     /// Store low bits without losing changes to adjacent bytes, including
     /// bytes that a concurrent growth operation has just made visible.
-    pub fn store<H>(self, host: &H, budget: &mut Budget, bits: u64) -> Result<(), Fault<H::Error>>
-    where
-        H: Host,
-    {
+    pub fn store(
+        self,
+        cancel: &impl Cancellation,
+        budget: &mut Budget,
+        bits: u64,
+    ) -> Result<(), Stop> {
         if let Some(word) = self.word() {
-            budget.check(host)?;
+            budget.poll(cancel)?;
             word.store(bits);
             return Ok(());
         }
         let mut previous = self.word.load(SeqCst);
-        budget.check(host)?;
+        budget.poll(cancel)?;
         loop {
             let next = self.merge(previous, bits);
             match self.word.compare_exchange(previous, next, SeqCst, SeqCst) {
                 Ok(_) => return Ok(()),
                 Err(current) => previous = current,
             }
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.spend(cancel, Resource::Fuel, 1)?;
         }
     }
 

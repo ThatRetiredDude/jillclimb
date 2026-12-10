@@ -4,7 +4,10 @@
 use core::convert::Infallible;
 use core::str;
 
-use jillclimb_number_data::{CurrencyPattern, LABEL_WIDTH, Patterns, Placement, Table};
+use jillclimb_number_data::{
+    CurrencyPattern, LABEL_WIDTH, Label, Negative, Patterns, PercentPlacement, Placement, Symbols,
+    Table,
+};
 use jillclimb_number_round::{Invalid, Magnitude, Rounded, WIDTH};
 use jillclimb_number_style::{
     CurrencyDisplay, CurrencySign, Notation, Options, PluralCategory, PluralKind, PluralLocale,
@@ -161,11 +164,7 @@ impl<'a> Localized<'a> {
         if let Some(other) = end {
             let right = other.affixes(table)?;
             let scaled = self.has_compact_scale();
-            let sharing = left.sharing(
-                right,
-                self.options.system,
-                scaled || other.has_compact_scale(),
-            );
+            let sharing = left.sharing(right, self.symbols(), scaled || other.has_compact_scale());
             let start = if sharing == Sharing::Both {
                 Source::Shared
             } else {
@@ -178,7 +177,7 @@ impl<'a> Localized<'a> {
             }
             let separate = match sharing {
                 Sharing::Neither => left != Affixes::EMPTY,
-                Sharing::Suffix => right.sign != Mark::None,
+                Sharing::Suffix => right.sign != Mark::Unsigned(""),
                 Sharing::Both => false,
             };
             let separator = if scaled || separate {
@@ -257,26 +256,33 @@ impl<'a> Localized<'a> {
     }
 
     fn affixes<E>(&self, table: &'static Table) -> Result<Affixes<'_>, Fault<E>> {
-        let mut pattern = self.currency_pattern(table);
-        if pattern.is_some_and(|p| !p.parentheses) && self.has_compact_scale() {
+        let symbols = self.symbols();
+        let mut pattern = self.currency_pattern();
+        if let Some(base) = pattern
+            && self.has_compact_scale()
+            && !matches!(base.negative, Negative::Parentheses(_))
+        {
             // A compact pattern can adjust regional placement. Preserve
             // the enclosing accounting pattern selected by currencySign.
-            pattern = Some(&table.standard);
+            pattern = Some(symbols.compact);
         }
         let sign = if !self.show_sign() {
-            Mark::None
+            Mark::Unsigned(pattern.map_or("", |p| p.unsigned))
         } else if !self.negative {
-            Mark::Plus
-        } else if pattern.is_some_and(|p| p.parentheses) {
-            Mark::Parentheses
+            Mark::Plus(pattern.map_or(&symbols.plus, |p| &p.plus))
+        } else if let Some(pattern) = pattern {
+            match &pattern.negative {
+                Negative::Minus(mark) => Mark::Minus(mark),
+                Negative::Parentheses(open) => Mark::Parentheses(open),
+            }
         } else {
-            Mark::Minus
+            Mark::Minus(&symbols.minus)
         };
         let symbol = match self.options.style {
             Style::Percent => Symbol::Percent(if self.options.system == System::Arab {
-                ""
+                PercentPlacement::Suffix
             } else {
-                table.percent_space
+                table.percent
             }),
             Style::Decimal
             | Style::Unit { .. }
@@ -294,19 +300,23 @@ impl<'a> Localized<'a> {
                     _ => code,
                 };
                 let pattern = pattern.ok_or(Fault::InvalidState)?;
+                // CLDR currencySpacing separates an alphabetic edge
+                // or period when it would abut a finite numeral.
+                let alphabetic = |edge: Option<char>| {
+                    matches!(self.amount, Amount::Finite(_) | Amount::Integer(..))
+                        && edge.is_some_and(|c| c.is_alphabetic() || c == '.')
+                };
                 match pattern.placement {
-                    Placement::Suffix => Symbol::Suffix(text),
+                    Placement::SpacedSuffix => Symbol::Suffix { text, spaced: true },
+                    Placement::Suffix => Symbol::Suffix {
+                        text,
+                        spaced: alphabetic(text.chars().next()),
+                    },
                     Placement::SpacedPrefix => Symbol::Prefix { text, spaced: true },
-                    Placement::Prefix => {
-                        // CLDR currencySpacing separates prefixes ending
-                        // in a letter or a period from a following digit.
-                        let spaced = matches!(self.amount, Amount::Finite(_) | Amount::Integer(..))
-                            && text
-                                .chars()
-                                .next_back()
-                                .is_some_and(|c| c.is_alphabetic() || c == '.');
-                        Symbol::Prefix { text, spaced }
-                    }
+                    Placement::Prefix => Symbol::Prefix {
+                        text,
+                        spaced: alphabetic(text.chars().next_back()),
+                    },
                 }
             }
         };
@@ -321,16 +331,20 @@ impl<'a> Localized<'a> {
     ) -> Result<(), Fault<E>> {
         let mut emit = |kind, text: &str| visit(kind, Part::Text(text), source);
         match affixes.sign {
-            Mark::None => {}
-            Mark::Plus => self.sign("plusSign", "+", &mut emit)?,
-            Mark::Minus => self.sign("minusSign", "-", &mut emit)?,
-            Mark::Parentheses => emit("literal", "(")?,
+            Mark::Unsigned("") => {}
+            Mark::Unsigned(prefix) | Mark::Parentheses(prefix) => emit("literal", prefix)?,
+            Mark::Plus(marks) => sign("plusSign", "+", marks, &mut emit)?,
+            Mark::Minus(marks) => sign("minusSign", "-", marks, &mut emit)?,
         }
-        if let Symbol::Prefix { text, spaced } = affixes.symbol {
-            emit("currency", text)?;
-            if spaced {
-                emit("literal", "\u{a0}")?;
+        match affixes.symbol {
+            Symbol::Prefix { text, spaced } => {
+                emit("currency", text)?;
+                if spaced {
+                    emit("literal", "\u{a0}")?;
+                }
             }
+            Symbol::Percent(PercentPlacement::Prefix) => self.percent_sign(&mut emit)?,
+            Symbol::None | Symbol::Suffix { .. } | Symbol::Percent(_) => {}
         }
         Ok(())
     }
@@ -343,30 +357,36 @@ impl<'a> Localized<'a> {
     ) -> Result<(), Fault<E>> {
         let mut emit = |kind, text: &str| visit(kind, Part::Text(text), source);
         match affixes.symbol {
-            Symbol::None | Symbol::Prefix { .. } => {}
-            Symbol::Suffix(text) => {
-                emit("literal", "\u{a0}")?;
+            Symbol::None | Symbol::Prefix { .. } | Symbol::Percent(PercentPlacement::Prefix) => {}
+            Symbol::Suffix { text, spaced } => {
+                if spaced {
+                    emit("literal", "\u{a0}")?;
+                }
                 emit("currency", text)?;
             }
-            Symbol::Percent(space) => {
-                let system = self.options.system;
-                if !space.is_empty() {
-                    emit("literal", space)?;
+            Symbol::Percent(placement) => {
+                if placement == PercentPlacement::SpacedSuffix {
+                    emit("literal", "\u{a0}")?;
                 }
-                if matches!(system, System::Arab | System::Arabext) {
-                    emit("percentSign", "٪")?;
-                    if system == System::Arab {
-                        emit("literal", "\u{61c}")?;
-                    }
-                } else {
-                    emit("percentSign", "%")?;
-                }
+                self.percent_sign(&mut emit)?;
             }
         }
-        if affixes.sign == Mark::Parentheses {
+        if matches!(affixes.sign, Mark::Parentheses(_)) {
             emit("literal", ")")?;
         }
         Ok(())
+    }
+
+    fn percent_sign<E>(
+        &self,
+        emit: &mut impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        let text = if matches!(self.options.system, System::Arab | System::Arabext) {
+            "٪"
+        } else {
+            "%"
+        };
+        sign("percentSign", text, &self.symbols().percent, emit)
     }
 
     pub const fn approximately_sign(&self) -> &'static str {
@@ -390,18 +410,16 @@ impl<'a> Localized<'a> {
             }
     }
 
-    fn currency_pattern(&self, table: &'static Table) -> Option<&'static CurrencyPattern> {
+    fn currency_pattern(&self) -> Option<&'static CurrencyPattern> {
         let Style::Currency { display, sign, .. } = self.options.style else {
             return None;
         };
         if display == CurrencyDisplay::Name {
             None
-        } else if self.options.system == System::Arab {
-            Some(&table.arabic)
         } else if sign == CurrencySign::Accounting {
-            Some(&table.accounting)
+            Some(self.symbols().accounting)
         } else {
-            Some(&table.standard)
+            Some(self.symbols().standard)
         }
     }
 
@@ -498,30 +516,15 @@ impl<'a> Localized<'a> {
         }
     }
 
-    // The sign can have different directional literals on either side.
-    fn sign<E>(
-        &self,
-        kind: &'static str,
-        text: &str,
-        emit: &mut impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
-    ) -> Result<(), Fault<E>> {
+    fn symbols(&self) -> &'static Symbols {
         let table = Table::get(self.options.locale);
-        let signs = if self.options.system == System::Arab {
+        if self.options.system == System::Arab {
             &table.arab
         } else if self.options.system == System::Arabext {
             &table.arabext
         } else {
-            return emit(kind, text);
-        };
-        let marks = if text == "-" { signs.minus } else { signs.plus };
-        if !marks.before.is_empty() {
-            emit("literal", marks.before)?;
+            &table.latn
         }
-        emit(kind, text)?;
-        if !marks.after.is_empty() {
-            emit("literal", marks.after)?;
-        }
-        Ok(())
     }
 
     fn finite<E>(
@@ -551,7 +554,7 @@ impl<'a> Localized<'a> {
                 if self.options.style == Style::Percent && self.options.system == System::Arab {
                     3
                 } else {
-                    self.currency_pattern(table)
+                    self.currency_pattern()
                         .map_or(table.secondary, |p| p.secondary)
                 };
             let width = secondary
@@ -579,16 +582,10 @@ impl<'a> Localized<'a> {
         match self.options.notation {
             Notation::Standard => {}
             Notation::Scientific | Notation::Engineering => {
-                let separator = if self.options.system == System::Arab {
-                    "اس"
-                } else if self.options.system == System::Arabext {
-                    "×۱۰^"
-                } else {
-                    "E"
-                };
-                emit("exponentSeparator", separator)?;
+                let symbols = self.symbols();
+                emit("exponentSeparator", symbols.exponential)?;
                 if power < 0 {
-                    self.sign("exponentMinusSign", "-", &mut emit)?;
+                    sign("exponentMinusSign", "-", &symbols.minus, &mut emit)?;
                 }
                 let mut digits = [0; 10];
                 let ascii = exponent(power, &mut digits)?;
@@ -634,33 +631,35 @@ struct Affixes<'a> {
 
 impl Affixes<'_> {
     const EMPTY: Self = Self {
-        sign: Mark::None,
+        sign: Mark::Unsigned(""),
         symbol: Symbol::None,
     };
 
-    fn sharing(self, other: Self, system: System, scaled: bool) -> Sharing {
+    fn sharing(self, other: Self, symbols: &Symbols, scaled: bool) -> Sharing {
         // A suffix separated from the numeral also applies to mixed
         // signs. Keep both minus signs to distinguish the two negatives
         // from a range ending in a positive number.
-        if matches!(self.symbol, Symbol::Percent(space) if !space.is_empty())
+        if self.symbol == Symbol::Percent(PercentPlacement::SpacedSuffix)
             && self.symbol == other.symbol
-            && (self.sign == Mark::Minus || other.sign == Mark::Minus)
+            && (matches!(self.sign, Mark::Minus(_)) || matches!(other.sign, Mark::Minus(_)))
         {
             return Sharing::Suffix;
         }
         // Enclose each scaled amount in its own accounting parentheses.
-        if self != other || (scaled && self.sign == Mark::Parentheses) {
+        if self != other || (scaled && matches!(self.sign, Mark::Parentheses(_))) {
             return Sharing::Neither;
         }
         // UTS #35 recommends repeating single-code-point symbols.
         let shareable = match self.symbol {
             Symbol::None => false,
-            Symbol::Suffix(_) => true, // Includes a separating space.
-            Symbol::Prefix { text, spaced } => {
-                self.sign != Mark::None || spaced || text.chars().nth(1).is_some()
+            Symbol::Suffix { text, spaced } | Symbol::Prefix { text, spaced } => {
+                self.sign != Mark::Unsigned("") || spaced || text.chars().nth(1).is_some()
             }
-            Symbol::Percent(space) => {
-                self.sign != Mark::None || system == System::Arab || !space.is_empty()
+            Symbol::Percent(placement) => {
+                self.sign != Mark::Unsigned("")
+                    || !symbols.percent.before.is_empty()
+                    || !symbols.percent.after.is_empty()
+                    || placement == PercentPlacement::SpacedSuffix
             }
         };
         if shareable {
@@ -680,18 +679,18 @@ enum Sharing {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Mark {
-    None,
-    Plus,
-    Minus,
-    Parentheses,
+    Unsigned(&'static str),
+    Plus(&'static Label),
+    Minus(&'static Label),
+    Parentheses(&'static str),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Symbol<'a> {
     None,
     Prefix { text: &'a str, spaced: bool },
-    Suffix(&'a str),
-    Percent(&'static str),
+    Suffix { text: &'a str, spaced: bool },
+    Percent(PercentPlacement),
 }
 
 #[derive(Clone, Copy)]
@@ -844,6 +843,23 @@ where
         fraction,
         u32::try_from(power).unwrap_or(0),
     ))
+}
+
+/// Directional literals belong to neither the sign nor the numeral.
+fn sign<E>(
+    kind: &'static str,
+    text: &str,
+    marks: &Label,
+    emit: &mut impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
+) -> Result<(), Fault<E>> {
+    if !marks.before.is_empty() {
+        emit("literal", marks.before)?;
+    }
+    emit(kind, text)?;
+    if !marks.after.is_empty() {
+        emit("literal", marks.after)?;
+    }
+    Ok(())
 }
 
 fn label<E>(

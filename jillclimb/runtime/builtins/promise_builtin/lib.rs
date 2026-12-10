@@ -6,7 +6,7 @@ use core::pin::pin;
 
 use jillclimb_bootstrap::guest_error;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_heap::{Heap, HeapHost, ObjectKind};
+use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, PromiseMethod, WellKnownSymbol};
 use jillclimb_jobs::{
     Callback, Callbacks, Capture, Function, Job, JobHost, Jobs, Promise, Reactions, Resolver,
@@ -739,7 +739,7 @@ where
 
     fn publish(&mut self, work: Create) -> Result<Action, Fault<H::Error>> {
         let mut batch = self.heap.batch();
-        let (cap, purpose) = match work {
+        let action = match work {
             Create::Intrinsic(Purpose::Settle(result, original)) => {
                 let prototype = batch.intrinsic(Intrinsic::PromisePrototype)?;
                 let pair = new_promise(self.host, self.budget, &mut batch, prototype)?;
@@ -747,9 +747,12 @@ where
                 return self.resolve(pair, result, Delivery::Promise(pair.promise(), original));
             }
             Create::Intrinsic(purpose) => {
-                (new_capability(self.host, self.budget, &mut batch)?, purpose)
+                let cap = new_capability(self.host, self.budget, &mut batch)?;
+                return Self::complete(self.host, self.budget, self.jobs, batch, cap, purpose);
             }
-            Create::Captured(cap, purpose) => (cap, purpose),
+            Create::Captured(cap, purpose) => {
+                return Self::complete(self.host, self.budget, self.jobs, batch, cap, purpose);
+            }
             Create::Finally {
                 source,
                 ctor,
@@ -757,35 +760,25 @@ where
             } => {
                 let [fulfilled, rejected] =
                     Functions::new(self.host, self.budget, &mut batch)?.finally(ctor, callback)?;
-                self.budget.check(self.host)?;
-                batch.commit();
-                return Ok(Action::then(
+                Action::then(
                     Value::Object(source),
                     Value::Object(fulfilled),
                     Some(Value::Object(rejected)),
-                ));
+                )
             }
             Create::Thunk { promise, original } => {
                 let thunk = Functions::new(self.host, self.budget, &mut batch)?.thunk(original)?;
-                self.budget.check(self.host)?;
-                batch.commit();
-                return Ok(Action::then(
-                    Value::Object(promise),
-                    Value::Object(thunk),
-                    None,
-                ));
+                Action::then(Value::Object(promise), Value::Object(thunk), None)
             }
             Create::Custom(ctor, purpose) => {
                 let executor = Functions::new(self.host, self.budget, &mut batch)?.executor()?;
-                self.budget.check(self.host)?;
-                batch.commit();
-                return Ok(Action::Yield(Step::Forward {
+                Action::Yield(Step::Forward {
                     callee: ctor,
                     receiver: Value::Undefined,
                     new_target: Some(ctor),
                     args: jillclimb_call::Source::Values(Arguments::One(Value::Object(executor))),
                     resume: Resume(Next::Capability { executor, purpose }),
-                }));
+                })
             }
             Create::Construct {
                 prototype,
@@ -794,9 +787,7 @@ where
                 let pair = new_promise(self.host, self.budget, &mut batch, prototype)?;
                 let callbacks =
                     Functions::new(self.host, self.budget, &mut batch)?.callbacks(pair)?;
-                self.budget.check(self.host)?;
-                batch.commit();
-                return Ok(Action::call(
+                Action::call(
                     executor,
                     Value::Undefined,
                     arguments(callbacks),
@@ -804,9 +795,24 @@ where
                         pair,
                         returns: Delivery::Promise(pair.promise(), None),
                     },
-                ));
+                )
             }
         };
+        self.budget.check(self.host)?;
+        batch.commit();
+        Ok(action)
+    }
+
+    /// A native capability and an already captured pair have the same
+    /// continuation. Keep an unpublished batch live through attachment.
+    fn complete(
+        host: &H,
+        budget: &mut Budget,
+        jobs: &mut Jobs<H>,
+        mut batch: Batch<'_, H>,
+        cap: Capability,
+        purpose: Purpose,
+    ) -> Result<Action, Fault<H::Error>> {
         match purpose {
             Purpose::Settle(result, original) => Ok(settlement_call(
                 cap.callbacks,
@@ -818,7 +824,7 @@ where
                 iterable,
                 kind,
             } => {
-                self.budget.check(self.host)?;
+                budget.check(host)?;
                 batch.commit();
                 Ok(Action::Iterate(jillclimb_promise_iterate::Task::Start {
                     ctor,
@@ -833,19 +839,12 @@ where
                     rejected: then.rejected,
                     capability: Some(cap.callbacks),
                 };
-                attach(
-                    self.host,
-                    self.budget,
-                    batch,
-                    self.jobs,
-                    then.source,
-                    reactions,
-                )?;
+                attach(host, budget, batch, jobs, then.source, reactions)?;
                 Ok(Action::returned(Value::Object(cap.promise)))
             }
             Purpose::WithResolvers => {
-                let record = with_resolvers(self.host, self.budget, &mut batch, cap)?;
-                self.budget.check(self.host)?;
+                let record = with_resolvers(host, budget, &mut batch, cap)?;
+                budget.check(host)?;
                 batch.commit();
                 Ok(Action::returned(Value::Object(record)))
             }
@@ -928,7 +927,7 @@ where
                 Next::Finally { ctor, original },
             )
         }
-        Function::Element(e) => Action::Element(e.id, false, call.arg(0)),
+        Function::Element(e) => Action::Element(e.id(), false, call.arg(0)),
         Function::RejectElement(id) => Action::Element(id, true, call.arg(0)),
         Function::Thunk(Settlement::Fulfilled(value)) => Action::returned(value),
         Function::Thunk(Settlement::Rejected(reason)) => Action::thrown(reason),

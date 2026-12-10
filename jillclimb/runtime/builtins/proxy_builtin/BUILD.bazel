@@ -3,18 +3,23 @@ load("//build:rust.bzl", "interpreter_library")
 interpreter_library(
     name = "proxy_builtin",
     src = "lib.rs",
+    forbidden_deps = [
+        "//jillclimb/runtime/frames",
+        "//jillclimb/runtime/realm_permission",
+        "//jillclimb/runtime/registers",
+    ],
     visibility = [
         "//jillclimb:__subpackages__",
         "//tests/suites/proxy_builtin:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/constructors",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
         "//jillclimb/runtime/property",
         "//jillclimb/runtime/value",
-        "//jillclimb/runtime/vm_forward",
     ],
 )

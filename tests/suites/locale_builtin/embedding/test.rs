@@ -75,20 +75,26 @@ fn numbering_system_preference() {
         const NF = Intl.NumberFormat;
         const get = Intl.Locale.prototype.getNumberingSystems;
         const options = {localeMatcher: "lookup"};
-        const names = ["zh-Hant-TW", "sr-Latn", "en-IN-x-u-nu-thai", "zz-Qaaa-ZZ"];
+        const names = ["zh-Hant-TW", "sr-Latn", "en-IN-x-u-nu-thai", "zz-Qaaa-ZZ",
+            "ar", "ar-SS", "AR-ss-1901", "ar-SS-u-ca-islamic", "ar-SS-x-u-nu-latn"];
         for (const name of names) {
             const expected = NF.supportedLocalesOf(name, options).length
                 ? new NF(name, options).resolvedOptions().numberingSystem : "latn";
             const list = get.call(new Intl.Locale(name));
             if (list.length !== 1 || list[0] !== expected) throw name;
         }
+        const regional = new Intl.Locale("ar-SS");
+        const explicit = new Intl.Locale("ar-SS-u-nu-latn");
         const loc = new Intl.Locale("zz-u-nu-arab", {numberingSystem: "unknown"});
         Object.defineProperty(loc, "numberingSystem", {get() { throw 1; }});
         Object.defineProperty(Intl, "NumberFormat", {get() { throw 2; }});
         const first = get.call(loc);
         first[0] = "changed";
         const fresh = get.call(loc);
+        get.call(regional)[0] = "changed";
         fresh.length === 1 && fresh[0] === "unknown" && first !== fresh
+            && regional.numberingSystem === undefined && get.call(regional)[0] === "arab"
+            && get.call(explicit)[0] === "latn"
             && get.call(new Intl.Locale("zz-Qaaa-ZZ"))[0] === "latn"
     "#,
     );

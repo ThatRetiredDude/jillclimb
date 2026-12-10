@@ -436,3 +436,68 @@ fn intercepted_metadata() {
         assert_eq!(heap.string(id).unwrap(), b"bound name".map(u16::from));
     }
 }
+
+/// Copying metadata without a prefix preserves an inherited string name,
+/// skips an inherited length and substitutes an empty name for other values.
+#[test]
+fn unprefixed_copy() {
+    use jillclimb_function_builtin::{Metadata, MetadataStep, ReadMetadata};
+    let mut budget = Budget::new(&Policy::default());
+    let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
+    let parent = heap.intrinsic(Intrinsic::Date).unwrap();
+    let kind = ObjectKind::Builtin(Builtin::Function(FunctionMethod::Call));
+    ready(heap.reserve(&Local, &mut budget, 1, 0)).unwrap();
+    let target = heap
+        .create_object(&Local, &mut budget, kind, Some(parent))
+        .unwrap();
+    for empty in [false, true] {
+        if empty {
+            ready(heap.reserve(&Local, &mut budget, 2, 4)).unwrap();
+            let name = heap.intern_str(&Local, &mut budget, "name").unwrap();
+            assert!(
+                heap.define(
+                    &Local,
+                    &mut budget,
+                    target,
+                    PropertyKey::String(name),
+                    Descriptor::data(Value::Null).into()
+                )
+                .unwrap()
+            );
+        }
+        let MetadataStep::Ready(fields) = ready(ReadMetadata::new(target).advance(
+            &Local,
+            &mut budget,
+            &mut heap,
+            Value::Undefined,
+        ))
+        .unwrap() else {
+            panic!("no getter is installed")
+        };
+        ready(heap.reserve(
+            &Local,
+            &mut budget,
+            Metadata::SLOTS + 1,
+            Metadata::KEY_UNITS,
+        ))
+        .unwrap();
+        let mut batch = heap.batch();
+        let copy = batch
+            .create_object(&Local, &mut budget, kind, None)
+            .unwrap();
+        fields
+            .define(&Local, &mut budget, &mut batch, copy)
+            .unwrap();
+        batch.commit();
+        assert!(field(&heap, &mut budget, copy, "length").same_value(Value::Number(0.0)));
+        let Value::String(name) = field(&heap, &mut budget, copy, "name") else {
+            panic!("missing copied name")
+        };
+        let expected = if empty { "" } else { "Date" };
+        assert!(
+            expected
+                .encode_utf16()
+                .eq(heap.string(name).unwrap().iter().copied())
+        );
+    }
+}

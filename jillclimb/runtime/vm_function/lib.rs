@@ -10,12 +10,12 @@ use jillclimb_bytecode::{
 use jillclimb_call::{ErrorKind, Source};
 use jillclimb_cursor::{Cursor, Receiver};
 use jillclimb_derived::Fields;
-use jillclimb_environment::EnvironmentHost;
+use jillclimb_environment::EnvironmentAccess;
 use jillclimb_functions::{Closure, Heritage};
 use jillclimb_heap::{ClassField, Heap, HeapHost, ObjectKind};
 use jillclimb_lexical::Bindings;
 use jillclimb_method::{Definition, FunctionName};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_programs::{ProgramHost, Programs};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 use jillclimb_vm_flow::{Input, Step};
@@ -39,7 +39,7 @@ impl FunctionAction {
         programs: &Programs<H>,
     ) -> Result<Step<Infallible>, Fault<H::Error>>
     where
-        H: HeapHost + EnvironmentHost + ProgramHost,
+        H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error> + ProgramHost,
         B: AsRef<[u8]>,
     {
         let host = bindings.host;
@@ -50,7 +50,9 @@ impl FunctionAction {
                 // Verify the parent again. An imported instruction need not
                 // have obtained its operands through PrepareHeritage.
                 if let Some(Heritage::Constructor { parent, .. }) = heritage
-                    && !jillclimb_vm_forward::is_constructor(host, budget, heap, programs, parent)?
+                    && !jillclimb_constructors::is_constructor(
+                        host, budget, heap, programs, parent,
+                    )?
                 {
                     return Ok(Step::Error(ErrorKind::Type));
                 }
@@ -159,7 +161,7 @@ impl Initializer {
         let instance = matches!(self, Self::Instance(_));
         let meta = initializer_meta(program, class, closure.function, instance)
             .ok_or(Fault::InvalidState)?;
-        let (slots, units) = Closure::capacity(meta)?;
+        let (slots, units) = Closure::capacity(meta.kind);
         let slots = slots
             .checked_add(usize::from(instance))
             .ok_or(Fault::Overflow)?;
@@ -199,7 +201,7 @@ pub fn prototype_key<H>(
 where
     H: HeapHost + ProgramHost,
 {
-    if !jillclimb_vm_forward::is_constructor(host, budget, heap, programs, parent)? {
+    if !jillclimb_constructors::is_constructor(host, budget, heap, programs, parent)? {
         return Ok(None);
     }
     heap.find(host, budget, &b"prototype".map(u16::from))

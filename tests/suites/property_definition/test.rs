@@ -5,7 +5,7 @@
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
-use jillclimb_heap_test_host::{Local, ready};
+use jillclimb_heap_test_host::{Local, assert_intrinsic_error, ready};
 use jillclimb_intrinsic::{Builtin, Intrinsic, ReflectMethod, WellKnownSymbol};
 use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
 use jillclimb_property::{Change, Descriptor, Kind, Partial};
@@ -199,24 +199,27 @@ fn atomic_index_definition() {
 #[test]
 fn independent_numeric_conversions() {
     let mut realm = Realm::new();
-    for (first, second, expected, length) in [
-        (4_294_967_299.0, 3.0, TRUE, 3),
-        (1.2, 1.0, TRUE, 1),
-        (f64::NAN, -0.0, TRUE, 0),
-        (-1.0, f64::from(u32::MAX), TRUE, u32::MAX),
-        (2.0, 2.1, Error(ErrorKind::Range), u32::MAX),
-        (0.0, f64::NAN, Error(ErrorKind::Range), u32::MAX),
+    for (first, second, length) in [
+        (4_294_967_299.0, 3.0, Some(3)),
+        (1.2, 1.0, Some(1)),
+        (f64::NAN, -0.0, Some(0)),
+        (-1.0, f64::from(u32::MAX), Some(u32::MAX)),
+        (2.0, 2.1, None),
+        (0.0, f64::NAN, None),
     ] {
         let before = realm.length();
         let next = realm.start();
         let step = realm.resume(next, Ok(Value::Number(first)));
         let next = realm.call(step, realm.function);
         assert_eq!(realm.length(), before);
-        assert_eq!(
-            finish(realm.resume(next, Ok(Value::Number(second)))),
-            expected
-        );
-        assert_eq!(realm.length(), length);
+        let result = finish(realm.resume(next, Ok(Value::Number(second))));
+        if let Some(length) = length {
+            assert_eq!(result, TRUE);
+            assert_eq!(realm.length(), length);
+        } else {
+            assert_intrinsic_error(&realm.heap, result, ErrorKind::Range);
+            assert_eq!(realm.length(), before);
+        }
     }
 }
 

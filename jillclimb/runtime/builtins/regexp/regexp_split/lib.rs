@@ -7,9 +7,9 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Batch, Heap, HeapHost};
-use jillclimb_policy::{Budget, Fault, Reservation};
+use jillclimb_policy::{Budget, Fault, Host, Reservation};
 use jillclimb_regexp::Pattern;
-use jillclimb_regexp_exec::{MatchHost, MatchStack, native_exec};
+use jillclimb_regexp_exec::{MatchStack, RegExpAccess, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
 use jillclimb_regexp_index::advance;
 use jillclimb_regexp_instance::{IntrinsicClone, PatternSource};
@@ -41,7 +41,7 @@ impl Split<'_> {
         mut size: List,
     ) -> Result<(Batch<'h, H>, ObjectId), Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let mut stack = MatchStack::empty();
         pin!(self.collect(host, guard, heap, &mut stack, &mut size, false)).await?;
@@ -60,12 +60,12 @@ impl Split<'_> {
         host: &H,
         guard: &mut Reservation<'_>,
         heap: &mut Heap<H>,
-        stack: &mut MatchStack<H>,
+        stack: &mut MatchStack<H::MatchBuffer>,
         list: &mut List,
         writing: bool,
     ) -> Result<(), Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let size = list.subject(heap)?.len();
         let full_unicode = self.pattern.flags().full_unicode();
@@ -125,7 +125,7 @@ pub async fn call<H>(
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let Value::Object(receiver) = call.receiver else {
@@ -160,8 +160,11 @@ where
         budget.check(host)?;
         return Ok(SYNTAX_ERROR);
     };
-    let (mut slots, mut guard) = pin!(pattern.reserve(host, budget)).await?;
-    let parsed = pattern.parse(host, &mut guard, slots.as_mut())?;
+    let (pattern, mut slots, mut guard) = pin!(pattern.reserve(host, budget)).await?;
+    let parsed = match pattern.parse(host, &mut guard, slots.as_mut()) {
+        Ok(pattern) => pattern,
+        Err(error) => return Err(error.widen()),
+    };
     let Some(pattern) = parsed else {
         drop((slots, guard));
         budget.check(host)?;

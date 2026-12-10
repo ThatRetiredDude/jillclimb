@@ -1,0 +1,18 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "regexp_stack",
+    src = "lib.rs",
+    visibility = [
+        "//jillclimb/runtime/builtins/regexp/regexp_exec:__pkg__",
+        "//jillclimb/runtime/builtins/regexp/regexp_replace:__pkg__",
+        "//tests/suites/regexp/regexp_stack:__pkg__",
+    ],
+    deps = [
+        "//jillclimb/runtime/builtins/regexp",
+        "//jillclimb/runtime/builtins/regexp/regexp_host",
+        "//jillclimb/runtime/builtins/regexp/regexp_match",
+        "//jillclimb/runtime/heap_storage",
+        "//jillclimb/runtime/policy",
+    ],
+)

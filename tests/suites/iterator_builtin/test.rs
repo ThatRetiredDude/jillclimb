@@ -283,3 +283,21 @@ fn intercepted_prototype_setters() {
     "#,
     );
 }
+
+/// Exhaustion before reduce finds an accumulator explains the missing
+/// initial value. An explicit undefined supplies one without reading value.
+#[test]
+fn empty_reduction_reports_missing_initial_value() {
+    check(
+        r#"
+        let log = '';
+        const get = {next() {log += 'n'; return {done:true, get value(){throw 1}}},
+                     return(){log += 'r'; throw 2}};
+        const f = function(){throw 3};
+        let missing;
+        try {Iterator.prototype.reduce.call(get,f)} catch (e) {missing = e}
+        missing instanceof TypeError && missing.message.includes('no initial value') &&
+            Iterator.prototype.reduce.call(get,f,undefined) === undefined && log === 'nn';
+        "#,
+    );
+}

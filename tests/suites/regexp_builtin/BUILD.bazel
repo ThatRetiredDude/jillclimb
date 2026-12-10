@@ -36,3 +36,15 @@ host_test(
         "//tests/conformance/host",
     ],
 )
+
+host_test(
+    name = "provider_test",
+    src = "provider.rs",
+    deps = [
+        "//jillclimb",
+        "//jillclimb/runtime/builtins/regexp/regexp_host",
+        "//jillclimb/runtime/bytecode",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)

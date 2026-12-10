@@ -5,7 +5,7 @@ use std::collections::TryReserveError;
 use std::convert::Infallible;
 use std::error::Error;
 use std::slice::Iter;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use jillclimb_cache::import_with_budget;
 use jillclimb_host::{Local, run};
@@ -19,11 +19,28 @@ use jillclimb_interpreter::{
     Resource, Value, compile, export_cache, import_cache,
 };
 
+use jillclimb_snapshot_examples::{Encoding, Output};
+
 const RETURN: CacheRecord<'static> =
     CacheRecord::Instruction(Instruction::Return { src: Register(0) });
 
-#[derive(Default)]
-struct Services(Mutex<Vec<Capability>>);
+struct Services {
+    timer: RecordedClock,
+    source: RecordedEntropy,
+}
+
+impl Default for Services {
+    fn default() -> Self {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        Self {
+            timer: RecordedClock {
+                events: Arc::clone(&events),
+                millis: 17,
+            },
+            source: RecordedEntropy(events),
+        }
+    }
+}
 
 impl Host for Services {
     type Error = TryReserveError;
@@ -31,11 +48,42 @@ impl Host for Services {
     fn cancelled(&self) -> bool {
         false
     }
+}
+
+impl jillclimb_interpreter::ClockHost<TryReserveError> for Services {
+    type Clock = RecordedClock;
+
+    fn clock(&self) -> &Self::Clock {
+        &self.timer
+    }
+}
+
+struct RecordedClock {
+    events: Arc<Mutex<Vec<Capability>>>,
+    millis: i64,
+}
+
+impl jillclimb_interpreter::Clock for RecordedClock {
+    type Error = TryReserveError;
 
     async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        self.0.lock().unwrap().push(Capability::Clock);
-        Ok(Some(17))
+        self.events.lock().unwrap().push(Capability::Clock);
+        Ok(Some(self.millis))
     }
+}
+
+impl jillclimb_interpreter::EntropyHost<TryReserveError> for Services {
+    type Entropy = RecordedEntropy;
+
+    fn entropy(&self) -> &Self::Entropy {
+        &self.source
+    }
+}
+
+struct RecordedEntropy(Arc<Mutex<Vec<Capability>>>);
+
+impl jillclimb_interpreter::Entropy for RecordedEntropy {
+    type Error = TryReserveError;
 
     async fn random_bits(&self) -> Result<Option<u64>, Self::Error> {
         self.0.lock().unwrap().push(Capability::Random);
@@ -45,7 +93,7 @@ impl Host for Services {
 
 impl ExtensionHost for Services {}
 
-jillclimb_host::implement_storage!(Services);
+jillclimb_host::implement_storage!(Services; clock, entropy);
 
 struct Tape<'a> {
     records: Iter<'a, CacheRecord<'a>>,
@@ -215,7 +263,7 @@ fn capabilities_belong_to_the_realm() {
         &mut export_cache(&compiled),
     ))
     .unwrap();
-    assert!(producer.0.lock().unwrap().is_empty());
+    assert!(producer.source.0.lock().unwrap().is_empty());
     for program in [&compiled, &imported] {
         let host = Services::default();
         let granted = Realm::new(&host, &Policy::default());
@@ -224,7 +272,7 @@ fn capabilities_belong_to_the_realm() {
             Err(ExecutionError::Exception(Value::Number(34.5)))
         ));
         assert_eq!(
-            host.0.lock().unwrap().as_slice(),
+            host.source.0.lock().unwrap().as_slice(),
             [Capability::Clock, Capability::Random, Capability::Clock]
         );
         let denied = Realm::new(&Local, &policy);
@@ -575,7 +623,11 @@ fn saved_reference_lifetime() {
     let name = ConstantId(0);
     let reference = Cursor(0);
     for op in [
-        Instruction::GetResolved { dst, reference },
+        Instruction::GetResolved {
+            dst,
+            reference,
+            strict: false,
+        },
         Instruction::WithBase { dst, reference },
         Instruction::PutResolved {
             reference,
@@ -973,5 +1025,180 @@ fn catch_entry() {
             reject("", &changed),
             CacheError::Fault(Fault::Bytecode(BytecodeError::ControlFlow))
         );
+    }
+}
+
+/// Cached code and a saved alias both use the executing realm's entropy
+/// provider. A guest catch cannot turn a denied request into a Number.
+#[test]
+fn restore_rebinds_entropy() {
+    restore_service_alias(
+        "let draw = Math.random; draw()",
+        Capability::Random,
+        0.5,
+        0.5,
+    );
+}
+
+/// A cached Date.now and a saved alias observe only the new realm's
+/// clock. Restore itself must not choose a provider or read time.
+#[test]
+fn restore_rebinds_clock() {
+    restore_service_alias("let draw = Date.now; draw()", Capability::Clock, 17.0, 29.0);
+}
+
+fn restore_service_alias(source: &str, capability: Capability, first: f64, second: f64) {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let options = CompileOptions::default();
+        let host = Services::default();
+        let compiled = run(compile(&host, source, options, &policy)).unwrap();
+        let cached = run(import_cache(
+            &Local,
+            source,
+            options,
+            &policy,
+            &mut export_cache(&compiled),
+        ))
+        .unwrap();
+        let resume = run(compile(
+            &Local,
+            "try { draw() } catch(e) { 99 }",
+            options,
+            &policy,
+        ))
+        .unwrap();
+        let producer = Realm::new(&host, &policy);
+        assert_eq!(
+            run(producer.execute(&cached)).unwrap(),
+            Value::Number(first)
+        );
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut saved = Output::new(encoding);
+            let checkpoint = producer.snapshot(&mut saved).unwrap();
+            let denied = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut saved.input(),
+            ))
+            .unwrap();
+            assert!(matches!(
+                run(denied.execute(&resume)),
+                Err(ExecutionError::Fault(Fault::MissingCapability(actual))) if actual == capability
+            ));
+            let mut replacement = Services::default();
+            replacement.timer.millis = 29;
+            let granted = run(Realm::restore(
+                &replacement,
+                &policy,
+                &checkpoint,
+                &mut saved.input(),
+            ))
+            .unwrap();
+            assert!(replacement.source.0.lock().unwrap().is_empty());
+            assert_eq!(
+                run(granted.execute(&resume)).unwrap(),
+                Value::Number(second)
+            );
+            assert_eq!(
+                replacement.source.0.lock().unwrap().as_slice(),
+                [capability]
+            );
+        }
+        assert_eq!(host.source.0.lock().unwrap().as_slice(), [capability]);
+    }
+}
+
+/// Earlier caches cannot activate the dormant object-scope instruction or
+/// claim strict read-site facts. Reject even records after a return.
+#[test]
+fn name_read_history() {
+    let dst = Register(0);
+    let name = ConstantId(0);
+    let mut info = header("");
+    info.layout = Layout {
+        registers: 3,
+        constants: 1,
+        instructions: 2,
+    };
+    info.sections.text_units = 1;
+    for version in 1..BYTECODE_VERSION {
+        info.version = version;
+        for op in [
+            Instruction::EnterWith { object: dst },
+            Instruction::LoadName {
+                dst,
+                name,
+                strict: true,
+            },
+            Instruction::TypeofName {
+                dst,
+                name,
+                strict: true,
+            },
+            Instruction::GetResolved {
+                dst,
+                reference: Cursor(0),
+                strict: true,
+            },
+        ] {
+            let rows = [
+                CacheRecord::Header(info),
+                CacheRecord::Unit(u16::from(b'x')),
+                CacheRecord::Constant(Constant::String(Text { start: 0, len: 1 })),
+                RETURN,
+                CacheRecord::Instruction(op),
+            ];
+            assert_eq!(reject("", &rows), CacheError::Version);
+        }
+    }
+}
+
+/// Computed class keys use strict reads even in a sloppy script. In a
+/// strict program the frame already supplies that fact for every read.
+#[test]
+fn name_read_sites_survive_cache_reuse() {
+    let source = "let key = 8; class C { [key](){} [typeof key](){} [++key](){} } key;";
+    let policy = Policy::default();
+    for (goal, strict) in [
+        (Goal::Script, false),
+        (Goal::Script, true),
+        (Goal::Module, false),
+    ] {
+        let options = CompileOptions { goal, strict };
+        let original = run(compile(&Local, source, options, &policy)).unwrap();
+        let imported = run(import_cache(
+            &Local,
+            source,
+            options,
+            &policy,
+            &mut export_cache(&original),
+        ))
+        .unwrap();
+        for program in [&original, &imported] {
+            let mut reads = Vec::new();
+            for index in 0..program.layout().instructions {
+                match program.instruction(Target(index)).unwrap() {
+                    Instruction::LoadName { strict, .. } => reads.push(("read", strict)),
+                    Instruction::TypeofName { strict, .. } => reads.push(("typeof", strict)),
+                    Instruction::GetResolved { strict, .. } => reads.push(("update", strict)),
+                    _ => {}
+                }
+            }
+            let site = goal == Goal::Script && !strict;
+            assert_eq!(
+                reads,
+                [
+                    ("read", site),
+                    ("typeof", site),
+                    ("update", site),
+                    ("read", false)
+                ]
+            );
+            if goal == Goal::Script {
+                let realm = Realm::new(&Local, &policy);
+                assert_eq!(run(realm.execute(program)).unwrap(), Value::Number(9.0));
+            }
+        }
     }
 }

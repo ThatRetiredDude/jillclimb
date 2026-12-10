@@ -101,7 +101,7 @@ where
         }
         Ok(())
     })?;
-    heap.reserve(host, budget, size.slots, size.units).await?;
+    pin!(heap.reserve(host, budget, size.slots, size.units)).await?;
     if matches!(output, Output::Parts) {
         let mut batch = heap.batch();
         let parts = Parts::new(host, budget, &mut batch)?;

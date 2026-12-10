@@ -2,6 +2,7 @@
 #![no_std]
 
 use core::convert::Infallible;
+use core::error::Error;
 use core::pin::pin;
 
 use jillclimb_bytecode::{
@@ -9,9 +10,10 @@ use jillclimb_bytecode::{
     Sections,
 };
 use jillclimb_lower_binding::Scope;
-use jillclimb_lower_core::{Exit, Pass, Slot, Task};
+use jillclimb_lower_core::{Emitter, Exit, Pass, Slot, Task};
 use jillclimb_lower_function::{InferredName, Name};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_lower_ref::ResultUse;
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_syntax::{Id, Kind, Legacy, Node};
 
 /// Each lowering crate owns its steps. Store the destination in the same
@@ -43,13 +45,33 @@ macro_rules! steps {
 const COMPLETION: Register = Register(0);
 
 /// Scratch buffers must expose the same initialized slots through both views.
-pub trait LowerHost: CodeHost {
+pub trait LowerHost: Sync {
+    type Error: Error + Send + 'static;
     type LowerFrames: AsRef<[LowerFrame]> + AsMut<[LowerFrame]> + Send;
 
     fn lower_frames(
         &self,
         slots: usize,
     ) -> impl Future<Output = Result<Self::LowerFrames, Self::Error>> + Send;
+}
+
+/// Lowering selects temporary tasks separately from bytecode and verifier storage.
+pub trait LowerAccess: CodeHost {
+    type Lowering: LowerHost<Error: Into<Self::CodeError>>;
+
+    fn lowering_provider(&self) -> &Self::Lowering;
+}
+
+impl<H> LowerAccess for H
+where
+    H: CodeHost + LowerHost,
+    H::Error: Into<H::CodeError>,
+{
+    type Lowering = H;
+
+    fn lowering_provider(&self) -> &H {
+        self
+    }
 }
 
 /// One suspended operation on the lowering stack.
@@ -64,8 +86,6 @@ impl Default for LowerFrame {
 
 steps! {
     Core(Task),
-    Accessor(jillclimb_lower_class_method::Step),
-    Decorator(jillclimb_lower_decorator::Step),
     Class(jillclimb_lower_class::Step),
     Expression(jillclimb_lower_expr::Step),
     Function(jillclimb_lower_function::Step),
@@ -84,9 +104,9 @@ pub async fn lower<H>(
     source: &str,
     options: CompileOptions,
     nodes: &[Node],
-) -> Result<Program<H::BytecodeBuffer>, Fault<H::Error>>
+) -> Result<Program<H::BytecodeBuffer>, Fault<H::CodeError>>
 where
-    H: LowerHost,
+    H: LowerAccess,
 {
     let Some((root, children)) = nodes.split_last() else {
         return Err(Fault::InvalidState);
@@ -97,22 +117,11 @@ where
     ) {
         return Err(Fault::InvalidState);
     }
-    // A class decorator list and an auto-accessor each introduce two
-    // synthetic bodies in addition to their own suspended operation.
-    let mut slots = nodes.len();
-    for node in children {
-        if let Err(stop) = budget.spend(host, Resource::CompileWork, 1) {
-            return Err(stop.fault());
-        }
-        if matches!(node.kind, Kind::AutoAccessor | Kind::Decorators) {
-            let Some(total) = slots.checked_add(2) else {
-                return Err(Fault::Overflow);
-            };
-            slots = total;
-        }
-    }
+    let slots = nodes.len();
     let (mut storage, mut memory) =
-        pin!(budget.storage(host, slots, || host.lower_frames(slots))).await?;
+        pin!(budget.storage(host, slots, || host.lowering_provider().lower_frames(slots)))
+            .await
+            .map_err(|fault| fault.map_host(Into::into))?;
     // Keep one checked view across both passes and the intervening host call.
     let frames = storage.as_mut();
     if let Err(stop) = memory.poll(host) {
@@ -122,8 +131,9 @@ where
         return Err(Fault::Capacity);
     }
 
+    let strict = options.strict || options.goal == Goal::Module;
     let (layout, sections) = match run(
-        Pass::new(host, &mut memory, source, children, frames, None),
+        Pass::<Builder<H>, _>::new(host, &mut memory, source, strict, children, frames, None),
         root,
     ) {
         Ok(plan) => plan,
@@ -143,6 +153,7 @@ where
             host,
             &mut code,
             source,
+            strict,
             children,
             frames,
             Some(&mut builder),
@@ -158,12 +169,12 @@ where
 
 /// Both passes operate on reserved storage. Widen their faults at the
 /// boundary where a storage request can return a host error.
-fn run<H>(
-    mut pass: Pass<'_, H, LowerFrame>,
+fn run<W>(
+    mut pass: Pass<'_, W, LowerFrame>,
     root: &Node,
 ) -> Result<(Layout, Sections), Fault<Infallible>>
 where
-    H: LowerHost,
+    W: Emitter,
 {
     pass.push(COMPLETION, Task::Finish)?;
     let scope = if root.kind == Kind::Module {
@@ -174,8 +185,6 @@ where
     scope.start(&mut pass, COMPLETION, *root)?;
     while let Some(LowerFrame(step)) = pass.pop()? {
         match step {
-            Step::Accessor(dst, step) => step.resume(&mut pass, dst)?,
-            Step::Decorator(dst, step) => step.resume(&mut pass, dst)?,
             Step::Class(dst, step) => jillclimb_lower_class::resume(&mut pass, dst, step)?,
             Step::Member(dst, step) => jillclimb_lower_member::resume(&mut pass, dst, step)?,
             Step::Statement(dst, step) => jillclimb_lower_stmt::resume(&mut pass, dst, step)?,
@@ -223,8 +232,12 @@ where
                 Task::Computed(id, key) => {
                     named(&mut pass, dst, id, InferredName::Computed(key))?;
                 }
-                Task::Callee(id) => jillclimb_lower_member::capture(&mut pass, dst, id)?,
-                Task::Node(id) => {
+                Task::Node(id) | Task::Discard(id) => {
+                    let (id, result) = if matches!(task, Task::Discard(_)) {
+                        (pass.ungroup(id)?, ResultUse::Discard)
+                    } else {
+                        (id, ResultUse::Value)
+                    };
                     let node = pass.take(id)?;
                     if node.legacy == Legacy::Overridden {
                         // The early checks cover all definitions, but only
@@ -241,7 +254,7 @@ where
                             pass.take(Id::new(index).ok_or(Fault::Overflow)?)?;
                         }
                     } else {
-                        definition(&mut pass, dst, node, InferredName::Anonymous)?;
+                        definition(&mut pass, dst, node, InferredName::Anonymous, result)?;
                     }
                 }
                 Task::Patch(branch) => pass.patch(branch, pass.current())?,
@@ -261,28 +274,29 @@ where
 
 /// Parentheses preserve name inference. A compound expression consumes the
 /// name here without passing it on to any nested function or class.
-fn named<H>(
-    pass: &mut Pass<'_, H, LowerFrame>,
+fn named<W>(
+    pass: &mut Pass<'_, W, LowerFrame>,
     dst: Register,
     id: Id,
     name: InferredName,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: LowerHost,
+    W: Emitter,
 {
     let id = pass.ungroup(id)?;
     let node = pass.take(id)?;
-    definition(pass, dst, node, name)
+    definition(pass, dst, node, name, ResultUse::Value)
 }
 
-fn definition<H>(
-    pass: &mut Pass<'_, H, LowerFrame>,
+fn definition<W>(
+    pass: &mut Pass<'_, W, LowerFrame>,
     dst: Register,
     node: Node,
     name: InferredName,
+    result: ResultUse,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: LowerHost,
+    W: Emitter,
 {
     if matches!(node.kind, Kind::ClassDeclaration | Kind::ClassExpression) {
         return jillclimb_lower_class::start(pass, dst, node, name);
@@ -293,16 +307,22 @@ where
     if node.kind.is_function() {
         return jillclimb_lower_function::start(pass, dst, node, Name::Inferred(name));
     }
+    if matches!(
+        node.kind,
+        Kind::Assignment | Kind::PrefixUpdate | Kind::PostfixUpdate
+    ) {
+        return jillclimb_lower_ref::start(pass, dst, node, result);
+    }
     visit(pass, dst, node)
 }
 
-fn visit<H>(
-    pass: &mut Pass<'_, H, LowerFrame>,
+fn visit<W>(
+    pass: &mut Pass<'_, W, LowerFrame>,
     dst: Register,
     node: Node,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: LowerHost,
+    W: Emitter,
 {
     if node.kind == Kind::Block {
         return Scope::Block.start(pass, dst, node);
@@ -369,12 +389,15 @@ where
         let child = node.first_child.ok_or(Fault::InvalidState)?;
         if node.kind == Kind::Throw {
             pass.push(dst, Task::Emit(Instruction::Throw { src: dst }))?;
+        } else if pass.in_function() {
+            return pass.push(dst, Task::Discard(child));
         }
         return pass.push(dst, Task::Node(child));
     }
     if matches!(
         node.kind,
         Kind::If
+            | Kind::With
             | Kind::While
             | Kind::DoWhile
             | Kind::For
@@ -387,12 +410,6 @@ where
             | Kind::Switch
     ) {
         return jillclimb_lower_stmt::start(pass, dst, node);
-    }
-    if matches!(
-        node.kind,
-        Kind::Assignment | Kind::PrefixUpdate | Kind::PostfixUpdate
-    ) {
-        return jillclimb_lower_ref::start(pass, dst, node);
     }
     if matches!(
         node.kind,

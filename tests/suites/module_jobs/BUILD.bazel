@@ -4,6 +4,8 @@ host_test(
     name = "module_jobs_test",
     size = "small",
     src = "test.rs",
+    # Include the embedding futures and the complete poll and drop chains.
+    env = {"RUST_MIN_STACK": "131072"},
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

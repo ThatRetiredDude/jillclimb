@@ -9,7 +9,7 @@ use core::ops::Range;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use jillclimb_policy::{Budget, Capability, Fault, Host};
+use jillclimb_policy::{Budget, Cancellation, Capability, Fault, Stop};
 use jillclimb_shared_lane::Lane;
 use jillclimb_shared_wait::{Place, WaitBlock, WaitQueue};
 use jillclimb_typed_array::Buffer;
@@ -258,23 +258,21 @@ impl<'h> Block<'h> {
 
     /// A misaligned `DataView` access may span two words and tear. Validate
     /// both destinations first. Each successful word update is irrevocable.
-    pub fn write<H>(
+    pub fn write(
         self,
-        host: &H,
+        cancel: &impl Cancellation,
         budget: &mut Budget,
         range: Range<usize>,
         bytes: &[u8],
-    ) -> Result<(), Fault<H::Error>>
-    where
-        H: Host,
-    {
+    ) -> Result<(), Fault<Infallible>> {
         let (first, second, count) = self.split(range, bytes.len())?;
         let (low, high) = bytes.split_at_checked(count).ok_or(Fault::Capacity)?;
         if let Some(lane) = first {
-            lane.store(host, budget, bits(low))?;
+            lane.store(cancel, budget, bits(low)).map_err(Stop::fault)?;
         }
         if let Some(lane) = second {
-            lane.store(host, budget, bits(high))?;
+            lane.store(cancel, budget, bits(high))
+                .map_err(Stop::fault)?;
         }
         Ok(())
     }

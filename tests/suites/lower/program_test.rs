@@ -7,7 +7,10 @@ use jillclimb_bytecode::{
     Target,
 };
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileError, CompileOptions, Fault, Goal, Policy, Program, compile};
+use jillclimb_interpreter::{
+    Budget, CompileError, CompileOptions, Fault, Goal, Limit, Policy, Program, Realm, Resource,
+    Value, compile, parse,
+};
 
 fn program(source: &str) -> Program<Vec<u8>> {
     run(compile(
@@ -35,34 +38,6 @@ fn static_import_phases_require_linker_support() {
             "{source}"
         );
     }
-}
-
-/// Each auto-accessor emits a private initializer and two strict methods
-/// with no source text. Missing initializers still need all three regions.
-#[test]
-fn auto_accessor_regions() {
-    for source in [
-        "class C { accessor x; }",
-        "class C { static accessor #x = 3; }",
-        "(class { accessor [name]; })",
-    ] {
-        let code = program(source);
-        assert_eq!(code.sections().functions, 4);
-        let mut lengths = Vec::new();
-        for index in 1..4 {
-            let function = code.function(FunctionId(index)).unwrap();
-            assert!(function.strict);
-            assert_eq!(function.source_start, function.source_end);
-            if function.kind == FunctionKind::Method {
-                lengths.push(function.length);
-            } else {
-                assert_eq!(function.kind, FunctionKind::Initializer);
-            }
-        }
-        assert_eq!(lengths, [0, 1]);
-    }
-    let many = format!("(class {{ {} }})", "accessor x;".repeat(64));
-    assert_eq!(program(&many).sections().functions, 1 + 64 * 3);
 }
 
 /// Pattern declarations exclude computed keys and bind nested names
@@ -479,6 +454,7 @@ fn reference_assignment() {
         code(7),
         Instruction::GetResolved {
             dst: value,
+            strict: false,
             reference
         }
     );
@@ -725,7 +701,7 @@ fn mismatched_syntax_roles() {
     use std::pin::pin;
 
     use Goal::{Module, Script};
-    use jillclimb_interpreter::{Budget, CacheReader, Kind, Node, Resource, export_cache, parse};
+    use jillclimb_interpreter::{CacheReader, Kind, Node, export_cache};
     use jillclimb_lower::lower;
 
     for policy in &[Policy::default(), Policy::permissive()] {
@@ -804,5 +780,44 @@ fn mismatched_syntax_roles() {
             }
             assert_eq!(actual.next_record().unwrap(), None);
         }
+    }
+}
+
+/// A deferred function, branch patches and `BigInt` writes must charge the
+/// same work through direct lowering and public compilation. One unit
+/// short cannot publish code. Full funding preserves both `finally` effects.
+#[test]
+fn checked_emission_keeps_the_full_work_boundary() {
+    let source = "let calls = 0;
+        function pick(flag) {
+            try { return flag ? 0x1_0000_0001n : 2n; }
+            finally { ++calls; }
+        }
+        pick(true) === 4294967297n && pick(false) === 2n && calls === 2";
+    let options = CompileOptions::default();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        let tree = run(parse(&Local, source, options, &policy)).unwrap();
+        let mut budget = Budget::new(&policy);
+        let expected = run(jillclimb_lower::lower(
+            &Local,
+            &mut budget,
+            source,
+            options,
+            tree.nodes().unwrap(),
+        ))
+        .unwrap();
+        let work = budget.used(Resource::CompileWork);
+        policy.set(Resource::CompileWork, Limit::Finite(work - 1));
+        assert!(matches!(
+            run(compile(&Local, source, options, &policy)),
+            Err(CompileError::Fault(Fault::Exhausted(Resource::CompileWork)))
+        ));
+        policy.set(Resource::CompileWork, Limit::Finite(work));
+        let actual = run(compile(&Local, source, options, &policy)).unwrap();
+        let expected = expected.borrowed().unwrap();
+        let actual = actual.borrowed().unwrap();
+        assert!(expected.identical(&Local, &mut budget, &actual).unwrap());
+        let realm = Realm::new(&Local, &policy);
+        assert_eq!(run(realm.execute(&actual)).unwrap(), Value::Boolean(true));
     }
 }

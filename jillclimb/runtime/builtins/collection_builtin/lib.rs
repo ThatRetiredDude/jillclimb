@@ -5,12 +5,13 @@ use core::pin::pin;
 
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep};
 use jillclimb_collection::{
-    CollectionHost, CollectionId, CollectionIterator, Collections, Kind, Mode, canonical_key,
+    CollectionAccess, CollectionId, CollectionIterator, CollectionSlot, Collections, KeyedTables,
+    Kind, Mode, canonical_key,
 };
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Builtin, CollectionMethod, Intrinsic};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Host, Resource, Stop};
 use jillclimb_value::{ObjectId, Value};
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +67,14 @@ enum Allocation {
     Result(ObjectId, CollectionIterator, Option<(Value, Value)>),
 }
 
+/// A branded receiver for a single synchronous dispatch. Each subsequent
+/// table access must still check the provider's current view.
+struct Receiver<'a, B, E> {
+    tables: &'a KeyedTables<B, E>,
+    id: CollectionId,
+    kind: Kind,
+}
+
 enum Operation {
     Get,
     Has,
@@ -98,7 +107,7 @@ enum Rejection {
 }
 
 impl Rejection {
-    const fn diagnostic(self) -> Diagnostic {
+    const fn diagnostic(self) -> Diagnostic<'static> {
         Diagnostic::Type(match self {
             Self::RequiresNew(Kind::Map) => "cannot call `Map` constructor without new",
             Self::RequiresNew(Kind::Set) => "cannot call `Set` constructor without new",
@@ -140,7 +149,7 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + CollectionHost,
+    H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
     let work = prepare(host, budget, heap, tables, method, call)?;
     budget.check(host)?;
@@ -199,18 +208,21 @@ where
     }
 }
 
-fn prepare<H>(
-    host: &H,
+fn prepare<H, B>(
+    cancel: &impl Cancellation,
     budget: &mut Budget,
     heap: &Heap<H>,
-    tables: &Collections<H>,
+    tables: &KeyedTables<B, H::Error>,
     method: CollectionMethod,
     call: Call<'_>,
 ) -> Result<Work, Fault<H::Error>>
 where
-    H: HeapHost + CollectionHost,
+    H: HeapHost,
+    B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget
+        .spend(cancel, Resource::Fuel, 1)
+        .map_err(Stop::fault)?;
     let builtin = Builtin::Collection(method);
     if call.new_target.is_some() && !builtin.is_constructor() {
         return Ok(Work::Reject(Rejection::ConstructMethod));
@@ -240,10 +252,10 @@ where
         }
         CollectionMethod::MapGroupBy => return Ok(Work::Group),
         CollectionMethod::MapNext => {
-            return next(host, budget, heap, tables, Kind::Map, call.receiver);
+            return next(cancel, budget, heap, tables, Kind::Map, call.receiver);
         }
         CollectionMethod::SetNext => {
-            return next(host, budget, heap, tables, Kind::Set, call.receiver);
+            return next(cancel, budget, heap, tables, Kind::Set, call.receiver);
         }
         CollectionMethod::MapGet | CollectionMethod::WeakMapGet => Operation::Get,
         CollectionMethod::MapHas
@@ -310,6 +322,23 @@ where
     if jillclimb_collection_constructor::prototype(kind) != prototype {
         return Work::wrong_receiver(prototype);
     }
+    let receiver = Receiver { tables, id, kind };
+    prepare_table(cancel, budget, heap, &receiver, op, call)
+}
+
+fn prepare_table<H, B>(
+    cancel: &impl Cancellation,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    receiver: &Receiver<'_, B, H::Error>,
+    op: Operation,
+    call: Call<'_>,
+) -> Result<Work, Fault<H::Error>>
+where
+    H: HeapHost,
+    B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
+{
+    let Receiver { tables, id, kind } = *receiver;
     let key = call.arg(0);
     let value = call.arg(1);
     if kind.is_weak() && heap.weak_target(key)?.is_none() {
@@ -322,20 +351,21 @@ where
         return Ok(Work::Reject(Rejection::WeakKey));
     }
     match op {
-        Operation::Get => Ok(Work::Return(
-            tables
-                .get(host, budget, id, key)?
-                .unwrap_or(Value::Undefined),
-        )),
-        Operation::Has => Ok(Work::Return(Value::Boolean(
-            tables.get(host, budget, id, key)?.is_some(),
-        ))),
+        Operation::Get | Operation::Has => {
+            let found = tables.get(cancel, budget, id, key)?;
+            let result = if matches!(op, Operation::Get) {
+                found.unwrap_or(Value::Undefined)
+            } else {
+                Value::Boolean(found.is_some())
+            };
+            Ok(Work::Return(result))
+        }
         Operation::Delete => Ok(Work::Delete(id)),
         Operation::Size => Ok(Work::Return(Value::Number(f64::from(tables.size(id)?)))),
         Operation::Clear => Ok(Work::Clear(id)),
         Operation::Set | Operation::Upsert => {
             let upsert = matches!(op, Operation::Upsert);
-            if upsert && let Some(old) = tables.get(host, budget, id, key)? {
+            if upsert && let Some(old) = tables.get(cancel, budget, id, key)? {
                 return Ok(Work::Return(old));
             }
             heap.check_value(key)?;
@@ -357,7 +387,7 @@ where
                 return Ok(Work::Each(id, callee));
             }
             let key = canonical_key(key);
-            if let Some(value) = tables.get(host, budget, id, key)? {
+            if let Some(value) = tables.get(cancel, budget, id, key)? {
                 return Ok(Work::Return(value));
             }
             heap.check_value(key)?;
@@ -387,7 +417,7 @@ pub async fn resume<H>(
     result: Result<Value, Value>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + CollectionHost,
+    H: HeapHost + CollectionAccess<CollectionError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     match resume.0 {
@@ -420,16 +450,16 @@ where
     }
 }
 
-fn for_each<H>(
-    host: &H,
+fn for_each<B, E>(
+    host: &impl Cancellation,
     budget: &mut Budget,
-    tables: &Collections<H>,
+    tables: &KeyedTables<B, E>,
     mut iter: CollectionIterator,
     callee: ObjectId,
     call: Call<'_>,
-) -> Result<CallStep<Resume>, Fault<H::Error>>
+) -> Result<CallStep<Resume>, Fault<E>>
 where
-    H: CollectionHost,
+    B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
 {
     let Some((key, value)) = tables.next(host, budget, &mut iter)? else {
         return Ok(returned(Value::Undefined));
@@ -442,16 +472,17 @@ where
     })
 }
 
-fn next<H>(
-    host: &H,
+fn next<H, B>(
+    cancel: &impl Cancellation,
     budget: &mut Budget,
     heap: &Heap<H>,
-    tables: &Collections<H>,
+    tables: &KeyedTables<B, H::Error>,
     kind: Kind,
     receiver: Value,
 ) -> Result<Work, Fault<H::Error>>
 where
-    H: HeapHost + CollectionHost,
+    H: HeapHost,
+    B: AsRef<[CollectionSlot]> + AsMut<[CollectionSlot]>,
 {
     let Value::Object(object) = receiver else {
         return Ok(Work::Reject(Rejection::IteratorReceiver));
@@ -462,7 +493,7 @@ where
     if tables.kind(cursor.collection())? != kind {
         return Ok(Work::Reject(Rejection::IteratorReceiver));
     }
-    let item = tables.next(host, budget, &mut cursor)?;
+    let item = tables.next(cancel, budget, &mut cursor)?;
     Ok(Work::Allocate(Allocation::Result(object, cursor, item)))
 }
 

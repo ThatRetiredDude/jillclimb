@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
+        "//jillclimb/runtime/import_permission",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/operand",

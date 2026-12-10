@@ -7,9 +7,9 @@ use std::future::Future;
 
 use jillclimb_host::Local;
 use jillclimb_interpreter::{
-    Budget, Checkpoint, CompileOptions, Goal, HostBinding, LowerHost, ModuleKey, ModuleLoader,
-    ModuleRequest, ModuleResolution, ModuleSlot, ParseHost, Policy, Pristine, Program, Realm,
-    Resource, Runtime, SnapshotReader, Timeout, Value, compile, parse,
+    Budget, Checkpoint, CompileOptions, Goal, GrammarAccess, HostBinding, LowerAccess, ModuleKey,
+    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ParseHost, Policy, Pristine,
+    Program, Realm, Resource, Runtime, SnapshotReader, Timeout, Value, compile, parse,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -46,7 +46,7 @@ where
 
 fn program<H>(host: &H, policy: &Policy, goal: Goal, source: &str) -> Program<H::BytecodeBuffer>
 where
-    H: ParseHost + LowerHost,
+    H: ParseHost + LowerAccess<CodeError = <H as GrammarAccess>::GrammarError>,
 {
     let options = CompileOptions {
         goal,

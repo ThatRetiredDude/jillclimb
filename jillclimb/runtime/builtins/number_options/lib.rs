@@ -934,7 +934,7 @@ where
         extension,
         options: Options {
             locale,
-            system: extension.unwrap_or_default(),
+            system: locale.system(extension),
             ..Options::default()
         },
         digits: Digits::new(),

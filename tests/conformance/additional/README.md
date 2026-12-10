@@ -4,7 +4,9 @@ These 24 profiles measure separate operations. Report each numerator over its fu
 
 ## Run and inspect
 
-Use the [repository toolchain](../../../AGENTS.md) from a clean checkout. Keep the exact commit, tree, options and logs for both commands.
+Use the [repository toolchain](../../../AGENTS.md) from a clean checkout. Keep the exact commit, tree, policy, options and logs for both commands.
+
+Use `Policy::permissive()` throughout upstream tests. All optional guest quotas, including memory and fuel, are unlimited. The policy grants no host capabilities. Supervise test processes externally with deadlines and memory limits. Size concurrency for the available RAM and leave room for the parent process. On timeout, host resource failure or crash, record the cause and withhold credit for every affected case. Restart the worker to continue with the remaining inputs.
 
 ```sh
 git rev-parse HEAD HEAD^{tree}
@@ -19,6 +21,12 @@ bazel test --nocache_test_results //tests/conformance/additional/acorn
 bazel test --nocache_test_results //tests/conformance/additional/acorn:acorn_strict
 ```
 
+Each isolated session has one [host deadline](../host/lib.rs) for compilation, fixture loading, execution, jobs and final checks. A separate replay or a fresh batch starts a new session. Standalone parsing, compilation and direct collation are also supervised. The host polls elapsed time through interpreter cancellation and denies credit for a late result. An expired request records a timeout. An outer Bazel timeout invalidates the shard if it cannot report every assigned case.
+
+Each shard [launches one worker](profile_worker/lib.rs) under the [external process limits](../worker_limits/lib.rs). Both processes validate the complete inventory. Only the worker evaluates scored cases. The parent checks every reply against the requested IDs, requires the complete group and waits for the final worker checks. A group is one case, a numerical batch or all named tests in one Ladybird script. If the worker crashes, sends an invalid reply or exceeds the external deadline, the whole interrupted group loses credit. The parent records the cause, keeps any validated partial evidence, reaps the process and starts the next group in a fresh worker. A reported timeout or infrastructure fault also retires the worker after the group. Failed worker setup invalidates the remaining rows. Each worker's output is in `worker-<first ordinal>.log` beside the case report.
+
+The double-conversion, TestFloat and Moment adapters batch independent vectors. If a call is interrupted, its row records the failure. Earlier results remain visible without credit unless the session completed its final checks. Only rows still awaiting their first call start a fresh session. A failed shared setup or final check gives the whole affected group zero credit.
+
 Each test or shard writes `test.outputs/results.tsv` under its directory in `bazel-testlogs/tests/conformance/additional`. To locate outputs from a particular run, pass `--build_event_json_file` with a separate local path for each command. Use the test results in that file to collect every shard, including failures. Copy reports before rerunning a label. The raw build event file can include client environment variables and credentials. Keep it private. Share only reviewed options and test result fields.
 
 - The fields are a zero-based ordinal, case ID, verdict, outcome and escaped observation. Combine a profile’s shards in ordinal order with one header. Compare both runs byte for byte.
@@ -26,6 +34,9 @@ Each test or shard writes `test.outputs/results.tsv` under its directory in `baz
 - Start a new profile with `*` to expect failures. Use an explicit list of failing IDs or `*` followed by `!id` entries for the passing cases. An empty list expects every case to pass.
 - `PASS` and `XPASS` record an observed pass. `XFAIL` and `FAIL` record a failed comparison, unsupported or ambiguous result, quota exhaustion or timeout. `XPASS` and `FAIL` fail both targets until the baseline is reviewed. Strict also fails on `XFAIL`. `ERROR` means infrastructure failure. Errors, crashes, skipped tests and missing observations invalidate the run.
 - Review unexpected results against the original assertion. Preserve modern semantics and count conflicts as failures. A matching exception from a missing feature earns no credit.
+- Shards with a disputed expectation also write `disputes.tsv`, keyed by case ID. It records the escaped observation, a reference and whether the dispute withheld a supported match. `results.tsv` already counts each dispute once. A withheld match is ambiguous. An existing miss or error retains its outcome.
+
+This rule also applies to Test262. The [class field grammar](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#prod-FieldDefinition) passes the enclosing `Yield` and `Await` parameters to both the name and the initializer. Some Acorn and Test262 expectations give the initializer ordinary function grammar. See [the open specification question](https://github.com/tc39/ecma262/issues/3333) and [Jillclimb's behavior tests](../../suites/lower_class/test.rs).
 
 ## Inventory
 
@@ -58,7 +69,7 @@ The linked manifests pin upstream revisions, file digests and notices. See each 
 | 23 | [`instant_addition`](instant_addition/pins.MODULE.bazel) | 10,472 | TC39 Temporal polyfill instant arithmetic snapshots |
 | 24 | [`moment`](moment/pins.MODULE.bazel) | 431,870 | Moment Timezone 2026f local fields and offsets by zone |
 
-Run original JavaScript only in the interpreter. The [conformance policy](../host/lib.rs) allows unlimited execution fuel and retains every other default quota. Bazel enforces test timeouts. The [shared host](subject/lib.rs) exposes only the requested test services. Shell directives and downloaded harness sources have no authority to run host commands. Use the [host verdicts](observations/lib.rs) for accounting.
+Run original JavaScript only in the interpreter. The [shared host](subject/lib.rs) exposes only the requested test services. Shell directives and downloaded harness sources have no authority to run host commands. Use the [host verdicts](observations/lib.rs) for accounting.
 
 - [SpiderMonkey](non262/pins.MODULE.bazel) and [JavaScriptCore](jsc/pins.MODULE.bazel) fetch originals for local testing. Keep the sources out of the checkout and evidence archives while redistribution rights are unresolved.
 - [TestFloat](../../../build/testfloat/BUILD.bazel) documents the separate offline generator and frozen output hashes. The guest performs its own arithmetic. IEEE exception flags have no JavaScript equivalent.

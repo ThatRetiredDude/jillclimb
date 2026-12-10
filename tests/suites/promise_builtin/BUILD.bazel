@@ -1,11 +1,14 @@
 load("//build:rust.bzl", "host_test")
+load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "promise_builtin_test",
     src = "test.rs",
     deps = [
         "//jillclimb/runtime/bootstrap",
+        "//jillclimb/runtime/builtins/promise_aggregate",
         "//jillclimb/runtime/builtins/promise_builtin",
+        "//jillclimb/runtime/builtins/promise_elements",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
@@ -25,4 +28,10 @@ host_test(
         "//tests/conformance/host",
         "//tests/suites/snapshot_examples",
     ],
+)
+
+compile_fail_test(
+    name = "registration_clients",
+    src = "clients.rs",
+    deps = ["//jillclimb/runtime/builtins/promise_elements"],
 )

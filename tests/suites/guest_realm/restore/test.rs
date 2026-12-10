@@ -4,7 +4,7 @@
 
 use std::collections::TryReserveError;
 use std::error::Error;
-use std::sync::Mutex;
+use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 use jillclimb_host::{Local, run};
@@ -14,7 +14,7 @@ use jillclimb_interpreter::{
     Resource, SnapshotError, SnapshotReader, SnapshotRecordError, SnapshotWriter, Timeout, Value,
     compile,
 };
-use jillclimb_snapshot_examples::{Encoding, Output};
+use jillclimb_snapshot_examples::{Encoding, Input, Output};
 
 const CHILD: ExtensionId = ExtensionId::new(10);
 const SIGNAL: ExtensionId = ExtensionId::new(11);
@@ -33,7 +33,7 @@ static SETUP: RealmSetup = RealmSetup::new(
 struct Services {
     grant: AtomicBool,
     signals: AtomicU32,
-    clock: Mutex<Option<i64>>,
+    clock: jillclimb_host::ManualClock,
 }
 
 impl Services {
@@ -53,27 +53,39 @@ impl Services {
     }
 }
 
+impl jillclimb_interpreter::SecondaryRealmHost for Services {
+    type Realms = jillclimb_host::ChildGrant;
+
+    fn secondary_realms(&self) -> &Self::Realms {
+        Self::Realms::select(self.grant.load(Relaxed))
+    }
+}
+
+impl jillclimb_interpreter::StringCompilationHost for Services {
+    type Compilation = jillclimb_host::ScriptGrant;
+
+    fn string_compilation(&self) -> &Self::Compilation {
+        Self::Compilation::select(true)
+    }
+}
+
 impl Host for Services {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
         false
     }
+}
 
-    async fn utc_millis(&self) -> Result<Option<i64>, Self::Error> {
-        Ok(*self.clock.lock().unwrap())
-    }
+impl jillclimb_interpreter::ClockHost<TryReserveError> for Services {
+    type Clock = jillclimb_host::ManualClock;
 
-    fn allow_secondary_realms(&self) -> bool {
-        self.grant.load(Relaxed)
-    }
-
-    fn allow_string_compilation(&self) -> bool {
-        true
+    fn clock(&self) -> &Self::Clock {
+        &self.clock
     }
 }
 
-jillclimb_host::implement_storage!(Services);
+jillclimb_host::implement_storage!(Services; clock, realms, scripts);
 
 impl ExtensionHost for Services {
     async fn extension(
@@ -91,18 +103,22 @@ impl ExtensionHost for Services {
 }
 
 /// Simulate revocation by the final host callback before publication.
-struct RevokeAtEnd<'a, R> {
-    reader: R,
+struct RevokeAtEnd<'a> {
+    reader: Input<'a>,
     grant: &'a AtomicBool,
+    failure: Option<io::ErrorKind>,
 }
 
-impl<R: SnapshotReader> SnapshotReader for RevokeAtEnd<'_, R> {
-    type Error = R::Error;
+impl SnapshotReader for RevokeAtEnd<'_> {
+    type Error = io::Error;
 
     fn read(&mut self) -> Result<Option<Atom>, Self::Error> {
         let value = self.reader.read()?;
         if value.is_none() {
             self.grant.store(false, Relaxed);
+            if let Some(kind) = self.failure {
+                return Err(kind.into());
+            }
         }
         Ok(value)
     }
@@ -278,6 +294,34 @@ fn borrowed_index_jobs() {
     compare_restored_jobs(setup, 4, inspect);
 }
 
+/// A queued closure needs its retained code, `BigInt` key and shared identity
+/// between two private buffer views after the stores and heap are restored.
+#[test]
+fn queued_job_updates_aliased_bigint_views() {
+    let setup = r"
+        let other = child(), key = 18446744073709551615n;
+        let unsigned = new other.BigUint64Array(1);
+        let signed = new BigInt64Array(unsigned.buffer);
+        let values = new Map([[key, unsigned]]), calls = 0;
+        signed[0] = -1n;
+        function update(k) {
+            return delta => {
+                values.get(k)[0] += delta;
+                calls++;
+            };
+        }
+        Promise.resolve(2n).then(update(key));
+        calls === 0 && unsigned[0] === key
+    ";
+    let inspect = r"
+        calls === 1 && signed[0] === 1n && unsigned[0] === 1n &&
+        unsigned.buffer === signed.buffer &&
+        unsigned instanceof other.BigUint64Array &&
+        values.get(18446744073709551615n) === unsigned
+    ";
+    compare_restored_jobs(setup, 1, inspect);
+}
+
 fn compare_restored_jobs(setup: &str, count: usize, inspect: &str) {
     let finish = |realm: &Realm<'_, Services>| {
         for _ in 0..count {
@@ -399,6 +443,7 @@ fn authority_at_admission_and_publication() {
         let mut reader = RevokeAtEnd {
             reader: out.input(),
             grant: &other.grant,
+            failure: None,
         };
         let error = run(Realm::restore(&other, &policy, &checkpoint, &mut reader));
         assert!(matches!(
@@ -442,6 +487,43 @@ fn authority_at_admission_and_publication() {
     );
     assert_eq!(other.signals.load(Relaxed), 2);
     assert_eq!(host.signals.load(Relaxed), 0);
+}
+
+/// A failing EOF callback can also revoke the secondary realm grant. Preserve
+/// the codec error, require a fresh grant on retry and retain cross-realm aliases.
+#[test]
+fn failed_eof_precedes_final_grant_check() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::default();
+        let live = host.start(&policy);
+        eval(&live, "let g=child(), held={ n: 40 }; g.link=held").unwrap();
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let mut out = Output::new(encoding);
+            let saved = live.snapshot(&mut out).unwrap();
+            let mut failing = RevokeAtEnd {
+                reader: out.input(),
+                grant: &host.grant,
+                failure: Some(io::ErrorKind::InvalidData),
+            };
+            assert!(matches!(
+                run(Realm::restore(&host, &policy, &saved, &mut failing)),
+                Err(SnapshotError::Codec(error)) if error.kind() == io::ErrorKind::InvalidData
+            ));
+            assert!(matches!(
+                run(Realm::restore(&host, &policy, &saved, &mut out.input())),
+                Err(SnapshotError::Fault(Fault::MissingCapability(
+                    Capability::SecondaryRealms
+                )))
+            ));
+            host.grant.store(true, Relaxed);
+            let retry = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
+            assert_eq!(
+                eval(&retry, "g.link.n++; g.link === held && held.n === 41").unwrap(),
+                Value::Boolean(true)
+            );
+            assert_eq!(eval(&live, "g.link.n").unwrap(), Value::Number(40.0));
+        }
+    }
 }
 
 /// Generators, mapped parameters, poison accessors and Intl fallback
@@ -673,10 +755,10 @@ fn timeout_and_reactions_share_the_restored_job_limit() {
     for mut policy in [Policy::default(), Policy::permissive()] {
         policy.set(Resource::Jobs, Limit::Finite(5));
         let host = Services::default();
-        *host.clock.lock().unwrap() = Some(40);
+        host.clock.set(40);
         let live = host.start(&policy);
         eval(&live, setup).unwrap();
-        *host.clock.lock().unwrap() = Some(42);
+        host.clock.set(42);
         for encoding in [Encoding::Fixed, Encoding::Varint] {
             let mut image = Output::new(encoding);
             let checkpoint = live.snapshot(&mut image).unwrap();
@@ -723,7 +805,7 @@ fn timeout_and_reactions_share_the_restored_job_limit() {
 fn waiter_resolver_owners() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
-        *host.clock.lock().unwrap() = Some(0);
+        host.clock.set(0);
         let live = host.start(&policy);
         eval(
             &live,
@@ -783,7 +865,7 @@ fn waiter_resolver_owners() {
                              first instanceof a.Promise && second instanceof b.Promise &&
                              Atomics.notify(view, 0, 1) === 1";
             assert_eq!(eval(&restored, subscribe).unwrap(), Value::Boolean(true));
-            *host.clock.lock().unwrap() = Some(1);
+            host.clock.set(1);
             assert_eq!(run(restored.poll_timeout()).unwrap(), Timeout::Fired);
             assert!(run(restored.run_next_job()).unwrap());
             assert!(run(restored.run_next_job()).unwrap());

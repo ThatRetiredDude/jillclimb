@@ -12,5 +12,8 @@ host_library(
         "//tests/conformance/embedder:__subpackages__",
         "//tests/suites/agents:__pkg__",
     ],
-    deps = ["//jillclimb"],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+    ],
 )

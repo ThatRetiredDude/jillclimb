@@ -117,7 +117,7 @@ where
     let realm = heap.realm_of(callee)?;
     let custom = if let Value::Object(id) = receiver {
         id != heap.intrinsic_in(realm, Intrinsic::Array)?
-            && jillclimb_vm_forward::is_constructor_with(heap, programs, id, || input.check())?
+            && jillclimb_constructors::is_constructor_with(heap, programs, id, || input.check())?
     } else {
         false
     };

@@ -3,13 +3,16 @@
 #![cfg(test)]
 
 use std::collections::TryReserveError;
+use std::convert::Infallible;
 use std::sync::Mutex;
 
-use jillclimb_host::{Local, run};
+use jillclimb_default_export::identity;
+use jillclimb_host::{JsonScratch, Local, run};
 use jillclimb_interpreter::{
-    Capability, CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, Limit,
-    ModuleError, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy,
-    Program, Realm, Resource, Value, compile, module_specifier,
+    Budget, CacheError, Capability, CompileError, CompileOptions, ErrorKind, ExecutionError, Fault,
+    Goal, JsonModule, JsonModuleError, JsonModuleSlot, Limit, ModuleError, ModuleKey, ModuleLoader,
+    ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource, Stop,
+    TextModule, Value, compile, export_cache, import_cache, module_specifier,
 };
 
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -22,6 +25,8 @@ struct Loader {
 impl ModuleLoader for Loader {
     type Error = TryReserveError;
     type ModuleBuffer = Vec<ModuleSlot>;
+
+    const STATIC_IMPORT_ATTRIBUTES: &[&str] = &["a", "z", "🐈"];
 
     async fn module_buffer(&self, count: usize) -> Result<Self::ModuleBuffer, Self::Error> {
         let mut slots = Vec::new();
@@ -103,6 +108,320 @@ fn script(realm: &Realm<'_, Local>, source: &str) -> Value {
     ))
     .unwrap();
     run(realm.execute(&program)).unwrap()
+}
+
+/// Text has one default binding, initially undefined even through a cycle.
+/// Cache reuse and both snapshot codecs preserve its units and aliases.
+#[test]
+fn text_module_cycles_and_reuse() {
+    let text = "\";globalThis.executed=1;//\\\r\n\0🐈\u{2028}\u{2029}";
+    let policy = Policy::default();
+    let temporary = text.to_owned();
+    let module = TextModule::new(&temporary);
+    let identity: String = module.cache_source().collect();
+    let direct = run(module.compile(&Local, &policy)).unwrap();
+    drop(temporary);
+    assert_eq!(direct.source(), Some(identity.as_str()));
+    assert!(matches!(
+        run(import_cache(
+            &Local,
+            text,
+            TextModule::OPTIONS,
+            &policy,
+            &mut export_cache(&direct),
+        )),
+        Err(CacheError::Source)
+    ));
+    let cached = run(import_cache(
+        &Local,
+        &identity,
+        TextModule::OPTIONS,
+        &policy,
+        &mut export_cache(&direct),
+    ))
+    .unwrap();
+    let equivalent = run(compile(&Local, &identity, TextModule::OPTIONS, &policy)).unwrap();
+    for program in [direct, cached, equivalent] {
+        let mut sources = registry(&[
+            "import '1'; export {default as value} from '2';
+             import data from '2'; import * as ns from '2';
+             globalThis.read = () => ns.default === data && data;
+             globalThis.keys = Object.keys(ns).join();",
+            "import {value} from '0'; globalThis.early = value === undefined;",
+        ]);
+        sources.push(program);
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
+            let mut out = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut out).unwrap();
+            let replay = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            for instance in [&realm, &replay] {
+                let Value::String(id) = script(
+                    instance,
+                    "early && !globalThis.executed && keys === 'default' && read()",
+                ) else {
+                    panic!("incorrect text module behavior")
+                };
+                instance
+                    .with_string(id, |units| {
+                        assert!(units.iter().copied().eq(text.encode_utf16()))
+                    })
+                    .unwrap();
+            }
+        }
+    }
+}
+
+/// The literal, cache identity and both simultaneously live bytecode
+/// buffers count against the caller's limits, including under permissive policy.
+#[test]
+fn text_module_limits() {
+    for text in ["", "\"\n🌊"] {
+        let module = TextModule::new(text);
+        let reference = run(module.compile(&Local, &Policy::default())).unwrap();
+        let source = reference.source().unwrap();
+        for policy in [Policy::default(), Policy::permissive()] {
+            for (resource, amount) in [
+                (Resource::ParseWork, source.len()),
+                (Resource::MemoryBytes, reference.byte_len() + source.len()),
+                (Resource::VerifyWork, reference.verify_work()),
+                (
+                    Resource::CompileWork,
+                    text.chars().count()
+                        + source.chars().count()
+                        + text.encode_utf16().count()
+                        + 18,
+                ),
+            ] {
+                let mut limited = policy.clone();
+                for limit in [0, amount - 1] {
+                    limited.set(resource, Limit::Finite(limit));
+                    assert_eq!(
+                        run(module.compile(&Local, &limited)).err(),
+                        Some(Fault::Exhausted(resource))
+                    );
+                }
+                limited.set(resource, Limit::Finite(amount));
+                assert_eq!(
+                    run(module.compile(&Local, &limited)).unwrap().source(),
+                    Some(source)
+                );
+            }
+        }
+    }
+}
+
+/// A data-module key must fill exactly its reservation. A shortened
+/// iterator cannot smuggle leftover provider bytes into cache identity.
+#[test]
+fn module_identity_rejects_partial_utf8() {
+    for (text, size, ok) in [("🐈", 5, false), ("🐈", 3, false), ("🐈", 4, true)] {
+        let mut budget = Budget::new(&Policy::default());
+        let mut bytes = vec![b'x'; size];
+        let outcome = identity(text.chars(), &Local, &mut budget, size, &mut bytes);
+        if ok {
+            assert_eq!(outcome, Ok(text));
+        } else {
+            assert_eq!(outcome, Err(Fault::Capacity));
+        }
+    }
+}
+
+/// A JSON module has one live default binding. Its data cannot run guest
+/// code, and each realm gets its own object even when the bytecode is shared.
+#[test]
+fn json_module_cycles_and_reuse() {
+    let json = r#"{"__proto__":0,"a":[false,null,-0,1e9999,{"":"🐈\ud800"}],
+                   "__proto__":{"marker":42},"b":true,"x":"\"; throw 1;//"}"#;
+    let policy = Policy::default();
+    let temporary = json.to_owned();
+    let module = JsonModule::new(&temporary);
+    let identity: String = module.cache_source().collect();
+    let direct = run(module.compile(&Local, &JsonScratch, &policy)).unwrap();
+    drop(temporary);
+    assert_eq!(direct.source(), Some(identity.as_str()));
+    assert!(matches!(
+        run(import_cache(
+            &Local,
+            json,
+            JsonModule::OPTIONS,
+            &policy,
+            &mut export_cache(&direct),
+        )),
+        Err(CacheError::Source)
+    ));
+    let cached = run(import_cache(
+        &Local,
+        &identity,
+        JsonModule::OPTIONS,
+        &policy,
+        &mut export_cache(&direct),
+    ))
+    .unwrap();
+    let check = r#"early && read() === data && names === 'default'
+        && Object.getPrototypeOf(data) === Object.prototype
+        && Object.keys(data).join() === '__proto__,a,b,x'
+        && Object.hasOwn(data, '__proto__') && data.marker === undefined
+        && data.__proto__.marker === 42 && data.b === true
+        && data.x === '"; throw 1;//'
+        && Array.isArray(data.a) && data.a.length === 5 && data.a[0] === false
+        && data.a[1] === null && Object.is(data.a[2], -0) && data.a[3] === Infinity
+        && data.a[4][''] === '\u{1f408}\ud800'"#;
+    for program in [direct, cached] {
+        let mut sources = registry(&[
+            "import '1'; export {default as value} from '2';
+             import value from '2'; import * as ns from '2';
+             globalThis.data = value;
+             globalThis.read = () => ns.default;
+             globalThis.names = Object.keys(ns).join();",
+            "import {value} from '0'; globalThis.early = value === undefined;
+             JSON.parse = function () { throw 1; };
+             Object.defineProperty(Object.prototype, 'b', {set() { throw 2; }});",
+        ]);
+        sources.push(program);
+        for encoding in [Encoding::Fixed, Encoding::Varint] {
+            let realm = Realm::new(&Local, &policy);
+            run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
+            assert_eq!(script(&realm, check), Value::Boolean(true));
+            assert_eq!(
+                script(&realm, "++data.__proto__.marker"),
+                Value::Number(43.0)
+            );
+            let mut out = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut out).unwrap();
+            let replay = run(Realm::restore(
+                &Local,
+                &policy,
+                &checkpoint,
+                &mut out.input(),
+            ))
+            .unwrap();
+            for instance in [&realm, &replay] {
+                assert_eq!(
+                    script(instance, "--read().__proto__.marker"),
+                    Value::Number(42.0)
+                );
+                assert_eq!(script(instance, check), Value::Boolean(true));
+            }
+        }
+    }
+}
+
+/// Parsing checks the whole JSON grammar during loading. Diagnostics count
+/// UTF-16 units and never expose the source string.
+#[test]
+fn json_module_syntax() {
+    for (text, unit) in [
+        ("", 0),
+        ("[1,]", 3),
+        ("01", 1),
+        ("true null", 5),
+        (r#"{"🐈": }"#, 7),
+        (r#""\x41""#, 2),
+        ("export default null;", 0),
+    ] {
+        let error = run(JsonModule::new(text).compile(&Local, &JsonScratch, &Policy::default()))
+            .err()
+            .unwrap();
+        assert_eq!(error, JsonModuleError::Syntax { unit }, "{text:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("invalid JSON module at code unit {unit}")
+        );
+        assert!(std::error::Error::source(&error).is_none());
+    }
+}
+
+/// A short parse buffer and a representation overflow remain distinct
+/// terminal faults. Supplying the exact record count permits a clean retry.
+#[test]
+fn json_module_preserves_parser_storage_errors() {
+    let input: Vec<_> = "[1]".encode_utf16().collect();
+    let mut slots = [JsonModuleSlot::default(); 2];
+    let short = jillclimb_json::parse(&input, &mut slots[..1], || Ok::<_, Stop>(())).unwrap_err();
+    let fault = JsonModuleError::<Infallible>::from(short);
+    assert_eq!(fault, JsonModuleError::Fault(Fault::Capacity));
+    assert_eq!(
+        jillclimb_json::parse(&input, &mut slots, || Ok::<_, Stop>(())).unwrap(),
+        2
+    );
+    let overflow = JsonModuleError::<Infallible>::from(jillclimb_json::ParseError::Overflow);
+    assert_eq!(overflow, JsonModuleError::Fault(Fault::Overflow));
+    assert_ne!(fault, overflow);
+}
+
+/// Every live reservation and work pass is metered. Re-enabling just one
+/// limit also constrains a permissive compilation.
+#[test]
+fn json_module_limits() {
+    let module = JsonModule::new("null");
+    let reference = run(module.compile(&Local, &JsonScratch, &Policy::default())).unwrap();
+    let source = reference.source().unwrap();
+    for policy in [Policy::default(), Policy::permissive()] {
+        for (resource, amount) in [
+            (Resource::ParseWork, source.len() + 16),
+            (Resource::CompileWork, 1 + source.len() + 18),
+            (
+                Resource::MemoryBytes,
+                16 + size_of::<JsonModuleSlot>() + source.len() + reference.byte_len(),
+            ),
+            (Resource::VerifyWork, reference.verify_work()),
+        ] {
+            let mut limited = policy.clone();
+            for limit in [0, amount - 1] {
+                limited.set(resource, Limit::Finite(limit));
+                let error = run(module.compile(&Local, &JsonScratch, &limited))
+                    .err()
+                    .unwrap();
+                assert_eq!(error, JsonModuleError::Fault(Fault::Exhausted(resource)));
+                assert_eq!(
+                    std::error::Error::source(&error).unwrap().to_string(),
+                    error.to_string()
+                );
+            }
+            limited.set(resource, Limit::Finite(amount));
+            assert_eq!(
+                run(module.compile(&Local, &JsonScratch, &limited))
+                    .unwrap()
+                    .source(),
+                Some(source)
+            );
+        }
+    }
+}
+
+/// Sibling values share two temporary registers. Nested containers preserve
+/// all their active parents without using a native call stack.
+#[test]
+fn json_module_registers_follow_depth() {
+    let width = 512;
+    let depth = 128;
+    let flat = format!("[{}0]", "1,".repeat(width - 1));
+    let nested = format!("{}7{}", "[".repeat(depth), "]".repeat(depth));
+    let policy = Policy::default();
+    let mut sources = registry(&["import a from '1'; import b from '2';
+         globalThis.width = a.length;
+         let x = b, n = 0; while (Array.isArray(x)) { n++; x = x[0]; }
+         globalThis.depth = x === 7 && n;"]);
+    for (json, registers) in [(&flat, 3), (&nested, depth + 2)] {
+        let program = run(JsonModule::new(json).compile(&Local, &JsonScratch, &policy)).unwrap();
+        assert_eq!(
+            usize::try_from(program.layout().registers).unwrap(),
+            registers
+        );
+        sources.push(program);
+    }
+    let realm = Realm::new(&Local, &policy);
+    run(realm.execute_module(ModuleKey(0), &sources, &Loader::default())).unwrap();
+    assert_eq!(script(&realm, "width"), Value::Number(512.0));
+    assert_eq!(script(&realm, "depth"), Value::Number(128.0));
 }
 
 /// Module awaits use FIFO jobs, preserve lexical cells and import.meta,
@@ -523,6 +842,75 @@ fn attributes() {
     }
 }
 
+/// Static keys match exactly after decoding. An unknown key prevents
+/// resolver access, and a known key still requires a grant.
+#[test]
+fn static_attribute_keys_precede_resolution() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let realm = Realm::new(&Local, &policy);
+        let loader = Loader::default();
+        script(&realm, "let effects = 0;");
+        for key in ["", "A", "az", r"a\0", r"\ud83d", "🐉"] {
+            let root = format!("export * from '1' with {{ z:'ok', '{key}':'' }}; effects++;");
+            let sources = registry(&[&root, "effects++;"]);
+            assert!(matches!(
+                run(realm.execute_module(ModuleKey(0), &sources, &loader)),
+                Err(ModuleError::Link(ErrorKind::Syntax))
+            ));
+        }
+        assert!(loader.requests.lock().unwrap().is_empty());
+        let denied = registry(&["import 'denied' with { a: 'ok' }; effects++;"]);
+        assert!(matches!(
+            run(realm.execute_module(ModuleKey(0), &denied, &loader)),
+            Err(ModuleError::Execution(ExecutionError::Fault(
+                Fault::MissingCapability(Capability::ModuleLoader)
+            )))
+        ));
+        assert_eq!(script(&realm, "effects"), Value::Number(0.0));
+        let valid = registry(&[
+            r"import '1' with { '\ud83d\udc08': 'ok' }; effects *= 2;",
+            "effects += 21;",
+        ]);
+        run(realm.execute_module(ModuleKey(0), &valid, &loader)).unwrap();
+        assert_eq!(script(&realm, "effects"), Value::Number(42.0));
+        let requests = loader.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].attributes, [("🐈".to_owned(), "ok".to_owned())]);
+    }
+}
+
+/// Fuel spent comparing keys remains charged after a link error. A
+/// shorter allowance must stop outside guest exception handling.
+#[test]
+fn static_attribute_check_obeys_fuel() {
+    let sources = registry(&["import '1' with { '🐉': '' };", ""]);
+    let loader = Loader::default();
+    let realm = Realm::new(&Local, &Policy::default());
+    assert!(matches!(
+        run(realm.execute_module(ModuleKey(0), &sources, &loader)),
+        Err(ModuleError::Link(ErrorKind::Syntax))
+    ));
+    let saved = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+    let spent = saved.budget().used(Resource::Fuel);
+    assert!(spent > 0);
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        for fuel in [spent - 1, spent] {
+            policy.set(Resource::Fuel, Limit::Finite(fuel));
+            let realm = Realm::new(&Local, &policy);
+            let task = realm.execute_module(ModuleKey(0), &sources, &loader);
+            if fuel == spent {
+                assert!(matches!(
+                    run(task),
+                    Err(ModuleError::Link(ErrorKind::Syntax))
+                ));
+            } else {
+                assert!(jillclimb_host::poll(task).is_pending());
+            }
+        }
+    }
+    assert!(loader.requests.lock().unwrap().is_empty());
+}
+
 /// Neither the registry nor a program grants permission for unknown names.
 #[test]
 fn explicit_authority() {
@@ -889,6 +1277,32 @@ fn copy_namespace() {
     );
 }
 
+/// A namespace read can fail before collection or between inputs.
+/// Close only acquired iterators and preserve the original `ReferenceError`.
+#[test]
+fn zip_reads_live_exports_in_acquisition_order() {
+    check_self_import(
+        "let seen='';
+         export let a={
+             get next(){ seen+='n'; return () => ({ done: true }) },
+             return(){ seen+='r'; throw 2 }
+         };
+         fails(()=>Iterator.zip([a],ns),ReferenceError);
+         if (seen!=='') throw 3;
+         fails(()=>Iterator.zipKeyed(ns),ReferenceError);
+         if (seen!=='nr') throw 4;
+         export let mode=[7];
+         a=[8];
+         const both=Iterator.zipKeyed(ns), row=both.next().value;
+         if (row.a!==8 || row.mode!==7 || !both.next().done) throw 5;
+         mode='strict';
+         const unequal=Iterator.zip([[1],[]],ns);
+         mode='longest';
+         fails(()=>unequal.next(),TypeError);
+         if (!unequal.next().done || seen!=='nr') throw 6;",
+    );
+}
+
 /// Field conversion happens before a namespace definition. A proxy trap
 /// must check its target even if the guest requests only symbol names.
 #[test]
@@ -974,7 +1388,9 @@ fn static_resolver_does_not_authorize_import_calls() {
             run(loader.resolve_dynamic(request)).unwrap(),
             ModuleResolution::Denied
         ));
-        assert!(!jillclimb_interpreter::Host::allow_dynamic_import(&Local));
+        assert!(!jillclimb_interpreter::ImportPermission::granted(
+            jillclimb_interpreter::ImportHost::imports(&Local)
+        ));
     }
     assert!(loader.requests.lock().unwrap().is_empty());
 }
@@ -1103,5 +1519,66 @@ fn namespace_jobs_and_reciprocal_owners() {
                 assert_eq!(before.budget().used(r), after.budget().used(r));
             }
         }
+    }
+}
+
+/// Completing an earlier sibling during a cyclic load publishes no guest
+/// effects if a later dependency is missing. A retry uses fresh postorder.
+#[test]
+fn retry_after_an_earlier_cycle_closed() {
+    let sources = registry(&[
+        r"import {a} from '1'; import {b} from '2'; import '\x31';
+          order += 'R'; result = a+b;",
+        "export {a} from '3'; order += 'A';",
+        "export {b} from '4'; order += 'B';",
+        "import '0'; export const a=20; order += 'C';",
+        "import '1'; export const b=22; order += 'D';",
+    ]);
+    let edges = [(0, "1"), (1, "3"), (3, "0"), (0, "2"), (2, "4"), (4, "1")];
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Modules, Limit::Finite(sources.len()));
+        let realm = Realm::new(&Local, &policy);
+        script(&realm, "let order='', result=-1;");
+        let mut original = Output::new(Encoding::Fixed);
+        let before = realm.snapshot(&mut original).unwrap();
+        let loader = Loader::default();
+        assert!(matches!(
+            run(std::pin::pin!(realm.execute_module(
+                ModuleKey(0),
+                &sources[..4],
+                &loader
+            ))),
+            Err(ModuleError::Execution(ExecutionError::Fault(
+                Fault::InvalidState
+            )))
+        ));
+        let mut current = Output::new(Encoding::Fixed);
+        let after = realm.snapshot(&mut current).unwrap();
+        assert_eq!(current.bytes(), original.bytes());
+        assert!(after.budget().used(Resource::Fuel) > before.budget().used(Resource::Fuel));
+        for &resource in Resource::ALL {
+            if resource.is_live() {
+                assert_eq!(
+                    before.budget().used(resource),
+                    after.budget().used(resource),
+                    "{resource:?}"
+                );
+            }
+        }
+        run(std::pin::pin!(realm.execute_module(
+            ModuleKey(0),
+            &sources,
+            &loader
+        )))
+        .unwrap();
+        assert_eq!(
+            script(&realm, "order === 'CADBR' && result === 42"),
+            Value::Boolean(true)
+        );
+        let requests = loader.requests.lock().unwrap();
+        let observed = requests
+            .iter()
+            .map(|r| (r.referrer.0, r.specifier.as_str()));
+        assert!(observed.eq(edges[..5].iter().chain(&edges).copied()));
     }
 }

@@ -867,6 +867,62 @@ fn terminal_fuel() {
     assert_eq!(state.heap.string(id).unwrap(), &[65]);
 }
 
+/// Numeric and text generation use the same reserved storage. At each fuel
+/// cut the input stays readable, and only a complete result gains an identity.
+#[test]
+fn numeric_and_text_writer_fuel_cuts() {
+    let digits = b"65536".map(u16::from);
+    let mut html = b"<a name=\"65536\">".map(u16::from).to_vec();
+    html.push(0xdfff);
+    html.extend(b"</a>".map(u16::from));
+    let prepare = |policy: &Policy| {
+        let mut state = State::new(policy);
+        ready(state.heap.reserve(&state.host, &mut state.budget, 3, 32)).unwrap();
+        let receiver = state.input(&[0xdfff]);
+        let args = [state.input(&digits), Value::Number(0.0)];
+        (state, receiver, args)
+    };
+    for policy in [Policy::default(), Policy::permissive()] {
+        let cases: [(StringMethod, &[u16]); 3] = [
+            (StringMethod::FromCodePoint, &[0xd800, 0xdc00, 0]),
+            (StringMethod::Concat, &[0xdfff, 54, 53, 53, 51, 54, 48]),
+            (StringMethod::Anchor, &html),
+        ];
+        for (method, expected) in cases {
+            let (mut state, receiver, args) = prepare(&policy);
+            let before = state.budget.used(Resource::Fuel);
+            assert_eq!(state.units(method, receiver, &args), expected);
+            let total = state.budget.used(Resource::Fuel);
+            assert!(total > before);
+            for limit in before..=total {
+                let mut limited = policy.clone();
+                limited.set(Resource::Fuel, Limit::Finite(limit));
+                let (mut state, receiver, args) = prepare(&limited);
+                let memory = state.budget.used(Resource::MemoryBytes);
+                let slots = state.heap.slot_count().unwrap();
+                if limit == total {
+                    assert_eq!(state.units(method, receiver, &args), expected);
+                    assert_eq!(state.heap.slot_count().unwrap(), slots + 1);
+                    assert_eq!(state.budget.used(Resource::Fuel), limit);
+                } else {
+                    assert!(matches!(
+                        ready(state.start(method, receiver, &args)),
+                        Err(Fault::Exhausted(Resource::Fuel))
+                    ));
+                    assert_eq!(state.heap.slot_count().unwrap(), slots);
+                    assert!(matches!(
+                        state.budget.check(&state.host),
+                        Err(Fault::Exhausted(Resource::Fuel))
+                    ));
+                }
+                let Value::String(id) = args[0] else { panic!() };
+                assert_eq!(state.heap.string(id).unwrap(), digits);
+                assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
+            }
+        }
+    }
+}
+
 /// Concatenation coerces primitive arguments left to right. Concatenating
 /// two halves of a surrogate pair makes a well-formed string.
 #[test]

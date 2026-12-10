@@ -66,7 +66,7 @@ impl Fields {
                 Field::System(selected)
             }
             Field::System(selected) => {
-                let mut system = selected.extension.unwrap_or_default();
+                let mut system = selected.locale.system(selected.extension);
                 if !absent {
                     let Value::String(id) = value else {
                         return Err(Fault::InvalidState.into());

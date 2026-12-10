@@ -5,12 +5,14 @@ interpreter_library(
     src = "lib.rs",
     visibility = [
         "//jillclimb:__subpackages__",
+        "//tests/suites/frames:__pkg__",
         "//tests/suites/suspension:__pkg__",
     ],
     deps = [
         "//jillclimb/runtime/frames",
         "//jillclimb/runtime/heap_storage",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/registers",
         "//jillclimb/runtime/snapshot",
         "//jillclimb/runtime/value",
     ],

@@ -12,7 +12,6 @@ interpreter_library(
         "//jillclimb/compiler/lower_iteration",
         "//jillclimb/compiler/lower_try",
         "//jillclimb/compiler/syntax",
-        "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/policy",
     ],
 )

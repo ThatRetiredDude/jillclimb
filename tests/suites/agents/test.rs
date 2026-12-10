@@ -4,9 +4,11 @@
 
 use std::time::Duration;
 
-use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{CompileOptions, ExecutionError, Policy, Value, compile};
-use jillclimb_services::{AgentError, AgentGrant, Signal, with_agents};
+use jillclimb_host::{Deadline, Local, conformance_policy, run};
+use jillclimb_interpreter::{
+    CompileError, CompileOptions, ExecutionError, Fault, Policy, Pristine, Realm, Value, compile,
+};
+use jillclimb_services::{AgentError, AgentGrant, Services, Signal, with_agents};
 
 const AGENTS: AgentGrant = AgentGrant::Concurrent { can_block: true };
 
@@ -16,7 +18,7 @@ fn test(source: &str) -> Result<Value, AgentError> {
     with_agents(
         &policy,
         AGENTS,
-        Duration::from_secs(5),
+        Deadline::new(Duration::from_secs(5)),
         |services, realm, _| {
             let result = services
                 .execute(realm, &program)
@@ -213,7 +215,7 @@ fn scheduled_jobs() {
     let outcome = with_agents(
         &policy,
         AGENTS,
-        Duration::from_secs(5),
+        Deadline::new(Duration::from_secs(5)),
         |services, realm, _| {
             let execute = |source: &str| {
                 let code =
@@ -281,7 +283,7 @@ fn suspended_agent_deadline() {
     let result = with_agents(
         &policy,
         AGENTS,
-        Duration::from_millis(300),
+        Deadline::new(Duration::from_millis(300)),
         |services, realm, _| services.execute(realm, &code),
     );
     assert!(matches!(result, Err(AgentError::Timeout)), "{result:?}");
@@ -483,11 +485,16 @@ fn worker_signals_stay_local() {
         msg === '7';
     ";
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
-    let signal = with_agents(&policy, AGENTS, Duration::from_secs(5), |host, realm, _| {
-        assert_eq!(host.execute(realm, &program).unwrap(), Value::Boolean(true));
-        host.drain(realm).unwrap();
-        host.signal()
-    })
+    let signal = with_agents(
+        &policy,
+        AGENTS,
+        Deadline::new(Duration::from_secs(5)),
+        |host, realm, _| {
+            assert_eq!(host.execute(realm, &program).unwrap(), Value::Boolean(true));
+            host.drain(realm).unwrap();
+            host.signal()
+        },
+    )
     .unwrap();
     assert!(matches!(signal, Signal::Pending));
 
@@ -543,26 +550,109 @@ fn overlapping_requests_keep_waiters_and_faults_separate() {
     );
     let ready = Value::Boolean(true);
     let timeout = Duration::from_secs(5);
-    let (failed, answer) = with_agents(&policy, AGENTS, timeout, |services, realm, _| {
-        assert_eq!(services.execute(realm, &begin).unwrap(), ready);
-        // Both workers have registered before either can receive a notification.
-        let failed = std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    with_agents(&policy, AGENTS, timeout, |other, second, _| {
-                        assert_eq!(other.execute(second, &begin).unwrap(), ready);
-                        other.execute(second, &fail)
+    let (failed, answer) = with_agents(
+        &policy,
+        AGENTS,
+        Deadline::new(timeout),
+        |services, realm, _| {
+            assert_eq!(services.execute(realm, &begin).unwrap(), ready);
+            // Both workers have registered before either can receive a notification.
+            let failed = std::thread::scope(|scope| {
+                scope
+                    .spawn(|| {
+                        with_agents(
+                            &policy,
+                            AGENTS,
+                            Deadline::new(timeout),
+                            |other, second, _| {
+                                assert_eq!(other.execute(second, &begin).unwrap(), ready);
+                                other.execute(second, &fail)
+                            },
+                        )
                     })
-                })
-                .join()
-                .unwrap()
-        });
-        (failed, services.execute(realm, &finish))
-    })
+                    .join()
+                    .unwrap()
+            });
+            (failed, services.execute(realm, &finish))
+        },
+    )
     .unwrap();
     assert!(
         matches!(failed, Err(AgentError::UnhandledRejection)),
         "{failed:?}"
     );
     assert_eq!(answer.unwrap(), ready);
+}
+
+/// Unlimited fuel must not prevent the host from interrupting a loop
+/// or a detached job. Later requests share only the pristine template.
+#[test]
+fn request_deadlines() {
+    let policy = conformance_policy();
+    let options = CompileOptions::default();
+    let template = run(Pristine::new(&Services::default(), &policy)).unwrap();
+    let expired = Services::new(Deadline::new(Duration::ZERO));
+    assert!(matches!(
+        run(compile(&expired, "function", options, &policy)),
+        Err(CompileError::Fault(Fault::Cancelled))
+    ));
+    for source in [
+        "try { for (;;) {} } catch (e) { 42; }",
+        "Promise.resolve().then(() => { for (;;) {} });",
+    ] {
+        let code = run(compile(&Local, source, options, &policy)).unwrap();
+        let services = Services::new(Deadline::new(Duration::from_millis(100)));
+        let realm = Realm::from_template(&services, &policy, &template);
+        let result = services
+            .execute(&realm, &code)
+            .and_then(|_| services.drain(&realm));
+        assert!(matches!(
+            result,
+            Err(ExecutionError::Fault(Fault::Cancelled))
+        ));
+        assert!(services.deadline().expired());
+    }
+    let services = Services::default();
+    let realm = Realm::from_template(&services, &policy, &template);
+    let code = run(compile(&services, "6 * 7", options, &policy)).unwrap();
+    assert_eq!(
+        services.execute(&realm, &code).unwrap(),
+        Value::Number(42.0)
+    );
+    assert!(!services.deadline().expired());
+}
+
+/// A deadline that expires before realm setup is still an agent timeout.
+#[test]
+fn expired_agent_setup() {
+    let result = with_agents(
+        &conformance_policy(),
+        AgentGrant::BlockingOnly,
+        Deadline::new(Duration::ZERO),
+        |_, _, _| (),
+    );
+    assert!(matches!(result, Err(AgentError::Timeout)), "{result:?}");
+}
+
+/// A suspended agent cannot outlive its request or supply a guest error
+/// to an awaiting negative test.
+#[test]
+fn blocked_agent_deadline() {
+    let policy = conformance_policy();
+    let code = run(compile(
+        &Local,
+        "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0)",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let deadline = Deadline::new(Duration::from_millis(100));
+    let result = with_agents(
+        &policy,
+        AgentGrant::BlockingOnly,
+        deadline,
+        |services, realm, _| services.execute(realm, &code),
+    );
+    assert!(matches!(result, Err(AgentError::Timeout)));
+    assert!(deadline.expired());
 }

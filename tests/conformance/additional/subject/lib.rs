@@ -5,9 +5,10 @@
 use std::collections::TryReserveError;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use jillclimb_fixtures::Fixtures;
-use jillclimb_host::{conformance_policy, run};
+use jillclimb_host::{Deadline, conformance_policy, run};
 use jillclimb_interpreter::{
     ExecutionError, ExtensionHost, ExtensionId, Host, HostBinding, HostCall, HostResult, Limit,
     ModuleError, Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile, parse,
@@ -15,7 +16,7 @@ use jillclimb_interpreter::{
 
 pub use jillclimb_interpreter::{
     Capability, CompileError, CompileOptions, ErrorKind, Fault, Goal, Kind, Node, RegExpSyntax,
-    Resource, Tree,
+    Resource, SyntaxCause, Tree,
 };
 
 const WRITE: ExtensionId = ExtensionId::new(0);
@@ -42,18 +43,20 @@ const PRINTER: &str = r#"
 /// Immutable, verified code can be reused across fresh sessions.
 pub type Code = Program<Vec<u8>>;
 
-/// Share only pristine intrinsics.
+/// Share only pristine intrinsics between sessions.
 pub struct Subject {
     policy: Policy,
+    timeout: Duration,
     template: Pristine<Services>,
 }
 
 impl Subject {
+    /// Use the same permissive policy as the original upstream suites.
     pub fn new() -> Result<Self, Error> {
         Self::initialize(conformance_policy())
     }
 
-    /// Exercise finite instruction budgets in first-party quota tests.
+    /// Retain finite defaults and set the fuel ceiling for first-party controls.
     pub fn with_fuel(fuel: usize) -> Result<Self, Error> {
         let mut policy = Policy::default();
         policy.set(Resource::Fuel, Limit::Finite(fuel));
@@ -68,31 +71,32 @@ impl Subject {
         Self::initialize(policy)
     }
 
+    /// Shorten every request's deadline for first-party timeout controls.
+    pub fn with_timeout(timeout: Duration) -> Result<Self, Error> {
+        let mut subject = Self::new()?;
+        subject.timeout = timeout.min(Deadline::TIMEOUT);
+        Ok(subject)
+    }
+
     fn initialize(policy: Policy) -> Result<Self, Error> {
         let template = run(Pristine::new(&Services::default(), &policy))?;
-        Ok(Self { policy, template })
+        Ok(Self {
+            policy,
+            timeout: Deadline::TIMEOUT,
+            template,
+        })
     }
 
     pub fn parse(&self, source: &str, options: CompileOptions) -> Result<Tree<Vec<Node>>, Error> {
-        Ok(run(parse(
-            &Services::default(),
-            source,
-            options,
-            &self.policy,
-        ))?)
+        supervise(Deadline::new(self.timeout), |host| {
+            Ok(run(parse(host, source, options, &self.policy))?)
+        })
     }
 
     pub fn compile(&self, source: &str, options: CompileOptions) -> Result<Code, Error> {
-        Ok(self.compile_detailed(source, options)?)
-    }
-
-    /// Retain the public compiler's original error for native diagnostic assertions.
-    pub fn compile_detailed(
-        &self,
-        source: &str,
-        options: CompileOptions,
-    ) -> Result<Code, CompileError<TryReserveError>> {
-        run(compile(&Services::default(), source, options, &self.policy))
+        supervise(Deadline::new(self.timeout), |host| {
+            Ok(run(compile(host, source, options, &self.policy))?)
+        })
     }
 
     pub fn script(&self, source: &str) -> Result<Observed, Error> {
@@ -108,12 +112,16 @@ impl Subject {
         grants: Grants,
         action: impl FnOnce(&Session<'_>) -> Result<T, Error>,
     ) -> Run<T> {
+        let deadline = Deadline::new(self.timeout);
         let services = Services {
+            deadline,
             grants,
-            ..Services::default()
+            cancelled: std::sync::atomic::AtomicBool::new(false),
+            capture: Mutex::default(),
         };
         let session = Session {
             subject: self,
+            deadline,
             scope: Arc::new(()),
             realm: Realm::from_template(&services, &self.policy, &self.template),
         };
@@ -122,7 +130,11 @@ impl Subject {
         } else {
             action(&session)
         };
-        let checked = session.check_completion(result.as_ref().err());
+        // An interrupted realm may be retired. Do not turn its timeout into
+        // an inspection fault, even if the action swallowed cancellation.
+        let prior = result.as_ref().err();
+        let checked =
+            check_deadline(deadline, prior).and_then(|()| session.check_completion(prior));
         let mut result = if let Err(Error::ModuleRejection(root)) = result {
             Err(Error::Throw(root.kind, root.value))
         } else {
@@ -136,6 +148,9 @@ impl Subject {
                 ..poisoned.into_inner()
             },
         };
+        // Include the final scan in the same deadline.
+        let checked =
+            check_deadline(deadline, checked.as_ref().err().or(result.as_ref().err())).and(checked);
         let mut withheld = None;
         if let Some(error) = capture.fault {
             result = Err(error);
@@ -163,13 +178,28 @@ pub struct Grants {
 /// immediately. Object IDs may be used only inside the originating session.
 pub struct Session<'a> {
     subject: &'a Subject,
+    deadline: Deadline,
     scope: Arc<()>,
     realm: Realm<'a, Services>,
 }
 
 impl Session<'_> {
+    /// Keep the compiler's diagnostic and the session's original deadline.
+    pub fn compile_detailed(
+        &self,
+        source: &str,
+        options: CompileOptions,
+    ) -> Result<Code, CompileError<TryReserveError>> {
+        run(compile(
+            &self.deadline,
+            source,
+            options,
+            &self.subject.policy,
+        ))
+    }
+
     pub fn script(&self, source: &str) -> Result<Observed, Error> {
-        self.execute(&self.subject.compile(source, CompileOptions::default())?)
+        self.execute(&self.compile_detailed(source, CompileOptions::default())?)
     }
 
     pub fn execute(&self, code: &Code) -> Result<Observed, Error> {
@@ -188,7 +218,9 @@ impl Session<'_> {
             goal: Goal::Module,
             strict: true,
         };
-        let mut loader = Fixtures::new("root.mjs").map_err(|e| Error::Setup(e.to_string()))?;
+        let mut loader = Fixtures::new("root.mjs")
+            .map_err(|e| Error::Setup(e.to_string()))?
+            .with_deadline(self.deadline);
         for &(specifier, text) in fixtures {
             let Some(name) = specifier.strip_prefix("./") else {
                 return Err(Error::Setup("expected ./basename".into()));
@@ -197,7 +229,7 @@ impl Session<'_> {
                 .add(name, text.as_bytes())
                 .map_err(|e| Error::Setup(e.to_string()))?;
         }
-        let root = self.subject.compile(source, options)?;
+        let root = self.compile_detailed(source, options)?;
         let value = match loader.execute(&self.realm, root, &self.subject.policy) {
             Ok(Value::Object(promise)) => {
                 self.jobs()?;
@@ -235,8 +267,11 @@ impl Session<'_> {
 
     fn invoke(&self, callee: &ObjectId, values: &[Value]) -> Result<Observed, Error> {
         let callee = self.local(callee)?;
-        let value = self.outcome(run(self.realm.call(callee, Value::Undefined, values)))?;
-        self.observe(value)
+        // A batch must be able to identify the exact interrupted call.
+        supervise(self.deadline, |_| {
+            let value = self.outcome(run(self.realm.call(callee, Value::Undefined, values)))?;
+            self.observe(value)
+        })
     }
 
     /// Drain jobs in FIFO order under the existing realm budget.
@@ -454,7 +489,7 @@ pub enum Error {
     Quota(Resource),
     OutputLimit,
     Assertion,
-    /// Reserved for an external per-case timeout. A Bazel timeout invalidates the entire shard.
+    /// This request exceeded the test host's wall-clock deadline.
     Timeout,
     Fault(Fault<TryReserveError>),
     Setup(String),
@@ -521,16 +556,25 @@ impl std::error::Error for Error {
 
 #[derive(Default)]
 struct Services {
+    deadline: Deadline,
     grants: Grants,
     capture: Mutex<Capture>,
     cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl jillclimb_interpreter::StringCompilationHost for Services {
+    type Compilation = jillclimb_host::ScriptGrant;
+
+    fn string_compilation(&self) -> &Self::Compilation {
+        Self::Compilation::select(self.grants.eval)
+    }
 }
 
 impl Host for Services {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
-        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+        self.deadline.cancelled() || self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Record why the external suite stops the task instead of supplying
@@ -548,10 +592,6 @@ impl Host for Services {
         self.cancelled
             .store(true, std::sync::atomic::Ordering::Release);
         std::future::pending()
-    }
-
-    fn allow_string_compilation(&self) -> bool {
-        self.grants.eval
     }
 }
 
@@ -605,13 +645,42 @@ impl ExtensionHost for Services {
     }
 }
 
-jillclimb_host::implement_storage!(Services);
+jillclimb_host::implement_storage!(Services; scripts);
 
 #[derive(Default)]
 struct Capture {
     assertions: usize,
     units: Vec<u16>,
     fault: Option<Error>,
+}
+
+/// Supervise a direct-library observation, including its final outcome.
+pub fn supervise<T>(
+    deadline: Deadline,
+    action: impl FnOnce(&Deadline) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let result = action(&deadline);
+    check_deadline(deadline, result.as_ref().err())?;
+    result
+}
+
+// Disallow a late success or matching negative. Preserve independent
+// infrastructure, quota and assertion failures, and unrelated cancellation.
+fn check_deadline(deadline: Deadline, error: Option<&Error>) -> Result<(), Error> {
+    if matches!(
+        error,
+        None | Some(
+            Error::Syntax(_)
+                | Error::Link(_)
+                | Error::ModuleRejection(_)
+                | Error::Throw(..)
+                | Error::Fault(Fault::Cancelled)
+        )
+    ) && deadline.expired()
+    {
+        return Err(Error::Timeout);
+    }
+    Ok(())
 }
 
 fn inspect_error(error: ExecutionError<TryReserveError>) -> Error {

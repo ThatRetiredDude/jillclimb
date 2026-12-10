@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
-    Builder, CodeHost, CompileOptions, Constant, Declaration, Function, FunctionId, FunctionKind,
-    Goal, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Register, Sections, Target,
-    Text,
+    Builder, CompileOptions, Constant, Declaration, Function, FunctionId, FunctionKind, Goal,
+    ImageHost, Instruction, Layout, ModuleEntry, ModuleEntryId, Program, Register, Sections,
+    Target, Text, VerificationHost,
 };
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_programs::{CodeId, Load, Pending, ProgramHost, ProgramSlot, Programs};
@@ -46,6 +46,7 @@ impl Host for Storage {
 }
 
 impl jillclimb_bytecode::PatternHost for Storage {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Vec<jillclimb_bytecode::PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -53,17 +54,9 @@ impl jillclimb_bytecode::PatternHost for Storage {
     }
 }
 
-impl CodeHost for Storage {
+impl ImageHost for Storage {
+    type Error = <Self as Host>::Error;
     type BytecodeBuffer = View<u8>;
-    type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
-
-    async fn verification_slots(
-        &self,
-        count: usize,
-    ) -> Result<Self::VerificationSlots, Self::Error> {
-        Mode::Success.allocate(count).await
-    }
-
     async fn bytecode_buffer(&self, size: usize) -> Result<Self::BytecodeBuffer, Self::Error> {
         let mode = if self
             .skip_code
@@ -78,6 +71,18 @@ impl CodeHost for Storage {
             mode.allocate(size).await?,
             Arc::clone(&self.short_code),
         ))
+    }
+}
+
+impl VerificationHost for Storage {
+    type Error = <Self as Host>::Error;
+    type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
+
+    async fn verification_slots(
+        &self,
+        count: usize,
+    ) -> Result<Self::VerificationSlots, Self::Error> {
+        Mode::Success.allocate(count).await
     }
 }
 

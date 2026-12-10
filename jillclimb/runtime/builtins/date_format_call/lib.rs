@@ -5,6 +5,7 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
+use jillclimb_clock::ClockHost;
 use jillclimb_coerce::to_number;
 use jillclimb_constructor_prototype::Step as Prototype;
 use jillclimb_date_locale::Mode;
@@ -14,7 +15,7 @@ use jillclimb_date_style::Options;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intl_legacy::{Access, Formatter, Request as Legacy};
 use jillclimb_intrinsic::{DateTimeFormatMethod, Intrinsic};
-use jillclimb_policy::{Budget, Fault};
+use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_primitive::Hint;
 use jillclimb_temporal_object::Instance;
 use jillclimb_value::{ObjectId, Value};
@@ -56,7 +57,7 @@ impl Display {
         call: Call<'_>,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost,
+        H: HeapHost + ClockHost<<H as Host>::Error>,
     {
         let mut value = call.arg(0);
         if matches!(self.endpoint, Endpoint::Start) {
@@ -67,11 +68,7 @@ impl Display {
         } else if matches!(value, Value::Undefined) {
             // A supplied object's conversion to undefined still goes
             // through ToNumber and never authorizes a clock read.
-            value = Value::Number(
-                pin!(jillclimb_date_builtin::now(host, budget))
-                    .await?
-                    .number(),
-            );
+            value = Value::Number(pin!(jillclimb_clock::now(host, budget)).await?.number());
         }
         let step = pin!(Input::begin(host, budget, heap, value)).await?;
         pin!(self.advance(host, budget, heap, call, step)).await
@@ -195,7 +192,7 @@ pub async fn begin<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + ClockHost<<H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     if method == DateTimeFormatMethod::Constructor {
@@ -283,7 +280,7 @@ pub async fn invoke<H>(
     call: Call<'_>,
 ) -> Result<CallStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost,
+    H: HeapHost + ClockHost<<H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {

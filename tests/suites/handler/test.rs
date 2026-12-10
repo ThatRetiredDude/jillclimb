@@ -4,13 +4,15 @@
 use std::collections::TryReserveError;
 use std::future::Future;
 use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bytecode::{
-    Builder, CodeHost, CompileOptions, Instruction, Layout, Program, Register, Target,
+    Builder, CompileOptions, ImageHost, Instruction, Layout, Program, Register, Target,
+    VerificationHost,
 };
 use jillclimb_handler::Handler;
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Cancellation, Host, Limit, Policy, Resource, Stop};
 
 const FIRST: Register = Register(0);
 const SECOND: Register = Register(1);
@@ -29,6 +31,7 @@ impl Host for Storage {
 }
 
 impl jillclimb_bytecode::PatternHost for Storage {
+    type Error = <Self as Host>::Error;
     type PatternBuffer = Vec<jillclimb_bytecode::PatternSlot>;
 
     async fn regexp_pattern(&self, count: usize) -> Result<Self::PatternBuffer, Self::Error> {
@@ -39,8 +42,19 @@ impl jillclimb_bytecode::PatternHost for Storage {
     }
 }
 
-impl CodeHost for Storage {
+impl ImageHost for Storage {
+    type Error = <Self as Host>::Error;
     type BytecodeBuffer = Vec<u8>;
+    async fn bytecode_buffer(&self, bytes: usize) -> Result<Vec<u8>, Self::Error> {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(bytes)?;
+        buffer.resize(bytes, 0);
+        Ok(buffer)
+    }
+}
+
+impl VerificationHost for Storage {
+    type Error = <Self as Host>::Error;
     type VerificationSlots = Vec<jillclimb_bytecode::VerificationSlot>;
 
     async fn verification_slots(
@@ -51,13 +65,6 @@ impl CodeHost for Storage {
         rows.try_reserve_exact(count)?;
         rows.resize_with(count, jillclimb_bytecode::VerificationSlot::default);
         Ok(rows)
-    }
-
-    async fn bytecode_buffer(&self, bytes: usize) -> Result<Vec<u8>, Self::Error> {
-        let mut buffer = Vec::new();
-        buffer.try_reserve_exact(bytes)?;
-        buffer.resize(bytes, 0);
-        Ok(buffer)
     }
 }
 
@@ -135,7 +142,7 @@ fn nearest_region() {
     assert_eq!(find(0, 7, 6).unwrap(), None);
     assert_eq!(find(1, 7, 4).unwrap(), None);
     for (start, end, at) in [(1, 7, 0), (0, 7, 7), (0, 4, 3), (0, 8, 3)] {
-        assert!(matches!(find(start, end, at), Err(Fault::InvalidState)));
+        assert_eq!(find(start, end, at), Err(Stop::InvalidState));
     }
 }
 
@@ -158,7 +165,7 @@ fn fuel() {
         if fuel == 4 {
             assert_eq!(result.unwrap().unwrap().target, Target(6));
         } else {
-            assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
+            assert_eq!(result, Err(Stop::Exhausted(Resource::Fuel)));
         }
         assert_eq!(budget.used(Resource::Fuel), fuel);
     }
@@ -178,6 +185,37 @@ fn empty_search() {
         assert_eq!(result.unwrap(), None);
         let host = Storage { cancelled: true };
         let result = Handler::find(&host, &mut budget, &program, bounds, at);
-        assert!(matches!(result, Err(Fault::Cancelled)));
+        assert_eq!(result, Err(Stop::Cancelled));
+    }
+}
+
+/// Searching past an expired inner handler needs only a cancellation
+/// signal. A stop during the search cannot be cleared by a later signal.
+#[test]
+fn cancellation_during_search() {
+    struct Signal(AtomicUsize);
+
+    impl Cancellation for Signal {
+        fn is_cancelled(&self) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed) == 3
+        }
+    }
+
+    let program = nested();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let signal = Signal(AtomicUsize::new(0));
+        let mut budget = Budget::new(&policy);
+        for _ in 0..2 {
+            let result = Handler::find(
+                &signal,
+                &mut budget,
+                &program,
+                Target(0)..Target(7),
+                Target(4),
+            );
+            assert_eq!(result, Err(Stop::Cancelled));
+            assert_eq!(budget.used(Resource::Fuel), 2);
+            assert_eq!(signal.0.load(Ordering::Relaxed), 4);
+        }
     }
 }

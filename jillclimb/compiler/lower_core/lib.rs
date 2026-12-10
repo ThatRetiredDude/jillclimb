@@ -4,13 +4,32 @@
 use core::convert::Infallible;
 
 use jillclimb_bigint::Error as BigIntError;
-use jillclimb_bytecode::{
-    Builder, BytecodeError, CodeHost, Constant, ConstantId, Cursor, Forward, Function, FunctionId,
-    Instruction, Layout, Limbs, Register, Sections, Target, Text,
-};
+use jillclimb_errors::BytecodeError;
 use jillclimb_patches::{PendingWrites, RecordWrites, Site};
-use jillclimb_policy::{Budget, Fault, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
+use jillclimb_records::{Limbs, Text};
+use jillclimb_sections::{Layout, Sections};
 use jillclimb_syntax::{Id, Kind, Node};
+
+pub use jillclimb_patches::Forward;
+pub use jillclimb_records::{
+    BinaryOp, CallKind, Condition, Constant, ConstantId, Cursor, Declaration, Function, FunctionId,
+    FunctionKind, ImportPhase, Instruction, MethodKind, ModuleEntry, PrivateMethodKind, Register,
+    Target, UnaryOp,
+};
+
+/// Sizing and emission use checked writes to already reserved storage.
+/// The signal supplies cancellation only. Neither pass can allocate or
+/// finalize an executable, or select a host service.
+pub trait Emitter:
+    RecordWrites<Host: Cancellation> + PendingWrites<Error = Fault<Infallible>>
+{
+}
+
+impl<W> Emitter for W where
+    W: RecordWrites<Host: Cancellation> + PendingWrites<Error = Fault<Infallible>>
+{
+}
 
 /// Each language construct can extend the compiler's task stack with its own steps.
 pub trait Slot<T>: Copy {
@@ -19,8 +38,8 @@ pub trait Slot<T>: Copy {
 }
 
 /// The sizing pass performs the same traversal as emission, without a builder.
-pub struct Pass<'a, H: CodeHost, F: Slot<Task>> {
-    host: &'a H,
+pub struct Pass<'a, W: Emitter, F: Slot<Task>> {
+    host: &'a W::Host,
     budget: &'a mut Budget,
     source: &'a str,
     nodes: &'a [Node],
@@ -31,19 +50,21 @@ pub struct Pass<'a, H: CodeHost, F: Slot<Task>> {
     sections: Sections,
     completed: u32,
     function_registers: Option<u32>,
+    strict_program: bool,
     active_cursors: u32,
     reserved_cursors: u32,
-    builder: Option<&'a mut Builder<H>>,
+    builder: Option<&'a mut W>,
 }
 
-impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
+impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
     pub fn new(
-        host: &'a H,
+        host: &'a W::Host,
         budget: &'a mut Budget,
         source: &'a str,
+        strict_program: bool,
         nodes: &'a [Node],
         frames: &'a mut [F],
-        builder: Option<&'a mut Builder<H>>,
+        builder: Option<&'a mut W>,
     ) -> Self {
         Self {
             host,
@@ -56,6 +77,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
             sections: Sections::default(),
             completed: 0,
             function_registers: None,
+            strict_program,
             active_cursors: 0,
             reserved_cursors: 0,
             layout: Layout {
@@ -75,6 +97,12 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 
     pub const fn sizing(&self) -> bool {
         self.builder.is_none()
+    }
+
+    /// A statement's normal completion can be returned by a script or eval.
+    /// A function returns only via an explicit return or its implicit epilogue.
+    pub const fn in_function(&self) -> bool {
+        self.function_registers.is_some()
     }
 
     pub fn charge(&mut self, amount: usize) -> Result<(), Fault<Infallible>> {
@@ -112,33 +140,6 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 
     pub fn token(&self, node: Node) -> Result<&'a str, Fault<Infallible>> {
         node.token.text(self.source).ok_or(Fault::InvalidState)
-    }
-
-    pub fn definition_head(&self, node: Node) -> Result<Id, Fault<Infallible>> {
-        node.definition_head(self.nodes).ok_or(Fault::InvalidState)
-    }
-
-    /// A class prefix can belong to the class itself or to its enclosing
-    /// export. Only the latter lies outside the constructor's source text.
-    pub fn class_prefix(&self, node: Node) -> Result<Option<Id>, Fault<Infallible>> {
-        let first = node.first_child.ok_or(Fault::InvalidState)?;
-        if self.node(first)?.kind == Kind::Decorators {
-            return Ok(Some(first));
-        }
-        if node.kind == Kind::ClassDeclaration
-            && let Some(id) = node.parent
-            // The script or module root is outside this slice.
-            && id.index() != self.nodes.len()
-        {
-            let outer = self.node(id)?;
-            if matches!(outer.kind, Kind::ExportDeclaration | Kind::ExportDefault) {
-                let first = outer.first_child.ok_or(Fault::InvalidState)?;
-                if self.node(first)?.kind == Kind::Decorators {
-                    return Ok(Some(first));
-                }
-            }
-        }
-        Ok(None)
     }
 
     /// Consume a node. The node count bounds traversal even with unlimited quotas.
@@ -220,10 +221,7 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
         Ok(FunctionId(id))
     }
 
-    pub fn module_entry(
-        &mut self,
-        entry: jillclimb_bytecode::ModuleEntry,
-    ) -> Result<(), Fault<Infallible>> {
+    pub fn module_entry(&mut self, entry: ModuleEntry) -> Result<(), Fault<Infallible>> {
         self.charge(1)?;
         self.sections.module_entries = self
             .sections
@@ -367,6 +365,12 @@ impl<'a, H: CodeHost, F: Slot<Task>> Pass<'a, H, F> {
 
     pub const fn current(&self) -> Target {
         Target(self.layout.instructions)
+    }
+
+    /// Strict programs already require strict reads at every site. Keeping
+    /// their selectors zero preserves the packed identity of reloaded modules.
+    pub const fn strict_read(&self, site: bool) -> bool {
+        site && !self.strict_program
     }
 
     pub fn emit(&mut self, instruction: Instruction) -> Result<Target, Fault<Infallible>> {
@@ -575,11 +579,11 @@ impl From<Handler> for Pending {
 pub enum Task {
     Finish,
     Node(Id),
+    /// Evaluate all effects of the expression without requiring its result.
+    Discard(Id),
     FunctionBody(Id, bool),
     Named(Id, ConstantId),
     Computed(Id, Register),
-    /// Evaluate a callable reference, saving its receiver for a delayed call.
-    Callee(Id),
     Pattern(Id, PatternMode),
     Abrupt(Exit),
     /// Cleanup marker consumed by the for-of compiler after its body.

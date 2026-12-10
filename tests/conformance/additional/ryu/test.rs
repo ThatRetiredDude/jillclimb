@@ -194,12 +194,16 @@ fn profile() -> jillclimb_observations::Result<()> {
     let input =
         fs::read_to_string(jillclimb_observations::upstream()?.join("ryu/tests/d2s_test.cc"))?;
     let subject = Subject::new()?;
-    let projection = subject
-        .compile("(n => n.toString())", CompileOptions::default())
-        .map_err(Outcome::from);
-    jillclimb_observations::run(Case::inventory(&input), |case| match &projection {
-        Ok(code) => case.evaluate(&subject, code),
-        Err(reason) => reason.clone(),
+    let projection = std::cell::OnceCell::new();
+    jillclimb_observations::run(Case::inventory(&input), |case| {
+        match projection.get_or_init(|| {
+            subject
+                .compile("(n => n.toString())", CompileOptions::default())
+                .map_err(Outcome::from)
+        }) {
+            Ok(code) => case.evaluate(&subject, code),
+            Err(reason) => reason.clone(),
+        }
     })
 }
 

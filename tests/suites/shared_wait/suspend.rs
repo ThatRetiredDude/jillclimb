@@ -57,9 +57,7 @@ macro_rules! storage {
 struct Scheduler<'a> {
     memory: &'a SharedMemory<'a>,
     task: Mutex<Option<Waker>>,
-    now: AtomicI64,
-    reads: AtomicUsize,
-    pause_clock: AtomicBool,
+    timer: Timer,
     cancel_on_wake: AtomicBool,
     cancelled: AtomicBool,
     revoked: AtomicBool,
@@ -72,9 +70,11 @@ impl<'a> Scheduler<'a> {
         Self {
             memory,
             task: Mutex::new(None),
-            now: AtomicI64::new(20),
-            reads: AtomicUsize::new(0),
-            pause_clock: AtomicBool::new(false),
+            timer: Timer {
+                now: AtomicI64::new(20),
+                reads: AtomicUsize::new(0),
+                pause_clock: AtomicBool::new(false),
+            },
             cancel_on_wake: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
             revoked: AtomicBool::new(false),
@@ -112,7 +112,7 @@ impl<'a> Scheduler<'a> {
             let previous = self.task.lock().unwrap().replace(current);
             drop(previous);
             if signal.notified()
-                || at.is_some_and(|end| self.now.load(SeqCst) >= end)
+                || at.is_some_and(|end| self.timer.now.load(SeqCst) >= end)
                 || self.revoked.load(SeqCst)
                 || self.disabled.load(SeqCst)
             {
@@ -131,6 +131,24 @@ impl Host for Scheduler<'_> {
     fn cancelled(&self) -> bool {
         self.cancelled.load(SeqCst)
     }
+}
+
+impl jillclimb_interpreter::ClockHost<io::Error> for Scheduler<'_> {
+    type Clock = Timer;
+
+    fn clock(&self) -> &Self::Clock {
+        &self.timer
+    }
+}
+
+struct Timer {
+    now: AtomicI64,
+    reads: AtomicUsize,
+    pause_clock: AtomicBool,
+}
+
+impl jillclimb_interpreter::Clock for Timer {
+    type Error = io::Error;
 
     async fn utc_millis(&self) -> io::Result<Option<i64>> {
         self.reads.fetch_add(1, SeqCst);
@@ -147,7 +165,7 @@ impl Host for Scheduler<'_> {
 }
 
 impl ExtensionHost for Scheduler<'_> {}
-jillclimb_host::implement_storage!(Scheduler<'_> => storage);
+jillclimb_host::implement_storage!(Scheduler<'_> => storage; clock);
 
 #[derive(Clone, Copy, Debug)]
 enum Mode {
@@ -264,7 +282,7 @@ fn subscriptions_are_durable_and_movable() {
             );
             assert!(host.task.lock().unwrap().is_none());
         }
-        assert_eq!(host.reads.load(SeqCst), 0);
+        assert_eq!(host.timer.reads.load(SeqCst), 0);
     }
 }
 
@@ -291,20 +309,20 @@ fn matching_and_timeouts() {
                 run(pin!(owner.execute(&quick))).unwrap(),
                 Value::Boolean(true)
             );
-            assert_eq!(host.reads.load(SeqCst), 0);
+            assert_eq!(host.timer.reads.load(SeqCst), 0);
             *host.mode.lock().unwrap() = Mode::Spurious;
             let mut task = pin!(owner.execute(&delayed));
             let mut cx = Context::from_waker(Waker::noop());
             assert!(task.as_mut().poll(&mut cx).is_pending());
-            host.now.store(21, SeqCst);
+            host.timer.now.store(21, SeqCst);
             assert!(task.as_mut().poll(&mut cx).is_pending());
-            host.now.store(22, SeqCst);
+            host.timer.now.store(22, SeqCst);
             host.signal();
             assert!(matches!(
                 task.as_mut().poll(&mut cx),
                 Poll::Ready(Ok(Value::Boolean(true)))
             ));
-            assert_eq!(host.reads.load(SeqCst), 3);
+            assert_eq!(host.timer.reads.load(SeqCst), 3);
             assert!(host.task.lock().unwrap().is_none());
         }
     }
@@ -443,7 +461,7 @@ fn compare_after_clock_suspension() {
         let owner = setup(&host, &policy, &queue, true);
         let peer = setup(&host, &policy, &queue, true);
         for wait in [&asynchronous, &synchronous] {
-            host.pause_clock.store(true, SeqCst);
+            host.timer.pause_clock.store(true, SeqCst);
             let mut task = pin!(owner.execute(wait));
             assert!(
                 task.as_mut()
@@ -491,8 +509,8 @@ fn timeout_and_remote_notify_have_one_winner() {
                 &owner,
                 "var log=''; Atomics.waitAsync(a,0,0,1).value.then(v=>log+=v)",
             );
-            host.now.fetch_add(1, SeqCst);
-            host.pause_clock.store(true, SeqCst);
+            host.timer.now.fetch_add(1, SeqCst);
+            host.timer.pause_clock.store(true, SeqCst);
             let mut timer = pin!(owner.poll_timeout());
             assert!(
                 timer

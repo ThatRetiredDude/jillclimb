@@ -19,7 +19,7 @@ macro_rules! storage {
         async fn environment_buffer(&self, count: usize) -> Result<ScopeSlots, Self::Error> {
             // Capacity checks run before the next authorization. Revoke
             // on a write to the admitted buffer, never on these first views.
-            if let Some(grant) = &self.revoke {
+            if let Some(grant) = &self.children.revoke {
                 let mut grant = grant.lock().unwrap();
                 if matches!(*grant, Grant::Observed) {
                     *grant = Grant::Reserved;
@@ -27,7 +27,7 @@ macro_rules! storage {
             }
             Ok(ScopeSlots {
                 rows: jillclimb_host::storage(count)?,
-                revoke: self.revoke.clone(),
+                revoke: self.children.revoke.clone(),
             })
         }
     };
@@ -57,20 +57,29 @@ const GROUP: RealmSetup = RealmSetup::new(
 
 #[derive(Default)]
 struct Services {
-    children: AtomicBool,
+    children: Children,
     scripts: AtomicBool,
-    imports: bool,
-    revoke: Option<Arc<Mutex<Grant>>>,
+    imports: jillclimb_host::Imports,
 }
 
 impl Services {
     fn enabled() -> Self {
         Self {
-            children: AtomicBool::new(true),
+            children: Children {
+                enabled: AtomicBool::new(true),
+                revoke: None,
+            },
             scripts: AtomicBool::new(true),
-            imports: false,
-            revoke: None,
+            imports: jillclimb_host::Imports::new(false),
         }
+    }
+}
+
+impl jillclimb_interpreter::StringCompilationHost for Services {
+    type Compilation = jillclimb_host::ScriptGrant;
+
+    fn string_compilation(&self) -> &Self::Compilation {
+        Self::Compilation::select(self.scripts.load(Relaxed))
     }
 }
 
@@ -80,8 +89,24 @@ impl Host for Services {
     fn cancelled(&self) -> bool {
         false
     }
+}
 
-    fn allow_secondary_realms(&self) -> bool {
+impl jillclimb_interpreter::SecondaryRealmHost for Services {
+    type Realms = Children;
+
+    fn secondary_realms(&self) -> &Children {
+        &self.children
+    }
+}
+
+#[derive(Default)]
+struct Children {
+    enabled: AtomicBool,
+    revoke: Option<Arc<Mutex<Grant>>>,
+}
+
+impl jillclimb_interpreter::SecondaryRealmPermission for Children {
+    fn granted(&self) -> bool {
         if let Some(grant) = &self.revoke {
             let mut grant = grant.lock().unwrap();
             match *grant {
@@ -90,15 +115,7 @@ impl Host for Services {
                 Grant::Observed => {}
             }
         }
-        self.children.load(Relaxed)
-    }
-
-    fn allow_string_compilation(&self) -> bool {
-        self.scripts.load(Relaxed)
-    }
-
-    fn allow_dynamic_import(&self) -> bool {
-        self.imports
+        self.enabled.load(Relaxed)
     }
 }
 
@@ -132,7 +149,15 @@ impl AsMut<[jillclimb_interpreter::EnvironmentSlot]> for ScopeSlots {
     }
 }
 
-jillclimb_host::implement_storage!(Services => storage);
+impl jillclimb_interpreter::ImportHost for Services {
+    type Imports = jillclimb_host::Imports;
+
+    fn imports(&self) -> &Self::Imports {
+        &self.imports
+    }
+}
+
+jillclimb_host::implement_storage!(Services => storage; imports, realms, scripts);
 
 impl ExtensionHost for Services {
     async fn extension(
@@ -177,6 +202,29 @@ fn check(realm: &Realm<'_, Services>, source: &str) {
         Value::Boolean(true),
         "{source}"
     );
+}
+
+/// A second global has its own standard intrinsics, with the same
+/// surface as the primary global under either resource policy.
+#[test]
+fn standard_globals_in_both_realms() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::enabled();
+        let realm = fresh(&host, &policy);
+        check(
+            &realm,
+            r#"
+            const g = child().global;
+            function standard(r) {
+                return !("ShadowRealm" in r) &&
+                    !("allKeyed" in r.Promise) && !("allSettledKeyed" in r.Promise) &&
+                    typeof r.Promise.all === 'function' &&
+                    typeof r.Promise.allSettled === 'function';
+            }
+            g.Promise !== Promise && standard(g) && standard(globalThis)
+            "#,
+        );
+    }
 }
 
 /// A built-in generator yields in its creator's realm and finishes in
@@ -269,7 +317,7 @@ fn explicit_authority() {
                 Capability::SecondaryRealms
             )))
         ));
-        host.children.store(true, Relaxed);
+        host.children.enabled.store(true, Relaxed);
         for source in [
             "child().exec('1')",
             "child().global.eval('1')",
@@ -291,7 +339,7 @@ fn explicit_authority() {
             &realm,
             "var r = child(); typeof r.global.child === 'undefined'",
         );
-        host.children.store(false, Relaxed);
+        host.children.enabled.store(false, Relaxed);
         check(&realm, "r.global !== globalThis && r.global.context === r");
         assert!(matches!(
             execute(&realm, "r.child()"),
@@ -308,10 +356,8 @@ fn explicit_authority() {
 fn revocation_on_the_final_environment_view() {
     for policy in [Policy::default(), Policy::permissive()] {
         let grant = Arc::new(Mutex::new(Grant::Reserved));
-        let host = Services {
-            revoke: Some(Arc::clone(&grant)),
-            ..Services::enabled()
-        };
+        let mut host = Services::enabled();
+        host.children.revoke = Some(Arc::clone(&grant));
         let realm = fresh(&host, &policy);
         assert!(matches!(
             execute(&realm, "try { child() } catch(e) { 42 }"),
@@ -330,7 +376,7 @@ fn revocation_on_the_final_environment_view() {
 fn legacy_formatters() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
-        host.children.store(true, Relaxed);
+        host.children.enabled.store(true, Relaxed);
         let realm = fresh(&host, &policy);
         check(
             &realm,
@@ -433,7 +479,7 @@ fn crossed_throws_and_host_calls() {
 #[test]
 fn proxy_errors_in_the_calling_realm() {
     let host = Services::default();
-    host.children.store(true, Relaxed);
+    host.children.enabled.store(true, Relaxed);
     let realm = fresh(&host, &Policy::default());
     check(
         &realm,
@@ -476,7 +522,7 @@ fn proxy_errors_in_the_calling_realm() {
 #[test]
 fn proxy_container_prototypes() {
     let host = Services::default();
-    host.children.store(true, Relaxed);
+    host.children.enabled.store(true, Relaxed);
     let realm = fresh(&host, &Policy::default());
     check(
         &realm,
@@ -515,7 +561,7 @@ fn proxy_container_prototypes() {
 #[test]
 fn wrapped_constructor_realm_and_brands() {
     let host = Services::default();
-    host.children.store(true, Relaxed);
+    host.children.enabled.store(true, Relaxed);
     let realm = fresh(&host, &Policy::default());
     check(
         &realm,
@@ -537,7 +583,7 @@ fn wrapped_constructor_realm_and_brands() {
 #[test]
 fn import_grant_stays_in_the_primary_realm() {
     let host = Services {
-        imports: true,
+        imports: jillclimb_host::Imports::new(true),
         ..Services::enabled()
     };
     for policy in [Policy::default(), Policy::permissive()] {

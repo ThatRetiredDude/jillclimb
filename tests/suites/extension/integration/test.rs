@@ -36,19 +36,23 @@ struct Services {
     cancelled: AtomicBool,
 }
 
+impl jillclimb_interpreter::StringCompilationHost for Services {
+    type Compilation = jillclimb_host::ScriptGrant;
+
+    fn string_compilation(&self) -> &Self::Compilation {
+        Self::Compilation::select(self.allow_scripts.load(Relaxed))
+    }
+}
+
 impl Host for Services {
     type Error = TryReserveError;
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
     }
-
-    fn allow_string_compilation(&self) -> bool {
-        self.allow_scripts.load(Relaxed)
-    }
 }
 
-jillclimb_host::implement_storage!(Services);
+jillclimb_host::implement_storage!(Services; scripts);
 
 impl ExtensionHost for Services {
     async fn extension(

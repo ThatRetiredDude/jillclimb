@@ -6,7 +6,7 @@ use jillclimb_bytecode::{
 };
 use jillclimb_cursor::Cursor;
 use jillclimb_handler::Handler;
-use jillclimb_policy::{Budget, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Cancellation, Resource, Stop};
 
 pub const fn eligible(function: &Function) -> bool {
     function.strict
@@ -18,8 +18,9 @@ pub const fn eligible(function: &Function) -> bool {
 
 /// These instructions cannot export the current scope. Name references stay in
 /// private registers. Ordinary calls pass values, and an intervening activation
-/// ends eligibility. In particular, direct eval, closures, parameter mapping,
-/// nested scopes, suspension and new instructions are excluded.
+/// ends eligibility. Entering a lexical or catch scope creates no captures.
+/// Direct eval, closures, parameter mapping, scope cloning, suspension and
+/// new instructions are excluded.
 pub const fn keeps_scope_private(instruction: &Instruction) -> bool {
     matches!(
         instruction,
@@ -30,9 +31,14 @@ pub const fn keeps_scope_private(instruction: &Instruction) -> bool {
             | Instruction::Jump { .. }
             | Instruction::Branch { .. }
             | Instruction::Declare {
-                kind: Declaration::Var,
+                kind: Declaration::Var | Declaration::Let | Declaration::Const,
                 ..
             }
+            | Instruction::EnterScope
+            | Instruction::EnterCatchScope
+            | Instruction::Initialize { .. }
+            | Instruction::Handler { .. }
+            | Instruction::Throw { .. }
             | Instruction::Argument { .. }
             | Instruction::StoreName { strict: true, .. }
             | Instruction::EnterBody {
@@ -94,20 +100,17 @@ pub const fn local_until_return(instruction: &Instruction) -> bool {
 /// Require an unchanged return value and no enclosing exception handler.
 /// Pending disposal, finally and iterator close contain other instructions.
 /// Direct eval and construction have their own dispatch paths.
-pub fn returns_call<H>(
-    host: &H,
+pub fn returns_call(
+    cancel: &impl Cancellation,
     budget: &mut Budget,
     program: &Program<&[u8]>,
     cursor: &Cursor,
     destination: Register,
-) -> Result<bool, Fault<H::Error>>
-where
-    H: Host,
-{
+) -> Result<bool, Stop> {
     let Some(id) = cursor.function else {
         return Ok(false);
     };
-    let function = program.function(id).ok_or(Fault::InvalidState)?;
+    let function = program.function(id).ok_or(Stop::InvalidState)?;
     if !eligible(&function)
         || cursor.construct.is_some()
         || cursor.generator.is_some()
@@ -115,12 +118,12 @@ where
     {
         return Ok(false);
     }
-    let bounds = program.bounds(Some(id)).ok_or(Fault::InvalidState)?;
+    let bounds = program.bounds(Some(id)).ok_or(Stop::InvalidState)?;
     let mut pc = cursor.pc.0;
     if pc < bounds.start.0 || pc >= bounds.end.0 {
-        return Err(Fault::InvalidState);
+        return Err(Stop::InvalidState);
     }
-    let instruction = program.instruction(cursor.pc).ok_or(Fault::InvalidState)?;
+    let instruction = program.instruction(cursor.pc).ok_or(Stop::InvalidState)?;
     if !matches!(
         instruction,
         Instruction::Call { dst, .. } | Instruction::CallEval { dst, .. }
@@ -132,21 +135,20 @@ where
     }
     let mut value = destination;
     let mut depth = cursor.depth;
-    pc = pc.checked_add(1).ok_or(Fault::Overflow)?;
+    pc = pc.checked_add(1).ok_or(Stop::Overflow)?;
     while pc < bounds.end.0 {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let instruction = program.instruction(Target(pc)).ok_or(Fault::InvalidState)?;
+        budget.spend(cancel, Resource::Fuel, 1)?;
+        let instruction = program.instruction(Target(pc)).ok_or(Stop::InvalidState)?;
         if let Instruction::Return { src } = instruction {
-            return Ok(
-                src == value && Handler::find(host, budget, program, bounds, cursor.pc)?.is_none()
-            );
+            return Ok(src == value
+                && Handler::find(cancel, budget, program, bounds, cursor.pc)?.is_none());
         }
         if let Instruction::Move { src, dst } = instruction
             && src == value
         {
             value = dst;
         } else if matches!(instruction, Instruction::LeaveScope) {
-            depth = depth.checked_sub(1).ok_or(Fault::InvalidState)?;
+            depth = depth.checked_sub(1).ok_or(Stop::InvalidState)?;
         } else if let Instruction::Jump { target } = instruction
             && target.0 > pc
         {
@@ -155,7 +157,7 @@ where
         } else {
             return Ok(false);
         }
-        pc = pc.checked_add(1).ok_or(Fault::Overflow)?;
+        pc = pc.checked_add(1).ok_or(Stop::Overflow)?;
     }
-    Err(Fault::InvalidState)
+    Err(Stop::InvalidState)
 }

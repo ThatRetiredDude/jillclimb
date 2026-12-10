@@ -8,8 +8,8 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault};
-use jillclimb_regexp_exec::MatchHost;
+use jillclimb_policy::{Budget, Fault, Host};
+use jillclimb_regexp_exec::RegExpAccess;
 use jillclimb_regexp_index::advance;
 use jillclimb_regexp_result::{Element, List};
 use jillclimb_regexp_steps::Op;
@@ -261,7 +261,7 @@ impl Scan {
         op: Operation,
     ) -> Result<CallStep<Pending>, Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let id = self.matcher.id;
         let property = match op {
@@ -301,7 +301,7 @@ impl Scan {
         mut task: Task,
     ) -> Result<WorkStep<Resume>, Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         if registers.len() < self.slots()? {
             return Err(Fault::Capacity);
@@ -444,7 +444,7 @@ impl Pending {
         value: Value,
     ) -> Result<CallStep<Self>, Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         match self {
             Self::Property(state) => Self::wrap(
@@ -528,7 +528,7 @@ pub async fn begin<H>(
     check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() {
@@ -566,7 +566,7 @@ async fn input<H>(
     check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     let step = step?;
     let CallStep::Complete(BuiltinStep::Return(value)) = step else {
@@ -608,7 +608,7 @@ pub async fn resume<H>(
     check: impl Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 ) -> Result<WorkStep<Resume>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;

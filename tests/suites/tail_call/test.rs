@@ -103,6 +103,24 @@ fn strict_returns() {
     }
 }
 
+/// A lexical loop can tail-call through 100,000 strict returns without
+/// growing the guest stack. The final value and effect arrive exactly once.
+#[test]
+fn lexical_loop_tail_return() {
+    let source = "'use strict';
+        let exits = 0;
+        const last = (function f(n) {
+            if (n < 0) { ++exits; return n }
+            for (let k = 3; ;) return f(n - k)
+        })(299998);
+        last === -2 && exits === 1";
+    let mut policy = Policy::default();
+    policy.set(Resource::Frames, Limit::Finite(2));
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
 /// Sloppy calls, post-call work and protected returns keep their frame.
 /// A guest catch cannot intercept the frame limit.
 #[test]
@@ -334,6 +352,82 @@ fn private_parameters_take_bounded_space() {
     assert_eq!(measure(16), measure(16_385));
 }
 
+/// A private chain of lexical or catch bindings can retire with a strict
+/// frame. More transfers spend fuel without growing live storage.
+#[test]
+fn private_lexicals_take_bounded_space() {
+    let mut policy = Policy::default();
+    policy.set(Resource::Frames, Limit::Finite(2));
+    policy.set(Resource::MemoryBytes, Limit::Finite(2 * 1024 * 1024));
+    for body in [
+        "let k = n - 1; return f(k)",
+        "{ const k = n; { let i = k - 1; return f(i) } }",
+        "for (let k = n; ;) return f(k - 1)",
+        "try { throw n - 1 } catch (e) { return f(e) }",
+    ] {
+        let source = format!(
+            "'use strict'; let calls = 0;
+             function f(n) {{ if (!n) return calls; calls += 1; {body} }} f"
+        );
+        let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
+        let measure = |n: u32| {
+            let realm = Realm::new(&Local, &policy);
+            let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
+                panic!("expected a function");
+            };
+            let n = Value::Number(f64::from(n));
+            let result = run(realm.call(f, Value::Undefined, &[n]));
+            assert_eq!(result.unwrap_or_else(|error| panic!("{body}: {error}")), n);
+            let saved = realm.snapshot(&mut Output::new(Encoding::Fixed)).unwrap();
+            let budget = saved.budget();
+            (
+                budget.used(Resource::MemoryBytes),
+                budget.used(Resource::Fuel),
+            )
+        };
+        let short = measure(16);
+        let long = measure(8_193);
+        assert_eq!(short.0, long.0, "{body}");
+        assert!(short.1 < long.1, "{body}");
+    }
+}
+
+/// Selected activations export aliases of their block and catch bindings.
+/// Retiring later activations leaves both captures intact across restore.
+#[test]
+fn retained_lexicals_survive_private_tail_calls() {
+    let source = "'use strict';
+        let read, inc, caught;
+        function f(n) {
+            if (!n) return;
+            { let k = n;
+              if (n === 21) { read = () => k; inc = () => ++k }
+              try { throw k - 1 }
+              catch (e) { if (e === 7) caught = () => e; return f(e) }
+            }
+        }
+        f(256);
+        (() => read() === 21 && inc() === 22 && read() === 22 && caught() === 7)";
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Frames, Limit::Finite(3));
+    let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let realm = Realm::new(&Local, &policy);
+        let Value::Object(f) = run(realm.execute(&program)).unwrap() else {
+            panic!("expected a function");
+        };
+        let mut out = Output::new(encoding);
+        let saved = realm.snapshot(&mut out).unwrap();
+        let restored = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+        for current in [&realm, &restored] {
+            assert_eq!(
+                run(current.call(f, Value::Undefined, &[])).unwrap(),
+                Value::Boolean(true)
+            );
+        }
+    }
+}
+
 /// Escapes through older objects, eval, nested callbacks and a suspended
 /// generator retain the same identities in both snapshot encodings.
 #[test]
@@ -377,5 +471,41 @@ fn exposed_parameters_survive_later_calls() {
                 Value::Boolean(true)
             );
         }
+    }
+}
+
+/// An expired inner catch cannot hide an outer handler. Keep the
+/// protected caller's frame and reuse only the callee's strict tail frame.
+#[test]
+fn nested_handler_protects_return() {
+    let source = "'use strict';
+        function tail(n) {
+            if (n) return tail(n - 1);
+            throw 31;
+        }
+        function caller() {
+            try {
+                try { throw 1 } catch { return tail(16) }
+            } catch (e) { return e + 1 }
+        }
+        caller()";
+    let program = run(compile(
+        &Local,
+        source,
+        CompileOptions::default(),
+        &Policy::default(),
+    ))
+    .unwrap();
+    for mut policy in [Policy::default(), Policy::permissive()] {
+        policy.set(Resource::Frames, Limit::Finite(3));
+        assert_eq!(
+            run(Realm::new(&Local, &policy).execute(&program)).unwrap(),
+            Value::Number(32.0)
+        );
+        policy.set(Resource::Frames, Limit::Finite(2));
+        assert!(matches!(
+            run(Realm::new(&Local, &policy).execute(&program)),
+            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Frames)))
+        ));
     }
 }

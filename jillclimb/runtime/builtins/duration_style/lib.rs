@@ -24,7 +24,7 @@ impl Options {
     pub fn for_locale(locale: Locale, extension: Option<System>) -> Self {
         Self {
             locale,
-            system: extension.unwrap_or_default(),
+            system: locale.system(extension),
             extension: extension.is_some(),
             ..Self::default()
         }

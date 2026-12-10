@@ -3,50 +3,69 @@
 #![no_std]
 
 use core::convert::Infallible;
+use core::error::Error;
 use core::future::Future;
+use core::marker::PhantomData;
 use core::ops::Range;
 use core::pin::pin;
 
-use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource, Stop};
+use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop};
 use jillclimb_value::Value;
+
+pub use jillclimb_registers::{RegisterAccess, RegisterBuffer, RegisterHost};
 
 /// Provide exact, exclusive, stable storage for the VM's cursor type.
 /// Initial contents are ignored. The VM initializes every slot before use.
-pub trait FrameHost<C>: Host
+pub trait FrameHost<C>: Sync
 where
     C: Copy,
 {
     type Frames: AsRef<[Frame<C>]> + AsMut<[Frame<C>]> + Send;
-    type Registers: AsRef<[Value]> + AsMut<[Value]> + Send;
+    type Error: Error + Send + 'static;
 
     fn frames(
         &self,
         slots: usize,
     ) -> impl Future<Output = Result<Self::Frames, Self::Error>> + Send;
-    fn registers(
-        &self,
-        slots: usize,
-    ) -> impl Future<Output = Result<Self::Registers, Self::Error>> + Send;
 }
 
-/// Stack of one evaluation. The active frame is inline. Deeper calls use
-/// two flat buffers for suspended callers and guest values.
-pub struct Stack<'a, H, C>
+/// Select the storage services of an evaluation. A provider is accessed
+/// only after budget admission. Preserve its cause in the stack error.
+pub trait StackHost<C>: Cancellation + RegisterAccess
 where
-    H: FrameHost<C>,
     C: Copy,
 {
+    type Callers: FrameHost<C, Error: Into<Self::StackError>>;
+
+    fn frame_provider(&self) -> &Self::Callers;
+}
+
+/// Stack type selected at the runtime boundary. Unrelated services have
+/// no part in the stored representation.
+pub type Stack<'a, H, C> = FrameStack<
+    'a,
+    C,
+    <<H as StackHost<C>>::Callers as FrameHost<C>>::Frames,
+    RegisterBuffer<H>,
+    <H as RegisterAccess>::StackError,
+>;
+
+/// Stack of one evaluation. The active frame is inline. Deeper calls use
+/// two flat, independently supplied buffers. The error type is never stored.
+pub struct FrameStack<'a, C, S, V, E> {
     budget: &'a mut Budget,
     active: Frame<C>,
     depth: usize,
-    saved: Storage<H::Frames>,
-    values: Storage<H::Registers>,
+    saved: Storage<S>,
+    values: Storage<V>,
+    failure: PhantomData<fn() -> E>,
 }
 
-impl<'a, H, C> Stack<'a, H, C>
+impl<'a, C, S, V, E> FrameStack<'a, C, S, V, E>
 where
-    H: FrameHost<C>,
     C: Copy,
+    S: AsRef<[Frame<C>]> + AsMut<[Frame<C>]>,
+    V: AsRef<[Value]> + AsMut<[Value]>,
 {
     pub fn new(budget: &'a mut Budget) -> Self {
         Self {
@@ -55,6 +74,7 @@ where
             depth: 0,
             saved: Storage::new(),
             values: Storage::new(),
+            failure: PhantomData,
         }
     }
 
@@ -69,13 +89,21 @@ where
     /// Push a guest function or a resumable builtin. All growth is charged
     /// while old buffers remain live. Until both requests succeed, the
     /// suspended callers and active frame are unchanged.
-    pub fn push(
+    pub fn push<H>(
         &mut self,
         host: &H,
         context: C,
         registers: usize,
         args: Arguments<'_>,
-    ) -> impl Future<Output = Result<(), Fault<H::Error>>> {
+    ) -> impl Future<Output = Result<(), Fault<E>>>
+    where
+        H: StackHost<
+                C,
+                StackError = E,
+                Callers: FrameHost<C, Frames = S>,
+                Values: RegisterHost<Registers = V>,
+            >,
+    {
         self.enter(
             host,
             context,
@@ -91,7 +119,7 @@ where
                     .split_at_mut_checked(inputs.len())
                     .ok_or(Fault::Capacity)?;
                 for (dst, src) in values.iter_mut().zip(inputs) {
-                    budget.check(host)?;
+                    budget.poll(host).map_err(Stop::fault)?;
                     *dst = *src;
                 }
                 Self::initialize(host, budget, registers)?;
@@ -102,36 +130,31 @@ where
 
     /// Transfer the current frame's charge and storage to a tail call.
     /// Keep every suspended caller intact, including any borrowed arguments.
-    pub async fn replace(
+    pub async fn replace<H>(
         &mut self,
         host: &H,
         context: C,
         registers: usize,
         args: Arguments<'_>,
-    ) -> Result<(), Fault<H::Error>> {
-        self.budget.check(host)?;
-        let (_, parent) = self.parent()?;
-        let (first, last, _) = self.active.window(Window::New(args))?;
-        let count = last.checked_sub(first).ok_or(Fault::InvalidState)?;
-        let next = parent.child(context, registers, Window::Resumed(count))?;
-        let work = count.checked_add(registers).ok_or(Fault::Overflow)?;
-        self.budget.charge_fuel(host, work).await?;
-        let capacity =
-            self.budget
-                .growth::<Value, _>(self.values.capacity, next.end, usize::MAX)?;
+    ) -> Result<(), Fault<E>>
+    where
+        H: Cancellation + RegisterAccess<StackError = E, Values: RegisterHost<Registers = V>>,
+    {
+        let Replacement {
+            next,
+            source,
+            capacity,
+        } = match pin!(self.replacement(host, context, registers, args)).await {
+            Ok(plan) => plan,
+            Err(error) => return Err(error.widen()),
+        };
         let live = self.active.end;
         let (mut values, mut charge) =
-            pin!(
-                self.values
-                    .prepare(host, self.budget, live, capacity, |n| host.registers(n))
-            )
-            .await?;
-        let source = match args {
-            Arguments::Values(source) => TailSource::Values(source),
-            Arguments::Registers { .. } | Arguments::Forward { .. } => {
-                TailSource::Slots(first..last)
-            }
-        };
+            pin!(self.values.prepare(host, self.budget, live, capacity, |n| {
+                host.register_provider().registers(n)
+            }))
+            .await
+            .map_err(|error| error.map_host(Into::into))?;
         next.stage_tail(
             host,
             &mut charge,
@@ -145,70 +168,115 @@ where
         }
         charge.keep();
         self.active = next;
-        self.budget.check(host)
+        self.budget.poll(host).map_err(Stop::fault)
+    }
+
+    /// Plan the new argument window before any provider request. A pure
+    /// validation failure never needs storage for a provider error.
+    async fn replacement<'b>(
+        &mut self,
+        host: &impl Cancellation,
+        context: C,
+        registers: usize,
+        args: Arguments<'b>,
+    ) -> Result<Replacement<'b, C>, Fault<Infallible>> {
+        self.budget.poll(host).map_err(Stop::fault)?;
+        let (_, parent) = self.parent()?;
+        let (first, last, _) = self.active.window(Window::New(args))?;
+        let count = last.checked_sub(first).ok_or(Fault::InvalidState)?;
+        let next = parent.child(context, registers, Window::Resumed(count))?;
+        let work = count.checked_add(registers).ok_or(Fault::Overflow)?;
+        self.budget.fuel(host, work).await.map_err(Stop::fault)?;
+        let capacity =
+            self.budget
+                .growth::<Value, _>(self.values.capacity, next.end, usize::MAX)?;
+        let source = match args {
+            Arguments::Values(source) => TailSource::Values(source),
+            Arguments::Registers { .. } | Arguments::Forward { .. } => {
+                TailSource::Slots(first..last)
+            }
+        };
+        Ok(Replacement {
+            next,
+            source,
+            capacity,
+        })
     }
 
     /// Transfer one already charged frame from the realm's suspension table.
     /// After storage requests succeed, the synchronous commit fills arguments
     /// followed by registers, consumes the parked image and refunds the given
     /// superseded stack bytes together with the image's storage.
-    pub fn resume<F>(
+    pub fn resume<H, F>(
         &mut self,
         host: &H,
         context: C,
         arguments: usize,
         registers: usize,
         commit: F,
-    ) -> impl Future<Output = Result<(), Fault<H::Error>>>
+    ) -> impl Future<Output = Result<(), Fault<E>>>
     where
-        F: FnOnce(&mut Budget, &mut [Value], usize) -> Result<(), Fault<H::Error>>,
+        H: StackHost<
+                C,
+                StackError = E,
+                Callers: FrameHost<C, Frames = S>,
+                Values: RegisterHost<Registers = V>,
+            >,
+        F: FnOnce(&mut Budget, &mut [Value], usize) -> Result<(), Fault<E>>,
     {
         self.enter(host, context, registers, Window::Resumed(arguments), commit)
     }
 
-    async fn enter<F>(
+    async fn enter<H, F>(
         &mut self,
         host: &H,
         context: C,
         registers: usize,
         window: Window<'_>,
         commit: F,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<E>>
     where
-        F: FnOnce(&mut Budget, &mut [Value], usize) -> Result<(), Fault<H::Error>>,
+        H: StackHost<
+                C,
+                StackError = E,
+                Callers: FrameHost<C, Frames = S>,
+                Values: RegisterHost<Registers = V>,
+            >,
+        F: FnOnce(&mut Budget, &mut [Value], usize) -> Result<(), Fault<E>>,
     {
-        let charge = match window {
-            Window::New(_) => 1,
-            Window::Resumed(_) => {
-                if self.budget.used(Resource::Frames) <= self.depth {
-                    return Err(Fault::InvalidState);
-                }
-                0
-            }
+        let Child {
+            next,
+            depth,
+            mut frame,
+            saved_capacity,
+        } = match pin!(self.active.admit(
+            host,
+            self.budget,
+            context,
+            registers,
+            window,
+            StackSize {
+                depth: self.depth,
+                saved: self.saved.capacity,
+                values: self.values.capacity,
+            },
+        ))
+        .await
+        {
+            Ok(child) => child,
+            Err(error) => return Err(error.widen()),
         };
-        let next = self.active.child(context, registers, window)?;
-        let depth = self.depth.checked_add(1).ok_or(Fault::Overflow)?;
-        let mut frame = self.budget.reserve(host, Resource::Frames, charge)?;
-        let saved_capacity = next
-            .caller_capacity(
-                host,
-                &mut frame,
-                &self.active,
-                self.depth,
-                self.saved.capacity,
-                self.values.capacity,
-            )
-            .await
-            .map_err(Fault::widen)?;
+
         let saved_len = self.depth.saturating_sub(1);
         let (mut saved, mut saved_bytes) = pin!(self.saved.prepare(
             host,
             &mut frame,
             saved_len,
             saved_capacity,
-            |n| { host.frames(n) }
+            |n| host.frame_provider().frames(n),
         ))
-        .await?;
+        .await
+        .map_err(|error| error.map_host(Into::into))?;
         let value_capacity =
             saved_bytes.growth::<Value, _>(self.values.capacity, next.end, usize::MAX)?;
         let (mut values, mut value_bytes) = pin!(self.values.prepare(
@@ -216,9 +284,10 @@ where
             &mut saved_bytes,
             self.active.end,
             value_capacity,
-            |n| host.registers(n),
+            |n| host.register_provider().registers(n),
         ))
-        .await?;
+        .await
+        .map_err(|error| error.map_host(Into::into))?;
 
         let (added, old_bytes) = self
             .active
@@ -229,7 +298,7 @@ where
                 self.values.staged(values.as_mut()),
             )
             .map_err(Fault::widen)?;
-        value_bytes.check(host)?;
+        value_bytes.poll(host).map_err(Stop::fault)?;
         // Only unused capacity was touched. Commit the transfer before
         // publishing either replacement, with no further host accesses.
         commit(&mut value_bytes, added, old_bytes)?;
@@ -244,31 +313,70 @@ where
         frame.keep();
         self.active = next;
         self.depth = depth;
-        self.budget.check(host)
+        self.budget.poll(host).map_err(Stop::fault)
     }
 
     /// Prepare a native operation's work window once its size is known.
     /// Call depth, arguments and suspended frames remain unchanged.
-    pub fn prepare(
+    pub fn prepare<H>(
         &mut self,
         host: &H,
         registers: usize,
-    ) -> impl Future<Output = Result<(), Fault<H::Error>>> {
+    ) -> impl Future<Output = Result<(), Fault<E>>>
+    where
+        H: Cancellation + RegisterAccess<StackError = E, Values: RegisterHost<Registers = V>>,
+    {
         self.expand(host, Expansion::Prepare(registers))
     }
 
     /// Extend a native work window to a strictly larger total size,
     /// preserving earlier registers and initializing only the added suffix.
-    pub fn grow(
+    pub fn grow<H>(
         &mut self,
         host: &H,
         registers: usize,
-    ) -> impl Future<Output = Result<(), Fault<H::Error>>> {
+    ) -> impl Future<Output = Result<(), Fault<E>>>
+    where
+        H: Cancellation + RegisterAccess<StackError = E, Values: RegisterHost<Registers = V>>,
+    {
         self.expand(host, Expansion::Grow(registers))
     }
 
-    async fn expand(&mut self, host: &H, request: Expansion) -> Result<(), Fault<H::Error>> {
-        self.budget.check(host)?;
+    async fn expand<H>(&mut self, host: &H, request: Expansion) -> Result<(), Fault<E>>
+    where
+        H: Cancellation + RegisterAccess<StackError = E, Values: RegisterHost<Registers = V>>,
+    {
+        let (end, capacity) = pin!(self.expansion(host, request))
+            .await
+            .map_err(Fault::widen)?;
+        let start = self.active.end;
+        let (mut values, mut charge) = pin!(self.values.prepare(
+            host,
+            self.budget,
+            start,
+            capacity,
+            |n| host.register_provider().registers(n)
+        ))
+        .await
+        .map_err(|error| error.map_host(Into::into))?;
+        let buffer = values.as_mut().unwrap_or(&mut self.values).slots_mut()?;
+        let window = buffer.get_mut(start..end).ok_or(Fault::Capacity)?;
+        Self::initialize(host, &mut charge, window)?;
+        if let Some(values) = values {
+            charge.release(Resource::MemoryBytes, self.values.bytes)?;
+            self.values = values;
+        }
+        charge.keep();
+        self.active.end = end;
+        self.budget.poll(host).map_err(Stop::fault)
+    }
+
+    async fn expansion(
+        &mut self,
+        host: &impl Cancellation,
+        request: Expansion,
+    ) -> Result<(usize, usize), Fault<Infallible>> {
+        self.budget.poll(host).map_err(Stop::fault)?;
         let start = self.active.end;
         if self.active.context.is_none() {
             return Err(Fault::InvalidState);
@@ -284,42 +392,27 @@ where
             Expansion::Prepare(_) | Expansion::Grow(_) => return Err(Fault::InvalidState),
         };
         let end = start.checked_add(added).ok_or(Fault::Overflow)?;
-        self.budget.charge_fuel(host, added).await?;
+        self.budget.fuel(host, added).await.map_err(Stop::fault)?;
         let capacity = self
             .budget
             .growth::<Value, _>(self.values.capacity, end, usize::MAX)?;
-        let (mut values, mut charge) =
-            pin!(
-                self.values
-                    .prepare(host, self.budget, start, capacity, |n| host.registers(n))
-            )
-            .await?;
-        let buffer = values.as_mut().unwrap_or(&mut self.values).slots_mut()?;
-        let window = buffer.get_mut(start..end).ok_or(Fault::Capacity)?;
-        Self::initialize(host, &mut charge, window)?;
-        if let Some(values) = values {
-            charge.release(Resource::MemoryBytes, self.values.bytes)?;
-            self.values = values;
-        }
-        charge.keep();
-        self.active.end = end;
-        self.budget.check(host)
+        Ok((end, capacity))
     }
 
     fn initialize(
-        host: &H,
+        host: &impl Cancellation,
         budget: &mut Budget,
         registers: &mut [Value],
-    ) -> Result<(), Fault<H::Error>> {
+    ) -> Result<(), Fault<E>> {
         for register in registers {
-            budget.check(host)?;
+            budget.poll(host).map_err(Stop::fault)?;
             *register = Value::Undefined;
         }
-        budget.check(host)
+        budget.poll(host).map_err(Stop::fault)
     }
 
     /// Borrow only this frame's registers and read-only arguments.
-    pub fn top(&mut self) -> Result<View<'_, C>, Fault<H::Error>> {
+    pub fn top(&mut self) -> Result<View<'_, C>, Fault<E>> {
         let active = &mut self.active;
         let context = active.context.as_mut().ok_or(Fault::InvalidState)?;
         let slots = self.values.slots_mut()?;
@@ -342,11 +435,11 @@ where
     /// Visit only live frames, from the active one back toward the caller.
     pub fn nearest(
         &mut self,
-        host: &H,
+        host: &impl Cancellation,
         select: impl Fn(&C) -> bool,
-    ) -> Result<Option<&mut C>, Fault<H::Error>> {
+    ) -> Result<Option<&mut C>, Fault<E>> {
         let Some(saved) = self.depth.checked_sub(1) else {
-            self.budget.check(host)?;
+            self.budget.poll(host).map_err(Stop::fault)?;
             return Ok(None);
         };
         let callers = self
@@ -355,7 +448,9 @@ where
             .get_mut(..saved)
             .ok_or(Fault::Capacity)?;
         for frame in core::iter::once(&mut self.active).chain(callers.iter_mut().rev()) {
-            self.budget.charge(host, Resource::Fuel, 1)?;
+            self.budget
+                .spend(host, Resource::Fuel, 1)
+                .map_err(Stop::fault)?;
             let context = frame.context.as_mut().ok_or(Fault::InvalidState)?;
             if select(context) {
                 return Ok(Some(context));
@@ -366,9 +461,9 @@ where
 
     /// Restore the caller and return the completed cursor. Retain charged
     /// buffer capacity for subsequent calls until the evaluation ends.
-    pub fn pop(&mut self) -> Result<C, Fault<H::Error>> {
+    pub fn pop(&mut self) -> Result<C, Fault<E>> {
         let context = self.active.context.ok_or(Fault::InvalidState)?;
-        let (depth, parent) = self.parent()?;
+        let (depth, parent) = self.parent().map_err(Fault::widen)?;
         self.budget.release(Resource::Frames, 1)?;
         self.depth = depth;
         self.active = parent;
@@ -377,11 +472,11 @@ where
 
     /// Save a read-only image of the active frame, then leave it without
     /// refunding its charge. If saving fails or is dropped, the stack is intact.
-    pub async fn park<F>(&mut self, save: F) -> Result<C, Fault<H::Error>>
+    pub async fn park<F>(&mut self, save: F) -> Result<C, Fault<E>>
     where
-        F: AsyncFnOnce(&mut Budget, C, &[Value], &[Value]) -> Result<(), Fault<H::Error>>,
+        F: AsyncFnOnce(&mut Budget, C, &[Value], &[Value]) -> Result<(), Fault<E>>,
     {
-        let (depth, parent) = self.parent()?;
+        let (depth, parent) = self.parent().map_err(Fault::widen)?;
         let view = self.top()?;
         let context = *view.context;
         pin!(save(view.budget, context, view.arguments, view.registers)).await?;
@@ -390,7 +485,7 @@ where
         Ok(context)
     }
 
-    fn parent(&mut self) -> Result<(usize, Frame<C>), Fault<H::Error>> {
+    fn parent(&mut self) -> Result<(usize, Frame<C>), Fault<Infallible>> {
         let depth = self.depth.checked_sub(1).ok_or(Fault::InvalidState)?;
         let parent = if let Some(slot) = depth.checked_sub(1) {
             let caller = self.saved.slots_mut()?.get(slot).ok_or(Fault::Capacity)?;
@@ -405,11 +500,7 @@ where
     }
 }
 
-impl<H, C> Drop for Stack<'_, H, C>
-where
-    H: FrameHost<C>,
-    C: Copy,
-{
+impl<C, S, V, E> Drop for FrameStack<'_, C, S, V, E> {
     fn drop(&mut self) {
         // Budget latches invalid releases. Cleanup attempts every refund,
         // including if execution stopped or the owning future was dropped.
@@ -466,6 +557,43 @@ impl<C> Frame<C> {
         })
     }
 
+    /// Validate a new frame and reserve its depth charge. The guard and
+    /// capacity plan have identical lifetimes for pushes and resumptions.
+    async fn admit<'a>(
+        &self,
+        host: &impl Cancellation,
+        budget: &'a mut Budget,
+        context: C,
+        registers: usize,
+        window: Window<'_>,
+        size: StackSize,
+    ) -> Result<Child<'a, C>, Fault<Infallible>>
+    where
+        C: Copy,
+    {
+        let charge = match window {
+            Window::New(_) => 1,
+            Window::Resumed(_) => {
+                if budget.used(Resource::Frames) <= size.depth {
+                    return Err(Fault::InvalidState);
+                }
+                0
+            }
+        };
+        let next = self.child(context, registers, window)?;
+        let depth = size.depth.checked_add(1).ok_or(Fault::Overflow)?;
+        let mut frame = budget
+            .reserve_live(host, Resource::Frames, charge)
+            .map_err(Stop::fault)?;
+        let saved_capacity = pin!(next.caller_capacity(host, &mut frame, self, size)).await?;
+        Ok(Child {
+            next,
+            depth,
+            frame,
+            saved_capacity,
+        })
+    }
+
     /// Charge the new window before choosing a caller capacity. If both
     /// buffers must grow, leave room for the minimum replacement value
     /// buffer. Admission polls the host but cannot raise its storage error.
@@ -474,23 +602,21 @@ impl<C> Frame<C> {
         host: &H,
         budget: &mut Budget,
         parent: &Self,
-        callers: usize,
-        saved: usize,
-        values: usize,
+        size: StackSize,
     ) -> Result<usize, Fault<Infallible>>
     where
         C: Copy,
-        H: FrameHost<C>,
+        H: Cancellation,
     {
         let added = self
             .end
             .checked_sub(parent.end)
             .ok_or(Fault::InvalidState)?;
         budget.fuel(host, added).await.map_err(Stop::fault)?;
-        if callers <= saved {
-            return Ok(saved);
+        if size.depth <= size.saved {
+            return Ok(size.saved);
         }
-        let minimum = if self.end > values {
+        let minimum = if self.end > size.values {
             self.end
                 .checked_mul(size_of::<Value>())
                 .ok_or(Fault::Overflow)?
@@ -501,7 +627,7 @@ impl<C> Frame<C> {
         let mut pending = budget
             .reserve_live(host, Resource::MemoryBytes, minimum)
             .map_err(Stop::fault)?;
-        pending.growth::<Self, _>(saved, callers, usize::MAX)
+        pending.growth::<Self, _>(size.saved, size.depth, usize::MAX)
     }
 
     /// Save the caller outside the live range. Lend only the new value
@@ -536,16 +662,17 @@ impl<C> Frame<C> {
 
     /// Recheck both windows in the same mutable view. Size the destination
     /// from the actual source so each move fits, including overlapping tails.
-    fn stage_tail<H>(
+    fn stage_tail<H, B>(
         &self,
         host: &H,
         budget: &mut Budget,
-        values: &mut Storage<H::Registers>,
+        values: &mut Storage<B>,
         source: TailSource<'_>,
     ) -> Result<(), Fault<Infallible>>
     where
         C: Copy,
-        H: FrameHost<C>,
+        H: Cancellation,
+        B: AsMut<[Value]>,
     {
         let slots = values.slots_mut()?;
         let output = slots
@@ -658,24 +785,30 @@ impl<B> Storage<B> {
         Ok(slots)
     }
 
-    async fn prepare<'a, H, T, F>(
+    async fn prepare<'a, H, T, F, E>(
         &mut self,
         host: &H,
         budget: &'a mut Budget,
         live: usize,
         capacity: usize,
         request: impl FnOnce(usize) -> F + Send,
-    ) -> Result<(Option<Self>, Reservation<'a>), Fault<H::Error>>
+    ) -> Result<(Option<Self>, Reservation<'a>), Fault<E>>
     where
-        H: Host,
+        H: Cancellation,
+        E: Error + Send + 'static,
         T: Copy,
         B: AsRef<[T]> + AsMut<[T]>,
-        F: Future<Output = Result<B, H::Error>> + Send,
+        F: Future<Output = Result<B, E>> + Send,
     {
         if capacity == self.capacity {
-            return Ok((None, budget.reserve(host, Resource::MemoryBytes, 0)?));
+            return Ok((
+                None,
+                budget
+                    .reserve_live(host, Resource::MemoryBytes, 0)
+                    .map_err(Stop::fault)?,
+            ));
         }
-        budget.charge_fuel(host, live).await?;
+        budget.fuel(host, live).await.map_err(Stop::fault)?;
         let (buffer, mut charge) =
             pin!(budget.storage(host, capacity, || request(capacity))).await?;
         let bytes = capacity
@@ -689,7 +822,7 @@ impl<B> Storage<B> {
         let source = self.slots_mut()?.get(..live).ok_or(Fault::Capacity)?;
         let target = next.slots_mut()?.get_mut(..live).ok_or(Fault::Capacity)?;
         for (dst, src) in target.iter_mut().zip(source) {
-            charge.check(host)?;
+            charge.poll(host).map_err(Stop::fault)?;
             *dst = *src;
         }
         Ok((Some(next), charge))
@@ -707,11 +840,32 @@ enum Window<'a> {
     Resumed(usize),
 }
 
+#[derive(Clone, Copy)]
+struct StackSize {
+    depth: usize,
+    saved: usize,
+    values: usize,
+}
+
+struct Child<'a, C> {
+    next: Frame<C>,
+    depth: usize,
+    frame: Reservation<'a>,
+    saved_capacity: usize,
+}
+
+struct Replacement<'a, C> {
+    next: Frame<C>,
+    source: TailSource<'a>,
+    capacity: usize,
+}
+
 enum TailSource<'a> {
     Values(&'a [Value]),
     Slots(Range<usize>),
 }
 
+#[derive(Clone, Copy)]
 enum Expansion {
     Prepare(usize),
     Grow(usize),

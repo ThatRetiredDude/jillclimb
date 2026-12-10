@@ -7,10 +7,20 @@
 
 use std::fs;
 
-use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_observations::{Dispute, Outcome, Result, Sha256};
 use jillclimb_subject::{CompileOptions, Error, Goal, Subject};
 
 const FILE: &str = "tests-class-features-2022.js";
+
+// ECMA-262 §15.7 FieldDefinition passes the surrounding Await and Yield
+// parameters to the initializer. These Script cases instead reset them.
+const DISPUTES: &[Dispute] = &[Dispute {
+    reference: "https://github.com/tc39/ecma262/issues/3333",
+    cases: &[
+        "tests-class-features-2022.js:1398",
+        "tests-class-features-2022.js:1469",
+    ],
+}];
 
 // Require evidence of class syntax support before crediting a syntax error.
 // The unresolved base and the throw are intentional. No program may run.
@@ -222,7 +232,7 @@ fn profile() -> Result<()> {
     let file = fs::read_to_string(jillclimb_observations::upstream()?.join("test").join(FILE))?;
     let cases = inventory(&file)?;
     let subject = Subject::new()?;
-    jillclimb_observations::run(cases, |case| case.evaluate(&subject))
+    jillclimb_observations::run_with_disputes(cases, DISPUTES, |case| case.evaluate(&subject))
 }
 
 /// The fixture decoder preserves line terminators and guest Unicode escapes

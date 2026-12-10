@@ -6,6 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, Selection};
 use jillclimb_intrinsic::{IteratorField, WellKnownSymbol};
+use jillclimb_iterator_argument::Rejection;
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -56,7 +57,9 @@ impl Record {
     where
         H: HeapHost,
     {
-        pin!(Protocol::Iterable.open(host, budget, heap, source)).await
+        Ok(pin!(Protocol::Iterable.open(host, budget, heap, source))
+            .await?
+            .plain())
     }
 
     /// `GetIteratorFlattenable` accepts a bare iterator when the
@@ -72,10 +75,31 @@ impl Record {
     where
         H: HeapHost,
     {
-        if matches!((source, strings), (Value::String(_), Strings::Iterate)) {
-            return pin!(Protocol::Flattenable.open(host, budget, heap, source)).await;
+        Ok(pin!(Self::input(host, budget, heap, source, strings))
+            .await?
+            .plain())
+    }
+
+    pub async fn input<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        source: Value,
+        strings: Strings,
+    ) -> Result<Checked, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        if let Strings::Iterate = strings {
+            if let Value::String(_) = source {
+                return pin!(Protocol::Flattenable.open(host, budget, heap, source)).await;
+            }
+            if !matches!(source, Value::Object(_)) {
+                budget.charge(host, Resource::Fuel, 1)?;
+                return Ok(Checked::Rejected(Rejection::StringOrObject(source)));
+            }
         }
-        Protocol::Flattenable.object(host, budget, heap, source)
+        Protocol::Flattenable.check(host, budget, heap, source)
     }
 
     /// `GetIteratorFromMethod`, also used with the keys method of a set-like object.
@@ -89,13 +113,30 @@ impl Record {
     where
         H: HeapHost,
     {
+        Ok(Self::check_method(host, budget, heap, source, method)?.plain())
+    }
+
+    fn check_method<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        source: Value,
+        method: Value,
+    ) -> Result<Checked, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         budget.charge(host, Resource::Fuel, 1)?;
         if let Value::Object(callee) = method
             && heap.kind(callee)?.is_callable()
         {
-            Ok(Progress::call(callee, source, Stage::Iterator))
+            Ok(Checked::Ready(Progress::call(
+                callee,
+                source,
+                Stage::Iterator,
+            )))
         } else {
-            Ok(Progress::complete(TYPE_ERROR))
+            Ok(Checked::Rejected(Rejection::Callable(method)))
         }
     }
 
@@ -211,9 +252,22 @@ impl Protocol {
     where
         H: HeapHost,
     {
+        Ok(self.check(host, budget, heap, source)?.plain())
+    }
+
+    pub fn check<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        source: Value,
+    ) -> Result<Checked, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         budget.charge(host, Resource::Fuel, 1)?;
         let Value::Object(object) = source else {
-            return Ok(Progress::complete(TYPE_ERROR));
+            return Ok(Checked::Rejected(Rejection::Object(source)));
         };
         let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Iterator)?);
         let step = jillclimb_proxy_trap::read_key(host, budget, heap, object, key, source)?;
@@ -226,7 +280,7 @@ impl Protocol {
         budget: &mut Budget,
         heap: &mut Heap<H>,
         source: Value,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<Checked, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -246,14 +300,17 @@ impl Protocol {
         heap: &Heap<H>,
         source: Value,
         step: CallStep<()>,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<Checked, Fault<H::Error>>
     where
         H: HeapHost,
     {
         if let CallStep::Complete(BuiltinStep::Return(method)) = step {
             return self.method(host, budget, heap, source, method);
         }
-        Ok(Progress::pending(step, Stage::Method(source, self)))
+        Ok(Checked::Ready(Progress::pending(
+            step,
+            Stage::Method(source, self),
+        )))
     }
 
     fn method<H>(
@@ -263,7 +320,7 @@ impl Protocol {
         heap: &Heap<H>,
         source: Value,
         method: Value,
-    ) -> Result<Progress, Fault<H::Error>>
+    ) -> Result<Checked, Fault<H::Error>>
     where
         H: HeapHost,
     {
@@ -271,9 +328,44 @@ impl Protocol {
             && matches!(method, Value::Null | Value::Undefined)
             && let Value::Object(object) = source
         {
-            return Record::direct(host, budget, heap, object);
+            return Record::direct(host, budget, heap, object).map(Checked::Ready);
         }
-        Record::from_method(host, budget, heap, source, method)
+        Record::check_method(host, budget, heap, source, method)
+    }
+}
+
+/// Rejections belong to this protocol. An exception from a proxy,
+/// getter or guest method remains a completion in Ready.
+pub enum Checked {
+    Ready(Progress),
+    Rejected(Rejection),
+}
+
+impl Checked {
+    /// Synchronous consumers leave error creation to the VM.
+    const fn plain(self) -> Progress {
+        match self {
+            Self::Ready(progress) => progress,
+            Self::Rejected(_) => Progress::complete(TYPE_ERROR),
+        }
+    }
+
+    pub async fn report<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<Progress, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        match self {
+            Self::Ready(progress) => Ok(progress),
+            Self::Rejected(reason) => {
+                let error = pin!(reason.create(host, budget, heap)).await?;
+                Ok(Progress::complete(BuiltinStep::Throw(Value::Object(error))))
+            }
+        }
     }
 }
 
@@ -348,27 +440,40 @@ impl Resume {
     where
         H: HeapHost,
     {
+        Ok(self.check(host, budget, heap, result)?.plain())
+    }
+
+    pub fn check<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        result: Result<Value, Value>,
+    ) -> Result<Checked, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
         budget.charge(host, Resource::Fuel, 1)?;
-        match (self.0, result) {
+        let progress = match (self.0, result) {
             (Stage::Close(next), result) => next.accept(heap, result).map(Progress::closing),
             (_, Err(error)) => Ok(Progress::complete(BuiltinStep::Throw(error))),
             (Stage::Method(source, kind), Ok(value)) => {
-                kind.method(host, budget, heap, source, value)
+                return kind.method(host, budget, heap, source, value);
             }
             (Stage::Iterator, Ok(value)) => {
                 let Value::Object(object) = value else {
-                    return Ok(Progress::complete(TYPE_ERROR));
+                    return Ok(Checked::Rejected(Rejection::Object(value)));
                 };
                 Record::direct(host, budget, heap, object)
             }
             (Stage::Next(object), Ok(value)) => Ok(Progress::Opened(Record::new(object, value))),
             (Stage::Result(read), Ok(value)) => {
                 let Value::Object(object) = value else {
-                    return Ok(Progress::complete(TYPE_ERROR));
+                    return Ok(Checked::Rejected(Rejection::Next));
                 };
                 let step = field(host, budget, heap, object, IteratorField::Done)?;
                 if let CallStep::Complete(BuiltinStep::Return(done)) = step {
-                    return read_value(host, budget, heap, object, done, read);
+                    return read_value(host, budget, heap, object, done, read).map(Checked::Ready);
                 }
                 Ok(Progress::pending(step, Stage::Done(object, read)))
             }
@@ -376,7 +481,8 @@ impl Resume {
                 read_value(host, budget, heap, object, value, read)
             }
             (Stage::Value, Ok(value)) => Ok(Progress::Value(value)),
-        }
+        }?;
+        Ok(Checked::Ready(progress))
     }
 }
 

@@ -5,20 +5,20 @@ use core::pin::pin;
 
 use jillclimb_activation_site::{Site, site};
 use jillclimb_call::ErrorKind;
-use jillclimb_frames::{Arguments, Stack};
+use jillclimb_frames::{Arguments, Stack, StackHost};
 use jillclimb_heap::{AsyncGenerator, Heap, HeapHost, ObjectKind};
 use jillclimb_jobs::{Callbacks, JobHost, Jobs, Request, Requests, Resumption};
-use jillclimb_policy::Fault;
+use jillclimb_policy::{Fault, Host};
 use jillclimb_programs::{ProgramHost, Programs};
 use jillclimb_promise_objects::Capability;
-use jillclimb_suspension::{SuspensionHost, Suspensions};
+use jillclimb_suspension::{SuspensionAccess, Suspensions};
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_vm_call::{Activation, AfterAsync, Async, Flow, Native, Pull};
 use jillclimb_vm_flow::write;
 
 pub struct Generators<'a, H>
 where
-    H: HeapHost + JobHost + ProgramHost + SuspensionHost<Activation>,
+    H: HeapHost + JobHost + ProgramHost + SuspensionAccess<Activation>,
 {
     pub host: &'a H,
     pub heap: &'a mut Heap<H>,
@@ -29,7 +29,11 @@ where
 
 impl<H> Generators<'_, H>
 where
-    H: HeapHost + JobHost + ProgramHost + SuspensionHost<Activation>,
+    H: HeapHost
+        + JobHost
+        + ProgramHost
+        + StackHost<Activation, StackError = <H as Host>::Error>
+        + SuspensionAccess<Activation>,
 {
     pub async fn run(
         &mut self,
@@ -139,7 +143,9 @@ where
         {
             self.heap
                 .transition(host, stack.budget(), owner, |budget| {
-                    self.suspensions.discard(host, budget, owner)?;
+                    self.suspensions
+                        .discard(host, budget, owner)
+                        .map_err(Fault::widen)?;
                     Ok(ObjectKind::AsyncGenerator(AsyncGenerator::Completed))
                 })?;
             state = AsyncGenerator::Completed;

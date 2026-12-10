@@ -4,19 +4,20 @@
 
 use core::convert::Infallible;
 
-use jillclimb_bytecode::{CodeHost, ConstantId, Declaration, Instruction, ModuleEntry, Register};
-use jillclimb_lower_core::{Pass, Slot, Task};
+use jillclimb_lower_core::{
+    ConstantId, Declaration, Emitter, Instruction, ModuleEntry, Pass, Register, Slot, Task,
+};
 use jillclimb_policy::Fault;
 use jillclimb_syntax::{Kind, Node};
 
 /// Link-time bindings must exist before any module body in a cycle runs.
-pub fn declare<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn declare<W, F>(
+    pass: &mut Pass<'_, W, F>,
     node: Node,
     exported: bool,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
 {
     if jillclimb_lower_function::is_declaration(node.kind) || node.kind == Kind::ClassDeclaration {
@@ -62,26 +63,29 @@ where
 
 /// Named declarations execute at their original position. Hoisted functions
 /// have no evaluation step. A default expression initializes a separate cell.
-pub fn item<H, F>(
-    pass: &mut Pass<'_, H, F>,
+pub fn item<W, F>(
+    pass: &mut Pass<'_, W, F>,
     dst: Register,
     node: Node,
 ) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
 {
     if node.kind == Kind::ExportDeclaration {
-        let child = pass.definition_head(node)?;
+        let child = node.first_child.ok_or(Fault::InvalidState)?;
         declare(pass, pass.node(child)?, true)?;
         return pass.push(dst, Task::Node(child));
     }
     if node.kind == Kind::ExportDefault {
-        let child = pass.definition_head(node)?;
+        let child = node.first_child.ok_or(Fault::InvalidState)?;
         let declaration = pass.node(child)?;
         let exported = pass.string("default".encode_utf16())?;
         let named_class = declaration.kind == Kind::ClassDeclaration
-            && pass.node(pass.definition_head(declaration)?)?.kind == Kind::BindingIdentifier;
+            && pass
+                .node(declaration.first_child.ok_or(Fault::InvalidState)?)?
+                .kind
+                == Kind::BindingIdentifier;
         if jillclimb_lower_function::is_declaration(declaration.kind) || named_class {
             let local = hoisted(pass, declaration, Some(exported))?;
             pass.module_entry(ModuleEntry::Export { local, exported })?;
@@ -105,16 +109,16 @@ where
     clause(pass, node)
 }
 
-fn hoisted<H, F>(
-    pass: &mut Pass<'_, H, F>,
+fn hoisted<W, F>(
+    pass: &mut Pass<'_, W, F>,
     node: Node,
     default: Option<ConstantId>,
 ) -> Result<ConstantId, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task> + Slot<jillclimb_lower_function::Step>,
 {
-    let first = pass.definition_head(node)?;
+    let first = node.first_child.ok_or(Fault::InvalidState)?;
     let identifier = pass.node(first)?;
     let named = identifier.kind == Kind::BindingIdentifier;
     let name = if named {
@@ -141,9 +145,9 @@ where
 
 /// Emit the trailing request and its attributes first, followed by the
 /// bindings which refer to it. The declaration itself emits no instructions.
-fn clause<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<(), Fault<Infallible>>
+fn clause<W, F>(pass: &mut Pass<'_, W, F>, node: Node) -> Result<(), Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     let mut request = node.first_child;
@@ -222,9 +226,9 @@ where
     Ok(())
 }
 
-fn child_name<H, F>(pass: &mut Pass<'_, H, F>, node: Node) -> Result<ConstantId, Fault<Infallible>>
+fn child_name<W, F>(pass: &mut Pass<'_, W, F>, node: Node) -> Result<ConstantId, Fault<Infallible>>
 where
-    H: CodeHost,
+    W: Emitter,
     F: Slot<Task>,
 {
     let child = pass.take(node.first_child.ok_or(Fault::InvalidState)?)?;

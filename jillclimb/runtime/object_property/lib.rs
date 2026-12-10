@@ -7,7 +7,7 @@ use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, Call, CallStep, ErrorKind};
 use jillclimb_coerce::PropertyName;
-use jillclimb_descriptor_value::{Definition, Exposure, requires_dispatch};
+use jillclimb_descriptor_value::{Exposure, requires_dispatch};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{ObjectMethod, ReflectMethod};
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -442,17 +442,11 @@ where
             return Ok(if success { UNDEFINED } else { TYPE_ERROR });
         }
     };
-    Ok(
-        match pin!(jillclimb_descriptor_value::apply(
-            host, budget, heap, object, key, update
-        ))
-        .await?
-        {
-            Definition::Applied => UNDEFINED,
-            Definition::Rejected => TYPE_ERROR,
-            Definition::Error(error) => Complete(Error(error)),
-        },
-    )
+    let result = pin!(jillclimb_descriptor_value::apply(
+        host, budget, heap, object, key, update
+    ))
+    .await?;
+    Ok(Complete(result.required(Value::Undefined)))
 }
 
 fn defined(

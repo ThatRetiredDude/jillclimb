@@ -1,6 +1,8 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
+use std::collections::TryReserveError;
+
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind, Source};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
@@ -22,7 +24,11 @@ struct Realm {
 
 impl Realm {
     fn new() -> Self {
-        let mut budget = Budget::new(&Policy::default());
+        Self::with_policy(&Policy::default())
+    }
+
+    fn with_policy(policy: &Policy) -> Self {
+        let mut budget = Budget::new(policy);
         let mut heap = ready(jillclimb_bootstrap::initialize(&Local, &mut budget)).unwrap();
         ready(heap.reserve(&Local, &mut budget, 80, 160)).unwrap();
         let hook = heap.intrinsic(Intrinsic::String).unwrap();
@@ -98,29 +104,11 @@ impl Realm {
             args: &args,
             new_target: None,
         };
-        let future = begin(
-            &Local,
-            &mut self.budget,
-            &mut self.heap,
-            method,
-            call,
-            check_inert,
-        );
-        assert!(size_of_val(&future) <= 8192);
-        ready(future).unwrap()
+        dispatch(&mut self.budget, &mut self.heap, method, call).unwrap()
     }
 
     fn pass(&mut self, after: Resume, value: Value) -> CallStep<Resume> {
-        let future = resume(
-            &Local,
-            &mut self.budget,
-            &mut self.heap,
-            after,
-            Ok(value),
-            check_inert,
-        );
-        assert!(size_of_val(&future) <= 8192);
-        ready(future).unwrap()
+        deliver(&mut self.budget, &mut self.heap, after, Ok(value)).unwrap()
     }
 
     fn checked(&self, step: CallStep<Resume>, id: ObjectId, expected: &[Value]) -> Resume {
@@ -173,6 +161,34 @@ impl Realm {
     }
 }
 
+fn bounded(policy: &Policy, fuel: usize) -> Budget {
+    let mut limit = policy.clone();
+    limit.set(Resource::Fuel, Limit::Finite(fuel));
+    Budget::new(&limit)
+}
+
+fn dispatch(
+    budget: &mut Budget,
+    heap: &mut Heap<Local>,
+    method: RegExpMethod,
+    call: Call<'_>,
+) -> Result<CallStep<Resume>, Fault<TryReserveError>> {
+    let future = begin(&Local, budget, heap, method, call, check_inert);
+    assert!(size_of_val(&future) <= 8192);
+    ready(future)
+}
+
+fn deliver(
+    budget: &mut Budget,
+    heap: &mut Heap<Local>,
+    after: Resume,
+    reply: Result<Value, Value>,
+) -> Result<CallStep<Resume>, Fault<TryReserveError>> {
+    let future = resume(&Local, budget, heap, after, reply, check_inert);
+    assert!(size_of_val(&future) <= 8192);
+    ready(future)
+}
+
 fn complete(step: CallStep<Resume>) -> BuiltinStep {
     let CallStep::Complete(outcome) = step else {
         panic!("{step:?}")
@@ -216,26 +232,10 @@ fn search_setter_order() {
     assert_eq!(complete(f.pass(index, result)), BuiltinStep::Return(result));
     for after in [previous, reset, getter, exec, current, restore, index] {
         let thrown = Value::Object(hit);
-        let step = ready(resume(
-            &Local,
-            &mut f.budget,
-            &mut f.heap,
-            after,
-            Err(thrown),
-            check_inert,
-        ))
-        .unwrap();
+        let step = deliver(&mut f.budget, &mut f.heap, after, Err(thrown)).unwrap();
         assert_eq!(complete(step), BuiltinStep::Throw(thrown));
-        let mut limit = Policy::permissive();
-        limit.set(Resource::Fuel, Limit::Finite(0));
-        let denied = ready(resume(
-            &Local,
-            &mut Budget::new(&limit),
-            &mut f.heap,
-            after,
-            Err(thrown),
-            check_inert,
-        ));
+        let mut limit = bounded(&Policy::permissive(), 0);
+        let denied = deliver(&mut limit, &mut f.heap, after, Err(thrown));
         assert!(matches!(denied, Err(Fault::Exhausted(Resource::Fuel))));
     }
 }
@@ -254,15 +254,7 @@ fn search_abrupt_or_miss() {
     let after = f.checked(step, rx, &[input]);
     assert!(f.get(rx, "lastIndex").same_value(Value::Number(0.0)));
     f.set(rx, "lastIndex", Value::Number(13.0));
-    let step = ready(resume(
-        &Local,
-        &mut f.budget,
-        &mut f.heap,
-        after,
-        Err(saved),
-        check_inert,
-    ))
-    .unwrap();
+    let step = deliver(&mut f.budget, &mut f.heap, after, Err(saved)).unwrap();
     assert_eq!(complete(step), BuiltinStep::Throw(saved));
     assert_eq!(f.get(rx, "lastIndex"), Value::Number(13.0));
     let step = f.pass(after, Value::Boolean(false));
@@ -418,14 +410,7 @@ fn staged_guest_index() {
                 policy.set(Resource::Fuel, Limit::Finite(needed - offset));
             }
             let mut budget = Budget::new(&policy);
-            let step = ready(resume(
-                &Local,
-                &mut budget,
-                &mut f.heap,
-                after,
-                Ok(value),
-                check_inert,
-            ));
+            let step = deliver(&mut budget, &mut f.heap, after, Ok(value));
             if offset.is_none() {
                 needed = budget.used(Resource::Fuel);
             }
@@ -477,4 +462,199 @@ fn native_dispatch_stack() {
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Non-constructible and unrelated methods reject before subject conversion.
+/// A genuine search must convert the subject before reading lastIndex.
+#[test]
+fn dispatch_and_conversion_order() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Realm::with_policy(&policy);
+        let receiver = f.object();
+        let subject = f.object();
+        f.set(subject, "toString", Value::Object(f.hook));
+        f.access(receiver, "lastIndex");
+        let args = [Value::Object(subject)];
+        let call = Call {
+            receiver: Value::Object(receiver),
+            new_target: None,
+            args: &args,
+        };
+        let slots = f.heap.slot_count().unwrap();
+        for method in [
+            RegExpMethod::Search,
+            RegExpMethod::MatchAll,
+            RegExpMethod::Next,
+        ] {
+            let step = dispatch(
+                &mut f.budget,
+                &mut f.heap,
+                method,
+                Call {
+                    new_target: Some(f.hook),
+                    ..call
+                },
+            )
+            .unwrap();
+            assert_eq!(complete(step), BuiltinStep::Error(ErrorKind::Type));
+        }
+        assert!(matches!(
+            dispatch(&mut f.budget, &mut f.heap, RegExpMethod::Test, call),
+            Err(Fault::InvalidState)
+        ));
+        assert_eq!(f.heap.slot_count().unwrap(), slots);
+
+        let before = f.budget.used(Resource::Fuel);
+        let step = f.start(receiver, RegExpMethod::Search, args[0]);
+        let convert = f.checked(step, subject, &[]);
+        let needed = f.budget.used(Resource::Fuel) - before;
+        assert!(needed > 1);
+        for amount in 0..needed {
+            let mut budget = bounded(&policy, amount);
+            assert!(matches!(
+                dispatch(&mut budget, &mut f.heap, RegExpMethod::Search, call),
+                Err(Fault::Exhausted(Resource::Fuel))
+            ));
+
+            assert_eq!(f.heap.slot_count().unwrap(), slots);
+        }
+        let thrown = Value::Object(receiver);
+        let step = deliver(&mut f.budget, &mut f.heap, convert, Err(thrown)).unwrap();
+        assert_eq!(complete(step), BuiltinStep::Throw(thrown));
+
+        let mut budget = bounded(&policy, needed);
+        let step = dispatch(&mut budget, &mut f.heap, RegExpMethod::Search, call).unwrap();
+        let pending = f.checked(step, subject, &[]);
+        assert!(matches!(
+            deliver(&mut budget, &mut f.heap, pending, Err(thrown)),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+        assert_eq!(f.heap.slot_count().unwrap(), slots);
+
+        let step = f.start(receiver, RegExpMethod::Search, args[0]);
+        let convert = f.checked(step, subject, &[]);
+        let text = f.string("subject");
+        let step = f.pass(convert, text);
+        let previous = f.checked(step, receiver, &[]);
+        let step = deliver(&mut f.budget, &mut f.heap, previous, Err(thrown)).unwrap();
+        assert_eq!(complete(step), BuiltinStep::Throw(thrown));
+    }
+}
+
+/// A completed [[Construct]] must carry an object. A malformed reply or
+/// fuel loss cannot read the source index or overwrite the matcher's index.
+#[test]
+fn species_reply_precedes_index_copy() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Realm::with_policy(&policy);
+        let input = f.string("🐛s");
+        let (source, matcher, after) = f.custom("gu", input);
+        f.access(source, "lastIndex");
+        let prior = Value::Number(-0.0);
+        f.set(matcher, "lastIndex", prior);
+        let slots = f.heap.slot_count().unwrap();
+        for reply in [Value::Null, Value::Undefined, Value::Number(4.0)] {
+            assert!(matches!(
+                deliver(&mut f.budget, &mut f.heap, after, Ok(reply)),
+                Err(Fault::InvalidState)
+            ));
+            let step = deliver(&mut f.budget, &mut f.heap, after, Err(reply)).unwrap();
+            assert_eq!(complete(step), BuiltinStep::Throw(reply));
+            assert_eq!(f.heap.slot_count().unwrap(), slots);
+            assert!(f.get(matcher, "lastIndex").same_value(prior));
+        }
+
+        let value = Value::Object(matcher);
+        let before = f.budget.used(Resource::Fuel);
+        let step = f.pass(after, value);
+        let getter = f.checked(step, source, &[]);
+        let needed = f.budget.used(Resource::Fuel) - before;
+        assert!(needed > 1);
+        for allowed in 0..needed {
+            let mut budget = bounded(&policy, allowed);
+            assert!(matches!(
+                deliver(&mut budget, &mut f.heap, after, Ok(value)),
+                Err(Fault::Exhausted(Resource::Fuel))
+            ));
+
+            assert_eq!(f.heap.slot_count().unwrap(), slots);
+            assert!(f.get(matcher, "lastIndex").same_value(prior));
+        }
+        let mut budget = bounded(&policy, needed);
+        let step = deliver(&mut budget, &mut f.heap, after, Ok(value)).unwrap();
+        let pending = f.checked(step, source, &[]);
+        assert!(matches!(
+            deliver(&mut budget, &mut f.heap, pending, Ok(Value::Number(8.0))),
+            Err(Fault::Exhausted(Resource::Fuel))
+        ));
+        assert_eq!(f.heap.slot_count().unwrap(), slots);
+        assert!(f.get(matcher, "lastIndex").same_value(prior));
+        let it = object(f.pass(getter, Value::Number(0.9)));
+        assert!(f.get(matcher, "lastIndex").same_value(Value::Number(0.0)));
+        let hit = f.object();
+        let empty = f.string("");
+        f.set(hit, "0", empty);
+        let step = f.next(it);
+        let exec = f.checked(step, matcher, &[input]);
+        let result = object(f.pass(exec, Value::Object(hit)));
+        assert_eq!(f.get(result, "done"), Value::Boolean(false));
+        assert_eq!(f.get(result, "value"), Value::Object(hit));
+        assert_eq!(f.get(matcher, "lastIndex"), Value::Number(2.0));
+    }
+}
+
+/// A changed iterator record between guest calls cannot authorize a yield
+/// or empty-match advancement. Restoring the record makes each retry usable.
+#[test]
+fn suspended_iterator_rechecks_its_record() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let mut f = Realm::with_policy(&policy);
+        let input = f.string("🦊");
+        let empty = f.string("");
+        let (_, matcher, after) = f.custom("gu", input);
+        let iterator = object(f.pass(after, Value::Object(matcher)));
+        let hit = f.object();
+        f.access(hit, "0");
+        f.access(matcher, "lastIndex");
+        let mut step = f.next(iterator);
+        for (receiver, args, reply) in [
+            (matcher, &[input][..], Value::Object(hit)),
+            (hit, &[], empty),
+            (matcher, &[], Value::Number(-0.0)),
+        ] {
+            let pending = f.checked(step, receiver, args);
+            let original = f.heap.kind(iterator).unwrap();
+            let slots = f.heap.slot_count().unwrap();
+            // Model a changed provider record using the public heap transition.
+            let change = |f: &mut Realm, kind| {
+                f.heap
+                    .transition(&Local, &mut f.budget, iterator, |budget| {
+                        budget.charge(&Local, Resource::Fuel, 1)?;
+                        Ok(kind)
+                    })
+                    .unwrap()
+            };
+            change(&mut f, ObjectKind::Ordinary);
+            assert!(matches!(
+                deliver(&mut f.budget, &mut f.heap, pending, Ok(reply)),
+                Err(Fault::InvalidState)
+            ));
+            assert_eq!(f.heap.slot_count().unwrap(), slots);
+            assert!(matches!(
+                f.heap.kind(iterator).unwrap(),
+                ObjectKind::Ordinary
+            ));
+
+            change(&mut f, original);
+            step = f.pass(pending, reply);
+        }
+        let write = f.checked(step, matcher, &[Value::Number(2.0)]);
+        let result = object(f.pass(write, Value::Undefined));
+        assert_eq!(f.get(result, "value"), Value::Object(hit));
+        assert_eq!(f.get(result, "done"), Value::Boolean(false));
+        let step = f.next(iterator);
+        let exec = f.checked(step, matcher, &[input]);
+        let end = object(f.pass(exec, Value::Null));
+        assert_eq!(f.get(end, "done"), Value::Boolean(true));
+    }
 }

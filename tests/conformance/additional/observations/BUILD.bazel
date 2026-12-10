@@ -6,7 +6,9 @@ host_library(
     src = "lib.rs",
     visibility = ["//tests:__subpackages__"],
     deps = [
+        "//tests/conformance/additional/profile_worker",
         "//tests/conformance/additional/sha256",
         "//tests/conformance/additional/subject",
+        "//tests/conformance/disputed_matches",
     ],
 )

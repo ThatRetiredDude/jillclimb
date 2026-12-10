@@ -4,7 +4,6 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
-use jillclimb_descriptor_value::Definition;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_policy::{Budget, Fault, Resource};
@@ -112,19 +111,11 @@ impl Fallback {
             ))
             .await;
         }
-        Ok(
-            match pin!(jillclimb_descriptor_value::apply(
-                host, budget, heap, receiver, key, update
-            ))
-            .await?
-            {
-                Definition::Applied => {
-                    CallStep::Complete(BuiltinStep::Return(Value::Object(receiver)))
-                }
-                Definition::Rejected => TYPE_ERROR,
-                Definition::Error(error) => CallStep::Complete(BuiltinStep::Error(error)),
-            },
-        )
+        let result = pin!(jillclimb_descriptor_value::apply(
+            host, budget, heap, receiver, key, update
+        ))
+        .await?;
+        Ok(CallStep::Complete(result.required(Value::Object(receiver))))
     }
 }
 

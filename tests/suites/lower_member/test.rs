@@ -132,6 +132,7 @@ fn identifier_receivers() {
             assert_eq!(reference, Cursor(0));
             let Some(Instruction::GetResolved {
                 dst,
+                strict: false,
                 reference: read,
             }) = code.instruction(Target(i + 1))
             else {

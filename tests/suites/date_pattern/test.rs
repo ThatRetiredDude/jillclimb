@@ -346,3 +346,70 @@ fn recorded_chinese_dates() {
     assert_eq!(render(558_748_800_000, settings, Mode::Date), "7/24/1987");
     assert_eq!(render(1_804_118_400_000, settings, Mode::Date), "1/27/2027");
 }
+
+/// A yearless interval can share its month. With zone labels it must
+/// retain each endpoint across the spring transition in New York.
+#[test]
+fn yearless_interval_across_zone_change() {
+    let mut settings = Settings {
+        time_zone: TimeZone::parse(&b"America/New_York".map(u16::from)).unwrap(),
+        fields: Fields {
+            month: Some(Month::Short),
+            day: Some(Digits::Numeric),
+            ..Fields::default()
+        },
+        ..Settings::default()
+    };
+    let mut left = Buffer::default();
+    let mut right = Buffer::default();
+    // Noon UTC on March 9 and 10, 2024.
+    let a = Time::from_millis(1_709_985_600_000).unwrap();
+    let b = Time::from_millis(1_710_072_000_000).unwrap();
+    for (zone, from, to, varying) in [
+        (None, "Mar 9", "Mar 10", 2..3),
+        (Some(ZoneName::Short), "Mar 9 EST", "Mar 10 EDT", 0..5),
+    ] {
+        settings.fields.zone_name = zone;
+        let options = Options::resolve(settings, Mode::Constructor).unwrap();
+        let start = left.render(a, options).unwrap();
+        let end = right.render(b, options).unwrap();
+        assert_eq!(String::from_utf16(start.units()).unwrap(), from);
+        assert_eq!(String::from_utf16(end.units()).unwrap(), to);
+        assert!(!start.same_fields(end, options));
+        assert_eq!(start.varying(end, options), varying);
+        assert_eq!(end.varying(start, options), varying);
+    }
+}
+
+/// A year is shareable only if its text also agrees. Independently
+/// rendered endpoints can use different digits for the same year.
+#[test]
+fn interval_preserves_each_endpoints_digits() {
+    let mut settings = Settings {
+        fields: Fields {
+            year: Some(Digits::Numeric),
+            month: Some(Month::Short),
+            day: Some(Digits::Numeric),
+            ..Fields::default()
+        },
+        ..Settings::default()
+    };
+    let options = Options::resolve(settings, Mode::Constructor).unwrap();
+    let mut left = Buffer::default();
+    let mut right = Buffer::default();
+    let start = left.render(Time::from_millis(0).unwrap(), options).unwrap();
+    assert_eq!(String::from_utf16(start.units()).unwrap(), "Jan 1, 1970");
+    for (system, text, varying) in [
+        (NumberingSystem::Latn, "Jan 2, 1970", 2..3),
+        (NumberingSystem::Mathbold, "Jan 𝟐, 𝟏𝟗𝟕𝟎", 0..5),
+    ] {
+        settings.numbering_system = system;
+        let other = Options::resolve(settings, Mode::Constructor).unwrap();
+        let end = right
+            .render(Time::from_millis(86_400_000).unwrap(), other)
+            .unwrap();
+        assert_eq!(String::from_utf16(end.units()).unwrap(), text);
+        assert_eq!(start.varying(end, options), varying);
+        assert_eq!(end.varying(start, other), varying);
+    }
+}

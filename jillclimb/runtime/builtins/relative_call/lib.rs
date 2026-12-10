@@ -262,7 +262,7 @@ where
             input,
             options: Options {
                 locale: selected.locale,
-                system: selected.extension.unwrap_or_default(),
+                system: selected.locale.system(selected.extension),
                 extension: selected.extension.is_some(),
                 ..Options::default()
             },

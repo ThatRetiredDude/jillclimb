@@ -5,9 +5,11 @@ use core::pin::pin;
 
 use jillclimb_bytecode::{FunctionId, Register, Target};
 use jillclimb_call::ErrorKind;
-use jillclimb_environment::{EnvironmentHost, EnvironmentId, Environments, ScopeKind};
+use jillclimb_environment::{
+    EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer, ScopeKind,
+};
 use jillclimb_jobs::Callbacks;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_programs::CodeId;
 use jillclimb_value::{ObjectId, RealmId, Value};
 
@@ -58,15 +60,15 @@ impl Cursor {
 
     /// Complete an ordinary return, including [[Construct]] after its body.
     /// The caller must pop this frame before raising a constructor error.
-    pub fn returned<H>(
+    pub fn returned<B, E>(
         &self,
-        host: &H,
+        host: &impl Cancellation,
         budget: &mut Budget,
-        scopes: &Environments<H>,
+        scopes: &EnvironmentArena<B, E>,
         value: Value,
-    ) -> Result<Result<Value, ErrorKind>, Fault<H::Error>>
+    ) -> Result<Result<Value, ErrorKind>, Fault<E>>
     where
-        H: EnvironmentHost,
+        B: ScopeBuffer,
     {
         let Some(receiver) = self.construct else {
             return Ok(Ok(value));
@@ -107,9 +109,9 @@ impl Cursor {
         budget: &mut Budget,
         scopes: &mut Environments<H>,
         block: Block,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<H::EnvironmentError>>
     where
-        H: EnvironmentHost,
+        H: Cancellation + EnvironmentAccess,
     {
         let depth = self.depth.checked_add(1).ok_or(Fault::Overflow)?;
         pin!(scopes.reserve(host, budget, 1)).await?;
@@ -123,13 +125,13 @@ impl Cursor {
 
     /// Check the parameter scope shared by arguments and body instantiation.
     /// Only sloppy parameter expressions need a lexical child of the base.
-    pub fn check_parameters<H>(
+    pub fn check_parameters<B, E>(
         &self,
-        scopes: &Environments<H>,
+        scopes: &EnvironmentArena<B, E>,
         nested: bool,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<E>>
     where
-        H: EnvironmentHost,
+        B: ScopeBuffer,
     {
         if self.function.is_none()
             || scopes.is_global(self.base)?
@@ -158,12 +160,12 @@ impl Cursor {
         scopes: &mut Environments<H>,
         strict: bool,
         parameter_expressions: bool,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<H::EnvironmentError>>
     where
-        H: EnvironmentHost,
+        H: Cancellation + EnvironmentAccess,
     {
         self.check_parameters(scopes, parameter_expressions && !strict)?;
-        budget.check(host)?;
+        budget.poll(host).map_err(Stop::fault)?;
         if parameter_expressions {
             pin!(self.enter(host, budget, scopes, Block::Lexical)).await?;
             self.variable_scope = self.current;
@@ -171,9 +173,9 @@ impl Cursor {
         Ok(())
     }
 
-    pub fn leave<H>(&mut self, scopes: &Environments<H>) -> Result<(), Fault<H::Error>>
+    pub fn leave<B, E>(&mut self, scopes: &EnvironmentArena<B, E>) -> Result<(), Fault<E>>
     where
-        H: EnvironmentHost,
+        B: ScopeBuffer,
     {
         let depth = self.depth.checked_sub(1).ok_or(Fault::InvalidState)?;
         if self.current == self.base {
@@ -193,25 +195,25 @@ impl Cursor {
 
     /// Restore the scope depth of a guest handler. Untrusted bytecode
     /// cannot select a deeper scope or exit this frame's base environment.
-    pub fn unwind<H>(
+    pub fn unwind<B, E>(
         &mut self,
-        host: &H,
+        host: &impl Cancellation,
         budget: &mut Budget,
-        scopes: &Environments<H>,
+        scopes: &EnvironmentArena<B, E>,
         depth: u32,
-    ) -> Result<(), Fault<H::Error>>
+    ) -> Result<(), Fault<E>>
     where
-        H: EnvironmentHost,
+        B: ScopeBuffer,
     {
         if depth > self.depth {
             return Err(Fault::InvalidState);
         }
         let mut next = *self;
         while next.depth > depth {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
             next.leave(scopes)?;
         }
-        budget.check(host)?;
+        budget.poll(host).map_err(Stop::fault)?;
         *self = next;
         Ok(())
     }

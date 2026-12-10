@@ -10,7 +10,7 @@ use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, Strings};
 use jillclimb_policy::{Budget, Fault, Host, Resource, Stop};
 use jillclimb_regexp::Pattern;
-use jillclimb_regexp_exec::{MatchFrame, MatchHost, MatchStack};
+use jillclimb_regexp_exec::{MatchFrame, MatchStack, RegExpAccess};
 use jillclimb_regexp_history::{History, Tracking};
 use jillclimb_regexp_index::{Modes, advance};
 use jillclimb_regexp_instance::{LastIndex, PatternSource, fault};
@@ -60,7 +60,7 @@ impl Instance {
         args: &Arguments,
     ) -> Result<Plan, Fault<H::Error>>
     where
-        H: HeapHost + MatchHost,
+        H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
     {
         let Self {
             id,
@@ -73,8 +73,11 @@ impl Instance {
         let original = PatternSource::original(heap, source, flags)?;
         let mut history = None;
         let (batch, result, next) = {
-            let (mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
-            let pattern = original.parse_original(host, &mut live, slots.as_mut())?;
+            let (original, mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
+            let pattern = match original.parse_original(host, &mut live, slots.as_mut()) {
+                Ok(pattern) => pattern,
+                Err(error) => return Err(error.widen()),
+            };
             let update = modes.global || pattern.flags().global() || pattern.flags().sticky();
             if update && !last.writable {
                 drop(slots);
@@ -101,7 +104,7 @@ impl Instance {
             let mut stack = MatchStack::empty();
             let mut pass = replacement.start(heap.strings()?)?;
             let size = loop {
-                let frames = stack.frames(host, &mut live)?;
+                let frames = stack.frames(host, &mut live).map_err(Fault::widen)?;
                 match pass.run(host, &mut live, frames, None, &mut history, None)? {
                     Progress::Refill => live.enter(host).await?,
                     Progress::Grow(need) => {
@@ -143,7 +146,7 @@ impl Instance {
             }
             let mut batch = heap.batch();
             let result = if size.matches != 0 {
-                let frames = stack.frames(host, &mut live)?;
+                let frames = stack.frames(host, &mut live).map_err(Fault::widen)?;
                 batch.create_string(host, &mut live, size.len, |strings, output, budget| {
                     let mut pass = replacement.start(strings)?;
                     match pass.run(host, budget, frames, Some(output), &mut history, Some(size))? {
@@ -437,7 +440,7 @@ pub async fn call<H>(
     call: Call<'_>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = call.receiver else {
@@ -478,7 +481,7 @@ pub async fn with_modes<H>(
     modes: Modes,
 ) -> Result<Option<Plan>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     let Some(args) = Arguments::new(host, budget, heap, subject, replacement)? else {
         return Ok(Some(Plan::Done(TYPE_ERROR)));
@@ -495,7 +498,7 @@ async fn native<H>(
     modes: Modes,
 ) -> Result<Option<Plan>, Fault<H::Error>>
 where
-    H: HeapHost + MatchHost,
+    H: HeapHost + RegExpAccess<MatchError = <H as Host>::Error>,
 {
     let ObjectKind::RegExp { source, flags, .. } = heap.kind(id)? else {
         return Ok(None);

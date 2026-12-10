@@ -438,7 +438,7 @@ fn snapshot_omits_authority() {
     );
     let capture = |heap: &Heap<Services>, budget: &Budget| {
         let mut stream = Stream::default();
-        let mut out = Encoder::new(&old, &mut stream, budget, 1).unwrap();
+        let mut out = Encoder::realm(&old, &mut stream, budget, 0).unwrap();
         heap.write_snapshot(&mut out).unwrap();
         let checkpoint = out.finish().unwrap();
         (stream, checkpoint)
@@ -450,7 +450,7 @@ fn snapshot_omits_authority() {
     assert_eq!(data.0, revoked.0);
 
     let host = Services::default();
-    let (mut input, mut resumed) = Decoder::new(&host, &mut data, &checkpoint, &limits, 1).unwrap();
+    let (mut input, mut resumed) = Decoder::realm(&host, &mut data, &checkpoint, &limits).unwrap();
     let mut restored = ready(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
     input.finish().unwrap();
     let Kind::Data {

@@ -156,7 +156,10 @@ fn layouts() {
     assert_eq!(de.compact(5, true).unwrap().power, 3);
     let india = Table::get(Locale::IndianEnglish);
     assert_eq!(
-        (india.standard.secondary, india.accounting.secondary),
+        (
+            india.latn.standard.secondary,
+            india.latn.accounting.secondary
+        ),
         (2, 3)
     );
     assert_eq!(india.compact(11, false).unwrap().power, 10);

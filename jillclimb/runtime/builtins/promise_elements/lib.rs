@@ -3,20 +3,74 @@
 //! order, with strictly decreasing heap indices.
 #![no_std]
 
-use jillclimb_policy::Host;
-use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use core::convert::Infallible;
+
+use jillclimb_policy::{Fault, Host};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
 use jillclimb_value::{ObjectId, Value};
 
 /// A result also serves as the shared `[[AlreadyCalled]]` flag for this
 /// element, including both callbacks of `Promise.allSettled`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Element {
-    pub id: ObjectId,
-    pub link: Link,
-    pub result: Option<Result<Value, Value>>,
+    id: ObjectId,
+    link: Link,
+    result: Option<Result<Value, Value>>,
 }
 
 impl Element {
+    pub const fn new(id: ObjectId, link: Link) -> Self {
+        Self {
+            id,
+            link,
+            result: None,
+        }
+    }
+
+    pub const fn id(&self) -> ObjectId {
+        self.id
+    }
+
+    pub const fn group(&self) -> Option<Group> {
+        match self.link {
+            Link::Head(group) => Some(group),
+            Link::Following { .. } => None,
+        }
+    }
+
+    pub const fn extend(&mut self, next: ObjectId) -> Result<(), Fault<Infallible>> {
+        let Link::Head(group) = &mut self.link else {
+            return Err(Fault::InvalidState);
+        };
+        if group.closed || next.index() <= group.last.index() {
+            return Err(Fault::InvalidState);
+        }
+        group.last = next;
+        Ok(())
+    }
+
+    pub fn close(&mut self, kind: Kind) -> Result<Group, Fault<Infallible>> {
+        let Link::Head(group) = &mut self.link else {
+            return Err(Fault::InvalidState);
+        };
+        if group.closed || group.kind != kind {
+            return Err(Fault::InvalidState);
+        }
+        group.closed = true;
+        Ok(*group)
+    }
+
+    pub const fn result(&self) -> Option<Result<Value, Value>> {
+        self.result
+    }
+
+    /// The first callback wins, including for a rejection followed by a resolve.
+    pub const fn capture(&mut self, result: Result<Value, Value>) {
+        if self.result.is_none() {
+            self.result = Some(result);
+        }
+    }
+
     pub const fn first(self) -> ObjectId {
         match self.link {
             Link::Head(_) => self.id,
@@ -96,7 +150,7 @@ impl Element {
                 0 => Kind::All,
                 1 => Kind::AllSettled,
                 2 => Kind::Any,
-                _ => return Err(SnapshotError::Invalid),
+                _ => return Err(SnapshotRecordError::ValueTag.into()),
             };
             let callback = ObjectId::new(input.u32()?);
             let last = ObjectId::new(input.u32()?);

@@ -3,5 +3,9 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "policy_test",
     src = "test.rs",
-    deps = ["//jillclimb/runtime/policy"],
+    deps = [
+        "//jillclimb/runtime/clock",
+        "//jillclimb/runtime/entropy",
+        "//jillclimb/runtime/policy",
+    ],
 )
