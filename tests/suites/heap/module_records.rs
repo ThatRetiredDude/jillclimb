@@ -18,6 +18,22 @@ use jillclimb_value::Value;
 
 const MODES: [Encoding; 2] = [Encoding::Fixed, Encoding::Varint];
 
+struct Prefix {
+    output: Output,
+    end: usize,
+}
+
+impl Writer for Prefix {
+    type Error = io::Error;
+
+    fn write(&mut self, atom: Atom) -> io::Result<()> {
+        if self.output.bytes().len() == self.end {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.output.write(atom).map_err(io::Error::other)
+    }
+}
+
 fn namespace(encoding: Encoding, flag: u8, target: u32) -> (Output, Checkpoint) {
     let budget = Budget::new(&Policy::permissive());
     let mut data = Output::new(encoding);
@@ -114,22 +130,6 @@ fn export_initialization_and_size() {
                 ));
             }
         }
-    }
-}
-
-struct Prefix {
-    output: Output,
-    end: usize,
-}
-
-impl Writer for Prefix {
-    type Error = io::Error;
-
-    fn write(&mut self, atom: Atom) -> io::Result<()> {
-        if self.output.bytes().len() == self.end {
-            return Err(io::ErrorKind::WriteZero.into());
-        }
-        self.output.write(atom).map_err(io::Error::other)
     }
 }
 

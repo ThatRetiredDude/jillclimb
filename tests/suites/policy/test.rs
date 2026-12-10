@@ -100,19 +100,19 @@ where
 #[test]
 fn preflight_charge() {
     let host = TestHost(false);
-    let source = Resource::ParseWork;
+    let work = Resource::ParseWork;
     let mut policy = Policy::permissive();
-    policy.set(source, Limit::Finite(4));
+    policy.set(work, Limit::Finite(4));
     let mut budget = Budget::new(&policy);
-    budget.charge(&host, source, 1).unwrap();
-    assert_eq!(budget.check_charge(&host, source, 3), Ok(4));
-    assert_eq!(budget.used(source), 1);
+    budget.charge(&host, work, 1).unwrap();
+    assert_eq!(budget.check_charge(&host, work, 3), Ok(4));
+    assert_eq!(budget.used(work), 1);
     assert_eq!(
-        budget.check_charge(&host, source, 4),
-        Err(Fault::Exhausted(source))
+        budget.check_charge(&host, work, 4),
+        Err(Fault::Exhausted(work))
     );
-    assert_eq!(budget.used(source), 1);
-    assert_eq!(budget.check(&host), Err(Fault::Exhausted(source)));
+    assert_eq!(budget.used(work), 1);
+    assert_eq!(budget.check(&host), Err(Fault::Exhausted(work)));
 }
 
 /// Every quota has a finite default, an independent override, and inclusive bounds.
