@@ -1,6 +1,6 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//lib:rust.bzl", "shared_library")
 
-interpreter_library(
+shared_library(
     name = "float",
     src = "lib.rs",
     visibility = [

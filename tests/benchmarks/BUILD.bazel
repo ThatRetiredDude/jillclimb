@@ -9,6 +9,7 @@ config_setting(
 
 host_binary(
     name = "sample",
+    testonly = True,
     src = "sample.rs",
     tags = ["manual"],
     visibility = ["//tests/benchmarks:__subpackages__"],
@@ -17,6 +18,7 @@ host_binary(
 
 host_library(
     name = "benchmarks",
+    testonly = True,
     src = "lib.rs",
     visibility = ["//tests/benchmarks:__subpackages__"],
     deps = [

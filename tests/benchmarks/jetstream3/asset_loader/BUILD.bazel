@@ -2,6 +2,7 @@ load("//build:rust.bzl", "host_library")
 
 host_library(
     name = "asset_loader",
+    testonly = True,
     src = "lib.rs",
     visibility = ["//tests/benchmarks/jetstream3:__pkg__"],
     deps = ["//tests/benchmarks"],

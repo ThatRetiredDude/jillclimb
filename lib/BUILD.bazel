@@ -1,0 +1,10 @@
+load("//build:inventory.bzl", "interpreter_tree")
+load(":rust.bzl", "NAMESPACE")
+
+interpreter_tree(
+    namespace = NAMESPACE,
+    subdirs = [
+        "compiler",
+        "runtime",
+    ],
+)

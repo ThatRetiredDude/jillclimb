@@ -1,6 +1,6 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//extensions:rust.bzl", "extension_library")
 
-interpreter_library(
+extension_library(
     name = "wasm",
     src = "lib.rs",
     compile_data = ["api.js"],

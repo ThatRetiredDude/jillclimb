@@ -5,7 +5,7 @@ load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "rust_common", "rustfmt_aspect", "rustfmt_test")
-load("//build:inventory.bzl", "INTERPRETERS", "check_invocations", "rust_inventory")
+load("//build:inventory.bzl", "InterpreterTree", "check_invocations", "rust_inventory")
 load("//build/toolchains:coverage.bzl", "coverage_flags")
 
 _Interpreter = provider(doc = "A library built by interpreter_library.")
@@ -41,7 +41,11 @@ tool_checks = rule(
 def _boundary_impl(ctx):
     lib = ctx.attr.lib[0]
     checked_sysroot = ctx.attr._verify[0][DefaultInfo].files
-    check_invocations(lib, core_root = checked_sysroot.to_list()[0].root.path)
+    tree = ctx.attr.tree[InterpreterTree]
+    package = ctx.label.package
+    if not any([package == p or package.startswith(p + "/") for p in tree.roots]):
+        fail("%s is outside the roots of %s" % (ctx.label, ctx.attr.tree.label))
+    check_invocations(lib, tree.prefix, core_root = checked_sysroot.to_list()[0].root.path, tree = tree)
     groups = lib[OutputGroupInfo]
     return [
         _Interpreter(),
@@ -60,6 +64,7 @@ _boundary = rule(
     implementation = _boundary_impl,
     attrs = {
         "deps": attr.label_list(providers = [_Interpreter]),
+        "tree": attr.label(providers = [InterpreterTree], mandatory = True),
         "_tool_checks": attr.label(cfg = "exec", default = "//build:tool_checks"),
         "_verify": attr.label(cfg = _core_only, default = "//build/toolchains:verify"),
         "lib": attr.label(cfg = _core_only, aspects = [rust_clippy_aspect, rustfmt_aspect]),
@@ -86,22 +91,17 @@ LC_ALL=C awk '
 
 def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
     tree = native.package_name().split("/")[0]
-    if tree == "lib" and not (native.package_name().startswith("lib/runtime/") or native.package_name().startswith("lib/compiler/")):
-        fail("put shared interpreter libraries under lib/compiler or lib/runtime")
-    if tree not in INTERPRETERS.keys() + ["bin", "build", "tests"] or (tree in INTERPRETERS) != (profile == "interpreter"):
-        fail("put interpreter libraries under jillclimb, willclimb, extensions or lib and host crates under bin, build or tests")
     if "/" in src or not src.endswith(".rs"):
         fail("crate root must be a local Rust source file")
-    if tree == "tests":
-        kwargs.setdefault("testonly", True)
     rust_inventory()
-    flags = "//build:" + profile + "_flags"
+    flags = "//build:interpreter_flags" if profile == "interpreter" else "//%s:rust_tree" % tree
     layout = name + "_layout"
 
     # Keep the response file beside generated outputs. rules_rust expands
     # @files there when compile_data includes generated inputs.
     native.genrule(
         name = layout,
+        testonly = kwargs.get("testonly", False),
         srcs = [src, flags],
         tools = ["//build:check_layout.sh"],
         outs = [layout + ".args"],
@@ -138,12 +138,10 @@ def _check_library_name(name):
     if name != native.package_name().split("/")[-1]:
         fail("put library %s in its own %s/BUILD.bazel" % (name, name))
 
-def _crate_name(name, library):
+def _crate_name(name, library, namespace):
     package = native.package_name()
-    prefix = INTERPRETERS.get(package.split("/")[0], "jillclimb_")
+    prefix = namespace + "_"
     if library:
-        if package in ["jillclimb", "willclimb"]:
-            return prefix + "interpreter"
         suffix = name
     else:
         # Tests and host programs often share names like "script" or "generate".
@@ -156,7 +154,9 @@ def _crate_name(name, library):
         fail("the Rust rules supply the crate prefix: //%s:%s" % (package, name))
     return prefix + suffix
 
-def interpreter_library(name, src, deps = [], visibility = None, compile_data = []):
+def interpreter_library(name, src, deps = [], visibility = None, compile_data = [], namespace = None):
+    tree = native.package_name().split("/")[0]
+    suffix = "interpreter" if tree == native.package_name() else name
     _check_library_name(name)
     inner = name + "_core_only"
     _crate(
@@ -166,19 +166,25 @@ def interpreter_library(name, src, deps = [], visibility = None, compile_data = 
         "interpreter",
         compile_data = compile_data,
         deps = deps,
-        crate_name = _crate_name(name, True),
+        crate_name = _crate_name(suffix, True, namespace or tree),
         target_compatible_with = ["//build:core_only"],
         visibility = ["//visibility:private"],
         tags = ["manual"],
     )
-    _boundary(name = name, lib = ":" + inner, deps = deps, visibility = visibility)
+    _boundary(
+        name = name,
+        lib = ":" + inner,
+        tree = "//%s:rust_tree" % tree,
+        deps = deps,
+        visibility = visibility,
+    )
 
 def _host(rule_fn, name, src, **kwargs):
     kwargs["target_compatible_with"] = kwargs.get("target_compatible_with", []) + select({
         "//build:core_only": ["@platforms//:incompatible"],
         "//conditions:default": [],
     })
-    _crate(rule_fn, name, src, "global", crate_name = _crate_name(name, rule_fn == rust_library), **kwargs)
+    _crate(rule_fn, name, src, "global", crate_name = _crate_name(name, rule_fn == rust_library, native.module_name()), **kwargs)
     rust_clippy_test(name = name + "_clippy", targets = [":" + name], size = "small")
     rustfmt_test(name = name + "_fmt", targets = [":" + name], size = "small")
 
@@ -186,6 +192,7 @@ def host_binary(name, src, **kwargs):
     _host(rust_binary, name, src, **kwargs)
 
 def host_test(name, src, **kwargs):
+    kwargs.setdefault("testonly", True)
     _host(rust_test, name, src, **kwargs)
 
 def host_library(name, src, **kwargs):

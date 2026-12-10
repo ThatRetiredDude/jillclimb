@@ -1,4 +1,7 @@
+load("//build:inventory.bzl", "host_tree")
 load("//build:rust.bzl", "host_binary")
+
+host_tree()
 
 alias(
     name = "bin",

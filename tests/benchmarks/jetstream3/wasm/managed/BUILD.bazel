@@ -2,6 +2,7 @@ load("//build:rust.bzl", "host_library")
 
 host_library(
     name = "managed",
+    testonly = True,
     src = "lib.rs",
     compile_data = ["shell.js"],
     visibility = ["//tests/benchmarks/jetstream3/wasm:__pkg__"],

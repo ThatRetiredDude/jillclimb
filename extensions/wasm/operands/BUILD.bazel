@@ -1,6 +1,6 @@
-load("//build:rust.bzl", "interpreter_library")
+load("//extensions:rust.bzl", "extension_library")
 
-interpreter_library(
+extension_library(
     name = "operands",
     src = "lib.rs",
     visibility = ["//extensions/wasm:__subpackages__"],
