@@ -20,10 +20,13 @@ host_library(
     src = "lib.rs",
     visibility = ["//tests/benchmarks:__subpackages__"],
     deps = [
+        "//extensions/wasm",
         "//jillclimb",
         "//tests/benchmarks/callgrind",
         "//tests/conformance/embedder/services",
         "//tests/conformance/host",
+        "//tests/suites/wasm_js_host",
+        "@benchmark_miniz//:miniz_oxide",
     ],
 )
 
@@ -33,6 +36,7 @@ test_suite(
     tests = [
         "//tests/benchmarks/boa",
         "//tests/benchmarks/jetstream3",
+        "//tests/benchmarks/jetstream3/wasm",
         "//tests/benchmarks/sunspider",
     ],
 )
@@ -42,5 +46,8 @@ benchmark_test(
     src = "test.rs",
     data = ["@benchmark_boa//:manifest.tsv"],
     env = {"MANIFEST": "$(rootpath @benchmark_boa//:manifest.tsv)"},
-    deps = [":benchmarks"],
+    deps = [
+        ":benchmarks",
+        "//tests/suites/wasm_host",
+    ],
 )

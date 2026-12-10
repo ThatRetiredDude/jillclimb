@@ -1,0 +1,25 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "jetstream_classic",
+    files = {
+        "sqlite3/benchmark.js": "83404307a2097751bf31808614eccc755bf8703145da5293e44aeef1d025963e",
+        "sqlite3/build/jswasm/speedtest1.js": "09515fa393702f782f07fa84f4adf2be5b14af7f2e1fdf9ca5a856beb7fce863",
+        "sqlite3/build/jswasm/speedtest1.wasm": "e97b010149092b48b520a86266639efab91faa462314de0cde2fd6ab923b6d4e",
+        "utils/polyfills/fast-text-encoding/1.0.3/text.js": "9d61e7af4e4c9d0850a79e08e89b9d1f5032851079a002b639f547593297b6c2",
+        "wasm/TSF/benchmark.js": "778414692613ad1d71160a90542310c21b95a6c7a9fdb322cb8b247f34b1c01e",
+        "wasm/TSF/build/tsf.js": "cf2ab92b0fc8535e360940aaf9506472ad1b28f1916684ade23a6f8d86668b8f",
+        "wasm/TSF/build/tsf.wasm": "620d2ef78b410be54ac369f28264b14acc72ce1552ab377c3b8afb7440c16e41",
+        "wasm/argon2/benchmark.js": "95144d89b2c233c1bfc0aadd8a051a1280825ca53d12685afd735d46acaab7dc",
+        "wasm/argon2/build/argon2.js": "18402d8be6d960f5ac0b7b420c05dffabf27d0fc200825b0d4029114dba469db",
+        "wasm/argon2/build/argon2.wasm.z": "67981cc2b1bc2f5b57d1112fae91fc4df83990534e8440e1b0a90d274828bae7",
+        "wasm/richards/benchmark.js": "15379bd77f2a1ad5a9ca8035d00c4ebca2a45af64a05a0c82d467b7daa523dad",
+        "wasm/richards/build/richards.js": "027294f758a17f68db2f05251b2e8e95bcb26ce2cfbe2eefd690fbe8ecc392d3",
+        "wasm/richards/build/richards.wasm": "0277dfa4fc4e8f6f9e7e46201d2ea7a5eaf3b87ba64a69863a6e0d05093c872c",
+        "wasm/zlib/benchmark.js": "f1909365efce7f0acd212df4c6d01ee1d1609224c11ded83f4ae36299da71c97",
+        "wasm/zlib/build/zlib.js": "33cceeca08bac1cc65bb9fdb3f1d9626e44f4dec418922af6b54a32b25262f85",
+        "wasm/zlib/build/zlib.wasm": "de33feb3bf734853dc6119654671827c3302c1873ce0c06b28eb9b1be5d8f2d9",
+    },
+    project = "WebKit/JetStream",
+    revision = "06785cf861ac44855f168cbbe829278c2802e6de",
+)

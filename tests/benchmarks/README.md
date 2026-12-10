@@ -1,6 +1,6 @@
 # Interpreter benchmarks
 
-These Bazel tests run fixed amounts of JavaScript on the [deterministic test host](../conformance/embedder/services/lib.rs). They report Jillclimb's time and resource use per workload. They do not calculate official browser scores or compare against another engine.
+These Bazel tests run fixed amounts of JavaScript and WebAssembly on Jillclimb and Willclimb. They share a [deterministic clock and random source](../conformance/embedder/services/lib.rs) and report time and resource use per workload. They do not calculate official browser scores or compare against another engine.
 
 ## Run
 
@@ -38,8 +38,7 @@ configurations use the same inputs, checks and unlimited policy as the
 wall-clock tests. They disable test result caching and build optimized
 code with source line information.
 
-Start with the small end-to-end test. It profiles the same asynchronous
-script twice and checks that both phases repeat exactly. A syntax error,
+Start with the small end-to-end test. It profiles a JavaScript promise and a Wasm function twice each and checks that both phases repeat exactly. A syntax error,
 failed check, guest exception, pending promise or rejection must produce
 no counters.
 
@@ -62,7 +61,8 @@ root=bazel-testlogs/tests/benchmarks
 awk 'NR == 1 || FNR > 1' \
   "$root"/boa/boa/test.outputs/callgrind.tsv \
   "$root"/sunspider/sunspider/test.outputs/callgrind.tsv \
-  "$root"/jetstream3/jetstream3/shard_*_of_37/test.outputs/callgrind.tsv
+  "$root"/jetstream3/jetstream3/shard_*_of_37/test.outputs/callgrind.tsv \
+  "$root"/jetstream3/wasm/wasm/shard_*_of_12/test.outputs/callgrind.tsv
 ```
 
 Save the outputs before switching profiles or repeating a target. To
@@ -73,7 +73,7 @@ one suite, set `--test_sharding_strategy=forced=N` with its case count.
 ### Outputs and measurement boundaries
 
 - `callgrind.tsv` identifies each row by `suite`, `case` and `phase`.
-  A full passing run has 216 rows. `compile` includes verification.
+  A full passing run has 240 rows for 120 cases. `compile` includes verification.
   `execute` includes fresh realm creation, guest setup, checks and
   teardown, and draining ready jobs. Neither phase counts process startup,
   reading fixtures, final host checks, writing reports or realm destruction.
@@ -137,13 +137,14 @@ behavior can still affect counts.
 
 | Label | Inventory | Work per case |
 | --- | --- | --- |
-| [`//tests/benchmarks/jetstream3`](jetstream3/README.md) | All 74 JavaScript workloads in the JetStream 3.0 default inventory | One fixed iteration per workload. Excludes 12 WebAssembly workloads and two browser workers. |
+| [`//tests/benchmarks/jetstream3`](jetstream3/README.md) | All 74 JavaScript workloads in the JetStream 3.0 default inventory | One fixed iteration per workload. |
+| [`//tests/benchmarks/jetstream3/wasm`](jetstream3/README.md#webassembly) | All 12 JetStream 3.0 Wasm workloads | One complete first iteration including startup, with the JavaScript API backed by Willclimb. |
 | [`//tests/benchmarks/sunspider`](sunspider/test.rs) | All 26 scripts in WebKit's SunSpider 1.0 `LIST` | One full script. For the three files without self-checks, check the final formatted date or validation output length. |
 | [`//tests/benchmarks/boa`](boa/test.rs) | All 8 V8 v7 groups used in [Boa's interpreter comparison](https://boajs.dev/benchmarks) | One setup, run and teardown per registered benchmark, in order. Crypto and Earley-Boyer each register two. RegExp setup itself runs the workload once. |
 
 The [manifests](pins.MODULE.bazel) pin revisions and file hashes. Bazel fetches the files as data. The host assembles each script in memory and preserves upstream assertions. It reads the V8 v7 runner as an inventory and bypasses its guest-timed loop. The RegExp adapter checks 8,355 calls, including rejected inputs, capture lengths and URL schemes. For Navier-Stokes, the adapter checks the first frame's diagonal density checksum against a scalar solution.
 
-JetStream runs in 37 shards. Each shard writes its own rows. The source-map workload uses the JavaScript consumer from its own pinned inputs. See the [JetStream profile](jetstream3/README.md) for the adapter and the per-case checks.
+JetStream uses 37 JavaScript shards and 12 Wasm shards. Only the two browser worker cases remain excluded. Each shard writes its own rows. The source-map workload uses the JavaScript consumer from its own pinned inputs. See the [JetStream profile](jetstream3/README.md) for the adapter and the per-case checks.
 
 Combine a single full run's measurements into one table with the following command.
 
@@ -152,10 +153,19 @@ root=bazel-testlogs/tests/benchmarks
 awk 'NR == 1 || FNR > 1' \
   "$root"/boa/boa/test.outputs/metrics.tsv \
   "$root"/sunspider/sunspider/test.outputs/metrics.tsv \
-  "$root"/jetstream3/jetstream3/shard_*_of_37/test.outputs/metrics.tsv
+  "$root"/jetstream3/jetstream3/shard_*_of_37/test.outputs/metrics.tsv \
+  "$root"/jetstream3/wasm/wasm/shard_*_of_12/test.outputs/metrics.tsv
 ```
 
 ## Output and limits
+
+For Wasm cases, `source_bytes` and `compile` cover the JavaScript driver and glue.
+Reading and decompressing pinned binaries happen before measurement.
+`execute` includes installing the WebAssembly API, copying assets into the realm,
+decoding and validating modules, instantiation, calls across the two interpreters
+and all guest checks. Resource columns sum the realm and Wasm store counters.
+Fuel charges for logical memory transfers can greatly exceed the number of Wasm
+instructions. Use `Ir` for native machine instructions.
 
 Each test writes `metrics.tsv` under `test.outputs`, one row per case. Cases can overlap across suites. Keep the suite ID with each case ID.
 

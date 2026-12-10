@@ -1,0 +1,25 @@
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "jetstream_models",
+    files = {
+        "8bitbench/benchmark.js": "69a4097e7161d35dbe98a85a2bafe541266a2b644d5b7653dbbda0b10110f389",
+        "8bitbench/build/assets/program.bin": "a23d73756e7a996366be72bbc6bf17759ef0f7e9fafd5743179b15b9421b4426",
+        "8bitbench/build/rust/pkg/emu_bench.js": "9e27e9c3b77b24511a3dc2bdd7fde67b3c7b257598fccc5fb6ab9b0cf2a912aa",
+        "8bitbench/build/rust/pkg/emu_bench_bg.wasm": "5fa1577e9c0a95670debbafe73df1def031f708ac4f0b9d1ec3abda6bcb93a65",
+        "transformersjs/benchmark.js": "52a6f456fbe1268ff456410685eb8583a2719723bcf64d8793041785daef1da1",
+        "transformersjs/build/models/Xenova/distilbert-base-uncased-finetuned-sst-2-english/config.json": "b0e9ec981125ef799f31847b1410053069e7708078bb2236ae05239efdd4d428",
+        "transformersjs/build/models/Xenova/distilbert-base-uncased-finetuned-sst-2-english/onnx/model_uint8.onnx": "b343f024dfc12243f3b69b2262f3bba0d128995eab0604005f15359230889711",
+        "transformersjs/build/models/Xenova/distilbert-base-uncased-finetuned-sst-2-english/tokenizer.json": "d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66",
+        "transformersjs/build/models/Xenova/distilbert-base-uncased-finetuned-sst-2-english/tokenizer_config.json": "2bbf2ea55c232406706144b907ca020cd7528a78e3e4741115be3b3566542b0b",
+        "transformersjs/build/onnxruntime-web/ort-wasm-simd-threaded.mjs": "43c25054b6b9ac000f786c65545ff83a45f871e0e310e8c2f4d48a363bb66db4",
+        "transformersjs/build/onnxruntime-web/ort-wasm-simd-threaded.wasm": "f061472c6e77d6d50d079aacdc0ff9b63fee287ddd2cbf46cf62438d3891de2b",
+        "transformersjs/build/transformers.js": "a37d3f4ec1b0c23a545e7f2407d828909de7df8ba9ca49815cfc5182f7ebec0a",
+        "transformersjs/task-bert.js": "98f5341c6af9a3230d58b0c8b11d0bbf7534c173a72f4d20caa84b9d57a5ccb7",
+        "wasm/j2cl-box2d/benchmark.js": "bea528a6f27b38f5f015f0e8249cc93a0ab0fb31563f8fcee4a22c98af81151f",
+        "wasm/j2cl-box2d/build/Box2dBenchmark_j2wasm_binary.wasm": "a8add82f3e8515239d74e4177610aa2fa3f9a01a3525e5465d985f64f259343e",
+        "wasm/j2cl-box2d/build/Box2dBenchmark_j2wasm_entry.js": "5e202346d79de0de5394d6e215d824f1ea032b56bebd74abe5d25bf1df479173",
+    },
+    project = "WebKit/JetStream",
+    revision = "06785cf861ac44855f168cbbe829278c2802e6de",
+)

@@ -4,7 +4,7 @@ This test measures fixed amounts of work from the [JetStream 3.0
 release](https://github.com/WebKit/JetStream/tree/06785cf861ac44855f168cbbe829278c2802e6de).
 It reports per-case timings and resource use. See the [benchmark
 guide](../README.md) for output columns and repeated runs. Bazel splits
-the test into 37 shards of two workloads each.
+the JavaScript test into 37 shards of two workloads and the Wasm test into 12 shards of one.
 
 ```sh
 bazel test --config=benchmark //tests/benchmarks/jetstream3
@@ -25,15 +25,45 @@ The [upstream driver](https://github.com/WebKit/JetStream/blob/06785cf861ac44855
 tags 77 workloads as default. Expanding the grouped SunSpider score into
 its 12 constituent workloads gives 88. [The inventory](cases.tsv) covers
 all 74 single-agent JavaScript workloads. Each must run and pass its checks
-with all optional quotas disabled. The default workloads outside this profile
-are listed below.
+with all optional quotas disabled. The [Wasm inventory](wasm/test.rs) adds
+12 workloads. Only `bomb-workers` and `segmentation` require browser workers
+and remain excluded.
 
-| Requires | Excluded workloads |
+## WebAssembly
+
+```sh
+bazel test --config=benchmark //tests/benchmarks/jetstream3/wasm
+bazel test --config=callgrind --test_env=BENCH_CASE=j2cl-box2d-wasm //tests/benchmarks/jetstream3/wasm
+```
+
+The suite ID is `jetstream3-wasm`. The [test host](../../suites/wasm_js_host/lib.rs)
+enables the [WebAssembly API](../../../extensions/wasm) in a fresh Jillclimb
+realm backed by a Willclimb store. Each workload must enter a defined Wasm
+function, complete the upstream iteration and pass its checks. A successful
+JavaScript-only fallback cannot produce metrics. Neither interpreter has a
+fuel or memory quota. See the [measurement boundaries](../README.md#output-and-limits).
+
+Bazel pins each JS bundle, Wasm binary, model and UI asset at the same revision
+as the JavaScript suite. Local adapters supply preloaded bytes and expose the
+generated ES module exports to the script. The managed workloads use promise
+jobs for timers. ONNX runs on one agent. No guest needs a network connection,
+a browser or another engine.
+
+| Workload | Work and checks |
 | --- | --- |
-| WebAssembly | `tsf-wasm`, `richards-wasm`, `sqlite3-wasm`, `Dart-flute-todomvc-wasm`, `Kotlin-compose-wasm`, `transformersjs-bert-wasm`, `argon2-wasm`, `8bitbench-wasm`, `zlib-wasm`, `dotnet-interp-wasm`, `dotnet-aot-wasm`, `j2cl-box2d-wasm` |
-| Web Workers | `bomb-workers`, `segmentation` |
+| `tsf-wasm` | Run 50 programs and check the exit status. |
+| `richards-wasm` | Schedule 200,000 tasks through individual JS-to-Wasm calls. Check both upstream counters. |
+| `sqlite3-wasm` | Run speedtest1 at size 2 with the Unix VFS and check the exit status. |
+| `argon2-wasm` | Hash and verify all nine passwords. |
+| `zlib-wasm` | Compress and decompress ten times, checking size and final bytes. |
+| `Dart-flute-todomvc-wasm` | Run all 100 frames and check the five reports. |
+| `Kotlin-compose-wasm` | Check frame counts for all seven UI workloads. |
+| `dotnet-interp-wasm`, `dotnet-aot-wasm` | Await the managed task for the upstream batch and ray trace sizes. It returns no image or checksum. |
+| `8bitbench-wasm` | Run 120 ticks and require the upstream frame checksum on the validation tick. |
+| `j2cl-box2d-wasm` | Require `runFixedCount(5)` to complete. It exports no result. |
+| `transformersjs-bert-wasm` | Run quantized DistilBERT and check both labels and finite confidence scores of at least 0.9. |
 
-## Work per sample
+## JavaScript work per sample
 
 [The adapter](test.rs) concatenates the listed scripts in order and runs them
 in a fresh realm. It normally calls `runIteration(0)` once, including any

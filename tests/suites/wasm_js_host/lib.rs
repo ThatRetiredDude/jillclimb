@@ -8,7 +8,8 @@ use std::sync::{Mutex, OnceLock};
 
 use extension_wasm::{Bridge, Modules};
 use jillclimb_host::{implement_storage, storage};
-use jillclimb_interpreter::{ExtensionHost, ExtensionId, Host, HostCall, HostResult};
+use jillclimb_interpreter::{ExtensionHost, ExtensionId, Host, HostCall, HostResult, Value};
+use jillclimb_services::Services;
 use jillclimb_wasm_host::{Local, Slots};
 use willclimb_interpreter::{self as wasm, Limits, Module, Policy, PumpError, Request, Storage};
 
@@ -24,16 +25,25 @@ macro_rules! js_storage {
 
 pub const SERVICE: ExtensionId = ExtensionId::new(1);
 
+pub const ASSET: ExtensionId = ExtensionId::new(2);
+
+#[derive(Default)]
 pub struct Wasm {
     pub local: Local,
-    modules: Box<[OnceLock<Module<Self>>]>,
+    modules: ModuleSlot,
 }
 
-impl Default for Wasm {
-    fn default() -> Self {
-        Self {
-            local: Local::default(),
-            modules: std::iter::repeat_with(OnceLock::new).take(512).collect(),
+#[derive(Default)]
+struct ModuleSlot {
+    value: OnceLock<Module<Wasm>>,
+    next: OnceLock<Box<Self>>,
+}
+
+impl Drop for ModuleSlot {
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(mut slot) = next {
+            next = slot.next.take();
         }
     }
 }
@@ -61,30 +71,68 @@ impl wasm::Host for Wasm {
 
 impl Modules for Wasm {
     fn retain(&self, module: Module<Self>) -> Result<&Module<Self>, wasm::Error> {
-        let slot = self
-            .modules
-            .iter()
-            .find(|s| s.get().is_none())
-            .ok_or(wasm::Error::Allocation)?;
-        slot.set(module).map_err(|_| wasm::Error::InvalidState)?;
-        slot.get().ok_or(wasm::Error::InvalidState)
+        let mut slot = &self.modules;
+        let mut value = module;
+        loop {
+            match slot.value.set(value) {
+                Ok(()) => return slot.value.get().ok_or(wasm::Error::InvalidState),
+                Err(occupied) => value = occupied,
+            }
+            slot = slot.next.get_or_init(Box::default);
+        }
     }
 }
 
 pub struct Javascript<'a> {
+    benchmark: Option<(&'a Services<'static, 'static>, &'a [Vec<u8>])>,
     pub bridge: Mutex<Option<Bridge<'a, Wasm>>>,
 }
 
 impl<'a> Javascript<'a> {
     pub fn new(host: &'a Wasm, policy: Policy, limits: Limits) -> Self {
         Self {
+            benchmark: None,
             bridge: Mutex::new(Some(Bridge::new(host, policy, limits))),
         }
+    }
+    pub fn benchmark(
+        host: &'a Wasm,
+        services: &'a Services<'static, 'static>,
+        assets: &'a [Vec<u8>],
+    ) -> Self {
+        let mut js = Self::new(
+            host,
+            Policy::permissive(),
+            Limits {
+                work: usize::MAX,
+                bytes: usize::MAX,
+            },
+        );
+        js.benchmark = Some((services, assets));
+        js
     }
 }
 
 impl Host for Javascript<'_> {
     type Error = Error;
+
+    fn allow_string_compilation(&self) -> bool {
+        self.benchmark.is_some()
+    }
+
+    async fn utc_millis(&self) -> Result<Option<i64>, Error> {
+        match self.benchmark {
+            Some((services, _)) => services.utc_millis().await.map_err(Error::Storage),
+            None => Ok(None),
+        }
+    }
+
+    async fn random_bits(&self) -> Result<Option<u64>, Error> {
+        match self.benchmark {
+            Some((services, _)) => services.random_bits().await.map_err(Error::Storage),
+            None => Ok(None),
+        }
+    }
 
     fn cancelled(&self) -> bool {
         false
@@ -97,8 +145,33 @@ impl ExtensionHost for Javascript<'_> {
     async fn extension(
         &self,
         service: ExtensionId,
-        call: HostCall<'_, Self>,
+        mut call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
+        if service == ASSET
+            && let Some((_, assets)) = self.benchmark
+        {
+            let Some(Value::Number(index)) = call.arguments().first() else {
+                return Err(Error::Wasm(wasm::Error::Argument));
+            };
+            let source = assets
+                .iter()
+                .enumerate()
+                .find_map(|(i, bytes)| {
+                    (f64::from(u32::try_from(i).ok()?) == *index).then_some(bytes)
+                })
+                .ok_or(Error::Wasm(wasm::Error::Argument))?;
+            let Some(target) = call
+                .bytes_mut(1)
+                .map_err(|_| Error::Wasm(wasm::Error::Argument))?
+            else {
+                return Err(Error::Wasm(wasm::Error::Argument));
+            };
+            if source.len() != target.len() {
+                return Err(Error::Wasm(wasm::Error::Argument));
+            }
+            target.copy_from_slice(source);
+            return Ok(Some(HostResult::Return(Value::Undefined)));
+        }
         if service != SERVICE {
             return Ok(None);
         }

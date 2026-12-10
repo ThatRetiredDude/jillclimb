@@ -48,7 +48,13 @@ def _check(project, revision, files):
     for path in sorted(files, key = lambda name: name.lower()):
         lower = path.lower()
         parts = lower.split("/")
-        if not _fixture_path(path) or any([p in _RESERVED for p in parts]) or lower.endswith(".bzl"):
+
+        # JetStream distributes binaries in lowercase build/ directories.
+        # Continue rejecting every spelling of a BUILD file.
+        directories = path.split("/")[:-1]
+        if any([p.lower() in _RESERVED and p != "build" for p in directories]):
+            return "invalid fixture directory: %s" % path
+        if not _fixture_path(path) or parts[-1] in _RESERVED or lower.endswith(".bzl"):
             return "invalid fixture path: %s" % path
         if any(["/".join(parts[:n + 1]) in seen for n in range(len(parts))]):
             return "case-insensitive fixture collision: %s" % path
@@ -103,6 +109,7 @@ def _controls_impl(_ctx):
         "tests/%IteratorPrototype%.js": digest,
         "tests/Iterator.prototype.@@toStringTag.js": digest,
         "src/LICENSE.txt": digest,
+        "src/build/test.wasm": digest,
     }
     if _check(project, revision, valid):
         return [AnalysisTestResultInfo(success = False, message = "valid inventory rejected")]
@@ -114,7 +121,7 @@ def _controls_impl(_ctx):
         (project, revision, {"A": digest, "a": digest}),
         (project, revision, {"src": digest, "SRC/test": digest}),
     ]
-    for path in ["../a", "/a", "@a", "%2f", "a/%2E/b", "a?b", "sub/BUILD", "BUILD.bazel", "a.bzl", "manifest.tsv"]:
+    for path in ["../a", "/a", "@a", "%2f", "a/%2E/b", "a?b", "sub/BUILD", "sub/build", "sub/BUILD/a", "BUILD.bazel", "a.bzl", "manifest.tsv"]:
         invalid.append((project, revision, {path: digest}))
     for args in invalid:
         if not _check(*args):

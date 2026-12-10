@@ -1,0 +1,33 @@
+load("//tests/benchmarks:defs.bzl", "benchmark_test")
+
+benchmark_test(
+    name = "wasm",
+    size = "enormous",
+    src = "test.rs",
+    args = ["--nocapture"],
+    data = [
+        "@jetstream_classic//:files",
+        "@jetstream_classic//:manifest.tsv",
+        "@jetstream_managed//:files",
+        "@jetstream_managed//:manifest.tsv",
+        "@jetstream_models//:files",
+        "@jetstream_models//:manifest.tsv",
+    ],
+    env = {
+        "MANIFEST": "$(rootpath @jetstream_classic//:manifest.tsv)",
+        "MANAGED": "$(rootpath @jetstream_managed//:manifest.tsv)",
+        "MODELS": "$(rootpath @jetstream_models//:manifest.tsv)",
+    },
+    shard_count = 12,
+    tags = [
+        "benchmark",
+        "manual",
+    ],
+    visibility = ["//tests/benchmarks:__pkg__"],
+    deps = [
+        "//tests/benchmarks",
+        "//tests/benchmarks/jetstream3/wasm/classic",
+        "//tests/benchmarks/jetstream3/wasm/managed",
+        "//tests/benchmarks/jetstream3/wasm/models",
+    ],
+)

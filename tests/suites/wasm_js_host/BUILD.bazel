@@ -8,6 +8,7 @@ host_library(
     deps = [
         "//extensions/wasm",
         "//jillclimb",
+        "//tests/conformance/embedder/services",
         "//tests/conformance/host",
         "//tests/suites/wasm_host",
         "//willclimb",

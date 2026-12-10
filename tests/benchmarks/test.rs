@@ -9,7 +9,7 @@ use jillclimb_benchmarks::Suite;
 /// A thrown, rejected, pending or wrong result must never look fast.
 #[test]
 fn only_successful_runs_have_execution_metrics() {
-    let mut suite = Suite::new("controls", 8);
+    let mut suite = Suite::new("controls", 12);
     let ready = "Promise.resolve().then(() => true)";
     suite.run("ready", &[], "", ready);
     for (name, source) in [
@@ -24,13 +24,31 @@ fn only_successful_runs_have_execution_metrics() {
     suite.run("thrown", &[], "", "throw 1");
     suite.run("repeated", &[], "", ready);
 
+    // A JS-only result or a module that was merely instantiated must never
+    // produce Wasm metrics. Exercise the binary handoff and both profile dumps.
+    let tmp = PathBuf::from(std::env::var_os("TEST_TMPDIR").unwrap());
+    let binary =
+        jillclimb_wasm_host::wat(r#"(module (func (export "answer") (result i32) i32.const 42))"#);
+    std::fs::write(tmp.join("answer.wasm"), binary).unwrap();
+    let manifest = tmp.join("control.tsv");
+    std::fs::write(&manifest, "answer.wasm\ttest\n").unwrap();
+    suite.add_manifest(manifest);
+    let files = &[("guest", "answer.wasm")];
+    let instance =
+        "const guest = new WebAssembly.Instance(new WebAssembly.Module(benchmarkBytes('guest')));";
+    let wasm = format!("{instance} guest.exports.answer() === 42");
+    suite.run_wasm("answer", &wasm, files, "");
+    suite.run_wasm("no-module", "true", files, "");
+    suite.run_wasm("no-call", &format!("{instance} true"), files, "");
+    suite.run_wasm("answer-again", &wasm, files, "");
+
     let dir = PathBuf::from(std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());
     let profiling = std::env::var_os("JILLCLIMB_LOADER").is_some();
     let metrics = std::fs::read_to_string(dir.join("metrics.tsv")).unwrap();
-    assert_eq!(metrics.lines().count(), 9);
+    assert_eq!(metrics.lines().count(), 13);
     for row in metrics.lines().skip(1) {
         let fields: Vec<_> = row.split('\t').collect();
-        if matches!(fields[1], "ready" | "repeated") {
+        if matches!(fields[1], "ready" | "repeated" | "answer" | "answer-again") {
             assert_eq!(fields[2], "PASS");
             if profiling {
                 assert_eq!(fields[4..6], ["", ""]);
@@ -52,7 +70,7 @@ fn only_successful_runs_have_execution_metrics() {
         let mut rows = table.lines();
         assert!(rows.next().unwrap().starts_with("suite\tcase\tphase\tIr"));
         let mut counts = Vec::new();
-        for case in ["ready", "repeated"] {
+        for case in ["ready", "repeated", "answer", "answer-again"] {
             for phase in ["compile", "execute"] {
                 let row: Vec<_> = rows.next().unwrap().split('\t').collect();
                 assert_eq!(row[..3], ["controls", case, phase]);
@@ -62,9 +80,10 @@ fn only_successful_runs_have_execution_metrics() {
                 assert!(dir.join(format!("profiles/{case}.{phase}.out")).is_file());
             }
         }
-        assert_eq!(counts[..2], counts[2..]);
+        assert_eq!(counts[..2], counts[2..4]);
+        assert_eq!(counts[4..6], counts[6..]);
         assert!(rows.next().is_none());
-        assert_eq!(dir.join("profiles").read_dir().unwrap().count(), 4);
+        assert_eq!(dir.join("profiles").read_dir().unwrap().count(), 8);
     } else {
         assert!(!dir.join("callgrind.tsv").exists());
     }

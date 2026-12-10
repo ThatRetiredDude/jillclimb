@@ -1,0 +1,8 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "models",
+    src = "lib.rs",
+    visibility = ["//tests/benchmarks/jetstream3/wasm:__pkg__"],
+    deps = ["//tests/benchmarks"],
+)

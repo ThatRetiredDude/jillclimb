@@ -10,7 +10,6 @@ use std::process::Command;
 
 use jillclimb_events::{Mode, Phase};
 
-const PHASES: [Phase; 2] = [Phase::Compile, Phase::Execute];
 const SEARCH: [&str; 3] = ["--inhibit-cache", "--library-path", "./tools"];
 const LAUNCHER: &str = "./tools/valgrind.bin";
 const SAMPLE: &str = "./sample";
@@ -106,6 +105,7 @@ impl Profiler {
         suite: &str,
         name: &str,
         source: &str,
+        assets: &[Vec<u8>],
     ) -> Result<(usize, usize), Box<dyn Error>> {
         if name.is_empty()
             || !name
@@ -113,6 +113,17 @@ impl Profiler {
                 .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
         {
             return Err("invalid profile name".into());
+        }
+        let phases = [
+            Phase::Compile,
+            if assets.is_empty() {
+                Phase::Execute
+            } else {
+                Phase::Wasm
+            },
+        ];
+        for (index, bytes) in assets.iter().enumerate() {
+            fs::write(self.work.join(format!("asset-{index}")), bytes)?;
         }
         fs::write(self.work.join("source.js"), source)?;
         let mut cmd = self.command();
@@ -128,7 +139,7 @@ impl Profiler {
             // A shared wildcard avoids overwriting the per-symbol dump settings.
             "--toggle-collect=jillclimb_benchmarks::profile_*",
         ]);
-        for phase in PHASES {
+        for phase in phases {
             cmd.arg(format!("--dump-after={}", phase.symbol()));
             let file = self.dump(phase);
             if file.try_exists()? {
@@ -144,7 +155,12 @@ impl Profiler {
                 "--LL=8388608,16,64",
             ]);
         }
-        let result = cmd.arg(&self.loader).args(SEARCH).arg(SAMPLE).output()?;
+        let result = cmd
+            .arg(&self.loader)
+            .args(SEARCH)
+            .arg(SAMPLE)
+            .arg(assets.len().to_string())
+            .output()?;
         if !result.status.success() {
             return Err(format!(
                 "{}: {}",
@@ -163,7 +179,7 @@ impl Profiler {
             return Err("unexpected third phase".into());
         }
         let mut rows = String::new();
-        for phase in PHASES {
+        for phase in phases {
             use std::fmt::Write as _;
             let counts = self
                 .mode
@@ -175,7 +191,7 @@ impl Profiler {
             }
             rows.push('\n');
         }
-        for phase in PHASES {
+        for phase in phases {
             fs::copy(
                 self.dump(phase),
                 self.profiles.join(format!("{name}.{}.out", phase.name())),

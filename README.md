@@ -20,7 +20,8 @@ bazel test --config=callgrind //tests/benchmarks:all_suites
 
 The shell starts with unlimited quotas for trusted input. Use `--bounded`
 for the finite host preset and `--help` for individual overrides. The
-pinned benchmarks use unlimited quotas and save per-case results under
+pinned benchmarks include all 74 JavaScript and 12 WebAssembly workloads
+in the single-agent JetStream 3 inventory. They use unlimited quotas and save per-case results under
 `bazel-testlogs/tests/benchmarks/`. On Linux, the [Callgrind
 configuration](tests/benchmarks/README.md#count-instructions-on-linux)
 records machine instructions and call graphs for compilation and execution.
@@ -86,6 +87,11 @@ See [one module in two stores](tests/suites/willclimb/example.rs) and the
   Resume the same future after granting fuel or live storage. A trap ends
   the call and preserves completed writes. Dropping an unfinished operation
   can retire the store. Bound the lifetime and cost of host operations.
+* Wasm shared memories and integer atomics work within one agent. Stores
+  cannot share linear memory across agents. Blocking waits trap. In stepped
+  execution, resume `Step::Notify` with the number of waiters woken. The
+  [JavaScript extension](tests/suites/wasm_js/shared.js) wakes local
+  `Atomics.waitAsync` waiters, including those registered before growth.
 * [Cache import](willclimb/cache/lib.rs) checks the version, exact binary
   and section counts. Counts guide reservations. Validation derives
   executable metadata anew. The host chooses the encoding.

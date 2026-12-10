@@ -9,20 +9,21 @@ use std::path::Path;
 pub enum Phase {
     Compile,
     Execute,
+    Wasm,
 }
 
 impl Phase {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Compile => "compile",
-            Self::Execute => "execute",
+            Self::Execute | Self::Wasm => "execute",
         }
     }
 
     pub const fn part(self) -> u8 {
         match self {
             Self::Compile => 1,
-            Self::Execute => 2,
+            Self::Execute | Self::Wasm => 2,
         }
     }
 
@@ -30,6 +31,7 @@ impl Phase {
         match self {
             Self::Compile => "jillclimb_benchmarks::profile_compile",
             Self::Execute => "jillclimb_benchmarks::profile_execute",
+            Self::Wasm => "jillclimb_benchmarks::profile_execute_wasm",
         }
     }
 }

@@ -10,10 +10,11 @@ use std::time::Instant;
 use jillclimb_callgrind::Profiler;
 use jillclimb_host::run;
 use jillclimb_interpreter::{
-    CompileError, CompileOptions, ExecutionError, Fault, Limit, Policy, Program, Realm, Resource,
-    Value, compile,
+    CompileError, CompileOptions, ExecutionError, Fault, HostBinding, Limit, Policy, Program,
+    Realm, Resource, Runtime, Value, compile,
 };
 use jillclimb_services::Services;
+use jillclimb_wasm_js_host::{ASSET, Javascript, SERVICE, Wasm};
 
 pub struct Suite {
     name: String,
@@ -159,15 +160,46 @@ impl Suite {
         source.push('\n');
         source.push_str(suffix);
 
+        self.record(name, &source, &[], note);
+    }
+
+    /// Run a script with the Wasm extension and named, pinned byte buffers.
+    ///
+    /// # Panics
+    /// A fixture is missing, malformed or cannot be loaded.
+    pub fn run_wasm(&mut self, name: &str, script: &str, files: &[(&str, &str)], note: &str) {
+        use std::fmt::Write as _;
+        if !self.select(name) {
+            return;
+        }
+        assert!(!files.is_empty());
+        let mut assets = Vec::new();
+        let mut source = String::from("function benchmarkBytes(key) { switch(key) {\n");
+        for &(key, path) in files {
+            let bytes = self.read_bytes(path);
+            let bytes = if path.ends_with(".z") {
+                miniz_oxide::inflate::decompress_to_vec_zlib(&bytes).expect("invalid deflate asset")
+            } else {
+                bytes
+            };
+            writeln!(source, "case {key:?}: {{ const a = new Uint8Array({}); __asset({}, a.buffer); return a; }}", bytes.len(), assets.len()).unwrap();
+            assets.push(bytes);
+        }
+        source.push_str("default: throw 'missing asset ' + key; } }\n");
+        source.push_str(script);
+        self.record(name, &source, &assets, note);
+    }
+
+    fn record(&mut self, name: &str, source: &str, assets: &[Vec<u8>], note: &str) {
         self.record_limits(name);
         let suite = &self.name;
         let size = source.len();
         let mut timing = Timing::default();
         let result = match &mut self.profiler {
             Some(profiler) => profiler
-                .run(suite, name, &source)
+                .run(suite, name, source, assets)
                 .map_err(|e| format!("profile: {e}").replace(['\n', '\r', '\t'], " ")),
-            None => measure(&source, &self.policy, Some(&mut timing)),
+            None => measure(source, assets, &self.policy, Some(&mut timing)),
         };
         let elapsed = timing.compile_ns.map(|n| n.to_string()).unwrap_or_default();
         let row = match result {
@@ -247,12 +279,13 @@ struct Timing {
 ///
 /// # Errors
 /// Returns the phase and failure if the workload does not complete successfully.
-pub fn profile(source: &str) -> Result<(usize, usize), String> {
-    measure(source, &Policy::permissive(), None)
+pub fn profile(source: &str, assets: &[Vec<u8>]) -> Result<(usize, usize), String> {
+    measure(source, assets, &Policy::permissive(), None)
 }
 
 fn measure(
     source: &str,
+    assets: &[Vec<u8>],
     policy: &Policy,
     mut timing: Option<&mut Timing>,
 ) -> Result<(usize, usize), String> {
@@ -268,18 +301,43 @@ fn measure(
         t.compile_ns = start.map(|s| s.elapsed().as_nanos());
     }
 
+    if !assets.is_empty() {
+        let mut wasm = Wasm::default();
+        wasm.local.capacity_bytes = usize::MAX;
+        let js = Javascript::benchmark(&wasm, &host, assets);
+        let start = timing.as_ref().map(|_| Instant::now());
+        let (realm, value) = profile_execute_wasm(&js, policy, &program)?;
+        if let Some(t) = timing {
+            t.execute_ns = start.map(|s| s.elapsed().as_nanos());
+        }
+        let (fuel, live) = checked(&realm, value)?;
+        let guard = js.bridge.lock().unwrap();
+        let (wasm_fuel, wasm_live) = guard
+            .as_ref()
+            .and_then(extension_wasm::Bridge::usage)
+            .ok_or("no Wasm execution")?;
+        return Ok((fuel + wasm_fuel, live + wasm_live));
+    }
     let start = timing.as_ref().map(|_| Instant::now());
     let (realm, value) = profile_execute(&host, policy, &program).map_err(execution_error)?;
     if let Some(t) = timing {
         t.execute_ns = start.map(|s| s.elapsed().as_nanos());
     }
 
+    checked(&realm, value)
+}
+
+fn checked<H>(realm: &Realm<'_, H>, value: Value) -> Result<(usize, usize), String>
+where
+    H: Runtime,
+    H::Error: std::fmt::Display + std::fmt::Debug,
+{
     // Observing promises and scanning for detached rejections spend fuel.
     // Exclude those host checks from both time and resource measurements.
     let fuel = realm.used(Resource::Fuel).unwrap();
     let live_bytes = realm.used(Resource::MemoryBytes).unwrap();
     let completed = match value {
-        Value::Object(id) => realm.promise_result(id).map_err(execution_error)?,
+        Value::Object(id) => realm.promise_result(id).map_err(|e| describe(realm, e))?,
         other => Some(other),
     };
     match completed {
@@ -318,7 +376,45 @@ fn profile_execute<'h>(
     Ok((realm, value))
 }
 
-fn execution_error(error: ExecutionError<TryReserveError>) -> String {
+#[inline(never)]
+fn profile_execute_wasm<'h, 'w>(
+    host: &'h Javascript<'w>,
+    policy: &Policy,
+    program: &Program<Vec<u8>>,
+) -> Result<(Realm<'h, Javascript<'w>>, Value), String> {
+    let realm = run(extension_wasm::realm(host, policy, SERVICE))
+        .map_err(|e| format!("Wasm setup: {e:?}"))?;
+    run(realm.install(
+        None,
+        "__asset",
+        HostBinding::Function {
+            arity: 2,
+            service: ASSET,
+        },
+    ))
+    .map_err(execution_error)?;
+    let value = run(realm.execute(program)).map_err(|e| describe(&realm, e))?;
+    while run(realm.run_next_job()).map_err(|e| describe(&realm, e))? {}
+    Ok((realm, value))
+}
+
+fn describe<H>(realm: &Realm<'_, H>, error: ExecutionError<H::Error>) -> String
+where
+    H: Runtime,
+    H::Error: std::fmt::Display + std::fmt::Debug,
+{
+    if let ExecutionError::Exception(Value::String(id)) = error
+        && let Ok(text) = realm.with_string(id, String::from_utf16_lossy)
+    {
+        return format!("execute: {text}").replace(['\n', '\r', '\t'], " ");
+    }
+    execution_error(error)
+}
+
+fn execution_error<E>(error: ExecutionError<E>) -> String
+where
+    E: std::fmt::Display,
+{
     assert!(
         !matches!(
             error,
