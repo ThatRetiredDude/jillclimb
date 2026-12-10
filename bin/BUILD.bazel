@@ -16,8 +16,8 @@ host_binary(
     deps = [
         "//bin/local_storage",
         "//jillclimb",
-        "@shell_deps//:anyhow",
-        "@shell_deps//:clap",
-        "@shell_deps//:tokio",
+        "@crates//anyhow",
+        "@crates//clap",
+        "@crates//tokio",
     ],
 )

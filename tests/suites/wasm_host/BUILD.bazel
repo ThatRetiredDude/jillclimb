@@ -7,6 +7,6 @@ host_library(
     visibility = ["//tests:__subpackages__"],
     deps = [
         "//willclimb",
-        "@wasm_test_wast//:wast",
+        "@crates//wast",
     ],
 )

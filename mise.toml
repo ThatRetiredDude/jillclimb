@@ -20,3 +20,20 @@ sources '*.bazel' '*.bzl' '*.star' ':(glob)**/BUILD' ':(glob)**/WORKSPACE' |
 sources '*.rs' |
     xargs -0 -r bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- --config-path rustfmt.toml --config skip_children=true
 '''
+
+[tasks.repin-crates]
+description = "Refresh Cargo and Bazel locks after editing the Starlark crate pins"
+dir = "{{config_root}}"
+shell = "bash -euo pipefail -c"
+run = '''
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+base=$(bazel info output_base)
+manifest=$(bazel cquery -c opt --output=files @crate_inputs//:Cargo.toml)
+cp "$base/$manifest" build/Cargo.lock "$tmp/"
+mkdir "$tmp/src"
+touch "$tmp/src/lib.rs"
+bazel run -c opt @rules_rust//tools/upstream_wrapper:cargo -- update --workspace --manifest-path "$tmp/Cargo.toml"
+cp "$tmp/Cargo.lock" build/Cargo.lock
+bazel fetch --lockfile_mode=update --repo=@crates
+'''

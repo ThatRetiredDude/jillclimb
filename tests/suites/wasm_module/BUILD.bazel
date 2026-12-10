@@ -6,6 +6,6 @@ host_test(
     deps = [
         "//tests/suites/wasm_host",
         "//willclimb",
-        "@wasm_test_wasmparser//:wasmparser",
+        "@crates//wasmparser",
     ],
 )

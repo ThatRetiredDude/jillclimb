@@ -8,7 +8,7 @@ and executable invariants in tests.
 
 `mise` manages the project's tools. Builds and tests are driven by Bazel.
 Use the project's Bazel rules for building Rust.
-Declare and pin all Rust dependencies directly in Starlark.
+Declare and pin Rust dependencies in Starlark. Refresh generated locks with `mise run repin-crates`.
 
 ## Source layout
 
