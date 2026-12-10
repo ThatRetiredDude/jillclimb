@@ -160,7 +160,7 @@ where
             let bounds = code.bounds(Some(function)).ok_or(SnapshotError::Invalid)?;
             let mut mapped = false;
             for pc in bounds.start.0..bounds.end.0 {
-                input.work(1)?;
+                input.check()?;
                 if let Some(Instruction::Arguments { mapped: active, .. }) =
                     code.instruction(Target(pc))
                 {
@@ -173,7 +173,7 @@ where
             }
         }
         let name = heap.string(binding.name).map_err(SnapshotError::link)?;
-        if formal(&code, meta, name, || input.work(1))? != Some(site.index) {
+        if formal(&code, meta, name, || input.check())? != Some(site.index) {
             return Err(SnapshotError::Invalid);
         }
         Ok(site.owner)

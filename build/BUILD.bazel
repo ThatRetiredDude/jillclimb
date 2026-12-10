@@ -1,6 +1,9 @@
+load("//build:inventory.bzl", "host_tree")
 load(":rust.bzl", "host_test", "lint_flags", "tool_checks")
 
 package(default_visibility = ["//visibility:public"])
+
+host_tree()
 
 constraint_setting(name = "runtime")
 

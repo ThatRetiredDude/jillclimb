@@ -257,7 +257,6 @@ impl Comparison {
         let at = if immediate {
             None
         } else {
-            cx.budget.check_charge(host, Resource::HostOperations, 1)?;
             pin!(deadline(host, cx.budget, delay))
                 .await?
                 .map(Deadline::as_millis)
@@ -396,8 +395,19 @@ impl Notify {
             }
             Service::Isolated => {
                 let end = cx.heap.slot_count()?;
-                let Some(next) = address.buffer.index().checked_add(1) else {
-                    return Err(Fault::Overflow);
+                let ObjectKind::ArrayBuffer(id) = cx.heap.kind(address.buffer)? else {
+                    return Err(Fault::InvalidState);
+                };
+                // Growth can publish a new alias after the original buffer
+                // has already registered waiters.
+                let next = if cx.buffers.owner(id)? == id {
+                    address
+                        .buffer
+                        .index()
+                        .checked_add(1)
+                        .ok_or(Fault::Overflow)?
+                } else {
+                    0
                 };
                 if next > end {
                     return Err(Fault::InvalidState);
@@ -485,7 +495,7 @@ impl Notify {
                 limit,
             } => {
                 while self.count < *limit && *next < *end {
-                    if let Err(stop) = cx.budget.spend(cx.host, Resource::Fuel, 1) {
+                    if let Err(stop) = cx.budget.fuel(cx.host, 1).await {
                         return Err(stop.fault());
                     }
                     let slot = *next;
@@ -493,12 +503,27 @@ impl Notify {
                     let Some(ObjectKind::Promise(promise)) = cx.heap.object_at(slot)? else {
                         continue;
                     };
-                    if promise.waiter().is_some_and(|w| {
-                        w.buffer == address.buffer && w.byte_offset == address.byte_offset
-                    }) {
-                        self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
-                        return Ok(Some(ObjectId::new(slot)));
+                    let Some(waiter) = promise.waiter() else {
+                        continue;
+                    };
+                    if waiter.byte_offset != address.byte_offset {
+                        continue;
                     }
+                    // Two fixed SharedArrayBuffer objects may cover the
+                    // same local word after WebAssembly memory grows.
+                    if waiter.buffer != address.buffer {
+                        let ObjectKind::ArrayBuffer(left) = cx.heap.kind(waiter.buffer)? else {
+                            return Err(Fault::InvalidState);
+                        };
+                        let ObjectKind::ArrayBuffer(right) = cx.heap.kind(address.buffer)? else {
+                            return Err(Fault::InvalidState);
+                        };
+                        if cx.buffers.owner(left)? != cx.buffers.owner(right)? {
+                            continue;
+                        }
+                    }
+                    self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
+                    return Ok(Some(ObjectId::new(slot)));
                 }
                 Ok(None)
             }
@@ -532,7 +557,7 @@ where
     }
     let mut next = None;
     for slot in 0..heap.slot_count()? {
-        if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+        if let Err(stop) = budget.fuel(host, 1).await {
             return Err(stop.fault());
         }
         let Some(ObjectKind::Promise(promise)) = heap.object_at(slot)? else {
@@ -545,7 +570,7 @@ where
             let Some(token) = NonZeroU32::new(slot) else {
                 return Err(Fault::InvalidState);
             };
-            match agent.selected(host, budget, token) {
+            match agent.selected(host, budget, token).await {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(fault) => return Err(fault.widen()),
@@ -680,7 +705,7 @@ where
     H: HeapHost + BufferHost,
 {
     loop {
-        if let Err(stop) = budget.spend(host, Resource::Fuel, 1) {
+        if let Err(stop) = budget.fuel(host, 1).await {
             return Err(stop.fault());
         }
         if let Err(fault) = recheck() {

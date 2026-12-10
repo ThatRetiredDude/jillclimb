@@ -10,7 +10,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_duration::Duration;
 use jillclimb_heap::HeapHost;
 use jillclimb_intrinsic::{Builtin, InstantMethod};
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_temporal::{Calendar, Date, DateTime, Instant, Slots, Temporal, Time};
 use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance, Integer};
@@ -207,7 +207,7 @@ where
     H: HeapHost + BigIntHost,
 {
     let instance = loop {
-        cx.budget.charge(cx.host, Resource::Fuel, 1)?;
+        cx.budget.charge_fuel(cx.host, 1).await?;
         let field = input.field();
         let arg = call.arg(input.next);
         match field {

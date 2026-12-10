@@ -136,7 +136,6 @@ fn pattern_view_must_match_reservation() {
             assert_eq!(guard.used(Resource::Fuel), fuel);
         }
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         let (mut slots, mut guard) = ready(source.reserve(&Local, &mut budget)).unwrap();
         assert!(
             source

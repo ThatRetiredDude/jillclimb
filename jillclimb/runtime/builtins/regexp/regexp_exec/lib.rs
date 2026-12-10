@@ -8,7 +8,7 @@ use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_heap_storage::Storage;
 use jillclimb_intrinsic::{Builtin, RegExpMethod};
-use jillclimb_policy::{Budget, Fault, Reservation, Resource};
+use jillclimb_policy::{Budget, Fault, Reservation, Stop};
 use jillclimb_regexp::Pattern;
 use jillclimb_regexp_get::immediate;
 use jillclimb_regexp_history::Tracking;
@@ -281,12 +281,13 @@ where
         let found = loop {
             let frames = self.frames(host, guard)?;
             match matcher
-                .run(frames, || guard.charge(host, Resource::Fuel, 1))
+                .advance(frames, || guard.try_fuel(host).map_err(Stop::fault))
                 .map_err(fault)?
             {
-                Outcome::NeedSpace(need) => pin!(self.grow(host, guard, need)).await?,
-                Outcome::NoMatch => return Ok(None),
-                Outcome::Matched(matched) => break matched.descriptor(),
+                None => guard.enter(host).await?,
+                Some(Outcome::NeedSpace(need)) => pin!(self.grow(host, guard, need)).await?,
+                Some(Outcome::NoMatch) => return Ok(None),
+                Some(Outcome::Matched(matched)) => break matched.descriptor(),
             }
         };
         let frames = self.storage.read();
@@ -310,7 +311,7 @@ where
             return Err(Fault::InvalidState);
         }
         let count = guard.growth::<MatchFrame, _>(previous, need, usize::MAX)?;
-        guard.charge(host, Resource::Fuel, count)?;
+        guard.charge_fuel(host, count).await?;
         let (buffer, mut live) =
             pin!(guard.storage(host, count, || host.regexp_match(count))).await?;
         let mut fresh = Storage::accepted(buffer, count);
@@ -367,7 +368,7 @@ pub async fn begin_primitive<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let search = Search {
         id,
         input,
@@ -387,7 +388,7 @@ pub async fn method<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = call.receiver else {
         return Ok(CallStep::Complete(TYPE_ERROR));
     };
@@ -430,7 +431,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),

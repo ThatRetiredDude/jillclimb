@@ -1,0 +1,3 @@
+valgrind = use_repo_rule("//tests/benchmarks/callgrind:valgrind.bzl", "valgrind")
+
+valgrind(name = "valgrind")

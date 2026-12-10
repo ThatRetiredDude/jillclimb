@@ -222,7 +222,7 @@ impl<H: JsonHost> Work<H> {
         budget: &mut Budget,
         count: usize,
     ) -> Result<Range<usize>, Fault<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let base = self.used;
         let end = base.checked_add(count).ok_or(Fault::Overflow)?;
         let previous = self.buffer.capacity();
@@ -238,7 +238,7 @@ impl<H: JsonHost> Work<H> {
             let view = Self::write(host, &mut memory, &mut buffer)?;
             let prefix = view.get_mut(..old.len()).ok_or(Fault::Capacity)?;
             for (dst, src) in prefix.iter_mut().zip(old) {
-                memory.charge(host, Resource::Fuel, 1)?;
+                memory.charge_fuel(host, 1).await?;
                 *dst = *src;
             }
             memory.check(host)?;

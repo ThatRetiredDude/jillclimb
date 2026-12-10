@@ -8,7 +8,7 @@ use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::WellKnownSymbol;
 use jillclimb_iterator_record::{Progress, Record};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_promise_objects::Capability;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
@@ -174,7 +174,7 @@ where
     H: HeapHost,
     C: Fn(&mut Budget, &Heap<H>, ObjectId) -> Result<bool, Fault<H::Error>>,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (state, event) = if let Some((mut state, result)) = next {
         let (Ok(value) | Err(value)) = result;
         heap.check_value(value)?;

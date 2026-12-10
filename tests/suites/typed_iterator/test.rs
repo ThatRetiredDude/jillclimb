@@ -216,7 +216,6 @@ impl Realm {
         assert_eq!(self.heap.slot_count().unwrap(), slots);
         assert!(!self.integers.contains(BigIntId::new(1)));
         assert_eq!(self.budget.used(Resource::MemoryBytes), memory);
-        assert_eq!(self.budget.used(Resource::HostOperations), 0);
     }
 }
 

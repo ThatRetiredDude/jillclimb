@@ -304,7 +304,6 @@ fn failed_growth_retains_old_queue() {
                 Mode::Exact | Mode::Cancel => unreachable!(),
             }
             assert_eq!(budget.used(Resource::MemoryBytes), 2 * size_of::<JobSlot>());
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(budget.used(Resource::Jobs), 1);
             assert_eq!(
                 jobs.first_request(owner, requests).unwrap(),
@@ -351,7 +350,6 @@ fn cancellation_after_storage() {
             Err(Fault::Cancelled)
         ));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -375,7 +373,6 @@ fn cancel_while_suspended() {
             ));
         }
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 

@@ -298,34 +298,17 @@ fn random_capability() {
         ));
         check(result.unwrap(), expected);
         assert_eq!(host.requests.load(Relaxed), 1);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
-/// Refusal to start a request, dropping its suspended future, and
-/// cancellation under unlimited policy all leave no outstanding work.
+/// Dropping a pending random request permits retry. Cancellation stops the retry.
 #[test]
-fn random_reservations() {
+fn suspended_random() {
     let host = Entropy {
         suspend: true,
         ..Entropy::default()
     };
     let mut heap = Heap::new();
-    let mut policy = Policy::permissive();
-    policy.set(Resource::HostOperations, Limit::Finite(0));
-    let refused = ready(jillclimb_math_builtin::call(
-        &host,
-        &mut Budget::new(&policy),
-        &mut heap,
-        MathMethod::Random,
-        call(&[]),
-    ));
-    assert!(matches!(
-        refused,
-        Err(Fault::Exhausted(Resource::HostOperations))
-    ));
-    assert_eq!(host.requests.load(Relaxed), 0);
-
     let mut budget = Budget::new(&Policy::permissive());
     for cancel in [false, true] {
         {
@@ -346,7 +329,6 @@ fn random_reservations() {
                 ));
             }
         }
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
     assert_eq!(budget.used(Resource::Fuel), 2);
 }

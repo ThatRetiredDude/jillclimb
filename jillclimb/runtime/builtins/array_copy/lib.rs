@@ -8,7 +8,7 @@ use jillclimb_array_write::Action;
 use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 /// Indices and length are fixed before traversal. The source and target
@@ -72,7 +72,7 @@ impl Range {
     {
         let mut holes = Holes::default();
         while index < self.count {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let (from, to) = self.indices(index).ok_or(Fault::Overflow)?;
             let step = if let Some((next, value)) = returned.take() {
                 pin!(next.resume(host, budget, heap, self.source, from, value)).await?

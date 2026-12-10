@@ -12,7 +12,7 @@ use jillclimb_constructor_prototype::Step;
 use jillclimb_heap::{HeapHost, ObjectKind};
 use jillclimb_intrinsic::{DataViewMethod, Intrinsic};
 use jillclimb_length::Length;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_typed_array::DataView;
 use jillclimb_value::{ObjectId, Value};
@@ -274,7 +274,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    state.budget.charge_fuel(state.host, 1).await?;
     let action = prepare(state, method, call);
     pin!(advance(state, action)).await
 }
@@ -287,7 +287,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    state.budget.charge(state.host, Resource::Fuel, 1)?;
+    state.budget.charge_fuel(state.host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(value) => {

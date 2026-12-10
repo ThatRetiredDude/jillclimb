@@ -3,17 +3,21 @@
 
 use core::cmp::Ordering;
 use core::future::Future;
-use core::iter;
 use core::mem::size_of_val;
 use core::pin::pin;
 
-use jillclimb_bigint::{BigInt, Error};
-use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
+use jillclimb_bigint::{BigInt, Error, Work};
+use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::BigIntId;
 
 /// Maximum total number of retained limbs addressable by packed end offsets.
 const MAX_LIMBS: usize = 0x7fff_ffff;
+
+// Each nonzero ID owns at least one limb, so the count never needs bit 31.
+// Compact snapshots use the original untagged count. This tag identifies
+// the indexed layout; neither spare words nor hash buckets are serialized.
+const INDEXED: u32 = 1 << 31;
 
 /// Storage for signed integer tables and temporary arithmetic limbs.
 pub trait BigIntHost: Host {
@@ -27,11 +31,13 @@ pub trait BigIntHost: Host {
 
 /// An append-only table. Each nonzero integer has one packed end offset
 /// followed, after the offset table, by its little-endian magnitude. A
-/// single allocation owns both parts. Offsets address at most 2³¹−1 limbs.
+/// single allocation owns both parts and any lookup index. Offsets address
+/// at most 2³¹−1 limbs.
 pub struct BigInts<H: BigIntHost> {
     words: Option<H::BigIntBuffer>,
     last: u32,
     used: usize,
+    indexed: bool,
 }
 
 impl<H: BigIntHost> BigInts<H> {
@@ -40,6 +46,7 @@ impl<H: BigIntHost> BigInts<H> {
             words: None,
             last: 0,
             used: 0,
+            indexed: false,
         }
     }
 
@@ -190,23 +197,27 @@ impl<H: BigIntHost> BigInts<H> {
         budget: &'a mut Budget,
         value: BigInt<'_>,
     ) -> Result<Prepared<'a, H>, Fault<H::Error>> {
-        budget.charge(host, Resource::Fuel, 1)?;
-        let existing = if value.limbs().is_empty() {
-            Some(BigIntId::new(0))
+        budget.charge_fuel(host, 1).await?;
+        let old = self.layout()?;
+        let search = if value.limbs().is_empty() {
+            Search::Found(BigIntId::new(0))
         } else {
-            self.find(self.last, value, &mut || {
-                budget.charge(host, Resource::Fuel, 1)
-            })?
+            let (view, index) = self.parts(old)?;
+            view.find::<H::Error, _>(index, value, &mut Fuel::new(host, budget))
+                .await?
         };
-        if let Some(id) = existing {
-            return Ok(Prepared {
-                host,
-                table: self,
-                id,
-                replacement: None,
-                guard: budget.reserve(host, Resource::MemoryBytes, 0)?,
-            });
-        }
+        let slot = match search {
+            Search::Found(id) => {
+                return Ok(Prepared {
+                    host,
+                    table: self,
+                    id,
+                    pending: Pending::Existing,
+                    guard: budget.reserve(host, Resource::MemoryBytes, 0)?,
+                });
+            }
+            Search::Vacant(slot) => slot,
+        };
 
         let last = self.last.checked_add(1).ok_or(Fault::Overflow)?;
         let used = self
@@ -214,27 +225,49 @@ impl<H: BigIntHost> BigInts<H> {
             .checked_add(value.limbs().len())
             .ok_or(Fault::Overflow)?;
         let word = encode(used, value.negative())?;
-        let size = usize::try_from(last)
-            .map_err(|_| Fault::Overflow)?
-            .checked_add(used)
-            .ok_or(Fault::Overflow)?;
-        let (mut replacement, mut guard) =
-            pin!(budget.storage(host, size, || host.bigint_buffer(size))).await?;
-        let View { ends, limbs } = self.view()?;
-        let old_bytes = size_of_val(ends)
-            .checked_add(size_of_val(limbs))
-            .ok_or(Fault::Overflow)?;
-        let mut target = writable(&mut replacement, size)?.iter_mut();
-        for source in ends
-            .iter()
-            .chain(iter::once(&word))
-            .chain(limbs)
-            .chain(value.limbs())
-        {
-            guard.charge(host, Resource::Fuel, 1)?;
-            *target.next().ok_or(Fault::Capacity)? = *source;
+        let mut next = Layout::new(last, used, last > u32::BITS)?;
+        if self.indexed && old.size == next.size {
+            let buffer = self.words.as_mut().ok_or(Fault::InvalidState)?;
+            let mut pending = next.split(writable(buffer, next.size)?)?;
+            pending
+                .append(word, value, &mut Fuel::new(host, budget))
+                .await?;
+            return Ok(Prepared {
+                host,
+                table: self,
+                id: BigIntId::new(last),
+                pending: Pending::Append { used, slot },
+                guard: budget.reserve(host, Resource::MemoryBytes, 0)?,
+            });
         }
-        if replacement.as_ref().len() != size {
+        // Prefer exact storage for small tables or if the peak reservation
+        // cannot accommodate both the old backing and spare indexed capacity.
+        if let Limit::Finite(max) = budget.policy().limit(Resource::MemoryBytes)
+            && next.bytes()? > max.saturating_sub(budget.used(Resource::MemoryBytes))
+        {
+            next = Layout::new(last, used, false)?;
+        }
+        // The host initializes every word, including unused capacity.
+        budget.charge_fuel(host, next.size).await?;
+        let (mut replacement, mut guard) =
+            pin!(budget.storage(host, next.size, || host.bigint_buffer(next.size))).await?;
+        let mut parts = next.split(writable(&mut replacement, next.size)?)?;
+        let (view, _) = self.parts(old)?;
+        let mut tick = Fuel::new(host, &mut guard);
+        for (dest, source) in parts
+            .ends
+            .iter_mut()
+            .zip(view.ends)
+            .chain(parts.limbs.iter_mut().zip(view.limbs))
+        {
+            tick.step().await?;
+            *dest = *source;
+        }
+        parts.append(word, value, &mut tick).await?;
+        if next.indexed && !parts.index::<H::Error, _>(&mut tick).await? {
+            return Err(Fault::InvalidState);
+        }
+        if replacement.as_ref().len() != next.size {
             return Err(Fault::Capacity);
         }
         guard.check(host)?;
@@ -242,11 +275,12 @@ impl<H: BigIntHost> BigInts<H> {
             host,
             table: self,
             id: BigIntId::new(last),
-            replacement: Some(Replacement {
-                old_bytes,
+            pending: Pending::Replace {
+                old_bytes: old.bytes()?,
                 words: replacement,
                 used,
-            }),
+                indexed: next.indexed,
+            },
             guard,
         })
     }
@@ -259,7 +293,11 @@ impl<H: BigIntHost> BigInts<H> {
     where
         W: Writer,
     {
-        out.u32(self.last)?;
+        out.u32(if self.indexed {
+            self.last | INDEXED
+        } else {
+            self.last
+        })?;
         out.size(self.used)?;
         for index in 1..=self.last {
             let value = self.get(BigIntId::new(index))?;
@@ -282,10 +320,16 @@ impl<H: BigIntHost> BigInts<H> {
     where
         R: Reader,
     {
-        let last = input.u32()?;
+        let packed = input.u32()?;
+        let last = packed & !INDEXED;
+        let indexed = packed & INDEXED != 0;
         let count = usize::try_from(last).map_err(|_| SnapshotError::Invalid)?;
         let used = input.size()?;
-        if used < count || used > MAX_LIMBS || (count == 0 && used != 0) {
+        if used < count
+            || used > MAX_LIMBS
+            || (count == 0 && used != 0)
+            || (indexed && last <= u32::BITS)
+        {
             return Err(SnapshotError::Invalid);
         }
         if count == 0 {
@@ -294,18 +338,15 @@ impl<H: BigIntHost> BigInts<H> {
         let descriptors = count.checked_mul(9).ok_or(Fault::Overflow)?;
         let payload = used.checked_mul(4).ok_or(Fault::Overflow)?;
         input.require_remaining(descriptors.checked_add(payload).ok_or(Fault::Overflow)?)?;
-        let size = count.checked_add(used).ok_or(Fault::Overflow)?;
-        input.require_memory(
-            budget,
-            size.checked_mul(size_of::<u32>()).ok_or(Fault::Overflow)?,
-        )?;
+        let layout = Layout::new(last, used, indexed)?;
+        let size = layout.size;
+        input.require_memory(budget, layout.bytes()?)?;
         let (mut buffer, mut guard) = budget
             .storage(host, size, || host.bigint_buffer(size))
             .await?;
-        let (ends, mut remaining) = writable(&mut buffer, size)?
-            .split_at_mut_checked(count)
-            .ok_or(Fault::Capacity)?;
-        for end in ends {
+        let mut parts = layout.split(writable(&mut buffer, size)?)?;
+        let mut remaining = &mut *parts.limbs;
+        for end in &mut *parts.ends {
             let negative = input.flag()?;
             let len = input.size()?;
             if len == 0 {
@@ -327,58 +368,44 @@ impl<H: BigIntHost> BigInts<H> {
         if !remaining.is_empty() {
             return Err(SnapshotError::Invalid);
         }
+        if !parts.index::<H::Error, _>(&mut || input.check()).await? {
+            return Err(SnapshotError::Invalid);
+        }
         let store = Self {
             words: Some(buffer),
             last,
             used,
+            indexed,
         };
-        // A single entry has no deduplication reads. Check its storage too.
         store.view()?;
-        for index in 2..=last {
-            let value = store.get(BigIntId::new(index))?;
-            if store
-                .find(index.saturating_sub(1), value, &mut || input.work(1))?
-                .is_some()
-            {
-                return Err(SnapshotError::Invalid);
-            }
-        }
         guard.check(host)?;
         guard.keep();
         Ok(store)
     }
 
-    fn find<E>(
-        &self,
-        last: u32,
-        value: BigInt<'_>,
-        tick: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<Option<BigIntId>, E>
-    where
-        E: From<Fault<H::Error>>,
-    {
-        for index in 1..=last {
-            let id = BigIntId::new(index);
-            if self.get(id)?.compare(value, tick)? == Ordering::Equal {
-                return Ok(Some(id));
-            }
-        }
-        Ok(None)
-    }
-
     /// Borrow existing integers without granting storage or interning access.
     pub fn view(&self) -> Result<View<'_>, Fault<H::Error>> {
-        let count = usize::try_from(self.last).map_err(|_| Fault::Overflow)?;
+        let (view, _) = self.parts(self.layout()?)?;
+        Ok(view)
+    }
+
+    fn layout(&self) -> Result<Layout, Fault<H::Error>> {
+        Layout::new(self.last, self.used, self.indexed)
+    }
+
+    fn parts(&self, layout: Layout) -> Result<(View<'_>, &[u32]), Fault<H::Error>> {
         let words: &[u32] = if let Some(buf) = &self.words {
             buf.as_ref()
         } else {
             &[]
         };
-        let (ends, limbs) = words.split_at_checked(count).ok_or(Fault::Capacity)?;
-        if limbs.len() != self.used {
+        if words.len() != layout.size {
             return Err(Fault::Capacity);
         }
-        Ok(View { ends, limbs })
+        let ends = words.get(..layout.count).ok_or(Fault::Capacity)?;
+        let limbs = words.get(layout.start..layout.end).ok_or(Fault::Capacity)?;
+        let slots = words.get(layout.slots..).ok_or(Fault::Capacity)?;
+        Ok((View { ends, limbs }, slots))
     }
 }
 
@@ -395,7 +422,7 @@ pub struct Prepared<'a, H: BigIntHost> {
     host: &'a H,
     table: &'a mut BigInts<H>,
     id: BigIntId,
-    replacement: Option<Replacement<H>>,
+    pending: Pending<H>,
     guard: Reservation<'a>,
 }
 
@@ -418,31 +445,57 @@ impl<H: BigIntHost> Prepared<'_, H> {
         mut self,
         publish: impl FnOnce() -> bool,
     ) -> Result<Option<BigIntId>, Fault<H::Error>> {
-        if let Some(next) = self.replacement {
-            if self.guard.storage_bytes() != Some(size_of_val(next.words.as_ref())) {
-                return Err(Fault::Capacity);
+        match self.pending {
+            Pending::Replace {
+                old_bytes,
+                words,
+                used,
+                indexed,
+            } => {
+                if self.guard.storage_bytes() != Some(size_of_val(words.as_ref())) {
+                    return Err(Fault::Capacity);
+                }
+                // Protect both charges before the irreversible write. Drop the
+                // old reservation only on success, the new one only on failure.
+                let mut old = self.guard.reserve(self.host, Resource::MemoryBytes, 0)?;
+                old.reclaim_storage(old_bytes)?;
+                if !publish() {
+                    old.keep();
+                    return Ok(None);
+                }
+                // The old backing remains charged through its destructor.
+                self.table.words = Some(words);
+                self.table.last = self.id.index();
+                self.table.used = used;
+                self.table.indexed = indexed;
+                drop(old);
+                self.guard.keep();
             }
-            // Protect both charges before the irreversible write. Drop the
-            // old reservation only on success, the new one only on failure.
-            let mut old = self.guard.reserve(self.host, Resource::MemoryBytes, 0)?;
-            old.reclaim_storage(next.old_bytes)?;
-            if !publish() {
-                old.keep();
-                return Ok(None);
+            Pending::Append { used, slot } => {
+                let layout = Layout::new(self.id.index(), used, true)?;
+                self.table.parts(layout)?.0.get(self.id)?;
+                let words = self.table.words.as_mut().ok_or(Fault::InvalidState)?;
+                let parts = layout.split(writable(words, layout.size)?)?;
+                let entry = parts.slots.get_mut(slot).ok_or(Fault::Capacity)?;
+                if *entry != 0 {
+                    return Err(Fault::InvalidState);
+                }
+                self.guard.check(self.host)?;
+                if !publish() {
+                    return Ok(None);
+                }
+                *entry = self.id.index();
+                self.table.last = self.id.index();
+                self.table.used = used;
             }
-            // The old backing remains charged through its destructor.
-            self.table.words = Some(next.words);
-            self.table.last = self.id.index();
-            self.table.used = next.used;
-            drop(old);
-            self.guard.keep();
-        } else {
-            // Staging a dependent result can change the host's view of a
-            // previously valid entry. Zero needs no backing.
-            self.table.get(self.id)?;
-            self.guard.check(self.host)?;
-            if !publish() {
-                return Ok(None);
+            Pending::Existing => {
+                // Staging a dependent result can change the host's view of a
+                // previously valid entry. Zero needs no backing.
+                self.table.get(self.id)?;
+                self.guard.check(self.host)?;
+                if !publish() {
+                    return Ok(None);
+                }
             }
         }
         Ok(Some(self.id))
@@ -458,10 +511,18 @@ impl<H: BigIntHost> Prepared<'_, H> {
     }
 }
 
-struct Replacement<H: BigIntHost> {
-    old_bytes: usize,
-    words: H::BigIntBuffer,
-    used: usize,
+enum Pending<H: BigIntHost> {
+    Existing,
+    Append {
+        used: usize,
+        slot: usize,
+    },
+    Replace {
+        old_bytes: usize,
+        words: H::BigIntBuffer,
+        used: usize,
+        indexed: bool,
+    },
 }
 
 /// Read-only access to a realm's integer table. Each lookup checks its ID,
@@ -489,6 +550,206 @@ impl<'a> View<'a> {
             return Err(Fault::InvalidState);
         }
         BigInt::new(last & 1 != 0, magnitude).ok_or(Fault::InvalidState)
+    }
+
+    async fn find<F, E>(
+        &self,
+        slots: &[u32],
+        value: BigInt<'_>,
+        tick: &mut impl Work<E>,
+    ) -> Result<Search, E>
+    where
+        E: From<Fault<F>>,
+    {
+        if slots.is_empty() {
+            let last = u32::try_from(self.ends.len()).map_err(|_| Fault::Overflow)?;
+            for index in 1..=last {
+                let id = BigIntId::new(index);
+                if self.get::<F>(id)?.compare(value, tick).await? == Ordering::Equal {
+                    return Ok(Search::Found(id));
+                }
+            }
+            return Ok(Search::Vacant(0));
+        }
+        // FNV multiplication modulo 2^32. Fold the high bits down for
+        // small tables and compare complete magnitudes on collisions.
+        let mut hash = 2_166_136_261_u32 ^ u32::from(value.negative());
+        for &limb in value.limbs() {
+            tick.step().await?;
+            hash = (hash ^ limb).wrapping_mul(16_777_619);
+        }
+        let mask = slots.len().saturating_sub(1);
+        let mut slot = usize::try_from(hash ^ (hash >> 16)).map_err(|_| Fault::Overflow)? & mask;
+        for _ in slots {
+            tick.step().await?;
+            let &index = slots.get(slot).ok_or(Fault::Capacity)?;
+            if index == 0 {
+                return Ok(Search::Vacant(slot));
+            }
+            let id = BigIntId::new(index);
+            if self.get::<F>(id)?.compare(value, tick).await? == Ordering::Equal {
+                return Ok(Search::Found(id));
+            }
+            slot = slot.checked_add(1).ok_or(Fault::Overflow)? & mask;
+        }
+        Err(Fault::InvalidState.into())
+    }
+}
+
+enum Search {
+    Found(BigIntId),
+    Vacant(usize),
+}
+
+// Indexed arrays grow independently by powers of two. The layout follows
+// from live counts alone, so restore can charge exactly the original capacity.
+#[derive(Clone, Copy)]
+struct Layout {
+    count: usize,
+    start: usize,
+    end: usize,
+    slots: usize,
+    size: usize,
+    indexed: bool,
+}
+
+impl Layout {
+    fn new<E>(last: u32, used: usize, indexed: bool) -> Result<Self, Fault<E>> {
+        let count = usize::try_from(last).map_err(|_| Fault::Overflow)?;
+        let (start, capacity, buckets) = if indexed {
+            let ids = count.checked_next_power_of_two().ok_or(Fault::Overflow)?;
+            let limbs = used.checked_next_power_of_two().ok_or(Fault::Overflow)?;
+            (ids, limbs, ids.checked_mul(2).ok_or(Fault::Overflow)?)
+        } else {
+            (count, used, 0)
+        };
+        let end = start.checked_add(used).ok_or(Fault::Overflow)?;
+        let slots = start.checked_add(capacity).ok_or(Fault::Overflow)?;
+        let size = slots.checked_add(buckets).ok_or(Fault::Overflow)?;
+        Ok(Self {
+            count,
+            start,
+            end,
+            slots,
+            size,
+            indexed,
+        })
+    }
+
+    fn bytes<E>(self) -> Result<usize, Fault<E>> {
+        self.size
+            .checked_mul(size_of::<u32>())
+            .ok_or(Fault::Overflow)
+    }
+
+    fn split<E>(self, words: &mut [u32]) -> Result<Parts<'_>, Fault<E>> {
+        let (body, slots) = words
+            .split_at_mut_checked(self.slots)
+            .ok_or(Fault::Capacity)?;
+        let (ends, limbs) = body
+            .get_mut(..self.end)
+            .ok_or(Fault::Capacity)?
+            .split_at_mut_checked(self.start)
+            .ok_or(Fault::Capacity)?;
+        Ok(Parts {
+            ends: ends.get_mut(..self.count).ok_or(Fault::Capacity)?,
+            limbs,
+            slots,
+        })
+    }
+}
+
+struct Parts<'a> {
+    ends: &'a mut [u32],
+    limbs: &'a mut [u32],
+    slots: &'a mut [u32],
+}
+
+impl Parts<'_> {
+    // Only touch spare words before commit. Their bucket stays empty until
+    // the dependent write succeeds and the new ID is published.
+    async fn append<E>(
+        &mut self,
+        end: u32,
+        value: BigInt<'_>,
+        tick: &mut impl Work<Fault<E>>,
+    ) -> Result<(), Fault<E>> {
+        tick.step().await?;
+        *self.ends.last_mut().ok_or(Fault::Capacity)? = end;
+        let first = self
+            .limbs
+            .len()
+            .checked_sub(value.limbs().len())
+            .ok_or(Fault::Capacity)?;
+        for (dest, &source) in self
+            .limbs
+            .get_mut(first..)
+            .ok_or(Fault::Capacity)?
+            .iter_mut()
+            .zip(value.limbs())
+        {
+            tick.step().await?;
+            *dest = source;
+        }
+        Ok(())
+    }
+
+    async fn index<F, E>(&mut self, tick: &mut impl Work<E>) -> Result<bool, E>
+    where
+        E: From<Fault<F>>,
+    {
+        for dest in self.slots.iter_mut() {
+            tick.step().await?;
+            *dest = 0;
+        }
+        let view = View {
+            ends: self.ends,
+            limbs: self.limbs,
+        };
+        for prior in 0..view.ends.len() {
+            let index = u32::try_from(prior)
+                .map_err(|_| Fault::Overflow)?
+                .checked_add(1)
+                .ok_or(Fault::Overflow)?;
+            let value = view.get::<F>(BigIntId::new(index))?;
+            let previous = View {
+                ends: view.ends.get(..prior).ok_or(Fault::Capacity)?,
+                limbs: view.limbs,
+            };
+            let Search::Vacant(slot) = previous.find::<F, _>(self.slots, value, tick).await? else {
+                return Ok(false);
+            };
+            if !self.slots.is_empty() {
+                *self.slots.get_mut(slot).ok_or(Fault::Capacity)? = index;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// One running operation's fuel meter. Each step can park before changing
+/// a limb without replaying a partially completed calculation.
+pub struct Fuel<'a, H> {
+    host: &'a H,
+    budget: &'a mut Budget,
+}
+
+impl<'a, H> Fuel<'a, H> {
+    pub const fn new(host: &'a H, budget: &'a mut Budget) -> Self {
+        Self { host, budget }
+    }
+}
+
+impl<H: Host> Work<Fault<H::Error>> for Fuel<'_, H> {
+    async fn step(&mut self) -> Result<(), Fault<H::Error>> {
+        if !self
+            .budget
+            .try_fuel(self.host)
+            .map_err(jillclimb_policy::Stop::fault)?
+        {
+            self.budget.charge_fuel(self.host, 1).await?;
+        }
+        Ok(())
     }
 }
 

@@ -1,0 +1,3 @@
+load("//build:inventory.bzl", "host_tree")
+
+host_tree(tests_only = True)

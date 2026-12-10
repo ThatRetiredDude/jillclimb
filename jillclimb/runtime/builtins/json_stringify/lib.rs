@@ -57,7 +57,7 @@ impl<H: JsonHost> Plan<'_, H> {
     ) -> Result<CallStep<Resume>, Fault<H::Error>> {
         let host = context.host();
         loop {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let (item, cursor) = match input {
                 Input::Opened(object, cursor) => (Item::Object(object), Some(cursor)),
                 Input::Read(pending) => {
@@ -209,7 +209,7 @@ impl<H: JsonHost> Plan<'_, H> {
         heap: &Heap<H>,
     ) -> Result<bool, Fault<H::Error>> {
         while let Some(position) = self.walk.parent {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let (mut part, mut frame) = self.frame(position)?;
             let member = jillclimb_json_children::member(
                 host,

@@ -50,7 +50,6 @@ impl Storage {
     fn assert_released(&self, budget: &Budget) {
         assert_eq!(Arc::strong_count(&self.token), 1);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -422,7 +421,6 @@ fn layout_preflight() {
                 Err(Fault::Bytecode(BytecodeError::Layout))
             ));
             budget.check(&host).unwrap();
-            assert_eq!(budget.used(Resource::BytecodeBytes), 0);
             assert_eq!(budget.used(Resource::VerifyWork), 0);
             host.assert_released(&budget);
         }
@@ -432,9 +430,8 @@ fn layout_preflight() {
         for request in [layout, TINY] {
             assert!(matches!(
                 ready(host.builder(&mut budget, request)),
-                Err(Fault::Exhausted(Resource::BytecodeBytes))
+                Err(Fault::Exhausted(Resource::VerifyWork))
             ));
-            assert_eq!(budget.used(Resource::BytecodeBytes), 0);
             assert_eq!(budget.used(Resource::VerifyWork), 0);
             host.assert_released(&budget);
         }
@@ -480,12 +477,7 @@ fn verification_limits() {
     let mut baseline = Budget::new(&Policy::permissive());
     let bytes = host.verify_one(&mut baseline, 17).unwrap();
     assert_eq!(baseline.used(Resource::VerifyWork), 18);
-    for (resource, needed) in [
-        (Resource::VerifyWork, 18),
-        (Resource::BytecodeBytes, bytes),
-        (Resource::MemoryBytes, bytes),
-        (Resource::HostOperations, 1),
-    ] {
+    for (resource, needed) in [(Resource::VerifyWork, 18), (Resource::MemoryBytes, bytes)] {
         for limit in [0, needed - 1, needed, needed + 1] {
             let mut policy = Policy::permissive();
             policy.set(resource, Limit::Finite(limit));

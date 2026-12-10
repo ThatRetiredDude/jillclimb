@@ -7,10 +7,10 @@ use std::io;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 use std::thread;
 
-use jillclimb_host::{Local, run};
+use jillclimb_host::{Local, Wakes, run};
 use jillclimb_interpreter::{
     Capability, CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Program,
     Realm, Resource, SharedId, SharedMemory, SnapshotError, Timeout, Value, WaitQueue, WaitSignal,
@@ -167,15 +167,6 @@ impl Drop for Subscription<'_> {
     }
 }
 
-#[derive(Default)]
-struct Wakes(AtomicUsize);
-
-impl Wake for Wakes {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, SeqCst);
-    }
-}
-
 enum Abort {
     Drop,
     Cancel,
@@ -207,12 +198,12 @@ fn setup<'a>(
     let script = script(
         "var a=new Int32Array(new SharedArrayBuffer(8)), b=new BigInt64Array(a.buffer); a.buffer",
     );
-    let Value::Object(id) = run(pin!(realm.execute(&script))).unwrap() else {
+    let Some(id) = run(pin!(realm.execute_object(&script))).unwrap() else {
         panic!("expected buffer");
     };
     if bind {
+        jillclimb_host::run(realm.bind_shared(id, SharedId::new(0))).unwrap();
         realm.join_wait_queue(queue).unwrap();
-        realm.bind_shared(id, SharedId::new(0)).unwrap();
     }
     realm
 }

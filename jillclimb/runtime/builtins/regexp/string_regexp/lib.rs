@@ -8,7 +8,7 @@ use core::pin::pin;
 use jillclimb_call::{Arguments, BuiltinStep, Call, CallStep, ErrorKind, Source};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, StringMethod, WellKnownSymbol};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_regexp_index::Modes;
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -242,7 +242,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let reject = rejects_regexp(method);
     if !reject && !HOOKS.iter().any(|&(candidate, _)| candidate == method) {
         return Err(Fault::InvalidState);
@@ -275,7 +275,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     let value = match result {
@@ -319,7 +319,7 @@ where
     H: HeapHost,
 {
     loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         action = match action {
             Action::Get(object, property) => {
                 pin!(property.get(host, budget, heap, method, call, object)).await?

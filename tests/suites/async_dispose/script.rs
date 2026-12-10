@@ -3,9 +3,12 @@
 #![cfg(test)]
 
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+use std::task::{Context, Waker};
 use std::thread;
 
-use jillclimb_host::{Local, run};
+use jillclimb_host::{Local, Wakes, poll, run};
 use jillclimb_interpreter::{
     CompileOptions, ExecutionError, Fault, Goal, Limit, Policy, Realm, Resource, SnapshotError,
     Value, compile,
@@ -175,8 +178,9 @@ fn job_quota_and_native_stack() {
         .unwrap();
 }
 
-/// The current schema cannot describe a suspended cleanup. Neither a
-/// failed export nor moving the stack may consume the live continuation.
+/// Waiting to export a suspended cleanup leaves both the writer and the
+/// job queue alone. The last cleanup job wakes the waiter, and the next
+/// reaction runs exactly once in both the original and restored realm.
 #[test]
 fn pending_cleanup() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -206,20 +210,36 @@ fn pending_cleanup() {
             );
             assert!(!run(realm.run_next_job()).unwrap());
             let refuse_export = || {
+                let mut image = Output::new(encoding);
                 assert!(matches!(
-                    realm.snapshot(&mut Output::new(encoding)),
+                    realm.snapshot(&mut image),
                     Err(SnapshotError::Fault(Fault::Unsupported))
                 ));
+                assert!(image.bytes().is_empty());
             };
             refuse_export();
-            eval(&realm, "gate.resolve()");
-            refuse_export();
-            assert!(run(realm.run_next_job()).unwrap());
-            assert_eq!(eval(&realm, "trace === 'ps'"), Value::Boolean(true));
-            refuse_export();
-            assert!(run(realm.run_next_job()).unwrap());
             let mut image = Output::new(encoding);
-            let checkpoint = realm.snapshot(&mut image).unwrap();
+            assert!(poll(realm.wait_snapshot(&mut image)).is_pending());
+            assert!(image.bytes().is_empty());
+            let checkpoint = {
+                let wakes = Arc::new(Wakes::default());
+                let waker = Waker::from(Arc::clone(&wakes));
+                let mut cx = Context::from_waker(&waker);
+                let mut wait = pin!(realm.wait_snapshot(&mut image));
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                assert_eq!(wakes.0.load(SeqCst), 0);
+                eval(&realm, "gate.resolve()");
+                refuse_export();
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                assert!(run(realm.run_next_job()).unwrap());
+                assert_eq!(eval(&realm, "trace === 'ps'"), Value::Boolean(true));
+                refuse_export();
+                assert!(wait.as_mut().poll(&mut cx).is_pending());
+                let before = wakes.0.load(SeqCst);
+                assert!(run(realm.run_next_job()).unwrap());
+                assert!(wakes.0.load(SeqCst) > before);
+                run(wait).unwrap()
+            };
             let restored = run(Realm::restore(
                 &Local,
                 &policy,
@@ -328,7 +348,7 @@ fn module_closes_captured_stack() {
                     assert!(next_job(&realm));
                 }
                 let mut image = Output::new(codec);
-                let checkpoint = realm.snapshot(&mut image).unwrap();
+                let checkpoint = run(realm.wait_snapshot(&mut image)).unwrap();
                 let restored = run(pin!(Realm::restore(
                     &Local,
                     &Policy::permissive(),

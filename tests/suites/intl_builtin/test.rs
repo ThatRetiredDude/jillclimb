@@ -374,7 +374,6 @@ fn changed_normalization_length() {
             }
             assert_eq!(heap.slot_count().unwrap(), slots);
             assert_eq!(heap.string(input).unwrap(), source);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
             assert!(budget.used(Resource::Fuel) > fuel);
 
@@ -530,7 +529,6 @@ fn limited_segmenter() {
             let unchanged = |js: &Fixture| {
                 assert_eq!(js.heap.slot_count().unwrap(), slots);
                 assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
-                assert_eq!(js.budget.used(Resource::HostOperations), 0);
                 assert!((start..=end).contains(&js.budget.used(Resource::Fuel)));
             };
             for poll in 1..=polls {
@@ -663,7 +661,6 @@ fn check_iterator_limits(input: &str, next_index: usize) {
             assert!(matches!(js.budget.check(&js.host), Err(Fault::Cancelled)));
             assert_eq!(js.heap.slot_count().unwrap(), slots);
             assert_eq!(js.heap.kind(id(it)).unwrap(), cursor);
-            assert_eq!(js.budget.used(Resource::HostOperations), 0);
             let bytes = js.budget.used(Resource::MemoryBytes);
             assert!(bytes == before || bytes == after);
             assert!((start..=end).contains(&js.budget.used(Resource::Fuel)));

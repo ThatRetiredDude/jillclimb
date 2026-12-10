@@ -10,8 +10,7 @@ use std::task::{Context, Poll, Waker};
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Limit, Policy, Realm, Resource,
-    Value, compile,
+    CompileOptions, ExecutionError, ExtensionHost, Fault, Host, Policy, Realm, Value, compile,
 };
 
 #[derive(Default)]
@@ -50,8 +49,7 @@ jillclimb_host::implement_storage!(Clock);
 /// timeZoneId require no clock, even on a host that offers one.
 #[test]
 fn explicit_clock() {
-    let mut policy = Policy::default();
-    policy.set(Resource::HostOperations, Limit::Finite(1));
+    let policy = Policy::default();
     let source = r"
         let invalid = false;
         try { Temporal.Now.plainTimeISO('+24:00') }

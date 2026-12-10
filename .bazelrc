@@ -39,6 +39,25 @@ test --test_env=USER=sandbox
 test --test_output=errors
 test:strict --test_env=JILLCLIMB_STRICT=1
 
+# Preserve fresh samples and avoid competing local benchmark processes.
+test:benchmark-common --compilation_mode=opt
+test:benchmark-common --nocache_test_results
+test:benchmark-common --local_test_jobs=1
+test:benchmark --config=benchmark-common
+# WSL compiles its standard library and runs all 285 tests in one realm.
+test:benchmark --test_timeout=-1,-1,-1,14400
+
+# Count optimized machine instructions in a separate process per workload.
+test:callgrind --config=benchmark-common
+test:callgrind --define=jillclimb_callgrind=true
+test:callgrind --platform_suffix=callgrind
+test:callgrind --strip=never
+test:callgrind --@rules_rust//rust/settings:extra_rustc_flag=-Cdebuginfo=line-tables-only
+test:callgrind --@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=none
+test:callgrind --test_timeout=-1,-1,604800,604800
+test:callgrind-cache --config=callgrind
+test:callgrind-cache --test_env=JILLCLIMB_SIMULATE=1
+
 # Source instrumentation is independent of the uninstrumented grading profiles.
 build:source_coverage --features=jillclimb_source_coverage
 test:source_coverage --run_under=//build/coverage:launch

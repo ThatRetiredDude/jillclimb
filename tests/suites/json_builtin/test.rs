@@ -369,7 +369,6 @@ fn reservations_survive_suspension_and_release_on_failure() {
             *test.host.request.lock().unwrap() = mode;
             assert_eq!(test.invoke(JsonMethod::Parse, &args), Err(expected));
             assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(test.budget.used(Resource::HostOperations), 0);
         }
         *test.host.request.lock().unwrap() = Request::Suspend;
         {
@@ -387,7 +386,6 @@ fn reservations_survive_suspension_and_release_on_failure() {
             );
         }
         assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
-        assert_eq!(test.budget.used(Resource::HostOperations), 0);
         assert!(test.budget.used(Resource::Fuel) > fuel);
         *test.host.request.lock().unwrap() = Request::Exact;
         assert_eq!(
@@ -397,7 +395,6 @@ fn reservations_survive_suspension_and_release_on_failure() {
         *test.host.request.lock().unwrap() = Request::Cancel;
         assert_eq!(test.invoke(JsonMethod::Parse, &args), Err(Fault::Cancelled));
         assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
-        assert_eq!(test.budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -642,7 +639,6 @@ fn scratch_growth_is_fallible() {
             *test.host.request.lock().unwrap() = mode;
             assert_eq!(test.invoke(JsonMethod::Stringify, &args), Err(error));
             assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(test.budget.used(Resource::HostOperations), 0);
         }
         test.host.skip.store(2, Relaxed);
         *test.host.request.lock().unwrap() = Request::Suspend;
@@ -862,7 +858,6 @@ fn integer_input_publication() {
                 }
                 assert_eq!(work.end(), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), memory);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert!(
                     test.heap
                         .find(&test.host, budget, &digits)
@@ -1032,7 +1027,6 @@ fn scoped_work() {
                 );
             }
             assert_eq!(work.end(), outer.end);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             *test.host.request.lock().unwrap() = Request::Exact;
             let step = ready(jillclimb_json_builtin::begin(
                 &test.host,
@@ -1100,7 +1094,6 @@ fn first_reviver_stays_transactional() {
                     }
                 }
                 assert_eq!(work.end(), 0);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), memory);
                 assert!(
                     test.heap
@@ -1159,7 +1152,6 @@ fn object_publication_requires_the_full_fuel_charge() {
                 let slots = test.heap.slot_count().unwrap();
                 let memory = test.budget.used(Resource::MemoryBytes);
                 let result = test.invoke(method, &[input]);
-                assert_eq!(test.budget.used(Resource::HostOperations), 0);
                 assert_eq!(test.budget.used(Resource::MemoryBytes), memory);
                 if limit == finish {
                     assert!(matches!(result, Ok(BuiltinStep::Return(Value::Object(_)))));
@@ -1365,7 +1357,6 @@ fn callable_replacer_storage_and_cleanup() {
             assert!(matches!(t.heap.kind(expected), Err(Fault::InvalidState)));
             assert_eq!(work.end(), 0);
             assert_eq!(budget.used(Resource::MemoryBytes), before);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         *t.host.request.lock().unwrap() = Request::Exact;
         let step = ready(jillclimb_json_builtin::begin(

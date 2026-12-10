@@ -181,7 +181,7 @@ where
     H: HeapHost + JobHost,
 {
     let reason = loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         next = match next {
             Next::Options(Value::String(name), Value::Undefined)
             | Next::Attributes(name, Value::Undefined) => Next::Request(name),

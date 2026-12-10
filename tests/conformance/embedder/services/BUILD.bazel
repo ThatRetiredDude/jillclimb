@@ -5,8 +5,10 @@ host_library(
     testonly = True,
     src = "lib.rs",
     visibility = [
+        "//tests/benchmarks:__pkg__",
         "//tests/conformance/embedder:__pkg__",
         "//tests/suites/agents:__pkg__",
+        "//tests/suites/wasm_js_host:__pkg__",
     ],
     deps = [
         "//jillclimb",

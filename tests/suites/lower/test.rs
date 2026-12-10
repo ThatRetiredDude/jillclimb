@@ -227,7 +227,6 @@ fn pending_allocations() {
                     }
                 }
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
         }
     }
@@ -254,7 +253,6 @@ fn changed_frame_view() {
                 Poll::Ready(Err(Fault::Capacity))
             ));
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             host.later_frame_count = None;
             let Poll::Ready(Ok(program)) = poll(lower(&host, &mut budget, "", options, &nodes))
             else {
@@ -297,7 +295,6 @@ fn malformed_postorder_tree() {
             );
             assert!(budget.used(Resource::CompileWork) > paid);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         };
         reject(&|n| n[first].first_child = Id::new(first));
         reject(&|n| n[first].parent = Id::new(a));
@@ -312,7 +309,6 @@ fn malformed_postorder_tree() {
         changed[b].kind = Kind::BigInt;
         assert!(poll(lower(&host, &mut budget, source, options, &changed)).is_pending());
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         host.pause = None;
         let paid = budget.used(Resource::CompileWork);
         assert!(matches!(
@@ -321,7 +317,6 @@ fn malformed_postorder_tree() {
         ));
         assert!(budget.used(Resource::CompileWork) > paid);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
 
         let Poll::Ready(Ok(program)) = poll(lower(&host, &mut budget, source, options, &nodes))
         else {
@@ -358,7 +353,6 @@ fn emission_exhaustion() {
         Poll::Ready(Err(Fault::Exhausted(Resource::CompileWork)))
     ));
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
     assert_eq!(budget.used(Resource::CompileWork), 1);
 }
 

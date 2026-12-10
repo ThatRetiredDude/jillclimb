@@ -594,21 +594,24 @@ fn frame_boundary() {
 /// The two globals share one allowance for compilation from guest strings,
 /// even when the calls are made from separate top-level evaluations.
 #[test]
-fn source_boundary() {
+fn parse_work_boundary() {
     let host = Services::default();
     let mut policy = Policy::permissive();
-    policy.set(Resource::SourceBytes, Limit::Finite(256));
-    let realm = host.start(&policy);
-    check(
-        &realm,
-        "let other = create(); let s = '1;'.repeat(64); eval(s) === 1",
+    let first = "let other = create(); let s = '1;'.repeat(64); eval(s) === 1";
+    let second = "other.eval(s) === 1";
+    let baseline = host.start(&policy);
+    check(&baseline, first);
+    check(&baseline, second);
+    policy.set(
+        Resource::ParseWork,
+        Limit::Finite(baseline.used(Resource::ParseWork).unwrap()),
     );
-    check(&realm, "other.eval(s) === 1");
+    let realm = host.start(&policy);
+    check(&realm, first);
+    check(&realm, second);
     assert!(matches!(
         run(realm.execute(&program("try {other.eval('2')} catch(e) {false}"))),
-        Err(ExecutionError::Fault(Fault::Exhausted(
-            Resource::SourceBytes
-        )))
+        Err(ExecutionError::Fault(Fault::Exhausted(Resource::ParseWork)))
     ));
 }
 

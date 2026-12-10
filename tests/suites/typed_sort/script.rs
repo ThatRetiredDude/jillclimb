@@ -140,6 +140,10 @@ fn scratch_limits() {
         policy.set(resource, Limit::Finite(limit));
         let p = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let realm = Realm::new(&Local, &policy);
+        if matches!(resource, Resource::Fuel | Resource::MemoryBytes) {
+            assert!(jillclimb_host::poll(realm.execute(&p)).is_pending());
+            continue;
+        }
         let result = run(realm.execute(&p));
         assert!(
             matches!(result, Err(ExecutionError::Fault(Fault::Exhausted(r))) if r == resource),

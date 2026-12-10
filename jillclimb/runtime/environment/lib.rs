@@ -6,12 +6,9 @@ use core::future::Future;
 use core::num::{NonZeroU8, NonZeroU32};
 use core::pin::pin;
 
-use jillclimb_environment_schema::Prefix;
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
-use jillclimb_snapshot::{
-    Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Store, Writer,
-};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
 use jillclimb_value::{ExportId, ObjectId, ParameterId, PrivateId, RealmId, StringId, Value};
 
 /// Buffers must be exclusive and both views must expose the same storage.
@@ -32,6 +29,7 @@ pub struct Environments<H: EnvironmentHost> {
     len: usize,
     parameters: u32,
     private_call: Option<PrivateCall>,
+    retained: usize,
 }
 
 impl<H: EnvironmentHost> Environments<H> {
@@ -47,6 +45,7 @@ impl<H: EnvironmentHost> Environments<H> {
             len: 0,
             parameters: 0,
             private_call: None,
+            retained: 0,
         }
     }
 
@@ -179,6 +178,58 @@ impl<H: EnvironmentHost> Environments<H> {
     /// a scope or retain a continuation. A snapshot never supplies this proof.
     pub const fn expose_call(&mut self) {
         self.private_call = None;
+    }
+
+    /// Protect the published prefix before any scope can escape its
+    /// activation. Restored records never carry a proof of privacy.
+    pub const fn retain_scopes(&mut self) {
+        self.expose_call();
+        self.retained = self.len;
+    }
+
+    /// After popping a synchronous frame, reuse its unexposed suffix.
+    /// Nested calls can introduce declarations on older scopes, so verify
+    /// ownership and reject shared cells before moving the cursor.
+    pub fn leave_call(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        base: EnvironmentId,
+    ) -> Result<(), Fault<H::Error>> {
+        let first = self.position(base.index())?;
+        if first < self.retained {
+            return Ok(());
+        }
+        let suffix = self
+            .slots
+            .read()?
+            .get(first..self.len)
+            .ok_or(Fault::Capacity)?;
+        for slot in suffix {
+            budget.charge(host, Resource::Fuel, 1)?;
+            let private = match &slot.0 {
+                Record::Scope(scope) => {
+                    scope.outer.is_some()
+                        && matches!(
+                            scope.kind,
+                            ScopeKind::Lexical | ScopeKind::Function(_) | ScopeKind::Catch
+                        )
+                }
+                Record::Binding(binding) => {
+                    binding.owner.index() >= base.index()
+                        && binding.shared.is_none()
+                        && matches!(binding.kind, BindingKind::Mutable | BindingKind::Immutable)
+                }
+                Record::Vacant | Record::Private { .. } => false,
+            };
+            if !private {
+                return Ok(());
+            }
+        }
+        budget.check(host)?;
+        self.expose_call();
+        self.len = first;
+        Ok(())
     }
 
     /// The VM has installed a new, strict synchronous guest activation.
@@ -366,7 +417,7 @@ impl<H: EnvironmentHost> Environments<H> {
         }
         let slots = self.slots.read()?;
         for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
-            input.work(1)?;
+            input.check()?;
             if let Some(binding) = slot.module() {
                 check(input, binding)?;
             }
@@ -539,7 +590,7 @@ impl<H: EnvironmentHost> Environments<H> {
         let sibling = self.nest_checked(host, budget, outer)?;
         let mut batch = self.declarations_since(sibling, saved)?;
         while let Some(id) = next {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let b = *batch.env.binding(id)?;
             batch.append(b.name, b.kind, b.value)?;
             next = b.previous;
@@ -617,6 +668,45 @@ impl<H: EnvironmentHost> Environments<H> {
                 return Ok(Some(index));
             }
             next = binding.previous;
+            let Some(first) = binding.ordered_from else {
+                continue;
+            };
+            if Some(first) == next {
+                continue;
+            }
+            work()?;
+            let initial = self.binding(first)?;
+            next = initial.previous;
+            if name.index() <= initial.name.index() {
+                if initial.name == name && (include_deleted || !initial.deleted()) {
+                    return Ok(Some(first));
+                }
+                continue;
+            }
+            if name.index() >= binding.name.index() {
+                continue;
+            }
+            let mut low = first.index();
+            let mut high = index.index();
+            loop {
+                let mid = low.midpoint(high);
+                if mid == low {
+                    break;
+                }
+                work()?;
+                let candidate = BindingId(NonZeroU32::new(mid).ok_or(Fault::InvalidState)?);
+                let binding = self.binding(candidate)?;
+                match binding.name.index().cmp(&name.index()) {
+                    core::cmp::Ordering::Less => low = mid,
+                    core::cmp::Ordering::Greater => high = mid,
+                    core::cmp::Ordering::Equal => {
+                        if include_deleted || !binding.deleted() {
+                            return Ok(Some(candidate));
+                        }
+                        break;
+                    }
+                }
+            }
         }
         Ok(None)
     }
@@ -1186,7 +1276,7 @@ impl<H: EnvironmentHost> Environments<H> {
         }
         let slots = self.slots.read()?;
         for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
-            input.work(1)?;
+            input.check()?;
             let Record::Scope(Scope {
                 kind:
                     ScopeKind::Function(FunctionBinding {
@@ -1201,7 +1291,7 @@ impl<H: EnvironmentHost> Environments<H> {
             };
             let mut owner = None;
             while let Some(id) = head {
-                input.work(1)?;
+                input.check()?;
                 let b = self.binding(id).map_err(SnapshotError::link)?;
                 head = b.previous;
                 if let Some(Shared::Parameter(id)) = b.shared {
@@ -1337,6 +1427,7 @@ impl<H: EnvironmentHost> Environments<H> {
         }
         guard.check(host)?;
         guard.keep();
+        env.retain_scopes();
         Ok(env)
     }
 
@@ -1353,8 +1444,8 @@ impl<H: EnvironmentHost> Environments<H> {
             return Err(SnapshotError::Invalid);
         }
         input.require_remaining(len.checked_mul(6).ok_or(SnapshotError::Invalid)?)?;
-        // Binding and scope IDs index the same ordered slots after migration.
-        input.require_store::<EnvironmentSlot>(budget, Store::Environment, capacity, capacity)?;
+        // Binding and scope IDs index the same ordered slots after restore.
+        input.require_store::<EnvironmentSlot>(budget, capacity)?;
         Ok((capacity, len))
     }
 
@@ -1373,7 +1464,6 @@ impl<H: EnvironmentHost> Environments<H> {
             None if input.flag()? => Prefix::Receiver,
             None => Prefix::Lexical,
         };
-        let prefix = prefix.upgrade(input.origin(), || input.work(1))?;
         let tag = prefix.tag();
         if tag == 16 {
             let realm = RealmId::new(owner);
@@ -1419,7 +1509,7 @@ impl<H: EnvironmentHost> Environments<H> {
             if links.largest_result.is_some_and(|last| last >= id.index()) {
                 let slots = self.slots.read()?;
                 for prior in slots.get(..self.len).ok_or(Fault::Capacity)? {
-                    input.work(1)?;
+                    input.check()?;
                     if prior.module().and_then(ModuleBinding::evaluation) == Some(id) {
                         return Err(SnapshotError::Invalid);
                     }
@@ -1448,7 +1538,7 @@ impl<H: EnvironmentHost> Environments<H> {
         if tag == 9 {
             SnapshotError::require_link((links.valid_link)(SnapshotLink::PrivateName(name)))?;
             let mut group = self.declarations(parent)?;
-            match group.private_with(name, || input.work(1)) {
+            match group.private_with(name, || input.check()) {
                 Ok(None) | Err(SnapshotError::Fault(Fault::InvalidState)) => {
                     return Err(SnapshotError::Invalid);
                 }
@@ -1488,7 +1578,7 @@ impl<H: EnvironmentHost> Environments<H> {
             None
         };
         let mut batch = self.declarations(parent)?;
-        match batch.create_with(name, kind, value, || input.work(1)) {
+        match batch.create_with(name, kind, value, || input.check()) {
             Ok(None) | Err(SnapshotError::Fault(Fault::InvalidState)) => {
                 return Err(SnapshotError::Invalid);
             }
@@ -1533,7 +1623,7 @@ impl<H: EnvironmentHost> Environments<H> {
         if id.index() <= links.largest_parameter {
             let prior = self.slots.read()?;
             for slot in prior.get(..self.len).ok_or(Fault::Capacity)? {
-                input.work(1)?;
+                input.check()?;
                 if matches!(slot.0, Record::Binding(b) if b.shared == Some(Shared::Parameter(id))) {
                     return Err(SnapshotError::Invalid);
                 }
@@ -1716,10 +1806,24 @@ impl<H: EnvironmentHost> Declarations<'_, H> {
         value: Option<Value>,
     ) -> Result<BindingId, Fault<H::Error>> {
         let mut chain = self.chain(kind);
+        // New names are interned in encounter order. Consecutive records
+        // with increasing name IDs form a searchable range. Derive this
+        // hint on append (including restore) without editing older records,
+        // so discarded declarations cannot affect lookup or rollback.
+        let mut ordered_from = None;
+        if let Some(last) = chain.head
+            && usize::try_from(last.index()).ok() == Some(self.env.len)
+        {
+            let latest = self.env.binding(last)?;
+            if latest.name.index() < name.index() {
+                ordered_from = Some(latest.ordered_from.unwrap_or(last));
+            }
+        }
         let (index, len) = self.env.stage(Record::Binding(Binding {
             owner: chain.scope,
             shared: None,
             previous: chain.head,
+            ordered_from,
             name,
             kind,
             value,
@@ -1852,6 +1956,22 @@ enum Header {
     Global(RealmId),
     Scope(EnvironmentId, Prefix),
     Binding(BindingHeader),
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Prefix {
+    Lexical,
+    Receiver,
+    Tagged(NonZeroU8),
+}
+
+impl Prefix {
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Lexical | Self::Receiver => 0,
+            Self::Tagged(tag) => tag.get(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2156,6 +2276,7 @@ struct Binding {
     owner: EnvironmentId,
     shared: Option<Shared>,
     previous: Option<BindingId>,
+    ordered_from: Option<BindingId>,
     name: StringId,
     kind: BindingKind,
     value: Option<Value>,

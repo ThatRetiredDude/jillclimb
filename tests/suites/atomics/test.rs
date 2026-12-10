@@ -11,7 +11,7 @@ use jillclimb_buffers::{BufferHost, BufferId, BufferSlot, Buffers};
 use jillclimb_call::ErrorKind;
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
-use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
 use jillclimb_typed_array::{Buffer, TypedArray};
 use jillclimb_value::{BigIntId, ObjectId, Value};
 use jillclimb_view_access::Views;
@@ -29,6 +29,9 @@ impl Host for TestHost {
 impl BigIntHost for TestHost {
     type BigIntBuffer = Vec<u32>;
     async fn bigint_buffer(&self, count: usize) -> Result<Self::BigIntBuffer, Self::Error> {
+        if matches!(*self.0.lock().unwrap(), Some(Injection::ShortInteger)) {
+            return Ok(Vec::new());
+        }
         Local.bigint_buffer(count).await
     }
 }
@@ -76,7 +79,7 @@ impl AsMut<[u8]> for Block {
         match *action {
             Some(Injection::Short) => return &mut [],
             Some(Injection::CancelOnWrite) => *action = Some(Injection::Cancelled),
-            None | Some(Injection::Cancelled) => {}
+            None | Some(Injection::ShortInteger | Injection::Cancelled) => {}
         }
         &mut self.0
     }
@@ -84,6 +87,7 @@ impl AsMut<[u8]> for Block {
 
 #[derive(Clone, Copy)]
 enum Injection {
+    ShortInteger,
     Short,
     CancelOnWrite,
     Cancelled,
@@ -346,12 +350,11 @@ fn late_revalidation() {
     });
 }
 
-/// Refusing the storage needed for an atomic `BigInt` result leaves
+/// Returning too little storage for an atomic `BigInt` result leaves
 /// the original bytes and memory charge intact in both presets.
 #[test]
 fn result_storage_is_atomic() {
-    for mut policy in [Policy::default(), Policy::permissive()] {
-        policy.set(Resource::HostOperations, Limit::Finite(1));
+    for policy in [Policy::default(), Policy::permissive()] {
         fixture(Buffer::new(8, None).unwrap(), &policy, |v, buffer, id| {
             let array = view(v, buffer, Element::BigInt64, 0, None);
             let slot = Array::validate(v, array, Mode::Write)
@@ -360,14 +363,9 @@ fn result_storage_is_atomic() {
                 .unwrap();
             v.buffers.get_mut(id).unwrap().1.fill(255);
             let memory = v.budget.used(Resource::MemoryBytes);
-            v.budget
-                .charge(v.host, Resource::HostOperations, 1)
-                .unwrap();
+            *v.host.0.lock().unwrap() = Some(Injection::ShortInteger);
             let result = ready(slot.modify(v, Modify::Exchange(0)));
-            assert!(matches!(
-                result,
-                Err(Failure::Fault(Fault::Exhausted(Resource::HostOperations)))
-            ));
+            assert!(matches!(result, Err(Failure::Fault(Fault::Capacity))));
             assert_eq!(v.budget.used(Resource::MemoryBytes), memory);
             assert_eq!(v.buffers.get(id).unwrap().1, [255; 8]);
         });
@@ -448,7 +446,6 @@ fn interrupted_destination() {
                             )
                     ));
                     assert_eq!(v.budget.used(Resource::MemoryBytes), before);
-                    assert_eq!(v.budget.used(Resource::HostOperations), 0);
                     assert!(!v.integers.contains(BigIntId::new(1)));
                     assert_eq!(v.buffers.get(id).unwrap().1, [255; 8]);
                 });

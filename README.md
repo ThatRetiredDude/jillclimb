@@ -3,6 +3,28 @@
 Jillclimb is an in-process ECMAScript interpreter for 64-bit hosts. The
 [`jillclimb_interpreter`](jillclimb/lib.rs) crate uses only `core` and first-party
 dependencies. Language and internationalization support are incomplete.
+[Willclimb](#willclimb) provides a separate WebAssembly interpreter.
+
+## Run JavaScript and benchmarks
+
+After setting up the toolchain below, run the [shell](bin/README.md) or the
+[benchmark suites](tests/benchmarks/README.md) from the checkout root.
+
+```sh
+bazel run -c opt //bin -- -e '6 * 7'
+bazel run -c opt //bin -- --bounded --fuel 100000 script.js
+bazel run -c opt //bin -- --repl
+bazel test --config=benchmark //tests/benchmarks:all_suites
+bazel test --config=callgrind //tests/benchmarks:all_suites
+```
+
+The shell starts with unlimited quotas for trusted input. Use `--bounded`
+for the finite host preset and `--help` for individual overrides. The
+pinned benchmarks include all 74 JavaScript and 12 WebAssembly workloads
+in the single-agent JetStream 3 inventory. They use unlimited quotas and save per-case results under
+`bazel-testlogs/tests/benchmarks/`. On Linux, the [Callgrind
+configuration](tests/benchmarks/README.md#count-instructions-on-linux)
+records machine instructions and call graphs for compilation and execution.
 
 ## Run the Rust examples
 
@@ -21,9 +43,73 @@ bazel test --nocache_test_results \
   //tests/suites/bytecode:bytecode_test //tests/suites/threads:threads_test \
   //tests/suites/shared_store:shared_store_test //tests/suites/shared_effect:shared_effect_test \
   //tests/suites/shared_wait:shared_dispatch_test //tests/suites/shared_wait:shared_suspend_test \
-  //tests/suites/snapshot_examples:round_trip //tests/suites/snapshot_examples:rebind \
-  //tests/suites/snapshot_history/realms:realm_history_test
+  //tests/suites/snapshot_examples:round_trip //tests/suites/snapshot_examples:rebind
 ```
+
+## Willclimb
+
+[`//willclimb`](willclimb/lib.rs) is a standalone WebAssembly Core 3.0
+interpreter. It uses the same restricted Rust toolchain and host credit
+pump as Jillclimb. With the tools above installed, run
+
+```sh
+bazel build //willclimb
+bazel test -c opt --nocache_test_results //tests/conformance/wasm:core
+bazel test //tests/suites/willclimb:all //tests/suites/wasm_cache:all \
+  //tests/suites/wasm_snapshot:all //tests/suites/wasm_module:all
+```
+
+The [strict runner](tests/conformance/wasm/core.rs) runs all 260 scripts
+and 62,804 assertions in the [pinned core suite](https://github.com/WebAssembly/spec/tree/9b21aa82d4c0505884771e33b4dfa37405b63e88/test/core),
+both fresh and through the module cache. The cached run restores each
+store halfway through the script and again at the end. A test-only WAT
+parser checks 1,284 malformed text assertions. Willclimb decodes, validates and
+executes the binaries. The runner permits no skipped or expected failures.
+Proposal suites, JS bindings, WASI and the component model are outside this
+target.
+
+### Embed a Wasm module
+
+See [one module in two stores](tests/suites/willclimb/example.rs) and the
+[test host](tests/suites/wasm_host/lib.rs). The public crate is
+`willclimb_interpreter`.
+
+* Implement `Storage` for exclusive, stable, fallible in-memory buffers.
+  Only `reserve` may allocate. The host accounts for allocator overhead.
+  Supply per-parse work and storage bounds in `Limits`. Its default
+  permits every representable size. A `Module` owns
+  its original binary and validated section and branch indices. The engine
+  interprets the binary through its typed view. Each store borrows the code.
+* Optionally return `EmbeddingLimits` from `Storage::limits` to bound
+  module structure, memory pages and table elements. The receiving host
+  controls admission of cached or shared modules and restored stores.
+  Initial allocation and growth respect that host's live size limits.
+  The [JS extension](extensions/wasm/lib.rs) supplies `WEB_LIMITS` for
+  hosts implementing the [web JS API](https://webassembly.github.io/spec/js-api/index.html#limits).
+  Core validation and the module's declared maxima always apply.
+* Implement `Host` for asynchronous imports and credit requests. Resolve
+  each import to an explicitly granted host key or an export in the same
+  store. Handles and external reference IDs must stay with their store.
+  A store retains instances, objects and exceptions until dropped.
+* Instantiation and invocation take exclusive access to the store.
+  Resume the same future after granting fuel or live storage. A trap ends
+  the call and preserves completed writes. Dropping an unfinished operation
+  can retire the store. Bound direct imports in `Host::call`. For stepped
+  execution, `Host::allow_callback` can refuse nested callbacks.
+* Wasm shared memories and integer atomics work within one agent. Stores
+  cannot share linear memory across agents. Blocking waits trap. In stepped
+  execution, resume `Step::Notify` with the number of waiters woken. The
+  [JavaScript extension](tests/suites/wasm_js/shared.js) wakes local
+  `Atomics.waitAsync` waiters, including those registered before growth.
+* [Cache import](willclimb/cache/lib.rs) checks the version, exact binary
+  and section counts. Counts guide reservations. Validation derives
+  executable metadata anew. The host chooses the encoding.
+* [Snapshot an idle store](tests/suites/wasm_snapshot/test.rs) with an
+  in-memory codec. Authenticate the stream and checkpoint together and
+  guard against rollback. Supply validated modules in allocation order
+  and reauthorize host functions on restore. The current format preserves
+  aliases, spent fuel and storage capacity. Restore checks the tighter
+  policy and does not repeat initializers or start functions.
 
 ## Compile once, run in separate realms
 
@@ -41,16 +127,104 @@ let mut restricted = Policy::permissive();
 restricted.set(Resource::Fuel, Limit::Finite(0));
 let second = Realm::new(&Local, &restricted);
 assert_eq!(run(first.execute(&program)).unwrap(), Value::Number(7.0));
-assert!(matches!(
-    run(second.execute(&program)),
-    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-));
+let mut task = std::pin::pin!(second.execute(&program));
+let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+assert!(task.as_mut().poll(&mut cx).is_pending());
 ```
 
-The [test host](tests/conformance/host/lib.rs) shows each storage request. `Local`
-enables guest string compilation and never cancels. Its `run` helper panics
+The [test host](tests/conformance/host/lib.rs) and the shell share a
+[storage implementation](bin/local_storage/lib.rs). `Local` enables guest
+string compilation and never cancels. Its `run` helper panics
 on suspension. For an async host, pin and poll futures with an executor that
 handles wakeups. Handle guest exceptions separately from interpreter faults.
+
+## Schedule an interpreter task
+
+Every realm treats finite `Fuel` and `MemoryBytes` as initial credit.
+CPU fuel counts cumulative guest work. Storage counts live bytes, including
+both buffers during growth. Freeing a buffer returns its bytes. Starting
+with zero fuel parks the task before it enters guest code.
+
+Use one [`FuelPump`](lib/runtime/fuel_pump/lib.rs) per independently
+scheduled instance. Supply a `FuelLock` for its inline state and delegate
+`Host::refill` to `self.pump.refill(request)`. After polling the interpreter
+to `Pending`, the scheduler can fund the next step.
+
+```rust
+if let Some(ticket) = host.pump.request() {
+    let request = ticket.request();
+    ticket.grant(request.minimum)?;
+}
+```
+
+Choose the grant by `request.resource`. Larger grants amortize wakeups.
+Partial grants keep the task asleep until it has enough credit. Each grant
+invalidates the old ticket. Withhold credit to leave the future parked
+indefinitely. The default `Host::refill` never supplies credit. Other host
+operations can also return `Pending` without requesting credit.
+
+Resume the **same future**. It retains the instruction, temporary storage,
+realm lease and completed host effects. To stop, drop the future or set
+`Host::cancelled` and call `pump.wake()`. Dropping an unfinished operation
+can retire the realm and cannot undo external effects.
+See the [cross-thread execution tests](tests/suites/threads/test.rs).
+
+Scheduling is cooperative. Synchronous helpers can run past their credit
+until the next suspension point. Fuel does not set a wall-clock deadline.
+Allocation waits for the full reservation before calling the host. An
+impossible size, invalid buffer or physical allocation failure can still
+return a fault.
+
+## Snapshot a REPL
+
+After `execute` returns, a guest async function can still be waiting for
+a promise. Its locals, promise reactions and ready jobs belong to the realm
+and can be saved. A [REPL example](tests/suites/snapshot_examples/round_trip.rs)
+saves before resolving a promise in a later turn and again before running
+the queued reaction. Neither save advances the guest.
+
+`realm.snapshot(&mut writer)` tries once. To wait for a safe boundary, poll
+`realm.wait_snapshot(&mut writer)` alongside the application’s event loop.
+It saves on the first poll if possible. Otherwise it registers a waker and
+leaves the writer untouched until the realm is ready.
+
+| Blocker | What the host must keep doing |
+| --- | --- |
+| A top-level operation still holds the lease, including a job waiting on I/O or credit | Poll that operation and supply any required grants. |
+| [Native async disposal](tests/suites/async_dispose/script.rs) is suspended | Resolve the awaited work and drive the cleanup jobs. |
+| An [external atomic waiter](tests/suites/shared_wait/dispatch.rs) is registered | Deliver its notification or process its timeout. |
+
+The waiter never runs guest code. It can remain pending indefinitely.
+A wake requests another readiness check and does not reserve the next turn.
+Schedule the waiter before starting more work if the exact boundary matters.
+Only one request can wait per realm. Another returns `Busy`. Drop the
+future to withdraw it, or publish cancellation and call
+`realm.wake_snapshot()`. An export error such as missing escrow or codec
+failure is final for that request. Discard partial output.
+
+### Shared buffer escrow
+
+[Shared-buffer snapshots](tests/suites/shared_store/test.rs) reconnect to
+live host storage. Peer writes and growth since export remain visible.
+The snapshot includes an opaque `SharedToken`, the saved buffer shape and
+waiter capacity. It contains no external bytes or host grant. Local buffers
+still save their bytes.
+
+1. Before export, retain each block in a host registry. Every alias must
+   map to the same stable token through `BufferHost::escrow_shared`.
+   Never recycle a token or change which block it identifies.
+2. Authenticate the stream and checkpoint together. Scope the receiving
+   host's grants to the tenant and this checkpoint. Prepare any resources
+   and perform I/O before restore.
+3. After validating the stream, links, storage charges and end of input,
+   restore calls `BufferHost::authorize_shared` to obtain a local key.
+   It checks the reverse token mapping, shape, waiter capacity and live
+   grant before publishing the realm. Both registry lookups are bounded,
+   synchronous, fallible and deny by default. Token possession grants no
+   authority. Rejoin the wait queue explicitly if the new realm needs it.
+4. Keep the registry entry available for as long as the checkpoint may
+   be reopened. Keep the block alive for all live grants. The host controls
+   retention and cleanup, including after a failed export or restore.
 
 ## Embedder responsibilities
 
@@ -60,8 +234,15 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   the requested length. Keep program storage immutable. Interpreter and host
   futures are `Send`. An executor can [poll a suspended operation on another
   thread](tests/suites/threads/test.rs). The operation retains exclusive use
-  of the realm. Re-entry returns `Busy`. Keep guest handles in their
-  originating realm.
+  of the realm. Re-entry returns `Busy`. Implement `Lock<T>::with` to
+  serialize short updates to the slot. The realm moves state and wakers
+  out of the lock before running operations or waking the executor.
+- **Object handles.** `install` and `execute_object` issue borrowed
+  `ObjectHandle`s. Installing on a parent, rebinding a function, binding
+  a shared block, `call_object` and `inspect_object` check the handle's
+  owner. Keep raw `Value`s, including arguments, receivers, exceptions and
+  promise results, in their originating instance. Slot numbers alone
+  cannot distinguish two instances.
 - **Authority and scheduling.** Clock, randomness and guest string compilation
   require host opt-in. Grant only the [extensions](tests/suites/extension/integration/test.rs)
   the guest may use. Drive [promise jobs](tests/suites/host/functions.rs)
@@ -76,8 +257,7 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   If it returns `Ok(false)`, call `Realm::run_next_job`.
   `ModuleLoader::resolve_dynamic` must authorize each load, even for
   repeated requests or after restore. Keep referrer IDs local to the running
-  instance and registry. Matching source text cannot supply a missing
-  referrer for legacy code.
+  instance and registry.
 - **Sharing.** Agents are isolated by default. [Bind a shared buffer](tests/suites/shared_store/test.rs)
   with `Realm::bind_shared` or [authorize attachment during a host call](tests/suites/shared_effect/test.rs).
   Attachment replaces the local bytes and preserves aliases. Never redirect a
@@ -85,18 +265,32 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   write. [Join a wait queue](tests/suites/shared_wait/dispatch.rs) to share
   notifications. Synchronous waits require
   [host permission and scheduling](tests/suites/shared_wait/suspend.rs).
-  Bound blocks and pending external waits prevent snapshots.
-- **Budgets.** Start with `Policy::default()` for untrusted inputs. Set each
-  [resource](jillclimb/runtime/policy/lib.rs) to `Limit::Finite(n)` or
-  `Limit::Unlimited`. Zero permits no usage. Guest code cannot catch
-  exhaustion. Top-level compilation and cache import each get a fresh budget.
+  Bound blocks require escrow for snapshots. External wait registrations
+  must be delivered or expired first.
+- **Budgets.** Start with `Policy::default()` for finite work and live storage
+  quotas. Set each [resource](lib/runtime/credit/lib.rs) to `Limit::Finite(n)`
+  or `Limit::Unlimited`. Parsing, lowering and verification count work.
+  Frames, jobs and modules count live entries. Top-level compilation and
+  cache import start fresh budgets. Guest string compilations share the
+  realm's work allowance.
   A realm keeps its spent fuel across calls, suspension and restore.
+  Read cumulative charges and live reservations with `Realm::used` while
+  the realm is idle. Source offsets fit in 32 bits. Parsing also charges
+  work for each input byte.
   `Policy::permissive()` disables all optional quotas. Use it only for
   trusted code, which can then run forever or exhaust process resources.
   Verification, cancellation and capability checks still apply.
+- **Host limits.** Bound source and JSON when loading them. For generated
+  source, `DynamicHost::source_buffer` gets the requested UTF-8 size.
+  `CodeHost::bytecode_buffer` gets the program allocation size. To limit
+  borrowed programs, check `Program::source_len` and `Program::byte_len`
+  before execution. Cache and snapshot codecs control their own encoded
+  sizes and must bound any decoding or decompression. Each async service
+  can limit concurrency across all realms it serves. Hold any permit
+  until completion or cancellation and release it on drop.
 - **Caches.** [Export and import](tests/suites/cache/cache_test.rs) use typed
   records. Import checks the exact source, options and script or module goal.
-  It upgrades supported older records and verifies every program under the
+  It accepts only the current version and verifies every program under the
   caller's import budget. Authenticate cache entries. Structural verification
   cannot prove that the instructions implement the source.
   For [hand-built bytecode](tests/suites/bytecode/bytecode_test.rs), resolve
@@ -107,12 +301,16 @@ handles wakeups. Handle guest exceptions separately from interpreter faults.
   Snapshots can preserve live module namespaces and pending jobs.
   Discard partial output. Keep the checkpoint separate from the guest stream.
   Authenticate the pair outside Jillclimb and prevent rollback. Restore
-  into a fresh realm under the tighter of saved and current limits. Host
-  functions start unbound. [Rebind by trusted identity](tests/suites/snapshot_examples/rebind.rs)
-  with `Realm::bind_function` only if every alias may use the service.
-  For [historical upgrades](tests/suites/snapshot_history/realms/test.rs),
-  authenticate the writer revision and storage widths along with the pair.
-  Replay of initialized heaps from older writers is incomplete.
+  into a fresh realm under the tighter of saved and current limits. If
+  the fuel limit is below the spent amount, restore preserves the count
+  and leaves zero credit. Host functions start unbound. Save the trusted
+  handle's `id()` alongside the authenticated checkpoint. Recover a new
+  handle through `trusted_restored_object` and
+  [rebind](tests/suites/snapshot_examples/rebind.rs) only if every alias
+  may use the service. Never let a guest choose the slot to authorize.
+  Save and restore use the same format version. Other versions are refused.
+  Snapshot processing checks cancellation, framing, sizes and links without
+  charging execution fuel.
 
 ## Limits
 

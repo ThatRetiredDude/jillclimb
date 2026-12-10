@@ -290,7 +290,6 @@ fn parse_integer_text() {
         assert_eq!(number(result), expected);
         assert_eq!(heap.slot_count().unwrap(), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), before);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 

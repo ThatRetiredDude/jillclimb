@@ -96,6 +96,10 @@ fn work_limits() {
         policy.set(resource, Limit::Finite(limit));
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let realm = Realm::new(&Local, &policy);
+        if matches!(resource, Resource::Fuel | Resource::MemoryBytes) {
+            assert!(jillclimb_host::poll(realm.execute(&program)).is_pending());
+            continue;
+        }
         let result = run(realm.execute(&program));
         assert!(
             matches!(result,Err(ExecutionError::Fault(Fault::Exhausted(r))) if r==resource),

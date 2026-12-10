@@ -14,7 +14,7 @@ use jillclimb_intrinsic::{
 };
 use jillclimb_locale_list::Available;
 use jillclimb_locale_request::{Cursor, ListResume, ListStep};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::Value;
 
 const TYPE: WorkStep<Resume> =
@@ -79,7 +79,7 @@ impl Service {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         if call.new_target.is_some() {
             return Ok(TYPE);
         }
@@ -106,7 +106,7 @@ impl Service {
         H: HeapHost,
     {
         loop {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let cursor = match step {
                 // A sparse array-like request can declare a huge length.
                 // Grow only for entries which can reach the result array.
@@ -180,7 +180,7 @@ impl Resume {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         if tags.len() != self.count {
             return Err(Fault::Capacity);
         }

@@ -224,16 +224,14 @@ fn outside_clock_range() {
     }
 }
 
-/// Dropping a clean clock poll releases the host operation without
-/// losing the timer. Explicit cancellation still stops the realm.
+/// Dropping a clean clock poll preserves the timer. Cancellation stops the realm.
 #[test]
 fn suspended_clock_poll() {
     let setup = script(
         "const view=new Int32Array(new SharedArrayBuffer(4));
         let answer; Atomics.waitAsync(view,0,0,1).value.then(v=>{answer=v;});",
     );
-    for mut policy in [Policy::default(), Policy::permissive()] {
-        policy.set(Resource::HostOperations, Limit::Finite(1));
+    for policy in [Policy::default(), Policy::permissive()] {
         let mut cx = Context::from_waker(Waker::noop());
         for cancel in [false, true] {
             let host = Clock::default();
@@ -270,7 +268,6 @@ fn suspended_clock_poll() {
                 ));
             } else {
                 let saved = realm.snapshot(&mut stream).unwrap();
-                assert_eq!(saved.budget().used(Resource::HostOperations), 0);
                 assert_eq!(saved.budget().used(Resource::Jobs), 1);
                 assert_eq!(run(realm.poll_timeout()).unwrap(), Timeout::Fired);
                 assert!(run(realm.run_next_job()).unwrap());

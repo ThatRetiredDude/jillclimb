@@ -9,7 +9,7 @@ use jillclimb_buffer_builtin::Failure;
 use jillclimb_buffers::BufferHost;
 use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{HeapHost, ObjectKind};
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_typed_create::{Argument, Creation, Layout, Source, default_prototype};
 use jillclimb_value::Value;
@@ -45,7 +45,7 @@ impl Resume {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        views.budget.charge(views.host, Resource::Fuel, 1)?;
+        views.budget.charge_fuel(views.host, 1).await?;
         let value = match result {
             Ok(value) => value,
             Err(error) => {

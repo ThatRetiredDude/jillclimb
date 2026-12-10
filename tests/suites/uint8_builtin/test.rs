@@ -321,7 +321,6 @@ fn storage_interruptions() {
                     }
                     assert_eq!(v.heap.slot_count().unwrap(), slots);
                     assert_eq!(v.budget.used(Resource::MemoryBytes), memory);
-                    assert_eq!(v.budget.used(Resource::HostOperations), 0);
                     assert_eq!(v.buffers.count(), count);
                     assert_eq!(v.buffers.get(backing).unwrap().1, [0x12, 0x34]);
                     *v.host.bytes.lock().unwrap() = None;

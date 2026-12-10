@@ -1,0 +1,23 @@
+load("//build:inventory.bzl", "host_tree")
+load("//build:rust.bzl", "host_binary")
+
+host_tree()
+
+alias(
+    name = "bin",
+    actual = ":jillclimb",
+    visibility = ["//visibility:public"],
+)
+
+host_binary(
+    name = "jillclimb",
+    src = "main.rs",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//bin/local_storage",
+        "//jillclimb",
+        "@crates//anyhow",
+        "@crates//clap",
+        "@crates//tokio",
+    ],
+)

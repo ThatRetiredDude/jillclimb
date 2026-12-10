@@ -4,16 +4,18 @@
 
 use std::future::{Future, poll_fn};
 use std::io;
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
-use jillclimb_host::{Local, run};
+use jillclimb_host::{Local, RealmSlot, poll, run};
 use jillclimb_interpreter::{
-    Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, Fault, Goal, Host, Limit,
-    ModuleError, ModuleKey, ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy,
-    Program, Realm, Resource, SnapshotError, Value, compile,
+    Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, Fault, FuelPump,
+    FuelState, Goal, Host, Limit, ModuleError, ModuleKey, ModuleLoader, ModuleRequest,
+    ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm, Request, Resource,
+    SnapshotError, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -30,6 +32,7 @@ const ROOT: ModuleKey = ModuleKey(0);
 
 #[derive(Default)]
 struct Loader {
+    pump: FuelPump<RealmSlot<FuelState>>,
     pause: Mutex<Option<(Boundary, Action)>>,
     visits: AtomicUsize,
     cancelled: AtomicBool,
@@ -72,6 +75,13 @@ impl Loader {
 
 impl Host for Loader {
     type Error = io::Error;
+
+    fn refill(
+        &self,
+        request: Request,
+    ) -> impl Future<Output = Result<NonZeroUsize, PumpError>> + Send {
+        self.pump.refill(request)
+    }
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
@@ -294,11 +304,7 @@ fn trial(programs: &[Program<Vec<u8>>], policy: &Policy, boundary: Boundary, act
                 "{boundary:?} {action:?}"
             );
             assert!(after.budget().used(Resource::Fuel) > before.budget().used(Resource::Fuel));
-            for resource in [
-                Resource::Modules,
-                Resource::HostOperations,
-                Resource::MemoryBytes,
-            ] {
+            for resource in [Resource::Modules, Resource::MemoryBytes] {
                 assert_eq!(
                     after.budget().used(resource),
                     before.budget().used(resource)
@@ -343,28 +349,66 @@ fn suspended_requests() {
     }
 }
 
-/// Reject a zero allowance before invoking either loader service.
+/// Minimum memory grants admit the graph table and each borrowed module
+/// separately. Resuming preserves the active dependency and never repeats a load.
+#[test]
+fn grant_each_reachable_program() {
+    let programs = registry();
+    let host = Loader::default();
+    let mut policy = Policy::permissive();
+    policy.set(Resource::MemoryBytes, Limit::Finite(0));
+    let realm = Realm::new(&host, &policy);
+    let mut task = pin!(realm.execute_module(ROOT, &programs, &host));
+    assert!(poll(task.as_mut()).is_pending());
+    let table = host.pump.request().unwrap();
+    assert_eq!(table.request().resource, Resource::MemoryBytes);
+    assert_eq!(host.visits.load(Relaxed), 0);
+    table.grant(table.request().minimum).unwrap();
+    for (i, program) in programs.iter().enumerate() {
+        assert!(poll(task.as_mut()).is_pending());
+        let code = host.pump.request().unwrap();
+        assert_eq!(code.request().resource, Resource::MemoryBytes);
+        assert_eq!(code.request().minimum.get(), program.byte_len());
+        assert!(host.live.load(Relaxed));
+        assert_eq!(host.visits.load(Relaxed), i + 1);
+        code.grant(code.request().minimum).unwrap();
+    }
+    assert!(poll(task.as_mut()).is_pending());
+    let heap = host.pump.request().unwrap();
+    assert_eq!(heap.request().resource, Resource::MemoryBytes);
+    heap.grant(NonZeroUsize::new(8 * 1024 * 1024).unwrap())
+        .unwrap();
+    assert_eq!(run(task).unwrap(), Value::Undefined);
+    assert_eq!(host.visits.load(Relaxed), 3);
+    assert!(!host.live.load(Relaxed));
+    assert_eq!(script(&realm, "next(); read()"), Value::Number(41.0));
+}
+
+/// A zero allowance parks or rejects the turn before invoking either service.
 #[test]
 fn zero_limits() {
     let programs = registry();
     let host = Loader::default();
     for policy in [Policy::default(), Policy::permissive()] {
         for resource in [
-            Resource::SourceBytes,
-            Resource::BytecodeBytes,
             Resource::VerifyWork,
             Resource::Fuel,
             Resource::Modules,
-            Resource::HostOperations,
             Resource::MemoryBytes,
         ] {
             let mut restricted = policy.clone();
             restricted.set(resource, Limit::Finite(0));
             let realm = Realm::new(&host, &restricted);
-            assert!(matches!(
-                run(realm.execute_module(ROOT, &programs, &host)),
-                Err(ModuleError::Execution(ExecutionError::Fault(Fault::Exhausted(r)))) if r == resource
-            ));
+            if matches!(resource, Resource::Fuel | Resource::MemoryBytes) {
+                assert!(
+                    jillclimb_host::poll(realm.execute_module(ROOT, &programs, &host)).is_pending()
+                );
+            } else {
+                assert!(matches!(
+                    run(realm.execute_module(ROOT, &programs, &host)),
+                    Err(ModuleError::Execution(ExecutionError::Fault(Fault::Exhausted(r)))) if r == resource
+                ));
+            }
             assert_eq!(host.visits.load(Relaxed), 0);
         }
     }

@@ -790,7 +790,6 @@ fn mismatched_syntax_roles() {
             let error = lower_nodes(&mut budget, &altered).err();
             assert_eq!(error, Some(Fault::InvalidState), "{changed:?} in {source}");
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             let spent = budget.used(Resource::CompileWork);
             assert!(spent > 0);
 

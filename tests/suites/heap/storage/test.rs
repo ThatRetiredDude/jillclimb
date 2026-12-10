@@ -156,7 +156,6 @@ fn combined_peak() {
         assert_eq!(host.requests.load(Relaxed), 0);
         assert_eq!(heap.slot_count(), Ok(0));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -268,7 +267,8 @@ fn permuted_keys() {
     let host = Provider::default();
     let mut budget = Budget::new(&Policy::default());
     let mut heap = Heap::new();
-    ready(heap.reserve(&host, &mut budget, 8000, 2048)).unwrap();
+    let gap = usize::from(u16::MAX);
+    ready(heap.reserve(&host, &mut budget, 8000 + gap, 2048)).unwrap();
     let mut keys = Vec::new();
     for unit in 0..1024 {
         let name = heap.intern(&host, &mut budget, &[unit, 0xd800]).unwrap();
@@ -291,6 +291,11 @@ fn permuted_keys() {
             let key = keys[index];
             // Interleave the owners, except for a run exceeding the width
             // of every short link in the first object's history.
+            if round == 0 && i == 500 {
+                for _ in 0..gap {
+                    heap.create_symbol(&host, &mut budget, None).unwrap();
+                }
+            }
             let choice = usize::from((500..900).contains(&i) || i.is_multiple_of(3));
             let (owner, expected) = &mut tables[choice];
             if round == 1 {

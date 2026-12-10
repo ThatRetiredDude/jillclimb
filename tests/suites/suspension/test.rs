@@ -324,7 +324,6 @@ fn failed_requests() {
                     assert_eq!(store.len(), parked);
                     assert_eq!(*stack.top().unwrap().context, 3);
                     assert_eq!(stack.budget().used(Resource::Frames), parked + 1);
-                    assert_eq!(stack.budget().used(Resource::HostOperations), 0);
                     assert_eq!(stack.budget().used(Resource::MemoryBytes), bytes);
                     assert_eq!(host.state.live.load(SeqCst), bytes);
                     if !matches!(fail, Failure::Cancel) {
@@ -341,6 +340,34 @@ fn failed_requests() {
             }
         }
     }
+}
+
+/// Snapshot preflight borrows only the slot table and can stop between
+/// two parked frames without charging fuel or consuming either frame.
+#[test]
+fn inspect_parked_contexts() {
+    let host = Storage::default();
+    let mut budget = Budget::new(&Policy::default());
+    let mut store = Suspensions::new();
+    for owner in [FIRST, SECOND] {
+        run(store.restore(&host, &mut budget, image(owner))).unwrap();
+    }
+    let before = host.state.views.load(SeqCst);
+    assert!(
+        store
+            .any_context(&host, |&id| id == SECOND.index())
+            .unwrap()
+    );
+    assert_eq!(host.state.views.load(SeqCst), before + 1);
+    assert!(matches!(
+        store.any_context(&host, |_| {
+            host.state.cancelled.store(true, SeqCst);
+            false
+        }),
+        Err(Fault::Cancelled)
+    ));
+    assert_eq!(store.len(), 2);
+    assert_eq!(budget.used(Resource::Fuel), 0);
 }
 
 /// Cancellation from any stable host slice view leaves the caller and
@@ -387,8 +414,8 @@ fn cancelled_view() {
     }
 }
 
-/// Snapshot import rejects duplicate owners and charges live frames and
-/// snapshot work. Removing the middle entry cannot change guest identities.
+/// Restore rejects duplicate owners and accounts for live frames and storage.
+/// Removing the middle entry cannot change guest identities.
 #[test]
 fn restore() {
     let host = Storage::default();
@@ -411,12 +438,7 @@ fn restore() {
     assert!(store.is_empty());
     assert_eq!(budget.used(Resource::Frames), 0);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    for resource in [
-        Resource::SnapshotWork,
-        Resource::Frames,
-        Resource::MemoryBytes,
-        Resource::HostOperations,
-    ] {
+    for resource in [Resource::Frames, Resource::MemoryBytes] {
         let mut policy = Policy::permissive();
         policy.set(resource, Limit::Finite(0));
         let mut budget = Budget::new(&policy);
@@ -482,7 +504,7 @@ async fn decode(
         input,
         &FrameCheck::Owner,
         |input, _, saved| {
-            input.work(1)?;
+            input.check()?;
             let expected = image(saved.owner);
             if expected.arguments != saved.arguments || expected.registers != saved.registers {
                 return Err(SnapshotError::Invalid);
@@ -538,7 +560,7 @@ fn two_frames(policy: &Policy) -> (Tape, Checkpoint) {
 }
 
 /// Duplicate owners, invalid cursors, wrong lengths and malformed contents
-/// cannot leave an earlier frame, memory or host operation charged.
+/// cannot leave an earlier frame or memory charged.
 #[test]
 fn invalid_parked_records() {
     let policy = Policy::permissive();
@@ -610,11 +632,7 @@ fn snapshot_storage_boundaries() {
                     }
                 });
                 assert_eq!(host.state.live.load(SeqCst), 0);
-                for resource in [
-                    Resource::Frames,
-                    Resource::HostOperations,
-                    Resource::MemoryBytes,
-                ] {
+                for resource in [Resource::Frames, Resource::MemoryBytes] {
                     assert_eq!(budget.used(resource), 0);
                 }
                 host.state.cancelled.store(false, SeqCst);
@@ -658,19 +676,11 @@ fn cancellation_in_all_snapshot_views() {
                 "{at}"
             );
             assert_eq!(h.state.live.load(SeqCst), 0);
-            for resource in [
-                Resource::Frames,
-                Resource::HostOperations,
-                Resource::MemoryBytes,
-            ] {
+            for resource in [Resource::Frames, Resource::MemoryBytes] {
                 assert_eq!(b.used(resource), 0);
             }
         }
-        for (resource, bound) in [
-            (Resource::MemoryBytes, bytes),
-            (Resource::Frames, 2),
-            (Resource::HostOperations, 1),
-        ] {
+        for (resource, bound) in [(Resource::MemoryBytes, bytes), (Resource::Frames, 2)] {
             for limit in [0, bound - 1, bound, bound + 1] {
                 let h = Storage::default();
                 let mut data = clean.clone();
@@ -794,11 +804,7 @@ fn suspended_site_verification_is_transactional() {
                 }
             });
             assert_eq!(host.state.live.load(SeqCst), 0);
-            for resource in [
-                Resource::Frames,
-                Resource::HostOperations,
-                Resource::MemoryBytes,
-            ] {
+            for resource in [Resource::Frames, Resource::MemoryBytes] {
                 assert_eq!(budget.used(resource), 0);
             }
         }
@@ -862,7 +868,6 @@ fn verification_uses_original_budget_and_links_only_to_prior_entries() {
                     parked.discard(&host, &mut budget, SECOND).unwrap();
                 }
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(budget.used(Resource::Frames), 0);
                 assert_eq!(host.state.live.load(SeqCst), 0);
             }
@@ -892,7 +897,6 @@ fn retired_suspension_storage_latches_cancellation() {
             assert!(host.state.cancelled.swap(false, SeqCst));
             assert!(matches!(result, Err(Fault::Cancelled)), "action {action}");
             assert!(matches!(stack.budget().check(&host), Err(Fault::Cancelled)));
-            assert_eq!(stack.budget().used(Resource::HostOperations), 0);
             assert_eq!(
                 stack.budget().used(Resource::MemoryBytes),
                 host.state.live.load(SeqCst)

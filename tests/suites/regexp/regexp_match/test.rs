@@ -63,6 +63,44 @@ fn whole(source: &str, flags: &str, input: &str) -> Option<Range<usize>> {
     exec(source, flags, input, 0)?.remove(0)
 }
 
+/// A mandatory leading start assertion rules out retries at every later position.
+#[test]
+fn anchored_miss() {
+    let mut slots = Vec::new();
+    let re = pattern("(^ab|xy)", "", &mut slots);
+    assert_eq!(run(re, &units("xxy"), 0, 0).0.unwrap()[0], Some(1..3));
+    let re = pattern("(^ab)", "", &mut slots);
+    let short = run(re, &units("x"), 0, 0);
+    assert_eq!(short.0, None);
+    assert_eq!(run(re, &units("xababababab"), 0, 0), short);
+    assert_eq!(whole("(?m:^ab)", "", "x\nab"), Some(2..4));
+    assert_eq!(whole("(^z)?ab", "", "xab"), Some(1..3));
+    assert_eq!(whole("(?<=^x)ab", "", "xab"), Some(1..3));
+}
+
+/// Exact one-unit searches meter each visited unit and honor lastIndex.
+/// Sticky, case-folded and Unicode patterns retain their distinct semantics.
+#[test]
+fn exact_unit_search() {
+    let mut slots = Vec::new();
+    let re = pattern(r"\n", "g", &mut slots);
+    let input = units("a\nbc\nd");
+    assert_eq!(run(re, &input, 2, 0), (Some(vec![Some(4..5)]), 4));
+    assert_eq!(run(re, &input, 5, 0), (None, 2));
+    assert_eq!(run(re, &input, usize::MAX, 0), (None, 1));
+    let mut matcher = Matcher::new(re, &input, 2);
+    let mut remaining = 3usize;
+    let result = matcher.run(&mut [], || {
+        remaining = remaining.checked_sub(1).ok_or(Cancelled)?;
+        Ok(())
+    });
+    assert!(matches!(result, Err(Error::Work(Cancelled))));
+    assert_eq!(exec(r"\n", "y", "a\n", 0), None);
+    assert_eq!(whole("(?i:b)", "", "B"), Some(0..1));
+    assert_eq!(whole(r"\uDC00", "", "𐀀"), Some(1..2));
+    assert_eq!(whole(r"\uDC00", "u", "𐀀"), None);
+}
+
 /// Alternatives are left-biased, even when the chosen branch consumes less text.
 #[test]
 fn alternatives() {
@@ -464,4 +502,46 @@ fn negated_character_runs() {
         exec(r"(?<=^(.)([^:]{1,3}))$", "v", "🐛a🪺", 0),
         Some(vec![Some(5..5), Some(0..2), Some(2..5)])
     );
+}
+
+/// Pausing before every unit, including inside variable-length scans, preserves
+/// every capture and the exact amount of work across growth and backtracking.
+#[test]
+fn one_transition_at_a_time() {
+    for (source, flags, text) in [
+        (r"^(a+)+$", "", "aaaaaab"),
+        (r"^(?<x>a+)\k<x>$", "", "aaaa"),
+        (r"(?<=\1(a{2}))b", "", "aaaab"),
+        (r"([\q{🐛a|🐛}])\1", "v", "🐛a🐛a"),
+    ] {
+        let mut slots = Vec::new();
+        let re = pattern(source, flags, &mut slots);
+        let input = units(text);
+        let expected = run(re, &input, 0, 256);
+        let mut matcher = Matcher::new(re, &input, 0);
+        let mut frames = Vec::new();
+        let mut charged = 0;
+        let mut credit = false;
+        let found = loop {
+            let step = || {
+                let paid = std::mem::take(&mut credit);
+                charged += usize::from(paid);
+                assert!(charged <= expected.1);
+                Ok::<_, Infallible>(paid)
+            };
+            match matcher.advance(&mut frames, step).unwrap() {
+                None => credit = true,
+                Some(Outcome::NeedSpace(n)) => frames.resize(n, Frame::default()),
+                Some(Outcome::Matched(m)) => {
+                    break Some(
+                        (0..=re.captures())
+                            .map(|n| m.capture(n))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                Some(Outcome::NoMatch) => break None,
+            }
+        };
+        assert_eq!((found, charged), expected, "{source}");
+    }
 }

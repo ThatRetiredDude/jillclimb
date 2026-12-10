@@ -1,0 +1,11 @@
+load("//extensions:rust.bzl", "extension_library")
+
+extension_library(
+    name = "snapshot",
+    src = "lib.rs",
+    visibility = ["//extensions/wasm:__pkg__"],
+    deps = [
+        "//jillclimb",
+        "//willclimb",
+    ],
+)

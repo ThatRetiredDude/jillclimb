@@ -16,13 +16,85 @@ def _crate(target):
         return target[rust_common.test_crate_info].crate
     return target[rust_common.crate_info]
 
-def _check_core_paths(label, args, root, sysroot):
-    library = root + "/jillclimb/"
+# A top-level package can declare exactly one Rust policy. Core boundaries
+# require InterpreterTree; host crates require the checked flags from HostTree.
+InterpreterTree = provider(fields = ["prefix", "roots", "libraries"])
+_HostTree = provider(fields = ["prefix", "tests_only"])
+
+def _tree_root():
+    package = native.package_name()
+    if not package or "/" in package:
+        fail("declare a Rust tree in its top-level package")
+    rust_inventory()
+
+def _host_tree_impl(ctx):
+    return [
+        _HostTree(prefix = ctx.attr.prefix, tests_only = ctx.attr.tests_only),
+        DefaultInfo(files = ctx.attr._flags[DefaultInfo].files),
+    ]
+
+_host_tree = rule(
+    implementation = _host_tree_impl,
+    attrs = {
+        "prefix": attr.string(),
+        "tests_only": attr.bool(),
+        "_flags": attr.label(default = "//build:global_flags"),
+    },
+)
+
+def host_tree(tests_only = False):
+    """Allow host tools or tests under this package, including generated tools."""
+    _tree_root()
+    _host_tree(
+        name = "rust_tree",
+        prefix = native.module_name() + "_",
+        tests_only = tests_only,
+        testonly = tests_only,
+        visibility = ["//%s:__subpackages__" % native.package_name()],
+    )
+
+def _tree_impl(ctx):
+    tree = ctx.label.package
+    prefix = (ctx.attr.namespace or tree) + "_"
+    roots = []
+    for child in ctx.attr.subdirs:
+        if not child or child.startswith(".") or "/" in child:
+            fail("expected a child directory of //%s, got %r" % (tree, child))
+        roots.append(tree + "/" + child)
+    if not roots:
+        roots = [tree]
+    libraries = {path: prefix for path in roots}
+    for dep in ctx.attr.deps:
+        libraries.update(dep[InterpreterTree].libraries)
+    return [InterpreterTree(prefix = prefix, roots = roots, libraries = libraries)]
+
+_tree = rule(
+    implementation = _tree_impl,
+    attrs = {
+        "deps": attr.label_list(providers = [InterpreterTree]),
+        "namespace": attr.string(),
+        "subdirs": attr.string_list(),
+    },
+)
+
+def interpreter_tree(deps = [], namespace = "", subdirs = []):
+    """Declare which interpreter trees this tree may import, transitively."""
+    _tree_root()
+    _tree(
+        name = "rust_tree",
+        deps = deps,
+        namespace = namespace,
+        subdirs = subdirs,
+        visibility = ["//visibility:public"],
+    )
+
+def _check_core_paths(label, args, root, sysroot, tree):
+    libraries = {root + "/" + path + "/": prefix for path, prefix in tree.libraries.items()}
     profiler = root + "/build/toolchains/coverage"
     coverage = "-Cinstrument-coverage" in args
     for i, arg in enumerate(args):
         if arg.startswith("--extern"):
-            if not arg.startswith("--extern=jillclimb_") or not arg.split("=")[-1].startswith(library):
+            if not any([arg.startswith("--extern=" + prefix) and arg.split("=")[-1].startswith(path) for path, prefix in libraries.items()]):
                 fail("%s has an external interpreter dependency: %s" % (label, arg))
         elif arg == "-L":
             arg = args[i + 1]
@@ -31,20 +103,20 @@ def _check_core_paths(label, args, root, sysroot):
         elif arg.startswith("-L"):
             if coverage and arg in ["-Lcrate=" + profiler, "-Ldependency=" + profiler]:
                 continue
-            if not arg.startswith("-Ldependency=" + library):
+            if not any([(arg + "/").startswith("-Ldependency=" + path) for path in libraries]):
                 fail("%s has an unexpected interpreter search path: %s" % (label, arg))
         else:
             continue
         if ".." in arg.split("/"):
             fail("%s has a non-canonical interpreter path: %s" % (label, arg))
 
-def check_invocations(target, core_root = None):
+def check_invocations(target, prefix, core_root = None, tree = None):
     """Check the actions in the actual configuration, including Clippy and metadata builds."""
     crate = _crate(target)
     label = target.label
-    if not crate.name.startswith("jillclimb_") or crate.name.count("jillclimb_") != 1:
+    if not crate.name.startswith(prefix) or crate.name.count(prefix) != 1:
         fail("%s has invalid crate name %s" % (label, crate.name))
-    if crate.name.startswith("jillclimb_probe_") or crate.name == "jillclimb_typecheck_client":
+    if crate.name.startswith(prefix + "probe_") or crate.name == prefix + "typecheck_client":
         fail("%s uses a name reserved for compiler controls" % label)
     root = crate.output.root.path
     if core_root and root != core_root:
@@ -74,15 +146,19 @@ def check_invocations(target, core_root = None):
         if sorted(policy) != sorted(expected) or source != crate.root.path:
             fail("%s %s has unexpected compiler inputs: %s" % (label, kind, policy))
         if core_root:
-            _check_core_paths(label, args, root, sysroot)
+            _check_core_paths(label, args, root, sysroot, tree)
     if not ("Rustc" in found and "Clippy" in found):
         fail("%s must compile and run Clippy" % label)
 
 def _inventory_impl(ctx):
     entries = []
     roots = {}
-    for target in ctx.attr.host:
-        check_invocations(target)
+    if ctx.attr.host_tree:
+        policy = ctx.attr.host_tree[_HostTree]
+        if policy.tests_only and ctx.attr.non_tests:
+            fail("%s must be testonly in //%s" % (ctx.attr.non_tests, ctx.label.package))
+        for target in ctx.attr.host:
+            check_invocations(target, policy.prefix)
     for target in ctx.attr.host + ctx.attr.core:
         crate = _crate(target)
         source = crate.root.short_path
@@ -100,6 +176,8 @@ _inventory = rule(
         "core": attr.label_list(),
         "host": attr.label_list(aspects = [rust_clippy_aspect]),
         "sources": attr.label(),
+        "host_tree": attr.label(providers = [_HostTree]),
+        "non_tests": attr.string_list(),
     },
 )
 
@@ -109,30 +187,33 @@ def _finish_impl(name, visibility, children):
     prefix = "//" + package + "/" if package else "//"
     core = []
     host = []
+    host_tree = None
+    non_tests = []
     rules = native.existing_rules()
     for r in rules.values():
         rust = "crate_name" in r
         executable = r["kind"].endswith("_binary") or r["kind"] == "genrule" and r.get("executable", False)
-        if tree == "jillclimb" and executable:
-            fail("put build tools and generators under build/")
-        if tree == "tests" and (rust or executable) and not r.get("testonly", False):
-            fail("%s:%s must be testonly" % (package, r["name"]))
-        if not rust:
+        if not rust and not executable:
             continue
-        if tree == "jillclimb":
-            public = r["name"].removesuffix("_core_only")
-            if r["kind"] != "rust_library" or rules.get(public, {}).get("kind") != "_boundary":
-                fail("interpreter libraries must use the core-only boundary")
+        public = r["name"].removesuffix("_core_only")
+        if r["kind"] == "rust_library" and rules.get(public, {}).get("kind") == "_boundary":
             core.append(":" + public)
-        elif tree in ["build", "tests"]:
+            continue
+
+        # An executable or crate without a core boundary must belong to a
+        # declared host tree. Unknown trees have no matching policy target.
+        host_tree = "//%s:rust_tree" % tree
+        if not r.get("testonly", False):
+            non_tests.append(r["name"])
+        if rust:
             host.append(":" + r["name"])
-        else:
-            fail("unexpected Rust crate in //%s" % package)
     _inventory(
         name = name,
         children = [prefix + child + ":" + name for child in children],
         core = core,
         host = host,
+        host_tree = host_tree,
+        non_tests = non_tests,
         sources = ":_rust_sources",
         tags = ["manual"],
         testonly = True,
@@ -180,8 +261,9 @@ def _test_impl(ctx):
         if name in crates:
             failures.append("%s and %s share crate name %s" % (crates[name], label, name))
         crates[name] = label
-    if crates.get("jillclimb_interpreter") != Label("//jillclimb"):
-        failures.append("expected public crate jillclimb_interpreter at //jillclimb")
+    for label, name in ctx.attr.facades.items():
+        if crates.get(name) != Label(label):
+            failures.append("expected public crate %s at %s" % (name, label))
     return [AnalysisTestResultInfo(
         success = not failures,
         message = "\n".join(failures) if failures else "%d unique first-party crate names" % len(crates),
@@ -189,15 +271,19 @@ def _test_impl(ctx):
 
 _inventory_test = rule(
     implementation = _test_impl,
-    attrs = {"inventory": attr.label(providers = [_Inventory], mandatory = True)},
+    attrs = {
+        "inventory": attr.label(providers = [_Inventory], mandatory = True),
+        "facades": attr.string_dict(mandatory = True),
+    },
     analysis_test = True,
 )
 
-def crate_inventory_test(name):
+def crate_inventory_test(name, facades):
     """Cover every package in the checkout."""
     rust_inventory()
     _inventory_test(
         name = name,
         inventory = ":_rust_inventory",
+        facades = facades,
         size = "small",
     )

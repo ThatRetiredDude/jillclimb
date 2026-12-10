@@ -15,7 +15,7 @@ use jillclimb_intrinsic::{TypedArrayMethod, WellKnownSymbol};
 use jillclimb_iterator_record::Record;
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_typed_create::Layout;
 use jillclimb_typed_items::{Items, Source};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -71,7 +71,7 @@ impl Method {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        views.budget.charge(views.host, Resource::Fuel, 1)?;
+        views.budget.charge_fuel(views.host, 1).await?;
         let Some(target) = target else {
             return Ok(TYPE);
         };
@@ -116,7 +116,7 @@ impl Resume {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        views.budget.charge(views.host, Resource::Fuel, 1)?;
+        views.budget.charge_fuel(views.host, 1).await?;
         match self.0 {
             Phase::Constructor(next) => {
                 let step = pin!(next.resume(views, call, result)).await?;

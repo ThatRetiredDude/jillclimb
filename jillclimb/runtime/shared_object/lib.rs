@@ -5,7 +5,7 @@ use core::convert::Infallible;
 
 use jillclimb_buffers::{BindError, BufferHost, BufferId, Buffers, SharedId};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
-use jillclimb_policy::{Budget, Fault, Resource, Stop};
+use jillclimb_policy::{Budget, Fault, Stop};
 use jillclimb_value::{ObjectId, Value};
 
 /// Only an isolated argument can request attachment. A live external block
@@ -100,7 +100,7 @@ pub struct SharedRequest {
 impl SharedRequest {
     /// Recheck the argument, including its backing, after host suspension.
     /// An idle embedder alone may rebind dormant snapshot identities.
-    pub fn apply<H>(
+    pub async fn apply<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -112,13 +112,14 @@ impl SharedRequest {
         H: HeapHost + BufferHost,
     {
         self.attach(host, budget, heap, buffers, args)
+            .await
             .map_err(|error| match error.reason() {
                 Ok(reason) => Fault::SharedBinding(reason),
                 Err(fault) => fault.widen(),
             })
     }
 
-    fn attach<H>(
+    async fn attach<H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -137,14 +138,14 @@ impl SharedRequest {
         if args.get(index) != Some(&Value::Object(object)) {
             return Err(BindError::WrongArgument);
         }
-        let id = eligible(host, budget, heap, object)?;
+        let id = eligible(host, budget, heap, object).await?;
         if id != buffer {
             return Err(BindError::WrongArgument);
         }
         if buffers.shared_id(host, id)?.is_some() {
             return Err(BindError::AlreadyBound);
         }
-        buffers.bind(host, budget, id, self.key)?;
+        buffers.bind(host, budget, id, self.key).await?;
         Ok(object)
     }
 }
@@ -158,7 +159,7 @@ struct Argument {
 
 /// Registrations belong to a block and byte offset. Replacing a block
 /// with an outstanding local wait would orphan the waiter.
-pub fn eligible<H>(
+pub async fn eligible<H>(
     host: &H,
     budget: &mut Budget,
     heap: &Heap<H>,
@@ -172,7 +173,7 @@ where
         return Err(BindError::WrongKind);
     };
     for slot in 0..heap.slot_count_compact()? {
-        budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
+        budget.fuel(host, 1).await.map_err(Stop::fault)?;
         if let Some(ObjectKind::Promise(promise)) = heap.object_at_compact(slot)?
             && promise.waiter().is_some_and(|wait| wait.buffer == object)
         {

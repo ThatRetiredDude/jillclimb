@@ -7,10 +7,12 @@ use core::pin::pin;
 
 use jillclimb_parser::ParseError;
 
+pub use climb_fuel_pump::{FuelLock, FuelPump, FuelState, FuelTicket, GrantError};
 pub use jillclimb_bigint_store::BigIntHost;
 pub use jillclimb_bootstrap::Pristine;
 pub use jillclimb_buffers::{
     BindError, BindingError, BufferHost, BufferSlot, SharedError, SharedId, SharedMemory,
+    SharedToken,
 };
 pub use jillclimb_builtin::{JsonHost, JsonRecord, MatchFrame, MatchHost};
 pub use jillclimb_bytecode as bytecode;
@@ -39,19 +41,19 @@ pub use jillclimb_module_graph::{
 pub use jillclimb_parser::{
     Kind, Node, ParseFrame, ParseHost, PatternHost, PatternSlot, RegExpSyntax, Tree,
 };
-pub use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource, Stop};
+pub use jillclimb_policy::{
+    Budget, Capability, Fault, Host, Limit, Policy, PumpError, Request, Resource, Stop,
+};
 pub use jillclimb_programs::{ProgramHost, ProgramSlot};
 pub use jillclimb_shared_wait::{WaitQueue, WaitSignal, WaitSlot};
 pub use jillclimb_snapshot::{
-    Atom, Checkpoint, LayoutError as SnapshotLayoutError, MigrationError as SnapshotMigrationError,
-    MigrationIssue as SnapshotMigrationIssue, Reader as SnapshotReader, RealmSchema,
-    Section as SnapshotSection, SnapshotAnchor, SnapshotError, SnapshotOrigin, SnapshotRecordError,
-    SnapshotRevision, SnapshotVersion, Store, Writer as SnapshotWriter, WriterLayout,
+    Atom, Checkpoint, Reader as SnapshotReader, SNAPSHOT_VERSION, SnapshotError,
+    SnapshotRecordError, Writer as SnapshotWriter,
 };
 pub use jillclimb_suspension::{Slot as SuspensionSlot, SuspensionHost};
 pub use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 pub use jillclimb_vm::{
-    ExecutionError, Lock, ModuleError, Realm, Runtime, Timeout, UnhandledRejections,
+    ExecutionError, Lock, ModuleError, ObjectHandle, Realm, Runtime, Timeout, UnhandledRejections,
 };
 pub use jillclimb_vm_call::Activation;
 

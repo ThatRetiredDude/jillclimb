@@ -9,7 +9,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic};
 use jillclimb_length::array_length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 // Poll into one result slot to bound the size of the native frame.
@@ -56,7 +56,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() && method != ArrayMethod::Constructor {
         return Ok(TYPE_ERROR);
     }
@@ -221,7 +221,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(reason) => {

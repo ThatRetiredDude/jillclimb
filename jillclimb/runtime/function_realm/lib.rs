@@ -30,8 +30,8 @@ where
     })
 }
 
-/// Enqueue and restore use the same callback selection with different
-/// work meters. Revocation erases the target's identity, so only the
+/// Enqueue and restore use the same callback selection. Restore polls
+/// cancellation. Revocation erases the target's identity, so only the
 /// caller at enqueue time can choose the fallback realm.
 pub fn job<H, E>(
     heap: &Heap<H>,

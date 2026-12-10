@@ -10,7 +10,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::HeapHost;
 use jillclimb_intrinsic::TypedArrayMethod;
 use jillclimb_length::Length;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
@@ -98,7 +98,7 @@ impl Resume {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        views.budget.charge(views.host, Resource::Fuel, 1)?;
+        views.budget.charge_fuel(views.host, 1).await?;
         let returned = match result {
             Ok(value) => value,
             Err(value) => return Ok(CallStep::Complete(BuiltinStep::Throw(value))),

@@ -191,7 +191,6 @@ fn registration_rolls_back_on_exhaustion() {
             invocation,
         ));
         assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         let mut inspection = Budget::new(&Policy::permissive());
         assert!(
             heap.find(&Local, &mut inspection, &b"true".map(u16::from))

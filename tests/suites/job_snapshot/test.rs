@@ -297,7 +297,7 @@ impl Instance {
                 0,
                 |_| false,
                 |input, heap, id| {
-                    input.work(1)?;
+                    input.check()?;
                     Ok(matches!(heap.kind(id)?,ObjectKind::Builtin(b) if b.is_constructor()))
                 }
             ));
@@ -313,7 +313,6 @@ impl Instance {
                 }
             }
         };
-        assert_eq!(instance.budget.used(Resource::HostOperations), 0);
         if result.is_err() {
             assert_eq!(instance.budget.used(Resource::MemoryBytes), bytes);
             assert_eq!(instance.budget.used(Resource::Jobs), 0);
@@ -546,11 +545,7 @@ fn changed_views_preserve_queue_and_charges() {
                 ready(instance.jobs.reserve(&host, &mut instance.budget)),
                 Err(Fault::Capacity)
             ));
-            for resource in [
-                Resource::Jobs,
-                Resource::MemoryBytes,
-                Resource::HostOperations,
-            ] {
+            for resource in [Resource::Jobs, Resource::MemoryBytes] {
                 assert_eq!(
                     instance.budget.used(resource),
                     control.budget.used(resource)
@@ -577,7 +572,6 @@ fn cancellation_during_job_buffer_retirement() {
             ready(instance.jobs.reserve(&host, &mut instance.budget)),
             Err(Fault::Cancelled)
         ));
-        assert_eq!(instance.budget.used(Resource::HostOperations), 0);
         assert_eq!(instance.budget.used(Resource::Jobs), 2);
         let added = instance.jobs.capacity() - previous;
         assert!(added > 0);
@@ -1057,7 +1051,6 @@ fn request_reservations_and_fifo() {
             if result.is_err() {
                 assert_eq!(budget.used(Resource::Jobs), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
             let mut restored = result?;
             input.finish()?;

@@ -18,7 +18,7 @@ use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     Capability, Checkpoint, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
     Fault, Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleError, ModuleKey,
-    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ObjectId, PatternHost, Policy,
+    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, ObjectHandle, PatternHost, Policy,
     Program, Realm, Resource, Runtime, SnapshotError, Value, compile, export_cache, import_cache,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -131,7 +131,6 @@ impl Image {
     {
         let mut data = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut data).unwrap();
-        assert_eq!(checkpoint.budget().used(Resource::HostOperations), 0);
         Self { data, checkpoint }
     }
 
@@ -435,7 +434,7 @@ fn seed() -> u32 {
     }
 }
 
-fn relay_job(realm: &Realm<'_, Relay>, relay: ObjectId) {
+fn relay_job(realm: &Realm<'_, Relay>, relay: ObjectHandle<'_>) {
     let mut job = pin!(realm.run_next_job());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(job.as_mut().poll(&mut cx).is_pending());
@@ -486,7 +485,7 @@ fn replay_relay(
     let images =
         [Encoding::Fixed, Encoding::Varint].map(|encoding| Image::capture(&realm, encoding));
     let before = host.effects.lock().unwrap().clone();
-    let complete = |host: &Relay, realm: &Realm<'_, Relay>| {
+    let complete = |host: &Relay, realm: &Realm<'_, Relay>, relay: ObjectHandle<'_>| {
         realm.bind_function(relay, Some(service)).unwrap();
         for _ in prefix..2 {
             relay_job(realm, relay);
@@ -498,7 +497,7 @@ fn replay_relay(
         let trace = realm.with_string(id, String::from_utf16).unwrap().unwrap();
         format!("{trace}|{}", *host.effects.lock().unwrap())
     };
-    let expected = complete(&host, &realm);
+    let expected = complete(&host, &realm, relay);
     let end = Image::capture(&realm, Encoding::Fixed);
     for image in images {
         assert_eq!(image.checkpoint.budget().used(Resource::Jobs), 2 - prefix);
@@ -507,6 +506,7 @@ fn replay_relay(
         for revoke in [false, true] {
             let denied = image.restore(&target, policy);
             if revoke {
+                let relay = denied.trusted_restored_object(relay.id()).unwrap();
                 denied.bind_function(relay, Some(service)).unwrap();
                 denied.bind_function(relay, None).unwrap();
             }
@@ -520,7 +520,14 @@ fn replay_relay(
         }
         let restored = image.restore(&target, policy);
         *target.effects.lock().unwrap() = before.clone();
-        assert_eq!(complete(&target, &restored), expected);
+        assert_eq!(
+            complete(
+                &target,
+                &restored,
+                restored.trusted_restored_object(relay.id()).unwrap()
+            ),
+            expected
+        );
         end.check_final(&restored, &expected);
     }
     expected
@@ -800,7 +807,6 @@ fn namespace_host_grants() {
             ] {
                 policy.set(Resource::Modules, Limit::Finite(2));
                 policy.set(Resource::Jobs, Limit::Finite(2));
-                policy.set(Resource::HostOperations, Limit::Finite(1));
                 let [first, second] = [&fresh, &cached].map(|programs| {
                     replay_relay(programs, &policy, prefix, ExtensionId::new(service))
                 });

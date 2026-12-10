@@ -1,0 +1,55 @@
+load("//build:rust.bzl", "host_binary", "host_library")
+load(":defs.bzl", "benchmark_test")
+
+config_setting(
+    name = "profile",
+    define_values = {"jillclimb_callgrind": "true"},
+    visibility = ["//visibility:public"],
+)
+
+host_binary(
+    name = "sample",
+    testonly = True,
+    src = "sample.rs",
+    tags = ["manual"],
+    visibility = ["//tests/benchmarks:__subpackages__"],
+    deps = [":benchmarks"],
+)
+
+host_library(
+    name = "benchmarks",
+    testonly = True,
+    src = "lib.rs",
+    visibility = ["//tests/benchmarks:__subpackages__"],
+    deps = [
+        "//extensions/wasm",
+        "//jillclimb",
+        "//tests/benchmarks/callgrind",
+        "//tests/conformance/embedder/services",
+        "//tests/conformance/host",
+        "//tests/suites/wasm_js_host",
+        "@crates//miniz_oxide",
+    ],
+)
+
+test_suite(
+    name = "all_suites",
+    tags = ["manual"],
+    tests = [
+        "//tests/benchmarks/boa",
+        "//tests/benchmarks/jetstream3",
+        "//tests/benchmarks/jetstream3/wasm",
+        "//tests/benchmarks/sunspider",
+    ],
+)
+
+benchmark_test(
+    name = "runner_test",
+    src = "test.rs",
+    data = ["@benchmark_boa//:manifest.tsv"],
+    env = {"MANIFEST": "$(rootpath @benchmark_boa//:manifest.tsv)"},
+    deps = [
+        ":benchmarks",
+        "//tests/suites/wasm_host",
+    ],
+)

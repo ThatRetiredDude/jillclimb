@@ -2,9 +2,7 @@
 #![cfg(test)]
 
 use jillclimb_host::{Local, run};
-use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
-};
+use jillclimb_interpreter::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
 
 fn check(cases: &[(&str, Value)]) {
     let policy = Policy::default();
@@ -149,10 +147,7 @@ fn empty_loop_spends_fuel() {
         let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
         let realm = Realm::new(&Local, &policy);
         for _ in 0..2 {
-            assert!(matches!(
-                run(realm.execute(&program)),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
+            assert!(jillclimb_host::poll(realm.execute(&program)).is_pending());
         }
     }
 }

@@ -153,7 +153,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() && method != NumberMethod::Constructor {
         return Ok(TYPE);
     }
@@ -211,7 +211,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     match state.0 {
         Next::Convert(state, input) => {
             let step = pin!(jillclimb_primitive::resume(

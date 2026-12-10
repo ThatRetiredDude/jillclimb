@@ -12,7 +12,7 @@ use jillclimb_descriptor_value::Exposure;
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_property::{Change, Descriptor, Kind, Partial};
 use jillclimb_proxy_trap::{Method, reflect};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -416,7 +416,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Some(slots) = slots else {
         return Ok(TYPE_ERROR);
     };
@@ -445,7 +445,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let (Ok(value) | Err(value)) = result;
     heap.check_value(value)?;
     if result.is_err() {

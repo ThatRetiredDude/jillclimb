@@ -123,7 +123,7 @@ fn primitives() {
     }).result.unwrap();
 }
 
-/// A name alone cannot spoof an intrinsic exception. Source quotas cannot
+/// A name alone cannot spoof an intrinsic exception. Parse work limits cannot
 /// masquerade as early errors or catchable guest exceptions.
 #[test]
 fn phases() {
@@ -141,8 +141,8 @@ fn phases() {
         Err(Error::Throw(None, _))
     ));
     assert!(matches!(
-        engine.script(&" ".repeat(1_048_577)),
-        Err(Error::Quota(Resource::SourceBytes))
+        Subject::with_parse_work(4).unwrap().script("false"),
+        Err(Error::Quota(Resource::ParseWork))
     ));
 }
 
@@ -419,10 +419,10 @@ fn final_rejection_state_and_terminal_faults() {
     assert!(cancelled.withheld().is_none());
 }
 
-/// Charge the final observation to the original finite budget. One unit
-/// short, the returned value remains available for audit without credit.
+/// One unit short, the host cancels execution without reporting a
+/// completion. At the boundary, passive inspections cost no guest fuel.
 #[test]
-fn terminal_scan_budget() {
+fn execution_credit_boundary() {
     let script = "let i = 0; while (i < 256) i++; i;";
     let mut low = 0;
     let mut high = 1_000_000;
@@ -438,10 +438,7 @@ fn terminal_scan_budget() {
         .unwrap()
         .run(Grants::default(), |s| s.script(script));
     assert!(matches!(short.result, Err(Error::Quota(Resource::Fuel))));
-    assert!(matches!(
-        short.withheld(),
-        Some(Ok(Observed::Number(256.0)))
-    ));
+    assert!(short.withheld().is_none());
     let exact = Subject::with_fuel(high).unwrap().script(script).unwrap();
     assert!(matches!(exact, Observed::Number(256.0)));
 }
@@ -721,12 +718,12 @@ fn failed_prelude() {
     assert!(matches!(run.result, Err(Error::Setup(_))), "{run:?}");
 }
 
-/// Long conformance assertions keep the default source limit and capability checks.
-/// An explicit zero fuel budget still refuses setup.
+/// Long conformance assertions and sources still respect capability checks.
+/// Zero CPU credit allows setup and prevents guest execution.
 #[test]
 fn profile_fuel() {
     assert!(matches!(
-        Subject::with_fuel(0),
+        Subject::with_fuel(0).unwrap().script("1"),
         Err(Error::Quota(Resource::Fuel))
     ));
     let subject = Subject::new().unwrap();
@@ -739,7 +736,7 @@ fn profile_fuel() {
         Err(Error::Denied(Capability::StringCompilation))
     ));
     assert!(matches!(
-        subject.script(&" ".repeat(1_048_577)),
-        Err(Error::Quota(Resource::SourceBytes))
+        subject.script(&format!("{}3", " ".repeat(1 << 20))),
+        Ok(Observed::Number(3.0))
     ));
 }

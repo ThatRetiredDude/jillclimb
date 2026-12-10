@@ -129,7 +129,6 @@ fn embedding_error_sources() {
     let fault = wrapped.source().unwrap();
     assert!(fault.is::<Fault<fmt::Error>>());
     assert!(fault.source().unwrap().is::<fmt::Error>());
-    assert_eq!(meter.used(Resource::HostOperations), 0);
     meter.check(&Services).unwrap();
     let exhausted = meter.charge(&Services, Resource::Fuel, 1).unwrap_err();
     meter.invalidate();
@@ -177,7 +176,6 @@ fn failed_transfer_drops_temporary_storage() {
         );
         assert_eq!(Arc::strong_count(&slot), 1);
         assert_eq!(guard.used(bytes), 0);
-        assert_eq!(guard.used(Resource::HostOperations), 0);
         drop(guard);
         assert_eq!(meter.check(&Services), Err(Fault::Overflow));
 

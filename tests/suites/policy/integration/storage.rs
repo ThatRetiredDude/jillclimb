@@ -415,8 +415,8 @@ fn installation_storage() {
             let install = async {
                 let parent = pin!(realm.install(None, "hooks", HostBinding::Object)).await?;
                 let id = pin!(realm.install(Some(parent), &name, binding)).await?;
-                let property = realm.inspect_ordinary(parent, &key)?.unwrap();
-                assert_eq!(property.value(), OwnValue::Data(Value::Object(id)));
+                let property = realm.inspect_object(parent, &key)?.unwrap();
+                assert_eq!(property.value(), OwnValue::Data(Value::Object(id.id())));
                 realm.bind_function(id, None)
             };
             let busy = || {

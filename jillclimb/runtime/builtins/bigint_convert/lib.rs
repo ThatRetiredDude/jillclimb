@@ -6,7 +6,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::mem;
 
-use jillclimb_bigint::{BigInt, Error};
+use jillclimb_bigint::{BigInt, Error, Work};
 use jillclimb_binary_round::Magnitude;
 use jillclimb_character::{LiteralRadix, is_line_terminator, is_white_space};
 
@@ -74,20 +74,14 @@ impl<'a> StringDigits<'a> {
         tick: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Option<Self>, ParseError<E>> {
         tick().map_err(ParseError::Interrupted)?;
-        while let Some((&unit, rest)) = input.split_first() {
-            if !space(unit) {
-                break;
-            }
+        while let Some(rest) = trim_unit(input) {
             tick().map_err(ParseError::Interrupted)?;
             input = rest;
         }
-        while let Some((&unit, rest)) = input.split_last() {
-            if !space(unit) {
-                break;
-            }
-            tick().map_err(ParseError::Interrupted)?;
-            input = rest;
-        }
+        Self::trimmed(input)
+    }
+
+    fn trimmed<E>(input: &'a [u16]) -> Result<Option<Self>, ParseError<E>> {
         let Some((&first, rest)) = input.split_first() else {
             return Ok(None);
         };
@@ -266,21 +260,36 @@ pub const fn parse_capacity(input_len: usize) -> usize {
 
 /// `StringToBigInt` on UTF-16. `InvalidSyntax` means unordered for
 /// relations, unequal for loose equality, and `SyntaxError` in `ToBigInt`.
-pub fn parse<'a, E>(
-    input: &[u16],
+pub async fn parse<'a, E>(
+    mut input: &[u16],
     output: &'a mut [u32],
-    tick: &mut impl FnMut() -> Result<(), E>,
+    tick: &mut impl Work<E>,
 ) -> Result<BigInt<'a>, Error<E>> {
+    tick.step().await.map_err(Error::Interrupted)?;
+    while let Some(rest) = trim_unit(input) {
+        tick.step().await.map_err(Error::Interrupted)?;
+        input = rest;
+    }
     let Some(StringDigits {
         negative,
         radix,
         body,
-    }) = StringDigits::new(input, tick)?
+    }) = StringDigits::trimmed(input)?
     else {
         return Ok(BigInt::ZERO);
     };
-    let len = digits(body, radix, false, output, tick)?;
-    BigInt::finish(negative, output.get(..len).ok_or(Error::Capacity)?, tick)
+    let mut len = 0;
+    for &unit in body {
+        tick.step().await.map_err(Error::Interrupted)?;
+        let mut carry = digit(unit, radix).ok_or(Error::InvalidSyntax)?;
+        let (words, spare) = output.split_at_mut_checked(len).ok_or(Error::Capacity)?;
+        for word in words {
+            tick.step().await.map_err(Error::Interrupted)?;
+            carry = accumulate(word, radix, carry);
+        }
+        len = extend(spare, carry, len)?;
+    }
+    BigInt::normalize(negative, output.get(..len).ok_or(Error::Capacity)?, tick).await
 }
 
 /// `StringToBigInt` followed by reduction modulo 2⁶⁴, without storage.
@@ -392,7 +401,16 @@ where
     {
         return Err(Error::InvalidSyntax);
     }
-    digits(body, radix, true, output, tick)
+    digits(body, radix, output, tick)
+}
+
+fn trim_unit(input: &[u16]) -> Option<&[u16]> {
+    let (&first, rest) = input.split_first()?;
+    if space(first) {
+        return Some(rest);
+    }
+    let (&last, rest) = input.split_last()?;
+    space(last).then_some(rest)
 }
 
 fn space(unit: u16) -> bool {
@@ -420,7 +438,6 @@ fn digit(unit: u16, radix: LiteralRadix) -> Option<u32> {
 fn digits<T, W, E>(
     input: &[T],
     radix: LiteralRadix,
-    separators: bool,
     output: &mut [W],
     tick: &mut impl FnMut() -> Result<(), E>,
 ) -> Result<usize, Error<E>>
@@ -433,7 +450,7 @@ where
     for &unit in input {
         tick().map_err(Error::Interrupted)?;
         let unit = unit.into();
-        if unit == u16::from(b'_') && separators && !needs_digit {
+        if unit == u16::from(b'_') && !needs_digit {
             needs_digit = true;
             continue;
         }
@@ -442,19 +459,34 @@ where
         let (words, spare) = output.split_at_mut_checked(len).ok_or(Error::Capacity)?;
         for word in words {
             tick().map_err(Error::Interrupted)?;
-            let (digit, next) = word.read().carrying_mul(u32::from(radix.base()), carry);
-            *word = W::encode(digit);
-            carry = next;
+            carry = accumulate(word, radix, carry);
         }
-        if carry != 0 {
-            *spare.first_mut().ok_or(Error::Capacity)? = W::encode(carry);
-            len = len.checked_add(1).ok_or(Error::SizeOverflow)?;
-        }
+        len = extend(spare, carry, len)?;
     }
     if needs_digit {
         return Err(Error::InvalidSyntax);
     }
     Ok(len)
+}
+
+fn accumulate<W>(word: &mut W, radix: LiteralRadix, carry: u32) -> u32
+where
+    W: Limb,
+{
+    let (digit, next) = word.read().carrying_mul(u32::from(radix.base()), carry);
+    *word = W::encode(digit);
+    next
+}
+
+fn extend<W, E>(spare: &mut [W], carry: u32, len: usize) -> Result<usize, Error<E>>
+where
+    W: Limb,
+{
+    if carry == 0 {
+        return Ok(len);
+    }
+    *spare.first_mut().ok_or(Error::Capacity)? = W::encode(carry);
+    len.checked_add(1).ok_or(Error::SizeOverflow)
 }
 
 /// Sufficient UTF-16 units for `BigInt::toString`, including the sign.

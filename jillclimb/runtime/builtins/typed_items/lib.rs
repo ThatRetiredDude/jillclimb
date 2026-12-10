@@ -9,7 +9,7 @@ use jillclimb_call::{Arguments, BuiltinStep, CallStep};
 use jillclimb_heap::HeapHost;
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_view_access::Views;
@@ -69,7 +69,7 @@ impl Items {
     {
         views.budget.check(views.host)?;
         while self.index < self.count {
-            views.budget.charge(views.host, Resource::Fuel, 1)?;
+            views.budget.charge_fuel(views.host, 1).await?;
             let value = match input {
                 Input::Next => {
                     let step = pin!(self.read(views, list)).await?;

@@ -13,7 +13,7 @@ use jillclimb_heap::{Heap, HeapHost};
 use jillclimb_intrinsic::{ArrayMethod, Intrinsic};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, Value};
 
@@ -255,7 +255,7 @@ impl Edit {
             updated,
         } = self.plan;
         loop {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let range = match self.next {
                 Task::First => {
                     let (from, count, mode) = if copy {

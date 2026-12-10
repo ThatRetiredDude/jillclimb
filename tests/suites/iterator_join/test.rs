@@ -181,16 +181,10 @@ fn result_memory_limit() {
         );
         let code = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
         let limited = Realm::new(&Local, &policy);
-        let outcome = run(limited.execute(&code));
         if succeeds {
-            assert_eq!(outcome.unwrap(), Value::Boolean(true));
+            assert_eq!(run(limited.execute(&code)).unwrap(), Value::Boolean(true));
         } else {
-            assert!(matches!(
-                outcome,
-                Err(ExecutionError::Fault(Fault::Exhausted(
-                    Resource::MemoryBytes
-                )))
-            ));
+            assert!(jillclimb_host::poll(limited.execute(&code)).is_pending());
             let full = Realm::new(&Local, &Policy::permissive());
             assert_eq!(run(full.execute(&code)).unwrap(), Value::Boolean(true));
         }

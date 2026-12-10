@@ -116,9 +116,9 @@ async fn double(
     table
         .create(host, budget, 2, |table, dest, budget| {
             let one = table.get(BigIntId::new(1)).map_err(Error::Interrupted)?;
-            Arithmetic::Add.apply(one, one, dest, &mut || {
+            finish(Arithmetic::Add.apply(one, one, dest, &mut || {
                 budget.charge(host, Resource::Fuel, 1)
-            })
+            }))
         })
         .await
 }
@@ -203,7 +203,6 @@ fn retained(table: &BigInts<TestHost>, budget: &Budget) {
     assert_eq!(table.get(BigIntId::new(1)).unwrap().limbs(), [1]);
     assert!(!table.contains(BigIntId::new(2)));
     assert_eq!(budget.used(Resource::MemoryBytes), 8);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
 /// Invalid capacity and host failure at either reservation preserve the table,
@@ -236,8 +235,8 @@ fn host_failure() {
     }
 }
 
-/// Dropping a suspended request or cancelling during suspension tears down
-/// both reservations. Cancellation stays latched even for trusted code.
+/// Dropping a suspended request or cancelling during suspension releases
+/// provisional storage. Cancellation stays latched even for trusted code.
 #[test]
 fn suspension() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -365,6 +364,115 @@ fn restore() {
     assert_eq!(host.calls.load(Relaxed), 0);
 }
 
+/// Index growth must pay to initialize all words before asking the host
+/// to allocate them, even when there is enough fuel to search the table.
+#[test]
+fn growth_checks_fuel_before_allocation() {
+    let host = TestHost::default();
+    let mut policy = Policy::permissive();
+    policy.set(Resource::Fuel, Limit::Finite(10_000));
+    let mut budget = Budget::new(&policy);
+    let mut table = BigInts::new();
+    for i in 1..=32 {
+        finish(table.intern64(&host, &mut budget, i, false)).unwrap();
+    }
+    let calls = host.calls.load(Relaxed);
+    let spend = 10_000 - budget.used(Resource::Fuel) - 128;
+    budget.charge(&host, Resource::Fuel, spend).unwrap();
+    assert_eq!(
+        finish(table.intern64(&host, &mut budget, 33, false)),
+        Err(Fault::Exhausted(Resource::Fuel))
+    );
+    assert_eq!(host.calls.load(Relaxed), calls);
+}
+
+/// Rebuilding the index preserves IDs, future charges and duplicate rejection.
+#[test]
+fn restore_indexed() {
+    for policy in [Policy::bounded(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut table = BigInts::new();
+        for i in 1..=1000 {
+            let id = finish(table.intern64(&host, &mut budget, u64::from(i), false)).unwrap();
+            assert_eq!(id, BigIntId::new(i));
+        }
+        // Both allocation count and metered work exclude a full copy per insert.
+        assert!(host.calls.load(Relaxed) < 64);
+        assert!(budget.used(Resource::Fuel) < 100_000);
+        let (mut stream, checkpoint) = save(&host, &budget, &table);
+        let mut corrupt = stream.clone();
+        let (mut input, mut copied) =
+            Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+        let mut restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
+        input.finish().unwrap();
+        for i in [-1, 500, i128::MIN, i128::MAX, 1, -1] {
+            let id = finish(table.intern_i128(&host, &mut budget, i)).unwrap();
+            assert_eq!(
+                finish(restored.intern_i128(&host, &mut copied, i)).unwrap(),
+                id
+            );
+        }
+        for &resource in Resource::ALL {
+            assert_eq!(budget.used(resource), copied.used(resource));
+        }
+        corrupt.0[8] = corrupt.0[5];
+        let (mut input, mut copied) =
+            Decoder::new(&host, &mut corrupt, &checkpoint, &policy, 1).unwrap();
+        assert!(matches!(
+            finish(BigInts::read_snapshot(&host, &mut copied, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        assert_eq!(copied.used(Resource::MemoryBytes), 0);
+    }
+}
+
+/// Dropped or rejected provisional writes leave both the ID and bucket reusable.
+#[test]
+fn discard_indexed_append() {
+    for policy in [Policy::bounded(), Policy::permissive()] {
+        let host = TestHost::default();
+        let mut budget = Budget::new(&policy);
+        let mut table = BigInts::new();
+        for i in 1..=33 {
+            finish(table.intern64(&host, &mut budget, i, false)).unwrap();
+        }
+        let allocated = host.calls.load(Relaxed);
+        let bytes = budget.used(Resource::MemoryBytes);
+        drop(finish(table.prepare64(&host, &mut budget, u64::MAX, false)).unwrap());
+        let prepared = finish(table.prepare64(&host, &mut budget, 35, false)).unwrap();
+        assert_eq!(prepared.commit_if(|| false).unwrap(), None);
+        assert!(!table.contains(BigIntId::new(34)));
+        for i in [34, 35, 34, 35] {
+            let id = finish(table.intern64(&host, &mut budget, u64::from(i), false)).unwrap();
+            assert_eq!(id, BigIntId::new(i));
+        }
+        assert_eq!(host.calls.load(Relaxed), allocated);
+        assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    }
+}
+
+/// A tight peak budget retains the original compact representation and snapshot.
+#[test]
+fn restore_large_compact() {
+    let mut policy = Policy::bounded();
+    policy.set(Resource::MemoryBytes, Limit::Finite(33 * 8 + 32 * 8));
+    let host = TestHost::default();
+    let mut budget = Budget::new(&policy);
+    let mut table = BigInts::new();
+    for i in 1..=33 {
+        finish(table.intern64(&host, &mut budget, i, false)).unwrap();
+    }
+    let (mut stream, checkpoint) = save(&host, &budget, &table);
+    assert_eq!(stream.0[1], Atom::U32(33));
+    let (mut input, mut copied) =
+        Decoder::new(&host, &mut stream, &checkpoint, &policy, 1).unwrap();
+    let restored = finish(BigInts::read_snapshot(&host, &mut copied, &mut input)).unwrap();
+    input.finish().unwrap();
+    assert_eq!(copied.used(Resource::MemoryBytes), 33 * 8);
+    assert_eq!(restored.bits64(BigIntId::new(33)).unwrap(), 33);
+}
+
 /// Duplicate IDs, padded or empty magnitudes, forged signs and oversized
 /// records are rejected without retaining a reservation.
 #[test]
@@ -417,36 +525,34 @@ fn reject_forged_snapshot() {
     assert_eq!(host.calls.load(Relaxed), calls);
 }
 
-/// Restoring distinct signs requires one comparison after reading all
-/// fields. Charge snapshot work and preserve the live realm's fuel.
+/// Restoring distinct signs checks the exact memory limit and preserves fuel.
 #[test]
 fn restore_quota() {
     let (host, mut budget, mut table) = populated(&Policy::permissive());
     finish(table.intern(&host, &mut budget, BigInt::NEG_ONE)).unwrap();
     let (stream, checkpoint) = save(&host, &budget, &table);
-    for (resource, bound) in [
-        (Resource::MemoryBytes, 16),
-        (Resource::SnapshotWork, stream.0.len() + 1),
-    ] {
-        for limit in [bound - 1, bound] {
-            let mut policy = Policy::permissive();
-            policy.set(resource, Limit::Finite(limit));
-            let mut copy = stream.clone();
-            let (mut input, mut restored) =
-                Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
-            let result = finish(BigInts::read_snapshot(&host, &mut restored, &mut input));
-            if limit < bound {
-                assert!(
-                    matches!(result,Err(SnapshotError::Fault(Fault::Exhausted(actual))) if actual == resource)
-                );
-                assert_eq!(restored.used(Resource::MemoryBytes), 0);
-            } else {
-                result.unwrap();
-                input.finish().unwrap();
-                assert_eq!(restored.used(Resource::MemoryBytes), 16);
-            }
-            assert_eq!(restored.used(Resource::Fuel), budget.used(Resource::Fuel));
+    let bound = 16;
+    for limit in [0, bound - 1, bound] {
+        let mut policy = Policy::permissive();
+        policy.set(Resource::MemoryBytes, Limit::Finite(limit));
+        let mut copy = stream.clone();
+        let (mut input, mut restored) =
+            Decoder::new(&host, &mut copy, &checkpoint, &policy, 1).unwrap();
+        let result = finish(BigInts::read_snapshot(&host, &mut restored, &mut input));
+        if limit < bound {
+            assert!(matches!(
+                result,
+                Err(SnapshotError::Fault(Fault::Exhausted(
+                    Resource::MemoryBytes
+                )))
+            ));
+            assert_eq!(restored.used(Resource::MemoryBytes), 0);
+        } else {
+            result.unwrap();
+            input.finish().unwrap();
+            assert_eq!(restored.used(Resource::MemoryBytes), 16);
         }
+        assert_eq!(restored.used(Resource::Fuel), budget.used(Resource::Fuel));
     }
 }
 
@@ -485,7 +591,6 @@ fn restore_failures() {
             }
             host.cancelled.store(false, Relaxed);
             assert_eq!(restored.used(Resource::MemoryBytes), 0);
-            assert_eq!(restored.used(Resource::HostOperations), 0);
         }
         let mut copy = stream;
         let (mut input, mut restored) =
@@ -591,7 +696,6 @@ fn conditional_commit() {
         assert_eq!(table.bits64(id).unwrap(), bits);
         assert!(table.get(id).unwrap().negative());
         assert_eq!(budget.used(Resource::MemoryBytes), 16);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 

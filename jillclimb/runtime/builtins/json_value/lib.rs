@@ -10,7 +10,7 @@ use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_json_output::{Key, Member, Scalar, Walk};
 use jillclimb_json_work::{Context, JsonHost, Work};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_primitive::Hint;
 use jillclimb_value::{ObjectId, StringId, Value};
 
@@ -67,7 +67,7 @@ where
         (Phase::Read, Value::Undefined)
     };
     loop {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         phase = match phase {
             Phase::Read => {
                 let step = pin!(walk.member.read(host, budget, heap)).await?;

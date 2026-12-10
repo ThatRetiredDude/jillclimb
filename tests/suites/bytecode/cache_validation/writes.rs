@@ -168,7 +168,6 @@ fn every_record_rechecks_the_image() {
                 );
             }
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
     }
 }
@@ -242,7 +241,6 @@ fn pending_writes_recheck_the_image() {
                 }
             }
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
     }
 }

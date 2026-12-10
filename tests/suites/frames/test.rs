@@ -171,11 +171,7 @@ fn prepare_reused_window(host: &TestHost, stack: &mut Stack<'_, TestHost, usize>
 
 fn clean(host: &TestHost, budget: &Budget) {
     assert_eq!(host.live.load(Relaxed), 0);
-    for resource in [
-        Resource::Frames,
-        Resource::MemoryBytes,
-        Resource::HostOperations,
-    ] {
+    for resource in [Resource::Frames, Resource::MemoryBytes] {
         assert_eq!(budget.used(resource), 0);
     }
 }
@@ -249,7 +245,6 @@ fn retry_after_failed_growth() {
                 let top = stack.top().unwrap();
                 assert_eq!(top.budget.used(Resource::Frames), 1);
                 assert_eq!(top.budget.used(Resource::MemoryBytes), size_of::<Value>());
-                assert_eq!(top.budget.used(Resource::HostOperations), 0);
                 assert!(top.budget.used(Resource::Fuel) >= 2);
                 assert_eq!(top.registers, [Value::Boolean(true)]);
                 *host.inject.lock().unwrap() = None;
@@ -302,7 +297,6 @@ fn quota_boundaries() {
         (Resource::Fuel, 3),
         (Resource::Frames, 2),
         (Resource::MemoryBytes, peak),
-        (Resource::HostOperations, 1),
     ] {
         for limit in [0, required - 1, required] {
             let host = TestHost::default();
@@ -642,7 +636,6 @@ fn retry_native_work() {
             assert_eq!(top.arguments, [Value::Boolean(true)]);
             assert_eq!(top.budget.used(Resource::MemoryBytes), size_of::<Value>());
             assert_eq!(top.budget.used(Resource::Frames), 1);
-            assert_eq!(top.budget.used(Resource::HostOperations), 0);
             assert_eq!(host.live.load(Relaxed), 1);
         }
         *host.inject.lock().unwrap() = None;
@@ -924,7 +917,6 @@ fn replace_growth_failure() {
             assert_eq!(top.registers, [Value::Null]);
             assert_eq!(top.budget.used(Resource::Frames), 1);
             assert_eq!(top.budget.used(Resource::MemoryBytes), size_of::<Value>());
-            assert_eq!(top.budget.used(Resource::HostOperations), 0);
             assert!(top.budget.used(Resource::Fuel) > fuel);
         }
         *host.inject.lock().unwrap() = None;

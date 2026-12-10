@@ -11,9 +11,7 @@ use jillclimb_jobs::{
 };
 use jillclimb_policy::{Budget, Fault, Host};
 use jillclimb_promise_elements::{Element, Kind, Link};
-use jillclimb_snapshot::{
-    Decoder, Encoder, Reader, Section, SnapshotError, SnapshotVersion, Writer,
-};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::{BigIntId, ObjectId, RealmId, StringId, Value};
 
 /// Precedes a ready job tag only for a non-primary realm. Dormant
@@ -53,7 +51,7 @@ impl Chains {
         require_callable(heap, group.callback)?;
         let mut id = group.last;
         loop {
-            input.work(1)?;
+            input.check()?;
             self.linked = self.linked.checked_add(1).ok_or(SnapshotError::Invalid)?;
             if group.kind == Kind::AllSettled {
                 self.required_pairs = self
@@ -159,7 +157,7 @@ where
     }
     let slot_count = heap.slot_count()?;
     for slot in 0..slot_count {
-        out.work(1)?;
+        out.check()?;
         let kind = heap.object_at(slot)?;
         if let Some(ObjectKind::AsyncGenerator(
             AsyncGenerator::Executing(requests) | AsyncGenerator::Draining(requests),
@@ -233,7 +231,7 @@ where
         let mut first_unlinked = slot_count;
         let mut last_unlinked = 0;
         for slot in 0..slot_count {
-            input.work(1)?;
+            input.check()?;
             let id = ObjectId::new(slot);
             let kind = heap.object_at(slot)?;
             if let Some(ObjectKind::Promise(mut promise)) = kind {
@@ -252,9 +250,6 @@ where
                                 jobs.reaction(&mut promise, reactions, None)?;
                             }
                             4 if heap.realm_of(id)? == RealmId::PRIMARY => {
-                                input
-                                    .origin()
-                                    .require_since(Section::Jobs, SnapshotVersion::V13)?;
                                 read_import_reaction(input, heap, jobs, &mut promise, false)?
                             }
                             _ => return Err(SnapshotError::Invalid),
@@ -330,7 +325,7 @@ where
         // Check those owners after every dormant list has been restored.
         if first_unlinked < slot_count {
             for slot in first_unlinked..=last_unlinked {
-                input.work(1)?;
+                input.check()?;
                 if let Some(ObjectKind::Promise(promise)) = heap.object_at(slot)?
                     && !promise.valid_idle(ObjectId::new(slot), slot_count)
                 {
@@ -421,11 +416,6 @@ where
     } else {
         RealmId::PRIMARY
     };
-    if matches!(tag, 2..=4) {
-        input
-            .origin()
-            .require_since(Section::Jobs, SnapshotVersion::V13)?;
-    }
     let id = ObjectId::new(input.u32()?);
     let mut promise = source(heap, id)?;
     if matches!(tag, 2..=4) && (realm != RealmId::PRIMARY || heap.realm_of(id)? != RealmId::PRIMARY)
@@ -530,7 +520,7 @@ where
     H: HeapHost,
     R: Reader,
 {
-    let expected = jillclimb_function_realm::job(heap, source, handler, || input.work(1))?;
+    let expected = jillclimb_function_realm::job(heap, source, handler, || input.check())?;
     if expected.is_some_and(|realm| realm != captured) {
         return Err(SnapshotError::Invalid);
     }

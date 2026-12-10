@@ -3,8 +3,9 @@
 
 use std::fmt;
 use std::future::pending;
+use std::num::NonZeroUsize;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_bigint::BigInt;
@@ -18,6 +19,7 @@ struct Provider {
     refuse: bool,
     request: Request,
     cancelled: AtomicBool,
+    minimum: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -34,6 +36,15 @@ impl Host for Provider {
 
     fn cancelled(&self) -> bool {
         self.cancelled.load(Relaxed)
+    }
+
+    async fn refill(
+        &self,
+        request: jillclimb_policy::Request,
+    ) -> Result<NonZeroUsize, jillclimb_policy::PumpError> {
+        assert_eq!(request.resource, Resource::Fuel);
+        self.minimum.store(request.minimum.get(), Relaxed);
+        pending().await
     }
 }
 
@@ -290,7 +301,6 @@ fn concatenate_fuel_boundaries() {
                 }
                 assert_eq!(heap.string(text).unwrap(), units);
                 assert_eq!(budget.used(Resource::MemoryBytes), memory);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
         }
     }
@@ -309,7 +319,13 @@ fn transient_key() {
         let digits = b"-4294967296".map(u16::from);
         assert!(capacity >= digits.len());
         assert_eq!(
-            jillclimb_bigint_format::format_in(&host, &mut budget, &mut heap, value, 10),
+            finish(jillclimb_bigint_format::format_in(
+                &host,
+                &mut budget,
+                &mut heap,
+                value,
+                10
+            )),
             Err(Fault::Capacity)
         );
         finish(heap.reserve(&host, &mut budget, 1, capacity)).unwrap();
@@ -317,13 +333,25 @@ fn transient_key() {
         let memory = budget.used(Resource::MemoryBytes);
         {
             let mut batch = heap.batch();
-            let key = jillclimb_bigint_format::format_in(&host, &mut budget, &mut batch, value, 10)
-                .unwrap();
+            let key = finish(jillclimb_bigint_format::format_in(
+                &host,
+                &mut budget,
+                &mut batch,
+                value,
+                10,
+            ))
+            .unwrap();
             assert_eq!(batch.string(key).unwrap(), digits);
         }
         assert!(heap.find(&host, &mut budget, &digits).unwrap().is_none());
-        let key =
-            jillclimb_bigint_format::format_in(&host, &mut budget, &mut heap, value, 10).unwrap();
+        let key = finish(jillclimb_bigint_format::format_in(
+            &host,
+            &mut budget,
+            &mut heap,
+            value,
+            10,
+        ))
+        .unwrap();
         assert_eq!(heap.string(key).unwrap(), digits);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
     }
@@ -367,7 +395,6 @@ fn borrowed_decimal() {
             ));
             assert_eq!(result, Err(Fault::Capacity));
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         host.request = Request::Pending;
         {
@@ -392,7 +419,6 @@ fn borrowed_decimal() {
         ))
         .unwrap();
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         for capacity in [0, bytes - 1, bytes] {
             policy.set(Resource::MemoryBytes, Limit::Finite(capacity));
             let mut meter = Budget::new(&policy);
@@ -424,19 +450,30 @@ fn bounded_decimal() {
         let mut scratch = [0xffff; 22];
         for length in 0..digits.len() {
             assert_eq!(
-                jillclimb_bigint_format::decimal(&host, &mut budget, value, &mut scratch[..length]),
+                finish(jillclimb_bigint_format::decimal(
+                    &host,
+                    &mut budget,
+                    value,
+                    &mut scratch[..length]
+                )),
                 Err(Fault::Capacity)
             );
-            let result = jillclimb_bigint_format::decimal(
+            let result = finish(jillclimb_bigint_format::decimal(
                 &host,
                 &mut budget,
                 value,
                 &mut scratch[..digits.len()],
-            );
+            ));
             assert_eq!(result.unwrap(), digits);
         }
         assert_eq!(
-            jillclimb_bigint_format::decimal(&host, &mut budget, value, &mut scratch).unwrap(),
+            finish(jillclimb_bigint_format::decimal(
+                &host,
+                &mut budget,
+                value,
+                &mut scratch
+            ))
+            .unwrap(),
             digits
         );
         assert_eq!(scratch[digits.len()], 0xffff);
@@ -444,8 +481,8 @@ fn bounded_decimal() {
     }
 }
 
-/// Cancellation while suspended prevents publication and releases both
-/// reservations, even with all quotas disabled.
+/// Cancellation while suspended prevents publication and releases scratch
+/// memory, even with all quotas disabled.
 #[test]
 fn cancel_decimal() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -471,8 +508,61 @@ fn cancel_decimal() {
             );
         }
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         host.cancelled.store(false, Relaxed);
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
+    }
+}
+
+/// Every radix admits the quadratic conversion before it starts.
+/// A full grant equal to the actual cost must always finish.
+#[test]
+fn digit_admission_fits_exact_grants() {
+    let host = Provider::default();
+    let large = BigInt::new(false, &[u32::MAX; 32]).unwrap();
+    for radix in 2..=36 {
+        for value in [
+            BigInt::ZERO,
+            BigInt::new(false, &[1]).unwrap(),
+            BigInt::new(false, &[u32::MAX]).unwrap(),
+            BigInt::new(true, &[0, 1]).unwrap(),
+            large,
+        ] {
+            let mut policy = Policy::permissive();
+            let mut budget = Budget::new(&policy);
+            let mut heap = Heap::new();
+            let id = finish(format(&host, &mut budget, &mut heap, value, radix)).unwrap();
+            let text = heap.string(id).unwrap();
+            let cost = budget.used(Resource::Fuel);
+            policy.set(Resource::Fuel, Limit::Finite(cost));
+            let mut budget = Budget::new(&policy);
+            budget.start_execution();
+            let mut heap = Heap::new();
+            let id = finish(format(&host, &mut budget, &mut heap, value, radix)).unwrap();
+            assert_eq!(heap.string(id).unwrap(), text);
+            assert_eq!(budget.used(Resource::Fuel), cost);
+            if value.limbs().len() == 32 {
+                policy.set(Resource::Fuel, Limit::Finite(cost / 2));
+                let mut budget = Budget::new(&policy);
+                budget.start_execution();
+                let mut heap = Heap::new();
+                assert!(
+                    pin!(format(&host, &mut budget, &mut heap, value, radix))
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                assert!(budget.used(Resource::Fuel) < cost / 2);
+                // Each all-ones prefix has exactly ceil(bits / log2(radix))
+                // digits. Check the grant with an independent logarithm.
+                let visits = (1..=32)
+                    .map(|n| (f64::from(n * 32) / f64::from(radix).log2()).ceil())
+                    .sum::<f64>();
+                let available = cost / 2 - budget.used(Resource::Fuel);
+                let required = available + host.minimum.load(Relaxed);
+                let setup = 2 + capacity::<fmt::Error>(value, radix).unwrap();
+                let admitted = f64::from(u32::try_from(required - setup).unwrap());
+                assert!((visits..=visits + 32.0).contains(&admitted));
+                assert_eq!(heap.string(StringId::new(0)), Err(Fault::InvalidState));
+            }
+        }
     }
 }

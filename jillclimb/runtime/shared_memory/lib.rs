@@ -9,7 +9,7 @@ use core::ops::Range;
 use core::ptr;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Host};
 use jillclimb_shared_lane::Lane;
 use jillclimb_shared_wait::{Place, WaitBlock, WaitQueue};
 use jillclimb_typed_array::Buffer;
@@ -212,38 +212,24 @@ impl<'h> Block<'h> {
 
     /// `SharedArrayBuffer.prototype.grow`. A racing larger growth changes
     /// the result to `RangeError`. Equal competing requests both succeed.
-    pub fn grow<H>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        next: Buffer,
-    ) -> Result<Resized, Fault<H::Error>>
-    where
-        H: Host,
-    {
+    /// On contention the caller must pay for a fresh attempt.
+    pub fn try_grow<E>(self, next: Buffer) -> Result<Option<Resized>, Fault<E>> {
         let requested = next.byte_length();
         if self.0.initial.grown(requested) != Ok(next) {
             return Err(Fault::InvalidState);
         }
-        let mut previous = self.0.byte_length();
-        loop {
-            budget.charge(host, Resource::Fuel, 1)?;
-            if requested < previous {
-                return Ok(Resized::Outgrown);
-            }
-            if requested == previous {
-                return Ok(Resized::Complete);
-            }
-            match self.0.length.compare_exchange(
-                previous,
-                requested,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return Ok(Resized::Complete),
-                Err(actual) => previous = actual,
-            }
+        let previous = self.0.byte_length();
+        if requested < previous {
+            return Ok(Some(Resized::Outgrown));
         }
+        if requested == previous {
+            return Ok(Some(Resized::Complete));
+        }
+        let updated =
+            self.0
+                .length
+                .compare_exchange(previous, requested, Ordering::SeqCst, Ordering::SeqCst);
+        Ok(updated.is_ok().then_some(Resized::Complete))
     }
 
     /// An aligned, non-tearing integer access. `DataView` uses read/write.

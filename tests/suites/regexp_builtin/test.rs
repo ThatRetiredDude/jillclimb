@@ -859,7 +859,6 @@ fn cancel_on_scratch_release() {
                 realm.invoke(method, Value::Object(id), &arg),
                 Err(Fault::Cancelled)
             );
-            assert_eq!(realm.budget.used(Resource::HostOperations), 0);
             realm.host.cancelled.store(false, Relaxed);
             assert_eq!(realm.budget.check(&realm.host), Err(Fault::Cancelled));
             let mut inspect = Budget::new(&policy);
@@ -986,7 +985,6 @@ fn fault_at_every_growth() {
                     }
                 }
                 assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
-                assert_eq!(realm.budget.used(Resource::HostOperations), 0);
                 assert!(realm.budget.used(Resource::Fuel) > before);
                 assert!(realm.last_index(id).value.same_value(Value::Number(-0.0)));
             }
@@ -1064,7 +1062,6 @@ fn check_views(policy: &Policy, method: RegExpMethod, target: Option<(usize, Cha
     *realm.host.views.target.lock().unwrap() = target;
     let result = realm.invoke(method, receiver, &args);
     assert_eq!(realm.host.views.live.load(Relaxed), 0);
-    assert_eq!(realm.budget.used(Resource::HostOperations), 0);
     assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
     let Some((at, change)) = target else {
         assert!(

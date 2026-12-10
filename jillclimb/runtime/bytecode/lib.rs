@@ -8,7 +8,7 @@ use core::num::NonZeroU32;
 use core::ops::Range;
 use core::pin::pin;
 
-use jillclimb_image_snapshot::{Claim, Framing, Header};
+use jillclimb_image_snapshot::Header;
 use jillclimb_patches::{PendingWrites, RecordWrites, Site};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Reservation, Resource, Stop};
 use jillclimb_records::Encoding;
@@ -16,9 +16,6 @@ use jillclimb_sections::Image;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError};
 use jillclimb_validation::verify;
 
-pub use jillclimb_code_history::{
-    BYTECODE_VERSION, CodeMigrationError, CodeRecord, Step as CodeStep, Upgrade as CodeUpgrade,
-};
 pub use jillclimb_errors::BytecodeError;
 pub use jillclimb_flow::VerificationSlot;
 pub use jillclimb_patches::Forward;
@@ -28,7 +25,7 @@ pub use jillclimb_records::{
     PrivateMethodKind, Register, Target, Text, UnaryOp,
 };
 pub use jillclimb_regexp_host::{PatternHost, PatternSlot};
-pub use jillclimb_sections::{CompileOptions, Goal, Layout, Sections};
+pub use jillclimb_sections::{BYTECODE_VERSION, CompileOptions, Goal, Layout, Sections};
 pub use jillclimb_validation::accepts_private_method;
 
 /// The two slice views must refer to the same exclusively owned, stable bytes.
@@ -59,13 +56,17 @@ pub struct Program<B> {
 }
 
 impl<B: AsRef<[u8]>> Program<B> {
-    /// Recheck per-program limits in the executing realm. Cached code carries
+    /// Recheck the verification work ceiling in the executing realm. Cached code carries
     /// neither a policy nor a balance of spendable resources.
     pub fn admit<H>(&self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>>
     where
         H: Host,
     {
-        admit(host, budget, &self.image, self.verify_work())
+        budget.check(host)?;
+        if Limit::Finite(self.verify_work()) > budget.policy().limit(Resource::VerifyWork) {
+            return Err(Fault::Exhausted(Resource::VerifyWork));
+        }
+        Ok(())
     }
 
     /// Emit versioned, immutable code with its compilation goal and source.
@@ -77,116 +78,50 @@ impl<B: AsRef<[u8]>> Program<B> {
         H: Host,
         W: jillclimb_snapshot::Writer,
     {
-        jillclimb_image_snapshot::write(
-            encoder,
-            BYTECODE_VERSION,
-            self.options,
-            &self.image,
-            self.buffer.as_ref(),
-        )
+        jillclimb_image_snapshot::write(encoder, self.options, &self.image, self.buffer.as_ref())
     }
 
-    /// Read a standalone code image in an embedder-selected envelope.
+    /// Restore a current code image, checking its size and every instruction.
     /// The embedder authenticates the image and its compilation identity.
-    pub fn read_snapshot<'a, H, R>(
+    pub async fn read_snapshot<'a, H, R>(
         host: &H,
         budget: &'a mut Budget,
         decoder: &mut Decoder<'_, H, R>,
-    ) -> impl Future<Output = Result<(Self, Reservation<'a>), SnapshotError<H::Error, R::Error>>>
-    where
-        H: CodeHost<BytecodeBuffer = B>,
-        B: AsMut<[u8]>,
-        R: Reader,
-    {
-        Self::read_image(host, budget, decoder, Framing::Standalone)
-    }
-
-    /// Require the code version and tags issued by the authenticated
-    /// realm writer. A current checkpoint admits only current images.
-    pub fn read_retained_snapshot<'a, H, R>(
-        host: &H,
-        budget: &'a mut Budget,
-        decoder: &mut Decoder<'_, H, R>,
-    ) -> impl Future<Output = Result<(Self, Reservation<'a>), SnapshotError<H::Error, R::Error>>>
-    where
-        H: CodeHost<BytecodeBuffer = B>,
-        B: AsMut<[u8]>,
-        R: Reader,
-    {
-        Self::read_image(host, budget, decoder, Framing::Retained)
-    }
-
-    async fn read_image<'a, H, R>(
-        host: &H,
-        budget: &'a mut Budget,
-        decoder: &mut Decoder<'_, H, R>,
-        framing: Framing,
     ) -> Result<(Self, Reservation<'a>), SnapshotError<H::Error, R::Error>>
     where
         H: CodeHost<BytecodeBuffer = B>,
         B: AsMut<[u8]>,
         R: Reader,
     {
-        let header = Header::read(decoder, framing)?;
-        admit_packed(host, budget, decoder, &header)?;
+        let header = Header::read(decoder)?;
+        budget.check(host)?;
         let bytes = header.image.bytes;
+        decoder.require_memory(budget, bytes)?;
         let (mut buffer, mut memory) =
             pin!(budget.storage(host, bytes, || host.bytecode_buffer(bytes))).await?;
         // Keep one storage view from loading through final verification.
         let payload = buffer.as_mut();
         header.read_payload(host, &mut memory, decoder, payload)?;
-        let claim = header.claim();
-        let epoch = header.epoch();
-        // A historical image can claim all current verifier phases
-        // and still owe work to recover catch and declaration roles.
-        let extra = if header.upgrade.steps().is_empty() {
-            None
-        } else {
-            Some(decoder.defer_work()?)
-        };
-        let (mut verification, bound) = header.verifier(host, &memory, extra.as_ref())?;
+        let mut verification = header.verifier(host, &memory)?;
         let options = header.options;
         let mut image = header.image;
-        match jillclimb_context_upgrade::migrate::<H, SnapshotError<H::Error, R::Error>>(
-            host,
-            &mut verification,
-            &image,
-            options,
-            payload,
-            header.upgrade,
-            epoch,
-        ) {
-            Err(SnapshotError::Fault(Fault::Exhausted(Resource::VerifyWork))) => {
-                return Err(bound.exhausted().into());
-            }
-            Err(error) => return Err(error),
-            Ok(()) => {}
-        }
         let highest_handler_end = match pin!(verify_image(
             host,
             &mut verification,
             &mut image,
             payload,
             options,
-            claim,
         ))
         .await
         {
             Err(Fault::Exhausted(Resource::VerifyWork)) => {
-                return Err(bound.exhausted().into());
+                return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
             }
             Err(error) => return Err(error.into()),
             Ok(end) => end,
         };
-        if matches!(claim, Claim::Current) && image.work != header.work {
+        if image.work != header.work {
             return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
-        }
-        if let Some(work) = extra {
-            let verified = verification.used(Resource::VerifyWork);
-            let Some(additional) = verified.checked_sub(header.work) else {
-                return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
-            };
-            work.complete(additional)?;
         }
         confirm_view(
             host,
@@ -226,7 +161,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         if at >= count {
             return Err(SnapshotError::Invalid);
         }
-        input.work(count)?;
+        input.check()?;
         let (mut slots, mut scratch) = budget
             .storage(host, count, || host.verification_slots(count))
             .await?;
@@ -235,7 +170,7 @@ impl<B: AsRef<[u8]>> Program<B> {
             self.bytes().ok_or(Fault::Capacity)?,
             slots.as_mut(),
             at,
-            |units| input.work(units),
+            |_| input.check(),
         );
         drop(slots);
         input.after_cleanup(scratch.poll(host))?;
@@ -265,7 +200,7 @@ impl<B: AsRef<[u8]>> Program<B> {
     {
         self.admit(host, budget)?;
         let bytes = self.byte_len();
-        budget.charge(host, Resource::Fuel, bytes)?;
+        budget.charge_fuel(host, bytes).await?;
         let (mut buffer, mut guard) = budget
             .storage(host, bytes, || host.bytecode_buffer(bytes))
             .await?;
@@ -436,8 +371,8 @@ pub struct Builder<H: CodeHost> {
 }
 
 impl<H: CodeHost> Builder<H> {
-    /// Lowering's last allocation, after its sizing pass. The source limit was
-    /// charged by the parser. Importers must charge it themselves.
+    /// Lowering's last allocation, after its sizing pass. The code host
+    /// receives the full size before it commits storage.
     pub async fn new<'a>(
         host: &H,
         budget: &'a mut Budget,
@@ -514,9 +449,6 @@ impl<H: CodeHost> Builder<H> {
         if !image.valid_for(goal) {
             return Err(Fault::Bytecode(BytecodeError::Layout));
         }
-        budget
-            .spend(host, Resource::BytecodeBytes, image.bytes)
-            .map_err(Stop::fault)?;
         budget
             .spend(host, Resource::VerifyWork, image.work)
             .map_err(Stop::fault)?;
@@ -620,40 +552,11 @@ impl<H: CodeHost> Builder<H> {
     }
 
     /// Verify the entire final image, including unreachable instructions.
-    pub fn finish(
-        self,
-        host: &H,
-        budget: &mut Budget,
-    ) -> impl Future<Output = Result<Program<H::BytecodeBuffer>, Fault<H::Error>>> {
-        self.finish_with(host, budget, |_, _, _, _| Ok(()))
-    }
-
-    /// Finish a cache stream after admission of every original record.
-    /// Contextual upgrades and verification borrow the same complete view.
-    /// A failure or cancellation drops the entire unpublished builder.
-    pub fn finish_cache<E>(
-        self,
-        host: &H,
-        budget: &mut Budget,
-        upgrade: CodeUpgrade,
-    ) -> impl Future<Output = Result<Program<H::BytecodeBuffer>, E>>
-    where
-        E: From<Fault<H::Error>> + From<CodeMigrationError>,
-    {
-        self.finish_with(host, budget, move |budget, image, options, bytes| {
-            jillclimb_context_upgrade::migrate(host, budget, image, options, bytes, upgrade, None)
-        })
-    }
-
-    async fn finish_with<E>(
+    pub async fn finish(
         mut self,
         host: &H,
         budget: &mut Budget,
-        prepare: impl FnOnce(&mut Budget, &Image, CompileOptions, &mut [u8]) -> Result<(), E>,
-    ) -> Result<Program<H::BytecodeBuffer>, E>
-    where
-        E: From<Fault<H::Error>>,
-    {
+    ) -> Result<Program<H::BytecodeBuffer>, Fault<H::Error>> {
         budget.check(host)?;
         let layout = self.image.layout;
         if self.units != self.image.sections.text_units
@@ -663,18 +566,16 @@ impl<H: CodeHost> Builder<H> {
             || self.instructions != layout.instructions
             || self.pending != 0
         {
-            return Err(Fault::Bytecode(BytecodeError::Incomplete).into());
+            return Err(Fault::Bytecode(BytecodeError::Incomplete));
         }
         let mut image = self.image;
         let payload = self.buffer.as_mut();
-        prepare(budget, &image, self.options, payload)?;
         let highest_handler_end = pin!(verify_image(
             host,
             budget,
             &mut image,
             payload,
             self.options,
-            Claim::Current,
         ))
         .await?;
         confirm_view(
@@ -869,13 +770,11 @@ async fn verify_image<H>(
     image: &mut Image,
     bytes: &[u8],
     options: CompileOptions,
-    claim: Claim,
 ) -> Result<Target, Fault<H::Error>>
 where
     H: CodeHost,
 {
-    // Charges for migration or earlier programs do not belong to this
-    // image. Its historical claim covers the minimum and paid phases.
+    // Exclude work paid for other programs while counting the preflight charge.
     let Some(prior) = budget.used(Resource::VerifyWork).checked_sub(image.work) else {
         return Err(Fault::Bytecode(BytecodeError::WorkMismatch));
     };
@@ -886,11 +785,6 @@ where
         Ok(analysis) => analysis,
         Err(error) => return Err(error.widen()),
     };
-    if let Claim::Records(expected) = claim
-        && budget.used(Resource::VerifyWork).checked_sub(prior) != Some(expected)
-    {
-        return Err(Fault::Bytecode(BytecodeError::WorkMismatch));
-    }
     if analysis.depths {
         let Ok(count) = usize::try_from(image.layout.instructions) else {
             return Err(Fault::Overflow);
@@ -909,11 +803,6 @@ where
             return Err(error.widen());
         }
     }
-    if let Claim::Scopes(expected) = claim
-        && budget.used(Resource::VerifyWork).checked_sub(prior) != Some(expected)
-    {
-        return Err(Fault::Bytecode(BytecodeError::WorkMismatch));
-    }
     if let Some(maximum) = analysis.pattern_units {
         pin!(jillclimb_pattern_verify::check(
             host, budget, image, bytes, maximum
@@ -925,53 +814,6 @@ where
     };
     image.work = work;
     Ok(Target(analysis.highest_handler_end))
-}
-
-fn admit<H>(
-    host: &H,
-    budget: &mut Budget,
-    image: &Image,
-    work: usize,
-) -> Result<(), Fault<H::Error>>
-where
-    H: Host,
-{
-    budget.check(host)?;
-    for (resource, size) in [
-        (Resource::SourceBytes, image.source),
-        (Resource::BytecodeBytes, image.bytes),
-        (Resource::VerifyWork, work),
-    ] {
-        if let Limit::Finite(limit) = budget.policy().limit(resource)
-            && size > limit
-        {
-            return Err(Fault::Exhausted(resource));
-        }
-    }
-    Ok(())
-}
-
-/// Charge the snapshot and admit the image before requesting storage.
-/// Keep synchronous error conversions out of the reader's poll frame.
-fn admit_packed<H, R>(
-    host: &H,
-    budget: &mut Budget,
-    decoder: &mut Decoder<'_, H, R>,
-    header: &Header,
-) -> Result<(), SnapshotError<H::Error, R::Error>>
-where
-    H: Host,
-    R: Reader,
-{
-    let prepaid = header.prepaid()?;
-    admit(host, budget, &header.image, prepaid)?;
-    let bytes = header.image.bytes;
-    if Limit::Finite(bytes) > budget.policy().limit(Resource::ImportBytes) {
-        return Err(Fault::Exhausted(Resource::ImportBytes).into());
-    }
-    decoder.require_bytes(budget, bytes, bytes)?;
-    decoder.work(prepaid)?;
-    decoder.work(header.image.source)
 }
 
 /// Compare both address and length before transferring verified bytes.

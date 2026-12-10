@@ -10,6 +10,7 @@ interpreter_library(
     deps = [
         "//jillclimb/compiler/character",
         "//jillclimb/runtime/length",
+        "//jillclimb/runtime/policy",
         "//jillclimb/runtime/utf16",
     ],
 )

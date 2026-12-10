@@ -437,7 +437,6 @@ fn replacement_peak() {
                             assert_eq!(guard.used(Resource::MemoryBytes), previous + 4 * frame);
                         }
                     }
-                    assert_eq!(outer.used(Resource::HostOperations), 0);
                     assert_eq!(outer.used(Resource::MemoryBytes), previous);
                 }
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);

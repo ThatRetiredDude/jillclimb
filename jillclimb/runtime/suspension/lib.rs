@@ -7,7 +7,7 @@ use core::pin::pin;
 
 use jillclimb_frames::{FrameHost, Stack};
 use jillclimb_heap_storage::Storage;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_value::{ObjectId, Value};
 
@@ -78,6 +78,25 @@ where
         self.len == 0
     }
 
+    /// Check for a snapshot blocker without copying cursors, reading
+    /// register windows or charging the guest for the scan.
+    pub fn any_context(
+        &self,
+        host: &H,
+        matches: impl Fn(&C) -> bool,
+    ) -> Result<bool, Fault<H::Error>> {
+        let slots = self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)?;
+        for slot in slots {
+            if host.cancelled() {
+                return Err(Fault::Cancelled);
+            }
+            if matches(&slot.0.as_ref().ok_or(Fault::InvalidState)?.context) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Snapshot access in deterministic table order.
     pub fn entry(&self, index: usize) -> Result<Saved<'_, C>, Fault<H::Error>> {
         if index >= self.len {
@@ -115,7 +134,7 @@ where
         saved: Saved<'_, C>,
     ) -> Result<(), Fault<H::Error>> {
         let mut frame = budget.reserve(host, Resource::Frames, 1)?;
-        pin!(self.insert(host, &mut frame, saved, Resource::SnapshotWork)).await?;
+        pin!(self.insert(host, &mut frame, saved, TransferWork::Restore)).await?;
         frame.keep();
         budget.check(host)
     }
@@ -134,7 +153,7 @@ where
                 arguments,
                 registers,
             };
-            pin!(self.insert(host, budget, image, Resource::Fuel)).await
+            pin!(self.insert(host, budget, image, TransferWork::Guest)).await
         }))
         .await?;
         // Retiring host storage can cancel after a move has committed.
@@ -153,7 +172,7 @@ where
         owner: ObjectId,
     ) -> Result<(), Fault<H::Error>> {
         let index = self
-            .find(host, stack.budget(), owner, Resource::Fuel)?
+            .find(host, stack.budget(), owner, TransferWork::Guest)?
             .ok_or(Fault::InvalidState)?;
         let saved = self.entry(index)?;
         if saved.owner != owner {
@@ -183,7 +202,7 @@ where
         owner: ObjectId,
     ) -> Result<(), Fault<H::Error>> {
         let index = self
-            .find(host, budget, owner, Resource::Fuel)?
+            .find(host, budget, owner, TransferWork::Guest)?
             .ok_or(Fault::InvalidState)?;
         self.remove(host, budget, owner, index, None)?;
         budget.release(Resource::Frames, 1)?;
@@ -195,10 +214,10 @@ where
         host: &H,
         budget: &mut Budget,
         owner: ObjectId,
-        work: Resource,
+        work: TransferWork,
     ) -> Result<Option<usize>, Fault<H::Error>> {
         budget.check(host)?;
-        self.lookup(owner, || budget.charge(host, work, 1))
+        self.lookup(owner, || work.charge(host, budget, 1))
     }
 
     fn lookup<E>(
@@ -224,7 +243,7 @@ where
         host: &H,
         budget: &mut Budget,
         saved: Saved<'_, C>,
-        work: Resource,
+        work: TransferWork,
     ) -> Result<(), Fault<H::Error>> {
         if self.find(host, budget, saved.owner, work)?.is_some() {
             return Err(Fault::InvalidState);
@@ -234,7 +253,7 @@ where
         let total = arguments
             .checked_add(saved.registers.len())
             .ok_or(Fault::Overflow)?;
-        budget.charge(host, work, total)?;
+        work.charge(host, budget, total)?;
         let (mut values, mut memory) =
             pin!(budget.storage(host, total, || host.registers(total))).await?;
         let target = values.as_mut();
@@ -258,12 +277,12 @@ where
         if len <= self.capacity() {
             let slots = self.slots.write()?;
             let slot = slots.get_mut(self.len).ok_or(Fault::Capacity)?;
-            memory.charge(host, work, 1)?;
+            work.charge(host, &mut memory, 1)?;
             slot.0 = Some(entry);
         } else {
             let capacity =
                 memory.growth::<Slot<C, H::Registers>, _>(self.capacity(), len, usize::MAX)?;
-            memory.charge(host, work, capacity)?;
+            work.charge(host, &mut memory, capacity)?;
             let slots =
                 pin!(memory.extend_storage(host, capacity, || host.suspensions(capacity))).await?;
             let mut slots = Storage::accepted(slots, capacity);
@@ -291,7 +310,7 @@ where
         &mut self,
         host: &H,
         budget: &mut Budget,
-        work: Resource,
+        work: TransferWork,
         prefix: &mut [Slot<C, H::Registers>],
     ) -> Result<(), Fault<H::Error>> {
         if self.capacity() == 0 {
@@ -301,7 +320,7 @@ where
         if source.len() != prefix.len() {
             return Err(Fault::Capacity);
         }
-        budget.charge(host, work, source.len())?;
+        work.charge(host, budget, source.len())?;
         // Lengths have been checked. Reverse the entire move if
         // cancellation arrives before publication.
         source.swap_with_slice(prefix);
@@ -430,7 +449,7 @@ where
             return Ok(Self::new());
         }
         let mut frames = budget.reserve(host, Resource::Frames, len)?;
-        input.work(capacity)?;
+        input.check()?;
         let (slots, mut memory) =
             pin!(frames.storage(host, capacity, || host.suspensions(capacity))).await?;
         let mut slots = Storage::accepted(slots, capacity);
@@ -441,7 +460,7 @@ where
         let mut staged = Self { slots, len: 0 };
         for index in 0..len {
             let owner = ObjectId::new(input.u32()?);
-            if staged.lookup(owner, || input.work(1))?.is_some() {
+            if staged.lookup(owner, || input.check())?.is_some() {
                 return Err(SnapshotError::Invalid);
             }
             let arguments = input.size()?;
@@ -562,4 +581,23 @@ struct Entry<C, R> {
     arguments: usize,
     total: usize,
     values: R,
+}
+
+/// Copying a saved frame must preserve the guest's spent fuel.
+#[derive(Clone, Copy)]
+enum TransferWork {
+    Guest,
+    Restore,
+}
+
+impl TransferWork {
+    fn charge<H>(self, host: &H, budget: &mut Budget, units: usize) -> Result<(), Fault<H::Error>>
+    where
+        H: Host,
+    {
+        match self {
+            Self::Guest => budget.charge(host, Resource::Fuel, units),
+            Self::Restore => budget.check(host),
+        }
+    }
 }

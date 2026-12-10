@@ -12,6 +12,63 @@ use jillclimb_interpreter::{
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
+/// Ordinary returns reuse private scopes, including nested lexical
+/// blocks. A closure or mapped argument still keeps its own bindings.
+#[test]
+fn synchronous_calls_reuse_only_unescaped_scopes() {
+    let policy = Policy::permissive();
+    let realm = Realm::new(&Local, &policy);
+    let setup = "
+        function add(a, b) { const r = a + b; return r; }
+        function invoke(n) { if (n) { let x = add(n, 1); return x + n; } }
+        function capture(a) { return () => ++a; }
+        function mapped(a) { return arguments; }
+        const f = capture(11), args = mapped(7);
+        invoke(6);";
+    let setup = run(compile(&Local, setup, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(run(realm.execute(&setup)).unwrap(), Value::Number(13.0));
+    let work = "
+        for (var i = 0; i < 2000; ++i) if (invoke(6) !== 13) throw 1;
+        f() + args[0];";
+    let p = run(compile(&Local, work, CompileOptions::default(), &policy)).unwrap();
+    assert_eq!(run(realm.execute(&p)).unwrap(), Value::Number(19.0));
+    let used = realm.used(Resource::MemoryBytes).unwrap();
+    assert_eq!(run(realm.execute(&p)).unwrap(), Value::Number(20.0));
+    assert_eq!(realm.used(Resource::MemoryBytes).unwrap(), used);
+}
+
+/// Returning from a caller must preserve scopes kept by its callees,
+/// even when their first read happens in a later job.
+#[test]
+fn nested_calls_can_retain_or_suspend_their_bindings() {
+    let policy = Policy::permissive();
+    let realm = Realm::new(&Local, &policy);
+    let source = "
+        function held(x) { return () => ++x; }
+        function* sequence(x) { yield ++x; return ++x; }
+        async function after(x) { await 0; return ++x; }
+        function start(x) {
+            const f = held(x), g = sequence(x), p = after(x);
+            return {f, g, p};
+        }
+        function local(x) { return x * x; }
+        const a = start(3), b = start(7);
+        local(900);
+        Promise.all([a.p, b.p]).then(v =>
+            v[0] === 4 && v[1] === 8 && a.f() === 4 && b.f() === 8 &&
+            a.g.next().value === 4 && b.g.next().value === 8 &&
+            a.g.next().value === 5 && b.g.next().value === 9);";
+    let p = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
+    let Value::Object(promise) = run(realm.execute(&p)).unwrap() else {
+        panic!("expected a promise");
+    };
+    while run(realm.run_next_job()).unwrap() {}
+    assert_eq!(
+        realm.promise_result(promise).unwrap(),
+        Some(Value::Boolean(true))
+    );
+}
+
 /// Strict tail calls transfer the pending return register across different
 /// functions, receivers, control-flow joins and lexical depths.
 #[test]

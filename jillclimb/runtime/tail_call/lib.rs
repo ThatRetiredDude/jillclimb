@@ -48,6 +48,49 @@ pub const fn keeps_scope_private(instruction: &Instruction) -> bool {
     )
 }
 
+/// Additional instructions that can create or mutate local records but
+/// cannot export their identities. Calls can nest, so every callee checks
+/// this same rule. Unknown instructions, closures, eval, parameter maps
+/// and suspension all retain the environment prefix.
+pub const fn local_until_return(instruction: &Instruction) -> bool {
+    matches!(
+        instruction,
+        Instruction::Return { .. }
+            | Instruction::Throw { .. }
+            | Instruction::Declare { .. }
+            | Instruction::Initialize { .. }
+            | Instruction::StoreName { .. }
+            | Instruction::PutResolved { .. }
+            | Instruction::TypeofName { .. }
+            | Instruction::EnterScope
+            | Instruction::EnterCatchScope
+            | Instruction::LeaveScope
+            | Instruction::CloneScope
+            | Instruction::NewObject { .. }
+            | Instruction::NewArray { .. }
+            | Instruction::DefineProperty { .. }
+            | Instruction::GetProperty { .. }
+            | Instruction::SetProperty { .. }
+            | Instruction::DeleteProperty { .. }
+            | Instruction::SetPrototype { .. }
+            | Instruction::Construct { .. }
+            | Instruction::Handler { .. }
+            | Instruction::Rest { .. }
+            | Instruction::NewTarget { .. }
+            | Instruction::ToPropertyKey { .. }
+            | Instruction::RegExp { .. }
+            | Instruction::IteratorKey { .. }
+            | Instruction::RequireObject { .. }
+            | Instruction::ToString { .. }
+            | Instruction::ForInStart { .. }
+            | Instruction::ForInNext { .. }
+            | Instruction::Arguments { mapped: false, .. }
+            | Instruction::CopyDataProperties { .. }
+            | Instruction::Template { .. }
+            | Instruction::RequireCallable { .. }
+    )
+}
+
 /// Require an unchanged return value and no enclosing exception handler.
 /// Pending disposal, finally and iterator close contain other instructions.
 /// Direct eval and construction have their own dispatch paths.

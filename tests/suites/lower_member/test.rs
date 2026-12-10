@@ -497,7 +497,6 @@ fn malformed_member_operands() {
                 "{source}: {kind:?}"
             );
             assert_eq!(budget.used(Resource::MemoryBytes), live);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             let spent = budget.used(Resource::CompileWork);
             assert!(spent > 0);
             let code = lower_nodes(&mut budget, source, options, nodes).unwrap();
@@ -539,7 +538,6 @@ fn interrupted_call_lowering() {
             "limit {limit}"
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert!(budget.used(Resource::CompileWork) <= limit);
         assert_eq!(
             budget.check(&Local),

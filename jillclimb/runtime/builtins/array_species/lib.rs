@@ -9,7 +9,7 @@ use jillclimb_function_realm::RealmCheck;
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic, WellKnownSymbol};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -151,7 +151,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let length = Length::new(length).ok_or(Fault::Overflow)?;
     let Some(is_array) =
         jillclimb_array_like::is_array(host, budget, heap, Value::Object(original))?
@@ -184,7 +184,7 @@ pub async fn resume<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(error) => return Ok(CallStep::Complete(BuiltinStep::Throw(error))),

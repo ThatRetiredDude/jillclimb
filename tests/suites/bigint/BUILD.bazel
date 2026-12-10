@@ -3,5 +3,8 @@ load("//build:rust.bzl", "host_test")
 host_test(
     name = "bigint_test",
     src = "bigint_test.rs",
-    deps = ["//jillclimb/runtime/builtins/bigint"],
+    deps = [
+        "//jillclimb/runtime/builtins/bigint",
+        "//tests/conformance/host",
+    ],
 )

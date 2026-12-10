@@ -617,7 +617,7 @@ fn static_constructors() {
 }
 
 /// Both raw literals and concat arguments use this join. A failed
-/// heap replacement releases both reservations and preserves the input.
+/// heap replacement releases provisional storage and preserves the input.
 #[test]
 fn join_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -653,7 +653,6 @@ fn join_storage() {
             }
             assert_eq!(state.heap.slot_count().unwrap(), slots);
             assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(state.budget.used(Resource::HostOperations), 0);
             *state.host.request.lock().unwrap() = Request::Ready;
             let result = ready(state.join(part));
             if matches!(request, Request::CancelOnPoll) {
@@ -684,7 +683,6 @@ fn join_extents() {
             *state.host.extent.lock().unwrap() = (0, 0);
             assert_eq!(state.heap.slot_count().unwrap(), slots);
             assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(state.budget.used(Resource::HostOperations), 0);
             let result = ready(state.join(part));
             let BuiltinStep::Return(Value::String(id)) = result.unwrap() else {
                 panic!()
@@ -839,7 +837,6 @@ fn host_storage_failures() {
             );
         }
         assert_eq!(state.budget.used(Resource::MemoryBytes), memory);
-        assert_eq!(state.budget.used(Resource::HostOperations), 0);
         *state.host.request.lock().unwrap() = Request::Ready;
         assert_eq!(state.units(method, text, &args), &[65; 10]);
         *state.host.request.lock().unwrap() = Request::Cancel;

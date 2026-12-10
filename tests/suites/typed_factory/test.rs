@@ -170,20 +170,18 @@ fn factory_limit_precedes_indexed_read() {
             run(realm.call(f, Value::Undefined, &[Value::Number(1.0)])).unwrap(),
             Value::Boolean(true)
         );
-        run(realm.call(f, Value::Undefined, &[Value::Number(f64::from(bytes))]))
+        jillclimb_host::poll(realm.call(f, Value::Undefined, &[Value::Number(f64::from(bytes))]))
     };
     for mut policy in [Policy::default(), Policy::permissive()] {
-        assert_eq!(probe(&policy).unwrap(), Value::Boolean(true));
+        assert!(matches!(
+            probe(&policy),
+            std::task::Poll::Ready(Ok(Value::Boolean(true)))
+        ));
         policy.set(
             Resource::MemoryBytes,
             Limit::Finite(usize::try_from(bytes).unwrap()),
         );
-        assert!(matches!(
-            probe(&policy),
-            Err(ExecutionError::Fault(Fault::Exhausted(
-                Resource::MemoryBytes
-            )))
-        ));
+        assert!(probe(&policy).is_pending());
     }
 }
 

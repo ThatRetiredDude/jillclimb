@@ -918,12 +918,9 @@ fn retain_verified_code() {
     let bytes = original.byte_len();
     let mut exact = Policy::permissive();
     for (resource, minimum) in [
-        (Resource::SourceBytes, source.len()),
-        (Resource::BytecodeBytes, bytes),
         (Resource::VerifyWork, original.verify_work()),
         (Resource::MemoryBytes, bytes),
         (Resource::Fuel, bytes),
-        (Resource::HostOperations, 1),
     ] {
         let mut strict = Policy::permissive();
         strict.set(resource, Limit::Finite(minimum - 1));
@@ -932,7 +929,6 @@ fn retain_verified_code() {
             matches!(ready(original.duplicate(&Storage, &mut realm)), Err(Fault::Exhausted(limit)) if limit==resource)
         );
         assert_eq!(realm.used(Resource::MemoryBytes), 0);
-        assert_eq!(realm.used(Resource::HostOperations), 0);
         exact.set(resource, Limit::Finite(minimum));
     }
     let mut realm = Budget::new(&exact);

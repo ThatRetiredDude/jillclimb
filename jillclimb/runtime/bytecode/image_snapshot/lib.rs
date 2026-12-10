@@ -3,52 +3,31 @@
 
 #![no_std]
 
-use core::ops::Range;
-
-use jillclimb_code_history::{CodeMigrationError, CodeRecord, ImageEpoch, Step, Upgrade};
 use jillclimb_errors::BytecodeError;
 use jillclimb_policy::{Budget, Fault, Host, Limit, Resource};
-use jillclimb_records::{
-    Constant, ConstantId, Encoding, Function, FunctionId, Instruction, ModuleEntry, ModuleEntryId,
-    Target,
-};
-use jillclimb_sections::{CompileOptions, Goal, Image, Layout, Sections};
-use jillclimb_snapshot::{Decoder, DeferredWork, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_sections::{BYTECODE_VERSION, CompileOptions, Goal, Image, Layout, Sections};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 
 /// Holds the declared verification cost separately from the recomputed one.
 pub struct Header {
     pub image: Image,
     pub options: CompileOptions,
     pub work: usize,
-    pub upgrade: Upgrade,
-    epoch: Option<ImageEpoch>,
-    migration: usize,
 }
 
 impl Header {
     pub fn read<H, R>(
         decoder: &mut Decoder<'_, H, R>,
-        framing: Framing,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         H: Host,
         R: Reader,
     {
-        let version = decoder.u32()?;
-        let upgrade = Upgrade::image(version)?;
-        let writer = decoder.origin().key();
-        let epoch = match (framing, writer) {
-            (Framing::Standalone, None) => None,
-            (Framing::Standalone, Some(_)) | (Framing::Retained, _) => {
-                Some(ImageEpoch::retained(version, writer)?)
-            }
-        };
-        let goal = decoder.u8()?;
-        if let Some(epoch) = epoch {
-            epoch.admit(CodeRecord::Goal, goal)?;
+        if decoder.u32()? != BYTECODE_VERSION {
+            return Err(SnapshotError::Version);
         }
         let options = CompileOptions {
-            goal: match goal {
+            goal: match decoder.u8()? {
                 0 => Goal::Script,
                 1 => Goal::Module,
                 2 => Goal::Eval,
@@ -77,39 +56,11 @@ impl Header {
             return Err(Fault::Bytecode(BytecodeError::WorkMismatch).into());
         }
         decoder.require_remaining(image.bytes)?;
-        let migration = layout
-            .migration_work(sections, upgrade)
-            .ok_or(Fault::Overflow)?;
         Ok(Self {
             image,
             options,
             work,
-            upgrade,
-            epoch,
-            migration,
         })
-    }
-
-    /// A standalone image without a trusted writer has no declaration evidence.
-    pub const fn epoch(&self) -> Option<ImageEpoch> {
-        self.epoch
-    }
-
-    /// Minimum charge before allocating any storage or processing records.
-    pub fn prepaid<E>(&self) -> Result<usize, Fault<E>> {
-        self.work.checked_add(self.migration).ok_or(Fault::Overflow)
-    }
-
-    /// Older writers did not serialize the cost of later verification passes.
-    pub fn claim(&self) -> Claim {
-        let steps = self.upgrade.steps();
-        if steps.contains(&Step::LexicalDepth) {
-            Claim::Records(self.work)
-        } else if steps.contains(&Step::RegExpValidation) {
-            Claim::Scopes(self.work)
-        } else {
-            Claim::Current
-        }
     }
 
     pub fn read_payload<H, R>(
@@ -130,171 +81,30 @@ impl Header {
         let source = bytes
             .get(..self.image.source)
             .ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
-        check_source(host, budget, source)?;
-        self.migrate(host, budget, bytes)
+        check_source(host, budget, source)
     }
 
-    /// Every admitted writer shares these widths and padded layouts.
-    /// Decode even unreachable rows, then let the corresponding record
-    /// type reject selectors or tags unavailable in the original version.
-    fn migrate<H, E>(
-        &self,
-        host: &H,
-        budget: &mut Budget,
-        bytes: &mut [u8],
-    ) -> Result<(), SnapshotError<H::Error, E>>
-    where
-        H: Host,
-    {
-        let Some(&first) = self.upgrade.steps().first() else {
-            return Ok(());
-        };
-        let mut packed = Packed {
-            bytes,
-            path: self.upgrade,
-            epoch: self.epoch,
-            first,
-        };
-        let image = &self.image;
-        for id in 0..image.layout.constants {
-            budget.check(host)?;
-            packed.record(
-                image.constant(ConstantId(id)),
-                CodeRecord::Constant,
-                Constant::upgrade,
-            )?;
-        }
-        for id in 0..image.sections.functions {
-            budget.check(host)?;
-            packed.record(
-                image.function(FunctionId(id)),
-                CodeRecord::Function,
-                Function::upgrade,
-            )?;
-        }
-        for id in 0..image.sections.module_entries {
-            budget.check(host)?;
-            packed.record(
-                image.module_entry(ModuleEntryId(id)),
-                CodeRecord::ModuleEntry,
-                ModuleEntry::upgrade,
-            )?;
-        }
-        for id in 0..image.layout.instructions {
-            budget.check(host)?;
-            packed.record(
-                image.instruction(Target(id)),
-                CodeRecord::Instruction,
-                Instruction::upgrade,
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Cap verification before it can spend any work. Historical upgrades
-    /// also pay for checks added since the writer. The isolated verifier
-    /// includes all live reservations in its peak storage and host limits.
-    pub fn verifier<H>(
-        &self,
-        host: &H,
-        budget: &Budget,
-        extra: Option<&DeferredWork<'_, H>>,
-    ) -> Result<(Budget, Bound), Fault<H::Error>>
+    /// Recompute the exact saved cost without spending the guest's verification
+    /// budget. Temporary allocations still count against the live memory limit.
+    pub fn verifier<H>(&self, host: &H, budget: &Budget) -> Result<Budget, Fault<H::Error>>
     where
         H: Host,
     {
         let mut policy = budget.policy().clone();
-        let (limit, bound) = if let Some(work) = extra {
-            let available = match work.remaining()? {
-                Limit::Finite(n) => Limit::Finite(self.work.checked_add(n).ok_or(Fault::Overflow)?),
-                Limit::Unlimited => Limit::Unlimited,
-            };
-            let program = match policy.limit(Resource::VerifyWork) {
-                Limit::Finite(n) => Limit::Finite(
-                    n.checked_sub(self.migration)
-                        .ok_or(Fault::Exhausted(Resource::VerifyWork))?,
-                ),
-                Limit::Unlimited => Limit::Unlimited,
-            };
-            if program <= available {
-                (program, Bound::Program)
-            } else {
-                (available, Bound::Snapshot)
-            }
-        } else {
-            (Limit::Finite(self.work), Bound::Claim)
-        };
-        policy.set(Resource::VerifyWork, limit);
+        policy.set(Resource::VerifyWork, Limit::Finite(self.work));
         let mut verification = Budget::new(&policy);
         verification.charge(host, Resource::VerifyWork, self.image.work)?;
-        for resource in [Resource::MemoryBytes, Resource::HostOperations] {
-            verification.charge(host, resource, budget.used(resource))?;
-        }
-        Ok((verification, bound))
-    }
-}
-
-pub enum Framing {
-    Standalone,
-    Retained,
-}
-
-/// Only the check of the old work field depends on history. Every image
-/// runs all current verifier passes.
-#[derive(Clone, Copy)]
-pub enum Claim {
-    Current,
-    Records(usize),
-    Scopes(usize),
-}
-
-pub enum Bound {
-    Claim,
-    Program,
-    Snapshot,
-}
-
-impl Bound {
-    pub const fn exhausted<E>(&self) -> Fault<E> {
-        match self {
-            Self::Claim => Fault::Bytecode(BytecodeError::WorkMismatch),
-            Self::Program => Fault::Exhausted(Resource::VerifyWork),
-            Self::Snapshot => Fault::Exhausted(Resource::SnapshotWork),
-        }
-    }
-}
-
-struct Packed<'a> {
-    bytes: &'a mut [u8],
-    path: Upgrade,
-    epoch: Option<ImageEpoch>,
-    first: Step,
-}
-
-impl Packed<'_> {
-    fn record<T>(
-        &mut self,
-        range: Option<Range<usize>>,
-        kind: CodeRecord,
-        next: impl Fn(T, Step) -> Result<T, CodeMigrationError>,
-    ) -> Result<(), CodeMigrationError>
-    where
-        T: Encoding,
-    {
-        let invalid = self.first.malformed(kind);
-        let slot = self.bytes.get_mut(range.ok_or(invalid)?).ok_or(invalid)?;
-        let before = T::decode(slot).ok_or(invalid)?;
-        let tag = *slot.first().ok_or(invalid)?;
-        if let Some(epoch) = self.epoch {
-            epoch.admit(kind, tag)?;
-        }
-        self.path.apply(before, next)?.encode(slot).ok_or(invalid)
+        verification.charge(
+            host,
+            Resource::MemoryBytes,
+            budget.used(Resource::MemoryBytes),
+        )?;
+        Ok(verification)
     }
 }
 
 pub fn write<H, W>(
     encoder: &mut Encoder<'_, H, W>,
-    version: u32,
     options: CompileOptions,
     image: &Image,
     bytes: &[u8],
@@ -304,7 +114,7 @@ where
     W: Writer,
 {
     let bytes = image.view(bytes).ok_or(Fault::Capacity)?;
-    encoder.u32(version)?;
+    encoder.u32(BYTECODE_VERSION)?;
     encoder.u8(match options.goal {
         Goal::Script => 0,
         Goal::Module => 1,

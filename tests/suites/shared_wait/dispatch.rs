@@ -131,10 +131,10 @@ fn setup(realm: &Realm<'_, Probe<'_>>) {
             "var c = new Int32Array(new SharedArrayBuffer(8)); c.buffer",
         ),
     ] {
-        let Value::Object(id) = eval(realm, source) else {
+        let Some(id) = drive(pin!(realm.execute_object(&script(source)))).unwrap() else {
             panic!("expected buffer")
         };
-        realm.bind_shared(id, SharedId::new(key)).unwrap();
+        jillclimb_host::run(realm.bind_shared(id, SharedId::new(key))).unwrap();
     }
 }
 
@@ -174,6 +174,7 @@ fn next_job(realm: &Realm<'_, Probe<'_>>) -> bool {
 
 /// A restored guest needs both grants. A racing store followed by notify
 /// must either win the comparison or deliver one reaction in the other agent.
+/// Snapshot waiters must wait for remote delivery even with host escrow.
 #[test]
 fn restored_witness_races_notification() {
     const STACK: usize = 128 * 1024;
@@ -220,18 +221,19 @@ fn exercise_witness(stack: usize) {
                 .unwrap()
                 .with_waiters(&queue)
                 .unwrap();
-            let host = Probe::new(&block, &spare);
+            let host = Probe::new(&block, &spare).with_escrow();
             let mut sender = Realm::new(&host, &policy);
             sender.join_wait_queue(&queue).unwrap();
-            let Value::Object(id) = try_eval(&sender, &prepare).unwrap() else {
+            let Some(id) = drive(pin!(sender.execute_object(&prepare))).unwrap() else {
                 panic!("expected the buffer from the trusted script");
             };
             let mut snapshot = Output::new(encoding);
             let cp = sender.snapshot(&mut snapshot).unwrap();
-            sender.bind_shared(id, SharedId::new(0)).unwrap();
+            jillclimb_host::run(sender.bind_shared(id, SharedId::new(0))).unwrap();
             let restore = |key| {
                 let realm = restore_realm(&host, &policy, &cp, &snapshot);
-                realm.bind_shared(id, SharedId::new(key)).unwrap();
+                let buffer = realm.trusted_restored_object(id.id()).unwrap();
+                jillclimb_host::run(realm.bind_shared(buffer, SharedId::new(key))).unwrap();
                 realm
             };
             let denied = restore(1);
@@ -246,6 +248,11 @@ fn exercise_witness(stack: usize) {
             let mut distinct = restore(2);
             distinct.join_wait_queue(&queue).unwrap();
 
+            let react = |realm: &Realm<'_, Probe<'_>>| {
+                assert_eq!(try_eval(realm, &pending).unwrap(), Value::Boolean(true));
+                assert!(next_job(realm));
+                assert_eq!(try_eval(realm, &delivered).unwrap(), Value::Boolean(true));
+            };
             let complete = |queued| {
                 if queued {
                     assert!(matches!(
@@ -253,12 +260,7 @@ fn exercise_witness(stack: usize) {
                         Err(SnapshotError::Busy)
                     ));
                     assert!(next_job(&receiver));
-                    assert_eq!(try_eval(&receiver, &pending).unwrap(), Value::Boolean(true));
-                    assert!(next_job(&receiver));
-                    assert_eq!(
-                        try_eval(&receiver, &delivered).unwrap(),
-                        Value::Boolean(true)
-                    );
+                    react(&receiver);
                 } else {
                     assert_eq!(try_eval(&receiver, &changed).unwrap(), Value::Boolean(true));
                 }
@@ -277,8 +279,20 @@ fn exercise_witness(stack: usize) {
                 receiver.snapshot(&mut Output::new(encoding)),
                 Err(SnapshotError::Busy)
             ));
-            assert_eq!(try_eval(&sender, &notify).unwrap(), Value::Number(1.0));
-            complete(true);
+            let mut image = Output::new(encoding);
+            let checkpoint = {
+                let mut save = pin!(receiver.wait_snapshot(&mut image));
+                assert!(jillclimb_host::poll(save.as_mut()).is_pending());
+                assert_eq!(try_eval(&sender, &notify).unwrap(), Value::Number(1.0));
+                assert!(jillclimb_host::poll(save.as_mut()).is_pending());
+                assert!(next_job(&receiver));
+                run(save).unwrap()
+            };
+            let resumed = restore_realm(&host, &policy, &checkpoint, &image);
+            for realm in [&receiver, &resumed] {
+                react(realm);
+                assert!(!next_job(realm));
+            }
             assert_eq!(try_eval(&sender, &notify).unwrap(), Value::Number(0.0));
             assert_eq!(try_eval(&receiver, &wait).unwrap(), Value::Boolean(false));
             complete(false);
@@ -557,16 +571,19 @@ fn restored_import_waits_on_its_own_grant() {
             let fresh = Probe::new(&right, &left).with_imports();
             let loader = Loader::default();
             let mut live = Realm::new(&original, &policy);
-            let Value::Object(buffer) = try_eval(&live, &prepare).unwrap() else {
+            let Some(buffer) = drive(pin!(live.execute_object(&prepare))).unwrap() else {
                 panic!("expected the buffer from the trusted script");
             };
             assert!(module_job(&live, &modules, &loader).unwrap());
             let mut output = Output::new(encoding);
             let checkpoint = live.snapshot(&mut output).unwrap();
             let mut restored = restore_realm(&fresh, &policy, &checkpoint, &output);
-            for realm in [&mut live, &mut restored] {
+            let restored_buffer = restored.trusted_restored_object(buffer.id()).unwrap();
+            for (realm, buffer) in [(&live, buffer), (&restored, restored_buffer)] {
                 assert_eq!(eval(realm, "trace === 'P'"), Value::Boolean(true));
-                realm.bind_shared(buffer, SharedId::new(0)).unwrap();
+                jillclimb_host::run(realm.bind_shared(buffer, SharedId::new(0))).unwrap();
+            }
+            for realm in [&mut live, &mut restored] {
                 realm.join_wait_queue(&queue).unwrap();
                 assert!(module_job(realm, &modules, &loader).unwrap());
                 assert_eq!(eval(realm, "release()"), Value::Undefined);

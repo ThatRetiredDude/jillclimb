@@ -8,7 +8,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{ArrayIteration, Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{ArrayMethod, Intrinsic};
 use jillclimb_length::Length;
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: CallStep<Resume> = CallStep::Complete(BuiltinStep::Error(ErrorKind::Type));
@@ -210,7 +210,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() || matches!(call.receiver, Value::Undefined | Value::Null) {
         return Ok(TYPE_ERROR);
     }
@@ -306,7 +306,7 @@ where
             pin!(cursor.read(host, budget, heap, length)).await
         }
         Phase::Element(item) => {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let value = match result {
                 Ok(value) => value,
                 Err(reason) => {

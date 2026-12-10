@@ -1,0 +1,15 @@
+load("//extensions:rust.bzl", "extension_library")
+
+extension_library(
+    name = "wasm",
+    src = "lib.rs",
+    compile_data = ["api.js"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//extensions/wasm/metadata",
+        "//extensions/wasm/operands",
+        "//extensions/wasm/snapshot",
+        "//jillclimb",
+        "//willclimb",
+    ],
+)

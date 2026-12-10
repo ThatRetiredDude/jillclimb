@@ -12,7 +12,7 @@ use jillclimb_call::{Arguments, Call, CallStep, ErrorKind};
 use jillclimb_descriptor_read::Read;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Builtin, ObjectMethod as O, ReflectMethod as R};
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_primitive::Hint;
 use jillclimb_typed_index::Index;
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -105,7 +105,7 @@ impl Target {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        views.budget.charge(views.host, Resource::Fuel, 1)?;
+        views.budget.charge_fuel(views.host, 1).await?;
         if call.new_target.is_some() {
             return Ok(TYPE_ERROR);
         }
@@ -387,7 +387,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + BufferHost + BigIntHost,
 {
-    views.budget.charge(views.host, Resource::Fuel, 1)?;
+    views.budget.charge_fuel(views.host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(value) => return Ok(Complete(Throw(value))),

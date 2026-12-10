@@ -1,5 +1,4 @@
 load("//build:rust.bzl", "host_test")
-load("//build/compile_fail:test.bzl", "compile_fail_test")
 
 host_test(
     name = "snapshot_test",
@@ -11,11 +10,37 @@ host_test(
     ],
 )
 
-compile_fail_test(
-    name = "completion_clients",
-    src = "completion_clients.rs",
+host_test(
+    name = "temporal_iterator_record_test",
+    src = "records.rs",
     deps = [
-        "//jillclimb/runtime/policy",
+        "//jillclimb",
+        "//jillclimb/runtime/builtins/iterator_state",
+        "//jillclimb/runtime/builtins/temporal_record",
         "//jillclimb/runtime/snapshot",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "jobs",
+    src = "jobs.rs",
+    compile_data = ["jobs.tsv"],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
+    ],
+)
+
+host_test(
+    name = "states",
+    src = "states.rs",
+    compile_data = ["states.tsv"],
+    deps = [
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/snapshot_examples",
     ],
 )

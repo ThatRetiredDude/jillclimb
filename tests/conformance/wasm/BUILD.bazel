@@ -1,0 +1,19 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "core",
+    size = "large",
+    src = "core.rs",
+    args = ["--nocapture"],
+    data = [
+        "@wasm_spec//:LICENSE",
+        "@wasm_spec//:core",
+    ],
+    env = {"SPEC_LICENSE": "$(rootpath @wasm_spec//:LICENSE)"},
+    visibility = ["//tests/conformance:__pkg__"],
+    deps = [
+        "//tests/suites/wasm_host",
+        "//willclimb",
+        "@crates//wast",
+    ],
+)

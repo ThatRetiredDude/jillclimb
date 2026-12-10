@@ -429,7 +429,6 @@ fn staged_guest_index() {
             if offset.is_none() {
                 needed = budget.used(Resource::Fuel);
             }
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             if offset == Some(1) {
                 assert!(matches!(step, Err(Fault::Exhausted(Resource::Fuel))));
                 assert_eq!(f.heap.slot_count().unwrap(), count);

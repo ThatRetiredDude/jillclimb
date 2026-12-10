@@ -5,14 +5,8 @@ use core::num::NonZeroU32;
 use core::ops::Range;
 
 use jillclimb_policy::Host;
-use jillclimb_snapshot::{
-    Decoder, Encoder, FieldError, Fields, MigrationError, MigrationIssue, Reader, RecordStep,
-    Section, SnapshotAnchor, SnapshotError, SnapshotOrigin, Writer,
-};
+use jillclimb_snapshot::{Decoder, Encoder, FieldError, Fields, Reader, SnapshotError, Writer};
 use jillclimb_value::ObjectId;
-
-const CURSOR: RecordStep = RecordStep::new(Section::IteratorHelper, 994);
-const BUFFERED: RecordStep = RecordStep::new(Section::IteratorHelper, 1189);
 
 const LAST_COUNTER: f64 = 9_007_199_254_740_992.0;
 
@@ -28,32 +22,6 @@ pub enum State {
 }
 
 impl State {
-    /// Identify the helper layout of a qualified writer. A current
-    /// image has no historical step. Heap references still require validation.
-    pub fn writer_step(origin: SnapshotOrigin) -> Result<Option<RecordStep>, MigrationError> {
-        let Some(key) = origin.key() else {
-            return Ok(None);
-        };
-        let source = match key.anchor() {
-            SnapshotAnchor::Original => {
-                CURSOR.admit(origin)?;
-                if key.ordinal() < BUFFERED.first() {
-                    CURSOR
-                } else {
-                    BUFFERED
-                }
-            }
-            SnapshotAnchor::Stack => {
-                return Err(RecordStep::new(Section::IteratorHelper, key.ordinal())
-                    .error(MigrationIssue::WriterMismatch));
-            }
-            SnapshotAnchor::Realms | SnapshotAnchor::Threaded | SnapshotAnchor::Integrated => {
-                BUFFERED
-            }
-        };
-        Ok(Some(source))
-    }
-
     /// The source, its captured next and the callback predate the
     /// helper. A flattened inner iterator and window history may be newer.
     /// Check object callability and private list lengths independently.
@@ -174,29 +142,17 @@ impl State {
         H: Host,
         R: Reader,
     {
-        let schema = Self::writer_step(input.origin())?;
         let tag = input.u8()?;
-        if let Some(source) = schema
-            && source.first() == CURSOR.first()
-        {
-            // The sole edge admits buffered histories. Completion and the
-            // before/after-yield discriminants keep their original fields.
-            match tag {
-                0..=2 => input.work(1)?,
-                3 => return Err(CURSOR.error(MigrationIssue::WriterMismatch).into()),
-                _ => return Err(CURSOR.error(MigrationIssue::Malformed).into()),
-            }
-        }
         let yielded = match tag {
             0 => return Ok(Self::Completed),
             1 => false,
             2 => true,
-            3 => return Buffered::read(input, schema).map(Self::Buffered),
-            _ => return Err(SnapshotError::malformed(schema)),
+            3 => return Buffered::read(input).map(Self::Buffered),
+            _ => return Err(SnapshotError::Invalid),
         };
         let Captured { iterator, next } = Captured::read(input)?;
         let count = f64::from_bits(input.u64()?);
-        let operation = Operation::read(input, schema)?;
+        let operation = Operation::read(input)?;
         let cursor = Cursor {
             iterator,
             next,
@@ -205,7 +161,7 @@ impl State {
             yielded,
         };
         if !cursor.valid() {
-            return Err(SnapshotError::malformed(schema));
+            return Err(SnapshotError::Invalid);
         }
         Ok(Self::Suspended(cursor))
     }
@@ -271,10 +227,7 @@ pub enum Operation {
 }
 
 impl Operation {
-    fn read<H, R>(
-        input: &mut Fields<'_, H, R>,
-        schema: Option<RecordStep>,
-    ) -> Result<Self, FieldError>
+    fn read<H, R>(input: &mut Fields<'_, H, R>) -> Result<Self, FieldError>
     where
         H: Host,
         R: Reader,
@@ -290,7 +243,7 @@ impl Operation {
                 iterator: ObjectId::new(input.u32()?),
                 next: ObjectId::new(input.u32()?),
             },
-            _ => return Err(SnapshotError::malformed(schema)),
+            _ => return Err(SnapshotError::Invalid),
         })
     }
 }
@@ -370,17 +323,13 @@ impl Buffered {
         }
     }
 
-    fn read<H, R>(
-        input: &mut Fields<'_, H, R>,
-        schema: Option<RecordStep>,
-    ) -> Result<Self, FieldError>
+    fn read<H, R>(input: &mut Fields<'_, H, R>) -> Result<Self, FieldError>
     where
         H: Host,
         R: Reader,
     {
         let Captured { iterator, next } = Captured::read(input)?;
-        let width =
-            NonZeroU32::new(input.u32()?).ok_or_else(|| SnapshotError::malformed(schema))?;
+        let width = NonZeroU32::new(input.u32()?).ok_or(SnapshotError::Invalid)?;
         let kind = match input.u8()? {
             0 => BufferKind::Chunks {
                 yielded: input.flag()?,
@@ -397,7 +346,7 @@ impl Buffered {
                 };
                 BufferKind::Sliding { full, tail }
             }
-            _ => return Err(SnapshotError::malformed(schema)),
+            _ => return Err(SnapshotError::Invalid),
         };
         Ok(Self {
             iterator,

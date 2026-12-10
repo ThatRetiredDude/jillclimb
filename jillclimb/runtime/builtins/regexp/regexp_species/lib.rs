@@ -189,7 +189,7 @@ pub async fn begin_with<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let key = CONSTRUCTOR.map(u16::from);
     let read = pin!(jillclimb_proxy_trap::read_named(
         host, budget, heap, receiver, &key
@@ -229,7 +229,7 @@ pub async fn resume_with<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let value = match result {
         Ok(value) => value,
         Err(error) => return Ok(Step::Other(CallStep::Complete(BuiltinStep::Throw(error)))),

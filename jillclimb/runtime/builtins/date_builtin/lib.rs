@@ -11,7 +11,7 @@ use jillclimb_date_locale::Mode;
 use jillclimb_date_string::{Format, FormatError, MAX_UNITS};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::DateMethod;
-use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Host};
 use jillclimb_value::Value;
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -70,7 +70,7 @@ pub async fn begin<H>(
 where
     H: HeapHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() && method != DateMethod::Constructor {
         return Ok(CallStep::Complete(TYPE_ERROR));
     }

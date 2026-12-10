@@ -39,10 +39,10 @@ fn script(source: &str) -> Program<Vec<u8>> {
 
 fn bind<'a, 'b>(probe: &'a Probe<'b>, policy: &Policy, key: u64) -> Realm<'a, Probe<'b>> {
     let realm = Realm::new(probe, policy);
-    let Value::Object(object) = run(realm.execute(&script(SETUP))).unwrap() else {
+    let Some(object) = run(realm.execute_object(&script(SETUP))).unwrap() else {
         panic!("missing buffer");
     };
-    realm.bind_shared(object, SharedId::new(key)).unwrap();
+    jillclimb_host::run(realm.bind_shared(object, SharedId::new(key))).unwrap();
     realm
 }
 

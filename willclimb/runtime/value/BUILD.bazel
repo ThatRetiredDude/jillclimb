@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "value",
+    src = "lib.rs",
+    visibility = [
+        "//tests/suites/wasm_numeric:__pkg__",
+        "//willclimb:__subpackages__",
+    ],
+    deps = [],
+)

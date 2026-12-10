@@ -369,7 +369,7 @@ impl FunctionCall {
             }
         };
         while let Some(&value) = args.get(index) {
-            budget.charge(host, Resource::Fuel, 1)?;
+            budget.charge_fuel(host, 1).await?;
             let step = if let Some((next, result)) = pending.take() {
                 pin!(jillclimb_text_primitive::resume(
                     host, budget, heap, next, result

@@ -6,16 +6,22 @@
 use jillclimb_policy::Fault;
 use jillclimb_value::PropertyKey;
 
-const BITS: usize = 8;
-const END: u8 = u8::MAX;
+const NEAR: usize = 4;
 
-/// Byte distances from the previous property for prefix lengths 1..=8.
-/// A link may stop short when a longer hop is not representable.
+/// Distances from the predecessor for 1, 2, 4 and 7 shared hash bits.
+/// The 11-bit link uses a full slot index. It can skip interleaved writes
+/// to other objects without changing the size of a heap slot.
 #[derive(Clone, Copy)]
-pub struct Links([u8; BITS]);
+pub struct Links {
+    near: [u16; NEAR],
+    far: u32,
+}
 
 impl Links {
-    pub const EMPTY: Self = Self([END; BITS]);
+    pub const EMPTY: Self = Self {
+        near: [u16::MAX; NEAR],
+        far: u32::MAX,
+    };
 
     /// Build in the unpublished record. The visitor meters each candidate
     /// and checks its owner and its strictly decreasing predecessor.
@@ -36,15 +42,17 @@ impl Links {
         let mut filled = 0;
         loop {
             let (candidate, earlier, older) = visit(current)?;
-            let shared = shared_bits::<E>(candidate, key)?;
+            let shared = levels(candidate, key);
             if shared > filled {
+                let end = shared.min(NEAR);
                 links
-                    .0
-                    .get_mut(filled..shared)
+                    .near
+                    .get_mut(filled..end)
                     .ok_or(Fault::InvalidState)?
                     .fill(distance);
-                filled = shared;
-                if filled == BITS {
+                filled = end;
+                if shared > NEAR {
+                    links.far = current;
                     break;
                 }
             }
@@ -56,18 +64,21 @@ impl Links {
             if next >= current {
                 return Err(Fault::InvalidState.into());
             }
-            let delta = first.checked_sub(next).ok_or(Fault::InvalidState)?;
-            if delta >= u32::from(END) {
-                // Resume these walks from a checked, representable slot.
-                // It need not share the prefix, so every visit recomputes it.
-                links
-                    .0
-                    .get_mut(filled..)
-                    .ok_or(Fault::InvalidState)?
-                    .fill(distance);
-                break;
+            if filled < NEAR {
+                let delta = first.checked_sub(next).ok_or(Fault::InvalidState)?;
+                if delta >= u32::from(u16::MAX) {
+                    // Resume short walks at the last representable candidate.
+                    // Continue building the unrestricted link separately.
+                    links
+                        .near
+                        .get_mut(filled..)
+                        .ok_or(Fault::InvalidState)?
+                        .fill(distance);
+                    filled = NEAR;
+                } else {
+                    distance = u16::try_from(delta).map_err(|_| Fault::Overflow)?;
+                }
             }
-            distance = u8::try_from(delta).map_err(|_| Fault::Overflow)?;
             current = next;
         }
         Ok(links)
@@ -80,15 +91,24 @@ impl Links {
         candidate: PropertyKey,
         previous: Option<u32>,
     ) -> Result<Option<u32>, Fault<E>> {
-        self.predecessor(previous, shared_bits(candidate, key)?)
+        self.predecessor(previous, levels(candidate, key))
     }
 
     fn predecessor<E>(self, previous: Option<u32>, shared: usize) -> Result<Option<u32>, Fault<E>> {
-        let Some(bit) = shared.checked_sub(1) else {
+        let Some(level) = shared.checked_sub(1) else {
             return Ok(previous);
         };
-        let distance = *self.0.get(bit).ok_or(Fault::InvalidState)?;
-        if distance == END {
+        if level == NEAR {
+            if self.far == u32::MAX {
+                return Ok(None);
+            }
+            if previous.is_none_or(|p| self.far > p) {
+                return Err(Fault::InvalidState);
+            }
+            return Ok(Some(self.far));
+        }
+        let distance = *self.near.get(level).ok_or(Fault::InvalidState)?;
+        if distance == u16::MAX {
             return Ok(None);
         }
         let next = previous
@@ -98,11 +118,15 @@ impl Links {
     }
 }
 
-fn shared_bits<E>(a: PropertyKey, b: PropertyKey) -> Result<usize, Fault<E>> {
-    let shared = (hash(a) ^ hash(b)).leading_zeros();
-    Ok(usize::try_from(shared)
-        .map_err(|_| Fault::Overflow)?
-        .min(BITS))
+const fn levels(a: PropertyKey, b: PropertyKey) -> usize {
+    match (hash(a) ^ hash(b)).leading_zeros() {
+        0 => 0,
+        1 => 1,
+        2..=3 => 2,
+        4..=6 => 3,
+        7..=10 => 4,
+        _ => 5,
+    }
 }
 
 const fn hash(key: PropertyKey) -> u32 {

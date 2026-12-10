@@ -1,0 +1,12 @@
+load("//build:rust.bzl", "interpreter_library")
+
+interpreter_library(
+    name = "simd",
+    src = "lib.rs",
+    visibility = ["//willclimb/runtime/numeric:__pkg__"],
+    deps = [
+        "//lib/runtime/float",
+        "//willclimb/runtime/numeric/real",
+        "//willclimb/runtime/value",
+    ],
+)

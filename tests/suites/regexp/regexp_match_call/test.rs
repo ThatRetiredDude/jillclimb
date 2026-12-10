@@ -371,7 +371,6 @@ fn failed_work_and_publication() {
         if offset.is_none() {
             needed = budget.used(Resource::Fuel);
         }
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         let result = if offset == Some(1) {
             assert!(matches!(result, Err(Fault::Exhausted(Resource::Fuel))));
             assert_eq!(before, f.heap.slot_count().unwrap());

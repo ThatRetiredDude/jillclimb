@@ -1,0 +1,21 @@
+load("//build:rust.bzl", "host_test")
+
+host_test(
+    name = "api",
+    size = "large",
+    src = "api.rs",
+    args = ["--nocapture"],
+    data = [
+        "@wasm_spec//:LICENSE",
+        "@wasm_spec//:js_api",
+    ],
+    env = {"SPEC_LICENSE": "$(rootpath @wasm_spec//:LICENSE)"},
+    visibility = ["//tests/conformance:__pkg__"],
+    deps = [
+        "//extensions/wasm",
+        "//jillclimb",
+        "//tests/conformance/host",
+        "//tests/suites/wasm_js_host",
+        "//willclimb",
+    ],
+)

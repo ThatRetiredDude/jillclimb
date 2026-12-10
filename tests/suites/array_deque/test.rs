@@ -372,7 +372,6 @@ fn interrupted_box_edits() {
                 };
                 let result = ready(begin(&Local, &mut budget, &mut heap, method, call));
                 assert_eq!(heap.slot_count().unwrap(), before, "{method:?} {remaining}");
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 match result {
                     Err(Fault::Exhausted(Resource::Fuel)) => {}
                     Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))) => {

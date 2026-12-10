@@ -13,7 +13,7 @@ use jillclimb_call::{Call, CallStep, ErrorKind, WorkStep};
 use jillclimb_heap::HeapHost;
 use jillclimb_intrinsic::TypedArrayMethod;
 use jillclimb_length::Length;
-use jillclimb_policy::{Fault, Resource};
+use jillclimb_policy::Fault;
 use jillclimb_typed_index::Index;
 use jillclimb_typed_items::{Items, Source};
 use jillclimb_typed_species::Request;
@@ -92,7 +92,7 @@ impl Resume {
     where
         H: HeapHost + BufferHost + BigIntHost,
     {
-        views.budget.charge(views.host, Resource::Fuel, 1)?;
+        views.budget.charge_fuel(views.host, 1).await?;
         let value = match result {
             Ok(value) => value,
             Err(error) => {

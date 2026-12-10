@@ -1,5 +1,11 @@
 load("//build:inventory.bzl", "crate_inventory_test")
 
-crate_inventory_test(name = "crate_inventory_test")
+crate_inventory_test(
+    name = "crate_inventory_test",
+    facades = {
+        "//jillclimb": "jillclimb_interpreter",
+        "//willclimb": "willclimb_interpreter",
+    },
+)
 
 exports_files(["rustfmt.toml"])

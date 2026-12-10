@@ -127,7 +127,7 @@ where
     let Complete(Return(argument)) = step else {
         return Ok(step.map_resume(|next| Resume { registered, next }));
     };
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Some(text) = Text::new(argument)? else {
         return Ok(TYPE_ERROR);
     };

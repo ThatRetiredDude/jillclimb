@@ -430,7 +430,6 @@ fn growth_failures() {
                 budget.used(Resource::MemoryBytes),
                 size_of::<CollectionSlot>()
             );
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         *host.response.lock().unwrap() = Response::Exact;
         ready(tables.set(&host, &mut budget, id, key, key)).unwrap();
@@ -452,7 +451,6 @@ fn growth_failures() {
             budget.used(Resource::MemoryBytes),
             2 * size_of::<CollectionSlot>()
         );
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -559,11 +557,7 @@ fn resume_snapshot() {
         }
         assert_eq!(tables.next(&host, budget, cursor).unwrap(), None);
     }
-    for resource in [
-        Resource::MemoryBytes,
-        Resource::Fuel,
-        Resource::HostOperations,
-    ] {
+    for resource in [Resource::MemoryBytes, Resource::Fuel] {
         assert_eq!(budget.used(resource), resumed.used(resource));
     }
 }
@@ -704,7 +698,6 @@ fn reject_records(policy: &Policy) {
             ),
         }
         assert_eq!(resumed.used(Resource::MemoryBytes), 0);
-        assert_eq!(resumed.used(Resource::HostOperations), 0);
     }
     let start = original.atoms.len() - 4;
     for (offset, bad) in [(1, Atom::U8(3)), (2, Atom::U8(3)), (3, Atom::U32(0))] {
@@ -815,7 +808,6 @@ fn compound_reservation() {
                 }
             }
             assert_eq!(budget.used(Resource::MemoryBytes), old);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(tables.owner(id).unwrap(), ObjectId::new(1));
         }
     }
@@ -987,7 +979,6 @@ fn admitted_extent() {
                 budget.used(Resource::MemoryBytes),
                 3 * size_of::<CollectionSlot>()
             );
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         for len in [5, 7] {
             *host.0.write.lock().unwrap() = Some(0..len);
@@ -1001,7 +992,6 @@ fn admitted_extent() {
                 budget.used(Resource::MemoryBytes),
                 3 * size_of::<CollectionSlot>()
             );
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         ready(tables.reserve(&host, &mut budget, 3)).unwrap();
         assert_eq!(tables.size(id).unwrap(), 1);
@@ -1066,7 +1056,6 @@ fn shifted_links() {
         *host.0.write.lock().unwrap() = None;
         assert_eq!(save(&host, &budget, &tables, cursor).1.atoms, saved.atoms);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(tables.next(&host, &mut budget, &mut cursor).unwrap(), None);
         for (id, key) in entries {
             assert_eq!(
@@ -1147,7 +1136,6 @@ fn restore_extent() {
                     Err(SnapshotError::Fault(Fault::Capacity))
                 ));
                 assert_eq!(resumed.used(Resource::MemoryBytes), 0);
-                assert_eq!(resumed.used(Resource::HostOperations), 0);
                 *view.lock().unwrap() = None;
             }
         }
@@ -1186,7 +1174,6 @@ fn cancelled_retirement() {
             budget.used(Resource::MemoryBytes),
             4 * size_of::<CollectionSlot>()
         );
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert!(matches!(
             tables.set_reserved(&host, &mut budget, id, Value::Undefined, Value::Null),
             Err(Fault::Cancelled)
@@ -1269,7 +1256,6 @@ fn weak_tables_reject_strong_operations() {
                 Some(expected)
             );
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
     }
 }
@@ -1326,7 +1312,6 @@ fn reinsert<const N: usize>(policy: &Policy) {
         assert_eq!(tables.size(id).unwrap(), 1);
         assert_eq!(tables.get(&host, &mut budget, id, a).unwrap(), None);
         assert_eq!(budget.used(Resource::MemoryBytes), before);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
     host.pause.store(true, Relaxed);
     {
@@ -1369,5 +1354,4 @@ fn reinsert<const N: usize>(policy: &Policy) {
         ));
     }
     assert_eq!(resumed.used(Resource::MemoryBytes), 0);
-    assert_eq!(resumed.used(Resource::HostOperations), 0);
 }

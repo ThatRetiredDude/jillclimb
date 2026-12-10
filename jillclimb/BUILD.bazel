@@ -1,4 +1,7 @@
+load("//build:inventory.bzl", "interpreter_tree")
 load("//build:rust.bzl", "interpreter_library")
+
+interpreter_tree(deps = ["//lib:rust_tree"])
 
 interpreter_library(
     name = "jillclimb",
@@ -32,5 +35,6 @@ interpreter_library(
         "//jillclimb/runtime/value",
         "//jillclimb/runtime/vm",
         "//jillclimb/runtime/vm_call",
+        "//lib/runtime/fuel_pump",
     ],
 )

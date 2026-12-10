@@ -303,7 +303,6 @@ fn standalone_conversion_requires_guest_stack() {
     );
     assert_eq!(js.heap.slot_count().unwrap(), slots);
     assert_eq!(js.budget.used(Resource::MemoryBytes), memory);
-    assert_eq!(js.budget.used(Resource::HostOperations), 0);
 }
 
 /// Boolean false disables grouping while the string "false" means the
@@ -476,7 +475,6 @@ fn digit_option_fuel() {
             }
             assert_eq!(realm.heap.slot_count().unwrap(), slots);
             assert_eq!(realm.budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(realm.budget.used(Resource::HostOperations), 0);
         }
     }
 }

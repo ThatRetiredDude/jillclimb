@@ -4,7 +4,7 @@
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    CompileOptions, ExecutionError, Fault, Limit, Policy, Realm, Resource, Value, compile,
+    CompileOptions, ExecutionError, Limit, Policy, Realm, Resource, Value, compile,
 };
 
 /// An empty try result becomes undefined. Normal finalizers preserve the
@@ -63,10 +63,9 @@ fn rethrow() {
     }
 }
 
-/// Re-enabling only fuel under the permissive preset makes exhaustion
-/// terminal even if catch and finally could both replace a guest throw.
+/// No catch or finally clause can replace a pause for more fuel.
 #[test]
-fn exhaustion_is_terminal() {
+fn fuel_suspension_does_not_unwind() {
     let mut policy = Policy::permissive();
     let source = format!(
         "try {{ {} }} catch {{ 2 }} finally {{ throw 3 }}",
@@ -79,9 +78,5 @@ fn exhaustion_is_terminal() {
         Err(ExecutionError::Exception(Value::Number(3.0)))
     ));
     policy.set(Resource::Fuel, Limit::Finite(20));
-    let result = run(Realm::new(&Local, &policy).execute(&program));
-    assert!(matches!(
-        result,
-        Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-    ));
+    assert!(jillclimb_host::poll(Realm::new(&Local, &policy).execute(&program)).is_pending());
 }

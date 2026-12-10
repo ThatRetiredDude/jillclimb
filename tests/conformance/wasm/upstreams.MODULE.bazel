@@ -1,0 +1,23 @@
+# WebAssembly 3.0. Include all subdirectories discovered by test/core/run.py.
+http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+
+http_archive(
+    name = "wasm_spec",
+    build_file_content = """
+exports_files(["LICENSE"])
+filegroup(
+    name = "js_api",
+    srcs = ["harness/testharness.js"] + glob(["js-api/**/*.js"]),
+    visibility = ["//visibility:public"],
+)
+filegroup(
+    name = "core",
+    srcs = glob(["core/**/*.wast"]),
+    visibility = ["//visibility:public"],
+)
+""",
+    sha256 = "b49f4da56e0002a7d0e9b53f02460ddc62fbf92914fde6d12220bdd3655c8a3b",
+    strip_prefix = "spec-9b21aa82d4c0505884771e33b4dfa37405b63e88/test",
+    type = "tar.gz",
+    url = "https://codeload.github.com/WebAssembly/spec/tar.gz/9b21aa82d4c0505884771e33b4dfa37405b63e88",
+)

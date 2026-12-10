@@ -37,7 +37,7 @@ impl Resume {
     where
         H: HeapHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         let (rows, rest) = registers.as_chunks_mut::<WIDTH>();
         if !rest.is_empty() {
             return Err(Fault::InvalidState);

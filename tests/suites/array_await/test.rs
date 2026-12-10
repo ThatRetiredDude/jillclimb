@@ -14,7 +14,7 @@ use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic};
 use jillclimb_iterator_record::{Await, Record};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Policy};
 use jillclimb_programs::Programs;
 use jillclimb_promise_objects::Capability;
 use jillclimb_property::{Descriptor, Kind};
@@ -330,33 +330,16 @@ fn malformed_links() {
     }
 }
 
-/// A custom constructor can return an earlier object. Verifying a bound
-/// constructor consumes snapshot work at each hop, including the target.
+/// A bound constructor can return an earlier object across restore.
 #[test]
-fn constructor_work() {
+fn bound_constructor() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut case = Case::new(&policy);
         case.receiver = case.mapper;
         case.target = case.items;
         let args = [Value::Object(case.items)];
         let (cp, fields) = case.write(&case.native(case.indexed(false)));
-        for (resource, bound) in [
-            (Resource::SnapshotWork, fields.0.len() + 2),
-            (Resource::SnapshotBytes, cp.bytes()),
-        ] {
-            for limit in 0..=bound {
-                let mut ceiling = policy.clone();
-                ceiling.set(resource, Limit::Finite(limit));
-                let result = case.read(&cp, fields.clone(), &ceiling, &args);
-                if limit == bound {
-                    result.unwrap();
-                } else {
-                    assert!(
-                        matches!(result, Err(SnapshotError::Fault(Fault::Exhausted(hit))) if hit == resource)
-                    );
-                }
-            }
-        }
+        case.read(&cp, fields, &policy, &args).unwrap();
     }
 }
 

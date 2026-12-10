@@ -157,7 +157,6 @@ fn temporary_views() {
                 Err(Fault::Capacity)
             );
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert!(!store.contains(BigIntId::new(1)));
         }
         let n = ready(from_string(&host, &mut budget, &mut store, &digits))
@@ -191,7 +190,6 @@ fn retained_views() {
                 assert_eq!(store.bits64(id), Ok(7));
                 assert!(!store.contains(BigIntId::new(2)));
                 assert_eq!(budget.used(Resource::MemoryBytes), used);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 *host.next.lock().unwrap() = Some((change, delta));
                 let mut copy = stream.clone();
                 let (mut input, mut target) =
@@ -199,7 +197,6 @@ fn retained_views() {
                 let result = ready(BigInts::read_snapshot(&host, &mut target, &mut input));
                 assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
                 assert_eq!(target.used(Resource::MemoryBytes), 0);
-                assert_eq!(target.used(Resource::HostOperations), 0);
             }
         }
         assert_eq!(
@@ -234,7 +231,6 @@ fn provisional_views() {
             assert_eq!(store.bits64(id), Ok(7));
             assert!(!store.contains(BigIntId::new(2)));
             assert_eq!(budget.used(Resource::MemoryBytes), 8);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         let staged = ready(store.prepare64(&host, &mut budget, 8, false)).unwrap();
         assert_eq!(staged.commit_if(|| true), Ok(Some(BigIntId::new(2))));
@@ -274,7 +270,6 @@ fn changed_retained_extent_prevents_publication() {
             assert_eq!(store.bits64(id), Ok(7));
             assert!(!store.contains(BigIntId::new(2)));
             assert_eq!(budget.used(Resource::MemoryBytes), 8);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
     }
 }

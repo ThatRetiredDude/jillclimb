@@ -11,7 +11,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_duration::Unit;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::{Builtin, InstantMethod, Key, Role, TemporalNowMethod};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_temporal::{Calendar, Date, Instant, NS_PER_HOUR, Slots, Zone};
 use jillclimb_temporal_object::{Class, Context, Error, Identifier, Instance};
 use jillclimb_value::Value;
@@ -43,7 +43,7 @@ pub async fn begin<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let mut cx = Context {
         host,
         budget,
@@ -104,7 +104,7 @@ pub async fn resume<H>(
 where
     H: HeapHost + BigIntHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let mut cx = Context {
         host,
         budget,

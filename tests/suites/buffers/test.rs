@@ -70,7 +70,6 @@ impl TestHost {
     fn check(&self, budget: &Budget, bytes: usize) {
         assert_eq!(self.live.load(Relaxed), bytes);
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -347,15 +346,11 @@ fn interrupted_relocation() {
 }
 
 /// Peak reservation includes the old storage and both replacement
-/// allocations. Memory, fuel and host operations have inclusive boundaries.
+/// allocations. Memory and fuel have inclusive boundaries.
 #[test]
 fn reservation_limits() {
     let shape = Buffer::new(1, None).unwrap();
-    for (resource, needed) in [
-        (Resource::MemoryBytes, 3 * SLOT + 2),
-        (Resource::Fuel, 5),
-        (Resource::HostOperations, 1),
-    ] {
+    for (resource, needed) in [(Resource::MemoryBytes, 3 * SLOT + 2), (Resource::Fuel, 5)] {
         for limit in [0, needed - 1, needed] {
             let mut policy = Policy::permissive();
             policy.set(resource, Limit::Finite(limit));
@@ -528,7 +523,7 @@ fn snapshot_revives_shrunken_views() {
     buffers.detach(&host, &mut budget, second).unwrap();
     let mut tape = Tape::default();
     let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
-    buffers.write_snapshot(&mut out).unwrap();
+    buffers.write_snapshot(&host, &mut out).unwrap();
     array.write_snapshot(&mut out).unwrap();
     tracking.write_snapshot(&mut out).unwrap();
     detached.write_snapshot(&mut out).unwrap();
@@ -607,7 +602,7 @@ fn malformed_snapshot_unwinds_every_block() {
     }
     let mut tape = Tape::default();
     let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
-    buffers.write_snapshot(&mut out).unwrap();
+    buffers.write_snapshot(&host, &mut out).unwrap();
     let saved = out.finish().unwrap();
     let other = TestHost::default();
     for (field, corrupt) in [
@@ -701,7 +696,7 @@ fn restore_host_failures() {
         }
         let mut tape = Tape::default();
         let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
-        buffers.write_snapshot(&mut out).unwrap();
+        buffers.write_snapshot(&host, &mut out).unwrap();
         let saved = out.finish().unwrap();
         for (service, count) in [
             (Service::Slots, 2),
@@ -753,7 +748,7 @@ fn forged_capacities_are_rejected_before_reservation() {
         .unwrap();
     let mut tape = Tape::default();
     let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
-    buffers.write_snapshot(&mut out).unwrap();
+    buffers.write_snapshot(&host, &mut out).unwrap();
     out.u64(0).unwrap();
     out.u64(0).unwrap();
     let saved = out.finish().unwrap();
@@ -1026,7 +1021,7 @@ fn immutable_storage_survives_restore() {
         assert!(buffers.get(old).unwrap().0.is_detached());
         let mut tape = Tape::default();
         let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
-        buffers.write_snapshot(&mut out).unwrap();
+        buffers.write_snapshot(&host, &mut out).unwrap();
         let saved = out.finish().unwrap();
         let other = TestHost::default();
         let (mut input, mut live) = Decoder::new(&other, &mut tape, &saved, &policy, 1).unwrap();
@@ -1121,4 +1116,85 @@ fn shared_extent_without_a_grant() {
     let stride = bytes(empty, Some(1)).unwrap() - base;
     assert_eq!(bytes(empty, Some(maximum)), Ok(base + maximum * stride));
     assert_eq!(bytes(empty, Some(maximum + 1)), Err(Fault::Overflow));
+}
+
+/// Fixed aliases retain their own length and a single charged allocation
+/// through repeated growth, bulk writes, restore and further growth.
+#[test]
+fn local_shared_growth() {
+    let host = TestHost::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut buffers = Buffers::new();
+    let mut last = None;
+    for len in 1..=3 {
+        let shape = Buffer::shared(len, None).unwrap();
+        let id = finish(buffers.prepare(&host, &mut budget, shape))
+            .unwrap()
+            .commit()
+            .unwrap();
+        buffers.bind_local_shared(&mut budget, last, id).unwrap();
+        buffers.get_mut(id).unwrap().1[len - 1] = u8::try_from(len).unwrap();
+        last = Some(id);
+    }
+    host.check(&budget, 4 * SLOT + 3);
+    let mut tape = Tape::default();
+    let mut out = Encoder::new(&host, &mut tape, &budget, 1).unwrap();
+    buffers.write_snapshot(&host, &mut out).unwrap();
+    let saved = out.finish().unwrap();
+
+    let other = TestHost::default();
+    // Reject a hidden or shrinking extent, self-reference and alias chains.
+    for (field, corrupt) in [
+        (6, Atom::U64(4)),
+        (11, Atom::U64(0)),
+        (14, Atom::U32(1)),
+        (16, Atom::U64(2)),
+        (19, Atom::U32(1)),
+    ] {
+        let mut data = tape.clone();
+        data.0[field] = corrupt;
+        let (mut input, mut live) = Decoder::new(&other, &mut data, &saved, &policy, 1).unwrap();
+        assert!(matches!(
+            finish(Buffers::read_snapshot(&other, &mut live, &mut input)),
+            Err(SnapshotError::Invalid)
+        ));
+        other.check(&live, 0);
+    }
+
+    let (mut input, mut live) = Decoder::new(&other, &mut tape, &saved, &policy, 1).unwrap();
+    let mut restored = finish(Buffers::read_snapshot(&other, &mut live, &mut input)).unwrap();
+    input.finish().unwrap();
+    let first = BufferId::new(0);
+    let middle = BufferId::new(1);
+    let last = last.unwrap();
+    for (provider, credit, store) in [
+        (&host, &mut budget, &mut buffers),
+        (&other, &mut live, &mut restored),
+    ] {
+        assert_eq!(store.get(last).unwrap().1, [1, 2, 3]);
+        assert!(store.same_block(provider, first, last).unwrap());
+        assert!(store.same_block(provider, middle, last).unwrap());
+        for id in [first, middle, last] {
+            assert!(matches!(
+                finish(store.bind(provider, credit, id, jillclimb_buffers::SharedId::new(0))),
+                Err(jillclimb_buffers::BindError::AlreadyBound)
+            ));
+        }
+        finish(store.update(provider, credit, middle, |_, prefix, _| {
+            prefix.copy_from_slice(&[7, 8]);
+            Ok(())
+        }))
+        .unwrap();
+        assert_eq!(store.get(first).unwrap().1, [7]);
+        assert_eq!(store.get(last).unwrap().1, [7, 8, 3]);
+        let next = finish(store.prepare(provider, credit, Buffer::shared(4, None).unwrap()))
+            .unwrap()
+            .commit()
+            .unwrap();
+        assert!(store.bind_local_shared(credit, Some(middle), next).is_err());
+        store.bind_local_shared(credit, Some(last), next).unwrap();
+        assert_eq!(store.get(next).unwrap().1, [7, 8, 3, 0]);
+        provider.check(credit, 4 * SLOT + 4);
+    }
 }

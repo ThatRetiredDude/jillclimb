@@ -306,7 +306,6 @@ fn captured_private_lookup() {
         ));
         assert!(matches!(failure, Err(ParseError::Fault(Fault::Capacity))));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         let tree = run(parse_eval(
             &host,
             &mut budget,
@@ -343,7 +342,6 @@ fn arithmetic() {
     assert_eq!(nodes[3].token.text(source), Some("*"));
     assert_eq!(nodes[4].span.text(source), Some("1 + 2 * 3"));
     assert_eq!(nodes[0].next.unwrap().index(), 3);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
     assert_eq!(budget.used(Resource::MemoryBytes), 8 * size_of::<Node>());
 }
 
@@ -677,7 +675,6 @@ fn storage_failures() {
                     }
                 }
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 host.cancelled.store(false, Relaxed);
                 run(parse(
                     &host,
@@ -700,7 +697,6 @@ fn storage_failures() {
                     .is_pending()
             );
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
     }
 }
@@ -731,7 +727,6 @@ fn changed_views() {
                 let result = run(parse(&host, &mut budget, source, false, false));
                 assert!(matches!(result, Err(ParseError::Fault(Fault::Capacity))));
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 let tree = run(parse(&host, &mut budget, source, false, false)).unwrap();
                 assert_eq!(budget.used(Resource::MemoryBytes), tree.storage_bytes());
             }
@@ -1278,7 +1273,7 @@ fn check_module_work(source: &str) {
     ));
 }
 
-/// Source, work, live memory and host requests have independent inclusive
+/// Parser work and live memory have independent inclusive
 /// limits. Exhaustion is a terminal fault even under an otherwise open policy.
 #[test]
 fn boundaries() {
@@ -1287,13 +1282,11 @@ fn boundaries() {
     let mut baseline = Budget::new(&Policy::permissive());
     run(parse(&host, &mut baseline, source, false, false)).unwrap();
     for (resource, bound) in [
-        (Resource::SourceBytes, source.len()),
         (Resource::ParseWork, baseline.used(Resource::ParseWork)),
         (
             Resource::MemoryBytes,
             8 * (size_of::<Node>() + size_of::<ParseFrame>()),
         ),
-        (Resource::HostOperations, 1),
     ] {
         for max in [0, bound - 1, bound] {
             let mut policy = Policy::permissive();
@@ -1307,7 +1300,6 @@ fn boundaries() {
                     matches!(result,Err(ParseError::Fault(Fault::Exhausted(r))) if r==resource)
                 );
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
         }
     }
@@ -1419,7 +1411,6 @@ fn member_grammar() {
             "{src}"
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 

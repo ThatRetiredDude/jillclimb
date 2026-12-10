@@ -4,21 +4,12 @@
 
 use core::fmt;
 
+use climb_float::{HALF, SINGLE, low_word, nearest};
+
+pub use climb_float::{from_int64, to_int64};
+
 const NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
-const BIAS: u32 = 1023;
-const FRACTION_BITS: u32 = 52;
-const UNIT_EXPONENT: u32 = BIAS + FRACTION_BITS;
 const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
-const HALF: Format = Format {
-    bias: 15,
-    fraction_bits: 10,
-    sign: 1 << 15,
-};
-const SINGLE: Format = Format {
-    bias: 127,
-    fraction_bits: 23,
-    sign: 1 << 31,
-};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ElementType {
@@ -149,81 +140,6 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-#[derive(Clone, Copy)]
-struct Format {
-    bias: u32,
-    fraction_bits: u32,
-    sign: u32,
-}
-
-impl Format {
-    const fn hidden_bit(self) -> u32 {
-        1_u32.unbounded_shl(self.fraction_bits)
-    }
-
-    const fn infinity(self) -> u32 {
-        self.sign.saturating_sub(self.hidden_bit())
-    }
-
-    // Round once from binary64, including at the subnormal and overflow
-    // boundaries. Intermediates fit in u32 for both narrower formats.
-    const fn encode(self, value: f64) -> u32 {
-        if value.is_nan() {
-            return self.infinity() | (self.hidden_bit() >> 1);
-        }
-        let sign = if value.is_sign_negative() {
-            self.sign
-        } else {
-            0
-        };
-        let exponent = biased_exponent(value);
-        if exponent > BIAS.saturating_add(self.bias) {
-            return sign | self.infinity();
-        }
-        let first_normal = (BIAS + 1).saturating_sub(self.bias);
-        let shift = FRACTION_BITS
-            .saturating_sub(self.fraction_bits)
-            .saturating_add(first_normal.saturating_sub(exponent));
-        if shift > FRACTION_BITS + 1 {
-            return sign;
-        }
-        // The rounded significand supplies the hidden bit for normal
-        // numbers. Adding it permits a carry into the next exponent.
-        let base = exponent
-            .saturating_sub(first_normal)
-            .unbounded_shl(self.fraction_bits);
-        sign | base.saturating_add(round_significand(value, shift))
-    }
-
-    fn decode(self, bits: u32) -> f64 {
-        let magnitude = bits & !self.sign;
-        if magnitude > self.infinity() {
-            return NAN;
-        }
-        let sign = if bits & self.sign == 0 { 0 } else { 1 << 63 };
-        let raw = if magnitude == self.infinity() {
-            f64::INFINITY.to_bits()
-        } else if magnitude < self.hidden_bit() {
-            // Each subnormal is an integer times 2^(1 - bias - fraction_bits).
-            // Adjust the exact integer's binary64 exponent. Zero stays zero.
-            let scale = self
-                .bias
-                .saturating_add(self.fraction_bits)
-                .saturating_sub(1);
-            f64::from(magnitude)
-                .to_bits()
-                .saturating_sub(u64::from(scale) << FRACTION_BITS)
-        } else {
-            let shift = FRACTION_BITS.saturating_sub(self.fraction_bits);
-            let offset = u64::from(BIAS.saturating_sub(self.bias)) << FRACTION_BITS;
-            u64::from(magnitude)
-                .unbounded_shl(shift)
-                .saturating_add(offset)
-        };
-        f64::from_bits(sign | raw)
-    }
-}
-
 /// `Math.f16round` after `ToNumber`. Direct conversion avoids double rounding.
 pub fn f16round(value: f64) -> f64 {
     HALF.decode(HALF.encode(value))
@@ -261,33 +177,6 @@ pub const fn to_integer_saturating(value: f64) -> i64 {
     }
 }
 
-/// Truncate a Number toward zero, then reduce modulo 2^64. Non-finite
-/// Numbers and signed zeros become zero, as with `ToInt32`.
-pub const fn to_int64(value: f64) -> i64 {
-    let exponent = biased_exponent(value);
-    let bits = significand(value);
-    let distance = exponent.abs_diff(UNIT_EXPONENT);
-    // Subnormals, zeros and non-finite inputs have distances greater than
-    // 64, so both unbounded shifts give zero for those inputs.
-    let magnitude = if exponent >= UNIT_EXPONENT {
-        bits.unbounded_shl(distance)
-    } else {
-        bits.unbounded_shr(distance)
-    };
-    if value.is_sign_negative() {
-        magnitude.wrapping_neg().cast_signed()
-    } else {
-        magnitude.cast_signed()
-    }
-}
-
-/// Convert an i64 to a Number with a single rounding at the addition.
-pub fn from_int64(value: i64) -> f64 {
-    let bits = value.cast_unsigned();
-    let high = low_word(bits >> 32).cast_signed();
-    f64::from(high) * 4_294_967_296.0 + f64::from(low_word(bits))
-}
-
 pub const fn to_uint8_clamp(value: f64) -> u8 {
     if value.is_nan() || value <= 0.5 {
         return 0;
@@ -295,38 +184,10 @@ pub const fn to_uint8_clamp(value: f64) -> u8 {
     if value >= 255.0 {
         return 255;
     }
-    let shift = UNIT_EXPONENT.saturating_sub(biased_exponent(value));
-    let [byte, ..] = round_significand(value, shift).to_le_bytes();
+    let [byte, ..] = to_int64(nearest(value)).to_le_bytes();
     byte
 }
 
 const fn canonicalize(value: f64) -> f64 {
     if value.is_nan() { NAN } else { value }
-}
-
-const fn biased_exponent(value: f64) -> u32 {
-    low_word(value.to_bits() >> FRACTION_BITS) & 0x7ff
-}
-
-const fn significand(value: f64) -> u64 {
-    (value.to_bits() & 0x000f_ffff_ffff_ffff) | (1 << FRACTION_BITS)
-}
-
-// All callers discard 29 through 53 bits of a normal number. Align the
-// discarded bits with bit 63 so exactly 2^63 corresponds to a tie.
-const fn round_significand(value: f64, shift: u32) -> u32 {
-    let bits = significand(value);
-    let whole = low_word(bits.unbounded_shr(shift));
-    let remainder = bits.unbounded_shl(u64::BITS.saturating_sub(shift));
-    let half = 1 << 63;
-    if remainder > half || (remainder == half && whole & 1 != 0) {
-        whole.saturating_add(1)
-    } else {
-        whole
-    }
-}
-
-const fn low_word(value: u64) -> u32 {
-    let [a, b, c, d, ..] = value.to_le_bytes();
-    u32::from_le_bytes([a, b, c, d])
 }

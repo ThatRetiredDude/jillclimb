@@ -261,7 +261,7 @@ fn installation_and_binding() {
 /// capability denial bypass guest exception handling.
 #[test]
 fn explicit_completions() {
-    let buffers = Buffers::new();
+    let mut buffers = Buffers::new();
     let integers = BigInts::new();
     let host = Services::default();
     let mut budget = Budget::new(&Policy::permissive());
@@ -284,7 +284,7 @@ fn explicit_completions() {
             &mut budget,
             &heap,
             &integers,
-            &buffers,
+            &mut buffers,
             Some(ExtensionId::new(1)),
             construct
         ))
@@ -297,7 +297,7 @@ fn explicit_completions() {
             &mut budget,
             &heap,
             &integers,
-            &buffers,
+            &mut buffers,
             None,
             call
         )),
@@ -310,7 +310,7 @@ fn explicit_completions() {
             &mut budget,
             &heap,
             &integers,
-            &buffers,
+            &mut buffers,
             Some(ExtensionId::new(i)),
             call,
         ))
@@ -326,41 +326,23 @@ fn explicit_completions() {
     }
     assert!(matches!(method(5), Err(Fault::Host(_))));
     assert_eq!(host.calls.load(Relaxed), 6);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
-/// Host quota denial precedes the service and cancellation of a suspended
-/// call releases its reservation even with optional limits disabled.
+/// Cancellation stops a pending extension call under both policies.
 #[test]
-fn suspension_and_quota() {
-    let buffers = Buffers::new();
+fn suspended_call() {
+    let mut buffers = Buffers::new();
     let integers = BigInts::new();
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let mut budget = Budget::new(&policy);
         let heap = ready(initialize(&host, &mut budget)).unwrap();
-        let mut restricted = policy.clone();
-        restricted.set(Resource::HostOperations, Limit::Finite(0));
-        let mut blocked = Budget::new(&restricted);
         let call = Call {
             receiver: Value::Undefined,
             args: &[],
             new_target: None,
         };
         let service = Some(ExtensionId::new(6));
-        assert!(matches!(
-            ready(invoke(
-                &host,
-                &mut blocked,
-                &heap,
-                &integers,
-                &buffers,
-                service,
-                call
-            )),
-            Err(Fault::Exhausted(Resource::HostOperations))
-        ));
-        assert_eq!(host.calls.load(Relaxed), 0);
         {
             let mut cx = Context::from_waker(Waker::noop());
             let mut future = pin!(invoke(
@@ -368,7 +350,7 @@ fn suspension_and_quota() {
                 &mut budget,
                 &heap,
                 &integers,
-                &buffers,
+                &mut buffers,
                 service,
                 call
             ));
@@ -380,14 +362,13 @@ fn suspension_and_quota() {
             ));
         }
         assert_eq!(host.calls.load(Relaxed), 1);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
 /// Invalid arguments and receivers cannot reach a host callback.
 #[test]
 fn validate_before_effects() {
-    let buffers = Buffers::new();
+    let mut buffers = Buffers::new();
     let integers = BigInts::new();
     let host = Services::default();
     let mut budget = Budget::new(&Policy::permissive());
@@ -410,7 +391,7 @@ fn validate_before_effects() {
             &mut budget,
             &heap,
             &integers,
-            &buffers,
+            &mut buffers,
             Some(ExtensionId::new(2)),
             call,
         ))
@@ -424,7 +405,7 @@ fn validate_before_effects() {
 /// Each restored identity needs an explicit grant from the new host.
 #[test]
 fn snapshot_omits_authority() {
-    let buffers = Buffers::new();
+    let mut buffers = Buffers::new();
     let integers = BigInts::new();
     let old = Services::default();
     let limits = Policy::default();
@@ -499,7 +480,7 @@ fn snapshot_omits_authority() {
             &mut resumed,
             &restored,
             &integers,
-            &buffers,
+            &mut buffers,
             unbound,
             call
         )),
@@ -523,7 +504,7 @@ fn snapshot_omits_authority() {
             &mut resumed,
             &restored,
             &integers,
-            &buffers,
+            &mut buffers,
             grant,
             call
         ))

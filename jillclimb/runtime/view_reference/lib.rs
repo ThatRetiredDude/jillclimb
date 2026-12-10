@@ -197,7 +197,7 @@ where
     ) && let Value::Object(object) = receiver
         && matches!(views.heap.kind(object)?, ObjectKind::TypedArray { .. })
     {
-        views.budget.charge(views.host, Resource::Fuel, 1)?;
+        views.budget.charge_fuel(views.host, 1).await?;
         let reference = Reference { object, action };
         let step = pin!(jillclimb_primitive::begin(
             views.host,

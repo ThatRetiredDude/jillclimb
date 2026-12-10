@@ -135,10 +135,7 @@ fn queued_integer_view_updates() {
                 Limit::Finite(checkpoint.budget().used(Resource::Fuel)),
             );
             let stopped = restore(&reduced).unwrap();
-            assert!(matches!(
-                run(stopped.run_next_job()),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
+            assert!(jillclimb_host::poll(stopped.run_next_job()).is_pending());
             let restored = restore(&limits).unwrap();
             for realm in [&live, &restored] {
                 assert!(run(realm.run_next_job()).unwrap());

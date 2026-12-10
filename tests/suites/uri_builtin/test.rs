@@ -352,7 +352,6 @@ fn recheck_output_after_view_changes() {
             assert_eq!(heap.string(text).unwrap(), initial);
             assert_eq!(heap.slot_count().unwrap(), before);
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert!(budget.used(Resource::Fuel) > fuel);
             if matches!(change, Change::Cancel) {
                 host.cancelled.store(false, Relaxed);

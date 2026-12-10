@@ -6,7 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_intrinsic::{Intrinsic, ProxyMethod};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_programs::{ProgramHost, Programs};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{ObjectId, PropertyKey, Value};
@@ -24,7 +24,7 @@ pub async fn create<H>(
 where
     H: HeapHost + ProgramHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     if call.new_target.is_some() != (method == ProxyMethod::Constructor) {
         return Ok(BuiltinStep::Error(ErrorKind::Type));
     }

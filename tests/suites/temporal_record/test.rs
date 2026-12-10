@@ -114,9 +114,6 @@ fn restore_policy() {
             &mut output.input(),
         ))
         .unwrap();
-        assert!(matches!(
-            run(restricted.execute(&plain)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        assert!(jillclimb_host::poll(restricted.execute(&plain)).is_pending());
     }
 }

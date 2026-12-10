@@ -50,17 +50,13 @@ fn boundary(resource: Resource, allowed: impl Fn(&Policy) -> bool) -> usize {
 #[test]
 fn compilation_limits() {
     let options = CompileOptions::default();
-    let program = run(compile(&Local, SCRIPT, options, &Policy::default())).unwrap();
-    for (resource, known) in [
-        (Resource::SourceBytes, Some(SCRIPT.len())),
-        (Resource::ParseWork, None),
-        (Resource::CompileWork, None),
-        (Resource::VerifyWork, None),
-        (Resource::BytecodeBytes, Some(program.byte_len())),
-        (Resource::MemoryBytes, None),
-        (Resource::HostOperations, Some(1)),
+    for resource in [
+        Resource::ParseWork,
+        Resource::CompileWork,
+        Resource::VerifyWork,
+        Resource::MemoryBytes,
     ] {
-        let minimum = boundary(resource, |policy| {
+        boundary(resource, |policy| {
             match run(compile(&Local, SCRIPT, options, policy)) {
                 Ok(_) => true,
                 Err(CompileError::Fault(Fault::Exhausted(exhausted))) => {
@@ -70,9 +66,6 @@ fn compilation_limits() {
                 Err(error) => panic!("unexpected compilation failure: {error}"),
             }
         });
-        if let Some(known) = known {
-            assert_eq!(minimum, known, "{resource:?}");
-        }
     }
 }
 
@@ -83,22 +76,25 @@ fn execution_limits() {
     let options = CompileOptions::default();
     let program = run(compile(&Local, SCRIPT, options, &Policy::permissive())).unwrap();
     for (resource, known) in [
-        (Resource::SourceBytes, Some(SCRIPT.len())),
-        (Resource::BytecodeBytes, Some(program.byte_len())),
         (Resource::MemoryBytes, None),
         (Resource::Frames, Some(1)),
-        (Resource::HostOperations, Some(1)),
         (Resource::Fuel, None),
     ] {
         let minimum = boundary(resource, |policy| {
             let realm = Realm::new(&Local, policy);
-            match run(realm.execute(&program)) {
+            let std::task::Poll::Ready(result) = jillclimb_host::poll(realm.execute(&program))
+            else {
+                assert!(matches!(resource, Resource::Fuel | Resource::MemoryBytes));
+                return false;
+            };
+            match result {
                 Ok(value) => {
                     assert_eq!(value, Value::Number(7.0));
                     true
                 }
                 Err(ExecutionError::Fault(Fault::Exhausted(exhausted))) => {
                     assert_eq!(exhausted, resource);
+                    assert!(!matches!(resource, Resource::Fuel | Resource::MemoryBytes));
                     false
                 }
                 Err(error) => panic!("unexpected execution failure: {error}"),
@@ -111,37 +107,38 @@ fn execution_limits() {
             let realm = Realm::new(&Local, &restricted(resource, minimum));
             assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
             for _ in 0..2 {
-                assert!(matches!(
-                    run(realm.execute(&program)),
-                    Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-                ));
+                assert!(jillclimb_host::poll(realm.execute(&program)).is_pending());
             }
         }
     }
 }
 
-/// A source larger than the untrusted default can run under the trusted
-/// preset. Re-enabling just that quota rejects even the compiled artifact.
+/// Source exceeding one MiB runs whenever the host grants enough work and
+/// storage. Executing verified code does not require parsing it again.
 #[test]
-fn trusted_large_source() {
-    let limit = default_limit(Resource::SourceBytes);
-    let mut source = " ".repeat(limit);
+fn large_source() {
+    let mut source = " ".repeat(1 << 20);
     source.push_str(SCRIPT);
-    let options = CompileOptions::default();
-    assert!(matches!(
-        run(compile(&Local, &source, options, &Policy::default())),
-        Err(CompileError::Fault(Fault::Exhausted(Resource::SourceBytes)))
-    ));
-    let trusted = Policy::permissive();
-    let program = run(compile(&Local, &source, options, &trusted)).unwrap();
-    drop(source);
-    let realm = Realm::new(&Local, &trusted);
-    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
-    let limited = Realm::new(&Local, &restricted(Resource::SourceBytes, limit));
-    assert!(matches!(
-        run(limited.execute(&program)),
-        Err(ExecutionError::Fault(Fault::Exhausted(
-            Resource::SourceBytes
-        )))
-    ));
+    for policy in [Policy::default(), Policy::permissive()] {
+        let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
+        let realm = Realm::new(&Local, &restricted(Resource::ParseWork, 0));
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
+    }
+}
+
+/// Reading usage is free, reports cumulative fuel and excludes released frames.
+#[test]
+fn idle_usage() {
+    let policy = Policy::bounded();
+    let program = run(compile(&Local, SCRIPT, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    let mut spent = 0;
+    for _ in 0..2 {
+        assert_eq!(realm.used(Resource::Fuel).unwrap(), spent);
+        assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
+        let fuel = realm.used(Resource::Fuel).unwrap();
+        assert!(fuel > spent);
+        assert_eq!(realm.used(Resource::Frames).unwrap(), 0);
+        spent = fuel;
+    }
 }

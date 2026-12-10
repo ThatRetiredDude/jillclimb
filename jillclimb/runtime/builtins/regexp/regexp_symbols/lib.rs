@@ -8,7 +8,7 @@ use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_error_object::Diagnostic;
 use jillclimb_heap::{Batch, Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::RegExpMethod;
-use jillclimb_policy::{Budget, Fault, Reservation, Resource};
+use jillclimb_policy::{Budget, Fault, Reservation};
 use jillclimb_regexp::Pattern;
 use jillclimb_regexp_exec::{Match, MatchHost, MatchStack, native_exec};
 use jillclimb_regexp_history::{History, Tracking};
@@ -318,7 +318,7 @@ pub async fn call<H>(
 where
     H: HeapHost + MatchHost,
 {
-    budget.charge(host, Resource::Fuel, 1)?;
+    budget.charge_fuel(host, 1).await?;
     let Value::Object(id) = call.receiver else {
         return pin!(primitive_receiver(host, budget, heap, method)).await;
     };

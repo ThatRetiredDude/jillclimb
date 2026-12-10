@@ -13,9 +13,7 @@ use jillclimb_jobs::{Job, JobHost, Jobs, Reactions};
 use jillclimb_parked_owner::Role;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_programs::{CodeId, ProgramHost, Programs};
-use jillclimb_snapshot::{
-    Decoder, Encoder, Reader, Section, SnapshotError, SnapshotVersion, Writer,
-};
+use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
 use jillclimb_suspension::{ContextReader, Saved, SuspensionHost, Suspensions};
 use jillclimb_value::{ObjectId, Value};
 use jillclimb_vm_call::{Activation, Native};
@@ -134,11 +132,6 @@ where
             0 => (Role::Generator, Some(owner), None),
             1 => (Role::AsyncGenerator, Some(owner), None),
             tag @ (2 | 6) => {
-                if tag == 6 {
-                    input
-                        .origin()
-                        .require_since(Section::Suspensions, SnapshotVersion::V13)?;
-                }
                 let ObjectKind::Await {
                     output: Some(callbacks),
                     ..
@@ -190,7 +183,7 @@ where
             let ScopeKind::Module(module) = self.environments.kind(base)? else {
                 return Err(SnapshotError::Invalid);
             };
-            input.work(1)?;
+            input.check()?;
             self.module_result(
                 module.evaluation().ok_or(SnapshotError::Invalid)?,
                 async_body.ok_or(SnapshotError::Invalid)?,
@@ -306,7 +299,7 @@ where
         // Sloppy functions also have a separate parameter environment.
         let mut variables = 0;
         for pc in meta.entry.0..cursor.pc.0 {
-            input.work(1)?;
+            input.check()?;
             if let Instruction::EnterBody {
                 parameter_expressions,
             } = code.instruction(Target(pc)).ok_or(SnapshotError::Invalid)?
@@ -346,7 +339,7 @@ where
         let scopes = self.environments;
         let mut scope = cursor.current;
         for depth in (1..=cursor.depth).rev() {
-            input.work(1)?;
+            input.check()?;
             let kind = scopes.kind(scope)?;
             if kind.is_activation()
                 || (strict && matches!(kind, ScopeKind::With(_)))
@@ -377,7 +370,7 @@ where
     {
         let origin = jillclimb_parked_owner::origin(self.heap, &saved.context)?;
         for index in 0..earlier.len() {
-            input.work(1)?;
+            input.check()?;
             let prior = earlier.entry(index)?;
             if jillclimb_parked_owner::generator(&prior.context) == Some(origin)
                 || matches!((&prior.context, &saved.context),
@@ -387,7 +380,7 @@ where
             }
         }
         for &value in saved.arguments {
-            input.work(1)?;
+            input.check()?;
             // Original arguments predate their owner. Registers can point
             // forward, including to the generator itself or a yielded closure.
             if !jillclimb_heap::predates(value, origin) {
@@ -447,7 +440,7 @@ where
             saved,
         )?;
         for &value in public {
-            input.work(1)?;
+            input.check()?;
             self.guest(value)?;
         }
         Ok(())

@@ -41,7 +41,7 @@ impl Resume {
         H: HeapHost + BufferHost + BigIntHost,
     {
         let host = state.host;
-        state.budget.charge(host, Resource::Fuel, 1)?;
+        state.budget.charge_fuel(host, 1).await?;
         let size = jillclimb_stable_sort::slots(self.length).ok_or(Fault::Overflow)?;
         let slots = registers.get_mut(..size).ok_or(Fault::Capacity)?;
         let mut step = if let Some(Comparison { merge, next }) = self.comparison {

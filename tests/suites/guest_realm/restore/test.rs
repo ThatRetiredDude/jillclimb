@@ -430,6 +430,7 @@ fn authority_at_admission_and_publication() {
         &mut out.input(),
     ))
     .unwrap();
+    let id = allowed.trusted_restored_object(id).unwrap();
     allowed.bind_function(id, Some(SIGNAL)).unwrap();
     assert_eq!(
         eval(
@@ -970,7 +971,7 @@ fn inconsistent_accounting_and_exhaustion_have_distinct_causes() {
             assert_eq!(error.source().unwrap().downcast_ref(), Some(&cause));
 
             let mut tight = policy.clone();
-            tight.set(Resource::SnapshotBytes, Limit::Finite(0));
+            tight.set(Resource::MemoryBytes, Limit::Finite(0));
             assert!(matches!(
                 run(Realm::restore(
                     &host,
@@ -979,7 +980,7 @@ fn inconsistent_accounting_and_exhaustion_have_distinct_causes() {
                     &mut output.input()
                 )),
                 Err(SnapshotError::Fault(Fault::Exhausted(
-                    Resource::SnapshotBytes
+                    Resource::MemoryBytes
                 )))
             ));
             let retry = run(Realm::restore(

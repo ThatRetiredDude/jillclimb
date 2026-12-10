@@ -1,0 +1,426 @@
+//! Fixed-work measurements on the deterministic test host.
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, TryReserveError};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use jillclimb_callgrind::Profiler;
+use jillclimb_host::run;
+use jillclimb_interpreter::{
+    CompileError, CompileOptions, ExecutionError, Fault, HostBinding, Limit, Policy, Program,
+    Realm, Resource, Runtime, Value, compile,
+};
+use jillclimb_services::Services;
+use jillclimb_wasm_js_host::{ASSET, Javascript, SERVICE, Wasm};
+
+pub struct Suite {
+    name: String,
+    count: usize,
+    fixtures: BTreeMap<String, PathBuf>,
+    cases: BTreeSet<String>,
+    selected: Option<BTreeSet<String>>,
+    output: File,
+    limits: File,
+    policy: Policy,
+    profiler: Option<Profiler>,
+    validated: usize,
+    required: usize,
+    shard: usize,
+    shards: usize,
+}
+
+impl Suite {
+    /// Create the per-case reports and read the primary fixture inventory.
+    ///
+    /// # Panics
+    /// The Bazel environment, primary manifest or output directory is invalid.
+    pub fn new(name: &str, count: usize) -> Self {
+        let output_dir = PathBuf::from(std::env::var_os("TEST_UNDECLARED_OUTPUTS_DIR").unwrap());
+        let mut output = File::create(output_dir.join("metrics.tsv")).unwrap();
+        writeln!(
+            output,
+            "suite\tcase\tstatus\tsource_bytes\tcompile_ns\texecute_ns\tfuel\tlive_bytes\tdetail"
+        )
+        .unwrap();
+        let mut limits = File::create(output_dir.join("limits.tsv")).unwrap();
+        write!(limits, "case").unwrap();
+        for resource in Resource::ALL {
+            write!(limits, "\t{}", resource.name()).unwrap();
+        }
+        writeln!(limits).unwrap();
+        let (shard, shards) = match std::env::var_os("TEST_SHARD_STATUS_FILE") {
+            Some(path) => {
+                let index = std::env::var("TEST_SHARD_INDEX").unwrap().parse().unwrap();
+                let total = std::env::var("TEST_TOTAL_SHARDS").unwrap().parse().unwrap();
+                assert!(index < total && total <= count);
+                File::create(path).unwrap();
+                (index, total)
+            }
+            None => (0, 1),
+        };
+        let mut suite = Self {
+            name: name.to_owned(),
+            count,
+            fixtures: BTreeMap::new(),
+            cases: BTreeSet::new(),
+            selected: std::env::var_os("BENCH_CASE").map(|value| {
+                value
+                    .to_str()
+                    .unwrap()
+                    .split(',')
+                    .map(str::to_owned)
+                    .collect()
+            }),
+            output,
+            limits,
+            policy: Policy::permissive(),
+            profiler: Profiler::from_env(&output_dir).expect("Callgrind setup failed"),
+            validated: 0,
+            required: 0,
+            shard,
+            shards,
+        };
+        suite.add_manifest(std::env::var_os("MANIFEST").unwrap());
+        suite
+    }
+
+    /// Register a pinned fixture set.
+    ///
+    /// # Panics
+    /// The manifest is unreadable, malformed or repeats an existing path.
+    pub fn add_manifest(&mut self, manifest: impl AsRef<Path>) {
+        let manifest = manifest.as_ref();
+        let root = manifest.parent().unwrap();
+        for row in std::fs::read_to_string(manifest).unwrap().lines() {
+            let (path, _) = row.split_once('\t').unwrap();
+            assert!(
+                self.fixtures
+                    .insert(path.to_owned(), root.join(path))
+                    .is_none(),
+                "duplicate {path}"
+            );
+        }
+    }
+
+    /// Read an inert UTF-8 fixture selected from a pinned manifest.
+    ///
+    /// # Panics
+    /// The file is absent, unreadable or not in the inventory.
+    pub fn read(&self, path: &str) -> String {
+        std::fs::read_to_string(&self.fixtures[path]).expect("could not read fixture")
+    }
+
+    /// Read a binary asset from a pinned manifest.
+    ///
+    /// # Panics
+    /// The file is absent, unreadable or not in the inventory.
+    pub fn read_bytes(&self, path: &str) -> Vec<u8> {
+        std::fs::read(&self.fixtures[path]).expect("could not read fixture")
+    }
+
+    pub fn is_selected(&self, case: &str) -> bool {
+        self.cases.len() % self.shards == self.shard
+            && self
+                .selected
+                .as_ref()
+                .is_none_or(|names| names.contains(case))
+    }
+
+    /// Record measurements or a failure for one fixed workload.
+    ///
+    /// # Panics
+    /// Case names repeat or host storage or file I/O fails.
+    pub fn run(&mut self, name: &str, files: &[&str], prefix: &str, suffix: &str) {
+        self.run_with_note(name, files, prefix, suffix, "");
+    }
+
+    /// Record a measurement and identify an adaptation in the results.
+    ///
+    /// # Panics
+    /// Case names repeat or host storage or file I/O fails.
+    pub fn run_with_note(
+        &mut self,
+        name: &str,
+        files: &[&str],
+        prefix: &str,
+        suffix: &str,
+        note: &str,
+    ) {
+        if !self.select(name) {
+            return;
+        }
+        let mut source = String::from(prefix);
+        for path in files {
+            source.push('\n');
+            source.push_str(&self.read(path));
+        }
+        source.push('\n');
+        source.push_str(suffix);
+
+        self.record(name, &source, &[], note);
+    }
+
+    /// Run a script with the Wasm extension and named, pinned byte buffers.
+    ///
+    /// # Panics
+    /// A fixture is missing, malformed or cannot be loaded.
+    pub fn run_wasm(&mut self, name: &str, script: &str, files: &[(&str, &str)], note: &str) {
+        use std::fmt::Write as _;
+        if !self.select(name) {
+            return;
+        }
+        assert!(!files.is_empty());
+        let mut assets = Vec::new();
+        let mut source = String::from("function benchmarkBytes(key) { switch(key) {\n");
+        for &(key, path) in files {
+            let bytes = self.read_bytes(path);
+            let bytes = if path.ends_with(".z") {
+                miniz_oxide::inflate::decompress_to_vec_zlib(&bytes).expect("invalid deflate asset")
+            } else {
+                bytes
+            };
+            writeln!(source, "case {key:?}: {{ const a = new Uint8Array({}); __asset({}, a.buffer); return a; }}", bytes.len(), assets.len()).unwrap();
+            assets.push(bytes);
+        }
+        source.push_str("default: throw 'missing asset ' + key; } }\n");
+        source.push_str(script);
+        self.record(name, &source, &assets, note);
+    }
+
+    fn record(&mut self, name: &str, source: &str, assets: &[Vec<u8>], note: &str) {
+        self.record_limits(name);
+        let suite = &self.name;
+        let size = source.len();
+        let mut timing = Timing::default();
+        let result = match &mut self.profiler {
+            Some(profiler) => profiler
+                .run(suite, name, source, assets)
+                .map_err(|e| format!("profile: {e}").replace(['\n', '\r', '\t'], " ")),
+            None => measure(source, assets, &self.policy, Some(&mut timing)),
+        };
+        let elapsed = timing.compile_ns.map(|n| n.to_string()).unwrap_or_default();
+        let row = match result {
+            Ok((fuel, live_bytes)) => {
+                self.validated += 1;
+                let execution = timing.execute_ns.map(|n| n.to_string()).unwrap_or_default();
+                format!(
+                    "{suite}\t{name}\tPASS\t{size}\t{elapsed}\t{execution}\t{fuel}\t{live_bytes}\t{note}"
+                )
+            }
+            Err(reason) => {
+                format!("{suite}\t{name}\tFAIL\t{size}\t{elapsed}\t\t\t\t{reason}")
+            }
+        };
+        writeln!(self.output, "{row}").unwrap();
+        println!("{row}");
+    }
+
+    /// Check coverage against the declared inventory and verdicts.
+    ///
+    /// # Panics
+    /// The inventory or selection is invalid, or the required results are missing.
+    pub fn finish(self) {
+        assert_eq!(self.cases.len(), self.count, "incomplete inventory");
+        if let Some(selected) = self.selected {
+            for name in &selected {
+                assert!(self.cases.contains(name), "unknown case {name}");
+            }
+        } else {
+            assert!(self.required > 0, "empty benchmark shard");
+        }
+        println!(
+            "{}: {} of {} validated",
+            self.name, self.validated, self.required
+        );
+        assert_eq!(
+            self.validated, self.required,
+            "missing results in metrics.tsv"
+        );
+    }
+
+    fn select(&mut self, name: &str) -> bool {
+        let in_shard = self.cases.len() % self.shards == self.shard;
+        let selected = self.is_selected(name);
+        assert!(self.cases.insert(name.to_owned()), "duplicate {name}");
+        if !in_shard {
+            return false;
+        }
+        if !selected {
+            writeln!(self.output, "{}\t{name}\tFILTERED\t\t\t\t\t\t", self.name).unwrap();
+            return false;
+        }
+        self.required += 1;
+        true
+    }
+
+    fn record_limits(&mut self, name: &str) {
+        write!(self.limits, "{name}").unwrap();
+        for &resource in Resource::ALL {
+            match self.policy.limit(resource) {
+                Limit::Finite(n) => write!(self.limits, "\t{n}"),
+                Limit::Unlimited => write!(self.limits, "\tunlimited"),
+            }
+            .unwrap();
+        }
+        writeln!(self.limits).unwrap();
+    }
+}
+
+#[derive(Default)]
+struct Timing {
+    compile_ns: Option<u128>,
+    execute_ns: Option<u128>,
+}
+
+/// Run the same checked sample in the profiler's worker without reading the wall clock.
+///
+/// # Errors
+/// Returns the phase and failure if the workload does not complete successfully.
+pub fn profile(source: &str, assets: &[Vec<u8>]) -> Result<(usize, usize), String> {
+    measure(source, assets, &Policy::permissive(), None)
+}
+
+fn measure(
+    source: &str,
+    assets: &[Vec<u8>],
+    policy: &Policy,
+    mut timing: Option<&mut Timing>,
+) -> Result<(usize, usize), String> {
+    // Date comparisons in validator.js require a contemporary reference time.
+    const JAN_1_2020_UTC: i64 = 1_577_836_800_000;
+    let host = Services::with_clock(JAN_1_2020_UTC);
+    let start = timing.as_ref().map(|_| Instant::now());
+    let program = profile_compile(&host, source, policy).map_err(|e| {
+        assert!(!matches!(e, CompileError::Fault(Fault::Host(_))), "{e}");
+        format!("compile: {e}")
+    })?;
+    if let Some(t) = &mut timing {
+        t.compile_ns = start.map(|s| s.elapsed().as_nanos());
+    }
+
+    if !assets.is_empty() {
+        let mut wasm = Wasm::default();
+        wasm.local.capacity_bytes = usize::MAX;
+        let js = Javascript::benchmark(&wasm, &host, assets);
+        let start = timing.as_ref().map(|_| Instant::now());
+        let (realm, value) = profile_execute_wasm(&js, policy, &program)?;
+        if let Some(t) = timing {
+            t.execute_ns = start.map(|s| s.elapsed().as_nanos());
+        }
+        let (fuel, live) = checked(&realm, value)?;
+        let guard = js.bridge.lock().unwrap();
+        let (wasm_fuel, wasm_live) = guard
+            .as_ref()
+            .and_then(extension_wasm::Bridge::usage)
+            .ok_or("no Wasm execution")?;
+        return Ok((fuel + wasm_fuel, live + wasm_live));
+    }
+    let start = timing.as_ref().map(|_| Instant::now());
+    let (realm, value) = profile_execute(&host, policy, &program).map_err(execution_error)?;
+    if let Some(t) = timing {
+        t.execute_ns = start.map(|s| s.elapsed().as_nanos());
+    }
+
+    checked(&realm, value)
+}
+
+fn checked<H>(realm: &Realm<'_, H>, value: Value) -> Result<(usize, usize), String>
+where
+    H: Runtime,
+    H::Error: std::fmt::Display + std::fmt::Debug,
+{
+    // Observing promises and scanning for detached rejections spend fuel.
+    // Exclude those host checks from both time and resource measurements.
+    let fuel = realm.used(Resource::Fuel).unwrap();
+    let live_bytes = realm.used(Resource::MemoryBytes).unwrap();
+    let completed = match value {
+        Value::Object(id) => realm.promise_result(id).map_err(|e| describe(realm, e))?,
+        other => Some(other),
+    };
+    match completed {
+        None => return Err("pending promise".into()),
+        Some(Value::Boolean(true)) => {}
+        Some(Value::Boolean(false)) => return Err("failed result check".into()),
+        Some(_) => return Err("missing completion signal".into()),
+    }
+    if realm.has_unhandled_rejection().map_err(execution_error)? {
+        return Err("unhandled rejection".into());
+    }
+    Ok((fuel, live_bytes))
+}
+
+// Callgrind toggles collection on entry and return. Keep these two symbols
+// synchronous so their call trees include every poll, through verification
+// and the last ready job, but exclude final observation and teardown.
+#[inline(never)]
+fn profile_compile(
+    host: &Services<'_, '_>,
+    source: &str,
+    policy: &Policy,
+) -> Result<Program<Vec<u8>>, CompileError<TryReserveError>> {
+    run(compile(host, source, CompileOptions::default(), policy))
+}
+
+#[inline(never)]
+fn profile_execute<'h>(
+    host: &'h Services<'static, 'static>,
+    policy: &Policy,
+    program: &Program<Vec<u8>>,
+) -> Result<(Realm<'h, Services<'static, 'static>>, Value), ExecutionError<TryReserveError>> {
+    let realm = Realm::new(host, policy);
+    let value = host.execute(&realm, program)?;
+    host.drain(&realm)?;
+    Ok((realm, value))
+}
+
+#[inline(never)]
+fn profile_execute_wasm<'h, 'w>(
+    host: &'h Javascript<'w>,
+    policy: &Policy,
+    program: &Program<Vec<u8>>,
+) -> Result<(Realm<'h, Javascript<'w>>, Value), String> {
+    let realm = run(extension_wasm::realm(host, policy, SERVICE))
+        .map_err(|e| format!("Wasm setup: {e:?}"))?;
+    run(realm.install(
+        None,
+        "__asset",
+        HostBinding::Function {
+            arity: 2,
+            service: ASSET,
+        },
+    ))
+    .map_err(execution_error)?;
+    let value = run(realm.execute(program)).map_err(|e| describe(&realm, e))?;
+    while run(realm.run_next_job()).map_err(|e| describe(&realm, e))? {}
+    Ok((realm, value))
+}
+
+fn describe<H>(realm: &Realm<'_, H>, error: ExecutionError<H::Error>) -> String
+where
+    H: Runtime,
+    H::Error: std::fmt::Display + std::fmt::Debug,
+{
+    if let ExecutionError::Exception(Value::String(id)) = error
+        && let Ok(text) = realm.with_string(id, String::from_utf16_lossy)
+    {
+        return format!("execute: {text}").replace(['\n', '\r', '\t'], " ");
+    }
+    execution_error(error)
+}
+
+fn execution_error<E>(error: ExecutionError<E>) -> String
+where
+    E: std::fmt::Display,
+{
+    assert!(
+        !matches!(
+            error,
+            ExecutionError::Busy | ExecutionError::Fault(Fault::Host(_))
+        ),
+        "{error}"
+    );
+    format!("execute: {error}")
+}

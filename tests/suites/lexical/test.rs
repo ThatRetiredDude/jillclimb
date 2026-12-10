@@ -721,7 +721,6 @@ fn failed_instantiation_releases_all_replacements() {
                 }
             }
             assert_eq!(b.budget.used(Resource::MemoryBytes), bytes);
-            assert_eq!(b.budget.used(Resource::HostOperations), 0);
             assert_eq!(
                 b.env.nest_checked(b.host, b.budget, b.scope),
                 Err(Fault::Capacity)
@@ -851,7 +850,6 @@ fn shrinking_code_cannot_publish_a_partial_prologue() {
                 assert_eq!(result, Err(Fault::InvalidState), "view {short_at}");
                 assert_eq!(b.heap.slot_count(), Ok(slots));
                 assert_eq!(b.budget.used(Resource::MemoryBytes), bytes);
-                assert_eq!(b.budget.used(Resource::HostOperations), 0);
                 assert_eq!(b.heap.find(b.host, b.budget, &units[..2]), Ok(None));
                 assert_eq!(b.heap.find(b.host, b.budget, &units[2..]), Ok(None));
                 reads.short_at.store(0, Ordering::Relaxed);
@@ -1797,7 +1795,6 @@ fn publication_obeys_every_remaining_fuel_boundary() {
             assert_eq!(result, Ok(()));
         }
         assert_eq!(b.budget.used(Resource::MemoryBytes), bytes);
-        assert_eq!(b.budget.used(Resource::HostOperations), 0);
 
         // Use a separate, bounded meter only to inspect storage.
         // Never replace or resume the original meter after exhaustion.

@@ -116,10 +116,7 @@ fn restored_bound_function() {
             &mut output.input(),
         ))
         .unwrap();
-        assert!(matches!(
-            run(restricted.execute(&later)),
-            Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-        ));
+        assert!(jillclimb_host::poll(restricted.execute(&later)).is_pending());
     }
 }
 
@@ -173,10 +170,7 @@ fn supplementary_digits_cost_fuel() {
             total
         );
         for cap in [narrow, total - 1] {
-            assert!(matches!(
-                run(restore(Limit::Finite(cap)).execute(&wide)),
-                Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-            ));
+            assert!(jillclimb_host::poll(restore(Limit::Finite(cap)).execute(&wide)).is_pending());
         }
     }
 }

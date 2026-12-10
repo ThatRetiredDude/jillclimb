@@ -9,6 +9,7 @@ use jillclimb_bigint_convert::{
     ParseError, compare_number, encode_literal, format, format_capacity, from_number, literal,
     number_capacity, parse, parse_capacity, parse_u64, to_number,
 };
+use jillclimb_host::run;
 
 fn unlimited() -> impl FnMut() -> Result<(), Infallible> {
     || Ok(())
@@ -248,7 +249,7 @@ fn string_grammar() {
         ),
     ] {
         let mut work = vec![u32::MAX; parse_capacity(input.len())];
-        let value = parse(&utf16(input), &mut work, &mut unlimited()).unwrap();
+        let value = run(parse(&utf16(input), &mut work, &mut unlimited())).unwrap();
         assert_eq!(display(value, 10), expected);
         let mut low = 0_u64;
         for &word in value.limbs().iter().take(2).rev() {
@@ -291,13 +292,13 @@ fn string_grammar() {
             Err(ParseError::InvalidSyntax)
         );
         assert_eq!(
-            parse(&utf16(input), &mut [0; 4], &mut unlimited()).unwrap_err(),
+            run(parse(&utf16(input), &mut [0; 4], &mut unlimited())).unwrap_err(),
             Error::InvalidSyntax,
             "{input:?}"
         );
     }
     assert_eq!(
-        parse(&[0xd800], &mut [0], &mut unlimited()).unwrap_err(),
+        run(parse(&[0xd800], &mut [0], &mut unlimited())).unwrap_err(),
         Error::InvalidSyntax
     );
 }
@@ -325,8 +326,8 @@ fn interior_digits() {
                 Some(n) => Ok(base * (base + i128::try_from(n).unwrap())),
                 None => Err(Error::InvalidSyntax),
             };
-            let string =
-                parse(&input[..suffix], &mut words, &mut unlimited()).map(|v| v.as_i128().unwrap());
+            let string = run(parse(&input[..suffix], &mut words, &mut unlimited()))
+                .map(|v| v.as_i128().unwrap());
             assert_eq!(string, expected, "{prefix} U+{unit:04X}");
             let token = literal(&input, &mut words, &mut unlimited()).map(|v| v.as_i128().unwrap());
             let separated = unit == u16::from(b'_');
@@ -419,7 +420,12 @@ fn output_radices() {
         }
         for number in [0_i128, 1, -1, 4000, -4_294_967_296, i128::MIN, i128::MAX] {
             let mut limbs = [0; 4];
-            let value = parse(&utf16(&number.to_string()), &mut limbs, &mut unlimited()).unwrap();
+            let value = run(parse(
+                &utf16(&number.to_string()),
+                &mut limbs,
+                &mut unlimited(),
+            ))
+            .unwrap();
             let text = display(value, radix);
             assert_eq!(
                 i128::from_str_radix(&text, u32::from(radix)).unwrap(),
@@ -441,8 +447,11 @@ fn exact_decimal() {
         let digits = display(value, 10);
         assert_eq!(digits, format!("{number:.0}"));
         let mut copy = [0; 32];
-        let parsed = parse(&utf16(&digits), &mut copy, &mut unlimited()).unwrap();
-        assert_eq!(value.compare(parsed, &mut unlimited()), Ok(Ordering::Equal));
+        let parsed = run(parse(&utf16(&digits), &mut copy, &mut unlimited())).unwrap();
+        assert_eq!(
+            run(value.compare(parsed, &mut unlimited())),
+            Ok(Ordering::Equal)
+        );
     }
 }
 
@@ -455,21 +464,21 @@ fn text_failures() {
     let mut out = [3; 11];
     let mut count = 0;
     assert_eq!(
-        parse(&input, &mut words[..1], &mut unlimited()).unwrap_err(),
+        run(parse(&input, &mut words[..1], &mut unlimited())).unwrap_err(),
         Error::Capacity
     );
-    parse(&input, &mut words, &mut || {
+    run(parse(&input, &mut words, &mut || {
         count += 1;
         Ok::<(), Infallible>(())
-    })
+    }))
     .unwrap();
     for n in 0..count {
         assert_eq!(
-            parse(&input, &mut words, &mut stop_after(n)).unwrap_err(),
+            run(parse(&input, &mut words, &mut stop_after(n))).unwrap_err(),
             Error::Interrupted(47)
         );
     }
-    let value = parse(&input, &mut words, &mut stop_after(count)).unwrap();
+    let value = run(parse(&input, &mut words, &mut stop_after(count))).unwrap();
     assert_eq!(
         format(value, 10, &mut out[..10], &mut unlimited()),
         Err(Error::Capacity)
@@ -555,7 +564,7 @@ fn exact_signed_words() {
         );
         let mut storage = vec![0; parse_capacity(input.len())];
         assert_eq!(
-            parse(&input, &mut storage, &mut unlimited())
+            run(parse(&input, &mut storage, &mut unlimited()))
                 .unwrap()
                 .as_i128(),
             None
@@ -647,7 +656,7 @@ fn integer_errors_preserve_causes_without_revealing_digits() {
     let mut messages = std::collections::BTreeSet::new();
     for (error, expected) in [
         (
-            secret.copy_into(&mut [], &mut unlimited()).unwrap_err(),
+            run(secret.copy_into(&mut [], &mut unlimited())).unwrap_err(),
             Error::Capacity,
         ),
         (
@@ -682,9 +691,7 @@ fn integer_errors_preserve_causes_without_revealing_digits() {
         assert!(!diagnostic.contains("901927"));
         assert!(messages.insert(diagnostic));
     }
-    let stopped = secret
-        .copy_into(&mut [0], &mut || Err(std::fmt::Error))
-        .unwrap_err();
+    let stopped = run(secret.copy_into(&mut [0], &mut || Err(std::fmt::Error))).unwrap_err();
     assert_eq!(stopped, Error::Interrupted(std::fmt::Error));
     let cause = std::error::Error::source(&stopped).unwrap();
     assert_eq!(

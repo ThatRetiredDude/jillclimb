@@ -295,16 +295,15 @@ fn snapshot() {
                     &mut output.input(),
                 ))
                 .unwrap();
-                let result = run(restored.execute(&resume));
                 if fuel == used {
-                    assert_eq!(result.unwrap(), Value::Boolean(true));
+                    assert_eq!(
+                        run(restored.execute(&resume)).unwrap(),
+                        Value::Boolean(true)
+                    );
                     let final_state = restored.snapshot(&mut Output::new(encoding)).unwrap();
                     assert_eq!(used, final_state.budget().used(Resource::Fuel));
                 } else {
-                    assert!(matches!(
-                        result,
-                        Err(ExecutionError::Fault(Fault::Exhausted(Resource::Fuel)))
-                    ));
+                    assert!(jillclimb_host::poll(restored.execute(&resume)).is_pending());
                 }
             }
         }

@@ -10,7 +10,7 @@ use jillclimb_constructor_prototype::Step;
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_intrinsic::Intrinsic;
 use jillclimb_iterable_entries::{Cursor, Entry, Mode, Progress};
-use jillclimb_policy::{Budget, Fault, Resource};
+use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, Value};
 
 const TYPE_ERROR: BuiltinStep = BuiltinStep::Error(ErrorKind::Type);
@@ -31,7 +31,7 @@ impl Resume {
     where
         H: HeapHost + CollectionHost,
     {
-        budget.charge(host, Resource::Fuel, 1)?;
+        budget.charge_fuel(host, 1).await?;
         match self.0 {
             After::Prototype(kind) => match result {
                 Ok(value) => {

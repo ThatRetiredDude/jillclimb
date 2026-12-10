@@ -1360,7 +1360,6 @@ fn failed_resource_registration() {
             assert_eq!(heap.kind(root).unwrap(), initial);
             assert_eq!(heap.slot_count().unwrap(), 1);
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(host.live.load(Relaxed), 1);
         }
         *host.slots.lock().unwrap() = Request::Ready;
@@ -1378,7 +1377,6 @@ fn failed_resource_registration() {
         assert_eq!(heap.kind(root).unwrap(), retained);
         assert_eq!(heap.slot_count().unwrap(), 2);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(host.live.load(Relaxed), 1);
     }
 }
@@ -1706,7 +1704,6 @@ fn enumeration_storage_faults() {
                     }
                 }
                 assert_eq!(host.live.load(Relaxed), 2);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), old);
                 assert_eq!(heap.for_in(id).unwrap(), initial);
                 if cancel {
@@ -2440,7 +2437,6 @@ fn interrupted_list_growth() {
                     assert_eq!(heap.slot_count().unwrap(), slots);
                     assert_eq!(heap.string(id).unwrap(), b"IW-il".map(u16::from));
                     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-                    assert_eq!(budget.used(Resource::HostOperations), 0);
                     let result = finish(list_output(
                         op,
                         &host,
@@ -2759,7 +2755,7 @@ fn plural_options(locale: jillclimb_number_style::PluralLocale) {
 }
 
 /// A Locale retains a canonical string handle. Reject wrong slot kinds,
-/// malformed and noncanonical spelling, and interrupted validation.
+/// malformed spelling and noncanonical locale tags.
 #[test]
 fn restored_locale() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -2807,20 +2803,6 @@ fn restored_locale() {
             assert_eq!(staging.used(Resource::MemoryBytes), 0);
             assert_eq!(host.live.load(Relaxed), 0);
         }
-        // There is enough work to read the payload and inspect both slots.
-        let mut ceiling = Policy::permissive();
-        ceiling.set(Resource::SnapshotWork, Limit::Finite(saved.0.len() + 2));
-        let mut data = saved;
-        let (mut input, mut staging) =
-            Decoder::new(&host, &mut data, &checkpoint, &ceiling, 1).unwrap();
-        assert!(matches!(
-            finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
-            Err(SnapshotError::Fault(Fault::Exhausted(
-                Resource::SnapshotWork
-            )))
-        ));
-        assert_eq!(staging.used(Resource::MemoryBytes), 0);
-        assert_eq!(host.live.load(Relaxed), 0);
     }
 }
 
@@ -3445,24 +3427,9 @@ fn restore_storage_boundaries() {
                     *target.lock().unwrap() = Request::Ready;
                     assert_eq!(host.live.load(Relaxed), 0);
                     assert_eq!(staging.used(Resource::MemoryBytes), 0);
-                    assert_eq!(staging.used(Resource::HostOperations), 0);
                 }
             }
         }
-        // Reading all fields and hashing the prefix is insufficient.
-        let mut stricter = policy.clone();
-        stricter.set(Resource::SnapshotWork, Limit::Finite(packet.0.len() + 2));
-        let mut data = packet.clone();
-        let (mut input, mut staging) =
-            Decoder::new(&host, &mut data, &checkpoint, &stricter, 1).unwrap();
-        assert!(matches!(
-            finish(Heap::read_snapshot(&host, &mut staging, &mut input)),
-            Err(SnapshotError::Fault(Fault::Exhausted(
-                Resource::SnapshotWork
-            )))
-        ));
-        assert_eq!(host.live.load(Relaxed), 0);
-        assert_eq!(staging.used(Resource::MemoryBytes), 0);
         let mut data = packet;
         let (mut input, mut staging) =
             Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
@@ -3519,7 +3486,6 @@ fn failed_growth() {
                 *target.lock().unwrap() = Request::Ready;
                 assert_eq!(host.live.load(Relaxed), 2);
                 assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(heap.string(text).unwrap(), [0xd800, 0x7f]);
             }
         }
@@ -3690,7 +3656,6 @@ fn failed_key_snapshots() {
                 assert!(!heap.has_work());
                 assert_eq!(host.live.load(Relaxed), 1);
                 assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
             *target.lock().unwrap() = Request::Ready;
             let frame = finish(jillclimb_heap::snapshot_keys(
@@ -3740,7 +3705,6 @@ fn key_builder_growth() {
                 Request::Delay => assert!(poll.is_pending()),
             }
             assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(host.live.load(Relaxed), 1);
             let mut keys = list.keys();
             assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), Some(first));
@@ -3795,7 +3759,6 @@ fn cancelled_growth() {
             }
             assert_eq!(host.live.load(Relaxed), 0);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
     }
 }
@@ -4550,7 +4513,6 @@ fn independent_copy() {
                 *boundary.lock().unwrap() = Request::Ready;
                 assert_eq!(target.live.load(Relaxed), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
         }
         let mut copy = finish(heap.duplicate(&target, &mut budget)).unwrap();
@@ -5324,6 +5286,30 @@ fn cancel_private_elements() {
     }
 }
 
+/// Radix links preserve decimal keys across collisions without a linear
+/// walk through a thousand-entry bucket for every array lookup.
+#[test]
+fn large_decimal_key_index() {
+    const COUNT: usize = 1 << 17;
+    let host = Provider::default();
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut heap = Heap::new();
+    finish(heap.reserve(&host, &mut budget, COUNT, 6 * COUNT)).unwrap();
+    for i in 0..u32::try_from(COUNT).unwrap() {
+        heap.intern_index(&host, &mut budget, i).unwrap();
+    }
+    let before = budget.used(Resource::Fuel);
+    for i in (0..u32::try_from(COUNT).unwrap()).rev() {
+        let id = heap.find_index(&host, &mut budget, i).unwrap().unwrap();
+        assert!(
+            i.to_string()
+                .encode_utf16()
+                .eq(heap.string(id).unwrap().iter().copied())
+        );
+    }
+    assert!(budget.used(Resource::Fuel) - before < 48 * COUNT);
+}
+
 /// Restore derives string search links from logical records and rejects
 /// nonadjacent duplicates. All subsequent lookups charge the same work.
 #[test]
@@ -5380,6 +5366,76 @@ fn restore_string_prefixes() {
     let duplicated = [1, 2, 3, 1, 2, 3];
     check_image(&[string(2), append(3), string(6)], &duplicated, false);
     check_image(&[string(3), string(5), append(6)], &duplicated, false);
+}
+
+/// A restored view names a unique multi-unit string within published storage.
+/// Only views ending at the physical watermark can take an appended suffix.
+#[test]
+fn restore_string_views() {
+    let string = |end| Record::String { end };
+    let view = |start, end| Record::StringView { start, end };
+    let append = |end| Record::StringAppend { end };
+    let units = [65, 0xd800, 0xdc00, 66, 67, 68];
+    check_image(&[string(4), view(1, 3), string(6)], &units, true);
+    check_image(&[string(4), view(2, 4), append(6)], &units, true);
+    check_image(&[string(4), view(1, 3), append(6)], &units, false);
+    check_image(&[view(0, 2), string(6)], &units, false);
+    check_image(&[string(4), view(3, 5), string(6)], &units, false);
+    for (start, end) in [(4, 3), (2, 2), (1, 2), (0, 6), (1, u32::MAX)] {
+        check_image(&[string(6), view(start, end)], &units, false);
+    }
+    check_image(&[string(4), view(0, 2), view(2, 4)], &[1, 2, 1, 2], false);
+}
+
+/// Nested slices share storage, preserve UTF-16 boundaries and intern by
+/// content. An interrupted slice cannot publish an index entry.
+#[test]
+fn intern_string_views() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Provider::default();
+        let mut budget = Budget::new(&policy);
+        let mut heap = Heap::new();
+        let units = [65, 0xd800, 0xdc00, 66];
+        finish(heap.reserve(&host, &mut budget, 4, units.len())).unwrap();
+        let source = heap.intern(&host, &mut budget, &units).unwrap();
+        assert_eq!(
+            heap.intern_slice(&host, &mut budget, source, 3..5),
+            Err(Fault::InvalidState)
+        );
+        let mut attempt = Budget::new(&policy);
+        host.cancel_on_write.store(true, Relaxed);
+        assert_eq!(
+            heap.intern_slice(&host, &mut attempt, source, 1..4),
+            Err(Fault::Cancelled)
+        );
+        host.cancelled.store(false, Relaxed);
+        assert_eq!(heap.slot_count(), Ok(1));
+        assert_eq!(heap.find(&host, &mut budget, &units[1..]), Ok(None));
+        let view = heap.intern_slice(&host, &mut budget, source, 1..4).unwrap();
+        let nested = heap.intern_slice(&host, &mut budget, view, 1..3).unwrap();
+        let single = heap.intern_slice(&host, &mut budget, view, 0..1).unwrap();
+        let empty = heap.intern_slice(&host, &mut budget, single, 1..1).unwrap();
+        assert_eq!(heap.slot_count(), Ok(4));
+        let (mut data, checkpoint) = Packet::capture(&host, &budget, &heap);
+        let (mut input, mut resumed) =
+            Decoder::new(&host, &mut data, &checkpoint, &policy, 1).unwrap();
+        let mut restored = finish(Heap::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+        input.finish().unwrap();
+        for (range, id) in [
+            (0..4, source),
+            (1..4, view),
+            (2..4, nested),
+            (1..2, single),
+            (0..0, empty),
+        ] {
+            assert_eq!(restored.string(id).unwrap(), &units[range.clone()]);
+            assert_eq!(
+                restored.intern_slice(&host, &mut resumed, source, range),
+                Ok(id)
+            );
+        }
+        assert_eq!(restored.slot_count(), Ok(4));
+    }
 }
 
 /// Cancelling after the suffix is written leaves the earlier value
@@ -6653,7 +6709,6 @@ fn atomic_instance_methods() {
             }
             assert_eq!(host.live.load(Relaxed), 1);
             assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(heap.slot_count(), Ok(6));
         }
         *host.slots.lock().unwrap() = Request::Ready;

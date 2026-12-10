@@ -49,6 +49,30 @@ where
     }
 }
 
+/// Paying for the queue scan alone cannot publish a registration. The
+/// task parks before taking the monitor and cancellation leaves no waiter.
+#[test]
+fn monitor_attempt_requires_credit() {
+    let host = Runner::default();
+    let mut slots = [WaitSlot::default()];
+    let queue = WaitQueue::new(&mut slots);
+    let words = [AtomicU64::new(0)];
+    let block = WaitBlock::new(&queue, &words).unwrap();
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(3));
+    let mut budget = Budget::new(&policy);
+    let agent = Agent::join(&host, &mut budget, &queue).unwrap();
+    budget.start_execution();
+    let place = || Ok(block.at(0..8).unwrap());
+    let mut task = pin!(agent.register(&host, &mut budget, place, 0, token(1)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(task.as_mut().poll(&mut cx).is_pending());
+    assert!(!agent.occupied());
+    host.0.store(true, SeqCst);
+    assert_eq!(task.poll(&mut cx), Poll::Ready(Err(Fault::Cancelled)));
+    assert!(!agent.occupied());
+}
+
 /// A duplicate backing address or a recycled queue slot cannot inherit
 /// registrations. Mixed widths at the same byte use one FIFO list.
 #[test]
@@ -122,7 +146,7 @@ fn block_identity_and_slot_reuse() {
         run(peer.remove(&host, &mut budget, high, token(1), Reason::Notify)),
         Err(Fault::InvalidState)
     );
-    assert!(peer.selected(&host, &mut budget, token(1)).unwrap());
+    assert!(run(peer.selected(&host, &mut budget, token(1))).unwrap());
     drop(agent);
     assert_eq!(
         run(peer.notify(&host, &mut budget, low, 3)).unwrap().count,
@@ -273,7 +297,7 @@ fn no_lost_wake_after_witness() {
                 let queued = run(a.register(host, &mut budget, high, 0, token(i))).unwrap();
                 assert_eq!(count.recv().unwrap(), u32::from(queued));
                 if queued {
-                    assert!(a.selected(host, &mut budget, token(i)).unwrap());
+                    assert!(run(a.selected(host, &mut budget, token(i))).unwrap());
                     assert!(
                         run(a.remove(host, &mut budget, high, token(i), Reason::Notify)).unwrap()
                     );
