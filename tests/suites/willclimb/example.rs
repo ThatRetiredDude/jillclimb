@@ -465,3 +465,59 @@ fn stepped_credit() {
     assert_eq!(store.values().unwrap(), [Value::I32(42)]);
     assert_eq!(host.calls.load(SeqCst), 0);
 }
+
+/// Dense switch dispatch must expose the same labels, per-op fuel requests
+/// and stack growth as separate blocks with the equivalent explicit type.
+#[test]
+fn consecutive_blocks() {
+    let dispatch = |block: &str| {
+        let bytes = wat(&format!(
+            r#"(module (type $void (func))
+              (func (export "dispatch") (param i32) (result i32)
+                {} local.get 0 br_table 0 1 15
+                end i32.const 20 return
+                end i32.const 21 return
+                {} i32.const 22))"#,
+            block.repeat(16),
+            "end ".repeat(14),
+        ));
+        let host = Local::default();
+        let module = parse(&host, &bytes, Limits::default()).unwrap();
+        let mut policy = Policy::default();
+        policy.set(Resource::Fuel, Limit::Finite(0));
+        policy.set(Resource::MemoryBytes, Limit::Finite(0));
+        let mut store = Store::new(&host, policy);
+        let instance = fund(&host, store.instantiate(&module, |_, _, _| None)).unwrap();
+        let f = store.export(instance, "dispatch").unwrap();
+        let mut grants = Vec::new();
+        for (selector, result) in [(0, 20), (1, 21), (2, 22), (-1, 22)] {
+            let args = [Value::I32(selector)];
+            let mut task = pin!(store.invoke(f, &args));
+            loop {
+                if let Poll::Ready(values) = poll(task.as_mut()) {
+                    assert_eq!(values.unwrap(), [Value::I32(result)]);
+                    break;
+                }
+                let ticket = host.pump.request().unwrap();
+                grants.push(ticket.request());
+                ticket.grant(ticket.request().minimum).unwrap();
+            }
+        }
+        let spent = store.spent();
+
+        // Capacity is now warm. Cancel partway through opening the labels.
+        let mut task = pin!(store.invoke(f, &[Value::I32(0)]));
+        for _ in 0..8 {
+            assert!(poll(task.as_mut()).is_pending());
+            let ticket = host.pump.request().unwrap();
+            assert_eq!(ticket.request().resource, Resource::Fuel);
+            ticket.grant(ticket.request().minimum).unwrap();
+        }
+        assert!(poll(task.as_mut()).is_pending());
+        host.cancelled.store(true, SeqCst);
+        host.pump.wake();
+        assert_eq!(poll(task), Poll::Ready(Err(Error::Cancelled)));
+        (spent, grants)
+    };
+    assert_eq!(dispatch("block "), dispatch("block (type $void) "));
+}

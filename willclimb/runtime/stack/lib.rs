@@ -116,6 +116,12 @@ impl<H: Host> Stack<H> {
         pc: usize,
         ins: Instruction,
     ) -> Result<(), Error> {
+        if ins.op == 2
+            && matches!(ins.arg, Immediate::Block(Block::Empty))
+            && empty_block(view.bytes, ins.next)
+        {
+            return self.empty_blocks(task, &view, pc, ins.next).await;
+        }
         let control = view.control(pc)?;
         let (block, handler) = if let Immediate::Block(b) = ins.arg {
             let handler = if ins.op == 6 {
@@ -163,6 +169,44 @@ impl<H: Host> Stack<H> {
             )
             .await
     }
+    // A dense switch lowers to a br_table nested inside consecutive
+    // empty-typed blocks. Their records are consecutive in byte order.
+    // The dispatcher has charged the first opener and advanced to next.
+    async fn empty_blocks(
+        &mut self,
+        task: &mut Task<'_, H>,
+        view: &View<'_>,
+        pc: usize,
+        mut next: usize,
+    ) -> Result<(), Error> {
+        let first = view
+            .controls
+            .binary_search_by_key(&pc, |(at, _)| *at)
+            .map_err(|_| Error::InvalidState)?;
+        let controls = view.controls.get(first..).ok_or(Error::InvalidState)?;
+        let base = self.values.count();
+        for &(at, control) in controls {
+            if at != pc {
+                if at != next || !empty_block(view.bytes, at) {
+                    break;
+                }
+                task.charge(1).await?;
+                next = add(next, 2)?;
+                self.jump(next)?;
+            }
+            if self.labels.count() == self.labels.capacity() {
+                self.labels.room(task, 1).await?;
+            }
+            self.labels.put(Label {
+                base,
+                branch: Destination::Exit(add(control.end, 1)?),
+                arity: 0,
+                handler: None,
+            })?;
+        }
+        Ok(())
+    }
+
     pub async fn end(&mut self, task: &mut Task<'_, H>) -> Result<(), Error> {
         if self.frame()?.labels == sub(self.labels.count(), 1)? {
             self.branch(task, 0).await
@@ -217,4 +261,8 @@ enum Destination {
     Exit(usize),
     Loop(usize),
     Return,
+}
+
+fn empty_block(bytes: &[u8], pc: usize) -> bool {
+    matches!(bytes.get(pc..), Some([0x02, 0x40, ..]))
 }
