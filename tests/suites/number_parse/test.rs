@@ -54,6 +54,82 @@ fn distant_digits() {
     assert_eq!(read(&format!("125{zeros}e-70003")), 0.125);
 }
 
+fn scaled_digits(coefficient: u64, factor: u8, power: usize) -> Vec<u8> {
+    let mut digits = coefficient.to_string().into_bytes();
+    for _ in 0..power {
+        let mut carry = 0;
+        for digit in digits.iter_mut().rev() {
+            let product = (*digit - b'0') * factor + carry;
+            *digit = b'0' + product % 10;
+            carry = product / 10;
+        }
+        if carry != 0 {
+            digits.insert(0, b'0' + carry);
+        }
+    }
+    digits
+}
+
+/// Halfway values around zero and the smallest normal round to even.
+/// A digit beyond the retained prefix can still tip an exact tie.
+#[test]
+fn subnormal_midpoints() {
+    for lower in [0_u64, 1, (1 << 52) - 1, 1 << 52] {
+        // The midpoint is (2*lower + 1) * 5^1075 * 10^-1075.
+        let digits = scaled_digits(2 * lower + 1, 5, 1075);
+        let midpoint = String::from_utf8(digits).unwrap();
+        assert_eq!(
+            read(&format!("{midpoint}e-1075")).to_bits(),
+            lower + (lower & 1)
+        );
+        assert_eq!(
+            read(&format!("{midpoint}{}1e-1176", "0".repeat(100))).to_bits(),
+            lower + 1
+        );
+    }
+}
+
+/// The tie at MAX + 2^970 carries into infinity. One integer below
+/// the midpoint still rounds to the largest finite binary64.
+#[test]
+fn overflow_midpoint() {
+    let mut digits = scaled_digits((1 << 54) - 1, 2, 970);
+    assert_eq!(decimal(&digits, FREE), Ok(Some(f64::INFINITY)));
+    let digit = digits.last_mut().unwrap();
+    assert!(*digit > b'0');
+    *digit -= 1;
+    assert_eq!(decimal(&digits, FREE), Ok(Some(f64::MAX)));
+}
+
+/// Compare short, multiword and truncated coefficients across the full
+/// exponent range with the host's independent decimal parser.
+#[test]
+fn decimal_rounding_matches_host() {
+    let mut state = 0x5abe_c231_7d49_f068_u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for power in -324..=308 {
+        for width in [1, 15, 16, 17, 19, 20, 38, 39, 768, 800] {
+            let mut text = (1 + next() % 9).to_string();
+            text.push('.');
+            for _ in 1..width {
+                text.push(char::from(b'0' + u8::try_from(next() % 10).unwrap()));
+            }
+            text.push('e');
+            text.push_str(&power.to_string());
+            assert_eq!(
+                read(&text).to_bits(),
+                text.parse::<f64>().unwrap().to_bits(),
+                "{text}"
+            );
+        }
+    }
+}
+
 /// Nondecimal literals round once, including a carry to the next binade
 /// or infinity. Low bits in distant words affect the decision at a tie.
 #[test]

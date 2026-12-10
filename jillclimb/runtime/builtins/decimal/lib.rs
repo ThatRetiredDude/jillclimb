@@ -1,8 +1,9 @@
-//! Shared sign, point placement and exponent spelling for Number output.
+//! Decimal integer output and sign, point placement and exponent spelling for Number.
 #![no_std]
 
 use core::error::Error;
 use core::fmt;
+use core::slice::IterMut;
 
 /// ASCII representation held inline until the runtime creates the guest string.
 /// The caller selects a compile-time capacity from the bounds on its notation.
@@ -124,19 +125,33 @@ pub fn write_into(
     Ok(length)
 }
 
-fn exponent_text(bytes: &mut [u8; 12], exponent: i32) -> Result<&[u8], Capacity> {
-    let mut magnitude = exponent.unsigned_abs();
-    let mut places = bytes.iter_mut().rev();
+/// Emit an unsigned 64-bit integer. Source offsets and ISO duration fields
+/// fit in twenty digits. The core wide-integer formatter retains a bounds panic.
+pub fn write_unsigned(out: &mut impl fmt::Write, value: impl TryInto<u64>) -> fmt::Result {
+    let mut bytes = [0; 20];
+    let mut places = bytes.iter_mut();
+    digits(value.try_into().map_err(|_| fmt::Error)?, &mut places).map_err(|_| fmt::Error)?;
+    let start = places.len();
+    let text = bytes.get(start..).ok_or(fmt::Error)?;
+    out.write_str(str::from_utf8(text).map_err(|_| fmt::Error)?)
+}
+
+fn digits(mut magnitude: u64, places: &mut IterMut<'_, u8>) -> Result<(), Capacity> {
     loop {
         let digit = u8::try_from(magnitude.rem_euclid(10)).map_err(|_| Capacity)?;
-        *places.next().ok_or(Capacity)? = b'0'.checked_add(digit).ok_or(Capacity)?;
+        *places.next_back().ok_or(Capacity)? = b'0'.checked_add(digit).ok_or(Capacity)?;
         magnitude = magnitude.div_euclid(10);
         if magnitude == 0 {
-            break;
+            return Ok(());
         }
     }
-    *places.next().ok_or(Capacity)? = if exponent < 0 { b'-' } else { b'+' };
-    *places.next().ok_or(Capacity)? = b'e';
+}
+
+fn exponent_text(bytes: &mut [u8; 12], exponent: i32) -> Result<&[u8], Capacity> {
+    let mut places = bytes.iter_mut();
+    digits(u64::from(exponent.unsigned_abs()), &mut places)?;
+    *places.next_back().ok_or(Capacity)? = if exponent < 0 { b'-' } else { b'+' };
+    *places.next_back().ok_or(Capacity)? = b'e';
     let start = places.len();
     bytes.get(start..).ok_or(Capacity)
 }

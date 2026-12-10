@@ -4,7 +4,7 @@
 use core::cmp::Ordering;
 
 /// The most significant 64 bits, left-aligned, and whether any lower
-/// bit is set. Both unit scales overflow long before the bit count saturates.
+/// bit is set. All unit scales overflow long before the bit count saturates.
 #[derive(Default)]
 pub struct Magnitude {
     head: u64,
@@ -41,6 +41,19 @@ impl Magnitude {
             return f64::from_bits(self.head.unbounded_shr(64_u32.saturating_sub(self.bits)));
         }
         self.normal(self.bits.saturating_sub(52)).0
+    }
+
+    /// Round a magnitude truncated to units of 2^-1075. Every binary64
+    /// midpoint is an integer number of these units. A nonzero remainder
+    /// can only change the result by breaking a tie toward the larger value.
+    pub fn half_subnormal_units(mut self, remainder: bool) -> f64 {
+        if self.bits <= 53 {
+            let units = self.head.unbounded_shr(64_u32.saturating_sub(self.bits));
+            let up = units & 1 != 0 && (remainder || units & 2 != 0);
+            return f64::from_bits((units >> 1).saturating_add(u64::from(up)));
+        }
+        self.sticky |= remainder;
+        self.normal(self.bits.saturating_sub(53)).0
     }
 
     // Append a left-aligned word. Bits that fall off the right of the

@@ -525,7 +525,7 @@ async fn add<'a, 'b, E>(
         core::mem::swap(&mut left, &mut right);
     }
     let mut carry = false;
-    for (index, dest) in buffer.iter_mut().enumerate() {
+    for (index, dest) in (0..buffer.len()).zip(buffer.iter_mut()) {
         tick.step().await.map_err(Error::Interrupted)?;
         let a = left.limb(index);
         let b = right.limb(index);
@@ -556,7 +556,7 @@ async fn multiply<'a, E>(
         return Ok(BigInt::ZERO);
     }
     pin!(zero(buffer, tick)).await?;
-    for (index, a) in left.limbs.iter().enumerate() {
+    for (index, a) in (0..left.limbs.len()).zip(left.limbs) {
         let row = buffer.get_mut(index..).ok_or(Error::Capacity)?;
         let mut carry = 0;
         for (dest, b) in row.iter_mut().zip(right.limbs) {

@@ -66,7 +66,7 @@ impl Resume {
             }
             // No guest callbacks before the complete original list is captured.
             let input = slots.get_mut(..self.length).ok_or(Fault::Capacity)?;
-            for (index, dest) in input.iter_mut().enumerate() {
+            for (index, dest) in (0..self.length).zip(input) {
                 *dest = pin!(state.get(self.object, Index::At(index)))
                     .await?
                     .ok_or(Fault::InvalidState)?;

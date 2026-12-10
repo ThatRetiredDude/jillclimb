@@ -27,7 +27,7 @@ impl List<'_> {
     /// The bundled patterns have at most one literal between elements.
     /// Empty strings remain elements, even next to two literals.
     fn visit<E>(&self, mut emit: impl FnMut(Part) -> Result<(), Fault<E>>) -> Result<(), Fault<E>> {
-        for (index, item) in self.items.iter().enumerate() {
+        for (index, item) in (0..self.items.len()).zip(self.items) {
             let Value::String(id) = *item else {
                 return Err(Fault::InvalidState);
             };
@@ -90,7 +90,10 @@ where
         budget.charge(host, Resource::Fuel, 1)?;
         let len = match part {
             Part::Element(id) => heap.string(id)?.len(),
-            Part::Literal(text) => text.encode_utf16().count(),
+            Part::Literal(text) => text
+                .chars()
+                .try_fold(0_usize, |len, ch| len.checked_add(ch.len_utf16()))
+                .ok_or(Fault::Overflow)?,
         };
         match output {
             Output::Text => size.units = size.units.checked_add(len).ok_or(Fault::Overflow)?,

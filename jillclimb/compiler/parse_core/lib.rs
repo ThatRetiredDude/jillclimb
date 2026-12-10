@@ -383,7 +383,8 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Syntax(offset) | Self::Grammar { offset, .. } | Self::Literal { offset, .. } => {
-                write!(f, "syntax error at byte {offset}")
+                f.write_str("syntax error at byte ")?;
+                jillclimb_decimal::write_unsigned(f, *offset)
             }
             Self::Unsupported => f.write_str("unsupported syntax"),
             Self::Overflow => f.write_str("syntax representation overflow"),

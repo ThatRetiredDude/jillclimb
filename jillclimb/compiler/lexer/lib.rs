@@ -117,11 +117,17 @@ impl<'a> Lexer<'a> {
         while !self.remaining.is_empty() {
             let input = self.remaining;
             if let Some(body) = input.strip_prefix("/*") {
-                let (comment, rest) = body
-                    .split_once("*/")
-                    .ok_or_else(|| Error::Syntax(self.position()))?;
-                newline |= comment.contains(is_line_terminator);
-                self.remaining = rest;
+                let mut chars = body.chars();
+                loop {
+                    let ch = chars.next().ok_or_else(|| Error::Syntax(self.position()))?;
+                    if ch == '*'
+                        && let Some(rest) = chars.as_str().strip_prefix('/')
+                    {
+                        self.remaining = rest;
+                        break;
+                    }
+                    newline |= is_line_terminator(ch);
+                }
             } else if input.starts_with("//")
                 || (!self.module
                     && (input.starts_with("<!--")
@@ -209,12 +215,14 @@ pub enum Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        let (prefix, offset) = match *self {
             Self::Syntax(offset) | Self::Literal { offset, .. } => {
-                write!(f, "invalid token at byte {offset}")
+                ("invalid token at byte ", offset)
             }
-            Self::Unsupported(offset) => write!(f, "unsupported token at byte {offset}"),
-        }
+            Self::Unsupported(offset) => ("unsupported token at byte ", offset),
+        };
+        f.write_str(prefix)?;
+        jillclimb_decimal::write_unsigned(f, offset)
     }
 }
 

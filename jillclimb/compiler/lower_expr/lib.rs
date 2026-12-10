@@ -159,11 +159,13 @@ where
         return Ok(());
     }
     if node.kind == Kind::RegExp {
-        let (pattern, flags) = token
-            .strip_prefix('/')
-            .ok_or(Fault::InvalidState)?
-            .rsplit_once('/')
+        let body = token.strip_prefix('/').ok_or(Fault::InvalidState)?;
+        let slash = body
+            .bytes()
+            .rposition(|byte| byte == b'/')
             .ok_or(Fault::InvalidState)?;
+        let (pattern, suffix) = body.split_at_checked(slash).ok_or(Fault::InvalidState)?;
+        let flags = suffix.strip_prefix('/').ok_or(Fault::InvalidState)?;
         let pattern = pass.string(pattern.encode_utf16())?;
         let flags = pass.string(flags.encode_utf16())?;
         pass.emit(Instruction::RegExp {

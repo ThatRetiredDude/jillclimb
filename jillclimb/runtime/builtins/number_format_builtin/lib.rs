@@ -153,7 +153,10 @@ pub async fn construct<H>(
 where
     H: HeapHost,
 {
-    let len = resolved.locale_units().count();
+    let len = resolved
+        .locale_units()
+        .try_fold(0_usize, |len, _| len.checked_add(1))
+        .ok_or(Fault::Overflow)?;
     pin!(heap.reserve(host, budget, 2, len)).await?;
     let mut batch = heap.batch();
     let locale = batch.create_string(host, budget, len, |_, dest, budget| {

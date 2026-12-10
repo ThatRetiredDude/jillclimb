@@ -29,7 +29,7 @@ impl Bitwise {
         let mut rhs = Complement::new(right.negative());
         let negative = self.negative(left, right);
         let mut output = Complement::new(negative);
-        for (index, word) in buffer.iter_mut().enumerate() {
+        for (index, word) in (0..buffer.len()).zip(buffer.iter_mut()) {
             tick.step().await.map_err(Error::Interrupted)?;
             let a = lhs.word(left.limbs().get(index).copied().unwrap_or(0));
             let b = rhs.word(right.limbs().get(index).copied().unwrap_or(0));
@@ -99,7 +99,7 @@ impl Width {
         }
         let buffer = buffer.get_mut(..words).ok_or(Error::Capacity)?;
         let mut input = Complement::new(value.negative());
-        for (index, word) in buffer.iter_mut().enumerate() {
+        for (index, word) in (0..buffer.len()).zip(buffer.iter_mut()) {
             tick.step().await.map_err(Error::Interrupted)?;
             *word = input.word(value.limbs().get(index).copied().unwrap_or(0));
         }

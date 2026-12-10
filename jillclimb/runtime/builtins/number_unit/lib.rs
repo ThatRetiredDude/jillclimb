@@ -80,9 +80,16 @@ impl Unit {
             *byte = u8::try_from(unit).ok()?;
         }
         let spelling = str::from_utf8(bytes).ok()?;
-        let (first, denominator) = match spelling.split_once("-per-") {
+        let separator = "-per-";
+        let split = bytes
+            .windows(separator.len())
+            .position(|part| part == separator.as_bytes());
+        let (first, denominator) = match split {
             None => (spelling, None),
-            Some((first, last)) => (first, Some(index(last)?)),
+            Some(at) => {
+                let (first, suffix) = spelling.split_at_checked(at)?;
+                (first, Some(index(suffix.strip_prefix(separator)?)?))
+            }
         };
         Some(Self {
             numerator: index(first)?,

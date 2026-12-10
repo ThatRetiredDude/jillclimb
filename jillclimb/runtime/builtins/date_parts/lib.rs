@@ -88,7 +88,7 @@ impl Sequence<'_> {
                 }
             }
             Self::Range(start, end, varying, language) => {
-                for (i, field) in start.parts().enumerate().take(varying.end) {
+                for (i, field) in (0..varying.end).zip(start.parts()) {
                     let (kind, units) = field.map_err(|_| Fault::InvalidState)?;
                     let source = if i < varying.start {
                         Source::Shared
@@ -103,7 +103,8 @@ impl Sequence<'_> {
                     &[0x20, 0x2013, 0x20]
                 };
                 part("literal", separator, Some(Source::Shared))?;
-                for (i, field) in end.parts().enumerate().skip(varying.start) {
+                let fields = end.parts();
+                for (i, field) in (varying.start..fields.len()).zip(fields.skip(varying.start)) {
                     let (kind, units) = field.map_err(|_| Fault::InvalidState)?;
                     let source = if i < varying.end {
                         Source::End

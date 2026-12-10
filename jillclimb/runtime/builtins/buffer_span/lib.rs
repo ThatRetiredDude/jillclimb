@@ -187,8 +187,9 @@ impl Span {
         write(buffers, out, &mut memory)?;
         // No suspension after staging. An interruption can only stop later
         // accesses. Rolling back published stores would erase racing writes.
-        memory.charge_fuel(host, self.count()?).await?;
-        for (i, bytes) in out.chunks_exact(self.element.size()).enumerate() {
+        let count = self.count()?;
+        memory.charge_fuel(host, count).await?;
+        for (i, bytes) in (0..count).zip(out.chunks_exact(self.element.size())) {
             buffers.write(host, &mut memory, self.id, self.at(i)?, bytes)?;
         }
         Ok(())

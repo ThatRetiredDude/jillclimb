@@ -102,7 +102,10 @@ impl<'a> Square<'a> {
                     if layer.width == self.length {
                         // Because length divides p−1, its inverse mod p
                         // is p−(p−1)/length.
-                        let scale = Field(P.wrapping_sub((P - 1) >> self.length.trailing_zeros()));
+                        let quotient = (P - 1)
+                            .checked_shr(self.length.trailing_zeros())
+                            .ok_or(Error::Size)?;
+                        let scale = Field(P.wrapping_sub(quotient));
                         self.phase = Phase::Carry {
                             index: 0,
                             carry: 0,

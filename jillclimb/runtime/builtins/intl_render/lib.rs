@@ -88,7 +88,10 @@ fn measure(
             return size.part(kind, data(part), field);
         }
         let len = match part {
-            Part::Text(text) => text.encode_utf16().count(),
+            Part::Text(text) => text
+                .chars()
+                .try_fold(0_usize, |len, ch| len.checked_add(ch.len_utf16()))
+                .ok_or(Fault::Overflow)?,
             Part::Digits(units) => units.len(),
         };
         size.units = size.units.checked_add(len).ok_or(Fault::Overflow)?;

@@ -115,7 +115,10 @@ impl Locale {
 
     /// Write the complete resolved name, leaving short buffers unchanged.
     pub fn spell(self, extension: Option<System>, out: &mut [u16]) -> Option<&[u16]> {
-        let text = out.get_mut(..self.units(extension).count())?;
+        let len = self
+            .units(extension)
+            .try_fold(0_usize, |len, _| len.checked_add(1))?;
+        let text = out.get_mut(..len)?;
         for (slot, unit) in text.iter_mut().zip(self.units(extension)) {
             *slot = unit;
         }

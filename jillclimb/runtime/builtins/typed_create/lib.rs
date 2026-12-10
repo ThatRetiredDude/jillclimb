@@ -215,7 +215,8 @@ impl Source<'_> {
             plan.write(input.host, input.budget, input.heap.string(string)?, bytes)?;
             return Ok(());
         }
-        for (k, out) in bytes.chunks_exact_mut(element.size()).enumerate() {
+        let chunks = bytes.chunks_exact_mut(element.size());
+        for (k, out) in (0..chunks.len()).zip(chunks) {
             input.budget.charge(input.host, Resource::Fuel, 1)?;
             let value = match *self {
                 Self::View(_, Selection::With { index, value }) if k == index => value,

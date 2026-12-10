@@ -1,0 +1,435 @@
+//! Concrete entry points for a link-only check. Callbacks leave host decisions
+//! and suspension opaque to the optimizer. Nothing here runs the interpreter.
+#![no_std]
+#![forbid(unsafe_code)]
+
+use core::fmt::Error;
+use core::future::{Future, poll_fn};
+use core::hint::black_box;
+use core::num::NonZeroUsize;
+use core::pin::pin;
+use core::task::{Context, Poll};
+
+use jillclimb_interpreter as js;
+
+macro_rules! request {
+    ($method:ident, $buffer:ident, $element:ty) => {
+        type $buffer = Buffer<$element>;
+
+        fn $method(
+            &self,
+            count: usize,
+        ) -> impl Future<Output = Result<Self::$buffer, Error>> + Send {
+            poll_fn(move |cx| (self.$method)(count, cx))
+        }
+    };
+}
+
+macro_rules! storage {
+    ($($service:path $(=> $error:ty)? { $($method:ident, $buffer:ident, $element:ty;)+ })+) => {
+        pub struct Callbacks {
+            $($($method: Allocate<$element>,)+)+
+            buffer_bytes: Allocate<u8>,
+            buffer_slots: Allocate<js::BufferSlot<Buffer<u8>>>,
+            module_buffer: Allocate<js::ModuleSlot>,
+            decision: fn() -> bool,
+            refill: fn(js::Request, &mut Context<'_>) -> Poll<Result<NonZeroUsize, js::PumpError>>,
+            clock: Response<Option<i64>>,
+            random: Response<Option<u64>>,
+            suspend: Response<Option<()>>,
+            shared: fn(js::SharedId) -> Option<&'static js::SharedMemory<'static>>,
+            wake_waiters: fn(),
+            escrow: fn(js::SharedId) -> Result<Option<js::SharedToken>, Error>,
+            authorize: fn(js::SharedToken) -> Result<Option<js::SharedId>, Error>,
+            extension: Response<Option<js::HostResult>>,
+            resolve: Response<js::ModuleResolution>,
+        }
+
+        $(impl $service for Callbacks {
+            $(type Error = $error;)?
+            $(request!($method, $buffer, $element);)+
+        })+
+    };
+}
+
+macro_rules! provider {
+    ($service:path, $kind:ident, $method:ident $(, $error:ident)?) => {
+        impl $service for Callbacks {
+            $(type $error = Error;)?
+            type $kind = Self;
+
+            fn $method(&self) -> &Self {
+                self
+            }
+        }
+    };
+}
+
+type Buffer<T> = &'static mut [T];
+type Allocate<T> = fn(usize, &mut Context<'_>) -> Poll<Result<Buffer<T>, Error>>;
+type Response<T> = fn(&mut Context<'_>) -> Poll<Result<T, Error>>;
+type Program = js::Program<Buffer<u8>>;
+
+storage! {
+    js::PatternHost => Error { regexp_pattern, PatternBuffer, js::PatternSlot; }
+    js::MatchHost => Error { regexp_match, MatchBuffer, js::MatchFrame; }
+    js::NodeHost => Error { parse_nodes, ParseNodes, js::Node; }
+    js::ParseFrameHost => Error { parse_frames, ParseFrames, js::ParseFrame; }
+    js::LowerHost => Error { lower_frames, LowerFrames, js::LowerFrame; }
+    js::DynamicHost => Error { source_buffer, SourceBuffer, u8; }
+    js::ImageHost => Error { bytecode_buffer, BytecodeBuffer, u8; }
+    js::VerificationHost => Error { verification_slots, VerificationSlots, js::VerificationSlot; }
+    js::JsonModuleStorage => Error {
+        json_module_units, Units, u16;
+        json_module_records, Records, js::JsonModuleSlot;
+    }
+    js::HeapHost {
+        heap_slots, HeapSlots, js::HeapSlot;
+        string_units, StringUnits, u16;
+    }
+    js::BigIntHost { bigint_buffer, BigIntBuffer, u32; }
+    js::CollectionHost => Error { collection_buffer, CollectionBuffer, js::CollectionSlot; }
+    js::EnvironmentHost => Error { environment_buffer, EnvironmentBuffer, js::EnvironmentSlot; }
+    js::ProgramHost { program_buffer, ProgramBuffer, js::ProgramSlot<Buffer<u8>>; }
+    js::JobHost { job_buffer, JobBuffer, js::JobSlot; }
+    js::JsonHost { json_buffer, JsonBuffer, js::JsonRecord; }
+    js::FrameHost<js::Activation> => Error {
+        frames, Frames, js::Frame<js::Activation>;
+    }
+    js::RegisterHost => Error { registers, Registers, js::Value; }
+    js::SuspensionHost<js::Activation, Buffer<js::Value>> => Error {
+        suspensions, Suspensions, js::SuspensionSlot<js::Activation, Buffer<js::Value>>;
+    }
+}
+
+impl js::Host for Callbacks {
+    type Error = Error;
+
+    fn cancelled(&self) -> bool {
+        (self.decision)()
+    }
+    fn refill(
+        &self,
+        request: js::Request,
+    ) -> impl Future<Output = Result<NonZeroUsize, js::PumpError>> + Send {
+        poll_fn(move |cx| (self.refill)(request, cx))
+    }
+}
+
+provider!(js::RegisterAccess, Values, register_provider, StackError);
+provider!(js::StackHost<js::Activation>, Callers, frame_provider);
+provider!(
+    js::SuspensionAccess<js::Activation>,
+    Parked,
+    suspension_provider
+);
+provider!(
+    js::EnvironmentAccess,
+    EnvironmentStorage,
+    environment_provider,
+    EnvironmentError
+);
+provider!(js::StringCompilationHost, Compilation, string_compilation);
+provider!(js::SecondaryRealmHost, Realms, secondary_realms);
+provider!(js::ImportHost, Imports, imports);
+provider!(js::ClockHost<Error>, Clock, clock);
+provider!(js::EntropyHost<Error>, Entropy, entropy);
+
+impl js::StringCompilationPermission for Callbacks {
+    fn granted(&self) -> bool {
+        (self.decision)()
+    }
+}
+
+impl js::SecondaryRealmPermission for Callbacks {
+    fn granted(&self) -> bool {
+        (self.decision)()
+    }
+}
+
+impl js::ImportPermission for Callbacks {
+    fn granted(&self) -> bool {
+        (self.decision)()
+    }
+}
+
+impl js::Clock for Callbacks {
+    type Error = Error;
+
+    fn utc_millis(&self) -> impl Future<Output = Result<Option<i64>, Error>> + Send {
+        poll_fn(self.clock)
+    }
+}
+
+impl js::Entropy for Callbacks {
+    type Error = Error;
+
+    fn random_bits(&self) -> impl Future<Output = Result<Option<u64>, Error>> + Send {
+        poll_fn(self.random)
+    }
+}
+
+impl js::ExtensionHost for Callbacks {
+    fn extension(
+        &self,
+        service: js::ExtensionId,
+        call: js::HostCall<'_, Self>,
+    ) -> impl Future<Output = Result<Option<js::HostResult>, Error>> + Send {
+        black_box((service, call));
+        poll_fn(self.extension)
+    }
+}
+
+impl js::BufferHost for Callbacks {
+    request!(buffer_bytes, BufferBytes, u8);
+    request!(buffer_slots, BufferSlots, js::BufferSlot<Buffer<u8>>);
+
+    fn can_suspend(&self) -> bool {
+        (self.decision)()
+    }
+
+    fn suspend(
+        &self,
+        signal: js::WaitSignal<'_>,
+        deadline: Option<i64>,
+    ) -> impl Future<Output = Result<Option<()>, Error>> + Send {
+        black_box((signal, deadline));
+        poll_fn(self.suspend)
+    }
+
+    fn wake_waiters(&self) {
+        (self.wake_waiters)();
+    }
+
+    fn escrow_shared(&self, key: js::SharedId) -> Result<Option<js::SharedToken>, Error> {
+        (self.escrow)(key)
+    }
+
+    fn authorize_shared(&self, token: js::SharedToken) -> Result<Option<js::SharedId>, Error> {
+        (self.authorize)(token)
+    }
+
+    fn shared_memory(&self, key: js::SharedId) -> Option<&js::SharedMemory<'_>> {
+        (self.shared)(key)
+    }
+}
+
+impl js::ModuleLoader for Callbacks {
+    type Error = Error;
+    const STATIC_IMPORT_ATTRIBUTES: &'static [&'static str] = &["type"];
+    request!(module_buffer, ModuleBuffer, js::ModuleSlot);
+
+    fn resolve(
+        &self,
+        key: js::ModuleKey,
+        request: js::ModuleRequest<'_>,
+    ) -> impl Future<Output = Result<js::ModuleResolution, Error>> + Send {
+        black_box((key, request));
+        poll_fn(self.resolve)
+    }
+
+    fn resolve_dynamic(
+        &self,
+        request: js::DynamicRequest<'_>,
+    ) -> impl Future<Output = Result<js::ModuleResolution, Error>> + Send {
+        black_box(request);
+        poll_fn(self.resolve)
+    }
+}
+
+impl js::Runtime for Callbacks {
+    type Lock<T: Send> = Slot<T>;
+}
+
+/// Roots take a realm as input so acquiring its state is an opaque call.
+/// Constructed or restored realms are only observed and dropped.
+pub struct Slot<T> {
+    acquire: fn() -> T,
+    release: fn(T),
+}
+
+impl<T> js::Lock<T> for Slot<T> {
+    fn occupied(value: T) -> Self {
+        drop(black_box(value));
+        Self {
+            acquire: || loop {
+                core::hint::spin_loop();
+            },
+            release: drop,
+        }
+    }
+
+    fn with<R>(&self, edit: impl FnOnce(&mut T) -> R) -> R {
+        let mut value = (self.acquire)();
+        let result = edit(&mut value);
+        (self.release)(value);
+        result
+    }
+}
+
+pub struct Codec {
+    record: fn() -> Result<Option<js::CacheRecord<'static>>, Error>,
+    read: fn() -> Result<Option<js::Atom>, Error>,
+    write: fn(js::Atom) -> Result<(), Error>,
+}
+
+impl js::CacheReader for Codec {
+    type Error = Error;
+    fn next_record(&mut self) -> Result<Option<js::CacheRecord<'_>>, Error> {
+        (self.record)()
+    }
+}
+
+impl js::SnapshotReader for Codec {
+    type Error = Error;
+    fn read(&mut self) -> Result<Option<js::Atom>, Error> {
+        (self.read)()
+    }
+}
+
+impl js::SnapshotWriter for Codec {
+    type Error = Error;
+    fn write(&mut self, atom: js::Atom) -> Result<(), Error> {
+        (self.write)(atom)
+    }
+}
+
+type Driver = fn(&mut dyn FnMut(&mut Context<'_>) -> bool);
+
+pub struct RealmInputs<'h> {
+    host: &'h Callbacks,
+    policy: &'h js::Policy,
+    template: &'h js::Pristine<Callbacks>,
+    parent: Option<js::ObjectHandle<'h>>,
+    object: js::ObjectHandle<'h>,
+    name: &'h str,
+    key: &'h [u16],
+    binding: js::HostBinding,
+    service: Option<js::ExtensionId>,
+    shared: js::SharedId,
+    string: js::StringId,
+    resource: js::Resource,
+    bigint: js::BigIntId,
+}
+
+fn observe<T>(value: T) {
+    drop(black_box(value));
+}
+
+/// The driver can resume after Pending or leave a suspended future to drop.
+#[inline(never)]
+fn expose(drive: Driver, future: impl Future) {
+    let mut future = pin!(future);
+    drive(&mut |cx| black_box(future.as_mut().poll(cx)).is_ready());
+}
+
+#[inline(never)]
+pub fn compiler_root(
+    drive: Driver,
+    host: &Callbacks,
+    source: &str,
+    options: js::CompileOptions,
+    policy: &js::Policy,
+) {
+    expose(drive, js::parse(host, source, options, policy));
+    expose(drive, js::compile(host, source, options, policy));
+    expose(drive, js::TextModule::new(source).compile(host, policy));
+    expose(
+        drive,
+        js::JsonModule::new(source).compile(host, host, policy),
+    );
+}
+
+#[inline(never)]
+pub fn cache_root(
+    drive: Driver,
+    host: &Callbacks,
+    source: &str,
+    options: js::CompileOptions,
+    policy: &js::Policy,
+    program: &Program,
+    codec: &mut Codec,
+) {
+    expose(
+        drive,
+        js::import_cache(host, source, options, policy, codec),
+    );
+    let mut reader = js::export_cache(program);
+    while let Ok(Some(record)) = js::CacheReader::next_record(&mut reader) {
+        black_box(record);
+    }
+}
+
+#[inline(never)]
+pub fn vm_root(
+    drive: Driver,
+    realm: &js::Realm<'_, Callbacks>,
+    program: &Program,
+    inputs: &RealmInputs<'_>,
+    receiver: js::Value,
+    args: &[js::Value],
+    bytes: &[u8],
+) {
+    expose(drive, js::Pristine::new(inputs.host, inputs.policy));
+    observe(js::Realm::new(inputs.host, inputs.policy));
+    observe(js::Realm::from_template(
+        inputs.host,
+        inputs.policy,
+        inputs.template,
+    ));
+    expose(
+        drive,
+        realm.install(inputs.parent, inputs.name, inputs.binding),
+    );
+    let object = inputs.object;
+    observe(realm.bind_function(object, inputs.service));
+    expose(drive, realm.bind_shared(object, inputs.shared));
+    expose(drive, realm.execute(program));
+    expose(drive, realm.execute_object(program));
+    expose(drive, realm.call(object.id(), receiver, args));
+    expose(drive, realm.call_object(object, receiver, args));
+    expose(drive, realm.parse_json(bytes));
+    expose(drive, realm.run_next_job());
+    expose(drive, realm.poll_timeout());
+    observe(realm.trusted_restored_object(object.id()));
+    observe(realm.used(inputs.resource));
+    observe(realm.has_ready_job());
+    observe(realm.has_unhandled_rejection());
+    observe(realm.unhandled_rejections());
+    observe(realm.promise_result(object.id()));
+    observe(realm.error_kind(receiver));
+    observe(realm.inspect_ordinary(object.id(), inputs.key));
+    observe(realm.inspect_object(object, inputs.key));
+    observe(realm.with_string(inputs.string, |units| observe(units)));
+    observe(realm.with_bigint(inputs.bigint, |sign, limbs| observe((sign, limbs))));
+}
+
+#[inline(never)]
+pub fn module_root<'h>(
+    drive: Driver,
+    realm: &mut js::Realm<'h, Callbacks>,
+    queue: &'h js::WaitQueue<'h>,
+    loader: &Callbacks,
+    key: js::ModuleKey,
+    programs: &[Program],
+) {
+    observe(realm.join_wait_queue(queue));
+    expose(drive, realm.execute_module(key, programs, loader));
+    observe(realm.pending_module(|request| observe(request)));
+    expose(drive, realm.run_next_module_job(programs, loader));
+}
+
+#[inline(never)]
+pub fn snapshot_root(
+    drive: Driver,
+    realm: &js::Realm<'_, Callbacks>,
+    host: &Callbacks,
+    policy: &js::Policy,
+    checkpoint: &js::Checkpoint,
+    codec: &mut Codec,
+) -> Result<js::Checkpoint, js::SnapshotError<Error, Error>> {
+    expose(drive, js::Realm::restore(host, policy, checkpoint, codec));
+    expose(drive, realm.wait_snapshot(codec));
+    realm.wake_snapshot();
+    realm.snapshot(codec)
+}

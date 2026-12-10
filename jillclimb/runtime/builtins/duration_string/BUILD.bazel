@@ -9,6 +9,7 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/binary",
+        "//jillclimb/runtime/builtins/decimal",
         "//jillclimb/runtime/builtins/duration",
         "//jillclimb/runtime/builtins/temporal",
         "//jillclimb/runtime/builtins/temporal_format",

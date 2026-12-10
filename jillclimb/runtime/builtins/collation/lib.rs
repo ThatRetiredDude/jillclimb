@@ -636,10 +636,17 @@ fn contract<E>(
             {
                 let width = after.checked_sub(cursor).ok_or(Fault::InvalidState)?;
                 if cursor > end {
-                    // All skipped points have been metered. Since end is
-                    // before cursor the range includes the entire match.
+                    // Move the match before the metered, skipped points.
+                    // Reverse each part and then the whole span to preserve
+                    // their internal order, including surrogate pairs.
                     let span = units.get_mut(end..after).ok_or(Fault::InvalidState)?;
-                    span.rotate_right(width);
+                    let skipped = cursor.checked_sub(end).ok_or(Fault::InvalidState)?;
+                    let (marks, matched) = span
+                        .split_at_mut_checked(skipped)
+                        .ok_or(Fault::InvalidState)?;
+                    marks.reverse();
+                    matched.reverse();
+                    span.reverse();
                 }
                 node = Some(child);
                 end = end.checked_add(width).ok_or(Fault::Overflow)?;

@@ -13,6 +13,12 @@ use jillclimb_character::{LiteralRadix, is_line_terminator, is_white_space};
 // it has at most 309. Beyond digit 768 only zero vs. nonzero matters.
 const SIGNIFICANT: usize = 768;
 
+// 5^22 fits in 53 bits, so powers of ten through 10^22 are exact.
+const EXACT_POWERS: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+
 /// The input of an Intl decimal rounding operation. The nonzero prefix
 /// consists of ASCII digits. Its first digit has weight 10^`exponent`.
 #[derive(Clone, Copy, Debug)]
@@ -201,11 +207,7 @@ impl<'a, T: Copy + Into<u16>, E, F: FnMut() -> Result<(), E>> Cursor<'a, T, F> {
             }
             any_digit = true;
             if !overflow {
-                let mut carry = u64::from(digit);
-                for word in &mut *words {
-                    (*word, carry) = word.carrying_mul(u64::from(radix), carry);
-                }
-                overflow = carry != 0;
+                overflow = multiply_add(words, u64::from(radix), u64::from(digit)).is_none();
             }
             self.advance()?;
         }
@@ -251,7 +253,7 @@ impl Parsed {
         let (source, exponent) = match self {
             Self::Decimal(_) => {
                 let exponent = i32::try_from(digits.shift).ok()?.checked_sub(1)?;
-                (digits.bytes.get(1..digits.end)?, exponent)
+                (digits.bytes.get(..digits.end)?, exponent)
             }
             Self::Integer(_) => {
                 let source = integer_digits(words, &mut digits.bytes)?;
@@ -279,8 +281,7 @@ enum DecimalMode {
 }
 
 struct Decimal {
-    // A point, the significant digits, a sticky digit and "e±ddd".
-    bytes: [u8; SIGNIFICANT + 7],
+    bytes: [u8; SIGNIFICANT],
     end: usize,
     shift: i128,
     sticky: bool,
@@ -289,15 +290,15 @@ struct Decimal {
 impl Decimal {
     const fn new() -> Self {
         Self {
-            bytes: [b'.'; SIGNIFICANT + 7],
-            end: 1,
+            bytes: [0; SIGNIFICANT],
+            end: 0,
             shift: 0,
             sticky: false,
         }
     }
 
     fn push(&mut self, byte: u8, fraction: bool) {
-        if self.end == 1 && byte == b'0' {
+        if self.end == 0 && byte == b'0' {
             if fraction {
                 self.shift = self.shift.saturating_sub(1);
             }
@@ -306,9 +307,7 @@ impl Decimal {
         if !fraction {
             self.shift = self.shift.saturating_add(1);
         }
-        if self.end <= SIGNIFICANT
-            && let Some(slot) = self.bytes.get_mut(self.end)
-        {
+        if let Some(slot) = self.bytes.get_mut(self.end) {
             *slot = byte;
             self.end = self.end.saturating_add(1);
         } else if byte != b'0' {
@@ -319,26 +318,92 @@ impl Decimal {
     fn finish(&mut self, exponent: i128) -> Option<f64> {
         let exponent = self.shift.saturating_add(exponent);
         self.shift = exponent;
-        if self.end == 1 || exponent < -323 {
+        if self.end == 0 || exponent < -323 {
             return Some(0.0);
         }
         if exponent > 309 {
             return Some(f64::INFINITY);
         }
-        let end = self.end.checked_add(6)?;
-        let [sticky, marker, sign, digits @ ..] = self.bytes.get_mut(self.end..end)? else {
-            return None;
-        };
-        *sticky = if self.sticky { b'1' } else { b'0' };
-        *marker = b'e';
-        *sign = if exponent < 0 { b'-' } else { b'+' };
-        let mut magnitude = exponent.unsigned_abs();
-        for digit in digits.iter_mut().rev() {
-            *digit = b'0'.checked_add(u8::try_from(magnitude.checked_rem(10)?).ok()?)?;
-            magnitude = magnitude.checked_div(10)?;
-        }
-        str::from_utf8(self.bytes.get(..end)?).ok()?.parse().ok()
+        let digits = self.bytes.get(..self.end)?;
+        let power = i32::try_from(exponent)
+            .ok()?
+            .checked_sub(i32::try_from(self.end).ok()?)?;
+        round_decimal(digits, power, self.sticky)
     }
+}
+
+/// Round the retained coefficient times 10^power. The decimal tail
+/// cannot cross a midpoint because we retained SIGNIFICANT digits.
+fn round_decimal(digits: &[u8], power: i32, mut sticky: bool) -> Option<f64> {
+    // A single binary64 operation rounds correctly when both operands are exact.
+    if digits.len() <= 19 {
+        let (value, order) = Magnitude::from_words(&[coefficient(digits)?]).integer();
+        if power == 0 {
+            return Some(value);
+        }
+        if order.is_eq()
+            && let Some(&scale) = EXACT_POWERS.get(usize::try_from(power.unsigned_abs()).ok()?)
+        {
+            return Some(if power < 0 {
+                value / scale
+            } else {
+                value * scale
+            });
+        }
+    }
+
+    // Count half-subnormal units (2^-1075) before dividing so all
+    // rounding boundaries stay integral. 10^768 * 2^1075 < 2^(57*64).
+    // Positive powers never extend the coefficient past 309 digits.
+    // The initial shift is 16 whole words followed by 51 more bits.
+    let mut words = [0; 57];
+    let high = words.get_mut(16..)?;
+    for chunk in digits.chunks(19) {
+        let scale = 10_u64.checked_pow(u32::try_from(chunk.len()).ok()?)?;
+        multiply_add(high, scale, coefficient(chunk)?)?;
+    }
+    multiply_add(high, 1 << 51, 0)?;
+    let mut remaining = power.unsigned_abs();
+    while remaining != 0 {
+        let places = remaining.min(19);
+        let scale = 10_u64.checked_pow(places)?;
+        if power < 0 {
+            // Successive floor divisions give the same integer quotient
+            // as one division by their product. Keep every lost remainder.
+            sticky |= divide(&mut words, scale)? != 0;
+        } else {
+            multiply_add(&mut words, scale, 0)?;
+        }
+        remaining = remaining.checked_sub(places)?;
+    }
+    Some(Magnitude::from_words(&words).half_subnormal_units(sticky))
+}
+
+fn coefficient(digits: &[u8]) -> Option<u64> {
+    let mut value = 0_u64;
+    for digit in digits {
+        value = value
+            .checked_mul(10)?
+            .checked_add(u64::from(digit.checked_sub(b'0')?))?;
+    }
+    Some(value)
+}
+
+fn multiply_add(words: &mut [u64], scale: u64, mut carry: u64) -> Option<()> {
+    for word in words {
+        (*word, carry) = word.carrying_mul(scale, carry);
+    }
+    (carry == 0).then_some(())
+}
+
+fn divide(words: &mut [u64], divisor: u64) -> Option<u64> {
+    let mut remainder = 0_u128;
+    for word in words.iter_mut().rev().skip_while(|word| **word == 0) {
+        let n = (remainder << 64) | u128::from(*word);
+        *word = u64::try_from(n.checked_div(u128::from(divisor))?).ok()?;
+        remainder = n.checked_rem(u128::from(divisor))?;
+    }
+    u64::try_from(remainder).ok()
 }
 
 /// Parse a complete signed decimal without whitespace, separators or Infinity.
@@ -449,12 +514,7 @@ pub fn parse_int<E>(
 fn integer_digits<'a>(words: &mut [u64; 16], scratch: &'a mut [u8]) -> Option<&'a [u8]> {
     let mut start = scratch.len();
     while words.iter().any(|word| *word != 0) {
-        let mut remainder = 0_u128;
-        for word in words.iter_mut().rev() {
-            let n = (remainder << 64) | u128::from(*word);
-            *word = u64::try_from(n.checked_div(10)?).ok()?;
-            remainder = n.checked_rem(10)?;
-        }
+        let remainder = divide(words, 10)?;
         start = start.checked_sub(1)?;
         *scratch.get_mut(start)? = b'0'.checked_add(u8::try_from(remainder).ok()?)?;
     }

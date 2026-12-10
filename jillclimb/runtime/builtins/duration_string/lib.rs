@@ -5,6 +5,7 @@
 use core::fmt::Write;
 
 use jillclimb_binary::{from_int64, to_int64};
+use jillclimb_decimal::write_unsigned;
 use jillclimb_duration::{Duration, Unit};
 use jillclimb_temporal::NS_PER_SECOND;
 use jillclimb_temporal_format::Fraction;
@@ -157,7 +158,8 @@ pub fn format(
             out.write_char('T').ok()?;
             time = true;
         }
-        write!(out, "{n}{suffix}").ok()?;
+        write_unsigned(&mut out, n).ok()?;
+        out.write_char(suffix).ok()?;
         if let Some(scale) = unit.nanoseconds() {
             seconds_duration =
                 seconds_duration.checked_sub(i128::from(n).checked_mul(i128::from(scale))?)?;
@@ -171,7 +173,8 @@ pub fn format(
         let seconds = seconds_duration.div_euclid(scale);
         let nanos = u32::try_from(seconds_duration.rem_euclid(scale)).ok()?;
         let fraction = Fraction::new(nanos, precision)?;
-        write!(out, "{seconds}{fraction}S").ok()?;
+        write_unsigned(&mut out, seconds).ok()?;
+        write!(out, "{fraction}S").ok()?;
     }
     let written = MAX_UNITS.checked_sub(out.remaining())?;
     scratch.get(..written)

@@ -19,6 +19,8 @@ fn inventory() {
         let zone = Zone::from_token(Zone::VERSION, token).unwrap();
         assert_eq!(zone.token(), token);
         assert!(names.insert(zone.name()));
+        // Every generated identifier must retain the standard quoted spelling.
+        assert_eq!(format!("{zone:?}"), format!("Zone({:?})", zone.name()));
         for spelling in [
             zone.name().to_ascii_uppercase(),
             zone.name().to_ascii_lowercase(),

@@ -11,5 +11,6 @@ interpreter_library(
     deps = [
         "//jillclimb/compiler/character",
         "//jillclimb/compiler/literal",
+        "//jillclimb/runtime/builtins/decimal",
     ],
 )

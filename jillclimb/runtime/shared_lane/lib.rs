@@ -12,7 +12,7 @@ use jillclimb_policy::{Budget, Cancellation, Resource, Stop};
 pub struct Lane<'a> {
     word: &'a AtomicU64,
     mask: u64,
-    shift: usize,
+    shift: u32,
 }
 
 impl<'a> Lane<'a> {
@@ -26,7 +26,7 @@ impl<'a> Lane<'a> {
             return None;
         }
         let word = words.get(range.start >> 3)?;
-        let shift = offset << 3;
+        let shift = u32::try_from(offset << 3).ok()?;
         let mask = (u64::MAX >> (unused << 3)) << shift;
         Some(Self { word, mask, shift })
     }
@@ -81,12 +81,13 @@ impl<'a> Lane<'a> {
         }
     }
 
+    // Lane::at bounds the shift to 0..=56 for both operations.
     const fn extract(self, bits: u64) -> u64 {
-        (bits & self.mask) >> self.shift
+        (bits & self.mask).wrapping_shr(self.shift)
     }
 
     const fn merge(self, previous: u64, replacement: u64) -> u64 {
-        (previous & !self.mask) | ((replacement << self.shift) & self.mask)
+        (previous & !self.mask) | (replacement.wrapping_shl(self.shift) & self.mask)
     }
 }
 

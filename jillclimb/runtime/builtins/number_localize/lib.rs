@@ -738,7 +738,7 @@ impl<'a> Numeral<'a> {
         let stride = zero.len_utf16();
         let size = width.checked_mul(stride).ok_or(Fault::Overflow)?;
         let units = output.get_mut(..size).ok_or(Fault::Capacity)?;
-        for (i, dest) in units.chunks_exact_mut(stride).enumerate() {
+        for (i, dest) in (0..width).zip(units.chunks_exact_mut(stride)) {
             tick()?;
             let digit =
                 if let Some(&ascii) = i.checked_sub(leading).and_then(|j| number.digits.get(j)) {
@@ -748,10 +748,12 @@ impl<'a> Numeral<'a> {
                 } else {
                     zero
                 };
-            if digit.len_utf16() != dest.len() {
+            let mut pair = [0; 2];
+            let encoded = digit.encode_utf16(&mut pair);
+            if encoded.len() != dest.len() {
                 return Err(Fault::InvalidState);
             }
-            digit.encode_utf16(dest);
+            dest.copy_from_slice(encoded);
         }
         Ok(Self {
             units,

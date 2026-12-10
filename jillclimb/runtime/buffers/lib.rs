@@ -333,7 +333,9 @@ impl<H: BufferHost> Buffers<H> {
                 return Err(Fault::Capacity);
             }
             memory.check(host)?;
-            destination.copy_from_slice(bytes);
+            for (dst, src) in destination.iter_mut().zip(bytes) {
+                *dst = *src;
+            }
             return Ok(result);
         }
         let old = self.entry_mut(id)?;

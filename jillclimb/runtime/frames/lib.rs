@@ -686,12 +686,22 @@ impl<C> Frame<C> {
         budget.poll(host).map_err(Stop::fault)?;
         match source {
             TailSource::Values(args) => {
-                inputs.copy_from_slice(args);
+                for (dst, src) in inputs.iter_mut().zip(args) {
+                    *dst = *src;
+                }
                 locals.fill(Value::Undefined);
             }
             TailSource::Slots(range) => {
                 slots.get(range.clone()).ok_or(Fault::Capacity)?;
-                slots.copy_within(range, self.args_start);
+                // Borrowed arguments end before the replacement frame.
+                // All overlapping moves are toward lower addresses.
+                if range.start < self.args_start && self.args_start < range.end {
+                    return Err(Fault::InvalidState);
+                }
+                for (from, to) in range.zip(self.args_start..self.start) {
+                    let value = *slots.get(from).ok_or(Fault::Capacity)?;
+                    *slots.get_mut(to).ok_or(Fault::Capacity)? = value;
+                }
                 slots
                     .get_mut(self.start..self.end)
                     .ok_or(Fault::Capacity)?

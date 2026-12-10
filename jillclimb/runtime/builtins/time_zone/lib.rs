@@ -74,7 +74,11 @@ impl Eq for Zone {}
 
 impl fmt::Debug for Zone {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Zone").field(&self.name()).finish()
+        // Generated IANA names never need escaping. General str Debug retains
+        // a slice bounds panic while searching for characters to escape.
+        f.debug_tuple("Zone")
+            .field(&format_args!("\"{}\"", self.name()))
+            .finish()
     }
 }
 

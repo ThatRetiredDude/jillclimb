@@ -338,6 +338,33 @@ migration must be generated from declarations beside the persisted types.
 Do not add hand-written conversion tables or depend on a serialization
 framework in the interpreter.
 
+## Check for Rust panic paths
+
+On Linux, `bazel build //jillclimb` and builds that depend on the public
+interpreter run this validation by default. To run it alone, use
+`bazel build //jillclimb:panic_check`. It checks a separate optimized
+build for the host with overflow checks enabled and `panic=abort`.
+LLD prints a chain of references for each retained panic helper. A
+retained check can fail the build even when no guest input can trigger it.
+
+The [link check](build/panic_check/link.sh) keeps the external symbols
+emitted by the interpreter libraries and their dependencies. A
+[link-only host](build/panic_check/witness.rs) also instantiates the
+compiler, VM, module, cache and snapshot APIs. Opaque callbacks let the
+optimizer see both suspension and completion. The check never runs the
+linked code. Other host types, uninstantiated generics, stack exhaustion
+and machine traps are outside its scope.
+
+The only Rust panic exceptions are `panic_const_async_fn_resumed` and
+`panic_const_async_fn_resumed_panic` in `core::panicking::panic_const`.
+These generated guards handle polling after completion or panic. The
+exception can hide an incorrect poll by Jillclimb itself. It applies
+only to the check and leaves runtime behavior unchanged.
+
+Run `bazel build //build/panic_check:controls` to verify the exceptions
+independently. These controls use unwinding to exercise both guards
+and require other panic paths to fail the link.
+
 ## Limits
 
 Bound host allocation overhead, encoded input and codec work separately.

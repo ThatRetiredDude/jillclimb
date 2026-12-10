@@ -1,0 +1,29 @@
+load("//build:rust.bzl", "host_library")
+load(":defs.bzl", "checking", "panic_link")
+
+checking(
+    name = "checking",
+    build_setting_default = False,
+)
+
+config_setting(
+    name = "validate",
+    constraint_values = ["@platforms//os:linux"],
+    flag_values = {":checking": "False"},
+    visibility = ["//jillclimb:__pkg__"],
+)
+
+host_library(
+    name = "panic_check",
+    src = "witness.rs",
+    tags = ["manual"],
+    visibility = ["//jillclimb:__pkg__"],
+    deps = ["//jillclimb"],
+)
+
+panic_link(
+    name = "controls",
+    probe = "//build/panic_check/controls",
+    target_compatible_with = ["@platforms//os:linux"],
+    visibility = ["//jillclimb:__pkg__"],
+)

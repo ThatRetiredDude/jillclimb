@@ -54,8 +54,8 @@ impl AsRef<[u16]> for Piece {
 
 /// ECMA-262 `RegExp.escape`, after the caller has required a primitive String.
 pub fn escape(input: &[u16]) -> impl Iterator<Item = impl AsRef<[u16]>> + Clone {
-    char::decode_utf16(input.iter().copied())
-        .enumerate()
+    (0..input.len())
+        .zip(char::decode_utf16(input.iter().copied()))
         .map(|(index, result)| {
             let scalar = match result {
                 Ok(scalar) => scalar,

@@ -45,8 +45,15 @@ impl Layout {
         let mut items = 0_usize;
         let mut fraction = false;
         let mut clock = false;
-        let fields = Unit::ALL.into_iter().zip(options.units());
-        for (((unit, field), value), shown) in fields.zip(duration.fields()).zip(&mut visible).rev()
+        // Reverse the equal-length arrays separately. Reversing Zip retains
+        // its assertion about how many items remain in each iterator.
+        let fields = Unit::ALL
+            .into_iter()
+            .rev()
+            .zip(options.units().into_iter().rev());
+        for (((unit, field), value), shown) in fields
+            .zip(duration.fields().into_iter().rev())
+            .zip(visible.iter_mut().rev())
         {
             let numeric = field.style.numeric();
             if numeric && unit > Unit::Second {

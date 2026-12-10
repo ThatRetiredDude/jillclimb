@@ -365,9 +365,10 @@ impl Program<&[u8]> {
         {
             return Ok(false);
         }
-        for (left, right) in self.buffer.chunks(256).zip(other.buffer.chunks(256)) {
+        let mut chunks = other.buffer.chunks(256);
+        for left in self.buffer.chunks(256) {
             budget.charge(host, Resource::Fuel, left.len())?;
-            if left != right {
+            if Some(left) != chunks.next() {
                 return Ok(false);
             }
         }

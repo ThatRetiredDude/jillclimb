@@ -95,8 +95,9 @@ impl Form {
             })
             .map(|point| (point, combining_class(point)))
             .peekable();
-        while points.peek().is_some() {
-            if let Some((point, _)) = points.next_if(|&(_, class)| class == 0) {
+        while let Some(&(point, class)) = points.peek() {
+            if class == 0 {
+                points.next();
                 step().map_err(Error::Step)?;
                 writer.push(point, 0)?;
                 continue;
@@ -106,7 +107,10 @@ impl Form {
             // length, and needs no scratch buffer even for adversarial runs.
             let marks = points.clone().take_while(|&(_, class)| class != 0);
             let mut first = u8::MAX;
-            while let Some((_, class)) = points.next_if(|&(_, class)| class != 0) {
+            while let Some(&(_, class)) = points.peek()
+                && class != 0
+            {
+                points.next();
                 step().map_err(Error::Step)?;
                 first = first.min(class);
             }
@@ -212,10 +216,12 @@ impl Writer<'_> {
 
     fn put<E>(&mut self, index: usize, point: u32) -> Result<usize, Error<E>> {
         let point = CodePoint::new(point).ok_or(Error::Overflow)?;
-        let end = index.checked_add(point.width()).ok_or(Error::Overflow)?;
+        let mut units = [0; 2];
+        let encoded = point.encode(&mut units);
+        let end = index.checked_add(encoded.len()).ok_or(Error::Overflow)?;
         if let Some(output) = &mut self.output {
             let destination = output.get_mut(index..end).ok_or(Error::Capacity)?;
-            destination.copy_from_slice(point.encode(&mut [0; 2]));
+            destination.copy_from_slice(encoded);
         }
         Ok(end)
     }

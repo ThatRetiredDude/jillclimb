@@ -1,0 +1,7 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "controls",
+    src = "lib.rs",
+    visibility = ["//build/panic_check:__pkg__"],
+)

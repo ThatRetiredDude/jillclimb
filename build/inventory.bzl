@@ -21,11 +21,11 @@ def _crate(target):
 InterpreterTree = provider(fields = ["prefix", "roots", "libraries"])
 _HostTree = provider(fields = ["prefix", "tests_only"])
 
-def _tree_root():
+def _tree_root(testonly):
     package = native.package_name()
     if not package or "/" in package:
         fail("declare a Rust tree in its top-level package")
-    rust_inventory()
+    rust_inventory(testonly = testonly)
 
 def _host_tree_impl(ctx):
     return [
@@ -44,7 +44,7 @@ _host_tree = rule(
 
 def host_tree(tests_only = False):
     """Allow host tools or tests under this package, including generated tools."""
-    _tree_root()
+    _tree_root(testonly = True)
     _host_tree(
         name = "rust_tree",
         prefix = native.module_name() + "_",
@@ -79,7 +79,7 @@ _tree = rule(
 
 def interpreter_tree(deps = [], namespace = "", subdirs = []):
     """Declare which interpreter trees this tree may import, transitively."""
-    _tree_root()
+    _tree_root(testonly = False)
     _tree(
         name = "rust_tree",
         deps = deps,
@@ -197,7 +197,16 @@ def _inventory_impl(ctx):
     files = {f.short_path: True for f in ctx.files.sources}
     if files != roots:
         fail("%s declares Rust roots %s, but has sources %s" % (ctx.label.package, roots.keys(), files.keys()))
-    return [_Inventory(entries = depset(entries, transitive = [t[_Inventory].entries for t in ctx.attr.children]))]
+    return [
+        _Inventory(entries = depset(entries, transitive = [t[_Inventory].entries for t in ctx.attr.children])),
+        OutputGroupInfo(interpreter_rlibs = depset(
+            [_crate(t).output for t in ctx.attr.core],
+            transitive = [t[OutputGroupInfo].interpreter_rlibs for t in ctx.attr.children] + [
+                t[rust_common.dep_info].transitive_crate_outputs
+                for t in ctx.attr.core
+            ],
+        )),
+    ]
 
 _inventory = rule(
     implementation = _inventory_impl,
@@ -211,7 +220,7 @@ _inventory = rule(
     },
 )
 
-def _finish_impl(name, visibility, children):
+def _finish_impl(name, visibility, children, testonly):
     package = native.package_name()
     tree = package.split("/")[0]
     prefix = "//" + package + "/" if package else "//"
@@ -246,17 +255,20 @@ def _finish_impl(name, visibility, children):
         non_tests = non_tests,
         sources = ":_rust_sources",
         tags = ["manual"],
-        testonly = True,
+        testonly = testonly,
         visibility = visibility,
     )
 
 _finish = macro(
     implementation = _finish_impl,
-    attrs = {"children": attr.string_list(configurable = False)},
+    attrs = {
+        "children": attr.string_list(configurable = False),
+        "testonly": attr.bool(configurable = False),
+    },
     finalizer = True,
 )
 
-def rust_inventory():
+def rust_inventory(testonly = True):
     """Register once per package. Packages with only data or subpackages call this explicitly."""
     if native.existing_rule("_rust_sources"):
         return
@@ -275,11 +287,12 @@ def rust_inventory():
         name = "_rust_sources",
         srcs = native.glob(sources, allow_empty = True),
         tags = ["manual"],
-        testonly = True,
+        testonly = testonly,
         visibility = ["//visibility:private"],
     )
     _finish(
         name = "_rust_inventory",
+        testonly = testonly,
         children = native.subpackages(include = children, exclude = exclude, allow_empty = True),
         visibility = ["//visibility:public"],
     )

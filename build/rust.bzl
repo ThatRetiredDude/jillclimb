@@ -82,7 +82,7 @@ def _boundary_impl(ctx):
         OutputGroupInfo(
             clippy_checks = groups.clippy_checks,
             rustfmt_checks = groups.rustfmt_checks,
-            _validation = depset(transitive = [groups.clippy_checks, groups.rustfmt_checks, checked_sysroot, ctx.attr._tool_checks[DefaultInfo].files]),
+            _validation = depset(ctx.files.validations, transitive = [groups.clippy_checks, groups.rustfmt_checks, checked_sysroot, ctx.attr._tool_checks[DefaultInfo].files]),
         ),
     ]
 
@@ -96,6 +96,7 @@ _boundary = rule(
         "expected_deps": attr.string_list(),
         "forbidden_deps": attr.string_list(),
         "tree": attr.label(providers = [InterpreterTree], mandatory = True),
+        "validations": attr.label_list(),
         "_tool_checks": attr.label(cfg = "exec", default = "//build:tool_checks"),
         "_verify": attr.label(cfg = _core_only, default = "//build/toolchains:verify"),
         "lib": attr.label(cfg = _core_only, aspects = [rust_clippy_aspect, rustfmt_aspect]),
@@ -124,7 +125,7 @@ def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
     tree = native.package_name().split("/")[0]
     if "/" in src or not src.endswith(".rs"):
         fail("crate root must be a local Rust source file")
-    rust_inventory()
+    rust_inventory(testonly = profile != "interpreter")
     flags = "//build:interpreter_flags" if profile == "interpreter" else "//%s:rust_tree" % tree
     layout = name + "_layout"
 
@@ -200,12 +201,14 @@ def interpreter_library(
         host_service = False,
         uses_services = [],
         expected_deps = None,
-        forbidden_deps = []):
+        forbidden_deps = [],
+        validations = []):
     """Build a core-only library. Dependency checks include indirect imports.
 
     A host_service must be listed in uses_services by consumers within its
     tree. For a small interface, expected_deps fixes its entire Rust closure.
     Use forbidden_deps to keep a larger consumer independent of specific APIs.
+    Additional validations run when building the library or its consumers.
     """
     tree = native.package_name().split("/")[0]
     suffix = "interpreter" if tree == native.package_name() else name
@@ -228,6 +231,7 @@ def interpreter_library(
         lib = ":" + inner,
         tree = "//%s:rust_tree" % tree,
         deps = deps,
+        validations = validations,
         host_service = host_service,
         uses_services = _labels(uses_services),
         limit_deps = expected_deps != None,

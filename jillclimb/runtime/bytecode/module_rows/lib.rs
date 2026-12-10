@@ -192,9 +192,10 @@ impl<'a, H: Cancellation> ModuleVerifier<'a, H> {
         if left.len() != right.len() {
             return Ok(false);
         }
-        for (a, b) in left.chunks(1024).zip(right.chunks(1024)) {
+        let mut chunks = right.chunks(1024);
+        for a in left.chunks(1024) {
             self.work(a.len())?;
-            if a != b {
+            if Some(a) != chunks.next() {
                 return Ok(false);
             }
         }

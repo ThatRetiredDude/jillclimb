@@ -152,7 +152,7 @@ impl Time {
     pub fn fields(self) -> [u32; 6] {
         let mut fields = [0; 6];
         let mut ns = self.0;
-        for (field, radix) in fields.iter_mut().zip(Self::RADICES).rev() {
+        for (field, radix) in fields.iter_mut().rev().zip(Self::RADICES.into_iter().rev()) {
             // Remainder is non-negative and strictly below 1000.
             *field = u32::try_from(ns.rem_euclid(i64::from(radix))).unwrap_or_default();
             ns = ns.div_euclid(i64::from(radix));

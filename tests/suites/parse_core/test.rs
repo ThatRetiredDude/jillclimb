@@ -11,6 +11,21 @@ use jillclimb_parse_core::{
 use jillclimb_policy::{Fault, Resource};
 use jillclimb_syntax::{Id, Kind, Node};
 
+/// Diagnostics retain the full offset, even beyond the exact Number range.
+#[test]
+fn byte_offsets() {
+    for offset in [0, 100, usize::MAX] {
+        assert_eq!(
+            jillclimb_lexer::Error::Syntax(offset).to_string(),
+            format!("invalid token at byte {offset}")
+        );
+        assert_eq!(
+            Error::Syntax(offset).to_string(),
+            format!("syntax error at byte {offset}")
+        );
+    }
+}
+
 /// Lookahead does not commit text or discard line terminators used for ASI.
 #[test]
 fn lookahead() -> Result<(), Error> {
