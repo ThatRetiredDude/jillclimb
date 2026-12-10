@@ -374,7 +374,6 @@ fn metered_iteration() {
         Err(Fault::Exhausted(Resource::Fuel))
     ));
     assert_eq!(f.budget.used(Resource::MemoryBytes), 0);
-    assert_eq!(f.budget.used(Resource::HostOperations), 0);
     f.budget = Budget::new(&Policy::permissive());
     assert_eq!(f.get(id, "lastIndex"), Value::Number(12.0));
 }
@@ -539,7 +538,6 @@ fn terminal_step_boundary() {
         if offset.is_none() {
             required = f.budget.used(Resource::Fuel);
         }
-        assert_eq!(f.budget.used(Resource::HostOperations), 0);
         let mut inspect = Budget::new(&Policy::permissive());
         let last = jillclimb_regexp_instance::LastIndex::get(&Local, &mut inspect, &f.heap, regexp)
             .unwrap();
@@ -620,7 +618,6 @@ fn iterator_creation_rollback() {
         );
         assert_eq!(f.heap.slot_count().unwrap(), count);
         assert_eq!(f.get(id, "lastIndex"), bad);
-        assert_eq!(f.budget.used(Resource::HostOperations), 0);
     }
     f.last(id, Value::Number(0.0), true);
     let iter = object(f.call(id, RegExpMethod::MatchAll, input).unwrap());

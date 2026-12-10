@@ -95,7 +95,6 @@ fn reject(source: &str, records: &[CacheRecord<'_>]) -> CacheError<TryReserveErr
     ))
     .err()
     .unwrap();
-    assert_eq!(budget.used(Resource::HostOperations), 0);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
     error
 }
@@ -140,12 +139,7 @@ fn isolated_reuse() {
             .unwrap();
     }
     drop(original);
-    for resource in [
-        Resource::Fuel,
-        Resource::SourceBytes,
-        Resource::BytecodeBytes,
-        Resource::VerifyWork,
-    ] {
+    for resource in [Resource::Fuel, Resource::VerifyWork] {
         let mut restricted = Policy::permissive();
         restricted.set(resource, Limit::Finite(0));
         let realm = Realm::new(&Local, &restricted);
@@ -358,7 +352,6 @@ fn compatibility() {
     );
     changed = h;
     changed.source_bytes = usize::MAX;
-    assert_eq!(changed.import_bytes(), None);
     assert_eq!(
         reject("1", &[CacheRecord::Header(changed)]),
         CacheError::Source
@@ -449,11 +442,6 @@ fn section_boundaries() {
             );
             assert_eq!(reader.reads, 2);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
-            assert_eq!(
-                budget.used(Resource::ImportBytes),
-                h.import_bytes().unwrap()
-            );
         }
     }
 }
@@ -524,7 +512,6 @@ fn quotas() {
     let records = [CacheRecord::Header(h), CacheRecord::Source(b"0"), RETURN];
     let bytes = h.layout.byte_len(h.source_bytes, h.sections).unwrap();
     let minimum = h.layout.minimum_work(h.sections, h.options.goal).unwrap();
-    assert_eq!(h.import_bytes(), Some(38 + bytes));
     let reference = run(import_cache(
         &Local,
         "0",
@@ -535,12 +522,8 @@ fn quotas() {
     .unwrap();
     for base in [Policy::default(), Policy::permissive()] {
         for (resource, amount) in [
-            (Resource::SourceBytes, 1),
-            (Resource::ImportBytes, 38 + bytes),
             (Resource::VerifyWork, 2 + reference.verify_work()),
-            (Resource::BytecodeBytes, bytes),
             (Resource::MemoryBytes, bytes),
-            (Resource::HostOperations, 1),
         ] {
             for limit in [0, amount - 1, amount] {
                 let mut policy = base.clone();
@@ -557,8 +540,6 @@ fn quotas() {
                 if limit == amount {
                     let program = result.unwrap();
                     assert_eq!(budget.used(Resource::VerifyWork), 2 + program.verify_work());
-                    assert_eq!(budget.used(Resource::ImportBytes), 38 + bytes);
-                    assert_eq!(budget.used(Resource::BytecodeBytes), bytes);
                     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
                     drop(program);
                     budget
@@ -573,7 +554,6 @@ fn quotas() {
                         assert!(tape.reads <= 1);
                     }
                 }
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
             }
         }
@@ -807,7 +787,6 @@ fn negative_zero_and_verification_cost() {
                 h.options,
                 &mut Tape::new(&records),
             ));
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             if limit < work {
                 assert_eq!(
                     result.err(),

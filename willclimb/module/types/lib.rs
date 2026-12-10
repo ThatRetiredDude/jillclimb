@@ -330,6 +330,8 @@ pub struct Control {
 pub enum Error {
     Malformed,
     Invalid,
+    /// Module exceeds a bound imposed by the embedding.
+    Disallowed,
     Capacity,
     Allocation,
     Limit,

@@ -170,7 +170,6 @@ fn invalid_pair() {
     assert_eq!(check(&saved, &records), wrong);
     for resource in [
         Resource::Modules,
-        Resource::SnapshotBytes,
         Resource::Fuel,
         Resource::MemoryBytes,
         Resource::VerifyWork,
@@ -192,11 +191,10 @@ fn invalid_pair() {
 }
 
 /// An uninstalled service has no identity to regrant. Serialized module
-/// bytes share the store's snapshot limit.
+/// bytes must also pass through the host codec.
 #[test]
 fn invalid_capture() {
-    let mut policy = conformance_policy();
-    policy.set(Resource::SnapshotBytes, Limit::Finite(0));
+    let policy = conformance_policy();
     let wasm = Wasm::default();
     let js = Javascript::new(&wasm, policy.clone(), Limits::default());
     let check = || {
@@ -205,10 +203,115 @@ fn invalid_capture() {
             .unwrap()
             .as_ref()
             .unwrap()
-            .snapshot(&mut Stream::default())
+            .snapshot(&mut jillclimb_wasm_host::Bounded {
+                codec: Stream::default(),
+                remaining: 0,
+            })
             .err()
     };
     assert_eq!(check(), Some(Error::InvalidState));
     let _realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
-    assert_eq!(check(), Some(Error::Limit(Resource::SnapshotBytes)));
+    assert_eq!(
+        check(),
+        Some(Error::Host(willclimb_interpreter::HostError::Denied))
+    );
+}
+
+/// Restore reapplies the receiving host's module and live size bounds,
+/// including grown sizes and compiled modules with no instances.
+#[test]
+fn receiving_host_controls_admission() {
+    use extension_wasm::EmbeddingLimits;
+    let policy = conformance_policy();
+    let limits = Limits::default();
+    let wasm = Wasm::default();
+    let js = Javascript::new(&wasm, policy.clone(), limits);
+    let realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+    let bytes = wat("(module (memory 0)(memory 0))");
+    let setup = format!(
+        r#"
+        var unused = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        var mem = new WebAssembly.Memory({{initial:0}});
+        var tab = new WebAssembly.Table({{initial:0,element:"externref"}});
+        mem.grow(1);
+        tab.grow(1);
+        "#
+    );
+    let code = run(compile(&Local, &setup, CompileOptions::default(), &policy)).unwrap();
+    run(realm.execute(&code)).unwrap();
+    let (saved, stream) = capture(&js);
+    let exact = EmbeddingLimits {
+        memories: 2,
+        memory_pages: 1,
+        table_elements: 1,
+        ..Default::default()
+    };
+    for (bounds, error) in [
+        (
+            EmbeddingLimits {
+                memories: 1,
+                ..exact
+            },
+            Some(Resource::Modules),
+        ),
+        (
+            EmbeddingLimits {
+                memory_pages: 0,
+                ..exact
+            },
+            Some(Resource::MemoryBytes),
+        ),
+        (
+            EmbeddingLimits {
+                table_elements: 0,
+                ..exact
+            },
+            Some(Resource::MemoryBytes),
+        ),
+        (exact, None),
+    ] {
+        let fresh = Wasm::with_limits(bounds);
+        assert_eq!(
+            run(Bridge::restore(
+                &fresh,
+                policy.clone(),
+                limits,
+                &saved,
+                &mut Reader(&stream.0)
+            ))
+            .err(),
+            error.map(Error::Limit)
+        );
+    }
+}
+
+/// A store restore under a more permissive host can grow past the old host's
+/// live size limits. Declared Wasm maxima still apply.
+#[test]
+fn receiving_host_can_allow_growth() {
+    use willclimb_interpreter::{EmbeddingLimits, Policy, Store, Value as WasmValue, parse};
+    let wasm = Wasm::with_limits(EmbeddingLimits {
+        memory_pages: 0,
+        ..Default::default()
+    });
+    let bytes = wat(r#"(module (memory (export "mem") 0 1))"#);
+    let module = parse(&wasm, &bytes, Limits::default()).unwrap();
+    let mut store = Store::new(&wasm, Policy::default());
+    let instance = run(store.instantiate(&module, |_, _, _| None)).unwrap();
+    let mem = store.export(instance, "mem").unwrap();
+    assert_eq!(run(store.memory_grow(mem, 1)), Ok(WasmValue::I32(-1)));
+    let mut stream = Stream::default();
+    let saved = store.snapshot(&mut stream).unwrap();
+    let fresh = Wasm::default();
+    let mut resumed = run(Store::restore(
+        &fresh,
+        Policy::default(),
+        &saved,
+        &[&module],
+        &mut Reader(&stream.0),
+        |_, _, _, _| None,
+    ))
+    .unwrap();
+    assert_eq!(run(resumed.memory_grow(mem, 1)), Ok(WasmValue::I32(0)));
+    assert_eq!(run(resumed.memory_grow(mem, 1)), Ok(WasmValue::I32(-1)));
 }

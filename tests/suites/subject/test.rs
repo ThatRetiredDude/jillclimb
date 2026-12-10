@@ -123,7 +123,7 @@ fn primitives() {
     }).result.unwrap();
 }
 
-/// A name alone cannot spoof an intrinsic exception. Source quotas cannot
+/// A name alone cannot spoof an intrinsic exception. Parse work limits cannot
 /// masquerade as early errors or catchable guest exceptions.
 #[test]
 fn phases() {
@@ -141,8 +141,8 @@ fn phases() {
         Err(Error::Throw(None, _))
     ));
     assert!(matches!(
-        Subject::with_source_bytes(4).unwrap().script("false"),
-        Err(Error::Quota(Resource::SourceBytes))
+        Subject::with_parse_work(4).unwrap().script("false"),
+        Err(Error::Quota(Resource::ParseWork))
     ));
 }
 

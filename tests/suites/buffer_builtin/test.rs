@@ -357,7 +357,6 @@ fn transactional_copy() {
                 }
                 assert_eq!(realm.buffers.get(from).unwrap().1, [9, 8, 7]);
                 assert_eq!(realm.budget.used(Resource::MemoryBytes), bytes);
-                assert_eq!(realm.budget.used(Resource::HostOperations), 0);
             }
         }
     }

@@ -374,7 +374,6 @@ fn interrupted(policy: &Policy, op: Transition, view: usize) -> usize {
         assert_eq!(heap.slot_count().unwrap(), count);
         assert_eq!(queue.peek().unwrap(), head);
         assert_eq!(budget.used(Resource::Jobs), jobs);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
     view - host.0.load(Relaxed)
 }

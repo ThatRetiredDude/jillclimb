@@ -301,7 +301,6 @@ fn concatenate_fuel_boundaries() {
                 }
                 assert_eq!(heap.string(text).unwrap(), units);
                 assert_eq!(budget.used(Resource::MemoryBytes), memory);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
         }
     }
@@ -396,7 +395,6 @@ fn borrowed_decimal() {
             ));
             assert_eq!(result, Err(Fault::Capacity));
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         host.request = Request::Pending;
         {
@@ -421,7 +419,6 @@ fn borrowed_decimal() {
         ))
         .unwrap();
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         for capacity in [0, bytes - 1, bytes] {
             policy.set(Resource::MemoryBytes, Limit::Finite(capacity));
             let mut meter = Budget::new(&policy);
@@ -484,8 +481,8 @@ fn bounded_decimal() {
     }
 }
 
-/// Cancellation while suspended prevents publication and releases both
-/// reservations, even with all quotas disabled.
+/// Cancellation while suspended prevents publication and releases scratch
+/// memory, even with all quotas disabled.
 #[test]
 fn cancel_decimal() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -511,7 +508,6 @@ fn cancel_decimal() {
             );
         }
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         host.cancelled.store(false, Relaxed);
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
     }

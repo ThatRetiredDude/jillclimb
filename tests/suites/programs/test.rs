@@ -310,7 +310,6 @@ fn incomplete_retained_storage() {
         ));
         assert_eq!(budget.used(Resource::MemoryBytes), used);
         assert_eq!(budget.used(Resource::Modules), 1);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         host.short_slots.store(false, Relaxed);
         assert_eq!(*programs.import_meta(CodeId(1)).unwrap(), None);
         assert_eq!(
@@ -347,7 +346,6 @@ fn refused_growth() {
                     }
                 }
                 assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 programs.function(CodeId(0), FunctionId(0)).unwrap();
                 assert!(matches!(
                     programs.borrowed(CodeId(1)),
@@ -385,7 +383,6 @@ fn cancel_during_move() {
         assert!(matches!(result, Err(Fault::Cancelled)));
         assert!(budget.used(Resource::Fuel) >= fuel);
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         for id in 0..4 {
             programs.function(CodeId(id), FunctionId(0)).unwrap();
         }
@@ -431,7 +428,6 @@ fn peak() {
                 Err(Fault::InvalidState)
             ));
         }
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -507,7 +503,6 @@ fn restore(
     let mut input = Input(atoms.iter());
     let (mut decoder, mut budget) = Decoder::new(host, &mut input, checkpoint, policy, 7)?;
     let result = ready(Programs::read_snapshot(host, &mut budget, &mut decoder));
-    assert_eq!(budget.used(Resource::HostOperations), 0);
     if result.is_err() {
         assert_eq!(budget.used(Resource::Modules), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
@@ -1036,13 +1031,12 @@ fn load_limits_and_storage() {
     }
 }
 
-/// Restore enforces size limits even when import and verification allowances
-/// are zero. It preserves work and fuel already spent by the guest.
+/// Restore enforces the live storage limit even with zero verification credit.
+/// It preserves work and fuel already spent by the guest.
 #[test]
 fn snapshot_limits() {
     let host = Storage::default();
     let mut policy = Policy::permissive();
-    policy.set(Resource::ImportBytes, Limit::Finite(0));
     let mut budget = Budget::new(&policy);
     let mut programs = Programs::new();
     let code = code();
@@ -1054,17 +1048,13 @@ fn snapshot_limits() {
     policy.set(Resource::Fuel, Limit::Finite(budget.used(Resource::Fuel)));
     let (table, restored) = restore(&host, &atoms, &saved, &policy).unwrap();
     assert_eq!(table.borrowed(CodeId(1)).unwrap().source(), code.source());
-    for resource in [Resource::VerifyWork, Resource::ImportBytes, Resource::Fuel] {
+    for resource in [Resource::VerifyWork, Resource::Fuel] {
         assert_eq!(restored.used(resource), budget.used(resource));
         assert_eq!(restored.policy().limit(resource), policy.limit(resource));
     }
-    for (resource, limit) in [
-        (Resource::BytecodeBytes, code.byte_len()),
-        (Resource::SourceBytes, code.source_len()),
-        (Resource::MemoryBytes, budget.used(Resource::MemoryBytes)),
-        (Resource::SnapshotBytes, saved.bytes()),
-        (Resource::HostOperations, 1),
-    ] {
+    {
+        let resource = Resource::MemoryBytes;
+        let limit = budget.used(resource);
         let mut policy = policy.clone();
         for below in [0, limit - 1] {
             policy.set(resource, Limit::Finite(below));
@@ -1115,7 +1105,6 @@ fn snapshot_storage_errors() {
                 );
             }
             assert_eq!(balance.used(Resource::MemoryBytes), 0);
-            assert_eq!(balance.used(Resource::HostOperations), 0);
             *cell.lock().unwrap() = Mode::Success;
             restore(&host, &atoms, &saved, &policy).unwrap();
         }

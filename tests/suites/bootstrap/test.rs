@@ -337,7 +337,6 @@ fn failed_initialization() {
     ));
     assert_eq!(budget.used(Resource::MemoryBytes), 7);
     assert!(budget.used(Resource::Fuel) > 0);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
 /// Instantiation keeps writes local and reserves the same storage as a fresh realm.
@@ -387,7 +386,6 @@ fn template_quotas() {
     ));
     assert_eq!(short.used(bytes), 1);
     assert_eq!(short.used(Resource::Fuel), 0);
-    assert_eq!(short.used(Resource::HostOperations), 0);
 }
 
 /// Collection iterators and Set keys initially alias the original method objects.

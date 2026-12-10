@@ -135,9 +135,7 @@ fn external_state() {
         Err(Error::Trap(Trap::TableBounds))
     );
     assert_eq!(s.table_get(tab, 1), Err(Error::Trap(Trap::TableBounds)));
-    s.limit_growth(1, 1);
-    assert_eq!(run(s.table_grow(tab, 1, null)), Ok(Value::I32(-1)));
-    s.limit_growth(1, 2);
+    assert_eq!(run(s.table_grow(tab, 2, null)), Ok(Value::I32(-1)));
     assert_eq!(run(s.table_grow(tab, 1, null)), Ok(Value::I32(1)));
     let f = Value::Ref(Reference::Func(0));
     run(s.table_set(tab, 1, f)).unwrap();

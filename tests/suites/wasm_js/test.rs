@@ -89,7 +89,7 @@ fn roundtrip() {
 #[test]
 fn embedding_limits() {
     let policy = conformance_policy();
-    let wasm = Wasm::default();
+    let wasm = Wasm::with_limits(extension_wasm::WEB_LIMITS);
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
     let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
     for (input, accepted) in [
@@ -114,6 +114,8 @@ fn embedding_limits() {
         (format!("(module {})", "(memory 0)".repeat(100)), true),
         (format!("(module {})", "(memory 0)".repeat(101)), false),
         ("(module (memory i64 0 137438953472))".into(), false),
+        ("(module (table 10000000 funcref))".into(), true),
+        ("(module (table 10000001 funcref))".into(), false),
     ] {
         let test = program(&format!(
             "WebAssembly.validate(new Uint8Array({:?}))",
@@ -262,4 +264,189 @@ fn integer_atomics() {
         "new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array({bytes:?}))).exports.check()"
     ));
     run(realm.execute(&check)).unwrap();
+}
+
+/// Without an embedding policy, JS validation and descriptor construction
+/// accept Core-valid memory counts and address ranges above the web profile.
+#[test]
+fn unrestricted_embedding() {
+    let policy = conformance_policy();
+    let wasm = Wasm::default();
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let bytes = wat(&format!("(module {})", "(memory 0)".repeat(101)));
+    let test = program(&format!(
+        r#"const mem = new WebAssembly.Memory({{address:"i64",initial:0n,maximum:137438953472n}});
+           mem.grow(1n) === 0n && WebAssembly.validate(new Uint8Array({bytes:?}))"#
+    ));
+    assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
+}
+
+/// JS constructors and growth both respect per-store live size bounds.
+#[test]
+fn live_limits() {
+    let policy = conformance_policy();
+    let wasm = Wasm::with_limits(extension_wasm::EmbeddingLimits {
+        memory_pages: 1,
+        table_elements: 1,
+        ..Default::default()
+    });
+    let host = Javascript::new(&wasm, policy.clone(), Limits::default());
+    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let test = program(
+        r#"
+        function reject(run) {
+            try { run(); } catch (err) { if (err instanceof RangeError) return; throw err; }
+            throw new Error("Exceeded host limit");
+        }
+        const memory = n => new WebAssembly.Memory({initial:n, maximum:2});
+        const table = n => new WebAssembly.Table({initial:n, maximum:2, element:"externref"});
+        reject(() => memory(2));
+        reject(() => table(2));
+        const mem = memory(0), tab = table(0);
+        mem.grow(1);
+        tab.grow(1, 42);
+        reject(() => mem.grow(1));
+        reject(() => tab.grow(1));
+        reject(() => tab.set(1, 0));
+        mem.buffer.byteLength === 65536 && tab.length === 1 && tab.get(0) === 42
+        "#,
+    );
+    assert_eq!(run(realm.execute(&test)).unwrap(), Value::Boolean(true));
+}
+
+/// Neither a cache image nor a validated module from a permissive store
+/// bypasses module size or syntax bounds chosen by the receiving host.
+#[test]
+fn module_admission() {
+    use willclimb_interpreter::{
+        CacheError, EmbeddingLimits, Error, ParseError, Store, export_cache, import_cache, parse,
+    };
+    let limits = Limits::default();
+    assert_eq!((limits.bytes, limits.work), (usize::MAX, usize::MAX));
+    let bytes = wat("(module (func (param i32)))");
+    let wasm = Wasm::default();
+    let module = parse(&wasm, &bytes, limits).unwrap();
+    let cached = export_cache(&module);
+    let exact = EmbeddingLimits {
+        module_bytes: bytes.len(),
+        locals: 1,
+        ..Default::default()
+    };
+    for bounds in [
+        EmbeddingLimits {
+            module_bytes: 0,
+            ..exact
+        },
+        EmbeddingLimits { locals: 0, ..exact },
+        EmbeddingLimits {
+            function_bytes: 0,
+            ..exact
+        },
+    ] {
+        let other = Wasm::with_limits(bounds);
+        assert_eq!(
+            parse(&other, &bytes, limits).err(),
+            Some(ParseError::Disallowed)
+        );
+        assert_eq!(
+            import_cache(&other, &bytes, &cached, limits).err(),
+            Some(CacheError::Module(ParseError::Disallowed))
+        );
+        let mut store = Store::new(&other, conformance_policy());
+        assert_eq!(
+            run(store.instantiate(&module, |_, _, _| None)).err(),
+            Some(Error::Limit(Resource::Modules))
+        );
+    }
+    let other = Wasm::with_limits(exact);
+    import_cache(&other, &bytes, &cached, limits).unwrap();
+}
+
+/// Each syntax limit can be set independently, including disabling an
+/// individual construct by setting its bound to zero.
+#[test]
+fn syntax_limits() {
+    use willclimb_interpreter::{EmbeddingLimits, parse};
+    let wasm = Wasm::default();
+    let bytes = wat(r#"(module
+        (type $base (sub (struct (field i32))))
+        (type $child (sub $base (struct (field i32))))
+        (type $array (array i32))
+        (import "env" "call" (func))
+        (func (export "f") (param i32) (result i32)
+            i32.const 0 array.new_fixed $array 1 drop local.get 0)
+        (global i32 (i32.const 0))
+        (tag (param i32))
+        (table 1 funcref)
+        (elem (i32.const 0) func 0)
+        (memory 0 1)
+        (data "x"))"#);
+    let module = parse(&wasm, &bytes, Limits::default()).unwrap();
+    assert!(module.admitted(&Wasm::with_limits(EmbeddingLimits::default())));
+    let deny: &[fn(&mut EmbeddingLimits)] = &[
+        |l| l.types = 0,
+        |l| l.recursion_groups = 0,
+        |l| l.subtype_depth = 0,
+        |l| l.struct_fields = 0,
+        |l| l.functions = 0,
+        |l| l.imports = 0,
+        |l| l.exports = 0,
+        |l| l.globals = 0,
+        |l| l.tags = 0,
+        |l| l.parameters = 0,
+        |l| l.results = 0,
+        |l| l.fixed_array_elements = 0,
+        |l| l.tables = 0,
+        |l| l.memories = 0,
+        |l| l.data_segments = 0,
+        |l| l.table_minimum = 0,
+        |l| l.segment_elements = 0,
+        |l| l.declared_memory_pages = 0,
+    ];
+    for set in deny {
+        let mut limits = EmbeddingLimits::default();
+        set(&mut limits);
+        assert!(!module.admitted(&Wasm::with_limits(limits)), "{limits:?}");
+    }
+}
+
+/// The callback service can refuse a nested Wasm-to-JS call before dispatch.
+#[test]
+fn callback_admission() {
+    use jillclimb_interpreter::{ExecutionError, Fault};
+    use jillclimb_wasm_js_host::Error;
+    use willclimb_interpreter::{Error as WasmError, HostError};
+
+    let bytes = wat(r#"(module
+      (import "app" "call" (func $callback (result i32)))
+      (func (export "call") (result i32) call $callback))"#);
+    let code = program(&format!(
+        r#"
+        const mod = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        let count = 0;
+        const inst = new WebAssembly.Instance(mod, {{app: {{
+            call() {{ return ++count === 1 ? inst.exports.call() : 42; }}
+        }}}});
+        inst.exports.call()
+        "#
+    ));
+    for n in [0, 1, 2, usize::MAX] {
+        let policy = conformance_policy();
+        let mut wasm = Wasm::default();
+        wasm.max_callbacks = Some(n);
+        let js = Javascript::new(&wasm, policy.clone(), Limits::default());
+        let realm = run(extension_wasm::realm(&js, &policy, SERVICE)).unwrap();
+        let result = run(realm.execute(&code));
+        if n < 2 {
+            assert!(matches!(
+                result,
+                Err(ExecutionError::Fault(Fault::Host(Error::Wasm(
+                    WasmError::Host(HostError::Denied)
+                ))))
+            ));
+        } else {
+            assert_eq!(result.unwrap(), Value::Number(42.0));
+        }
+    }
 }

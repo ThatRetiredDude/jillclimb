@@ -326,41 +326,23 @@ fn explicit_completions() {
     }
     assert!(matches!(method(5), Err(Fault::Host(_))));
     assert_eq!(host.calls.load(Relaxed), 6);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
-/// Host quota denial precedes the service and cancellation of a suspended
-/// call releases its reservation even with optional limits disabled.
+/// Cancellation stops a pending extension call under both policies.
 #[test]
-fn suspension_and_quota() {
+fn suspended_call() {
     let mut buffers = Buffers::new();
     let integers = BigInts::new();
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         let mut budget = Budget::new(&policy);
         let heap = ready(initialize(&host, &mut budget)).unwrap();
-        let mut restricted = policy.clone();
-        restricted.set(Resource::HostOperations, Limit::Finite(0));
-        let mut blocked = Budget::new(&restricted);
         let call = Call {
             receiver: Value::Undefined,
             args: &[],
             new_target: None,
         };
         let service = Some(ExtensionId::new(6));
-        assert!(matches!(
-            ready(invoke(
-                &host,
-                &mut blocked,
-                &heap,
-                &integers,
-                &mut buffers,
-                service,
-                call
-            )),
-            Err(Fault::Exhausted(Resource::HostOperations))
-        ));
-        assert_eq!(host.calls.load(Relaxed), 0);
         {
             let mut cx = Context::from_waker(Waker::noop());
             let mut future = pin!(invoke(
@@ -380,7 +362,6 @@ fn suspension_and_quota() {
             ));
         }
         assert_eq!(host.calls.load(Relaxed), 1);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 

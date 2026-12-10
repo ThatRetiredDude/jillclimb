@@ -74,7 +74,6 @@ impl Storage {
             code.emit(op).unwrap();
         }
         let program = code.finish(self, &mut memory).await?;
-        assert_eq!(memory.used(Resource::HostOperations), 0);
         assert_eq!(memory.used(Resource::MemoryBytes), program.byte_len());
         memory.keep();
         Ok(program)
@@ -153,7 +152,6 @@ impl Storage {
 
     fn released(&self, budget: &Budget) {
         assert_eq!(Arc::strong_count(&self.cancelled), 1);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
 }
@@ -769,13 +767,10 @@ fn metered_resume_depths() {
             .unwrap()
             .finish()
             .unwrap();
-        for (resource, units) in [
-            (
-                Resource::MemoryBytes,
-                BLOCK.len() * size_of::<VerificationSlot>(),
-            ),
-            (Resource::HostOperations, 1),
-        ] {
+        for (resource, units) in [(
+            Resource::MemoryBytes,
+            BLOCK.len() * size_of::<VerificationSlot>(),
+        )] {
             for limit in [units - 1, units, units + 1] {
                 let mut ceiling = policy.clone();
                 ceiling.set(resource, Limit::Finite(limit));
@@ -891,7 +886,6 @@ fn recorded_verification_work_is_not_authority() {
             stream.0[at] = prior;
         }
         let mut restricted = policy.clone();
-        restricted.set(Resource::ImportBytes, Limit::Finite(0));
         restricted.set(Resource::VerifyWork, Limit::Finite(0));
         restricted.set(Resource::Fuel, Limit::Finite(original.used(Resource::Fuel)));
         let mut input = Input(stream.0.iter());
@@ -901,7 +895,7 @@ fn recorded_verification_work_is_not_authority() {
             let (image, memory) =
                 ready(Program::read_snapshot(&host, &mut budget, &mut decoder)).unwrap();
             assert_eq!(image.verify_work(), code.verify_work());
-            for resource in [Resource::VerifyWork, Resource::ImportBytes, Resource::Fuel] {
+            for resource in [Resource::VerifyWork, Resource::Fuel] {
                 assert_eq!(memory.used(resource), original.used(resource));
                 assert_eq!(memory.policy().limit(resource), restricted.limit(resource));
             }

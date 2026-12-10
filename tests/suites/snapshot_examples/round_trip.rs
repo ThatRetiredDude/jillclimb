@@ -420,17 +420,9 @@ fn closure_jobs_across_programs() {
         );
         let mut output = Output::new(encoding);
         let checkpoint = original.snapshot(&mut output).unwrap();
-        for resource in [Resource::SourceBytes, Resource::BytecodeBytes] {
-            let mut stricter = Policy::permissive();
-            stricter.set(resource, Limit::Finite(0));
-            assert!(matches!(
-                run(Realm::restore(&Local,&stricter,&checkpoint,&mut output.input())),
-                Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource
-            ));
-        }
         // Reopening both saved images needs no additional guest work credit.
         let mut tighter = policy.clone();
-        for resource in [Resource::ImportBytes, Resource::VerifyWork, Resource::Fuel] {
+        for resource in [Resource::VerifyWork, Resource::Fuel] {
             tighter.set(resource, Limit::Finite(checkpoint.budget().used(resource)));
         }
         let restored_at_limit = run(Realm::restore(

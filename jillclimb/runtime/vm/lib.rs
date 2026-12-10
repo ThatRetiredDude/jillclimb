@@ -32,7 +32,7 @@ use jillclimb_module_graph::{
 };
 use jillclimb_module_jobs::{Dispatch, ModuleResult};
 use jillclimb_modules::Instance;
-use jillclimb_policy::{Budget, Capability, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Policy, Resource};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
 use jillclimb_realm_lease::{Changes, ReadLease, Retirement, Slot, SnapshotWait, WriteLease};
 use jillclimb_regexp_host::PatternHost;
@@ -616,11 +616,6 @@ impl<'h, H: Runtime> Realm<'h, H> {
         state.budget.enter(self.host).await?;
         let host = self.host;
         state.budget.check(host)?;
-        if let Limit::Finite(limit) = state.budget.policy().limit(Resource::SourceBytes)
-            && bytes.len() > limit
-        {
-            return Err(Fault::Exhausted(Resource::SourceBytes).into());
-        }
         let mut frame = state.budget.reserve(host, Resource::Frames, 1)?;
         pin!(frame.fuel(host, bytes.len()))
             .await

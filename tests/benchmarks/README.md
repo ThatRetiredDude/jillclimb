@@ -177,4 +177,4 @@ Each test writes `metrics.tsv` under `test.outputs`, one row per case. Cases can
 
 `PASS` requires the case to run and satisfy its checks. `FAIL` leaves execution metrics blank and fails the Bazel target. Missing or duplicate cases also fail the test. There are no expected failures. `BENCH_CASE` is the only selection filter.
 
-`limits.tsv` lists the effective quotas per attempted case. Every quota is `unlimited`, including fuel and memory. The interpreter still meters resource use, verifies bytecode and enforces representation bounds. A Bazel timeout, process termination or host allocation failure invalidates the run.
+`limits.tsv` lists the engine quotas per attempted case. Every quota is `unlimited`, including fuel and memory. The benchmark host sets no size or concurrency ceilings and leaves the optional Wasm web profile disabled. The interpreter still meters resource use, verifies bytecode and enforces representation bounds. A Bazel timeout, process termination or host allocation failure invalidates the run.

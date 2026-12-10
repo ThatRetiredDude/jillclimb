@@ -431,7 +431,6 @@ fn powers() {
         Err(Fault::Exhausted(Resource::Fuel))
     );
     assert_eq!(budget.used(Resource::MemoryBytes), memory);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
 /// Rejection during dependent publication releases both string-conversion
@@ -529,7 +528,6 @@ fn rejected_constants_preserve_the_integer_table() {
             assert_eq!(store.bits64(first).unwrap(), 9);
             assert!(!store.contains(BigIntId::new(2)));
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         let second = finish(constant(&Runtime, &mut budget, &mut store, 1u32..3)).unwrap();
         assert_eq!(second.index(), 2);
@@ -567,7 +565,6 @@ fn string_scratch_requires_fuel_before_allocation() {
             if fuel < 1025 { 0 } else { 1025 }
         );
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
 
         let mut budget = Budget::new(&policy);
         let result = finish(from_string(&Runtime, &mut budget, &mut store, &text));
@@ -621,7 +618,6 @@ fn interrupted_comparison_is_not_unordered() {
             }
             assert_eq!(budget.used(Resource::Fuel), fuel);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert!(!store.contains(BigIntId::new(1)));
         }
     }
@@ -680,7 +676,6 @@ fn high_words_control_truthiness_and_shift_bounds() {
         assert_eq!(store.get(high).unwrap().limbs(), [0, 0, 1]);
         assert!(!store.contains(BigIntId::new(2)));
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 

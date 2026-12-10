@@ -2,11 +2,11 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-use climb_credit::{Limit, Policy, Resource};
+use climb_credit::Policy;
 use willclimb_task::{Error, Host, List, Task, add};
 use willclimb_value::{Extern, Value};
 
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 /// Synchronous codecs operate on memory only. The embedder bounds encoded
 /// size and work, performs I/O separately and discards incomplete streams.
@@ -70,11 +70,6 @@ impl<'a, H: Host, W: SnapshotWriter> Output<'a, H, W> {
             return Err(Error::Cancelled);
         }
         self.checkpoint.bytes = add(self.checkpoint.bytes, r.width()?)?;
-        if self.checkpoint.policy.limit(Resource::SnapshotBytes)
-            < Limit::Finite(self.checkpoint.bytes)
-        {
-            return Err(Error::Limit(Resource::SnapshotBytes));
-        }
         self.writer.write(r)
     }
     pub fn count(&mut self, n: usize) -> Result<(), Error> {

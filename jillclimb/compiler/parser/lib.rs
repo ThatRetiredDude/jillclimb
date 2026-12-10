@@ -220,7 +220,6 @@ async fn parse_in<H>(
 where
     H: ParseHost,
 {
-    budget.charge(host, Resource::SourceBytes, source.len())?;
     budget.charge(host, Resource::ParseWork, source.len())?;
     u32::try_from(source.len()).map_err(|_| Fault::Overflow)?;
     let mut memory = budget.reserve(host, Resource::MemoryBytes, 0)?;

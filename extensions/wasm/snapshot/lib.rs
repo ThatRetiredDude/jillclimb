@@ -12,7 +12,7 @@ use willclimb_interpreter::{
     SnapshotReader, SnapshotWriter, Store, Value, module,
 };
 
-pub const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 /// Fallible, in-memory storage for immutable modules. References must
 /// remain stable until the store is dropped. No I/O.
@@ -52,7 +52,6 @@ impl Checkpoint {
 struct Output<'a, W> {
     writer: &'a mut W,
     bytes: usize,
-    limit: Limit,
 }
 impl<W: SnapshotWriter> SnapshotWriter for Output<'_, W> {
     fn write(&mut self, record: Record<'_>) -> Result<(), Error> {
@@ -60,9 +59,6 @@ impl<W: SnapshotWriter> SnapshotWriter for Output<'_, W> {
             .bytes
             .checked_add(record.width()?)
             .ok_or(Error::Overflow)?;
-        if self.limit < Limit::Finite(self.bytes) {
-            return Err(Error::Limit(Resource::SnapshotBytes));
-        }
         self.writer.write(record)
     }
 }
@@ -84,11 +80,7 @@ pub fn save<H>(
 where
     H: Modules,
 {
-    let mut out = Output {
-        writer,
-        bytes: 0,
-        limit: store.policy().limit(Resource::SnapshotBytes),
-    };
+    let mut out = Output { writer, bytes: 0 };
     for m in modules {
         out.write(Record::Bytes(m.view().bytes))?;
     }
@@ -139,7 +131,6 @@ where
     }
     for (r, n) in [
         (Resource::Modules, saved.instances),
-        (Resource::SnapshotBytes, saved.bytes),
         (Resource::Fuel, saved.store.fuel),
         (Resource::MemoryBytes, saved.store.memory),
     ] {
@@ -266,6 +257,7 @@ fn next<'s>(
 const fn parse_error(e: ParseError) -> Error {
     match e {
         ParseError::Invalid | ParseError::Malformed => Error::SnapshotIdentity,
+        ParseError::Disallowed => Error::Limit(Resource::Modules),
         ParseError::Allocation => Error::Allocation,
         ParseError::Capacity => Error::Overflow,
         ParseError::Limit => Error::Limit(Resource::VerifyWork),

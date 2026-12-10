@@ -8,7 +8,7 @@ use std::io;
 use jillclimb_heap::NamespaceTarget;
 use jillclimb_heap_record::Record;
 use jillclimb_host::Local;
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Policy, Resource};
 use jillclimb_snapshot::{
     Atom, Checkpoint, Decoder, Encoder, SNAPSHOT_VERSION, SnapshotError, SnapshotRecordError,
     Writer,
@@ -117,21 +117,40 @@ fn export_initialization_and_size() {
     }
 }
 
-fn reexport(
+struct Prefix {
+    output: Output,
+    end: usize,
+}
+
+impl Writer for Prefix {
+    type Error = io::Error;
+
+    fn write(&mut self, atom: Atom) -> io::Result<()> {
+        if self.output.bytes().len() == self.end {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        self.output.write(atom).map_err(io::Error::other)
+    }
+}
+
+fn reexport<W>(
     record: &Record,
-    output: &mut Output,
+    output: &mut W,
     budget: &Budget,
-) -> Result<Checkpoint, SnapshotError<TryReserveError, TryReserveError>> {
+) -> Result<Checkpoint, SnapshotError<TryReserveError, W::Error>>
+where
+    W: Writer,
+{
     let version = SNAPSHOT_VERSION;
     let mut out = Encoder::new(&Local, output, budget, version)?;
     record.write(&mut out)?;
     out.finish()
 }
 
-/// Stop before writing the first field that exceeds the byte limit. Retrying a
+/// Propagate a codec refusal at each field boundary. Retrying a
 /// namespace alias, export cell or namespace object preserves its wire identity.
 #[test]
-fn module_record_export_limits_preserve_the_exact_prefix() {
+fn module_record_export_preserves_the_exact_prefix() {
     use Atom::{U8, U32};
     let version = U32(SNAPSHOT_VERSION);
     for fields in [
@@ -145,7 +164,7 @@ fn module_record_export_limits_preserve_the_exact_prefix() {
                 let mut bytes = 0;
                 let mut boundaries = Vec::new();
                 for field in fields {
-                    boundaries.push((source.bytes().len(), bytes));
+                    boundaries.push(source.bytes().len());
                     source.write(field).unwrap();
                     bytes += match field {
                         U8(_) => 1,
@@ -154,24 +173,20 @@ fn module_record_export_limits_preserve_the_exact_prefix() {
                         Atom::U64(_) => 8,
                     };
                 }
-                let mut exact = policy.clone();
-                exact.set(Resource::SnapshotBytes, Limit::Finite(bytes));
-                let mut live = Budget::new(&exact);
+                let mut live = Budget::new(&policy);
                 live.charge(&Local, Resource::Fuel, 9).unwrap();
                 let saved = Checkpoint::from_trusted_parts(&Local, &live, bytes).unwrap();
                 let record = decode(source.input(), &saved, &policy).unwrap();
-                for (encoded, logical) in boundaries {
-                    let mut restricted = policy.clone();
-                    restricted.set(Resource::SnapshotBytes, Limit::Finite(logical));
-                    let mut output = Output::new(encoding);
-                    let budget = Budget::new(&restricted);
+                for end in boundaries {
+                    let mut prefix = Prefix {
+                        output: Output::new(encoding),
+                        end,
+                    };
                     assert!(matches!(
-                        reexport(&record, &mut output, &budget),
-                        Err(SnapshotError::Fault(Fault::Exhausted(
-                            Resource::SnapshotBytes
-                        )))
+                        reexport(&record, &mut prefix, &live),
+                        Err(SnapshotError::Codec(e)) if e.kind() == io::ErrorKind::WriteZero
                     ));
-                    assert_eq!(output.bytes(), &source.bytes()[..encoded]);
+                    assert_eq!(prefix.output.bytes(), &source.bytes()[..end]);
                 }
                 let mut output = Output::new(encoding);
                 let checkpoint = reexport(&record, &mut output, &live).unwrap();

@@ -152,7 +152,6 @@ fn growth() {
             }
             assert_eq!(heap.slot_count().unwrap(), before);
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             *host.mode.lock().unwrap() = Mode::Exact;
             let result = ready(completed(&host, &mut budget, &mut heap, Ok(())));
             if matches!(mode, Mode::Cancel) {

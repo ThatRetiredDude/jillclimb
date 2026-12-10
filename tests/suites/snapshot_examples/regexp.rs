@@ -4,8 +4,8 @@
 
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
-    Atom, CompileOptions, Fault, Limit, Policy, Realm, Resource, SnapshotError, SnapshotReader,
-    SnapshotWriter, Value, compile,
+    Atom, CompileOptions, Policy, Realm, SnapshotError, SnapshotReader, SnapshotWriter, Value,
+    compile,
 };
 
 use jillclimb_snapshot_examples::{Encoding, Output};
@@ -33,7 +33,7 @@ fn corrupt(source: &Output, encoding: Encoding, name: &str) -> Output {
 }
 
 /// Recheck original `RegExp` slots after restore and preserve nested aliases.
-/// Strict snapshot limits and malformed grammar/flags must reject publication.
+/// Malformed grammar and flags must reject publication.
 #[test]
 fn public_roundtrip() {
     let policy = Policy::default();
@@ -83,19 +83,6 @@ fn public_roundtrip() {
                     Err(SnapshotError::Invalid)
                 ));
             }
-            let mut limited = policy.clone();
-            limited.set(Resource::SnapshotBytes, Limit::Finite(0));
-            assert!(matches!(
-                run(Realm::restore(
-                    &Local,
-                    &limited,
-                    &checkpoint,
-                    &mut output.input()
-                )),
-                Err(SnapshotError::Fault(Fault::Exhausted(
-                    Resource::SnapshotBytes
-                )))
-            ));
             for _ in 0..2 {
                 let copy = run(Realm::restore(
                     &Local,

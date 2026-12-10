@@ -50,17 +50,13 @@ fn boundary(resource: Resource, allowed: impl Fn(&Policy) -> bool) -> usize {
 #[test]
 fn compilation_limits() {
     let options = CompileOptions::default();
-    let program = run(compile(&Local, SCRIPT, options, &Policy::default())).unwrap();
-    for (resource, known) in [
-        (Resource::SourceBytes, Some(SCRIPT.len())),
-        (Resource::ParseWork, None),
-        (Resource::CompileWork, None),
-        (Resource::VerifyWork, None),
-        (Resource::BytecodeBytes, Some(program.byte_len())),
-        (Resource::MemoryBytes, None),
-        (Resource::HostOperations, Some(1)),
+    for resource in [
+        Resource::ParseWork,
+        Resource::CompileWork,
+        Resource::VerifyWork,
+        Resource::MemoryBytes,
     ] {
-        let minimum = boundary(resource, |policy| {
+        boundary(resource, |policy| {
             match run(compile(&Local, SCRIPT, options, policy)) {
                 Ok(_) => true,
                 Err(CompileError::Fault(Fault::Exhausted(exhausted))) => {
@@ -70,9 +66,6 @@ fn compilation_limits() {
                 Err(error) => panic!("unexpected compilation failure: {error}"),
             }
         });
-        if let Some(known) = known {
-            assert_eq!(minimum, known, "{resource:?}");
-        }
     }
 }
 
@@ -83,11 +76,8 @@ fn execution_limits() {
     let options = CompileOptions::default();
     let program = run(compile(&Local, SCRIPT, options, &Policy::permissive())).unwrap();
     for (resource, known) in [
-        (Resource::SourceBytes, Some(SCRIPT.len())),
-        (Resource::BytecodeBytes, Some(program.byte_len())),
         (Resource::MemoryBytes, None),
         (Resource::Frames, Some(1)),
-        (Resource::HostOperations, Some(1)),
         (Resource::Fuel, None),
     ] {
         let minimum = boundary(resource, |policy| {
@@ -123,30 +113,16 @@ fn execution_limits() {
     }
 }
 
-/// The former one-MiB cutoff applies only when the host explicitly requests
-/// it. Admission checks the realm's policy even for an already compiled script.
+/// Source exceeding one MiB runs whenever the host grants enough work and
+/// storage. Executing verified code does not require parsing it again.
 #[test]
 fn large_source() {
-    let limit = 1 << 20;
-    let mut source = " ".repeat(limit);
+    let mut source = " ".repeat(1 << 20);
     source.push_str(SCRIPT);
-    let options = CompileOptions::default();
-    let capped = restricted(Resource::SourceBytes, limit);
-    assert!(matches!(
-        run(compile(&Local, &source, options, &capped)),
-        Err(CompileError::Fault(Fault::Exhausted(Resource::SourceBytes)))
-    ));
     for policy in [Policy::default(), Policy::permissive()] {
-        let program = run(compile(&Local, &source, options, &policy)).unwrap();
-        let realm = Realm::new(&Local, &policy);
+        let program = run(compile(&Local, &source, CompileOptions::default(), &policy)).unwrap();
+        let realm = Realm::new(&Local, &restricted(Resource::ParseWork, 0));
         assert_eq!(run(realm.execute(&program)).unwrap(), Value::Number(7.0));
-        let limited = Realm::new(&Local, &capped);
-        assert!(matches!(
-            run(limited.execute(&program)),
-            Err(ExecutionError::Fault(Fault::Exhausted(
-                Resource::SourceBytes
-            )))
-        ));
     }
 }
 

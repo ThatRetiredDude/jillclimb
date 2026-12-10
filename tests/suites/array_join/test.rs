@@ -152,7 +152,6 @@ fn unpublished_until_complete() {
                 &mut [Value::Undefined; 2],
                 next,
             );
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             match result {
                 Err(Fault::Exhausted(Resource::Fuel)) => {
                     assert_eq!(heap.slot_count().unwrap(), before)

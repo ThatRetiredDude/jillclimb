@@ -677,8 +677,7 @@ fn script_from_callback() {
     );
     let pending =
         code(r#"let result; Promise.resolve("lex + v + 1").then(script).then(n=>{result=n});"#);
-    for mut policy in [Policy::default(), Policy::permissive()] {
-        policy.set(Resource::HostOperations, Limit::Finite(1));
+    for policy in [Policy::default(), Policy::permissive()] {
         let host = Services::default();
         host.allow_scripts.store(true, Relaxed);
         let realm = Realm::new(&host, &policy);
@@ -835,8 +834,7 @@ fn inspect_properties() {
     }
 }
 
-/// Nested host-requested scripts use a single dispatch loop, release
-/// each host permit and consume the running guest's frame allowance.
+/// Nested host-requested scripts use a single dispatch loop and consume guest frames.
 #[test]
 fn nested_scripts_use_guest_frames() {
     std::thread::Builder::new()
@@ -844,7 +842,6 @@ fn nested_scripts_use_guest_frames() {
         .spawn(|| {
             let source = "let n=128; let body='n===0 ? 42 : (--n, script(body))'; script(body)";
             let mut policy = Policy::permissive();
-            policy.set(Resource::HostOperations, Limit::Finite(1));
             let code = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();
             let host = Services::default();
             host.allow_scripts.store(true, Relaxed);

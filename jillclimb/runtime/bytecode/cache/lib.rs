@@ -17,9 +17,6 @@ use jillclimb_bytecode::{
 };
 use jillclimb_policy::{Budget, Fault, Policy, Resource};
 
-// Version (4), goal and strictness (1 each), six counts (4 each), source length (8).
-const HEADER_BYTES: usize = 38;
-
 /// Decode one record at a time. Reject unknown tags, truncation, out-of-range
 /// fields and invalid encodings in the codec. Return `None` only at EOF.
 /// Import owns the mutable borrow across storage requests and can resume on
@@ -37,14 +34,6 @@ pub struct CacheHeader {
     pub layout: Layout,
     pub sections: Sections,
     pub source_bytes: usize,
-}
-
-impl CacheHeader {
-    /// Logical input bytes charged to `ImportBytes` regardless of encoding.
-    /// The weight is 38 header bytes plus the size of the packed program.
-    pub fn import_bytes(self) -> Option<usize> {
-        HEADER_BYTES.checked_add(self.layout.byte_len(self.source_bytes, self.sections)?)
-    }
 }
 
 /// Sections occur in declaration order. Nonempty source chunks must total
@@ -193,9 +182,9 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         &mut self,
         budget: &mut Budget,
     ) -> Result<Option<CacheRecord<'_>>, CacheError<H::Error, R::Error>> {
-        let mut operation = budget.reserve(self.host, Resource::HostOperations, 1)?;
+        budget.check(self.host)?;
         let result = self.reader.next_record();
-        operation.check(self.host)?;
+        budget.check(self.host)?;
         result.map_err(CacheError::Codec)
     }
 
@@ -217,10 +206,8 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
         if !matches!(options.goal, Goal::Script | Goal::Module) {
             return Err(CacheError::Options);
         }
-        budget.charge(self.host, Resource::SourceBytes, source.len())?;
         budget.charge(self.host, Resource::VerifyWork, 1)?;
         budget.charge(self.host, Resource::VerifyWork, source.len())?;
-        budget.charge(self.host, Resource::ImportBytes, HEADER_BYTES)?;
         let CacheRecord::Header(header) = self.record(budget)? else {
             return Err(CacheError::Record(CacheRecordError::Order));
         };
@@ -241,10 +228,8 @@ impl<H: CodeHost, R: CacheReader> Import<'_, H, R> {
             .layout
             .minimum_work(header.sections, options.goal)
             .ok_or(CacheError::Record(CacheRecordError::Layout))?;
-        budget.charge(self.host, Resource::ImportBytes, bytes)?;
         // Builder charges these requirements and meters additional work
         // dependent on individual operands during verification.
-        budget.check_charge(self.host, Resource::BytecodeBytes, bytes)?;
         budget.check_charge(self.host, Resource::VerifyWork, work)?;
         budget.check_charge(self.host, Resource::MemoryBytes, bytes)?;
         Ok(header)

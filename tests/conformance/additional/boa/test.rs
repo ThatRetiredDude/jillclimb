@@ -639,7 +639,7 @@ fn literal_error_controls() -> Result<()> {
         let error = literal_message("é/", offset, Some(RegExpSyntax::AtomCharacter)).unwrap_err();
         assert!(matches!(error, Error::Setup(_)));
     }
-    let limited = Subject::with_source_bytes(4096)?;
+    let limited = Subject::with_parse_work(4096)?;
     let oversized = Action {
         ordinal: 1,
         source: format!("/]/u;{}", " ".repeat(4096)),

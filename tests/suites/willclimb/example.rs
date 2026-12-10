@@ -301,25 +301,15 @@ fn failed_growth() {
     );
 }
 
-/// Limits on code, instances, frames and host calls stay hard bounds,
+/// Limits on instances and frames stay hard bounds,
 /// independent of CPU and allocation credit.
 #[test]
 fn hard_limits() {
     let host = Local::default();
     let bytes = wat(CALL);
     let module = parse(&host, &bytes, Limits::default()).unwrap();
-    for resource in [
-        Resource::BytecodeBytes,
-        Resource::Modules,
-        Resource::Frames,
-        Resource::HostOperations,
-    ] {
-        let min = if resource == Resource::BytecodeBytes {
-            bytes.len()
-        } else {
-            1
-        };
-        for bound in [0, min, usize::MAX] {
+    for resource in [Resource::Modules, Resource::Frames] {
+        for bound in [0, 1, usize::MAX] {
             let mut policy = Policy::default();
             policy.set(resource, Limit::Finite(bound));
             let before = host.calls.load(SeqCst);

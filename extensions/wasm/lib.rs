@@ -18,6 +18,34 @@ use willclimb_interpreter::{
 };
 
 pub use extension_snapshot::{Checkpoint, Modules, SNAPSHOT_VERSION};
+pub use willclimb_interpreter::EmbeddingLimits;
+
+/// Opt-in [WebAssembly JavaScript interface limits](https://webassembly.github.io/spec/js-api/index.html#limits).
+pub const WEB_LIMITS: EmbeddingLimits = EmbeddingLimits {
+    module_bytes: 1_073_741_824,
+    types: 1_000_000,
+    recursion_groups: 1_000_000,
+    subtype_depth: 63,
+    struct_fields: 10_000,
+    functions: 1_000_000,
+    imports: 1_000_000,
+    exports: 1_000_000,
+    globals: 1_000_000,
+    tags: 1_000_000,
+    function_bytes: 7_654_321,
+    parameters: 1_000,
+    results: 1_000,
+    locals: 50_000,
+    fixed_array_elements: 10_000,
+    tables: 100_000,
+    memories: 100,
+    data_segments: 100_000,
+    table_minimum: 10_000_000,
+    segment_elements: 10_000_000,
+    declared_memory_pages: (1 << 37) - 1,
+    memory_pages: 262_144,
+    table_elements: 10_000_000,
+};
 
 const API: &str = include_str!("api.js");
 
@@ -48,11 +76,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
             host,
             limits,
             modules: host.buffer(),
-            store: {
-                let mut store = Store::new(host, policy);
-                store.limit_growth(262_144, 10_000_000);
-                store
-            },
+            store: Store::new(host, policy),
             inputs: host.buffer(),
             capacity: 0,
             instance: None,
@@ -173,10 +197,6 @@ impl<'a, H: Modules> Bridge<'a, H> {
     }
 
     async fn parse(&mut self, bytes: &[u8], validate: bool) -> Result<f64, Error> {
-        let invalid = if validate { 0.0 } else { -1.0 };
-        if bytes.len() > 1_073_741_824 {
-            return Ok(invalid);
-        }
         let mut remaining = self.limits;
         let parsed =
             module::parse_metered(self.host, bytes, &mut remaining, &module::Layout::default());
@@ -188,7 +208,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
         self.store.charge(work_units(work)?, 0).await?;
         let module = match parsed {
             Ok(m) => m,
-            Err(ParseError::Invalid | ParseError::Malformed) => {
+            Err(ParseError::Invalid | ParseError::Malformed | ParseError::Disallowed) => {
                 return Ok(if validate { 0.0 } else { -1.0 });
             }
             Err(ParseError::Limit) => return Err(Error::Limit(Resource::MemoryBytes)),
@@ -196,9 +216,6 @@ impl<'a, H: Modules> Bridge<'a, H> {
             Err(ParseError::Capacity) => return Err(Error::Overflow),
             Err(ParseError::Allocation) => return Err(Error::Allocation),
         };
-        if !extension_metadata::allowed(&module)? {
-            return Ok(invalid);
-        }
         if validate {
             return Ok(1.0);
         }
@@ -323,9 +340,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 let module = self.module(at(args, 1)?)?;
                 let bindings = args.get(2..).ok_or(Error::Argument)?;
                 let view = module.view();
-                if view.tables.iter().any(|t| t.bounds.min > 10_000_000)
-                    || view.memories.iter().any(|m| m.min > 262_144)
-                {
+                if !module.fits_instance(self.host) {
                     return Ok(-5.0);
                 }
                 let imports = view.imports;

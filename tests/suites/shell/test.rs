@@ -53,6 +53,7 @@ fn input_modes() {
     let path = PathBuf::from(std::env::var_os("TEST_TMPDIR").unwrap()).join("input.js");
     std::fs::write(path, source).unwrap();
     succeeds(&["input.js"], "", "42\n");
+    fails(&["--source-bytes", "0", "input.js"], "", "--source-bytes");
     succeeds(&["--eval", source], "", "42\n");
     succeeds(&["-e", "-1"], "", "-1\n");
     succeeds(&["-"], source, "42\n");
@@ -149,9 +150,39 @@ fn quotas() {
 fn source_limits() {
     succeeds(&["--source-bytes", "0"], "", "");
     succeeds(&["--source-bytes", "4"], "'é'", "é\n");
-    succeeds(&["--repl", "--source-bytes", "4"], "'é'\r\n", "é\n");
-    fails(&["--source-bytes", "3"], "'é'", "SourceBytes");
-    fails(&["--source-bytes", "8"], "print(1);print(2)", "SourceBytes");
+    succeeds(&["--repl", "--source-bytes", "4"], "'é'\r\n'é'\n", "é\né\n");
+    fails(&["--source-bytes", "3", "-e", "'é'"], "", "--source-bytes");
+    fails(&["--source-bytes", "3"], "'é'", "--source-bytes");
+    fails(
+        &["--source-bytes", "8"],
+        "print(1);print(2)",
+        "--source-bytes",
+    );
     let source = format!("{}42", " ".repeat(1 << 20));
     succeeds(&[], &source, "42\n");
+}
+
+/// The host checks each generated buffer even when the outer script fits.
+#[test]
+fn compilation_buffers() {
+    let eval = "eval(' '.repeat(128) + '42')";
+    fails(
+        &["--allow-eval", "--source-bytes", "129"],
+        eval,
+        "--source-bytes",
+    );
+    succeeds(&["--allow-eval", "--source-bytes", "130"], eval, "42\n");
+    fails(&["--bytecode-bytes", "0"], "1", "--bytecode-bytes");
+    fails(
+        &["--allow-eval", "--bytecode-bytes", "16384"],
+        "eval(' '.repeat(16384) + '42')",
+        "--bytecode-bytes",
+    );
+    for limit in ["unlimited", &usize::MAX.to_string()] {
+        succeeds(
+            &["--source-bytes", limit, "--bytecode-bytes", limit],
+            "1",
+            "1\n",
+        );
+    }
 }

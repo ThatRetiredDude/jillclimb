@@ -56,13 +56,13 @@ pub struct Program<B> {
 }
 
 impl<B: AsRef<[u8]>> Program<B> {
-    /// Recheck per-program limits in the executing realm. Cached code carries
+    /// Recheck the verification work ceiling in the executing realm. Cached code carries
     /// neither a policy nor a balance of spendable resources.
     pub fn admit<H>(&self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>>
     where
         H: Host,
     {
-        admit_size(host, budget, &self.image)?;
+        budget.check(host)?;
         if Limit::Finite(self.verify_work()) > budget.policy().limit(Resource::VerifyWork) {
             return Err(Fault::Exhausted(Resource::VerifyWork));
         }
@@ -94,7 +94,7 @@ impl<B: AsRef<[u8]>> Program<B> {
         R: Reader,
     {
         let header = Header::read(decoder)?;
-        admit_size(host, budget, &header.image)?;
+        budget.check(host)?;
         let bytes = header.image.bytes;
         decoder.require_memory(budget, bytes)?;
         let (mut buffer, mut memory) =
@@ -371,8 +371,8 @@ pub struct Builder<H: CodeHost> {
 }
 
 impl<H: CodeHost> Builder<H> {
-    /// Lowering's last allocation, after its sizing pass. The source limit was
-    /// charged by the parser. Importers must charge it themselves.
+    /// Lowering's last allocation, after its sizing pass. The code host
+    /// receives the full size before it commits storage.
     pub async fn new<'a>(
         host: &H,
         budget: &'a mut Budget,
@@ -449,9 +449,6 @@ impl<H: CodeHost> Builder<H> {
         if !image.valid_for(goal) {
             return Err(Fault::Bytecode(BytecodeError::Layout));
         }
-        budget
-            .spend(host, Resource::BytecodeBytes, image.bytes)
-            .map_err(Stop::fault)?;
         budget
             .spend(host, Resource::VerifyWork, image.work)
             .map_err(Stop::fault)?;
@@ -817,24 +814,6 @@ where
     };
     image.work = work;
     Ok(Target(analysis.highest_handler_end))
-}
-
-fn admit_size<H>(host: &H, budget: &mut Budget, image: &Image) -> Result<(), Fault<H::Error>>
-where
-    H: Host,
-{
-    budget.check(host)?;
-    for (resource, size) in [
-        (Resource::SourceBytes, image.source),
-        (Resource::BytecodeBytes, image.bytes),
-    ] {
-        if let Limit::Finite(limit) = budget.policy().limit(resource)
-            && size > limit
-        {
-            return Err(Fault::Exhausted(resource));
-        }
-    }
-    Ok(())
 }
 
 /// Compare both address and length before transferring verified bytes.

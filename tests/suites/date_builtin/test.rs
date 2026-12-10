@@ -11,7 +11,7 @@ use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, HeapSlot, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{DateMethod, Intrinsic, WellKnownSymbol};
-use jillclimb_policy::{Budget, Capability, Fault, Host, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Capability, Fault, Host, Policy, Resource};
 use jillclimb_property::{Descriptor, Kind};
 use jillclimb_value::{PropertyKey, Value};
 
@@ -374,11 +374,9 @@ fn explicit_clock() {
         invoke(DateMethod::Now, Value::Undefined, None, &[]),
         Err(Fault::InvalidState)
     ));
-    assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
-/// A permissive policy grants no capability, and a zero host-operation
-/// quota prevents the clock from being read even when it is available.
+/// A permissive policy grants no clock capability.
 #[test]
 fn denied_clock() {
     let call = Call {
@@ -386,8 +384,7 @@ fn denied_clock() {
         new_target: None,
         args: &[],
     };
-    let mut policy = Policy::permissive();
-    let mut budget = Budget::new(&policy);
+    let mut budget = Budget::new(&Policy::permissive());
     assert!(matches!(
         ready(jillclimb_date_builtin::call(
             &Local,
@@ -398,25 +395,9 @@ fn denied_clock() {
         )),
         Err(Fault::MissingCapability(Capability::Clock))
     ));
-    assert_eq!(budget.used(Resource::HostOperations), 0);
-    let host = Clock::new(0);
-    policy.set(Resource::HostOperations, Limit::Finite(0));
-    let mut budget = Budget::new(&policy);
-    assert!(matches!(
-        ready(jillclimb_date_builtin::call(
-            &host,
-            &mut budget,
-            &mut Heap::new(),
-            DateMethod::Now,
-            call
-        )),
-        Err(Fault::Exhausted(Resource::HostOperations))
-    ));
-    assert_eq!(host.reads.load(Relaxed), 0);
 }
 
-/// A cancelled or dropped pending clock request releases its host-operation
-/// reservation but does not refund fuel. Cancellation survives unlimited quotas.
+/// A cancelled or dropped clock request never refunds fuel.
 #[test]
 fn suspended_clock() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -450,7 +431,6 @@ fn suspended_clock() {
                     ));
                 }
             }
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         assert_eq!(budget.used(Resource::Fuel), 2);
         assert_eq!(host.reads.load(Relaxed), 2);

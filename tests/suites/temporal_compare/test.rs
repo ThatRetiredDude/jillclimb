@@ -200,7 +200,7 @@ fn option_error_causes() {
 }
 
 /// Exhaustion while copying or interning a Temporal option leaves no
-/// published string or live host operation, even one unit below the cost.
+/// published string, even one unit below the cost.
 #[test]
 fn option_publication_requires_full_fuel() {
     let units = b"reject".map(u16::from);
@@ -218,7 +218,6 @@ fn option_publication_requires_full_fuel() {
                 } else {
                     run(cx.text(&units))
                 };
-                assert_eq!(cx.budget.used(Resource::HostOperations), 0);
                 if succeeds {
                     let Value::String(id) = result.unwrap() else {
                         panic!("expected string")
@@ -392,5 +391,4 @@ fn check_window(cx: &mut Context<'_, Local>, call: Call<'_>, getter: ObjectId) {
     assert_eq!(window, expected);
     assert_eq!(guard, [Value::Null]);
     assert_eq!(cx.heap.slot_count().unwrap(), before);
-    assert_eq!(cx.budget.used(Resource::HostOperations), 0);
 }

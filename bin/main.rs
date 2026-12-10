@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::pin::pin;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
 use clap::{Arg, ArgAction, Command, value_parser};
 use jillclimb_interpreter::{
     BigInt, BigIntId, CompileError, CompileOptions, ExecutionError, ExtensionHost, ExtensionId,
@@ -15,10 +15,38 @@ use jillclimb_interpreter::{
 use jillclimb_local_storage::implement_storage;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 
+macro_rules! shell_storage {
+    (SourceBuffer, source_buffer, u8) => {
+        type SourceBuffer = Vec<u8>;
+
+        async fn source_buffer(&self, count: usize) -> io::Result<Vec<u8>> {
+            if count > self.source_bytes {
+                return Err(io::Error::other("generated source exceeds --source-bytes"));
+            }
+            Ok(jillclimb_local_storage::storage(count)?)
+        }
+    };
+    (BytecodeBuffer, bytecode_buffer, u8) => {
+        type BytecodeBuffer = Vec<u8>;
+
+        async fn bytecode_buffer(&self, count: usize) -> io::Result<Vec<u8>> {
+            if count > self.bytecode_bytes {
+                return Err(io::Error::other("bytecode exceeds --bytecode-bytes"));
+            }
+            Ok(jillclimb_local_storage::storage(count)?)
+        }
+    };
+    ($buffer:ident, $request:ident, $element:ty) => {
+        implement_storage!($buffer, $request, $element);
+    };
+}
+
 const PRINT: ExtensionId = ExtensionId::new(1);
 
 struct Shell {
     policy: Policy,
+    source_bytes: usize,
+    bytecode_bytes: usize,
     options: CompileOptions,
     exhausted: std::sync::OnceLock<Resource>,
     allow_eval: bool,
@@ -56,16 +84,15 @@ impl Shell {
             if let Limit::Finite(n) = bounded.limit(resource) {
                 help.push_str(&format!(" [bounded: {n}]"));
             }
-            cmd = cmd.arg(
-                Arg::new(resource.name())
-                    .long(resource.name().replace('_', "-"))
-                    .value_name("LIMIT")
-                    .help_heading("Resource limits")
-                    .help(help)
-                    .value_parser(parse_limit),
-            );
+            cmd = cmd.arg(limit_arg(resource.name()).help(help));
         }
-        let mut args = cmd.get_matches();
+        let mut args = cmd
+            .arg(
+                limit_arg("source-bytes")
+                    .help("Bytes per input script, REPL line or generated source buffer"),
+            )
+            .arg(limit_arg("bytecode-bytes").help("Bytes per bytecode buffer"))
+            .get_matches();
         let mut policy = if args.get_flag("bounded") {
             bounded
         } else {
@@ -96,6 +123,16 @@ impl Shell {
         };
         let shell = Self {
             policy,
+            source_bytes: maximum(
+                args.get_one("source-bytes")
+                    .copied()
+                    .unwrap_or(Limit::Unlimited),
+            ),
+            bytecode_bytes: maximum(
+                args.get_one("bytecode-bytes")
+                    .copied()
+                    .unwrap_or(Limit::Unlimited),
+            ),
             options: CompileOptions {
                 strict: args.get_flag("strict"),
                 goal: if module { Goal::Module } else { Goal::Script },
@@ -118,7 +155,10 @@ impl Shell {
         realm.install(Some(console), "log", print).await?;
 
         let source = match input {
-            Input::Code(source) => source,
+            Input::Code(source) => {
+                self.check_input(source.len())?;
+                source
+            }
             Input::File(path) => {
                 let file = tokio::fs::File::open(&path)
                     .await
@@ -136,31 +176,30 @@ impl Shell {
         Ok(())
     }
 
-    fn source_limit(&self) -> (Resource, usize) {
-        // The parser charges both quotas for each byte before scanning.
-        let mut limit = (Resource::SourceBytes, usize::MAX);
-        for resource in [Resource::SourceBytes, Resource::ParseWork] {
-            if let Limit::Finite(n) = self.policy.limit(resource)
-                && n < limit.1
-            {
-                limit = (resource, n);
+    fn input_limit(&self) -> usize {
+        // Parsing costs at least one work unit per byte.
+        self.source_bytes
+            .min(maximum(self.policy.limit(Resource::ParseWork)))
+    }
+
+    fn check_input(&self, count: usize) -> Result<()> {
+        if count > self.input_limit() {
+            if self.input_limit() == self.source_bytes {
+                bail!("input exceeds --source-bytes");
             }
+            bail!(Fault::<io::Error>::Exhausted(Resource::ParseWork));
         }
-        limit
+        Ok(())
     }
 
     async fn read(&self, input: impl AsyncRead + Unpin) -> Result<String> {
         // Read one extra byte to distinguish EOF from a truncated script.
         let mut source = Vec::new();
-        let (resource, limit) = self.source_limit();
         input
-            .take((limit as u64).saturating_add(1))
+            .take((self.input_limit() as u64).saturating_add(1))
             .read_to_end(&mut source)
             .await?;
-        ensure!(
-            source.len() <= limit,
-            Fault::<io::Error>::Exhausted(resource)
-        );
+        self.check_input(source.len())?;
         Ok(String::from_utf8(source)?)
     }
 
@@ -169,8 +208,7 @@ impl Shell {
         let mut input = BufReader::new(tokio::io::stdin());
         let mut bytes = Vec::new();
         // A line may end with CRLF. Do not count the delimiter as guest source.
-        let (resource, limit) = self.source_limit();
-        let line_limit = (limit as u64).saturating_add(2);
+        let line_limit = (self.input_limit() as u64).saturating_add(2);
         loop {
             if interactive {
                 let mut out = tokio::io::stdout();
@@ -192,10 +230,7 @@ impl Shell {
                     bytes.pop();
                 }
             }
-            ensure!(
-                bytes.len() <= limit,
-                Fault::<io::Error>::Exhausted(resource)
-            );
+            self.check_input(bytes.len())?;
             let source = std::str::from_utf8(&bytes)?;
             match source.trim() {
                 ".exit" => break,
@@ -294,7 +329,7 @@ impl Host for Shell {
     }
 }
 
-implement_storage!(Shell);
+implement_storage!(Shell => shell_storage, jillclimb_local_storage::ADDRESSABLE_BYTES);
 
 impl ExtensionHost for Shell {
     async fn extension(
@@ -335,6 +370,21 @@ enum Input {
     File(PathBuf),
     Stdin,
     Repl,
+}
+
+fn limit_arg(name: &'static str) -> Arg {
+    Arg::new(name)
+        .long(name.replace('_', "-"))
+        .value_name("LIMIT")
+        .help_heading("Resource limits")
+        .value_parser(parse_limit)
+}
+
+fn maximum(limit: Limit) -> usize {
+    match limit {
+        Limit::Finite(n) => n,
+        Limit::Unlimited => usize::MAX,
+    }
 }
 
 fn parse_limit(s: &str) -> Result<Limit, &'static str> {

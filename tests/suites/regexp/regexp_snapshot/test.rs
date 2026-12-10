@@ -145,7 +145,6 @@ fn verify(
     assert!(!host.live.load(Relaxed));
     assert_eq!(budget.used(Resource::Fuel), 0);
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
     result?;
     input.finish()
 }
@@ -183,13 +182,14 @@ fn validate_patterns() {
 fn scratch_is_fallible() {
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Provider::default();
-        for resource in [Resource::MemoryBytes, Resource::HostOperations] {
-            let mut strict = policy.clone();
-            strict.set(resource, Limit::Finite(0));
-            assert!(
-                matches!(verify(&host,&strict,"x",""),Err(SnapshotError::Fault(Fault::Exhausted(r))) if r==resource)
-            );
-        }
+        let mut strict = policy.clone();
+        strict.set(Resource::MemoryBytes, Limit::Finite(0));
+        assert!(matches!(
+            verify(&host, &strict, "x", ""),
+            Err(SnapshotError::Fault(Fault::Exhausted(
+                Resource::MemoryBytes
+            )))
+        ));
         assert_eq!(host.calls.load(Relaxed), 0);
         for mode in [Request::Short, Request::Long] {
             *host.mode.lock().unwrap() = mode;
@@ -217,7 +217,7 @@ fn scratch_is_fallible() {
 }
 
 /// Cancelling or dropping a suspended request releases the host buffer
-/// and both reservations without mutating the checkpoint.
+/// and its memory reservation without mutating the checkpoint.
 #[test]
 fn suspended_requests() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -243,7 +243,6 @@ fn suspended_requests() {
             }
             assert!(!host.live.load(Relaxed));
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         *host.mode.lock().unwrap() = Request::Ready;
         host.cancel.store(false, Relaxed);

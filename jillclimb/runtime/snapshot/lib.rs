@@ -10,7 +10,7 @@ use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource, Stop};
 use jillclimb_value::{BigIntId, ObjectId, StringId, SymbolId, Value};
 
 /// The sole supported realm stream version.
-pub const SNAPSHOT_VERSION: u32 = 18;
+pub const SNAPSHOT_VERSION: u32 = 19;
 
 /// A codec must bound its own encoded size and work. Discard partial output
 /// unless export returns a checkpoint.
@@ -50,9 +50,6 @@ impl Checkpoint {
         H: Host,
     {
         budget.status()?;
-        if budget.used(Resource::HostOperations) != 0 {
-            return Err(Fault::InvalidState);
-        }
         let mut saved = Budget::new(budget.policy());
         for &resource in Resource::ALL {
             saved.charge(host, resource, budget.used(resource))?;
@@ -100,7 +97,8 @@ pub struct Encoder<'a, H, W> {
     host: &'a H,
     writer: &'a mut W,
     live: &'a Budget,
-    meter: Budget,
+    status: Result<(), Stop>,
+    bytes: usize,
 }
 
 impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
@@ -114,7 +112,7 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
     }
 
     /// The realm holds its exclusive lease and accounts for every live
-    /// frame in the suspension table. Active host calls still block export.
+    /// frame in the suspension table.
     pub fn with_suspensions(
         host: &'a H,
         writer: &'a mut W,
@@ -123,13 +121,14 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
         parked: usize,
     ) -> Result<Self, SnapshotError<H::Error, W::Error>> {
         live.status()?;
-        if live.used(Resource::Frames) != parked || live.used(Resource::HostOperations) != 0 {
+        if live.used(Resource::Frames) != parked {
             return Err(SnapshotError::Busy);
         }
         let mut stream = Self {
             host,
             writer,
-            meter: Budget::new(live.policy()),
+            status: Ok(()),
+            bytes: 0,
             live,
         };
         stream.u32(version)?;
@@ -147,19 +146,24 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
     }
 
     pub fn finish(mut self) -> Result<Checkpoint, SnapshotError<H::Error, W::Error>> {
-        self.meter.check(self.host)?;
-        let bytes = self.meter.used(Resource::SnapshotBytes);
-        Ok(Checkpoint::from_trusted_parts(self.host, self.live, bytes)?)
+        self.check()?;
+        Ok(Checkpoint::from_trusted_parts(
+            self.host, self.live, self.bytes,
+        )?)
     }
 
     pub fn check(&mut self) -> Result<(), SnapshotError<H::Error, W::Error>> {
-        self.meter.poll(self.host)?;
+        poll(self.host, &mut self.status)?;
         Ok(())
     }
 
     fn write(&mut self, atom: Atom) -> Result<(), SnapshotError<H::Error, W::Error>> {
-        self.meter
-            .charge(self.host, Resource::SnapshotBytes, atom.width())?;
+        self.check()?;
+        let Some(bytes) = self.bytes.checked_add(atom.width()) else {
+            self.status = Err(Stop::Overflow);
+            return Err(Stop::Overflow.into());
+        };
+        self.bytes = bytes;
         self.writer.write(atom).map_err(SnapshotError::Codec)
     }
 
@@ -210,14 +214,14 @@ impl<'a, H: Host, W: Writer> Encoder<'a, H, W> {
 pub struct Decoder<'a, H, R> {
     host: &'a H,
     reader: &'a mut R,
-    meter: Budget,
+    status: Result<(), Stop>,
     remaining: usize,
     checkpoint: &'a Checkpoint,
 }
 
 impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     /// The returned budget belongs to the new, still isolated instance.
-    /// Check the complete logical size before reading or reserving storage.
+    /// The trusted checkpoint defines the logical extent of the stream.
     pub fn new(
         host: &'a H,
         reader: &'a mut R,
@@ -226,12 +230,10 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
         version: u32,
     ) -> Result<(Self, Budget), SnapshotError<H::Error, R::Error>> {
         let budget = inherit(host, &checkpoint.budget, ceiling)?;
-        let mut meter = Budget::new(budget.policy());
-        meter.spend(host, Resource::SnapshotBytes, checkpoint.bytes)?;
         let mut stream = Self {
             host,
             reader,
-            meter,
+            status: Ok(()),
             remaining: checkpoint.bytes,
             checkpoint,
         };
@@ -313,7 +315,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     }
 
     pub fn check(&mut self) -> Result<(), SnapshotError<H::Error, R::Error>> {
-        self.meter.poll(self.host)?;
+        poll(self.host, &mut self.status)?;
         Ok(())
     }
 
@@ -321,15 +323,15 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
     pub const fn traversal(&mut self) -> Traversal<'_, H> {
         Traversal {
             host: self.host,
-            meter: &mut self.meter,
+            status: &mut self.status,
         }
     }
 
     /// Poll the storage reservation after releasing scratch, then pass its
-    /// result here. Both meters keep their stops. A terminal decoder error
+    /// result here. A terminal decoder error
     /// during traversal precedes a cancellation observed during cleanup.
     pub fn after_cleanup(&self, cleanup: Result<(), Stop>) -> Result<(), Fault<H::Error>> {
-        self.meter.status()?;
+        self.status.map_err(Stop::fault)?;
         cleanup.map_err(Stop::fault)
     }
 
@@ -345,7 +347,7 @@ impl<'a, H: Host, R: Reader> Decoder<'a, H, R> {
             remaining: &mut self.remaining,
             traversal: Traversal {
                 host: self.host,
-                meter: &mut self.meter,
+                status: &mut self.status,
             },
             codec: None,
         };
@@ -405,14 +407,14 @@ impl<H: Host, R: Reader> Fields<'_, H, R> {
     }
 
     fn check_end(&mut self) -> Result<(), FieldError> {
-        self.traversal.meter.poll(self.traversal.host)?;
+        self.traversal.check()?;
         if *self.remaining != 0 {
             return Err(SnapshotError::Incomplete);
         }
         if self.next_atom()?.is_some() {
             return Err(SnapshotError::Trailing);
         }
-        self.traversal.meter.poll(self.traversal.host)?;
+        self.traversal.check()?;
         Ok(())
     }
 
@@ -521,12 +523,12 @@ impl FieldError {
 /// Synchronous scans can poll cancellation without host or codec error payloads.
 pub struct Traversal<'a, H> {
     host: &'a H,
-    meter: &'a mut Budget,
+    status: &'a mut Result<(), Stop>,
 }
 
 impl<H: Host> Traversal<'_, H> {
     pub fn check(&mut self) -> Result<(), Stop> {
-        self.meter.poll(self.host)
+        poll(self.host, self.status)
     }
 }
 
@@ -653,6 +655,18 @@ impl fmt::Display for SnapshotRecordError {
 }
 
 impl Error for SnapshotRecordError {}
+
+/// Keep the first failure local to the stream, so a failed snapshot leaves
+/// the running realm's budget intact.
+fn poll<H>(host: &H, status: &mut Result<(), Stop>) -> Result<(), Stop>
+where
+    H: Host,
+{
+    if status.is_ok() && host.cancelled() {
+        *status = Err(Stop::Cancelled);
+    }
+    *status
+}
 
 fn inherit<H>(host: &H, old: &Budget, ceiling: &Policy) -> Result<Budget, Stop>
 where

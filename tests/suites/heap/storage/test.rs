@@ -156,7 +156,6 @@ fn combined_peak() {
         assert_eq!(host.requests.load(Relaxed), 0);
         assert_eq!(heap.slot_count(), Ok(0));
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 

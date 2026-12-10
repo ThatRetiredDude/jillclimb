@@ -4,10 +4,10 @@
 
 use extension_operands::{at, index, number, signature, ty};
 use jillclimb_interpreter::Value as Js;
+use willclimb_interpreter::Error;
 use willclimb_interpreter::module::{
     Composite, HeapType, Item, Packed, Reader, Type, ValType, View,
 };
-use willclimb_interpreter::{Error, Module, Storage};
 
 pub enum Reply<'a> {
     Number(f64),
@@ -150,57 +150,4 @@ fn builtin(view: &View<'_>, id: u32) -> Result<bool, Error> {
         }
     }
     Ok(true)
-}
-
-/// Additional syntactic limits imposed by the WebAssembly JavaScript
-/// interface. Keep these out of the core validator.
-pub fn allowed<H>(module: &Module<H>) -> Result<bool, Error>
-where
-    H: Storage,
-{
-    let v = module.view();
-    if v.types.len() > 1_000_000
-        || v.funcs.len() > 1_000_000
-        || v.imports.len() > 1_000_000
-        || v.exports.len() > 1_000_000
-        || v.globals.len() > 1_000_000
-        || v.tags.len() > 1_000_000
-        || v.data.len() > 100_000
-        || v.tables.len() > 100_000
-        || v.memories.len() > 100
-        || v.elements.len() > 10_000_000
-        || module.max_body_bytes() > 7_654_321
-        || module.max_fixed_array() > 10_000
-        || module.recursion_groups() > 1_000_000
-    {
-        return Ok(false);
-    }
-    for t in v.types {
-        // Module depth counts the root, JS subtype depth counts edges.
-        if t.depth > 64 {
-            return Ok(false);
-        }
-        let ok = match t.kind {
-            Composite::Func { params, results } => params.len <= 1000 && results.len <= 1000,
-            Composite::Struct(fields) => fields.len <= 10_000,
-            Composite::Array(_) => true,
-        };
-        if !ok {
-            return Ok(false);
-        }
-    }
-    for func in v.funcs {
-        let mut n = v.signature(func.ty)?.0.len();
-        for local in v.locals(func.locals)? {
-            n = n.checked_add(index(local.count)?).ok_or(Error::Overflow)?;
-            if n > 50_000 {
-                return Ok(false);
-            }
-        }
-    }
-    let memory_limit = (1u64 << 37) - 1;
-    Ok(v.memories
-        .iter()
-        .all(|m| m.max.unwrap_or(m.min) <= memory_limit)
-        && v.elements.iter().all(|e| e.items.len <= 10_000_000))
 }

@@ -582,7 +582,9 @@
     append(bytes, body);
     if (kind === TAG) append(bytes, [13, 3, 1, 0, 0]);
     append(bytes, [7, 4, 1, 0, kind, 0]);
-    const id = check(bridge(PARSE, new Uint8Array(bytes)));
+    const id = bridge(PARSE, new Uint8Array(bytes));
+    if (id === -1 && (kind === TABLE || kind === MEMORY)) throw new RangeError("Invalid size");
+    check(id);
     modules[label] = id;
     return id;
   }
@@ -680,12 +682,9 @@
     const max = maximum === undefined ? undefined : index(maximum, wide);
     if (max !== undefined && min > max) throw new RangeError("Initial exceeds maximum");
     if (kind === MEMORY) {
-      const limit = wide ? 0x1fffffffff : 65536;
-      if (min > limit || max > limit) throw new RangeError("Invalid memory size");
       shared = !!descriptor.shared;
       if (shared && max === undefined) throw new TypeError("Shared memory needs a maximum");
     }
-    if (min > (kind === TABLE ? 10000000 : 262144)) throw new RangeError("Size exceeds JS limit");
     const body = kind === TABLE ? list(1, element) : list(1);
     const flags = (wide ? 4 : 0) | (shared ? 2 : 0) | (max === undefined ? 0 : 1);
     body[body.length] = flags;
@@ -697,8 +696,7 @@
     const n = index(x, r.type & WIDE);
     const args = list(op, r.id, Number(n));
     encode(args, r.type, value === undefined ? defaultValue(r.type) : value);
-    const max = op === TABLE_GROW ? 10000000 - bridge(TABLE_LENGTH, r.id) : 10000000;
-    if (n > max) throw new RangeError("Table bounds exceeded");
+    if (n > Number.MAX_SAFE_INTEGER) throw new RangeError("Table bounds exceeded");
     return check(apply(bridge, undefined, args));
   }
   class Table {
@@ -777,7 +775,7 @@
     grow(delta) {
       const r = slot(this, MEMORY);
       const amount = Number(index(delta, r.wide));
-      if (amount > 262144 - bridge(MEMORY_PAGES, r.id)) throw new RangeError("Invalid memory size");
+      if (amount > Number.MAX_SAFE_INTEGER) throw new RangeError("Invalid memory size");
       if (r.buffer) check(bridge(MEMORY_IN, r.id, r.buffer));
       const previous = check(bridge(MEMORY_GROW, r.id, amount));
       if (r.buffer) refresh(r);

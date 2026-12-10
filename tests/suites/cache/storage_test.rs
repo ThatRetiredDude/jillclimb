@@ -72,7 +72,6 @@ impl Storage {
     fn check_cleanup(&self, budget: &Budget) {
         assert_eq!(self.live.load(Ordering::Relaxed), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -273,9 +272,12 @@ fn storage_failures() {
                 }
                 assert_eq!(error, CacheError::Fault(expected));
                 host.check_cleanup(&budget);
-                let charged = budget.used(Resource::ImportBytes);
+                let charged = budget.used(Resource::VerifyWork);
                 retry(&host, &mut budget, &original);
-                assert_eq!(budget.used(Resource::ImportBytes), 2 * charged);
+                assert_eq!(
+                    budget.used(Resource::VerifyWork),
+                    charged + 1 + SOURCE.len() + original.verify_work()
+                );
             }
         }
     }
@@ -333,7 +335,6 @@ fn suspension() {
                         }
                     }
                 }
-                assert_eq!(budget.used(Resource::ImportBytes), 38 + original.byte_len());
                 if stop == Stop::Resume {
                     assert_eq!(
                         budget.used(Resource::VerifyWork),
@@ -565,14 +566,7 @@ fn unpolled_imports() {
         check(&host, &policy, &mut budget, &mut reader);
         assert_eq!(reader.reads, 0);
         assert_eq!(host.calls.load(Ordering::Relaxed), 0);
-        for resource in [
-            Resource::SourceBytes,
-            Resource::ImportBytes,
-            Resource::BytecodeBytes,
-            Resource::VerifyWork,
-        ] {
-            assert_eq!(budget.used(resource), 0);
-        }
+        assert_eq!(budget.used(Resource::VerifyWork), 0);
         host.check_cleanup(&budget);
         retry(&host, &mut budget, &original);
     }

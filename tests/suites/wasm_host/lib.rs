@@ -189,6 +189,35 @@ impl SnapshotWriter for Stream {
     }
 }
 
+/// An example host policy limiting the logical bytes admitted by a codec.
+pub struct Bounded<C> {
+    pub codec: C,
+    pub remaining: usize,
+}
+
+impl<C: SnapshotWriter> SnapshotWriter for Bounded<C> {
+    fn write(&mut self, record: Record<'_>) -> Result<(), Error> {
+        self.remaining = self
+            .remaining
+            .checked_sub(record.width()?)
+            .ok_or(Error::Host(HostError::Denied))?;
+        self.codec.write(record)
+    }
+}
+
+impl<C: SnapshotReader> SnapshotReader for Bounded<C> {
+    fn read(&mut self) -> Result<Option<Record<'_>>, Error> {
+        let record = self.codec.read()?;
+        if let Some(r) = record {
+            self.remaining = self
+                .remaining
+                .checked_sub(r.width()?)
+                .ok_or(Error::Host(HostError::Denied))?;
+        }
+        Ok(record)
+    }
+}
+
 pub struct Reader<'a>(pub &'a [Saved]);
 
 impl SnapshotReader for Reader<'_> {

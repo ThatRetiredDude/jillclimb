@@ -1,8 +1,11 @@
 # Jillclimb shell
 
 Use the [pinned toolchain](../AGENTS.md#build) from the checkout root.
-Bazel fetches the shell's Rust dependencies using the archive digests and
-feature lists in [deps.bzl](deps.bzl).
+The shell and tests share [direct dependency pins and features](../build/crate_inputs.bzl).
+Bazel generates a manifest from those pins for the
+[`rules_rs` crate extension](../build/crates.MODULE.bazel). To change a pin,
+edit the Starlark file, run `mise run repin-crates` and check in the updated
+`build/Cargo.lock` and `MODULE.bazel.lock`.
 
 ```sh
 bazel build -c opt //bin:jillclimb
@@ -41,6 +44,12 @@ enable the finite host preset. Each interpreter resource has a flag.
 inclusive integer limit or `unlimited`. Zero permits no use. The flags
 override either preset independently. The REPL keeps spent fuel across
 lines. The realm also charges work for shell bindings and rejection checks.
+
+Two optional shell limits apply under either preset. `--source-bytes`
+limits the UTF-8 bytes in each input script, REPL line (excluding the line
+ending) or generated source buffer. `--bytecode-bytes` limits each bytecode
+buffer, including its copy of the source. Both default to `unlimited`.
+The interpreter still meters parser work and guest memory.
 
 The shell grants output through `print` and `console.log`. Use
 `--allow-eval` to grant guest string compilation. `--module` runs a

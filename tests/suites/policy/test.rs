@@ -100,7 +100,7 @@ where
 #[test]
 fn preflight_charge() {
     let host = TestHost(false);
-    let source = Resource::SourceBytes;
+    let source = Resource::ParseWork;
     let mut policy = Policy::permissive();
     policy.set(source, Limit::Finite(4));
     let mut budget = Budget::new(&policy);
@@ -224,7 +224,7 @@ fn nested_reservations() {
     assert_eq!(budget.check(&host), Err(Fault::InvalidState));
 }
 
-/// Refused requests and malformed buffers release both reservations.
+/// Refused requests and malformed buffers release the memory reservation.
 /// A retry only charges for the accepted storage.
 #[test]
 fn refused_or_invalid_storage() {
@@ -254,7 +254,6 @@ fn refused_or_invalid_storage() {
         let (buffer, guard) = finish(budget.storage(&host, 1, || ready(Ok([42_u32])))).unwrap();
         assert_eq!(buffer, [42]);
         assert_eq!(guard.used(Resource::MemoryBytes), 4);
-        assert_eq!(guard.used(Resource::HostOperations), 0);
         drop(guard);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
     }
@@ -269,14 +268,12 @@ fn denial_precedes_host_effects() {
         calls.fetch_add(1, Relaxed);
         ready(Ok([0_u32]))
     };
-    for resource in [Resource::MemoryBytes, Resource::HostOperations] {
-        let mut policy = Policy::permissive();
-        policy.set(resource, Limit::Finite(0));
-        let mut budget = Budget::new(&policy);
-        let error = finish(budget.storage(&host, 1, start)).unwrap_err();
-        assert_eq!(error, Fault::Exhausted(resource));
-        assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    }
+    let mut policy = Policy::permissive();
+    policy.set(Resource::MemoryBytes, Limit::Finite(0));
+    let mut budget = Budget::new(&policy);
+    let error = finish(budget.storage(&host, 1, start)).unwrap_err();
+    assert_eq!(error, Fault::Exhausted(Resource::MemoryBytes));
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
     let mut budget = Budget::new(&Policy::permissive());
     assert_eq!(
         finish(budget.storage(&host, usize::MAX, start)).unwrap_err(),
@@ -300,7 +297,6 @@ fn drop_during_storage() {
                     .is_pending()
             );
         }
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         assert_eq!(budget.used(Resource::Fuel), 7);
         budget.check(&host).unwrap();
@@ -335,7 +331,6 @@ fn cancel_during_storage() {
                     Poll::Ready(Err(Fault::Cancelled))
                 ));
             }
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
             host.0.store(false, Relaxed);
             assert_eq!(budget.check(&host), Err(Fault::Cancelled));
@@ -407,7 +402,6 @@ fn staged_storage() {
                 Err(Fault::Capacity)
             );
             assert_eq!(stage.used(bytes), 5);
-            assert_eq!(stage.used(Resource::HostOperations), 0);
             let second = finish(stage.extend_storage(&host, 3, || ready(Ok([7_u16; 3])))).unwrap();
             assert_eq!(first, [3]);
             assert_eq!(second, [7; 3]);
@@ -568,7 +562,6 @@ fn no_ambient_services() {
             finish(budget.host_call(&host, || host.random_bits())),
             Ok(None)
         );
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -590,7 +583,6 @@ fn cancellation_in_storage_views() {
             .unwrap_err();
             assert_eq!(error, Fault::Cancelled);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
     }
 }
@@ -612,7 +604,6 @@ fn cancellation_on_completion() {
     }));
     assert!(polled.load(Relaxed));
     assert_eq!(result, Err(Fault::Cancelled));
-    assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
 // One page of host-owned scratch lives across the suspension.
@@ -633,13 +624,11 @@ async fn staged_page() -> Result<[u8; 1], Infallible> {
 }
 
 /// A host may have its own state across a wait. The storage request
-/// resumes under one permit and refunds its charge when released.
+/// resumes and refunds its charge when released.
 #[test]
 fn bounded_staging_future() {
     let host = TestHost(false);
-    let mut policy = Policy::default();
-    policy.set(Resource::HostOperations, Limit::Finite(1));
-    let mut budget = Budget::new(&policy);
+    let mut budget = Budget::new(&Policy::default());
     {
         let mut guard = budget.reserve(&host, Resource::MemoryBytes, 0).unwrap();
         {
@@ -649,7 +638,6 @@ fn bounded_staging_future() {
             assert_eq!(request.as_mut().poll(&mut context), Poll::Ready(Ok([19])));
         }
         assert_eq!(guard.storage_bytes(), Some(1));
-        assert_eq!(guard.used(Resource::HostOperations), 0);
     }
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
 }

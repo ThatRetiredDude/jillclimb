@@ -199,46 +199,6 @@ fn authority_stays_outside_the_stream() {
     ));
 }
 
-/// Inclusive byte ceilings apply to each operation, even with other
-/// quotas disabled. Refused exports do not consume realm fuel.
-#[test]
-fn inclusive_quotas() {
-    let host = TestHost::default();
-    let resource = Resource::SnapshotBytes;
-    let needed = 6;
-    let mut policy = Policy::permissive();
-    policy.set(resource, Limit::Finite(needed));
-    let budget = Budget::new(&policy);
-    let mut tape = Fields::default();
-    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
-    out.u16(1).unwrap();
-    let checkpoint = out.finish().unwrap();
-    let (mut input, _) = Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION).unwrap();
-    input.u16().unwrap();
-    input.finish().unwrap();
-
-    let mut out = Encoder::new(&host, &mut tape, &budget, VERSION).unwrap();
-    out.u16(1).unwrap();
-    assert_eq!(
-        out.u8(1),
-        Err(SnapshotError::Fault(Fault::Exhausted(resource)))
-    );
-    assert_eq!(
-        out.finish().unwrap_err(),
-        SnapshotError::Fault(Fault::Exhausted(resource))
-    );
-    assert_eq!(budget.used(Resource::Fuel), 0);
-
-    policy.set(resource, Limit::Finite(0));
-    assert!(
-        matches!(Decoder::new(&host, &mut tape, &checkpoint, &policy, VERSION),
-            Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource)
-    );
-    let zero = Budget::new(&policy);
-    assert!(matches!(Encoder::new(&host, &mut tape, &zero, VERSION),
-            Err(SnapshotError::Fault(Fault::Exhausted(r))) if r == resource));
-}
-
 /// Corrupt type tags, unknown versions, incomplete fields and trailing data
 /// fail without changing the trusted checkpoint.
 #[test]
@@ -303,7 +263,7 @@ fn private_error_sources() {
     assert!(fault.source().unwrap().is::<std::io::Error>());
 }
 
-/// Unaccounted frames and host calls block export. Codec errors keep their
+/// Unaccounted frames block export. Codec errors keep their
 /// type, and cancellation is polled even in the permissive preset.
 #[test]
 fn busy_refusal_and_cancellation() {
@@ -311,8 +271,8 @@ fn busy_refusal_and_cancellation() {
     let policy = Policy::permissive();
     let mut budget = Budget::new(&policy);
     let mut tape = Fields::default();
-    for resource in [Resource::HostOperations, Resource::Frames] {
-        let guard = budget.reserve(&host, resource, 1).unwrap();
+    {
+        let guard = budget.reserve(&host, Resource::Frames, 1).unwrap();
         assert!(matches!(
             Encoder::new(&host, &mut tape, &guard, VERSION),
             Err(SnapshotError::Busy)
@@ -355,8 +315,7 @@ fn busy_refusal_and_cancellation() {
     ));
 }
 
-/// Only the exact number of parked frames can be captured. Any active
-/// host service prevents export even when the number of frames matches.
+/// Only the exact number of parked frames can be captured.
 #[test]
 fn parked_frames() {
     let host = TestHost::default();
@@ -370,12 +329,6 @@ fn parked_frames() {
             Err(SnapshotError::Busy)
         ));
     }
-    let service = budget.reserve(&host, Resource::HostOperations, 1).unwrap();
-    assert!(matches!(
-        Encoder::with_suspensions(&host, &mut tape, &service, VERSION, 2),
-        Err(SnapshotError::Busy)
-    ));
-    drop(service);
     assert!(tape.0.is_empty());
     let checkpoint = Encoder::with_suspensions(&host, &mut tape, &budget, VERSION, 2)
         .unwrap()

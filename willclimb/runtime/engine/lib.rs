@@ -116,11 +116,6 @@ impl<'a, H: Host> Store<'a, H> {
             payloads: List::new(host),
         }
     }
-    /// Cap subsequent guest and host growth per memory and table.
-    pub const fn limit_growth(&mut self, pages: usize, elements: usize) {
-        self.task.memory_pages = pages;
-        self.task.table_elements = elements;
-    }
 
     /// Only entering defined Wasm functions allocates frame slots. The store
     /// retains them across invocations and snapshots, even when idle.
@@ -172,8 +167,6 @@ impl<'a, H: Host> Store<'a, H> {
         out.count(self.modules.count())?;
         self.write_capacities(&mut out)?;
         out.count(self.retained)?;
-        out.count(self.task.memory_pages)?;
-        out.count(self.task.table_elements)?;
         for owner in 0..self.modules.count() {
             self.write_instance(owner, &mut out)?;
         }
@@ -288,7 +281,7 @@ impl<'a, H: Host> Store<'a, H> {
         let mut store = Self::new(host, policy);
         store
             .task
-            .begin_restore(checkpoint.fuel, checkpoint.memory, checkpoint.bytes)?;
+            .begin_restore(checkpoint.fuel, checkpoint.memory)?;
         let mut input = Input::new(host, reader, checkpoint.bytes);
         if input.count()? != ix(SNAPSHOT_VERSION)? {
             return Err(Error::SnapshotVersion);
@@ -299,10 +292,9 @@ impl<'a, H: Host> Store<'a, H> {
         store.task.bound(Resource::Modules, modules.len())?;
         pin!(store.read_capacities(&mut input)).await?;
         store.retained = input.count()?;
-        store.task.memory_pages = input.count()?;
-        store.task.table_elements = input.count()?;
         store.task.reserve(store.retained).await?;
         for module in modules {
+            store.check_module(module)?;
             pin!(store.read_instance(module, &mut input, &mut authorize)).await?;
         }
         store.read_heap(&mut input)?;
@@ -400,7 +392,7 @@ impl<'a, H: Host> Store<'a, H> {
             }
             let epoch = input.count()?;
             let saved = input.bytes()?;
-            check_length(bounds, saved.len(), PAGE)?;
+            check_length(self.task.host, bounds, saved.len(), PAGE)?;
             let mut bytes = List::new(self.task.host);
             bytes.fill(&mut self.task, saved.len(), 0).await?;
             copy_slice(Some(bytes.write()), Some(saved))?;
@@ -418,7 +410,7 @@ impl<'a, H: Host> Store<'a, H> {
                 continue;
             }
             let len = input.count()?;
-            check_length(t.bounds, len, 1)?;
+            check_length(self.task.host, t.bounds, len, 1)?;
             let mut items = List::new(self.task.host);
             items.reserve(&mut self.task, len).await?;
             input.values(&mut items, len)?;
@@ -653,6 +645,7 @@ impl<'a, H: Host> Store<'a, H> {
             return Err(Error::Argument);
         };
         self.check()?;
+        self.check_module(module)?;
         self.ready = false;
         let result = self.create_global(module, value).await;
         self.finish(&result);
@@ -899,6 +892,16 @@ impl<'a, H: Host> Store<'a, H> {
         pin!(self.link(module, resolve, true)).await
     }
 
+    fn check_module(&self, module: &Module<H>) -> Result<(), Error> {
+        if !module.admitted(self.task.host) {
+            return Err(Error::Limit(Resource::Modules));
+        }
+        if !module.fits_instance(self.task.host) {
+            return Err(Error::Limit(Resource::MemoryBytes));
+        }
+        Ok(())
+    }
+
     async fn link(
         &mut self,
         module: &'a Module<H>,
@@ -906,6 +909,7 @@ impl<'a, H: Host> Store<'a, H> {
         stepping: bool,
     ) -> Result<Step, Error> {
         self.check()?;
+        self.check_module(module)?;
         self.ready = false;
         self.reset();
         let result = pin!(self.create(module, resolve, stepping)).await;
@@ -997,7 +1001,6 @@ impl<'a, H: Host> Store<'a, H> {
         let v = module.view();
         let owner = self.modules.count();
         self.task.bound(Resource::Modules, add(owner, 1)?)?;
-        self.task.bound(Resource::BytecodeBytes, v.bytes.len())?;
         self.task.charge(v.bytes.len()).await?;
         let base = self.addresses.count();
         let types = self.identities.count();
@@ -1391,6 +1394,10 @@ impl<'a, H: Host> Store<'a, H> {
         instance: Option<Instance>,
         start: usize,
     ) -> Result<(), Error> {
+        self.task
+            .host
+            .allow_callback(self.suspended.count())
+            .map_err(Error::Host)?;
         self.suspended
             .push(
                 &mut self.task,
@@ -1423,8 +1430,6 @@ impl<'a, H: Host> Store<'a, H> {
             self.stack.tail(&mut self.task, params.len()).await?;
         }
         if let Some(key) = f.host {
-            self.task
-                .bound(Resource::HostOperations, add(self.suspended.count(), 1)?)?;
             self.task
                 .charge(add(params.len(), add(results.len(), 1)?)?)
                 .await?;
@@ -1584,8 +1589,6 @@ impl<'a, H: Host> Store<'a, H> {
         let address =
             willclimb_memory::notify_address(self.stack.values.pop()?, arg, mem.bytes.count())?;
         if stepping && mem.bounds.shared && count != 0 {
-            self.task
-                .bound(Resource::HostOperations, add(self.suspended.count(), 1)?)?;
             self.suspend(Pending::Notify(count), instance, self.stack.values.count())
                 .await?;
             return Ok(Some(Step::Notify {
@@ -2388,12 +2391,7 @@ where
     } else {
         u64::from(u32::MAX)
     };
-    let ceiling = if unit == PAGE {
-        task.memory_pages
-    } else {
-        task.table_elements
-    };
-    if next > ceiling || next > extent(bounds.max.unwrap_or(max).min(max))? {
+    if next > size_limit(task.host, unit) || next > extent(bounds.max.unwrap_or(max).min(max))? {
         return Ok(failure);
     }
     let Some(len) = next.checked_mul(unit) else {
@@ -2459,7 +2457,16 @@ const fn segment_length(len: usize, expected: usize) -> Result<usize, Error> {
     }
     Ok(len)
 }
-fn check_length(bounds: Bounds, len: usize, unit: usize) -> Result<(), Error> {
+fn size_limit(host: &impl Host, unit: usize) -> usize {
+    host.limits().map_or(usize::MAX, |l| {
+        if unit == PAGE {
+            l.memory_pages
+        } else {
+            l.table_elements
+        }
+    })
+}
+fn check_length(host: &impl Host, bounds: Bounds, len: usize, unit: usize) -> Result<(), Error> {
     let n = len.checked_div(unit).ok_or(Error::SnapshotIdentity)?;
     let max = if bounds.wide {
         u64::MAX
@@ -2473,6 +2480,9 @@ fn check_length(bounds: Bounds, len: usize, unit: usize) -> Result<(), Error> {
         || n > extent(bounds.max.unwrap_or(max).min(max))?
     {
         return Err(Error::SnapshotIdentity);
+    }
+    if n > size_limit(host, unit) {
+        return Err(Error::Limit(Resource::MemoryBytes));
     }
     Ok(())
 }

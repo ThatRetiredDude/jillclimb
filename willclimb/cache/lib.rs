@@ -74,6 +74,12 @@ where
     if bytes.len() != cache.bytes.len() {
         return Err(CacheError::Source);
     }
+    if host
+        .limits()
+        .is_some_and(|limit| bytes.len() > limit.module_bytes)
+    {
+        return Err(CacheError::Module(Error::Disallowed));
+    }
     if !cache.layout.fits(bytes.len()) {
         return Err(CacheError::Layout);
     }

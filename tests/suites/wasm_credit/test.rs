@@ -132,11 +132,7 @@ fn invalid_grants() {
             resource.is_live(),
             matches!(
                 resource,
-                Resource::MemoryBytes
-                    | Resource::Jobs
-                    | Resource::HostOperations
-                    | Resource::Frames
-                    | Resource::Modules
+                Resource::MemoryBytes | Resource::Jobs | Resource::Frames | Resource::Modules
             )
         );
     }

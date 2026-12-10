@@ -65,8 +65,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            work: 67_108_864,
-            bytes: 67_108_864,
+            work: usize::MAX,
+            bytes: usize::MAX,
         }
     }
 }

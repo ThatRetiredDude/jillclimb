@@ -13,16 +13,7 @@ use jillclimb_interpreter::{FuelLock, FuelState, Lock};
 #[macro_export]
 macro_rules! implement_storage {
     ($host:ty) => {
-        // The Vec allocator uses no high-address mmap hint.
-        // Linux x86-64 therefore retains its 47-bit userspace window even
-        // with five-level paging (docs.kernel.org/arch/x86/x86_64/5level-paging.html).
-        $crate::implement_storage!($host => $crate::implement_storage,
-            if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-                (1usize << 47) - 1
-            } else {
-                usize::MAX
-            }
-        );
+        $crate::implement_storage!($host => $crate::implement_storage, $crate::ADDRESSABLE_BYTES);
     };
 
     ($host:ty => $storage:path $(, $addressable:expr)?) => {
@@ -139,6 +130,15 @@ macro_rules! implement_storage {
         }
     };
 }
+
+/// Vec uses no high-address mmap hint. Linux x86-64 therefore retains its
+/// 47-bit userspace window even with five-level paging
+/// (docs.kernel.org/arch/x86/x86_64/5level-paging.html).
+pub const ADDRESSABLE_BYTES: usize = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    (1usize << 47) - 1
+} else {
+    usize::MAX
+};
 
 /// The interpreter never holds this lock across a callback or suspension.
 pub struct RealmSlot<T>(Mutex<T>);

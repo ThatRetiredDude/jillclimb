@@ -94,9 +94,11 @@ impl Header {
         policy.set(Resource::VerifyWork, Limit::Finite(self.work));
         let mut verification = Budget::new(&policy);
         verification.charge(host, Resource::VerifyWork, self.image.work)?;
-        for resource in [Resource::MemoryBytes, Resource::HostOperations] {
-            verification.charge(host, resource, budget.used(resource))?;
-        }
+        verification.charge(
+            host,
+            Resource::MemoryBytes,
+            budget.used(Resource::MemoryBytes),
+        )?;
         Ok(verification)
     }
 }

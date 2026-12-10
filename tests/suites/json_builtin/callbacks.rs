@@ -753,7 +753,6 @@ fn missing_scratch_records_do_not_consume_outer_callbacks() {
                     work.records_mut(&Local, budget, base..end),
                     Err(Fault::InvalidState)
                 ));
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert!(!d.heap.has_work());
             }
         }

@@ -203,7 +203,6 @@ fn retained(table: &BigInts<TestHost>, budget: &Budget) {
     assert_eq!(table.get(BigIntId::new(1)).unwrap().limbs(), [1]);
     assert!(!table.contains(BigIntId::new(2)));
     assert_eq!(budget.used(Resource::MemoryBytes), 8);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
 /// Invalid capacity and host failure at either reservation preserve the table,
@@ -236,8 +235,8 @@ fn host_failure() {
     }
 }
 
-/// Dropping a suspended request or cancelling during suspension tears down
-/// both reservations. Cancellation stays latched even for trusted code.
+/// Dropping a suspended request or cancelling during suspension releases
+/// provisional storage. Cancellation stays latched even for trusted code.
 #[test]
 fn suspension() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -592,7 +591,6 @@ fn restore_failures() {
             }
             host.cancelled.store(false, Relaxed);
             assert_eq!(restored.used(Resource::MemoryBytes), 0);
-            assert_eq!(restored.used(Resource::HostOperations), 0);
         }
         let mut copy = stream;
         let (mut input, mut restored) =
@@ -698,7 +696,6 @@ fn conditional_commit() {
         assert_eq!(table.bits64(id).unwrap(), bits);
         assert!(table.get(id).unwrap().negative());
         assert_eq!(budget.used(Resource::MemoryBytes), 16);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 

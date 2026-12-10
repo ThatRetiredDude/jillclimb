@@ -13,7 +13,7 @@ pub use willclimb_module::{Error as ParseError, Limits, Module};
 pub use willclimb_snapshot::{
     Checkpoint, Record, SNAPSHOT_VERSION, SnapshotReader, SnapshotWriter,
 };
-pub use willclimb_storage::{Allocation, Buffer, Storage};
+pub use willclimb_storage::{Allocation, Buffer, EmbeddingLimits, Storage};
 pub use willclimb_task::{Error, Host, HostError};
 pub use willclimb_value::{Extern, Reference, Trap, Value};
 

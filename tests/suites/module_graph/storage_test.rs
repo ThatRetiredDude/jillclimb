@@ -304,11 +304,7 @@ fn trial(programs: &[Program<Vec<u8>>], policy: &Policy, boundary: Boundary, act
                 "{boundary:?} {action:?}"
             );
             assert!(after.budget().used(Resource::Fuel) > before.budget().used(Resource::Fuel));
-            for resource in [
-                Resource::Modules,
-                Resource::HostOperations,
-                Resource::MemoryBytes,
-            ] {
+            for resource in [Resource::Modules, Resource::MemoryBytes] {
                 assert_eq!(
                     after.budget().used(resource),
                     before.budget().used(resource)
@@ -395,12 +391,9 @@ fn zero_limits() {
     let host = Loader::default();
     for policy in [Policy::default(), Policy::permissive()] {
         for resource in [
-            Resource::SourceBytes,
-            Resource::BytecodeBytes,
             Resource::VerifyWork,
             Resource::Fuel,
             Resource::Modules,
-            Resource::HostOperations,
             Resource::MemoryBytes,
         ] {
             let mut restricted = policy.clone();

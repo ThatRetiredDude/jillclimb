@@ -342,7 +342,6 @@ fn atomic_extension() {
                 12_345,
                 Action::Set(Value::Null),
             ));
-            assert_eq!(limited.used(Resource::HostOperations), 0);
             match result {
                 Err(Fault::Exhausted(Resource::Fuel)) => {
                     assert_eq!(heap.kind(array).unwrap(), initial);

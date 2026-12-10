@@ -634,7 +634,6 @@ fn suspended_resume() {
                     }
                 }
                 assert_eq!(r.budget.used(Resource::MemoryBytes), before);
-                assert_eq!(r.budget.used(Resource::HostOperations), 0);
                 assert!(r.budget.used(Resource::Fuel) > fuel);
                 assert!(!r.integers.contains(BigIntId::new(1)));
                 if !cancel {
@@ -781,7 +780,6 @@ fn primitive_entry_errors_are_terminal() {
             Err(Fault::Cancelled)
         );
         assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
-        assert_eq!(r.budget.used(Resource::HostOperations), 0);
         assert_eq!(r.host.delay.load(Relaxed), 1);
         assert!(!r.integers.contains(BigIntId::new(1)));
     }

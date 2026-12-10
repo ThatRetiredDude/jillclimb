@@ -131,7 +131,6 @@ impl Image {
     {
         let mut data = Output::new(encoding);
         let checkpoint = realm.snapshot(&mut data).unwrap();
-        assert_eq!(checkpoint.budget().used(Resource::HostOperations), 0);
         Self { data, checkpoint }
     }
 
@@ -808,7 +807,6 @@ fn namespace_host_grants() {
             ] {
                 policy.set(Resource::Modules, Limit::Finite(2));
                 policy.set(Resource::Jobs, Limit::Finite(2));
-                policy.set(Resource::HostOperations, Limit::Finite(1));
                 let [first, second] = [&fresh, &cached].map(|programs| {
                     replay_relay(programs, &policy, prefix, ExtensionId::new(service))
                 });

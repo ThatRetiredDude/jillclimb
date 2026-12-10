@@ -20,6 +20,7 @@ pub use jillclimb_parser::EvalScope;
 pub trait DynamicHost: ParseHost + LowerHost {
     type SourceBuffer: AsRef<[u8]> + AsMut<[u8]> + Send;
 
+    /// Decide whether to admit this generated UTF-8 source before allocating it.
     fn source_buffer(
         &self,
         bytes: usize,
@@ -73,7 +74,6 @@ impl Source<'_> {
             check(host, budget)?;
             return Ok(Err(ErrorKind::Type));
         };
-        budget.check_charge(host, Resource::SourceBytes, size.len)?;
         budget.check_charge(host, Resource::ParseWork, size.len)?;
         u32::try_from(size.len).map_err(|_| Fault::Overflow)?;
         let (mut buffer, mut memory) =
@@ -324,7 +324,7 @@ impl Writer<'_> {
         H: Host,
     {
         let minimum = self.len.checked_add(units.len()).ok_or(Fault::Overflow)?;
-        budget.check_charge(host, Resource::SourceBytes, minimum)?;
+        budget.check_charge(host, Resource::ParseWork, minimum)?;
         for ch in char::decode_utf16(units.iter().copied()) {
             budget.charge(host, Resource::Fuel, 1)?;
             // TODO(anp) Preserve raw lone surrogates when the source format

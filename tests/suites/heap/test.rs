@@ -1360,7 +1360,6 @@ fn failed_resource_registration() {
             assert_eq!(heap.kind(root).unwrap(), initial);
             assert_eq!(heap.slot_count().unwrap(), 1);
             assert_eq!(budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(host.live.load(Relaxed), 1);
         }
         *host.slots.lock().unwrap() = Request::Ready;
@@ -1378,7 +1377,6 @@ fn failed_resource_registration() {
         assert_eq!(heap.kind(root).unwrap(), retained);
         assert_eq!(heap.slot_count().unwrap(), 2);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(host.live.load(Relaxed), 1);
     }
 }
@@ -1706,7 +1704,6 @@ fn enumeration_storage_faults() {
                     }
                 }
                 assert_eq!(host.live.load(Relaxed), 2);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), old);
                 assert_eq!(heap.for_in(id).unwrap(), initial);
                 if cancel {
@@ -2440,7 +2437,6 @@ fn interrupted_list_growth() {
                     assert_eq!(heap.slot_count().unwrap(), slots);
                     assert_eq!(heap.string(id).unwrap(), b"IW-il".map(u16::from));
                     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-                    assert_eq!(budget.used(Resource::HostOperations), 0);
                     let result = finish(list_output(
                         op,
                         &host,
@@ -3431,7 +3427,6 @@ fn restore_storage_boundaries() {
                     *target.lock().unwrap() = Request::Ready;
                     assert_eq!(host.live.load(Relaxed), 0);
                     assert_eq!(staging.used(Resource::MemoryBytes), 0);
-                    assert_eq!(staging.used(Resource::HostOperations), 0);
                 }
             }
         }
@@ -3491,7 +3486,6 @@ fn failed_growth() {
                 *target.lock().unwrap() = Request::Ready;
                 assert_eq!(host.live.load(Relaxed), 2);
                 assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 assert_eq!(heap.string(text).unwrap(), [0xd800, 0x7f]);
             }
         }
@@ -3662,7 +3656,6 @@ fn failed_key_snapshots() {
                 assert!(!heap.has_work());
                 assert_eq!(host.live.load(Relaxed), 1);
                 assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
             *target.lock().unwrap() = Request::Ready;
             let frame = finish(jillclimb_heap::snapshot_keys(
@@ -3712,7 +3705,6 @@ fn key_builder_growth() {
                 Request::Delay => assert!(poll.is_pending()),
             }
             assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(host.live.load(Relaxed), 1);
             let mut keys = list.keys();
             assert_eq!(keys.next(&host, &mut budget, &heap).unwrap(), Some(first));
@@ -3767,7 +3759,6 @@ fn cancelled_growth() {
             }
             assert_eq!(host.live.load(Relaxed), 0);
             assert_eq!(budget.used(Resource::MemoryBytes), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
     }
 }
@@ -4522,7 +4513,6 @@ fn independent_copy() {
                 *boundary.lock().unwrap() = Request::Ready;
                 assert_eq!(target.live.load(Relaxed), 0);
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
         }
         let mut copy = finish(heap.duplicate(&target, &mut budget)).unwrap();
@@ -6719,7 +6709,6 @@ fn atomic_instance_methods() {
             }
             assert_eq!(host.live.load(Relaxed), 1);
             assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(heap.slot_count(), Ok(6));
         }
         *host.slots.lock().unwrap() = Request::Ready;

@@ -386,7 +386,7 @@ impl Budget {
         Ok(())
     }
 
-    /// Admit an operation before invoking its host service. Poll cancellation
+    /// The host service owns admission and concurrency. Poll cancellation
     /// on both sides of each host poll, including polls which return pending.
     pub async fn host_call<H, F, T>(
         &mut self,
@@ -402,19 +402,19 @@ impl Budget {
                 .await
                 .map_err(Stop::fault)?;
         }
-        let mut guard = self.reserve(host, Resource::HostOperations, 1)?;
+        self.check(host)?;
         let result = {
             let mut request = pin!(start());
             poll_fn(|cx| {
                 checked_poll(
-                    || guard.check(host),
+                    || self.check(host),
                     || request.as_mut().poll(cx).map_err(Fault::Host),
                 )
             })
             .await
         };
         // The completed request's destructor is also host code.
-        guard.check(host)?;
+        self.check(host)?;
         result
     }
 

@@ -604,7 +604,6 @@ fn callback_fuel_boundaries() {
             }
             assert_eq!(r.text(BuiltinStep::Return(subject)), units);
             assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
-            assert_eq!(r.budget.used(Resource::HostOperations), 0);
         }
     }
 }

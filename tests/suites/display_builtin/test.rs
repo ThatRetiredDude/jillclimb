@@ -217,7 +217,6 @@ fn render(policy: &Policy, complete: bool) -> (usize, usize) {
     }
     assert_eq!(heap.string(arg).unwrap(), b"en-UK".map(u16::from));
     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
     (fuel, budget.used(Resource::Fuel))
 }
 

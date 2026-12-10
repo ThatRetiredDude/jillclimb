@@ -242,7 +242,6 @@ fn binding_and_clock() {
         js.invoke(object, Value::Undefined),
         Err(Fault::MissingCapability(Capability::Clock))
     ));
-    assert_eq!(js.budget.used(Resource::HostOperations), 0);
     let invalid = js.text("NaN");
     assert_eq!(
         js.invoke(object, invalid).unwrap(),

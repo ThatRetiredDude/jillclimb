@@ -70,7 +70,6 @@ impl TestHost {
     fn check(&self, budget: &Budget, bytes: usize) {
         assert_eq!(self.live.load(Relaxed), bytes);
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -347,15 +346,11 @@ fn interrupted_relocation() {
 }
 
 /// Peak reservation includes the old storage and both replacement
-/// allocations. Memory, fuel and host operations have inclusive boundaries.
+/// allocations. Memory and fuel have inclusive boundaries.
 #[test]
 fn reservation_limits() {
     let shape = Buffer::new(1, None).unwrap();
-    for (resource, needed) in [
-        (Resource::MemoryBytes, 3 * SLOT + 2),
-        (Resource::Fuel, 5),
-        (Resource::HostOperations, 1),
-    ] {
+    for (resource, needed) in [(Resource::MemoryBytes, 3 * SLOT + 2), (Resource::Fuel, 5)] {
         for limit in [0, needed - 1, needed] {
             let mut policy = Policy::permissive();
             policy.set(resource, Limit::Finite(limit));

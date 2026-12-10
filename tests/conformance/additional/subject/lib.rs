@@ -60,11 +60,11 @@ impl Subject {
         Self::initialize(policy)
     }
 
-    /// Select a finite source budget for a quota test without restricting
+    /// Select a finite parser budget for a quota test without restricting
     /// the inputs of the public conformance suites.
-    pub fn with_source_bytes(bytes: usize) -> Result<Self, Error> {
+    pub fn with_parse_work(work: usize) -> Result<Self, Error> {
         let mut policy = conformance_policy();
-        policy.set(Resource::SourceBytes, Limit::Finite(bytes));
+        policy.set(Resource::ParseWork, Limit::Finite(work));
         Self::initialize(policy)
     }
 

@@ -113,7 +113,6 @@ where
 
 fn released(budget: &Budget) {
     assert_eq!(budget.used(Resource::MemoryBytes), 0);
-    assert_eq!(budget.used(Resource::HostOperations), 0);
 }
 
 /// Unreachable literals have early errors. A single scratch allocation
@@ -181,7 +180,6 @@ fn boundaries() {
     finish(check(&host, &mut budget, "/x/", &nodes)).unwrap();
     for (resource, needed) in [
         (Resource::ParseWork, budget.used(Resource::ParseWork)),
-        (Resource::HostOperations, 1),
         (Resource::MemoryBytes, 10 * size_of::<PatternSlot>()),
     ] {
         for limit in [0, needed - 1, needed] {

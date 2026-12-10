@@ -13,6 +13,13 @@ use willclimb_value::{Trap, Value};
 
 /// One execution service per independently scheduled store.
 pub trait Host: Storage {
+    /// Authorize a stepped import or atomic notification before handing it
+    /// to the adapter. Pending callbacks belong to outer reentrant calls.
+    /// This check must not perform I/O or acquire a reservation.
+    fn allow_callback(&self, _pending: usize) -> Result<(), HostError> {
+        Ok(())
+    }
+
     fn refill(
         &self,
         _request: Request,
@@ -78,8 +85,6 @@ impl From<Trap> for Error {
 pub struct Task<'h, H> {
     pub host: &'h H,
     pub policy: Policy,
-    pub memory_pages: usize,
-    pub table_elements: usize,
     fuel: usize,
     restoring: Option<usize>,
     memory: usize,
@@ -91,17 +96,14 @@ impl<'h, H: Host> Task<'h, H> {
             policy,
             fuel: 0,
             restoring: None,
-            memory_pages: usize::MAX,
-            table_elements: usize::MAX,
             memory: 0,
         }
     }
     /// During restore, bound verification work and live bytes independently
     /// of the execution balance. Only a completed restore publishes the task.
-    pub fn begin_restore(&mut self, fuel: usize, memory: usize, bytes: usize) -> Result<(), Error> {
+    pub fn begin_restore(&mut self, fuel: usize, memory: usize) -> Result<(), Error> {
         self.bound(Resource::Fuel, fuel)?;
         self.bound(Resource::MemoryBytes, memory)?;
-        self.bound(Resource::SnapshotBytes, bytes)?;
         self.restoring = Some(memory);
         Ok(())
     }

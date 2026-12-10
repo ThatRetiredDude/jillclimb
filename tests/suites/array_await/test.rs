@@ -14,7 +14,7 @@ use jillclimb_intrinsic::{ArrayMethod, Builtin, Intrinsic};
 use jillclimb_iterator_record::{Await, Record};
 use jillclimb_length::Length;
 use jillclimb_object_receiver::Receiver;
-use jillclimb_policy::{Budget, Fault, Limit, Policy, Resource};
+use jillclimb_policy::{Budget, Fault, Policy};
 use jillclimb_programs::Programs;
 use jillclimb_promise_objects::Capability;
 use jillclimb_property::{Descriptor, Kind};
@@ -330,32 +330,16 @@ fn malformed_links() {
     }
 }
 
-/// A bound constructor can return an earlier object. Restore accepts the
-/// exact snapshot byte limit and rejects smaller ceilings.
+/// A bound constructor can return an earlier object across restore.
 #[test]
-fn bound_constructor_byte_limit() {
+fn bound_constructor() {
     for policy in [Policy::default(), Policy::permissive()] {
         let mut case = Case::new(&policy);
         case.receiver = case.mapper;
         case.target = case.items;
         let args = [Value::Object(case.items)];
         let (cp, fields) = case.write(&case.native(case.indexed(false)));
-        let bound = cp.bytes();
-        for limit in 0..=bound {
-            let mut ceiling = policy.clone();
-            ceiling.set(Resource::SnapshotBytes, Limit::Finite(limit));
-            let result = case.read(&cp, fields.clone(), &ceiling, &args);
-            if limit == bound {
-                result.unwrap();
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(SnapshotError::Fault(Fault::Exhausted(
-                        Resource::SnapshotBytes
-                    )))
-                ));
-            }
-        }
+        case.read(&cp, fields, &policy, &args).unwrap();
     }
 }
 

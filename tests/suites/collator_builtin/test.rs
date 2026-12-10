@@ -161,7 +161,6 @@ fn scratch_failures() {
                     )
             ));
             assert_eq!(budget.used(Resource::MemoryBytes), before);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
         }
         let fuel = budget.used(Resource::Fuel);
         let mut cx = Context::from_waker(Waker::noop());
@@ -172,7 +171,6 @@ fn scratch_failures() {
         }
         assert!(budget.used(Resource::Fuel) > fuel);
         assert_eq!(budget.used(Resource::MemoryBytes), before);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         *host.mode.lock().unwrap() = Mode::Ready;
         assert!(matches!(
             ready(invoke(&host, &mut budget, &mut heap, id, PAIR)).unwrap(),
@@ -189,7 +187,6 @@ fn scratch_failures() {
             ));
         }
         assert_eq!(budget.used(Resource::MemoryBytes), before);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(heap.slot_count().unwrap(), 1);
     }
 }
@@ -210,7 +207,6 @@ fn cancellation_on_release() {
         host.stopped.store(false, Relaxed);
         assert!(matches!(budget.check(&host), Err(Fault::Cancelled)));
         assert_eq!(budget.used(Resource::MemoryBytes), before);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
     }
 }
 
@@ -247,7 +243,6 @@ fn precise_limits() {
                     ));
                 }
                 assert_eq!(budget.used(Resource::MemoryBytes), resident);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
         }
     }
@@ -345,7 +340,6 @@ fn compare_admission() {
         assert_eq!(zero.to_bits(), 0);
         assert_eq!(host.requests.load(Relaxed), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), memory);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(heap.slot_count().unwrap(), slots);
     }
 }

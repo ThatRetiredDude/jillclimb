@@ -30,6 +30,8 @@ pub const ASSET: ExtensionId = ExtensionId::new(2);
 #[derive(Default)]
 pub struct Wasm {
     pub local: Local,
+    pub max_callbacks: Option<usize>,
+    limits: Option<wasm::EmbeddingLimits>,
     modules: ModuleSlot,
 }
 
@@ -48,6 +50,15 @@ impl Drop for ModuleSlot {
     }
 }
 
+impl Wasm {
+    pub fn with_limits(limits: wasm::EmbeddingLimits) -> Self {
+        Self {
+            limits: Some(limits),
+            ..Self::default()
+        }
+    }
+}
+
 impl Storage for Wasm {
     type Buffer<T: Send + Sync> = Slots<T>;
 
@@ -58,12 +69,23 @@ impl Storage for Wasm {
         self.local.buffer()
     }
 
+    fn limits(&self) -> Option<&wasm::EmbeddingLimits> {
+        self.limits.as_ref()
+    }
+
     fn cancelled(&self) -> bool {
         self.local.cancelled()
     }
 }
 
 impl wasm::Host for Wasm {
+    fn allow_callback(&self, pending: usize) -> Result<(), wasm::HostError> {
+        if self.max_callbacks.is_some_and(|n| pending >= n) {
+            return Err(wasm::HostError::Denied);
+        }
+        Ok(())
+    }
+
     async fn refill(&self, request: Request) -> Result<NonZeroUsize, PumpError> {
         self.local.pump.refill(request).await
     }
@@ -100,14 +122,7 @@ impl<'a> Javascript<'a> {
         services: &'a Services<'static, 'static>,
         assets: &'a [Vec<u8>],
     ) -> Self {
-        let mut js = Self::new(
-            host,
-            Policy::permissive(),
-            Limits {
-                work: usize::MAX,
-                bytes: usize::MAX,
-            },
-        );
+        let mut js = Self::new(host, Policy::permissive(), Limits::default());
         js.benchmark = Some((services, assets));
         js
     }

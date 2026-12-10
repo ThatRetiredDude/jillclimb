@@ -257,7 +257,6 @@ impl Comparison {
         let at = if immediate {
             None
         } else {
-            cx.budget.check_charge(host, Resource::HostOperations, 1)?;
             pin!(deadline(host, cx.budget, delay))
                 .await?
                 .map(Deadline::as_millis)

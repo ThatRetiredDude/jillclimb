@@ -449,7 +449,7 @@ fn primitive_sources() {
 }
 
 /// Interrupt both the initial scratch allocation and the first target growth.
-/// Scratch, outstanding operations and tentative writes must all roll back.
+/// Scratch and tentative writes must roll back.
 #[test]
 fn storage_interruptions() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -511,7 +511,6 @@ fn storage_interruptions() {
                 }
                 assert!(!heap.has_work());
                 assert_eq!(budget.used(Resource::MemoryBytes), before);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 *host.0.lock().unwrap() = Reply::Ready;
                 let mut observer = Budget::new(&policy);
                 assert!(
@@ -751,7 +750,6 @@ fn interrupted_trap_storage() {
                 *host.0.lock().unwrap() = Reply::Ready;
                 assert!(!heap.has_work());
                 assert_eq!(budget.used(Resource::MemoryBytes), before);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
                 let mut observer = Budget::new(&policy);
                 assert_eq!(heap.own_key_count(&host, &mut observer, target).unwrap(), 0);
                 if matches!(reply, Reply::Cancel) {

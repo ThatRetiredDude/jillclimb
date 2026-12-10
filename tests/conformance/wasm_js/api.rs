@@ -90,7 +90,7 @@ fn script(spec: &Path, name: &str, cache: &mut Programs) -> Result<usize, String
     if name.starts_with("js-string/") {
         policy.set(Resource::MemoryBytes, Limit::Finite(1024 * 1024 * 1024));
     }
-    let wasm = Wasm::default();
+    let wasm = Wasm::with_limits(extension_wasm::WEB_LIMITS);
     let host = Javascript::new(&wasm, policy.clone(), Limits::default());
     let realm = run(extension_wasm::realm(&host, &policy, SERVICE))
         .map_err(|e| format!("installing extension: {e:?}"))?;

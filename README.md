@@ -76,9 +76,17 @@ See [one module in two stores](tests/suites/willclimb/example.rs) and the
 
 * Implement `Storage` for exclusive, stable, fallible in-memory buffers.
   Only `reserve` may allocate. The host accounts for allocator overhead.
-  `parse` bounds work and storage with fresh `Limits`. A `Module` owns
+  Supply per-parse work and storage bounds in `Limits`. Its default
+  permits every representable size. A `Module` owns
   its original binary and validated section and branch indices. The engine
   interprets the binary through its typed view. Each store borrows the code.
+* Optionally return `EmbeddingLimits` from `Storage::limits` to bound
+  module structure, memory pages and table elements. The receiving host
+  controls admission of cached or shared modules and restored stores.
+  Initial allocation and growth respect that host's live size limits.
+  The [JS extension](extensions/wasm/lib.rs) supplies `WEB_LIMITS` for
+  hosts implementing the [web JS API](https://webassembly.github.io/spec/js-api/index.html#limits).
+  Core validation and the module's declared maxima always apply.
 * Implement `Host` for asynchronous imports and credit requests. Resolve
   each import to an explicitly granted host key or an export in the same
   store. Handles and external reference IDs must stay with their store.
@@ -86,7 +94,8 @@ See [one module in two stores](tests/suites/willclimb/example.rs) and the
 * Instantiation and invocation take exclusive access to the store.
   Resume the same future after granting fuel or live storage. A trap ends
   the call and preserves completed writes. Dropping an unfinished operation
-  can retire the store. Bound the lifetime and cost of host operations.
+  can retire the store. Bound direct imports in `Host::call`. For stepped
+  execution, `Host::allow_callback` can refuse nested callbacks.
 * Wasm shared memories and integer atomics work within one agent. Stores
   cannot share linear memory across agents. Blocking waits trap. In stepped
   execution, resume `Step::Notify` with the number of waiters woken. The
@@ -258,11 +267,12 @@ still save their bytes.
   [host permission and scheduling](tests/suites/shared_wait/suspend.rs).
   Bound blocks require escrow for snapshots. External wait registrations
   must be delivered or expired first.
-- **Budgets.** Start with `Policy::default()` for untrusted inputs. Set each
-  [resource](jillclimb/runtime/policy/lib.rs) to `Limit::Finite(n)` or
-  `Limit::Unlimited`. Resources other than execution and allocation credit
-  retain hard quotas. Top-level compilation and cache import each get a
-  fresh, bounded budget.
+- **Budgets.** Start with `Policy::default()` for finite work and live storage
+  quotas. Set each [resource](lib/runtime/credit/lib.rs) to `Limit::Finite(n)`
+  or `Limit::Unlimited`. Parsing, lowering and verification count work.
+  Frames, jobs and modules count live entries. Top-level compilation and
+  cache import start fresh budgets. Guest string compilations share the
+  realm's work allowance.
   A realm keeps its spent fuel across calls, suspension and restore.
   Read cumulative charges and live reservations with `Realm::used` while
   the realm is idle. Source offsets fit in 32 bits. Parsing also charges
@@ -270,6 +280,14 @@ still save their bytes.
   `Policy::permissive()` disables all optional quotas. Use it only for
   trusted code, which can then run forever or exhaust process resources.
   Verification, cancellation and capability checks still apply.
+- **Host limits.** Bound source and JSON when loading them. For generated
+  source, `DynamicHost::source_buffer` gets the requested UTF-8 size.
+  `CodeHost::bytecode_buffer` gets the program allocation size. To limit
+  borrowed programs, check `Program::source_len` and `Program::byte_len`
+  before execution. Cache and snapshot codecs control their own encoded
+  sizes and must bound any decoding or decompression. Each async service
+  can limit concurrency across all realms it serves. Hold any permit
+  until completion or cancellation and release it on drop.
 - **Caches.** [Export and import](tests/suites/cache/cache_test.rs) use typed
   records. Import checks the exact source, options and script or module goal.
   It accepts only the current version and verifies every program under the

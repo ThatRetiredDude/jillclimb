@@ -11,6 +11,21 @@ use willclimb_types::{
 };
 use willclimb_view::View;
 
+/// Per-definition maxima collected during validation. Sharing a module with
+/// another store then needs no second walk to check that host's bounds.
+#[derive(Default)]
+pub struct Extents {
+    pub subtype_depth: usize,
+    pub struct_fields: usize,
+    pub parameters: usize,
+    pub results: usize,
+    pub locals: usize,
+    pub segment_elements: usize,
+    pub declared_memory_pages: u64,
+    pub initial_memory_pages: u64,
+    pub initial_table_elements: u64,
+}
+
 // Block signatures have either an inline result or a borrowed vector.
 #[derive(Clone, Copy)]
 enum Types<'a> {
@@ -75,16 +90,19 @@ where
         }
     }
 
-    fn module(&mut self) -> Result<(), Error> {
+    fn module(&mut self, sizes: &mut Extents) -> Result<(), Error> {
         let v = self.view;
         for &tag in v.tags {
             check(v.signature(tag)?.1.is_empty())?;
         }
         for f in v.funcs {
-            v.signature(f.ty)?;
+            let (params, _) = v.signature(f.ty)?;
+            sizes.locals = sizes.locals.max(params.len());
         }
         for &b in v.memories {
             limits(b, if b.wide { 1 << 48 } else { 1 << 16 })?;
+            sizes.initial_memory_pages = sizes.initial_memory_pages.max(b.min);
+            sizes.declared_memory_pages = sizes.declared_memory_pages.max(b.max.unwrap_or(b.min));
         }
         let imported_tables = v
             .imports
@@ -102,6 +120,7 @@ where
                     u64::from(u32::MAX)
                 },
             )?;
+            sizes.initial_table_elements = sizes.initial_table_elements.max(t.bounds.min);
             if let Some(pc) = t.init {
                 self.constant(pc, ValType::Ref(t.ty), imported_globals)?;
             } else {
@@ -120,6 +139,7 @@ where
             }
         }
         for e in v.elements {
+            sizes.segment_elements = sizes.segment_elements.max(e.items.len);
             let ty = ValType::Ref(e.ty);
             check_value(ty, v.types.len())?;
             if let Mode::Active { index, offset } = e.mode {
@@ -170,18 +190,21 @@ where
         }
         for &f in v.funcs {
             if let Some(pc) = f.body {
-                self.function(f, pc)?;
+                self.function(f, pc, sizes)?;
             }
         }
         Ok(())
     }
 
-    fn function(&mut self, f: Func, pc: usize) -> Result<(), Error> {
+    fn function(&mut self, f: Func, pc: usize, sizes: &mut Extents) -> Result<(), Error> {
         (self.params, self.results) = self.view.signature(f.ty)?;
         self.locals = self.view.locals(f.locals)?;
+        let mut locals = self.params.len();
         for l in self.locals {
             check_value(l.ty, self.view.types.len())?;
+            locals = locals.checked_add(size(l.count)?).ok_or(Error::Capacity)?;
         }
+        sizes.locals = sizes.locals.max(locals);
         self.expression(pc, Types::Many(self.results), None)
     }
 
@@ -959,24 +982,31 @@ where
     }
 }
 
-pub fn validate<H>(meter: &mut Meter<'_, H>, image: &mut Image<H>) -> Result<(), Error>
+pub fn validate<H>(meter: &mut Meter<'_, H>, image: &mut Image<H>) -> Result<Extents, Error>
 where
     H: Storage,
 {
     check(!image.multiple_supers)?;
+    let mut sizes = Extents::default();
     let mut start = 0;
     while let Some(t) = image.types.slice().get(start) {
         let group = t.group;
         check(group.start == start && group.len != 0)?;
-        types(meter, image, group)?;
+        types(meter, image, group, &mut sizes)?;
         start = group.end()?;
     }
-    Validator::new(meter, &image.view()).module()
+    Validator::new(meter, &image.view()).module(&mut sizes)?;
+    Ok(sizes)
 }
 
 /// Recursive groups are closed over earlier groups and their own binders.
 /// Intern the group before comparing any of its members to supertypes.
-fn types<H>(meter: &mut Meter<'_, H>, image: &mut Image<H>, group: Span) -> Result<(), Error>
+fn types<H>(
+    meter: &mut Meter<'_, H>,
+    image: &mut Image<H>,
+    group: Span,
+    sizes: &mut Extents,
+) -> Result<(), Error>
 where
     H: Storage,
 {
@@ -988,11 +1018,14 @@ where
         match t.kind {
             Composite::Array(f) => check_value(f.ty.unpack(), end)?,
             Composite::Struct(fields) => {
+                sizes.struct_fields = sizes.struct_fields.max(fields.len);
                 for f in v.fields(fields)? {
                     check_value(f.ty.unpack(), end)?;
                 }
             }
             Composite::Func { params, results } => {
+                sizes.parameters = sizes.parameters.max(params.len);
+                sizes.results = sizes.results.max(results.len);
                 for &ty in v.values(params)?.iter().chain(v.values(results)?) {
                     check_value(ty, end)?;
                 }
@@ -1002,6 +1035,8 @@ where
             check(size(p)? < i)?;
             let parent = get(v.types, p)?;
             check(!parent.final_)?;
+            // Parent depth counts the root, so it equals the child's edge count.
+            sizes.subtype_depth = sizes.subtype_depth.max(parent.depth);
             let depth = parent.depth.checked_add(1).ok_or(Error::Capacity)?;
             image.types.edit().get_mut(i).ok_or(Error::Capacity)?.depth = depth;
         }

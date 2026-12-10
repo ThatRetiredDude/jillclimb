@@ -280,7 +280,6 @@ fn first_callback_atomicity() {
             let slots = r.heap.slot_count().unwrap();
             let memory = r.budget.used(Resource::MemoryBytes);
             let step = r.send(r.first, Ok(Value::Undefined));
-            assert_eq!(r.budget.used(Resource::HostOperations), 0);
             assert_eq!(r.budget.used(Resource::MemoryBytes), memory);
             if limit == cost {
                 assert_eq!(r.heap.regexp_history().unwrap(), updated);

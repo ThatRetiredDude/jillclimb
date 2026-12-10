@@ -359,7 +359,6 @@ fn scratch_lifetime() {
                 Err(expected)
             );
             assert_eq!(heap.slot_count().unwrap(), 0);
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         }
         *host.reply.lock().unwrap() = Reply::Pending;
@@ -380,7 +379,6 @@ fn scratch_lifetime() {
             );
         }
         assert_eq!(heap.slot_count().unwrap(), 0);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
         let done = ready(format_with_integers(
             &host,
@@ -415,7 +413,6 @@ fn scratch_lifetime() {
         );
         assert_eq!(heap.slot_count().unwrap(), 1);
         assert_eq!(budget.used(Resource::MemoryBytes), bytes);
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         host.cancelled.store(false, Relaxed);
         assert_eq!(budget.check(&host), Err(Fault::Cancelled));
     }
@@ -461,7 +458,6 @@ fn cancelled_invalid_range() {
                         expected
                     );
                     assert_eq!(heap.slot_count().unwrap(), 0);
-                    assert_eq!(budget.used(Resource::HostOperations), 0);
                     assert_eq!(budget.used(Resource::MemoryBytes), bytes);
                 }
                 host.cancelled.store(false, Relaxed);

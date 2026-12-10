@@ -905,16 +905,19 @@ fn check_restores(seed: u32, sources: &[String], prefix_count: u32, filename: &s
             drop(compiled);
 
             let mut policy = Policy::default();
-            policy.set(Resource::SourceBytes, Limit::Finite(source.len() - 1));
+            policy.set(
+                Resource::VerifyWork,
+                Limit::Finite(program.verify_work() - 1),
+            );
             let restricted = Realm::new(&Local, &policy);
             assert!(matches!(
                 run(restricted.execute(&program)),
                 Err(ExecutionError::Fault(Fault::Exhausted(
-                    Resource::SourceBytes
+                    Resource::VerifyWork
                 )))
             ));
             drop(restricted);
-            policy.set(Resource::SourceBytes, Limit::Finite(source.len()));
+            policy.set(Resource::VerifyWork, Limit::Finite(program.verify_work()));
             let host = Recorder::default();
             let realm = Realm::new(&host, &policy);
             let probe = Recorder::install_probe(&realm);

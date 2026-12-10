@@ -58,7 +58,7 @@ macro_rules! resources {
 
         impl Policy {
             /// Finite host policy for untrusted inputs. Each quota is independent.
-            pub fn bounded() -> Self {
+            pub const fn bounded() -> Self {
                 Self { limits: Entries { $($field: Limit::Finite($bounded),)+ } }
             }
         }
@@ -121,20 +121,12 @@ pub enum Limit {
 }
 
 resources! {
-    /// UTF-8 source bytes per compilation or cache import. Guest-initiated
-    /// compilations share a cumulative allowance over the realm lifetime.
-    SourceBytes, source_bytes, usize::try_from(u32::MAX).unwrap_or(usize::MAX);
     /// Scanner and parser work units per compilation or over all guest-initiated
     /// compilations in a realm.
     ParseWork, parse_work, 8_388_608;
     /// Lowering and emission work units per compilation or over all guest-initiated
     /// compilations in a realm.
     CompileWork, compile_work, 8_388_608;
-    /// Program storage bytes per compilation or cache import. Guest-initiated
-    /// compilations share a cumulative allowance over the realm lifetime.
-    BytecodeBytes, bytecode_bytes, 16_777_216;
-    /// Logical input bytes per cache import, including its header.
-    ImportBytes, import_bytes, 16_777_216;
     /// Structural verification work units per compilation or import. Guest-initiated
     /// compilations share a cumulative allowance over the realm lifetime.
     VerifyWork, verify_work, 16_777_216;
@@ -142,16 +134,12 @@ resources! {
     Fuel, fuel, 10_000_000;
     /// Simultaneously reserved guest and scratch bytes per compilation, import or realm.
     MemoryBytes, memory_bytes, 67_108_864;
-    /// Live guest stack frames per realm.
+    /// Live frames, including suspended JavaScript activations.
     Frames, frames, 1024;
-    /// Retained modules per realm.
+    /// Retained JavaScript modules per realm or WebAssembly instances per store.
     Modules, modules, 1024;
     /// Ready jobs, async generator requests and pending atomic timeouts per realm.
     Jobs, jobs, 4096;
-    /// Simultaneously outstanding host operations per compilation, import or realm.
-    HostOperations, host_operations, 64;
-    /// Snapshot bytes per export or restore.
-    SnapshotBytes, snapshot_bytes, 67_108_864;
 }
 
 impl Resource {
@@ -159,7 +147,7 @@ impl Resource {
     pub const fn is_live(self) -> bool {
         matches!(
             self,
-            Self::MemoryBytes | Self::Frames | Self::Modules | Self::Jobs | Self::HostOperations
+            Self::MemoryBytes | Self::Frames | Self::Modules | Self::Jobs
         )
     }
 }

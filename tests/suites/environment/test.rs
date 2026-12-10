@@ -318,7 +318,6 @@ fn alias_restore_rechecks_provisional_views() {
             } else {
                 assert_eq!(result.err(), Some(SnapshotError::Fault(Fault::Capacity)));
                 assert_eq!(budget.used(Resource::MemoryBytes), 0);
-                assert_eq!(budget.used(Resource::HostOperations), 0);
             }
         }
     }
@@ -350,7 +349,6 @@ fn alias_restore_with_wide_codec_errors() {
                     );
                     assert!(size_of_val(&future) <= 1024);
                     let result = done(future);
-                    assert_eq!(budget.used(Resource::HostOperations), 0);
                     assert_eq!(
                         budget.used(Resource::Fuel),
                         checkpoint.budget().used(Resource::Fuel)
@@ -379,7 +377,7 @@ fn alias_restore_with_wide_codec_errors() {
 }
 
 /// Malformed binding owners and targets fail before publication. Refusal,
-/// cancellation and abandoned allocations release all live gauges.
+/// cancellation and abandoned allocations release provisional storage.
 #[test]
 fn restore_rejects_malformed_and_releases_partial_storage() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -463,7 +461,6 @@ fn restore_rejects_malformed_and_releases_partial_storage() {
             }
             *host.response.lock().unwrap() = Response::Ready;
             assert_eq!(staged.used(Resource::MemoryBytes), 0);
-            assert_eq!(staged.used(Resource::HostOperations), 0);
         }
     }
 }
@@ -547,21 +544,18 @@ fn restore_name_chains() {
                     continue;
                 }
                 assert_eq!(staged.used(Resource::MemoryBytes), 0);
-                assert_eq!(staged.used(Resource::HostOperations), 0);
             }
         }
     }
 }
 
-/// An empty scope store can round-trip under zero memory and host-operation
-/// limits without acquiring a buffer or validating any external links.
+/// An empty scope store can round-trip without buffers or external links.
 #[test]
 fn empty_snapshot_needs_no_host_storage() {
     let host = TestHost::default();
     *host.response.lock().unwrap() = Response::Refused;
     let mut policy = Policy::default();
     policy.set(Resource::MemoryBytes, Limit::Finite(0));
-    policy.set(Resource::HostOperations, Limit::Finite(0));
     let budget = Budget::new(&policy);
     let env = Environments::new();
     let mut tape = Tape::default();
@@ -583,7 +577,6 @@ fn empty_snapshot_needs_no_host_storage() {
     assert_eq!(copy.outer(GLOBAL), Ok(None));
     assert_eq!(copy.environment(1), Err(Fault::InvalidState));
     assert_eq!(staged.used(Resource::MemoryBytes), 0);
-    assert_eq!(staged.used(Resource::HostOperations), 0);
 }
 
 /// A linked secondary global still needs a grant from the restoring host.
@@ -687,7 +680,6 @@ fn secondary_scope_rechecks_restore_authority() {
                 continue;
             }
             assert_eq!(staged.used(Resource::MemoryBytes), 0);
-            assert_eq!(staged.used(Resource::HostOperations), 0);
         }
     }
 }
@@ -865,7 +857,6 @@ fn growth_is_atomic() {
         ] {
             *host.response.lock().unwrap() = response;
             assert_eq!(done(env.reserve(&host, &mut budget, 1)), Err(failure));
-            assert_eq!(budget.used(Resource::HostOperations), 0);
             assert_eq!(
                 budget.used(Resource::MemoryBytes),
                 size_of::<EnvironmentSlot>()
@@ -881,7 +872,6 @@ fn growth_is_atomic() {
                     .is_pending()
             );
         }
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(
             budget.used(Resource::MemoryBytes),
             size_of::<EnvironmentSlot>()
@@ -896,7 +886,7 @@ fn growth_is_atomic() {
     }
 }
 
-/// Pending cancellation releases both gauges and latches terminal failure
+/// Cancellation releases pending storage and latches terminal failure
 /// even when all optional quotas are disabled.
 #[test]
 fn cancel_pending_growth() {
@@ -915,7 +905,6 @@ fn cancel_pending_growth() {
                 Poll::Ready(Err(Fault::Cancelled))
             );
         }
-        assert_eq!(budget.used(Resource::HostOperations), 0);
         assert_eq!(budget.used(Resource::MemoryBytes), 0);
         host.cancelled.store(false, Relaxed);
         assert_eq!(
@@ -2851,7 +2840,6 @@ fn private_scope_restore() {
             ));
             assert!(matches!(result, Err(SnapshotError::Fault(Fault::Capacity))));
             assert_eq!(staged.used(Resource::MemoryBytes), 0);
-            assert_eq!(staged.used(Resource::HostOperations), 0);
         }
         // Global/impossible owners, a non-private spelling, duplicates,
         // and a valid callee with the wrong captured environment.

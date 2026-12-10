@@ -6,7 +6,7 @@
 
 use std::sync::atomic::Ordering::SeqCst;
 
-use jillclimb_wasm_host::{Local, Reader, Saved, Stream, run, wat};
+use jillclimb_wasm_host::{Bounded, Local, Reader, Saved, Stream, run, wat};
 use willclimb_interpreter::{
     Checkpoint, Error, Extern, HostError, Instance, Limit, Limits, Policy, Record, Reference,
     Resource, SnapshotWriter, Store, Trap, Value, parse,
@@ -310,25 +310,26 @@ fn snapshot_limits() {
     let i = run(store.instantiate(&module, |_, _, _| None)).unwrap();
     call(&mut store, i, "f", &[]).unwrap();
     let (checkpoint, stream) = snapshot(&store);
-    for n in [0, checkpoint.bytes - 1] {
-        let resource = Resource::SnapshotBytes;
-        let mut restricted = Policy::default();
-        restricted.set(resource, Limit::Finite(n));
-        let mut output = Store::new(&host, restricted.clone());
-        run(output.instantiate(&module, |_, _, _| None)).unwrap();
-        assert_eq!(
-            output.snapshot(&mut Stream::default()).err(),
-            Some(Error::Limit(resource))
-        );
+    for remaining in [0, checkpoint.bytes - 1, checkpoint.bytes] {
+        let expected = (remaining < checkpoint.bytes).then_some(Error::Host(HostError::Denied));
+        let mut writer = Bounded {
+            codec: Stream::default(),
+            remaining,
+        };
+        assert_eq!(store.snapshot(&mut writer).err(), expected);
+        let mut reader = Bounded {
+            codec: Reader(&stream.0),
+            remaining,
+        };
         let input = run(Store::restore(
             &host,
-            restricted,
+            Policy::default(),
             &checkpoint,
             &[&module],
-            &mut Reader(&stream.0),
+            &mut reader,
             |_, _, _, _| None,
         ));
-        assert_eq!(input.err(), Some(Error::Limit(resource)));
+        assert_eq!(input.err(), expected);
     }
     let mut restricted = Policy::permissive();
     restricted.set(Resource::Fuel, Limit::Finite(store.spent()));
@@ -449,7 +450,6 @@ fn cancellation_and_checkpoint_bounds() {
     host.cancelled.store(false, SeqCst);
     for resource in [
         Resource::Modules,
-        Resource::BytecodeBytes,
         Resource::Fuel,
         Resource::MemoryBytes,
         Resource::VerifyWork,
