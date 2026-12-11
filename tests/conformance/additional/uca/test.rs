@@ -1,5 +1,5 @@
-//! [UTS #10 rev. 55 §12.2](https://www.unicode.org/reports/tr10/tr10-55.html#Conformance_Tests)
-//! at identical strength, Unicode 18 DUCET.
+//! [UTS #10 rev. 53 §12.2](https://www.unicode.org/reports/tr10/tr10-53.html#Conformance_Tests)
+//! at identical strength, Unicode 17 DUCET.
 //! This verifies the public collation algorithm. ECMA-402 exposes different
 //! strengths and permits locale tailoring, including the separate CLDR order.
 //! The annotated files repeat the SHORT inventories with informational keys.
@@ -18,13 +18,13 @@ use jillclimb_interpreter::{Budget, Ducet, Fault};
 use jillclimb_observations::{Outcome, Sha256};
 use jillclimb_subject::{Error, supervise};
 
-const ROWS: usize = 212_066;
+const ROWS: [usize; 2] = [208_070, 229_860];
 // S3.10 makes ties possible only for equal NFD sequences. Independently
 // expand each point using NormalizationTest.txt Part 1 (c1 -> c3, identity
 // for absent points) and stably order each nonstarter run by combining class
-// from UnicodeData.txt, both Unicode 18. Each list has 4,432 canonical ties.
+// from UnicodeData.txt, both Unicode 17. There are 4,346 and 4,396 canonical ties.
 // Hash "Equal\n" for those pairs and "Less\n" otherwise, in inventory order.
-const SIGNS: &str = "2fe06db3bb4053299af10386ece3f31f9acff710b0d2537fb90bd5640ba0567c";
+const SIGNS: &str = "80788dc3d3c3051a3c36530e705196cf35277a6ab8c794413d406c81009eceda";
 
 struct Profile {
     name: &'static str,
@@ -44,17 +44,21 @@ impl Profile {
         let (header, body) = text.split_once("\n\n").ok_or("missing UCA header")?;
         if !header.starts_with(&format!("# {name}\n"))
             || !header.lines().all(|line| line.starts_with('#'))
-            || !header.contains("\n# UCA Version: 18.0.0\n# UCD Version: 18.0.0\n")
+            || !header.contains("\n# UCA Version: 17.0.0\n# UCD Version: 17.0.0\n")
         {
             return Err(format!("invalid header in {name}").into());
         }
         let first = header.lines().count() + 2;
-        let mut rows = Vec::with_capacity(ROWS);
+        let expected = match mode {
+            Ducet::NonIgnorable => ROWS[0],
+            Ducet::Shifted => ROWS[1],
+        };
+        let mut rows = Vec::with_capacity(expected);
         for (i, line) in body.lines().enumerate() {
             rows.push(decode(line).ok_or_else(|| format!("invalid {name}:{}", first + i))?);
         }
-        if rows.len() != ROWS {
-            return Err(format!("expected {ROWS} rows in {name}, found {}", rows.len()).into());
+        if rows.len() != expected {
+            return Err(format!("expected {expected} rows in {name}, found {}", rows.len()).into());
         }
         Ok(Self {
             name,
@@ -160,12 +164,12 @@ fn verdict(order: Ordering, issue: Option<&str>) -> Outcome {
 #[test]
 fn profile() -> jillclimb_observations::Result<()> {
     let root =
-        jillclimb_observations::upstream()?.join("unicodetools/data/uca/18.0.0/CollationTest");
+        jillclimb_observations::upstream()?.join("unicodetools/data/uca/17.0.0/CollationTest");
     let profiles = [
         Profile::read(&root, Ducet::NonIgnorable)?,
         Profile::read(&root, Ducet::Shifted)?,
     ];
-    let mut cases = Vec::with_capacity(2 * (ROWS - 1));
+    let mut cases = Vec::with_capacity(ROWS[0] + ROWS[1] - 2);
     for profile in &profiles {
         for (i, pair) in profile.rows.array_windows::<2>().enumerate() {
             let id = format!("{}:{}", profile.name, profile.first + i + 1);
@@ -187,7 +191,7 @@ fn profile() -> jillclimb_observations::Result<()> {
     // Check after the single-shard report is complete to retain raw outcomes
     // even if an apparently sorted result hides incorrect ties.
     if passed == count && signs.finish() != SIGNS {
-        return Err("DUCET identical-strength ties differ from Unicode 18 NFD".into());
+        return Err("DUCET identical-strength ties differ from Unicode 17 NFD".into());
     }
     result
 }

@@ -20,6 +20,9 @@ struct Tables {
     de: Translations,
     fr: Translations,
     ja: Translations,
+    hi: Translations,
+    it: Translations,
+    ko: Translations,
     zh: Translations,
     ar: Translations,
 }
@@ -37,6 +40,9 @@ impl Translations {
             Language::French => &TABLES.fr,
             Language::Japanese => &TABLES.ja,
             Language::Chinese => &TABLES.zh,
+            Language::Korean => &TABLES.ko,
+            Language::Hindi => &TABLES.hi,
+            Language::Italian => &TABLES.it,
             Language::Arabic | Language::EgyptianArabic => &TABLES.ar,
         }
     }

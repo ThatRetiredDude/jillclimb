@@ -11,11 +11,15 @@ checking = rule(implementation = _checking_impl, build_setting = config.bool())
 
 def _optimized_impl(_settings, attr):
     # Controls use unwind so that rustc generates both repoll guards.
+    # The uninstrumented link and its build tools need the stable sysroot
+    # even when the requesting client is measuring nightly branch coverage.
     return {
         "//build/panic_check:checking": True,
         "//command_line_option:compilation_mode": "opt",
         "//command_line_option:features": [],
+        "//command_line_option:host_features": [],
         "//command_line_option:platforms": ["@platforms//host"],
+        "@rules_rust//rust/toolchain/channel": "stable",
         "@rules_rust//rust/settings:no_std": "off",
         "@rules_rust//rust/settings:extra_rustc_flags": [
             "-Coverflow-checks=yes",
@@ -30,7 +34,9 @@ _optimized = transition(
         "//build/panic_check:checking",
         "//command_line_option:compilation_mode",
         "//command_line_option:features",
+        "//command_line_option:host_features",
         "//command_line_option:platforms",
+        "@rules_rust//rust/toolchain/channel",
         "@rules_rust//rust/settings:no_std",
         "@rules_rust//rust/settings:extra_rustc_flags",
     ],

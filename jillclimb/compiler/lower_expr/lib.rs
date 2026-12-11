@@ -144,13 +144,7 @@ where
     F: Slot<Task>,
 {
     if node.kind == Kind::Number {
-        let value = if pass.sizing() {
-            0.0
-        } else {
-            let (radix, digits) = jillclimb_lexer::numeric_parts(token);
-            jillclimb_number_parse::literal(digits.as_bytes(), radix, || pass.charge(1))?
-                .ok_or(Fault::InvalidState)?
-        };
+        let value = number(pass, token)?;
         return pass.load(dst, Constant::Number(value));
     }
     if node.kind == Kind::BigInt {
@@ -166,7 +160,7 @@ where
             .ok_or(Fault::InvalidState)?;
         let (pattern, suffix) = body.split_at_checked(slash).ok_or(Fault::InvalidState)?;
         let flags = suffix.strip_prefix('/').ok_or(Fault::InvalidState)?;
-        let pattern = pass.string(pattern.encode_utf16())?;
+        let pattern = pass.string(pass.encoding().text(pattern).units())?;
         let flags = pass.string(flags.encode_utf16())?;
         pass.emit(Instruction::RegExp {
             dst,
@@ -203,6 +197,19 @@ where
         };
     }
     Err(Fault::InvalidState)
+}
+
+fn number<W, F>(pass: &mut Pass<'_, W, F>, token: &str) -> Result<f64, Fault<Infallible>>
+where
+    W: Emitter,
+    F: Slot<Task>,
+{
+    if pass.sizing() {
+        return Ok(0.0);
+    }
+    let (radix, digits) = jillclimb_lexer::numeric_parts(token);
+    jillclimb_number_parse::literal(digits.as_bytes(), radix, || pass.charge(1))?
+        .ok_or(Fault::InvalidState)
 }
 
 fn operator<W, F>(
@@ -246,6 +253,18 @@ where
     if node.kind == Kind::Binary {
         let left = first()?;
         let id = pass.node(left)?.next.ok_or(Fault::InvalidState)?;
+        // A pair of numeric literals cannot trigger an observable ToPrimitive.
+        // Consume and meter both nodes in both passes without reassociating.
+        if token == "+"
+            && pass.node(left)?.kind == Kind::Number
+            && pass.node(id)?.kind == Kind::Number
+        {
+            let a = pass.take(left)?;
+            let a = number(pass, pass.token(a)?)?;
+            let b = pass.take(id)?;
+            let b = number(pass, pass.token(b)?)?;
+            return pass.load(dst, Constant::Number(a + b));
+        }
         if token == "in" && pass.node(left)?.kind == Kind::PrivateIdentifier {
             let node = pass.take(left)?;
             let name = pass.name(node)?;

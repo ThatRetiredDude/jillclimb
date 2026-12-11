@@ -18,7 +18,7 @@ use jillclimb_environment::{
     EnvironmentAccess, EnvironmentArena, EnvironmentId, Environments, ScopeBuffer, TailScopes,
 };
 use jillclimb_extension::{ExtensionHost, HostResult, RealmSetup};
-use jillclimb_frames::{Arguments, Frame, FrameStack, Stack, StackHost};
+use jillclimb_frames::{Arguments, CallLimit, Frame, FrameStack, Stack, StackHost};
 use jillclimb_functions::{Closure, Construction, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost, ObjectKind};
 use jillclimb_import_permission::ImportHost;
@@ -248,6 +248,7 @@ impl Native {
 #[derive(Clone, Copy, Debug)]
 pub enum Resume {
     Async(AfterAsync),
+    Checkpoint,
     Method(Method),
     Copy(jillclimb_copy_properties::Resume),
     Work {
@@ -381,7 +382,7 @@ impl Resumer {
 
 pub enum Async {
     Generator(Pull),
-    Start,
+    Start(Option<ObjectId>),
     Value(Value),
     Park(ObjectId),
     Resume(ObjectId, Value),
@@ -481,15 +482,19 @@ pub enum Flow {
     /// Deliver a guest completion to the current caller. Terminal faults
     /// never enter this path.
     Complete(Option<Register>, Result<Value, Value>),
-    Error(ErrorKind),
+    Error(GuestError),
 }
 
 impl Flow {
+    pub const fn error(kind: ErrorKind) -> Self {
+        Self::Error(GuestError::Kind(kind))
+    }
+
     const fn completion(destination: Option<Register>, result: BuiltinStep) -> Self {
         match result {
             BuiltinStep::Return(value) => Self::Complete(destination, Ok(value)),
             BuiltinStep::Throw(value) => Self::Complete(None, Err(value)),
-            BuiltinStep::Error(kind) => Self::Error(kind),
+            BuiltinStep::Error(kind) => Self::error(kind),
         }
     }
 
@@ -538,6 +543,14 @@ impl Flow {
         let request = Eval::direct(source, target.destination, caller, strict);
         Ok(Self::Dynamic(Dynamic::Eval(request)))
     }
+}
+
+/// Select the diagnostic before polling its allocation. Ordinary guest
+/// execution needs only one error branch on the native dispatch stack.
+pub enum GuestError {
+    Kind(ErrorKind),
+    Type(&'static str),
+    StackOverflow(Option<ObjectId>),
 }
 
 pub enum Dynamic {
@@ -662,19 +675,20 @@ impl Dynamic {
             + StringCompilationHost,
     {
         match outcome {
-            Outcome::CompileError(rejection) => {
-                // Only a typed cause crosses this boundary. Instantiate
-                // the error in the caller's realm after compiler cleanup.
+            Outcome::CompileError(rejection, original) => {
+                // The typed cause and original handle survive compiler
+                // cleanup. Create the error in the caller's realm.
                 let step = pin!(jillclimb_vm_dynamic::reject(
                     host,
                     stack.budget(),
                     heap,
-                    rejection
+                    rejection,
+                    Some(original)
                 ))
                 .await?;
                 Ok(Flow::completion(None, step))
             }
-            Outcome::Error(error) => Ok(Flow::Error(error)),
+            Outcome::Error(error) => Ok(Flow::error(error)),
             Outcome::Value(dst, value) => Ok(Flow::Complete(dst, Ok(value))),
             Outcome::Enter(cursor, registers) => {
                 pin!(stack.push(
@@ -775,6 +789,12 @@ where
         let done = match result {
             HostResult::Return(value) => BuiltinStep::Return(value),
             HostResult::Throw(value) => BuiltinStep::Throw(value),
+            HostResult::CollectGarbage => {
+                pin!(self.collections.collect(self.host, stack.budget())).await?;
+                pin!(self.heap.collect(self.host, stack.budget())).await?;
+                BuiltinStep::Return(Value::Undefined)
+            }
+            HostResult::RunPromiseJobs => return pin!(self.checkpoint(stack)).await,
             HostResult::Error(kind) => BuiltinStep::Error(kind),
             HostResult::CreateRealm(setup) => return Ok(Flow::Dynamic(Dynamic::Realm(setup))),
             HostResult::EvaluateScript(source) => {
@@ -857,7 +877,15 @@ where
             self.environments.expose_call();
         }
         if !kind.is_callable() {
-            return Ok(Flow::Error(ErrorKind::Type));
+            if matches!(kind, ObjectKind::Proxy { .. }) {
+                let message = if target.new_target.is_some() {
+                    "[object ProxyObject] is not a constructor"
+                } else {
+                    "[object ProxyObject] is not a function"
+                };
+                return Ok(Flow::Error(GuestError::Type(message)));
+            }
+            return Ok(Flow::error(ErrorKind::Type));
         }
         // Reflect.construct must reject either invalid target before even
         // reading the length of the argument list.
@@ -871,8 +899,17 @@ where
                     id,
                 )
             };
-            if !constructor(target.callee)? || (new != target.callee && !constructor(new)?) {
-                return Ok(Flow::Error(ErrorKind::Type));
+            if !constructor(target.callee)? {
+                return Ok(if matches!(kind, ObjectKind::Proxy { .. }) {
+                    Flow::Error(GuestError::Type(
+                        "[object ProxyObject] is not a constructor",
+                    ))
+                } else {
+                    Flow::error(ErrorKind::Type)
+                });
+            }
+            if new != target.callee && !constructor(new)? {
+                return Ok(Flow::error(ErrorKind::Type));
             }
         }
         let args = match args {
@@ -1041,6 +1078,9 @@ where
             PendingArgs::ArrayLike(_) => 0,
         };
         let entry = self.entry(stack, &mut target)?;
+        if let Some(limit) = entry.exhausted(host, stack) {
+            return Ok(Flow::Error(GuestError::StackOverflow(limit.prototype)));
+        }
         pin!(entry.enter_native(
             host,
             stack,
@@ -1085,6 +1125,9 @@ where
             return Err(Fault::InvalidState);
         };
         let entry = self.entry(stack, &mut target)?;
+        if let Some(limit) = entry.exhausted(host, stack) {
+            return Ok(Flow::Error(GuestError::StackOverflow(limit.prototype)));
+        }
         let target = Invocation {
             callee: target.callee,
             receiver: target.receiver,
@@ -1115,7 +1158,7 @@ where
         ))
         .await?
         else {
-            return Ok(Flow::Error(ErrorKind::Type));
+            return Ok(Flow::error(ErrorKind::Type));
         };
         let registers = usize::try_from(meta.registers).map_err(|_| Fault::Overflow)?;
         let previous = match entry {
@@ -1131,7 +1174,7 @@ where
             self.environments.expose_call();
         }
         if meta.kind.is_async() && !meta.kind.is_generator() {
-            return Ok(Flow::Async(Async::Start));
+            return Ok(Flow::Async(Async::Start(None)));
         }
         Ok(Flow::Run)
     }
@@ -1181,6 +1224,9 @@ where
             self.heap.enter_realm(self.heap.realm_of(target.callee)?)?;
         }
         let entry = self.entry(stack, &mut target)?;
+        if let Some(limit) = entry.exhausted(host, stack) {
+            return Ok(Flow::Error(GuestError::StackOverflow(limit.prototype)));
+        }
         pin!(entry.enter_native(host, stack, self.heap.realm(), &target, 0, args)).await?;
         if matches!(kind, ObjectKind::BoundFunction { .. }) {
             let step = pin!(jillclimb_vm_forward::bound(host, self.heap, stack, target)).await?;
@@ -1233,6 +1279,100 @@ where
         Ok(Flow::Dispatch(kind, target))
     }
 
+    /// Accessors may be extracted and called with any receiver. Validate
+    /// the function and its realm independently of the property lookup.
+    async fn legacy_function(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+        method: FunctionMethod,
+        receiver: Value,
+    ) -> Result<BuiltinStep, Fault<H::Error>> {
+        let invalid = BuiltinStep::Error(ErrorKind::Type);
+        let Value::Object(object) = receiver else {
+            return Ok(invalid);
+        };
+        let ObjectKind::Function {
+            program, function, ..
+        } = self.heap.kind(object)?
+        else {
+            return Ok(invalid);
+        };
+        let code = CodeId(program);
+        let function = FunctionId(function);
+        let meta = self.programs.function(code, function)?;
+        let realm = self.heap.realm();
+        if meta.kind != FunctionKind::Normal || meta.strict || self.heap.realm_of(object)? != realm
+        {
+            return Ok(invalid);
+        }
+        let host = self.host;
+        let absent = BuiltinStep::Return(Value::Null);
+        if method == FunctionMethod::Caller {
+            let mut found = false;
+            let caller = stack.nearest(host, |activation| {
+                let Activation::Guest(cursor) = activation else {
+                    return false;
+                };
+                if cursor.function.is_none() {
+                    return false;
+                }
+                if found {
+                    return true;
+                }
+                found = cursor.callee == Some(object);
+                false
+            })?;
+            let Some(Activation::Guest(cursor)) = caller else {
+                return Ok(absent);
+            };
+            let callee = cursor.callee.ok_or(Fault::InvalidState)?;
+            let caller = self.programs.function(
+                cursor.code.ok_or(Fault::InvalidState)?,
+                cursor.function.ok_or(Fault::InvalidState)?,
+            )?;
+            // Never expose a strict, non-ordinary or foreign caller.
+            if caller.strict
+                || caller.kind != FunctionKind::Normal
+                || self.heap.realm_of(callee)? != realm
+            {
+                return Ok(absent);
+            }
+            return Ok(BuiltinStep::Return(Value::Object(callee)));
+        }
+        let mut scope = None;
+        let Some(args) = stack.arguments_of(host, |activation| {
+            if let Activation::Guest(cursor) = activation
+                && cursor.callee == Some(object)
+                && cursor.function.is_some()
+            {
+                scope = Some(cursor.base);
+                return true;
+            }
+            false
+        })?
+        else {
+            return Ok(absent);
+        };
+        let mut bindings = jillclimb_lexical::Bindings {
+            host,
+            budget: args.budget,
+            heap: self.heap,
+            env: self.environments,
+            scope: scope.ok_or(Fault::InvalidState)?,
+        };
+        let program = self.programs.borrowed(code)?;
+        let copy = pin!(jillclimb_arguments::create(
+            &mut bindings,
+            &program,
+            function,
+            object,
+            args.values,
+            false,
+        ))
+        .await?;
+        Ok(BuiltinStep::Return(Value::Object(copy)))
+    }
+
     /// The native frame is ready. Isolate handler polling from frame
     /// preparation and forwarding to bound the native stack in debug builds.
     pub async fn dispatch(
@@ -1245,6 +1385,13 @@ where
         H: ClockHost<<H as Host>::Error> + EntropyHost<<H as Host>::Error>,
     {
         let host = self.host;
+        if let ObjectKind::Builtin(Builtin::Function(
+            method @ (FunctionMethod::Caller | FunctionMethod::Arguments),
+        )) = kind
+        {
+            let step = pin!(self.legacy_function(stack, method, target.receiver)).await?;
+            return complete(host, stack, step);
+        }
         let view = stack.top()?;
         let call = Call {
             receiver: target.receiver,
@@ -1431,7 +1578,7 @@ where
                 }) if next.is_internal_handler()
             )
         {
-            return Ok(Flow::Error(ErrorKind::Type));
+            return Ok(Flow::error(ErrorKind::Type));
         }
         Ok(Flow::Async(Async::Resume(handler, sent)))
     }
@@ -1462,6 +1609,27 @@ where
         })
     }
 
+    /// Resume the shell's call after each job. New reactions go to the
+    /// back of the same FIFO. Never bypass an import at the head.
+    async fn checkpoint(
+        &mut self,
+        stack: &mut Stack<'_, H, Activation>,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let Some(queued) = self.jobs.peek()? else {
+            return complete(self.host, stack, BuiltinStep::Return(Value::Undefined));
+        };
+        if matches!(queued.job, jillclimb_jobs::Job::Import(_)) {
+            return Err(Fault::MissingCapability(
+                jillclimb_policy::Capability::ModuleLoader,
+            ));
+        }
+        let Activation::Native(native) = stack.top()?.context else {
+            return Err(Fault::InvalidState);
+        };
+        native.resume = Some(Resume::Checkpoint);
+        pin!(self.job(stack)).await
+    }
+
     pub async fn resume(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
@@ -1477,6 +1645,12 @@ where
         let host = self.host;
         let mut output = Err(Fault::InvalidState);
         match native.resume.take().ok_or(Fault::InvalidState)? {
+            Resume::Checkpoint => {
+                return match result {
+                    Err(reason) => complete(host, stack, BuiltinStep::Throw(reason)),
+                    Ok(_) => pin!(self.checkpoint(stack)).await,
+                };
+            }
             Resume::Async(next) => return next.complete(stack, result),
             Resume::Work { next, prepared } => {
                 return pin!(self.work(stack, Work::Resume(next, result), prepared)).await;
@@ -1899,6 +2073,19 @@ enum Entry {
 }
 
 impl Entry {
+    /// Replacing the active frame never increases the call depth.
+    fn exhausted<H>(&self, host: &H, stack: &Stack<'_, H, Activation>) -> Option<CallLimit>
+    where
+        H: StackHost<Activation>,
+    {
+        match self {
+            Self::Push => host
+                .call_limit()
+                .filter(|limit| stack.depth() >= limit.depth),
+            Self::Replace(..) => None,
+        }
+    }
+
     // Frame admission can suspend. Borrow only the target and stack, so
     // unrelated scratch buffers never need to be shared between threads.
     async fn enter_native<H>(

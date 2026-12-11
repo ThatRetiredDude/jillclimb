@@ -110,18 +110,16 @@ impl<H: HeapHost> Context<'_, H> {
             return Ok(TYPE);
         };
         let source = Options::strict(options).ok_or(Fault::InvalidState)?;
-        // Every installed locale is a primary language. Re-read its
-        // canonical subtag without reserving another full tag.
-        let locale = if let Some(id) = selected {
-            let language =
-                jillclimb_locale_list::language(self.host, self.budget, self.heap.string(id)?)?
-                    .ok_or(Fault::InvalidState)?
-                    .map(u16::from);
-            let primary = language.split(|unit| *unit == 0).next().unwrap_or_default();
-            Locale::parse(primary).ok_or(Fault::InvalidState)?
-        } else {
-            Locale::English
-        };
+        let locale = pin!(jillclimb_locale_list::with_selected(
+            self.host,
+            self.budget,
+            self.heap,
+            selected,
+            |_, tag| jillclimb_intl_available::lookup(tag, Locale::parse)
+                .ok_or(Fault::InvalidState)
+        ))
+        .await?
+        .unwrap_or(Locale::English);
         let request = Request {
             prototype,
             source,

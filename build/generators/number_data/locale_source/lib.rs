@@ -16,11 +16,13 @@ use jillclimb_cldr_xml::without_comments;
 /// `en_US` and `zh_Hant_TW` contribute no overrides to these families.
 pub const SOURCES: &[(&[&str], &str)] = &[
     (&["ar"], "ar"),
+    (&["ar_SA", "ar"], "ar"),
     (&["ar_SS", "ar"], "ar"),
     (&["de"], "de"),
     (&["en"], "en"),
     (&["en_IN", "en_001", "en"], "en"),
     (&["es"], "es"),
+    (&["hi"], "hi"),
     (&["ja"], "ja"),
     (&["ko"], "ko"),
     (&["pl"], "pl"),

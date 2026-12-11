@@ -12,6 +12,7 @@ interpreter_library(
         "//tests/suites/array_await:__pkg__",
     ],
     deps = [
+        "//jillclimb/runtime/arguments",
         "//jillclimb/runtime/async_step",
         "//jillclimb/runtime/bigint_store",
         "//jillclimb/runtime/buffers",
@@ -46,6 +47,7 @@ interpreter_library(
         "//jillclimb/runtime/import_permission",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/jobs",
+        "//jillclimb/runtime/lexical",
         "//jillclimb/runtime/module_import",
         "//jillclimb/runtime/numeric_call",
         "//jillclimb/runtime/operand",

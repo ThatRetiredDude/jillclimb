@@ -233,7 +233,7 @@ fn profile() -> Result<()> {
     if inventory.finish() != "47fb6ffe801cc1d73c99f58c7e85a63610477ed9c4845f2b2686304698d47d08" {
         return Err("Duktape input or expected output changed".into());
     }
-    let subject = Subject::new()?;
+    let subject = Subject::with_legacy_json()?;
     run(cases, |script| script.evaluate(&subject))
 }
 

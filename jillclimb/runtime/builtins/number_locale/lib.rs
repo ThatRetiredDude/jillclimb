@@ -13,6 +13,7 @@ pub enum Locale {
     IndianEnglish,
     AmericanEnglish,
     Spanish,
+    Hindi,
     Japanese,
     Korean,
     Polish,
@@ -24,6 +25,7 @@ pub enum Locale {
     TraditionalChinese,
     Taiwan,
     Arabic,
+    SaudiArabic,
     SouthSudaneseArabic,
     Turkish,
 }
@@ -31,12 +33,14 @@ pub enum Locale {
 impl Locale {
     pub const ALL: &'static [Self] = &[
         Self::Arabic,
+        Self::SaudiArabic,
         Self::SouthSudaneseArabic,
         Self::German,
         Self::English,
         Self::IndianEnglish,
         Self::AmericanEnglish,
         Self::Spanish,
+        Self::Hindi,
         Self::Japanese,
         Self::Korean,
         Self::Polish,
@@ -68,12 +72,14 @@ impl Locale {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Arabic => "ar",
+            Self::SaudiArabic => "ar-SA",
             Self::SouthSudaneseArabic => "ar-SS",
             Self::German => "de",
             Self::English => "en",
             Self::IndianEnglish => "en-IN",
             Self::AmericanEnglish => "en-US",
             Self::Spanish => "es",
+            Self::Hindi => "hi",
             Self::Japanese => "ja",
             Self::Korean => "ko",
             Self::Polish => "pl",
@@ -93,7 +99,7 @@ impl Locale {
     pub const fn system(self, extension: Option<System>) -> System {
         if let Some(requested) = extension {
             requested
-        } else if matches!(self, Self::SouthSudaneseArabic) {
+        } else if matches!(self, Self::SaudiArabic | Self::SouthSudaneseArabic) {
             System::Arab
         } else {
             System::Latn
@@ -142,11 +148,13 @@ impl Locale {
 /// requires every generator to supply the same language and script keys.
 pub struct Families<T> {
     pub ar: T,
+    pub ar_sa: T,
     pub ar_ss: T,
     pub de: T,
     pub en: T,
     pub en_in: T,
     pub es: T,
+    pub hi: T,
     pub ja: T,
     pub ko: T,
     pub pl: T,
@@ -165,11 +173,13 @@ impl<T> Families<T> {
     pub const fn get(&self, locale: Locale) -> &T {
         match locale {
             Locale::Arabic => &self.ar,
+            Locale::SaudiArabic => &self.ar_sa,
             Locale::SouthSudaneseArabic => &self.ar_ss,
             Locale::German => &self.de,
             Locale::English | Locale::AmericanEnglish => &self.en,
             Locale::IndianEnglish => &self.en_in,
             Locale::Spanish => &self.es,
+            Locale::Hindi => &self.hi,
             Locale::Japanese => &self.ja,
             Locale::Korean => &self.ko,
             Locale::Polish => &self.pl,

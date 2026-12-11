@@ -340,7 +340,15 @@ fn validate(mut reply: String) -> Result<String> {
 fn valid_reply(reply: &str) -> bool {
     if matches!(
         reply,
-        "hello world" | "ok" | "unsupported" | "failure" | "timeout" | "host-resource"
+        "hello world"
+            | "ok"
+            | "unsupported"
+            | "failure"
+            | "timeout"
+            | "host-resource"
+            | "verified throw Test262Error"
+            | "verified single unhandled rejection"
+            | "verified multiple unhandled rejections"
     ) {
         return true;
     }

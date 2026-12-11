@@ -10,5 +10,6 @@ interpreter_library(
     ],
     deps = [
         "//jillclimb/runtime/bytecode/records",
+        "//jillclimb/runtime/utf16",
     ],
 )

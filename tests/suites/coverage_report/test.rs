@@ -108,6 +108,39 @@ impl Fixture {
     }
 }
 
+/// The two panic link inputs require `no_std` but have no interpreter
+/// coverage maps. The exception must not extend to other build sources.
+#[test]
+fn panic_link_inventory() {
+    let input = Fixture::new("panic-link", 1);
+    input.sample(1, 1);
+    let probes = [
+        "build/panic_check/controls/lib.rs",
+        "build/panic_check/witness.rs",
+    ];
+    let mut tracked = format!("{LIB}\n{HOST}\n");
+    for p in probes {
+        fs::create_dir_all(input.0.join(p).parent().unwrap()).unwrap();
+        input.save(p, "#![no_std]\n");
+        writeln!(tracked, "{p}").unwrap();
+    }
+    input.save("tracked.txt", &tracked);
+    assert!(!input.run(0).contains("panic_check"));
+    input.save(probes[1], "fn hosted() {}\n");
+    input.run(3);
+    input.save(probes[1], "#![no_std]\n");
+    input.save(
+        "roots.txt",
+        "//jillclimb/runtime/bytecode:lib.rs\n//build/panic_check:witness.rs\n",
+    );
+    input.run(3);
+    input.save("roots.txt", "//jillclimb/runtime/bytecode:lib.rs\n");
+    input.save("build/panic_check/other.rs", "#![no_std]\n");
+    tracked.push_str("build/panic_check/other.rs\n");
+    input.save("tracked.txt", &tracked);
+    input.run(3);
+}
+
 /// Exactly 99% must fail. 199/201 must pass even though both round to 99.00%.
 #[test]
 fn strict_threshold() {

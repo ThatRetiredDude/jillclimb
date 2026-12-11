@@ -48,12 +48,14 @@ impl Layout {
             "/"
         };
         let mut separator = match self.language {
-            Language::French => " ",
+            Language::French | Language::Italian => " ",
             Language::Arabic | Language::EgyptianArabic => "، ",
             Language::English
             | Language::German
             | Language::AustrianGerman
             | Language::Japanese
+            | Language::Hindi
+            | Language::Korean
             | Language::Chinese => ", ",
         };
         if !iso && let Some(width) = f.weekday {
@@ -114,6 +116,38 @@ impl Layout {
         let f = self.fields;
         let numeric = matches!(f.month, Some(Month::Numeric | Month::Two))
             && (f.year.is_some() || f.day.is_some());
+        if self.language == Language::Korean {
+            let mut separator = "";
+            if let Some(width) = f.era {
+                emit(Piece::Era(width))?;
+                separator = " ";
+            }
+            if let Some(width) = f.year {
+                emit(Piece::Literal(separator))?;
+                emit(Piece::Year(width))?;
+                emit(Piece::Literal(if numeric { "." } else { "년" }))?;
+                separator = " ";
+            }
+            if let Some(width) = f.month_width(self.language, self.calendar) {
+                emit(Piece::Literal(separator))?;
+                emit(Piece::Month(width))?;
+                if matches!(width, Month::Numeric | Month::Two) {
+                    emit(Piece::Literal(if numeric { "." } else { "월" }))?;
+                }
+                separator = " ";
+            }
+            if let Some(width) = f.day {
+                emit(Piece::Literal(separator))?;
+                emit(Piece::Day(width))?;
+                emit(Piece::Literal(if numeric { "." } else { "일" }))?;
+                separator = " ";
+            }
+            if let Some(width) = f.weekday {
+                emit(Piece::Literal(separator))?;
+                emit(Piece::Weekday(width))?;
+            }
+            return Ok(());
+        }
         if let Some(width) = f.era {
             emit(Piece::Era(width))?;
         }
@@ -160,13 +194,20 @@ impl Layout {
 pub const fn connector(settings: Settings) -> &'static str {
     let long = matches!(settings.date_style, Some(Style::Full | Style::Long));
     match settings.language {
-        Language::Japanese | Language::Chinese => " ",
+        Language::Japanese | Language::Chinese | Language::Korean => " ",
+        Language::Italian if long => " alle ore ",
+        Language::Hindi if long => " को ",
         Language::German | Language::AustrianGerman if long => " um ",
         Language::French if long => " à ",
         Language::Arabic | Language::EgyptianArabic if long => " في ",
         Language::Arabic | Language::EgyptianArabic => "، ",
         Language::English if long => " at ",
-        Language::English | Language::German | Language::AustrianGerman | Language::French => ", ",
+        Language::Hindi
+        | Language::Italian
+        | Language::English
+        | Language::German
+        | Language::AustrianGerman
+        | Language::French => ", ",
     }
 }
 
@@ -175,6 +216,7 @@ pub const fn hour_unit(settings: Settings, fields: Fields) -> &'static str {
     match settings.language {
         Language::Japanese => "時",
         Language::Chinese => "时",
+        Language::Korean => "시",
         Language::German | Language::AustrianGerman
             if !settings.hour_cycle.is_twelve_hour() || fields.day_period.is_some() =>
         {
@@ -186,6 +228,8 @@ pub const fn hour_unit(settings: Settings, fields: Fields) -> &'static str {
         | Language::AustrianGerman
         | Language::French
         | Language::Arabic
+        | Language::Hindi
+        | Language::Italian
         | Language::EgyptianArabic => "",
     }
 }
@@ -198,16 +242,21 @@ pub const fn second_label(language: Language) -> &'static str {
         Language::Arabic | Language::EgyptianArabic => " (الثواني: ",
         Language::Chinese | Language::Japanese => " (秒: ",
         Language::English => " (second: ",
+        Language::Italian => " (secondo: ",
+        Language::Hindi => " (सेकंड: ",
+        Language::Korean => " (초: ",
     }
 }
 
 pub const fn decimal(settings: Settings) -> &'static str {
     let default = match settings.language {
-        Language::German | Language::AustrianGerman | Language::French => ",",
+        Language::German | Language::AustrianGerman | Language::French | Language::Italian => ",",
         Language::English
         | Language::Japanese
         | Language::Chinese
         | Language::Arabic
+        | Language::Hindi
+        | Language::Korean
         | Language::EgyptianArabic => ".",
     };
     settings.numbering_system.decimal(default)

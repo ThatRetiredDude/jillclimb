@@ -46,6 +46,101 @@ fn raw(source: &str) -> String {
     request_parts("script", &[source, "a.js", "default"])
 }
 
+/// A postlude can require additional work after the drain but never
+/// rescue a rejection, a missing completion, or a thrown subject.
+#[test]
+fn postlude_only_vetoes() {
+    let check =
+        |mode, code, post| request_parts(mode, &[code, "a.js", "default", "postlude", post]);
+    let done = "print('Test262:AsyncTestComplete')";
+    assert_eq!(
+        check(
+            "script",
+            "let n = 0; Promise.resolve().then(() => n++)",
+            "if (n !== 1) throw 0"
+        ),
+        "ok\n"
+    );
+    assert_eq!(
+        check("script", "let p = Promise.reject(1)", "p.catch(() => {})"),
+        "unsupported\n"
+    );
+    assert_eq!(
+        check(
+            "script",
+            "throw new RangeError()",
+            "throw new SyntaxError()"
+        ),
+        "throw RangeError\n"
+    );
+    assert_eq!(
+        check("script", "0", "throw new TypeError()"),
+        "unsupported\n"
+    );
+    assert_eq!(check("script", "0", "Promise.reject(1)"), "unsupported\n");
+    assert_eq!(check("async-script", "0", done), "failure\n");
+    assert_eq!(check("async-script", done, done), "failure\n");
+    for fields in [
+        ["postlude", "0", "postlude", "1"],
+        ["shell", "share", "shell", "timeout"],
+        ["shell", "undeclared", "postlude", "0"],
+    ] {
+        let mut parts = vec!["/*", "a.js", "default"];
+        parts.extend(fields);
+        assert!(!send(&frame("script", &parts)).status.success());
+    }
+}
+
+/// Each listing resolves only its function's instructions. Ambiguous
+/// source and functions absent from the subject can't receive credit.
+#[test]
+fn compiled_listings() {
+    let run = |code| request_parts("script", &[code, "a.js", "default", "shell", "disassemble"]);
+    let source = r#"
+        let a = () => {tag: 3 + 6;}, b = function() { return "a\\b"; };
+        if (!$instructions(a).includes('Int8 9') || $instructions(b).includes('Int8 9') ||
+            !$instructions(b).includes('a\\\\b')) throw 0;
+    "#;
+    assert_eq!(run(source), "ok\n");
+    assert_eq!(run("let a = () => 1, b = () => 1;"), "unsupported\n");
+    assert_eq!(run("$instructions(Math.abs)"), "throw TypeError\n");
+    assert_eq!(raw("$instructions()"), "throw ReferenceError\n");
+}
+
+/// A guest timer can shorten the receipt. Shell grants do not leak
+/// between requests, and local buffer aliases share writes in both directions.
+#[test]
+fn shell_capabilities() {
+    let mut frames = frame(
+        "script",
+        &["$guestTimeout(0)", "a.js", "default", "shell", "timeout"],
+    );
+    frames.extend(frame(
+        "script",
+        &[
+            "const a = new SharedArrayBuffer(1), b = new SharedArrayBuffer(1);\
+         const x = new Uint8Array(a), y = new Uint8Array(b); x[0] = 7;\
+         $share(a); $share(a, b); if (y[0] !== 7) throw 1;\
+         y[0]++; if (x[0] !== 8 || typeof $guestTimeout !== 'undefined') throw 2;",
+            "a.js",
+            "default",
+            "shell",
+            "share",
+        ],
+    ));
+    frames.extend(frame(
+        "script",
+        &[
+            "if (typeof $share !== 'undefined' || typeof $guestTimeout !== 'undefined') throw 1",
+            "a.js",
+            "default",
+        ],
+    ));
+    let output = send(&frames);
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"timeout\nok\nok\n");
+}
+
 fn frame(mode: &str, parts: &[&str]) -> Vec<u8> {
     let mut payload = mode.as_bytes().to_vec();
     for part in parts {
@@ -321,6 +416,123 @@ fn static_attributes_preserve_phase_and_capability() {
             expected
         );
     }
+}
+
+/// Exact host names grant only an empty JS module. They cannot authorize
+/// relative paths, different types or any neighboring bare specifier.
+#[test]
+fn empty_bare_modules_are_explicit() {
+    for (body, expected) in [
+        (
+            "const a = await import(''); if (a !== await import('') || a === await import('x') || Object.keys(a).length) throw 1;",
+            "ok\n",
+        ),
+        ("await import('./x');", "unsupported\n"),
+        ("await import('y');", "unsupported\n"),
+        (
+            "await import('x', {with: {type: 'text'}});",
+            "unsupported\n",
+        ),
+        ("await import('x'); Promise.reject(1);", "unsupported\n"),
+    ] {
+        assert_eq!(
+            request_parts(
+                "module",
+                &[
+                    body,
+                    "root.js",
+                    "default",
+                    "module-empty",
+                    "",
+                    "module-empty",
+                    "x"
+                ]
+            ),
+            expected
+        );
+    }
+}
+
+/// An opposing assertion can classify a raw failure, never turn it
+/// into a pass. Count completed checks and veto any stray replay jobs.
+#[test]
+fn conflict_controls() {
+    let check =
+        |source, replay| request_parts("witness", &[source, "a.js", replay, "1", "default"]);
+    let rejected = "Promise.reject(1)";
+    let replay = "var $witnesses = 0; Promise.resolve().then(() => ++$witnesses);";
+    assert_eq!(
+        check(rejected, replay),
+        "verified single unhandled rejection\n"
+    );
+    assert_eq!(
+        check("Promise.reject(1); Promise.reject(2);", replay),
+        "verified multiple unhandled rejections\n"
+    );
+    assert_eq!(check("0", replay), "ok\n");
+    assert_eq!(check("throw new TypeError();", replay), "throw TypeError\n");
+    for failed in [
+        "0",
+        "var $witnesses = 2;",
+        "var $witnesses = 1; throw 0;",
+        "var $witnesses = 1; Promise.reject(1);",
+        "/*",
+    ] {
+        let result = check(rejected, failed);
+        assert!(!result.starts_with("verified") && !result.starts_with("ok"));
+    }
+    assert_eq!(
+        request_parts("async-witness", &[rejected, "a.js", replay, "1", "default"]),
+        "failure\n"
+    );
+}
+
+/// Intentional rejections need a witnessed call and the right reason.
+/// A stray identical rejection, a different captured promise, a failed
+/// assertion or an absent completion signal must veto the witness.
+#[test]
+fn rejection_witnesses_do_not_hide_failures() {
+    let original = "Promise.reject(1);";
+    let capture = "globalThis.$rejected = Promise.reject(1);";
+    let check = "p => p.then(() => false, reason => reason === 1)";
+    let run = |mode, source, replay| {
+        request_parts(
+            mode,
+            &[
+                source,
+                "root.js",
+                replay,
+                check,
+                "default",
+                "harness/marker.js",
+                "void '$rejected';",
+            ],
+        )
+    };
+    let verified = "ok checked-rejection\n";
+    assert_eq!(run("rejection", original, capture), verified);
+    for (source, replay) in [
+        ("Promise.reject(1); Promise.reject(1)", capture),
+        ("Promise.resolve(1)", capture),
+        ("Promise.reject(2)", capture),
+        ("Promise.reject(1); throw 1", capture),
+        (
+            original,
+            "Promise.reject(1); globalThis.$rejected = Promise.resolve(1)",
+        ),
+        (
+            original,
+            "Promise.resolve(1); globalThis.$rejected = Promise.reject(1)",
+        ),
+        (original, "globalThis.$rejected = Promise.reject(2)"),
+        (
+            original,
+            "globalThis.$rejected = Promise.reject(1); Promise.reject(1)",
+        ),
+    ] {
+        assert_ne!(run("rejection", source, replay), verified);
+    }
+    assert_ne!(run("async-rejection", original, capture), verified);
 }
 
 /// A supplied file has distinct identities as JavaScript and as text.
@@ -629,9 +841,9 @@ fn dynamic_fixture_identity() {
 #[test]
 fn dynamic_overlap() {
     for dependency in ["import './c.js';", "import('./c.js');"] {
-        for finish in [
-            "print('Test262:AsyncTestComplete')",
-            "throw new TypeError()",
+        for (finish, expected) in [
+            ("print('Test262:AsyncTestComplete')", "ok\n"),
+            ("throw new TypeError()", "throw TypeError\n"),
         ] {
             let source = format!("import('./a.js'); import('./b.js'); {finish}");
             assert_eq!(
@@ -646,17 +858,17 @@ fn dynamic_overlap() {
                         "./b.js",
                         dependency,
                         "./c.js",
-                        "globalThis.ran = true;",
+                        "if (globalThis.ran) throw 17; globalThis.ran = true;",
                     ]
                 ),
-                "unsupported\n",
+                expected,
                 "{dependency} {finish}"
             );
         }
     }
     assert_eq!(
         request_parts("module", &["import('./root.js')", "root.js", "default"],),
-        "unsupported\n"
+        "ok\n"
     );
     assert_eq!(
         request_parts(
@@ -1131,7 +1343,7 @@ fn host_script() {
     );
     assert_eq!(raw("$262.evalScript('/*')"), "throw SyntaxError\n");
     assert_eq!(raw("$262.evalScript(7)"), "throw TypeError\n");
-    assert_eq!(raw("$262.gc()"), "throw Error\n");
+    assert_eq!(raw("$262.gc()"), "ok\n");
     assert_eq!(
         raw("try { $262.evalScript('$262.agent.getReport()') } catch(e) {}"),
         "unsupported\n"
@@ -1903,5 +2115,32 @@ fn join_failure_retains_parent_completion() {
         output.stderr,
         b"request 1: agent never received broadcast after ok\n\
           request 2: agent never received broadcast after throw RangeError\n"
+    );
+}
+
+/// The selected type separates two imports of the same bytes. Collect
+/// enumerable entries once and reject unknown keys before loading.
+#[test]
+fn dynamic_module_types() {
+    let source = r"
+        let seen = 0;
+        const attrs = {get type() { ++seen; return 'json' }};
+        const p = import('./a.json', {with: attrs});
+        if (seen !== 1) throw 1;
+        const q = import('./a.json', {with: {type: 'text'}});
+        const r = import('./a.json', {with: {type: 'json'}});
+        const bad = import('./a.json', {with: {other: 'json'}}).then(
+            () => { throw 2; }, e => { if (!(e instanceof TypeError)) throw 3; });
+        Promise.all([p,q,r,bad]).then(([a,b,c]) => {
+            if (a !== c || a === b || a.default !== 17 || b.default !== '17')
+                throw 4;
+            print('Test262:AsyncTestComplete');
+        });";
+    assert_eq!(
+        request_parts(
+            "async-script",
+            &[source, "root.js", "default", "./a.json", "17"]
+        ),
+        "ok\n"
     );
 }

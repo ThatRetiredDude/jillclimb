@@ -21,16 +21,14 @@ impl Wide {
         Self(JIS_LEAD, trail)
     }
 
-    /// UTS #10 table 16. Ranges contain only assigned Unicode 18 siniform
+    /// UTS #10 table 16. Ranges contain only assigned Unicode 17 siniform
     /// characters and unified Han. Other points include lone surrogate units.
     pub fn implicit(point: u32) -> Option<Self> {
         let (lead, origin): (u16, u32) = match point {
-            0x17000..=0x187ff | 0x18d00..=0x18d20 => (0xfb00, 0x17000),
+            0x17000..=0x187ff | 0x18d00..=0x18d1e => (0xfb00, 0x17000),
             0x18800..=0x18aff | 0x18d80..=0x18df2 => (0xfb01, 0x18800),
             0x1b170..=0x1b2fb => (0xfb02, 0x1b170),
-            0x18b00..=0x18cda | 0x18cff => (0xfb03, 0x18b00),
-            0x18e00..=0x19191 | 0x191a0..=0x191d2 => (0xfb04, 0x18e00),
-            0x3d000..=0x3fc3f => (0xfb05, 0x3d000),
+            0x18b00..=0x18cd5 | 0x18cff => (0xfb03, 0x18b00),
             0x4e00..=0x9fff
             | 0xfa0e..=0xfa0f
             | 0xfa11
@@ -41,7 +39,7 @@ impl Wide {
             | 0xfa27..=0xfa29 => (0xfb40, 0),
             0x3400..=0x4dbf
             | 0x20000..=0x2a6df
-            | 0x2a700..=0x2b81e
+            | 0x2a700..=0x2b81d
             | 0x2b820..=0x2cead
             | 0x2ceb0..=0x2ebe0
             | 0x2ebf0..=0x2ee5d

@@ -70,13 +70,9 @@ const SCRIPTS: [(&str, Checks); 4] = [
             output: "1135377: Implement RegExp unicode flag -- Pattern match should start from \
                 lead surrogate when lastIndex points corresponding trail surrogate.\n PASSED! \n",
             skip_if: None,
-            // RegExpBuiltinExec maps both code units to the same character
-            // for matching. It converts the end back to a code unit index
-            // but reports the original start. The upstream expects the
-            // complete pair at index 0, as observed by the pinned engines.
-            // https://tc39.es/ecma262/#sec-regexpbuiltinexec
-            // https://github.com/tc39/ecma262/issues/128
-            dispute: Some("tc39/ecma262#128, start index inside a surrogate pair"),
+            // Require the complete pair at index 0, as the upstream
+            // assertions and all three pinned engines do (tc39/ecma262#128).
+            dispute: None,
         },
     ),
 ];

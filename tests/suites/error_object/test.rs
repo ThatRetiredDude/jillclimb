@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use jillclimb_bootstrap::initialize;
-use jillclimb_error_object::{Aggregate, Details, Diagnostic, suppressed};
+use jillclimb_error_object::{Aggregate, Details, Diagnostic, TypeMessage, suppressed};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
@@ -107,6 +107,40 @@ fn publication_boundaries() {
             assert_eq!(heap.slot_count().unwrap(), before);
         }
     }
+}
+
+/// Assembling a diagnostic never publishes a string or an error on
+/// interrupted work. Retry at each fuel cutoff without bootstrapping again.
+#[test]
+fn diagnostic_cutoffs() {
+    let mut policy = Policy::permissive();
+    let mut budget = Budget::new(&policy);
+    let mut heap = ready(initialize(&Local, &mut budget)).unwrap();
+    let value = Value::Symbol(heap.well_known(WellKnownSymbol::Iterator).unwrap());
+    let count = heap.slot_count().unwrap();
+    for fuel in 0..1024 {
+        policy.set(Resource::Fuel, Limit::Finite(fuel));
+        let message = TypeMessage {
+            before: "[",
+            value,
+            after: "]",
+        };
+        match ready(message.create(&Local, &mut Budget::new(&policy), &mut heap)) {
+            Ok(id) => {
+                let Some(Value::String(text)) = field(&heap, &mut budget, id, "message") else {
+                    panic!("missing message")
+                };
+                assert_eq!(
+                    heap.string(text).unwrap(),
+                    &b"[Symbol(Symbol.iterator)]".map(u16::from)
+                );
+                return;
+            }
+            Err(Fault::Exhausted(Resource::Fuel)) => assert_eq!(heap.slot_count().unwrap(), count),
+            error => panic!("unexpected {error:?}"),
+        }
+    }
+    panic!("no successful diagnostic");
 }
 
 /// A forged handle that would coincide with the new error must fail

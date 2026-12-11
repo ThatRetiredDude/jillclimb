@@ -38,6 +38,35 @@ impl Value {
     }
 }
 
+/// Host-selected identity of one module in a realm, stable across
+/// snapshots. Equal images can still represent distinct modules.
+/// This identity carries no authority to resolve a request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModuleIdentity(pub u64);
+
+/// Interned parts of a dynamic module request. The absence of a type
+/// differs from every explicit type, including an empty string.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ModuleName {
+    pub specifier: StringId,
+    pub module_type: Option<StringId>,
+}
+
+impl ModuleName {
+    pub const fn source(specifier: StringId) -> Self {
+        Self {
+            specifier,
+            module_type: None,
+        }
+    }
+}
+
+impl From<StringId> for ModuleName {
+    fn from(specifier: StringId) -> Self {
+        Self::source(specifier)
+    }
+}
+
 /// The two ECMAScript property key types.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PropertyKey {

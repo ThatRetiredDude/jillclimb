@@ -1,6 +1,8 @@
 """Independent accounting for supplemental test profiles."""
 
 load("//build:rust.bzl", "host_test")
+load("//tests/conformance:catalog.bzl", "describe")
+load("//tests/conformance:exceptions.bzl", "exception_table")
 load("//tests/conformance:resources.bzl", "upstream_resources")
 
 def _baseline_impl(ctx):
@@ -36,10 +38,11 @@ _strict_test = rule(
     attrs = {"normal": attr.label(mandatory = True)},
 )
 
-def additional_suite(name, src, count, digest, known_failures = ["*"], shards = 1, size = "large", paths = {}, data = [], compile_data = [], deps = []):
+def additional_suite(name, src, title, fixtures, count, digest, known_failures = [], shards = 1, size = "large", paths = {}, data = [], compile_data = [], deps = [], exceptions = {}):
     """Require the same ordered inventory, fixtures and failures in both modes."""
-    if name != native.package_name().split("/")[-1] or shards < 1 or shards > count:
-        fail("invalid profile name, shards or count")
+    if shards < 1 or shards > count:
+        fail("invalid profile shards or count")
+    describe(name + "_strict", title, count, shards)
     if len(digest) != 64 or [c for c in digest.elems() if c not in "0123456789abcdef"]:
         fail("expected lowercase SHA-256 of ordered LF-terminated IDs")
     if type(known_failures) == "string":
@@ -48,8 +51,9 @@ def additional_suite(name, src, count, digest, known_failures = ["*"], shards = 
         _baseline(name = name + "_baseline", entries = known_failures)
         baseline = ":" + name + "_baseline"
 
-    repo = "@additional_" + name + "//:"
+    repo = fixtures + "//:"
     files = {"BASELINE": baseline, "UPSTREAM": repo + "manifest.tsv"}
+    files["SUITE_EXCEPTIONS"] = exception_table(name, exceptions)
     resources = upstream_resources(1)
     env = {
         "CASE_COUNT": str(count),

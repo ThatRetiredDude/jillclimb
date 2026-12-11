@@ -74,9 +74,11 @@ impl Request {
         Ok(Complete(Return(result)))
     }
 
-    fn status<H>(
+    async fn status<H>(
         self,
-        heap: &Heap<H>,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
         id: ObjectId,
         status: bool,
     ) -> Result<CallStep<Resume>, Fault<H::Error>>
@@ -85,7 +87,13 @@ impl Request {
     {
         let (level, test) = match self {
             Self::IsExtensible => return Ok(Complete(Return(Value::Boolean(status)))),
-            Self::Prevent | Self::Set(_) if !status => return Ok(TYPE_ERROR),
+            Self::Prevent | Self::Set(_) if !status => {
+                let message = jillclimb_error_object::Diagnostic::Type(
+                    "Object's [[PreventExtensions]] method returned false",
+                );
+                let error = pin!(message.create(host, budget, heap)).await?;
+                return Ok(Complete(Throw(Value::Object(error))));
+            }
             Self::Prevent => return Ok(Complete(Return(Value::Object(id)))),
             Self::Test(_) if status => return Ok(FALSE),
             Self::Test(level) => (level, true),
@@ -211,7 +219,7 @@ where
             let Value::Boolean(status) = value else {
                 return Err(Fault::InvalidState);
             };
-            return request.status(heap, id, status);
+            return pin!(request.status(host, budget, heap, id, status)).await;
         }
         Phase::Keys(plan) => Scan {
             plan,

@@ -190,6 +190,27 @@ impl Realm {
         value
     }
 
+    fn diagnostic(&mut self, outcome: BuiltinStep, expected: &str) {
+        let BuiltinStep::Throw(Value::Object(error)) = outcome else {
+            panic!("expected a diagnostic, got {outcome:?}");
+        };
+        assert_eq!(
+            self.heap.prototype(error).unwrap(),
+            Some(self.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+        );
+        let Kind::Data {
+            value: Value::String(message),
+            ..
+        } = self.descriptor(error, "message").unwrap().kind
+        else {
+            panic!()
+        };
+        assert_eq!(
+            String::from_utf16(self.heap.string(message).unwrap()).unwrap(),
+            expected
+        );
+    }
+
     fn items(&mut self, value: Value) -> Vec<Value> {
         let Value::Object(array) = value else {
             panic!()
@@ -1908,7 +1929,11 @@ fn proxy_prototype_setters() {
             else {
                 panic!()
             };
-            assert_eq!(outcome, if applied { Return(success) } else { TYPE_ERROR });
+            if applied {
+                assert_eq!(outcome, Return(success));
+            } else {
+                r.diagnostic(outcome, "Object's [[SetPrototypeOf]] method returned false");
+            }
         }
     }
 }
@@ -2052,7 +2077,10 @@ fn proxy_integrity_short_circuits() {
         let CallStep::Complete(outcome) = r.resume(next, call, Ok(Value::Boolean(false))) else {
             panic!()
         };
-        assert_eq!(outcome, TYPE_ERROR);
+        r.diagnostic(
+            outcome,
+            "Object's [[PreventExtensions]] method returned false",
+        );
     }
     let step = r.begin(ObjectMethod::Seal, call);
     let next = r.request(step, Intrinsic::ReflectPreventExtensions, &[target]);
@@ -2182,7 +2210,14 @@ fn proxy_single_property() {
         let CallStep::Complete(outcome) = r.resume(next, call, Ok(Value::Boolean(applied))) else {
             panic!()
         };
-        assert_eq!(outcome, if applied { Return(proxy) } else { TYPE_ERROR });
+        if applied {
+            assert_eq!(outcome, Return(proxy));
+        } else {
+            r.diagnostic(
+                outcome,
+                "Object's [[DefineOwnProperty]] method returned false",
+            );
+        }
     }
     let getter = Value::Object(r.heap.intrinsic(Intrinsic::Object).unwrap());
     let call = Call {

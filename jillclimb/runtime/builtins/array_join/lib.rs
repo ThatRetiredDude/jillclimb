@@ -22,6 +22,8 @@ use jillclimb_view_access::Views;
 
 const TYPE_ERROR: Step = Step::Run(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type)));
 
+const NOT_CALLABLE: &str = "The value of the property 'toLocaleString' is not a Function object";
+
 type Step = WorkStep<Resume>;
 
 #[derive(Clone, Copy, Debug)]
@@ -131,16 +133,21 @@ impl Join {
                     Input::Locale(element, method)
                 }
                 Input::Locale(element, method) => {
-                    let Value::Object(callee) = method else {
-                        return Ok(TYPE_ERROR);
+                    let callee = if let Value::Object(id) = method
+                        && heap.kind(id)?.is_callable()
+                    {
+                        id
+                    } else {
+                        return pin!(type_error(host, budget, heap, NOT_CALLABLE)).await;
                     };
-                    if !heap.kind(callee)?.is_callable() {
-                        return Ok(TYPE_ERROR);
-                    }
                     return Ok(invoke(
                         callee,
                         element,
-                        Arguments::Two([call.arg(0), call.arg(1)]),
+                        if heap.has_intl() {
+                            Arguments::Two([call.arg(0), call.arg(1)])
+                        } else {
+                            Arguments::None
+                        },
                         Phase::Collect(self, Next::LocaleResult),
                     ));
                 }
@@ -295,6 +302,15 @@ where
         return Err(Fault::Unsupported);
     }
     let Some(mut receiver) = Receiver::new(call.receiver) else {
+        if method == ArrayMethod::ToLocaleString {
+            return pin!(type_error(
+                host,
+                budget,
+                heap,
+                "Array.prototype.toLocaleString: 'this' is null or undefined"
+            ))
+            .await;
+        }
         return Ok(TYPE_ERROR);
     };
     if method == ArrayMethod::ToString {
@@ -520,4 +536,20 @@ const fn invoke(callee: ObjectId, receiver: Value, args: Arguments, next: Phase)
 
 const fn returned(value: Value) -> Step {
     Step::Run(CallStep::Complete(BuiltinStep::Return(value)))
+}
+
+async fn type_error<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    message: &'static str,
+) -> Result<Step, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let diagnostic = jillclimb_error_object::Diagnostic::Type(message);
+    let id = pin!(diagnostic.create(host, budget, heap)).await?;
+    Ok(Step::Run(CallStep::Complete(BuiltinStep::Throw(
+        Value::Object(id),
+    ))))
 }

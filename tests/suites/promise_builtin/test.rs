@@ -1378,7 +1378,7 @@ fn import_jobs_require_a_loader_and_issue_once() {
         let load = Import {
             promise: id,
             referrer: 1,
-            specifier,
+            name: jillclimb_value::ModuleName::source(specifier),
         };
         ready(i.jobs.reserve(&Local, &mut i.budget)).unwrap();
         i.jobs.import(&Local, &mut i.budget, &mut p, load).unwrap();

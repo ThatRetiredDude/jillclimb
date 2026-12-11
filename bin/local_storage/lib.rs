@@ -14,7 +14,7 @@ use jillclimb_interpreter::{FuelLock, FuelState, Lock};
 /// adds their names, as in `; imports, realms, scripts, clock, entropy`.
 /// In the storage form, `stack = custom` and `environments = custom`
 /// select independent providers.
-/// Include `sources` when supplying a separate guest source provider.
+/// Include `callers`, `sources`, `bigints` or `json` to supply that provider separately.
 #[macro_export]
 macro_rules! implement_storage {
     ($host:ty $(; $($service:ident),+)?) => {
@@ -97,13 +97,15 @@ macro_rules! implement_storage {
             );
         }
 
-        impl jillclimb_interpreter::BigIntHost for $host {
-            $storage!(BigIntBuffer, bigint_buffer, u32);
-        }
+        $crate::implement_storage!(@bigints $host => $storage $($(; $service)+)?);
 
         $crate::implement_storage!(@collections $host => $storage $($(; $service)+)?);
 
         $crate::implement_storage!(@environment $host => $storage $($(; $service)+)?);
+
+        impl jillclimb_interpreter::ModuleStateHost for $host {
+            $storage!(ModuleStateBuffer,module_state_buffer,jillclimb_interpreter::ModuleStateSlot);
+        }
 
         impl jillclimb_interpreter::ProgramHost for $host {
             $storage!(
@@ -117,11 +119,10 @@ macro_rules! implement_storage {
             $storage!(JobBuffer, job_buffer, jillclimb_interpreter::JobSlot);
         }
 
-        impl jillclimb_interpreter::JsonHost for $host {
-            $storage!(JsonBuffer, json_buffer, jillclimb_interpreter::JsonRecord);
-        }
+        $crate::implement_storage!(@json $host => $storage $($(; $service)+)?);
 
         $crate::implement_storage!(@stack $host => $storage $($(; $service)+)?);
+        $crate::implement_storage!(@callers $host => $storage $($(; $service)+)?);
 
         impl jillclimb_interpreter::Runtime for $host {
             type Lock<T: Send> = $crate::RealmSlot<T>;
@@ -156,8 +157,23 @@ macro_rules! implement_storage {
         }
     };
 
+    (@bigints $host:ty => $storage:path; bigints $(; $rest:ident)*) => {};
+    (@bigints $host:ty => $storage:path) => {
+        impl jillclimb_interpreter::BigIntHost for $host {
+            $storage!(BigIntBuffer, bigint_buffer, u32);
+        }
+    };
+    (@json $host:ty => $storage:path; json $(; $rest:ident)*) => {};
+    (@json $host:ty => $storage:path) => {
+        impl jillclimb_interpreter::JsonHost for $host {
+            $storage!(JsonBuffer, json_buffer, jillclimb_interpreter::JsonRecord);
+        }
+    };
+    (@service json) => {};
+    (@service bigints) => {};
     (@service sources) => {};
     (@service stack = custom) => {};
+    (@service callers) => {};
     (@service environments = custom) => {};
     (@service entropy) => {};
     (@service clock) => {};
@@ -245,9 +261,20 @@ macro_rules! implement_storage {
     };
 
     (@stack $host:ty => $storage:path; stack $(; $rest:ident)*) => {};
+    (@callers $host:ty => $storage:path; stack $(; $rest:ident)*) => {};
+    (@callers $host:ty => $storage:path; callers $(; $rest:ident)*) => {};
     (@environment $host:ty => $storage:path; environments $(; $rest:ident)*) => {};
     (@$provider:ident $host:ty => $storage:path; $skip:ident $(; $rest:ident)*) => {
         $crate::implement_storage!(@$provider $host => $storage $(; $rest)*);
+    };
+
+    (@callers $host:ty => $storage:path) => {
+        impl<C: Copy + Send> jillclimb_interpreter::StackHost<C> for $host {
+            type Callers = Self;
+            fn frame_provider(&self) -> &Self::Callers {
+                self
+            }
+        }
     };
 
     (@stack $host:ty => $storage:path) => {
@@ -268,13 +295,6 @@ macro_rules! implement_storage {
             type StackError = <Self as jillclimb_interpreter::Host>::Error;
             type Values = Self;
             fn register_provider(&self) -> &Self::Values {
-                self
-            }
-        }
-
-        impl<C: Copy + Send> jillclimb_interpreter::StackHost<C> for $host {
-            type Callers = Self;
-            fn frame_provider(&self) -> &Self::Callers {
                 self
             }
         }

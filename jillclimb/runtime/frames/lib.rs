@@ -10,7 +10,7 @@ use core::ops::Range;
 use core::pin::pin;
 
 use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop};
-use jillclimb_value::Value;
+use jillclimb_value::{ObjectId, Value};
 
 pub use jillclimb_registers::{RegisterAccess, RegisterBuffer, RegisterHost};
 
@@ -38,6 +38,20 @@ where
     type Callers: FrameHost<C, Error: Into<Self::StackError>>;
 
     fn frame_provider(&self) -> &Self::Callers;
+
+    /// An optional language-level bound for a call that needs a new
+    /// frame. Storage credit and parked frames are independent of it.
+    fn call_limit(&self) -> Option<CallLimit> {
+        None
+    }
+}
+
+/// A call at this active depth throws a fresh `RangeError`. Shells with a
+/// distinct stack error can supply a prototype from this instance.
+#[derive(Clone, Copy, Debug)]
+pub struct CallLimit {
+    pub depth: usize,
+    pub prototype: Option<ObjectId>,
 }
 
 /// Stack type selected at the runtime boundary. Unrelated services have
@@ -84,6 +98,10 @@ where
 
     pub const fn is_empty(&self) -> bool {
         self.depth == 0
+    }
+
+    pub const fn depth(&self) -> usize {
+        self.depth
     }
 
     /// Push a guest function or a resumable builtin. All growth is charged
@@ -436,8 +454,36 @@ where
     pub fn nearest(
         &mut self,
         host: &impl Cancellation,
-        select: impl Fn(&C) -> bool,
+        select: impl FnMut(&C) -> bool,
     ) -> Result<Option<&mut C>, Fault<E>> {
+        Ok(self
+            .find_frame(host, select)?
+            .and_then(|frame| frame.context.as_mut()))
+    }
+
+    /// Borrow only the original arguments of the nearest matching activation.
+    /// Registers and the argument windows of unrelated frames remain private.
+    pub fn arguments_of(
+        &mut self,
+        host: &impl Cancellation,
+        select: impl FnMut(&C) -> bool,
+    ) -> Result<Option<LiveArguments<'_>>, Fault<E>> {
+        let Some(frame) = self.find_frame(host, select)? else {
+            return Ok(None);
+        };
+        let range = frame.args_start..frame.args_end;
+        let values = self.values.slots_mut()?.get(range).ok_or(Fault::Capacity)?;
+        Ok(Some(LiveArguments {
+            budget: self.budget,
+            values,
+        }))
+    }
+
+    fn find_frame(
+        &mut self,
+        host: &impl Cancellation,
+        mut select: impl FnMut(&C) -> bool,
+    ) -> Result<Option<&mut Frame<C>>, Fault<E>> {
         let Some(saved) = self.depth.checked_sub(1) else {
             self.budget.poll(host).map_err(Stop::fault)?;
             return Ok(None);
@@ -451,9 +497,9 @@ where
             self.budget
                 .spend(host, Resource::Fuel, 1)
                 .map_err(Stop::fault)?;
-            let context = frame.context.as_mut().ok_or(Fault::InvalidState)?;
+            let context = frame.context.as_ref().ok_or(Fault::InvalidState)?;
             if select(context) {
-                return Ok(Some(context));
+                return Ok(Some(frame));
             }
         }
         Ok(None)
@@ -521,6 +567,11 @@ pub struct View<'a, C> {
     pub context: &'a mut C,
     pub registers: &'a mut [Value],
     pub arguments: &'a [Value],
+}
+
+pub struct LiveArguments<'a> {
+    pub budget: &'a mut Budget,
+    pub values: &'a [Value],
 }
 
 #[derive(Clone, Copy, Debug)]

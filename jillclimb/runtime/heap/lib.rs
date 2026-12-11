@@ -57,6 +57,7 @@ pub trait HeapHost: Host {
 }
 
 pub struct Heap<H: HeapHost> {
+    intl: bool,
     slots: Storage<H::HeapSlots>,
     units: Storage<H::StringUnits>,
     work: Work<H::HeapSlots>,
@@ -111,6 +112,7 @@ impl<H: HeapHost> Heap<H> {
 impl<H: HeapHost> Heap<H> {
     pub const fn new() -> Self {
         Self {
+            intl: true,
             slots: Storage::empty(),
             units: Storage::empty(),
             work: Work::new(),
@@ -128,6 +130,17 @@ impl<H: HeapHost> Heap<H> {
             },
             floor: None,
         }
+    }
+
+    pub const fn without_intl() -> Self {
+        let mut heap = Self::new();
+        heap.intl = false;
+        heap
+    }
+
+    /// Realm configuration survives global mutations and snapshot restore.
+    pub const fn has_intl(&self) -> bool {
+        self.intl
     }
 
     /// Ensure space for these many *additional* slots and UTF-16 units.
@@ -167,6 +180,27 @@ impl<H: HeapHost> Heap<H> {
         }
         guard.keep();
         Ok(())
+    }
+
+    /// Move published objects and strings, dropping unpublished cells and
+    /// slack. An embedder can hold any public handle across a host call.
+    /// Those handles are conservative roots and keep their slot numbers.
+    pub async fn collect(&mut self, host: &H, budget: &mut Budget) -> Result<(), Fault<H::Error>> {
+        if self.floor.is_some() || self.cursor.replacements != 0 {
+            return Err(Fault::InvalidState);
+        }
+        let old = byte_size(self.slots.capacity(), self.units.capacity())?;
+        let mut guard = budget
+            .reserve_live(host, Resource::MemoryBytes, 0)
+            .map_err(Stop::fault)?;
+        let fresh =
+            pin!(self.replacement(host, &mut guard, self.cursor.slots, self.cursor.units)).await?;
+        self.slots = fresh.slots;
+        self.units = fresh.units;
+        let retired = guard.release(Resource::MemoryBytes, old);
+        guard.keep();
+        retired?;
+        budget.check(host)
     }
 
     /// Plan both buffers against the same peak before reserving storage.
@@ -247,6 +281,7 @@ impl<H: HeapHost> Heap<H> {
         let fresh = pin!(self.replacement(host, &mut guard, slots, units)).await?;
         guard.keep();
         Ok(Self {
+            intl: self.intl,
             slots: fresh.slots,
             units: fresh.units,
             work: Work::new(),
@@ -3392,7 +3427,7 @@ impl<H: HeapHost> Heap<H> {
             };
             record.write(out)?;
         }
-        Ok(())
+        out.flag(self.intl)
     }
 
     /// A standalone heap cannot contain references to other stores.
@@ -3471,6 +3506,7 @@ impl<H: HeapHost> Heap<H> {
                 },
             );
         }
+        heap.intl = input.flag()?;
         memory.check(host)?;
         memory.keep();
         Ok(heap)

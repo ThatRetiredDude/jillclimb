@@ -87,7 +87,7 @@ fn tables(xml: Sources<'_>, rules: &str, primary: &str) {
             long.field("standard", "alt", None)
         })
         .unwrap();
-    check(&utc, 26);
+    check(&utc, 27);
     println!("utc: {utc:?},");
     let gmt = xml
         .iter()

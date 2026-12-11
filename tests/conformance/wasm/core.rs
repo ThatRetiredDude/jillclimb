@@ -584,6 +584,13 @@ fn suite(cached: bool) {
     assert_eq!(counts.failures, 0);
     assert_eq!(counts.snapshots, if cached { 520 } else { 0 });
     assert_eq!(counts.imports, if cached { 2547 } else { 0 });
+    let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR").unwrap();
+    let name = if cached {
+        "cached-assertions"
+    } else {
+        "assertions"
+    };
+    fs::write(Path::new(&dir).join(name), counts.assertions.to_string()).unwrap();
 }
 
 /// All pinned scripts and assertions must run without skips or expected failures.

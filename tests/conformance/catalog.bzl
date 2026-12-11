@@ -1,0 +1,74 @@
+"""Use the same suite lists and pinned inventories for testing and reporting."""
+
+load("//tests/conformance/additional:profiles.bzl", "STRICT_PROFILES")
+
+PRIMARY = [
+    "//tests/conformance:test262",
+    "//tests/conformance:parser",
+    "//tests/conformance:json",
+    "//tests/conformance:promises",
+    "//tests/conformance:normalization",
+    "//tests/conformance:segmentation",
+    "//tests/conformance/wasm:core",
+    "//tests/conformance/wasm_js:api",
+]
+
+_Profile = provider(fields = ["entry"])
+
+def _profile_impl(ctx):
+    return [_Profile(entry = {
+        "label": ctx.attr.test_label,
+        "title": ctx.attr.title,
+        "shards": ctx.attr.shards,
+        "count": ctx.attr.count,
+        "proposals": ctx.attr.proposals,
+        "count_files": ctx.attr.count_files,
+    })]
+
+_profile = rule(
+    implementation = _profile_impl,
+    attrs = {
+        "test_label": attr.string(mandatory = True),
+        "title": attr.string(mandatory = True),
+        "shards": attr.int(),
+        "count": attr.int(),
+        "proposals": attr.int(),
+        "count_files": attr.string_list(),
+    },
+)
+
+def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = []):
+    """Register a case inventory or mandatory, independently counted replays."""
+    if bool(count) == bool(count_files) or not title:
+        fail("expected a title and either a case count or assertion counts")
+    if count_files:
+        if shards != 1 or proposals or len({f: True for f in count_files}) != len(count_files):
+            fail("expected distinct assertion counts from one unsharded suite")
+    elif not (0 <= proposals and proposals < count and 1 <= shards and shards <= count):
+        fail("invalid case or shard counts")
+    _profile(
+        name = name + "_profile",
+        test_label = "//%s:%s" % (native.package_name(), name),
+        title = title,
+        count = count,
+        shards = shards,
+        proposals = proposals,
+        count_files = count_files,
+        visibility = ["//tests/conformance/report:__pkg__"],
+    )
+
+def _catalog_impl(ctx):
+    entries = [target[_Profile].entry for target in ctx.attr.profiles]
+    output = ctx.actions.declare_file(ctx.label.name + ".json")
+    ctx.actions.write(output, json.encode(entries))
+    return [DefaultInfo(files = depset([output]))]
+
+catalog = rule(
+    implementation = _catalog_impl,
+    attrs = {
+        "profiles": attr.label_list(
+            default = [p + "_profile" for p in PRIMARY + STRICT_PROFILES],
+            providers = [_Profile],
+        ),
+    },
+)

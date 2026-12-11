@@ -5,10 +5,6 @@ additional_suite(
     src = "test.rs",
     count = 39,
     digest = "85ad0af58603fc3d4e7dcf07b039885013cdd62da3fa75964636cfbfbed8888a",
-    known_failures = [
-        "test/hermes/bigint-binary-exponentiate.js",
-        "test/hermes/bigint-prototype-tolocalestring.js",
-        "test/hermes/for-of-close-1.js",
-        "test/hermes/regress-bigint-trunc.js",
-    ],
+    fixtures = "@additional_hermes",
+    title = "Hermes",
 )

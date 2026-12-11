@@ -96,6 +96,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         match mode {
             b"success" => writeln!(output, "ok")?,
+            b"verified" => match ordinal {
+                1 => writeln!(output, "verified throw Test262Error")?,
+                5 => writeln!(output, "verified single unhandled rejection")?,
+                9 => writeln!(output, "verified multiple unhandled rejections")?,
+                _ => writeln!(output, "verified failure")?,
+            },
             b"throw" => writeln!(output, "throw TypeError")?,
             b"timeout" => writeln!(output, "timeout")?,
             b"parse" => writeln!(output, "parse SyntaxError")?,
@@ -144,6 +150,13 @@ fn probe(total: u8, control: Option<&str>) -> jillclimb_harness::Result<()> {
     };
     for ordinal in 1..=count {
         if ordinal == count && control == Some("skipped") {
+            continue;
+        }
+        if matches!(control, Some("witness" | "invalid-witness"))
+            && (matches!(ordinal, 1 | 5 | 9)
+                || (ordinal == 13 && control == Some("invalid-witness")))
+        {
+            suite.submit("verified", &[b"\0\xff\n", b""], ordinal.to_string(), "ok")?;
             continue;
         }
         if matches!(control, Some("prerequisites" | "disputes")) {

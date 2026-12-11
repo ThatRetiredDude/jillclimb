@@ -186,6 +186,69 @@ fn probe(
     Ok(child)
 }
 
+/// Every shard checks all declarations. Only the owner reports the
+/// matched exception, and a timeout cannot match even verbatim.
+#[test]
+fn sharded_exceptions() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("exceptions");
+    fs::create_dir(&dir)?;
+    let table = dir.join("table");
+    let row = "1\tCONFLICT\tok 1\tOpposing expectation\n";
+    fs::write(&table, row)?;
+    let run = |index, mode: &str| -> Result<_> {
+        Ok(probe(&dir, index, SMALL)?
+            .env("SUITE_EXCEPTIONS", &table)
+            .env("JILLCLIMB_STRICT", "1")
+            .arg(mode)
+            .output()?)
+    };
+    for index in 0..SMALL.0 {
+        let output = run(index, "failure")?;
+        assert!(output.status.success(), "{output:?}");
+        let evidence = fs::read_to_string(dir.join("exceptions.tsv"))?;
+        assert_eq!(evidence.ends_with(row), index == 0);
+    }
+    fs::write(&table, row.replacen('1', "absent", 1))?;
+    assert!(!run(1, "failure")?.status.success());
+    fs::write(&table, row.replace("ok 1", "timeout"))?;
+    assert!(!run(0, "timeout")?.status.success());
+    assert!(fs::read_to_string(dir.join("results.tsv"))?.contains("1\tFAIL\ttimeout"));
+    Ok(())
+}
+
+/// Only the three witnessed guest outcomes can cross the worker boundary.
+/// They remain raw mismatches under a strict target.
+#[test]
+fn witnessed_exceptions() -> Result<()> {
+    let dir = Path::new(&env::var("TEST_TMPDIR")?).join("witnesses");
+    fs::create_dir(&dir)?;
+    let table = dir.join("table");
+    let rows = "1\tCONFLICT\tverified throw Test262Error\tHarness assertion\n\
+        5\tCONFLICT\tverified single unhandled rejection\tCompletion value\n\
+        9\tCONFLICT\tverified multiple unhandled rejections\tCaller access\n";
+    fs::write(&table, rows)?;
+    let run = |mode: &str| -> Result<_> {
+        Ok(probe(&dir, 0, SMALL)?
+            .env("SUITE_EXCEPTIONS", &table)
+            .env("JILLCLIMB_STRICT", "1")
+            .arg(mode)
+            .output()?)
+    };
+    let output = run("witness")?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(fs::read_to_string(dir.join("exceptions.tsv"))?.ends_with(rows));
+    assert_eq!(
+        fs::read_to_string(dir.join("results.tsv"))?
+            .matches("\tCONFLICT\t")
+            .count(),
+        3
+    );
+    let invalid = run("invalid-witness")?;
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8(invalid.stderr)?.contains("invalid or missing response"));
+    Ok(())
+}
+
 /// Every shard executes exactly its interleaved ordinals, even with an
 /// uneven inventory and repeated use of every worker. No child sees an ID.
 #[test]

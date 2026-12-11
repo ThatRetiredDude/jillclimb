@@ -31,7 +31,9 @@ fn functional_records() {
         Value::Number(7.0),
         Value::Undefined,
     ];
-    let id = ready(subject.finish(&Local, &mut budget, &mut heap, &rows)).unwrap();
+    let id = ready(subject.finish(&Local, &mut budget, &mut heap, &rows))
+        .unwrap()
+        .unwrap();
     assert_eq!(heap.string(id).unwrap(), b"a7efgundefined".map(u16::from));
 }
 
@@ -86,7 +88,9 @@ fn template_records() {
         ));
         assert_eq!(heap.slot_count().unwrap(), slots);
     }
-    let id = ready(subject.finish(&Local, &mut budget, &mut heap, &rows)).unwrap();
+    let id = ready(subject.finish(&Local, &mut budget, &mut heap, &rows))
+        .unwrap()
+        .unwrap();
     assert_eq!(heap.string(id).unwrap(), b"abcaza".map(u16::from));
 }
 /// An absent capture inserts nothing. An object converted to an
@@ -117,7 +121,9 @@ fn inline_numbered_values() {
         .unwrap();
     Capture::Absent.write::<()>(&mut rows[3..], 1).unwrap();
     let slots = heap.slot_count().unwrap();
-    let id = ready(subject.finish(&Local, &mut budget, &mut heap, &rows)).unwrap();
+    let id = ready(subject.finish(&Local, &mut budget, &mut heap, &rows))
+        .unwrap()
+        .unwrap();
     assert_eq!(heap.string(id).unwrap(), b"undefined-".map(u16::from));
     assert_eq!(heap.slot_count().unwrap(), slots + 1);
 }

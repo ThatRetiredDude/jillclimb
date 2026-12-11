@@ -15,8 +15,8 @@ use jillclimb_dynamic::{Constructor, DynamicHost, Entry, EvalScope, Rejection, S
 use jillclimb_heap::Heap;
 use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_interpreter::{
-    CompileError, CompileOptions, ExecutionError, Goal, GrammarSyntax, Realm, SyntaxCause, compile,
-    parse,
+    CacheReader, CompileError, CompileOptions, ExecutionError, Goal, GrammarSyntax, Realm,
+    SyntaxCause, compile, export_cache, parse,
 };
 use jillclimb_lower::{LowerFrame, LowerHost};
 use jillclimb_parser::{Node, NodeHost, ParseFrame, ParseFrameHost, PatternHost, PatternSlot};
@@ -25,6 +25,7 @@ use jillclimb_value::{SymbolId, Value};
 
 #[derive(Default)]
 struct Storage {
+    depth: Option<usize>,
     requests: AtomicUsize,
     fail_at: usize,
     mode: Mode,
@@ -59,6 +60,10 @@ impl jillclimb_interpreter::StringCompilationHost for Storage {
 
     fn string_compilation(&self) -> &Self::Compilation {
         Self::Compilation::select(!self.denied.load(Relaxed))
+    }
+
+    fn compilation_depth_limit(&self) -> Option<usize> {
+        self.depth
     }
 }
 
@@ -328,8 +333,21 @@ fn permission_and_source() {
         host.denied.store(false, Relaxed);
         assert!(matches!(
             ready(script(&[0xd800]).compile(&host, &mut budget)),
+            Ok(Err(Rejection::Syntax(_)))
+        ));
+        let source = [0x27, 0xdb80, 0xdc00, 0xd800, 0x27];
+        let encoded = ready(script(&source).compile(&host, &mut budget))
+            .unwrap()
+            .unwrap();
+        assert!(encoded.code.source().is_none());
+        assert!(encoded.code.source_units().unwrap().eq(source));
+        // The UTF-8 cache cannot verify this image. Reject before
+        // publishing even the header or exposing marker text as source.
+        assert!(matches!(
+            export_cache(&encoded.code).next_record(),
             Err(Fault::Unsupported)
         ));
+        drop(encoded);
         let text = "'use strict'; '😀'";
         let units: Vec<_> = text.encode_utf16().collect();
         let result = ready(script(&units).compile(&host, &mut budget))
@@ -611,6 +629,50 @@ fn grammar_causes() {
             "secret",
             GrammarSyntax::ShorthandInitializer,
         ),
+        ("[...secret,] = []", "...", GrammarSyntax::ArrayRestComma),
+        (
+            "[...secret = 1] = []",
+            "secret",
+            GrammarSyntax::ArrayRestInitializer,
+        ),
+        (
+            "[secret()] = []",
+            "secret",
+            GrammarSyntax::InvalidPatternTarget,
+        ),
+        (
+            "'use strict'; [eval] = []",
+            "eval",
+            GrammarSyntax::StrictEval {
+                shorthand_initializer: false,
+            },
+        ),
+        (
+            "'use strict'; [arguments] = []",
+            "arguments",
+            GrammarSyntax::StrictArguments {
+                shorthand_initializer: false,
+            },
+        ),
+        (
+            "'use strict'; ({eval = 1} = {})",
+            "eval",
+            GrammarSyntax::StrictEval {
+                shorthand_initializer: true,
+            },
+        ),
+        (
+            "'use strict'; ({arguments = 1} = {})",
+            "arguments",
+            GrammarSyntax::StrictArguments {
+                shorthand_initializer: true,
+            },
+        ),
+        (
+            r"var \u0069nstanceof",
+            r"\u0069",
+            GrammarSyntax::EscapedKeyword { bytes: 15 },
+        ),
     ] {
         for policy in [Policy::default(), Policy::permissive()] {
             for (goal, strict) in [
@@ -645,6 +707,107 @@ fn grammar_causes() {
             }
         }
     }
+}
+
+/// A tool can request an older grammar for one parse. The next parse
+/// and executable bytecode retain current syntax, even after rejection.
+#[test]
+fn syntax_restrictions_are_local() {
+    use jillclimb_interpreter::{PatternGrammar, SyntaxFeatures, parse_with_features};
+    let host = Storage::default();
+    let options = CompileOptions::default();
+    let policy = Policy::default();
+    let features = SyntaxFeatures {
+        class_fields: false,
+        patterns: PatternGrammar::new(2017, true).unwrap(),
+    };
+    for source in [
+        "class A { x }",
+        "class B { #x() {} }",
+        "class C { static {} }",
+        "/./s",
+    ] {
+        assert!(
+            matches!(
+                ready(parse_with_features(
+                    &host, source, options, features, &policy
+                )),
+                Err(CompileError::Syntax { .. })
+            ),
+            "{source}"
+        );
+        ready(parse(&host, source, options, &policy)).unwrap();
+        ready(compile(&host, source, options, &policy)).unwrap();
+    }
+    ready(parse_with_features(
+        &host,
+        "class D { x() { return /./g } }",
+        options,
+        features,
+        &policy,
+    ))
+    .unwrap();
+}
+
+/// Dynamic admission uses the actual peak of the iterative parser. At
+/// rejection the host retains spent work and recovers all live storage.
+#[test]
+fn grammar_depth() {
+    let text = "let [[[x]]] = [[[42]]]";
+    let units: Vec<_> = text.encode_utf16().collect();
+    for policy in [Policy::default(), Policy::permissive()] {
+        let tree = ready(parse(
+            &Storage::default(),
+            text,
+            CompileOptions::default(),
+            &policy,
+        ))
+        .unwrap();
+        let peak = tree.peak_frames();
+        assert!(peak > 3);
+        for depth in [Some(0), Some(peak - 1), Some(peak), Some(usize::MAX), None] {
+            let host = Storage {
+                depth,
+                ..Storage::default()
+            };
+            let mut budget = Budget::new(&policy);
+            let result = ready(script(&units).compile(&host, &mut budget)).unwrap();
+            if depth.is_some_and(|limit| limit < peak) {
+                let reason = result.as_ref().err().unwrap();
+                assert_eq!(*reason, Rejection::Depth);
+                assert_eq!(
+                    reason.to_string(),
+                    "dynamic program exceeds the host's grammar depth limit"
+                );
+            } else {
+                assert!(result.is_ok());
+            }
+            drop(result);
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+            assert!(budget.used(Resource::ParseWork) >= text.len());
+        }
+    }
+}
+
+/// Escaped keywords name a UTF-16 span even after a lone surrogate and
+/// an astral scalar. The host diagnostic must keep the source private.
+#[test]
+fn escaped_keyword_span() {
+    let mut units = vec![0x2f, 0x2a, 0xd800, 0xdb80, 0xdc00];
+    units.extend("secret*/var ".encode_utf16());
+    let start = u32::try_from(units.len()).unwrap();
+    units.extend(r"\u0069nstanceof".encode_utf16());
+    let mut budget = Budget::new(&Policy::default());
+    let reason = ready(script(&units).compile(&Storage::default(), &mut budget))
+        .unwrap()
+        .err()
+        .unwrap();
+    assert_eq!(reason, Rejection::EscapedKeyword { start, length: 15 });
+    assert_eq!(
+        reason.to_string(),
+        GrammarSyntax::EscapedKeyword { bytes: 15 }.message()
+    );
+    assert_eq!(budget.used(Resource::MemoryBytes), 0);
 }
 
 /// Rejected guest source releases all scratch while retaining spent parse

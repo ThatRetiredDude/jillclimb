@@ -118,6 +118,31 @@ impl Instance {
         })
     }
 
+    /// Reopen the original module environment without instantiating its
+    /// declarations again. Used only after matching the retained image.
+    pub fn existing<H>(
+        host: &H,
+        budget: &mut Budget,
+        env: &Environments<H>,
+        programs: &Programs<H>,
+        code: CodeId,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: ProgramHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>,
+    {
+        let (scope, _) = env.module_scope(code.0, || budget.charge(host, Resource::Fuel, 1))?;
+        let has_tla = has_top_level_await(
+            &programs.module(code)?.program,
+            || budget.charge(host, Resource::Fuel, 1),
+            || Fault::InvalidState,
+        )?;
+        Ok(Self {
+            code,
+            scope,
+            has_tla,
+        })
+    }
+
     pub const fn code(self) -> CodeId {
         self.code
     }
@@ -217,7 +242,9 @@ where
 {
     programs.check_loads(input, |specifier, load| {
         let heap = heap.ok_or(Fault::InvalidState)?;
-        heap.string(specifier)?;
+        if let Some(specifier) = specifier {
+            heap.string(specifier)?;
+        }
         match load.result {
             Ok(id) => Ok(matches!(
                 heap.kind(id)?,
@@ -302,7 +329,7 @@ where
 
 /// `[[HasTLA]]` includes unreachable instructions in the top-level body.
 /// Await instructions in the separate regions of nested functions do not count.
-fn has_top_level_await<E>(
+pub fn has_top_level_await<E>(
     program: &Program<&[u8]>,
     mut step: impl FnMut() -> Result<(), E>,
     invalid: impl Fn() -> E,

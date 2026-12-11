@@ -5,5 +5,7 @@ additional_suite(
     src = "test.rs",
     count = 4,
     digest = "68d4d7da553167c4711cae13380227e7a00099ecc63135303c471d21cbc1f82c",
+    fixtures = "@additional_quickjs_ng",
     known_failures = [],
+    title = "QuickJS-NG",
 )

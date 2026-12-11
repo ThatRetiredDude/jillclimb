@@ -371,7 +371,10 @@ where
                         .get(rows.total..rows.at)
                         .ok_or(Fault::InvalidState)?;
                     let output = pin!(rows.subject.finish(host, budget, heap, records)).await?;
-                    break BuiltinStep::Return(Value::String(output));
+                    break match output {
+                        Some(id) => BuiltinStep::Return(Value::String(id)),
+                        None => BuiltinStep::Error(ErrorKind::Range),
+                    };
                 }
                 Action::Read(Field::Length, Op::GetLength(rows.object(registers)?))
             }

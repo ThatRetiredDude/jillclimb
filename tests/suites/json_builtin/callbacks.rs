@@ -677,9 +677,12 @@ fn cycles_after_hooks_and_nested_stringify() {
     let inner = d.start(JsonMethod::Stringify, args);
     let inner = d.reply(inner, input);
     d.replaced(inner, "cycle", input);
+    let BuiltinStep::Throw(Value::Object(reason)) = d.reply(inner, input).complete() else {
+        panic!("expected cycle diagnostic");
+    };
     assert_eq!(
-        d.reply(inner, input).complete(),
-        BuiltinStep::Error(jillclimb_call::ErrorKind::Type)
+        d.heap.prototype(reason).unwrap(),
+        Some(d.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
     );
     let inner = d.start(JsonMethod::Stringify, args);
     assert_eq!(

@@ -100,10 +100,13 @@ impl Operation {
         plan: Plan,
         left: Integer<'_>,
         right: Integer<'_>,
-    ) -> Result<BigIntId, Fault<H::Error>>
+    ) -> Result<Result<BigIntId, ErrorKind>, Fault<H::Error>>
     where
         H: BigIntHost,
     {
+        if !BigInts::<H>::fits_result(plan.minimum) {
+            return Ok(Err(ErrorKind::Range));
+        }
         store.check_size(plan.minimum)?;
         let capacity = plan.capacity;
         let (mut scratch, mut guard) =
@@ -126,7 +129,10 @@ impl Operation {
             }
         }
         .map_err(fault)?;
-        pin!(store.intern(host, &mut guard, value)).await
+        if !BigInts::<H>::fits_result(value.limbs().len()) {
+            return Ok(Err(ErrorKind::Range));
+        }
+        pin!(store.intern(host, &mut guard, value)).await.map(Ok)
     }
 }
 
@@ -256,7 +262,7 @@ pub async fn truncate<'a, H>(
     input: impl Into<Integer<'a>>,
     bits: usize,
     signed: bool,
-) -> Result<BigIntId, Fault<H::Error>>
+) -> Result<Result<BigIntId, ErrorKind>, Fault<H::Error>>
 where
     H: BigIntHost,
 {
@@ -282,17 +288,15 @@ pub async fn truncate_string<H>(
     units: &[u16],
     bits: usize,
     signed: bool,
-) -> Result<Option<BigIntId>, Fault<H::Error>>
+) -> Result<Result<BigIntId, ErrorKind>, Fault<H::Error>>
 where
     H: BigIntHost,
 {
     let (mut scratch, mut guard) = pin!(parse_storage(host, budget, units.len())).await?;
     let Some(value) = pin!(parse(host, &mut guard, units, scratch.as_mut())).await? else {
-        return Ok(None);
+        return Ok(Err(ErrorKind::Syntax));
     };
-    Ok(Some(
-        truncate(host, &mut guard, store, value, bits, signed).await?,
-    ))
+    pin!(truncate(host, &mut guard, store, value, bits, signed)).await
 }
 
 /// The host initializes the whole buffer even if parsing rejects the first
@@ -401,8 +405,8 @@ where
     };
     let op = Operation::Arithmetic(operation);
     let plan = op.plan(lhs, value).map_err(planning_fault)?;
-    let id = pin!(op.compute(host, budget, store, plan, lhs.into(), id.into())).await?;
-    Ok(BuiltinStep::Return(Value::BigInt(id)))
+    let result = pin!(op.compute(host, budget, store, plan, lhs.into(), id.into())).await?;
+    Ok(completion(result))
 }
 
 /// Apply a numeric binary operator after both operands have been converted
@@ -452,10 +456,22 @@ where
         Err(Error::ZeroDivisor | Error::NegativeExponent) => {
             return Ok(BuiltinStep::Error(ErrorKind::Range));
         }
+        // Powers of zero and either unit, and right shifts wider than
+        // the input, are already handled by their size planners.
+        Err(Error::SizeOverflow) if matches!(op, Operation::Power | Operation::Shift(_)) => {
+            return Ok(BuiltinStep::Error(ErrorKind::Range));
+        }
         Err(error) => return Err(planning_fault(error)),
     };
-    let id = pin!(op.compute(host, budget, store, plan, left.into(), right.into())).await?;
-    Ok(BuiltinStep::Return(Value::BigInt(id)))
+    let result = pin!(op.compute(host, budget, store, plan, left.into(), right.into())).await?;
+    Ok(completion(result))
+}
+
+const fn completion(result: Result<BigIntId, ErrorKind>) -> BuiltinStep {
+    match result {
+        Ok(id) => BuiltinStep::Return(Value::BigInt(id)),
+        Err(kind) => BuiltinStep::Error(kind),
+    }
 }
 
 fn planning_fault<E>(error: Error) -> Fault<E> {

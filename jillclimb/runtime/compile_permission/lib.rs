@@ -17,6 +17,13 @@ pub trait StringCompilationHost: Sync {
     type Compilation: StringCompilationPermission;
 
     fn string_compilation(&self) -> &Self::Compilation;
+
+    /// Optional admission bound on the peak grammar depth of a valid
+    /// dynamic program. Exceeding it raises a guest range error before
+    /// lowering. The host's work and storage budgets govern parsing.
+    fn compilation_depth_limit(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Deny guest string compilation, including in a permissive realm.

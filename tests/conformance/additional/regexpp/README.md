@@ -24,14 +24,15 @@ wrapper. The host checks representative modern grammar before crediting
 rejections. No guest code runs.
 
 regexpp's [strict option](https://github.com/eslint-community/regexpp/blob/85e5eb27ed8bc11440a8553a4f51728fd191728f/src/validator.ts)
-disables Annex B pattern extensions. Both upstream options remain in each
-observation. Jillclimb always uses modern Script grammar. [conflicts.tsv](conflicts.tsv)
+disables Annex B pattern extensions. The parser checks accepted literals
+again with the fixture's pattern edition and Annex B setting. Both options
+remain in each observation. [conflicts.tsv](conflicts.tsv)
 lists historical negatives that current ECMA-262 accepts, with clause numbers
 for [literal flags](https://tc39.es/ecma262/multipage/ecmascript-language-expressions.html#sec-regular-expression-literals),
 [patterns](https://tc39.es/ecma262/multipage/text-processing.html#sec-patterns)
 and [Annex B](https://tc39.es/ecma262/multipage/additional-ecmascript-features-for-web-browsers.html).
-These remain failures. Accidentally matching a historical rejection earns
-no credit.
+Each of these rows requires modern acceptance by both entry points and a
+syntax error under the requested pattern grammar.
 
 ```sh
 bazel test --nocache_test_results //tests/conformance/additional/regexpp:regexpp

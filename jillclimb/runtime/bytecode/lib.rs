@@ -23,10 +23,11 @@ pub use jillclimb_patches::Forward;
 pub use jillclimb_records::{
     BinaryOp, CallKind, Condition, Constant, ConstantId, Cursor, Declaration, Function, FunctionId,
     FunctionKind, FunctionShape, ImportPhase, Instruction, Limbs, MethodKind, ModuleEntry,
-    ModuleEntryId, PrivateMethodKind, Register, Target, Text, UnaryOp,
+    ModuleEntryId, ObjectCheck, PrivateMethodKind, Register, Target, Text, UnaryOp,
 };
 pub use jillclimb_regexp_host::{PatternAccess, PatternHost, PatternSlot};
 pub use jillclimb_sections::{BYTECODE_VERSION, CompileOptions, Goal, Layout, Sections};
+pub use jillclimb_utf16::{SourceEncoding, SourceText};
 pub use jillclimb_validation::accepts_private_method;
 pub use jillclimb_verification_storage::{VerificationAccess, VerificationHost};
 
@@ -273,8 +274,27 @@ impl<B: AsRef<[u8]>> Program<B> {
         self.image.view(self.buffer.as_ref())
     }
 
-    pub fn source_bytes(&self) -> Option<&[u8]> {
+    pub const fn source_encoding(&self) -> SourceEncoding {
+        self.image.encoding
+    }
+
+    /// Stable byte offsets for function spans. Only use with `source_encoding`.
+    pub fn encoded_source_bytes(&self) -> Option<&[u8]> {
         self.bytes()?.get(..self.source_len())
+    }
+
+    /// Exact UTF-8 source, when representable without interpreting markers.
+    pub fn source_bytes(&self) -> Option<&[u8]> {
+        match self.image.encoding {
+            SourceEncoding::Utf8 => self.encoded_source_bytes(),
+            SourceEncoding::Surrogates => None,
+        }
+    }
+
+    /// Original source code units, including unpaired guest surrogates.
+    pub fn source_units(&self) -> Option<impl Iterator<Item = u16> + Clone + '_> {
+        let text = str::from_utf8(self.encoded_source_bytes()?).ok()?;
+        Some(self.image.encoding.text(text).units())
     }
 
     pub fn source(&self) -> Option<&str> {
@@ -361,6 +381,7 @@ impl Program<&[u8]> {
             || self.layout() != other.layout()
             || self.sections() != other.sections()
             || self.source_len() != other.source_len()
+            || self.source_encoding() != other.source_encoding()
             || self.buffer.len() != other.buffer.len()
         {
             return Ok(false);
@@ -417,18 +438,25 @@ impl<H: ImageAccess> Builder<H> {
         Self::with_sections(host, budget, source, options, layout, sections).await
     }
 
-    pub async fn with_sections<'a>(
+    pub async fn with_sections<'a, 's>(
         host: &H,
         budget: &'a mut Budget,
-        source: &str,
+        source: impl Into<SourceText<'s>> + Send,
         options: CompileOptions,
         layout: Layout,
         sections: Sections,
     ) -> Result<(Self, Reservation<'a>), Fault<H::CodeError>> {
-        let image = match Self::plan(host, budget, source.len(), options.goal, layout, sections) {
+        let text = source.into();
+        let source = text.spelling;
+        let mut image = match Self::plan(host, budget, source.len(), options.goal, layout, sections)
+        {
             Ok(image) => image,
             Err(error) => return Err(error.widen()),
         };
+        image.encoding = text.encoding;
+        if !image.valid_for(options.goal) {
+            return Err(Fault::Bytecode(BytecodeError::Layout));
+        }
         let (mut buffer, mut budget) =
             pin!(jillclimb_image_storage::reserve(host, budget, image.bytes)).await?;
         let Some(bytes) = image.view_mut(buffer.as_mut()) else {

@@ -257,7 +257,7 @@ fn primary_time_zones() {
                 zone === 'Atlantic/Reykjavik') found += 1;
             if (zone === 'US/Eastern' || zone === 'Etc/GMT') valid = false;
         }
-        valid && found === 3 && zones.length === 450;
+        valid && found === 3 && zones.length === 446;
     ";
     let policy = Policy::default();
     let program = run(compile(&Local, source, CompileOptions::default(), &policy)).unwrap();

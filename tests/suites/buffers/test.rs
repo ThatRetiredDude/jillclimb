@@ -1252,6 +1252,25 @@ fn local_shared_growth() {
         assert!(store.bind_local_shared(credit, Some(middle), next).is_err());
         store.bind_local_shared(credit, Some(last), next).unwrap();
         assert_eq!(store.get(next).unwrap().1, [7, 8, 3, 0]);
+        // Different wrapper IDs share staged writes during a forward
+        // slice. A shorter destination still reads the original suffix.
+        let span = |id, start, count| Span::bytes::<Refused>(id, start, count).unwrap();
+        let src = span(last, 0, 2);
+        let dst = span(next, 1, 2);
+        finish(dst.copy_from(provider, credit, store, src, Overlap::Clone)).unwrap();
+        assert_eq!(store.get(next).unwrap().1, [7, 7, 8, 0]);
+        store.get_mut(next).unwrap().1[1] = 8;
+        finish(dst.copy_from(provider, credit, store, src, Overlap::Forward)).unwrap();
+        assert_eq!(store.get(next).unwrap().1, [7, 7, 7, 0]);
+        finish(span(middle, 0, 2).copy_from(
+            provider,
+            credit,
+            store,
+            span(next, 2, 2),
+            Overlap::Forward,
+        ))
+        .unwrap();
+        assert_eq!(store.get(next).unwrap().1, [7, 0, 7, 0]);
         provider.check(credit, 4 * SLOT + 4);
     }
 }

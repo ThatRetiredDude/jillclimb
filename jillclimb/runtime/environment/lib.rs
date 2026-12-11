@@ -442,18 +442,40 @@ where
     pub fn module_evaluation<P>(
         &self,
         program: u32,
-        mut work: impl FnMut() -> Result<(), P>,
+        work: impl FnMut() -> Result<(), P>,
     ) -> Result<Option<ObjectId>, P>
     where
         P: From<Fault<E>>,
     {
+        Ok(self.module_scope(program, work)?.1.evaluation)
+    }
+
+    pub fn module_scope<P>(
+        &self,
+        program: u32,
+        mut work: impl FnMut() -> Result<(), P>,
+    ) -> Result<(EnvironmentId, ModuleBinding), P>
+    where
+        P: From<Fault<E>>,
+    {
         let slots = self.slots.read()?;
-        for slot in slots.get(..self.len).ok_or(Fault::Capacity)? {
+        for (index, slot) in slots
+            .get(..self.len)
+            .ok_or(Fault::Capacity)?
+            .iter()
+            .enumerate()
+        {
             work()?;
             if let Some(binding) = slot.module()
                 && binding.program == program
             {
-                return Ok(binding.evaluation);
+                let id = EnvironmentId(
+                    u32::try_from(index)
+                        .map_err(|_| Fault::Overflow)?
+                        .checked_add(1)
+                        .ok_or(Fault::Overflow)?,
+                );
+                return Ok((id, binding));
             }
         }
         Err(Fault::InvalidState.into())

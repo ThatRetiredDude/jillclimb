@@ -3,7 +3,7 @@
 
 use core::pin::pin;
 
-use jillclimb_call::{BuiltinStep, CallStep, Source, WorkStep};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind, Source, WorkStep};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Batch, Heap, HeapHost};
 use jillclimb_policy::{Budget, Fault, Host};
@@ -208,9 +208,10 @@ impl Cursor {
             replacement: Replacement::Function(self.callee),
         };
         let output = pin!(subject.finish(host, budget, heap, window.records)).await?;
-        Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Return(
-            Value::String(output),
-        ))))
+        Ok(WorkStep::Run(CallStep::Complete(match output {
+            Some(id) => BuiltinStep::Return(Value::String(id)),
+            None => BuiltinStep::Error(ErrorKind::Range),
+        })))
     }
 }
 

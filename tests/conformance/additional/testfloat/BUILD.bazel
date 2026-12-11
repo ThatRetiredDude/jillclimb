@@ -33,7 +33,9 @@ additional_suite(
     src = "test.rs",
     count = 139392,
     digest = "c9753fa31d7872eb7dbe53d3d7effe9a3276c597fd68bb3ca3a5eb634e09b6da",
+    fixtures = "@additional_testfloat",
     known_failures = [],
     paths = {"VECTORS": ":vectors"},
     shards = 3,
+    title = "Berkeley TestFloat",
 )

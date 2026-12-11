@@ -241,7 +241,13 @@ fn protected_methods() {
         Action::GetFrom(id),
     ))
     .unwrap();
-    assert_eq!(complete(step), TYPE_ERROR);
+    let BuiltinStep::Throw(Value::Object(error)) = complete(step) else {
+        panic!("missing revocation error")
+    };
+    assert_eq!(
+        heap.prototype(error).unwrap(),
+        Some(heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+    );
 }
 
 /// Only a converted `BigInt` key escapes when a primitive inherits a
@@ -308,13 +314,21 @@ fn staged_primitive_receiver() {
             Action::Get,
         ))
         .unwrap();
-        assert_eq!(complete(step), TYPE_ERROR);
+        let BuiltinStep::Throw(Value::Object(error)) = complete(step) else {
+            panic!("missing revocation error")
+        };
+        assert_eq!(
+            heap.prototype(error).unwrap(),
+            Some(heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+        );
         assert!(
             heap.find_index(&Local, &mut budget, 998_877)
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(heap.slot_count().unwrap(), before + 1);
+        // Only the earlier published name and the fresh error, message
+        // text and message property survive. The wrapper was discarded.
+        assert_eq!(heap.slot_count().unwrap(), before + 4);
     }
 }
 

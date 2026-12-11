@@ -418,7 +418,7 @@ where
 {
     budget.charge_fuel(host, 1).await?;
     let Some(slots) = slots else {
-        return Ok(TYPE_ERROR);
+        return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await;
     };
     let step = pin!(jillclimb_proxy_trap::lookup(
         host,

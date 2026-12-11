@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/runtime/import_permission",
         "//jillclimb/runtime/jobs",
         "//jillclimb/runtime/module_graph",
+        "//jillclimb/runtime/module_state",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
         "//jillclimb/runtime/snapshot",

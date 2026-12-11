@@ -22,6 +22,11 @@ const INDEXED: u32 = 1 << 31;
 
 /// Storage for signed integer tables and temporary arithmetic limbs.
 pub trait BigIntHost: Host {
+    /// Addressable 32-bit limbs in a single arithmetic result. Exceeding
+    /// this width throws a guest range error. Storage credit and aggregate
+    /// table capacity are independent and remain under budget control.
+    const MAX_RESULT_LIMBS: usize = MAX_LIMBS;
+
     type BigIntBuffer: AsRef<[u32]> + AsMut<[u32]> + Send + Sync;
 
     fn bigint_buffer(
@@ -53,6 +58,11 @@ impl<H: BigIntHost> BigInts<H> {
 
     pub const fn contains(&self, id: BigIntId) -> bool {
         id.index() <= self.last
+    }
+
+    /// A host can narrow the arithmetic width of the packed representation.
+    pub const fn fits_result(limbs: usize) -> bool {
+        limbs <= MAX_LIMBS && limbs <= H::MAX_RESULT_LIMBS
     }
 
     /// Reject a necessarily unrepresentable result before reserving scratch.
@@ -204,8 +214,9 @@ impl<H: BigIntHost> BigInts<H> {
             Search::Found(BigIntId::new(0))
         } else {
             let (view, index) = self.parts(old)?;
-            view.find::<H::Error, _>(index, value, &mut Fuel::new(host, budget))
-                .await?
+            // Poll in place. Moving the nested search and reindex futures
+            // adds their temporaries to every arithmetic caller's stack.
+            pin!(view.find::<H::Error, _>(index, value, &mut Fuel::new(host, budget))).await?
         };
         let slot = match search {
             Search::Found(id) => {
@@ -230,9 +241,7 @@ impl<H: BigIntHost> BigInts<H> {
         if self.indexed && old.size == next.size {
             let buffer = self.words.as_mut().ok_or(Fault::InvalidState)?;
             let mut pending = next.split(buffer.write(next.size)?)?;
-            pending
-                .append(word, value, &mut Fuel::new(host, budget))
-                .await?;
+            pin!(pending.append(word, value, &mut Fuel::new(host, budget))).await?;
             return Ok(Prepared {
                 host,
                 table: self,
@@ -265,8 +274,8 @@ impl<H: BigIntHost> BigInts<H> {
             tick.step().await?;
             *dest = *source;
         }
-        parts.append(word, value, &mut tick).await?;
-        if next.indexed && !parts.index::<H::Error, _>(&mut tick).await? {
+        pin!(parts.append(word, value, &mut tick)).await?;
+        if next.indexed && !pin!(parts.index::<H::Error, _>(&mut tick)).await? {
             return Err(Fault::InvalidState);
         }
         let replacement = Stored {
@@ -628,7 +637,7 @@ impl<'a> View<'a> {
             let last = u32::try_from(self.ends.len()).map_err(|_| Fault::Overflow)?;
             for index in 1..=last {
                 let id = BigIntId::new(index);
-                if self.get::<F>(id)?.compare(value, tick).await? == Ordering::Equal {
+                if pin!(self.get::<F>(id)?.compare(value, tick)).await? == Ordering::Equal {
                     return Ok(Search::Found(id));
                 }
             }
@@ -650,7 +659,7 @@ impl<'a> View<'a> {
                 return Ok(Search::Vacant(slot));
             }
             let id = BigIntId::new(index);
-            if self.get::<F>(id)?.compare(value, tick).await? == Ordering::Equal {
+            if pin!(self.get::<F>(id)?.compare(value, tick)).await? == Ordering::Equal {
                 return Ok(Search::Found(id));
             }
             slot = slot.checked_add(1).ok_or(Fault::Overflow)? & mask;
@@ -779,7 +788,8 @@ impl Parts<'_> {
                 ends: view.ends.get(..prior).ok_or(Fault::Capacity)?,
                 limbs: view.limbs,
             };
-            let Search::Vacant(slot) = previous.find::<F, _>(self.slots, value, tick).await? else {
+            let Search::Vacant(slot) = pin!(previous.find::<F, _>(self.slots, value, tick)).await?
+            else {
                 return Ok(false);
             };
             if !self.slots.is_empty() {

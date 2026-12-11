@@ -128,6 +128,8 @@ fn eligibility() {
         if (!fails(() => Reflect.construct(arrow, args))) throw 4;
         if (!fails(() => Reflect.construct(Object, args, arrow))) throw 5;
         if (!fails(() => plain())) throw 6;
+        if (!fails(() => new plain())) throw 7;
+        if (!fails(() => Reflect.apply({}, null, args))) throw 8;
         !read && typeof plain === "object" && typeof arrow === "function";
     "#,
     );

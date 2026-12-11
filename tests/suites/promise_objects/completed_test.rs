@@ -14,7 +14,7 @@ use jillclimb_heap_test_host::{Local, ready};
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_jobs::{Capture, Function, Job, Jobs, Reactions, Settlement};
 use jillclimb_policy::{Budget, Fault, Host, Policy, Resource};
-use jillclimb_promise_objects::{Functions, attach, capture, completed};
+use jillclimb_promise_objects::{Capability, Functions, attach, capture, completed};
 use jillclimb_value::{ObjectId, Value};
 
 #[derive(Default)]
@@ -92,6 +92,8 @@ fn callback_heap(budget: &mut Budget) -> Heap<Local> {
 
 /// Reject an invalid handle before growing the heap. A successful
 /// publication uses the intrinsic prototype and preserves the reason.
+/// A module cannot attach resolving functions to that prototype or reopen
+/// a settled promise.
 #[test]
 fn settlement() {
     let host = Store::default();
@@ -99,6 +101,10 @@ fn settlement() {
     let mut heap = full_heap(&host, &mut budget);
     let proto = heap.intrinsic(Intrinsic::PromisePrototype).unwrap();
     let before = heap.slot_count().unwrap();
+    assert!(matches!(
+        ready(Capability::module(&host, &mut budget, &mut heap, proto)),
+        Err(Fault::InvalidState)
+    ));
     let invalid = Value::Object(ObjectId::new(before));
     assert!(matches!(
         ready(completed(&host, &mut budget, &mut heap, Err(invalid))),
@@ -111,6 +117,10 @@ fn settlement() {
         (Err(reason), Settlement::Rejected(reason)),
     ] {
         let id = ready(completed(&host, &mut budget, &mut heap, result)).unwrap();
+        assert!(matches!(
+            ready(Capability::module(&host, &mut budget, &mut heap, id)),
+            Err(Fault::InvalidState)
+        ));
         assert_eq!(heap.prototype(id).unwrap(), Some(proto));
         let ObjectKind::Promise(promise) = heap.kind(id).unwrap() else {
             panic!("missing intrinsic promise");

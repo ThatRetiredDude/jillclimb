@@ -46,7 +46,8 @@ fn extended_graphemes() {
     check(
         Granularity::Grapheme,
         &[
-            "\u{94d}\u{915}",
+            "\u{94d}",
+            "\u{915}\u{94d}\u{915}",
             "👩🏽\u{200d}🚀",
             "🇦🇧",
             "🇨🇩",

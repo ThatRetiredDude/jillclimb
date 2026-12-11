@@ -8,4 +8,5 @@ interpreter_library(
         "//tests/conformance/fingerprint:__pkg__",
         "//tests/suites/literal:__pkg__",
     ],
+    deps = ["//jillclimb/runtime/utf16"],
 )

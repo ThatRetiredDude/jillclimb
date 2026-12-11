@@ -5,7 +5,8 @@
 use core::convert::Infallible;
 
 use jillclimb_lower_core::{
-    Condition, Constant, Emitter, Exit, Forward, Instruction, Pass, Pending, Register, Slot, Task,
+    Condition, Constant, Emitter, Exit, Forward, Instruction, ObjectCheck, Pass, Pending, Register,
+    Slot, Task,
 };
 use jillclimb_policy::Fault;
 
@@ -18,6 +19,7 @@ pub struct Protocol<'p, 'a, W: Emitter, F: Slot<Task>> {
     callee: Register,
     receiver: Register,
     kind: IteratorKind,
+    pattern: bool,
 }
 
 impl<'p, 'a, W: Emitter, F: Slot<Task>> Protocol<'p, 'a, W, F> {
@@ -38,12 +40,19 @@ impl<'p, 'a, W: Emitter, F: Slot<Task>> Protocol<'p, 'a, W, F> {
             callee,
             receiver,
             kind: IteratorKind::Sync,
+            pattern: false,
         })
     }
 
     /// Select the protocol for acquisition, stepping and closing.
     pub const fn with_kind(mut self, kind: IteratorKind) -> Self {
         self.kind = kind;
+        self
+    }
+
+    /// Array patterns diagnose the iterator protocol as part of destructuring.
+    pub const fn pattern(mut self) -> Self {
+        self.pattern = true;
         self
     }
 
@@ -83,7 +92,7 @@ impl<'p, 'a, W: Emitter, F: Slot<Task>> Protocol<'p, 'a, W, F> {
             src: self.next,
         })?;
         self.call_result(result, None)?;
-        self.pass.emit(Instruction::RequireObject { src: result })?;
+        self.require(result, ObjectCheck::Iterator)?;
         self.get(self.callee, result, "done")?;
         self.pass.forward(Forward::Branch {
             test: self.callee,
@@ -169,7 +178,7 @@ impl<'p, 'a, W: Emitter, F: Slot<Task>> Protocol<'p, 'a, W, F> {
             src: self.callee,
         })?;
         self.close()?;
-        self.pass.emit(Instruction::RequireObject { src: result })?;
+        self.require(result, ObjectCheck::Iterator)?;
 
         self.pass.patch(done, self.pass.current())?;
         self.get(sent, result, "value")?;
@@ -206,7 +215,7 @@ impl<'p, 'a, W: Emitter, F: Slot<Task>> Protocol<'p, 'a, W, F> {
     /// Even the first next call in a delegation receives one argument.
     fn send(&mut self, sent: Register, result: Register) -> Result<(), Fault<Infallible>> {
         self.call_result(result, Some(sent))?;
-        self.pass.emit(Instruction::RequireObject { src: result })?;
+        self.require(result, ObjectCheck::Iterator)?;
         self.get(self.callee, result, "done")
     }
 
@@ -228,8 +237,7 @@ impl<'p, 'a, W: Emitter, F: Slot<Task>> Protocol<'p, 'a, W, F> {
 
     fn create_iterator(&mut self) -> Result<(), Fault<Infallible>> {
         self.call(self.iterator, None)?;
-        self.pass
-            .emit(Instruction::RequireObject { src: self.iterator })?;
+        self.require(self.iterator, ObjectCheck::Iterator)?;
         Ok(())
     }
 
@@ -241,10 +249,19 @@ impl<'p, 'a, W: Emitter, F: Slot<Task>> Protocol<'p, 'a, W, F> {
         })?;
         self.call_result(self.callee, None)?;
         if check_result {
-            self.pass
-                .emit(Instruction::RequireObject { src: self.callee })?;
+            self.require(self.callee, ObjectCheck::Close)?;
         }
         self.pass.patch(absent, self.pass.current())
+    }
+
+    fn require(&mut self, src: Register, kind: ObjectCheck) -> Result<(), Fault<Infallible>> {
+        let kind = if self.pattern {
+            ObjectCheck::Pattern
+        } else {
+            kind
+        };
+        self.pass.emit(Instruction::RequireObject { src, kind })?;
+        Ok(())
     }
 
     fn call_result(

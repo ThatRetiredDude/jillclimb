@@ -20,6 +20,7 @@ use jillclimb_snapshot_examples::{Encoding, Output};
 #[derive(Default)]
 struct Loader {
     requests: Mutex<Vec<Request>>,
+    shared: bool,
 }
 
 impl ModuleLoader for Loader {
@@ -27,6 +28,11 @@ impl ModuleLoader for Loader {
     type ModuleBuffer = Vec<ModuleSlot>;
 
     const STATIC_IMPORT_ATTRIBUTES: &[&str] = &["a", "z", "🐈"];
+
+    fn identity(&self, key: ModuleKey) -> Option<jillclimb_interpreter::ModuleIdentity> {
+        self.shared
+            .then_some(jillclimb_interpreter::ModuleIdentity(u64::from(key.0)))
+    }
 
     async fn module_buffer(&self, count: usize) -> Result<Self::ModuleBuffer, Self::Error> {
         let mut slots = Vec::new();
@@ -549,20 +555,25 @@ fn pending_module_and_explicit_resume() {
     ));
 }
 
-/// A refused asynchronous dependency prevents *all* graph bodies. Job
-/// exhaustion terminates root evaluation outside guest exception handling.
+/// An earlier synchronous throw prevents an asynchronous sibling's body.
+/// Job exhaustion remains outside guest exception handling.
 #[test]
 fn asynchronous_graph_admission() {
-    let deps = registry(&["import '1'; import '2';", "throw 42;", "await 1;"]);
+    let deps = registry(&[
+        "import '1'; import '2';",
+        "throw 42;",
+        "globalThis.ran=1;await 1;",
+    ]);
     let root = registry(&["try { await 1; } catch (e) {}"]);
     for mut policy in [Policy::default(), Policy::permissive()] {
         let realm = Realm::new(&Local, &policy);
         assert!(matches!(
             run(realm.execute_module(ModuleKey(0), &deps, &Loader::default())),
-            Err(ModuleError::Execution(ExecutionError::Fault(
-                Fault::Unsupported
+            Err(ModuleError::Execution(ExecutionError::Exception(
+                Value::Number(42.0)
             )))
         ));
+        assert_eq!(script(&realm, "globalThis.ran"), Value::Undefined);
         policy.set(Resource::Jobs, Limit::Finite(0));
         let realm = Realm::new(&Local, &policy);
         assert!(matches!(
@@ -781,6 +792,9 @@ fn invalid_exports() {
             matches!(result, Err(ModuleError::Link(ErrorKind::Syntax))),
             "{result:?}"
         );
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), "module linking failed with SyntaxError");
+        assert!(std::error::Error::source(&error).is_none());
         assert_eq!(script(&realm, "side"), Value::Number(0.0));
     }
     let ok = registry(&[
@@ -804,6 +818,9 @@ fn temporal_dead_zone() {
         "import { value } from '0'; side=1; typeof value;",
     ]);
     let result = run(realm.execute_module(ModuleKey(0), &sources, &Loader::default()));
+    let error = result.as_ref().unwrap_err();
+    assert_eq!(error.to_string(), "uncaught JavaScript exception");
+    assert!(std::error::Error::source(error).unwrap().source().is_none());
     let Err(ModuleError::Execution(ExecutionError::Exception(value))) = result else {
         panic!("{result:?}");
     };
@@ -1580,5 +1597,355 @@ fn retry_after_an_earlier_cycle_closed() {
             .iter()
             .map(|r| (r.referrer.0, r.specifier.as_str()));
         assert!(observed.eq(edges[..5].iter().chain(&edges).copied()));
+    }
+}
+
+/// A sibling runs before the paused child, while both parents wait.
+/// Restoring after each ready job preserves DFS order, fuel and the
+/// exact reason when the first asynchronous dependency rejects.
+#[test]
+fn asynchronous_parents_survive_each_job() {
+    let programs = registry(&[
+        "import '1'; import '3'; log+='R';",
+        "import '2'; log+='P'; await 0; log+='p';",
+        "log+='A'; await 0; if (fail) throw token; log+='a';",
+        "log+='B';",
+    ]);
+    for codec in [Encoding::Fixed, Encoding::Varint] {
+        for fail in [true, false] {
+            let policy = Policy::default();
+            let live = Realm::new(&Local, &policy);
+            let token = script(
+                &live,
+                &format!("globalThis.fail={fail}; globalThis.log=''; globalThis.token={{}}"),
+            );
+            let Value::Object(id) =
+                run(live.execute_module(ModuleKey(0), &programs, &Loader::default())).unwrap()
+            else {
+                panic!("missing graph promise")
+            };
+            assert_eq!(live.promise_result(id).unwrap(), None);
+            assert_eq!(script(&live, "log==='AB'"), Value::Boolean(true));
+            let mut out = Output::new(codec);
+            let saved = live.snapshot(&mut out).unwrap();
+            let mut copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+            for _ in 0..8 {
+                let advanced = run(live.run_next_job()).unwrap();
+                assert_eq!(run(copy.run_next_job()).unwrap(), advanced);
+                let mut before = Output::new(codec);
+                let direct = live.snapshot(&mut before).unwrap();
+                let mut out = Output::new(codec);
+                let saved = copy.snapshot(&mut out).unwrap();
+                assert_eq!(
+                    direct.budget().used(Resource::Fuel),
+                    saved.budget().used(Resource::Fuel)
+                );
+                assert_eq!(before.bytes(), out.bytes());
+                copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+                if !advanced {
+                    break;
+                }
+            }
+            for r in [&live, &copy] {
+                if fail {
+                    assert!(
+                        matches!(r.promise_result(id),Err(ExecutionError::Exception(v)) if v==token)
+                    );
+                    assert_eq!(script(r, "log==='AB'"), Value::Boolean(true));
+                } else {
+                    assert_eq!(r.promise_result(id).unwrap(), Some(Value::Undefined));
+                    assert_eq!(script(r, "log==='ABaPpR'"), Value::Boolean(true));
+                }
+            }
+        }
+    }
+}
+
+/// A failed cycle excludes ancestors from later jobs. Bodies that were
+/// already running or became ready in the same job keep their effects.
+/// V8 produces these three traces, including the nested synchronous throw.
+#[test]
+fn failed_cycles_keep_only_started_or_ready_bodies() {
+    let later = [
+        "import '1'; import '2'; trace+='A';",
+        "trace+='B'; await 0; throw token;",
+        "import '0'; import '3'; trace+='C';",
+        "trace+='D'; await 0; await 0; trace+='d';",
+    ];
+    let nested = [
+        "import '1'; trace+='A';",
+        "import '2'; import '4'; trace+='B';",
+        "import '1'; import '3'; trace+='C';",
+        "trace+='D'; await 0; trace+='d';",
+        "trace+='E'; throw token;",
+    ];
+    let together = [
+        "import '1'; import '2'; trace+='A';",
+        "import '3'; trace+='B'; throw token;",
+        "import '0'; import '3'; trace+='C';",
+        "trace+='D'; await 0; trace+='d';",
+    ];
+    for (modules, expected, synchronous) in [
+        (later.as_slice(), "BDd", false),
+        (nested.as_slice(), "DEd", true),
+        (together.as_slice(), "DdBC", false),
+    ] {
+        let policy = Policy::default();
+        let programs = registry(modules);
+        let mut realm = Realm::new(&Local, &policy);
+        let token = script(&realm, "globalThis.trace=''; globalThis.token={}");
+        let evaluation =
+            match run(realm.execute_module(ModuleKey(0), &programs, &Loader::default())) {
+                Err(ModuleError::Execution(ExecutionError::Exception(v)))
+                    if synchronous && v == token =>
+                {
+                    None
+                }
+                Ok(Value::Object(id)) if !synchronous => Some(id),
+                other => panic!("unexpected evaluation {other:?}"),
+            };
+        loop {
+            let mut out = Output::new(Encoding::Varint);
+            let saved = realm.snapshot(&mut out).unwrap();
+            realm = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+            if !run(realm.run_next_job()).unwrap() {
+                break;
+            }
+        }
+        if let Some(id) = evaluation {
+            assert!(
+                matches!(realm.promise_result(id), Err(ExecutionError::Exception(v)) if v == token)
+            );
+        }
+        assert_eq!(
+            script(&realm, &format!("trace === '{expected}'")),
+            Value::Boolean(true)
+        );
+    }
+}
+
+/// A failed walk can link a cycle without starting it. Entering at the
+/// other member reverses its evaluation order and changes its root.
+#[test]
+fn reenter_unvisited_cycle() {
+    let modules = registry(&[
+        "import '1'; import '2'; log += 'R';",
+        "log += 'X'; throw marker;",
+        "import '3'; log += 'A'; await 0; log += 'a';",
+        "import '2'; log += 'B';",
+    ]);
+    let loader = Loader {
+        shared: true,
+        ..Loader::default()
+    };
+    let policy = Policy::default();
+    for codec in [Encoding::Fixed, Encoding::Varint] {
+        let live = Realm::new(&Local, &policy);
+        let marker = script(&live, "globalThis.log=''; globalThis.marker={}");
+        for _ in 0..2 {
+            assert!(matches!(
+                run(live.execute_module(ModuleKey(0), &modules, &loader)),
+                Err(ModuleError::Execution(ExecutionError::Exception(e))) if e == marker
+            ));
+            assert_eq!(script(&live, "log==='X'"), Value::Boolean(true));
+        }
+        let mut out = Output::new(codec);
+        let saved = live.snapshot(&mut out).unwrap();
+        let copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+        for realm in [&live, &copy] {
+            let top = run(realm.execute_module(ModuleKey(3), &modules, &loader)).unwrap();
+            let Value::Object(p) = top else {
+                panic!("expected graph promise")
+            };
+            assert_eq!(script(realm, "log==='XA'"), Value::Boolean(true));
+            // Both entry points return the same pending top-level capability.
+            assert_eq!(
+                run(realm.execute_module(ModuleKey(2), &modules, &loader)).unwrap(),
+                top
+            );
+            let mut out = Output::new(codec);
+            let saved = realm.snapshot(&mut out).unwrap();
+            let pending = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+            for r in [realm, &pending] {
+                // Resuming the child queues its completion reaction.
+                assert!(run(r.run_next_job()).unwrap());
+                assert_eq!(script(r, "log==='XAa'"), Value::Boolean(true));
+                assert_eq!(r.promise_result(p).unwrap(), None);
+                assert!(run(r.run_next_job()).unwrap());
+                assert!(!run(r.run_next_job()).unwrap());
+                assert_eq!(r.promise_result(p).unwrap(), Some(Value::Undefined));
+                assert_eq!(script(r, "log==='XAaB'"), Value::Boolean(true));
+            }
+        }
+    }
+}
+
+/// An importer outside a cycle waits for its root even when the requested
+/// member finished synchronously. Guest reactions run once in FIFO order
+/// after the waiting bodies, including across a checkpoint.
+#[test]
+fn external_import_waits_for_cycle() {
+    let modules = registry(&[
+        "import '1'; import '3'; log+='0';",
+        "import '2'; await 0; log+='1';",
+        "import '1'; log+='2';",
+        "import '2'; log+='3';",
+    ]);
+    let policy = Policy::default();
+    let live = Realm::new(&Local, &policy);
+    let Value::Object(attach) = script(
+        &live,
+        "globalThis.log=''; p=>{p.then(()=>log+='a'); p.then(()=>log+='b');}",
+    ) else {
+        panic!("missing reaction installer")
+    };
+    let p = run(live.execute_module(ModuleKey(0), &modules, &Loader::default())).unwrap();
+    run(live.call(attach, Value::Undefined, &[p])).unwrap();
+    let mut out = Output::new(Encoding::Varint);
+    let saved = live.snapshot(&mut out).unwrap();
+    let copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+    for realm in [&live, &copy] {
+        assert_eq!(script(realm, "log==='2'"), Value::Boolean(true));
+        while run(realm.run_next_job()).unwrap() {}
+        assert_eq!(script(realm, "log==='2130ab'"), Value::Boolean(true));
+    }
+}
+
+/// A failed cycle never starts a blocked body. A later rejection
+/// still travels along its own dependency edges. Evaluate returns the
+/// root promise, but an external static request sees the member's error.
+#[test]
+fn competing_cycle_rejections() {
+    let modules = registry(&[
+        "import '1'; import '2'; log += 'X';",
+        "import '0'; await 0; log += 'A'; throw first;",
+        "import '3'; log += 'Y';",
+        "import '0'; await 0; await 0; log += 'B'; throw second;",
+        "import '2'; log += 'Z';",
+    ]);
+    let loader = Loader {
+        shared: true,
+        ..Loader::default()
+    };
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let first = script(&realm, "globalThis.log=''; globalThis.first={}");
+    let second = script(&realm, "globalThis.second={}");
+    let top = run(realm.execute_module(ModuleKey(0), &modules, &loader)).unwrap();
+    let Value::Object(p) = top else {
+        panic!("expected cycle promise")
+    };
+    for _ in 0..8 {
+        let mut out = Output::new(Encoding::Varint);
+        let saved = realm.snapshot(&mut out).unwrap();
+        let copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+        while run(copy.run_next_job()).unwrap() {}
+        assert_eq!(
+            run(copy.execute_module(ModuleKey(2), &modules, &loader)).unwrap(),
+            top
+        );
+        assert!(matches!(copy.promise_result(p), Err(ExecutionError::Exception(e)) if e == first));
+        assert!(matches!(
+            run(copy.execute_module(ModuleKey(4), &modules, &loader)),
+            Err(ModuleError::Execution(ExecutionError::Exception(e))) if e == second
+        ));
+        assert_eq!(script(&copy, "log==='AB'"), Value::Boolean(true));
+        if !run(realm.run_next_job()).unwrap() {
+            return;
+        }
+    }
+    panic!("cycle did not settle");
+}
+
+/// A pending graph must retain its request rows, cycle roots and promise
+/// states. A private dependency cannot become an orphan. Shared identities
+/// and recorded completions must agree with the evaluation order.
+#[test]
+fn pending_graph_rejects_inconsistent_records() {
+    for shared in [false, true] {
+        check_pending_records(&Loader {
+            shared,
+            ..Loader::default()
+        });
+    }
+}
+
+fn check_pending_records(loader: &Loader) {
+    use jillclimb_interpreter::{
+        Atom::{self, U8, U32, U64},
+        SnapshotError, SnapshotReader, SnapshotWriter,
+    };
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    let modules = registry(&["import '1';", "await 0;"]);
+    run(realm.execute_module(ModuleKey(0), &modules, loader)).unwrap();
+    for codec in [Encoding::Fixed, Encoding::Varint] {
+        let mut out = Output::new(codec);
+        let saved = realm.snapshot(&mut out).unwrap();
+        let mut input = out.input();
+        let mut atoms = Vec::new();
+        while let Some(atom) = input.read().unwrap() {
+            atoms.push(atom);
+        }
+        let start = atoms.windows(11).position(|row| matches!(row,
+            [U64(3), U64(_), U8(10), U32(a), U32(b), U8(1), U32(c), U32(d), U8(5), U32(_), U32(target)]
+                if a == b && c == d && a == target && a < c
+        )).expect("running child, waiting parent and request");
+        let reject = |changes: &[(usize, Atom)]| {
+            let mut changed = Output::new(codec);
+            for (i, &atom) in atoms.iter().enumerate() {
+                let value = changes
+                    .iter()
+                    .find(|(at, _)| *at == i)
+                    .map_or(atom, |&(_, value)| value);
+                changed.write(value).unwrap();
+            }
+            let restored = run(Realm::restore(
+                &Local,
+                &policy,
+                &saved,
+                &mut changed.input(),
+            ));
+            assert!(
+                matches!(restored, Err(SnapshotError::Invalid)),
+                "{changes:?}"
+            );
+        };
+        // Every ID is still unique, but the parent must follow its dependency.
+        reject(&[
+            (start + 11, atoms[start + 12]),
+            (start + 12, atoms[start + 11]),
+        ]);
+        if loader.shared {
+            let root = atoms
+                .windows(4)
+                .position(|row| matches!(row, [U8(3), U64(0), U32(_), U8(1)]))
+                .expect("shared root identity, namespace and completion");
+            reject(&[(root + 1, U64(1))]); // duplicate identity
+            reject(&[(root + 3, U8(3))]); // invalid completion tag
+            reject(&[(root + 3, U8(0))]); // valid tag, inconsistent with a waiting root
+        }
+        for (field, replacement) in [
+            (1, U64(2)),             // short storage
+            (2, U8(5)),              // edge with no owner
+            (2, U8(254)),            // unknown state
+            (2, U8(9)),              // waiting leaf
+            (2, U8(11)),             // completed leaf with an unsettled promise
+            (4, U32(u32::MAX)),      // missing cycle root
+            (5, U8(0)),              // unstarted parent with a pending promise
+            (5, U8(2)),              // running parent without top-level await
+            (5, U8(9)),              // dependency with no importer
+            (6, atoms[start + 3]),   // duplicate code
+            (7, atoms[start + 3]),   // cycle root precedes its member
+            (9, U32(u32::MAX)),      // missing bytecode request
+            (10, U32(u32::MAX)),     // missing target
+            (10, atoms[start + 6]),  // self-edge orphans the real child
+            (11, U32(u32::MAX)),     // unknown evaluation ID
+            (12, atoms[start + 11]), // duplicate visit
+        ] {
+            reject(&[(start + field, replacement)]);
+        }
+        let copy = run(Realm::restore(&Local, &policy, &saved, &mut out.input())).unwrap();
+        assert!(run(copy.run_next_job()).unwrap());
     }
 }

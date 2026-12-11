@@ -44,7 +44,7 @@ impl Operation {
     const fn choose(self, candidate: Candidate) -> Phase {
         match candidate {
             Candidate::Done(reference) => Phase::Selected(self, reference),
-            Candidate::With(reference, object) => {
+            Candidate::With(reference, object) | Candidate::Global(reference, object) => {
                 Phase::Lookup(self, Lookup::Has(reference, object))
             }
         }
@@ -172,7 +172,17 @@ impl Pending {
                         } => (strict, Use::Read { typeof_name }),
                         Operation::Store { strict, value } => (strict, Use::Store(value)),
                     };
-                    if let Value::Object(object) = bindings.with_base(reference)? {
+                    if !strict
+                        && reference.target().is_none()
+                        && let Use::Store(value) = access
+                    {
+                        return Ok(Decision::Mutation(
+                            bindings.global()?,
+                            reference.name(),
+                            Action::Set { value, strict },
+                        ));
+                    }
+                    if let Some(object) = bindings.object_environment(reference)? {
                         let name = reference.name();
                         self.phase = Phase::StillExists {
                             object,
@@ -316,6 +326,20 @@ impl Pending {
                 return jillclimb_proxy_trap::has_key(host, budget, heap, object, key);
             }
             Lookup::Found(reference, object) => {
+                // The global object record never consults @@unscopables.
+                // A miss here also ends the environment search.
+                if bindings
+                    .env
+                    .is_global(reference.target().ok_or(Fault::InvalidState)?)?
+                {
+                    let selected = if boolean(result)? {
+                        reference
+                    } else {
+                        bindings.reference(reference.name(), None)?
+                    };
+                    self.phase = Phase::Selected(op, selected);
+                    return Ok(Complete(Return(Value::Undefined)));
+                }
                 if boolean(result)? {
                     self.phase = Phase::Lookup(op, Lookup::Unscopables(reference));
                     let key = PropertyKey::Symbol(heap.well_known(WellKnownSymbol::Unscopables)?);

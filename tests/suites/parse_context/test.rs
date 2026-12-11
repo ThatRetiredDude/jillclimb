@@ -2,7 +2,7 @@
 #![cfg(test)]
 
 use jillclimb_parse_context::{EvalScope, check};
-use jillclimb_parse_core::ParseError;
+use jillclimb_parse_core::{GrammarSyntax, ParseError};
 use jillclimb_policy::{Budget, Cancellation, Fault, Limit, Policy, Resource};
 use jillclimb_syntax::{Id, Kind, Node, Span};
 
@@ -36,14 +36,21 @@ fn escaped_names() {
         first_child: Id::new(0),
         ..Node::default()
     };
-    for (name, valid) in [
-        (r"\u{00000000000069}nstanceof", false),
-        (r"implement\u0073", false),
-        (r"\u0065val", false),
-        ("instanceofx", true),
-        ("implements_", true),
-        ("Class", true),
-        ("class𐀀", true),
+    let keyword = r"\u{00000000000069}nstanceof";
+    for (name, expected) in [
+        (
+            keyword,
+            Err(ParseError::Grammar {
+                offset: 0,
+                cause: GrammarSyntax::EscapedKeyword { bytes: 27 },
+            }),
+        ),
+        (r"implement\u0073", Err(ParseError::Syntax(0))),
+        (r"\u0065val", Err(ParseError::Syntax(0))),
+        ("instanceofx", Ok(())),
+        ("implements_", Ok(())),
+        ("Class", Ok(())),
+        ("class𐀀", Ok(())),
     ] {
         let binding = Node {
             kind: Kind::BindingIdentifier,
@@ -63,14 +70,7 @@ fn escaped_names() {
             &[binding, root],
             EvalScope::Global,
         );
-        assert_eq!(
-            result,
-            if valid {
-                Ok(())
-            } else {
-                Err(ParseError::Syntax(0))
-            }
-        );
+        assert_eq!(result, expected, "{name}");
         assert!(budget.used(Resource::ParseWork) >= name.len());
     }
 }

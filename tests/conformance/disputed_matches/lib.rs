@@ -42,6 +42,10 @@ impl DisputedMatches {
         })
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.references.contains_key(id)
+    }
+
     /// Check the entire inventory on every shard, including raw failures.
     pub fn validate(&self, contains: impl Fn(&str) -> bool) -> Result<(), Box<dyn Error>> {
         for id in self.references.keys() {

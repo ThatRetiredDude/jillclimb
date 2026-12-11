@@ -140,7 +140,11 @@ where
             Ok(if success {
                 Complete(Return(returned))
             } else {
-                TYPE_ERROR
+                let message = jillclimb_error_object::Diagnostic::Type(
+                    "Object's [[SetPrototypeOf]] method returned false",
+                );
+                let error = pin!(message.create(host, budget, heap)).await?;
+                Complete(Throw(Value::Object(error)))
             })
         }
         Phase::Test(prototype) => {

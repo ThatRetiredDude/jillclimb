@@ -6,6 +6,7 @@ use core::pin::pin;
 use jillclimb_call::{BuiltinStep, CallStep};
 use jillclimb_coerce::Text;
 use jillclimb_heap::{Heap, HeapHost, Strings};
+use jillclimb_json::JsonQuoting;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -165,10 +166,11 @@ impl Key {
     fn quote<E>(
         self,
         strings: Strings<'_>,
+        quoting: JsonQuoting,
         put: impl FnMut(u16) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
         let text = Text::new(self.primitive())?.ok_or(Fault::InvalidState)?;
-        jillclimb_json::quote(text.units(strings)?, put)
+        jillclimb_json::quote_with(text.units(strings)?, quoting, put)
     }
 }
 
@@ -185,6 +187,7 @@ impl Scalar {
     fn write<E>(
         self,
         strings: Strings<'_>,
+        quoting: JsonQuoting,
         mut put: impl FnMut(u16) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
         let decimal;
@@ -196,7 +199,7 @@ impl Scalar {
                 decimal = jillclimb_number::decimal(number).map_err(|_| Fault::InvalidState)?;
                 decimal.as_bytes()
             }
-            Self::String(key) => return key.quote(strings, put),
+            Self::String(key) => return key.quote(strings, quoting, put),
             Self::Raw(id) => {
                 for &unit in strings.get(id).ok_or(Fault::InvalidState)? {
                     put(unit)?;
@@ -224,6 +227,7 @@ impl Part {
         self,
         gap: &[u16],
         strings: Strings<'_>,
+        quoting: JsonQuoting,
         mut put: impl FnMut(u16) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
         if self.comma {
@@ -243,14 +247,14 @@ impl Part {
             }
         }
         if let Some(key) = self.key {
-            key.quote(strings, &mut put)?;
+            key.quote(strings, quoting, &mut put)?;
             put(u16::from(b':'))?;
             if !gap.is_empty() {
                 put(u16::from(b' '))?;
             }
         }
         match self.content {
-            Content::Scalar(value) => value.write(strings, put),
+            Content::Scalar(value) => value.write(strings, quoting, put),
             Content::Open(frame) => put(u16::from(if frame.array() { b'[' } else { b'{' })),
             Content::Close { array, .. } => put(u16::from(if array { b']' } else { b'}' })),
         }

@@ -8,6 +8,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/proxy_trap",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/descriptor_value",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/key_list",

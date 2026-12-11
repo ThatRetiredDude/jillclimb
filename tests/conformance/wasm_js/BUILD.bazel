@@ -1,4 +1,11 @@
 load("//build:rust.bzl", "host_test")
+load("//tests/conformance:catalog.bzl", "describe")
+
+describe(
+    name = "api",
+    count_files = ["subtests"],
+    title = "WebAssembly JS API",
+)
 
 host_test(
     name = "api",

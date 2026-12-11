@@ -227,6 +227,30 @@ fn standard_globals_in_both_realms() {
     }
 }
 
+/// A dynamic function keeps the constructor's global but falls back to
+/// the new target's prototype even after a proxy trap returns a primitive.
+#[test]
+fn dynamic_function_realms() {
+    for policy in [Policy::default(), Policy::permissive()] {
+        let host = Services::enabled();
+        let realm = fresh(&host, &policy);
+        check(
+            &realm,
+            r#"
+            const a = child().global, b = child().global;
+            let reads = 0;
+            const target = new Proxy(b.Function(), {
+                get(o, key) { if (key === "prototype") reads++; return null; }
+            });
+            const f = Reflect.construct(a.Function, ["return globalThis"], target);
+            reads === 1 && f() === a &&
+                Object.getPrototypeOf(f) === b.Function.prototype &&
+                Object.getPrototypeOf(f.prototype) === a.Object.prototype
+            "#,
+        );
+    }
+}
+
 /// A built-in generator yields in its creator's realm and finishes in
 /// the borrowed next method's realm. Array iterators use next throughout.
 #[test]

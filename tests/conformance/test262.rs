@@ -9,24 +9,162 @@ use std::fs;
 use std::iter::Peekable;
 use std::path::Path;
 
-use jillclimb_harness::{Dispute, Ordered, Requirement, Result};
-use jillclimb_support::{Support, frontmatter_lines, skipped_checks};
+use jillclimb_harness::{Ordered, Requirement, Result};
+use jillclimb_support::{Support, frontmatter_lines, skipped_checks_with};
 
-// ECMA-262 §15.7 FieldDefinition passes Await into the initializer.
-// These expectations instead give it ordinary function grammar.
-const DISPUTES: &[Dispute] = &[Dispute {
-    reference: "https://github.com/tc39/ecma262/issues/3333",
-    cases: &[
-        "staging/sm/fields/await-identifier-module-3.js:module",
-        "staging/sm/fields/await-identifier-script.js:sloppy",
-        "staging/sm/fields/await-identifier-script.js:strict",
-    ],
-}];
+// The circular export fixture references this standalone test as a sibling.
+// INTERPRETING.md requires its original bytes, even when it isn't the root.
+const CIRCULAR: &str = "language/module-code/instn-iee-err-circular.js";
 
 type Files = BTreeMap<String, Vec<u8>>;
 
-/// Only fixture bytes are granted. Include every sibling name so a loader
-/// can distinguish an absent file from one the guest may not read.
+/// Some imported tests still depend on their original shell. Keep these
+/// grants out of ordinary realms and keep the subject bytes unchanged.
+#[derive(Default)]
+struct Shell {
+    without_intl: bool,
+    grant: &'static str,
+    setup: &'static str,
+    check: &'static str,
+    counted: Option<&'static str>,
+}
+
+impl Shell {
+    fn for_script(path: &str) -> Self {
+        let mut shell = Self::default();
+        match path {
+            "staging/sm/expressions/constant-folded-labeled-statement.js"
+            | "staging/sm/regress/regress-373843.js" => {
+                shell.grant = "disassemble";
+                shell.setup = "function disassemble(fn) { return $instructions(fn); }";
+                shell.counted = Some("disassembly");
+                shell.check = "$checkAssertions(1);";
+            }
+            "staging/sm/extensions/recursion.js" => {
+                shell.grant = "limited-stack";
+                shell.check = "assert(typeof r === 'object' && r.length === 0);";
+            }
+            "staging/sm/Array/toLocaleString-nointl.js"
+            | "staging/sm/TypedArray/toLocaleString-nointl.js" => {
+                shell.without_intl = true;
+                shell.check = "assert.sameValue(typeof Intl, 'undefined');";
+            }
+            "built-ins/Object/defineProperty/S15.2.3.6_A1.js" => {
+                shell.setup = include_str!("shell/form.js");
+                shell.check =
+                    "assert(f instanceof HTMLFormElement && !refused && f.foo === 'gotten');";
+            }
+            "staging/sm/extensions/extension-methods-reject-null-undefined-this.js" => {
+                shell.setup = include_str!("shell/source.js");
+                shell.check = "assert.sameValue(eval(({ a: 1 }).toSource()).a, 1);";
+            }
+            "staging/sm/extensions/eval-native-callback-is-indirect.js" => {
+                shell.setup = "Array.map = Function.call.bind(Array.prototype.map);";
+                shell.counted = Some("uninvoked-assertions");
+                shell.check = "testArrayGeneric(); $checkAssertions(1);";
+            }
+            "staging/sm/async-functions/inner-caller.js" => {
+                shell.counted = Some("discarded-async-assertions");
+                shell.check = "$checkAssertions(2);";
+            }
+            "staging/explicit-resource-management/async-disposable-stack-disposed-getter.js" => {
+                // This imported test uses the old spelling. Both detached
+                // assertions must run against the actual native stack.
+                shell.setup = "Object.defineProperty(AsyncDisposableStack.prototype, 'dispose', Object.getOwnPropertyDescriptor(AsyncDisposableStack.prototype, 'disposeAsync'));";
+                shell.counted = Some("discarded-async-assertions");
+                shell.check = "$checkAssertions(2);";
+            }
+            "staging/sm/TypedArray/slice-memcpy.js" => {
+                shell.grant = "share";
+                shell.setup = include_str!("shell/shared.js");
+                shell.check = "assert.sameValue(otherGlobal.getSharedObject(), null);";
+            }
+            "staging/sm/regress/regress-642247.js" => {
+                shell.grant = "timeout";
+                shell.setup = "function timeout(...args) { return $guestTimeout(...args); }";
+                shell.check = "assert.sameValue(timeout(), 1);";
+            }
+            _ => {}
+        }
+        shell
+    }
+
+    fn install(&self, context: &mut Vec<&[u8]>) {
+        if !self.grant.is_empty() {
+            context.extend([b"shell".as_slice(), self.grant.as_bytes()]);
+        }
+        if !self.setup.is_empty() {
+            context.extend([b"harness/shell.js".as_slice(), self.setup.as_bytes()]);
+        }
+        if self.counted.is_some() {
+            context.extend([
+                b"harness/assertions.js".as_slice(),
+                include_bytes!("shell/assertions.js"),
+            ]);
+        }
+        if !self.check.is_empty() {
+            context.extend([b"postlude".as_slice(), self.check.as_bytes()]);
+        }
+    }
+}
+
+/// Keep the original subject intact. The replay may retain one expression
+/// or await it inside an existing catch, without replacing its assertions.
+struct Probe {
+    needle: String,
+    capture: String,
+    check: String,
+}
+
+impl Probe {
+    fn inventory() -> Result<BTreeMap<&'static str, Self>> {
+        let mut probes = BTreeMap::new();
+        for row in include_str!("rejection_probes.tsv").lines() {
+            let mut columns = row.split('\t');
+            let (Some(id), Some(operation), Some(needle), Some(check), None) = (
+                columns.next(),
+                columns.next(),
+                columns.next(),
+                columns.next(),
+                columns.next(),
+            ) else {
+                return Err("invalid detached rejection probe".into());
+            };
+            let needle = needle.replace("\\n", "\n");
+            let capture = match operation {
+                "prefix" => format!("globalThis.$rejected = {needle}"),
+                "expression" => format!("(globalThis.$rejected = {needle})"),
+                "await" => {
+                    let expr = needle
+                        .trim()
+                        .strip_suffix(';')
+                        .ok_or("expected a statement")?;
+                    format!(" await (globalThis.$rejected = {expr});")
+                }
+                _ => return Err("unsupported rejection probe".into()),
+            };
+            let check = format!("pending => pending.then(() => false, reason => ({check}));");
+            if needle.is_empty()
+                || probes
+                    .insert(
+                        id,
+                        Self {
+                            needle,
+                            capture,
+                            check,
+                        },
+                    )
+                    .is_some()
+            {
+                return Err("empty or duplicate rejection probe".into());
+            }
+        }
+        Ok(probes)
+    }
+}
+
+/// Include every sibling name so a loader can distinguish an absent file
+/// from one the guest may not read.
 struct Directory {
     names: String,
     fixtures: Files,
@@ -152,6 +290,41 @@ impl<'a> Metadata<'a> {
     }
 }
 
+/// The verdict always comes from the unmodified subject. Change only
+/// the conflicting assertions in an independent control and count each
+/// successfully checked opposing result, including detached callbacks.
+fn witness(path: &str, variant: &str, code: &str) -> Result<Option<(String, String)>> {
+    let (needle, opposite, count) = match (path, variant) {
+        ("annexB/language/function-code/block-decl-func-skip-arguments.js", "sloppy") => (
+            "  }\n  assert.sameValue(arguments.toString(), \"[object Arguments]\");",
+            "  }\n  assert.sameValue(typeof arguments, 'function'); assert.sameValue(arguments(), undefined); $witnesses++;",
+            3,
+        ),
+        ("staging/sm/async-functions/inner-caller.js", "strict") => (
+            "var inner = g();\n  assert.sameValue(inner, null);",
+            "let error; try { g(); } catch (e) { error = e; } assert.sameValue(error instanceof TypeError, true); $witnesses++;",
+            2,
+        ),
+        (
+            "staging/explicit-resource-management/await-using-in-async-generator-body.js",
+            "sloppy" | "strict",
+        ) => (
+            "assert.sameValue(result.value, 1)",
+            "(assert.sameValue(result.done, true), assert.sameValue(result.value, undefined), $witnesses++)",
+            1,
+        ),
+        _ => return Ok(None),
+    };
+    if code.matches(needle).count() != count || code.contains("$witnesses") {
+        return Err("conflict control no longer matches the pinned source".into());
+    }
+    // Inserting at the end of the frontmatter preserves the strict directive.
+    let control = code
+        .replacen("---*/", "---*/\nvar $witnesses = 0;", 1)
+        .replace(needle, opposite);
+    Ok(Some((control, count.to_string())))
+}
+
 fn list<'a>(
     value: &'a str,
     lines: &mut Peekable<impl Iterator<Item = &'a str>>,
@@ -209,18 +382,31 @@ fn execute(
     source: &str,
     harness: &Files,
     directory: Option<&Directory>,
+    probe: Option<Probe>,
 ) -> Result<()> {
     let meta = Metadata::parse(source)?;
+    let shell = Shell::for_script(path);
     let mut missing =
         support.missing_in(meta.esid, &meta.features, &meta.locales, meta.frontmatter)?;
     if missing.is_none() && meta.expected == "ok" {
-        missing = skipped_checks(meta.body, &meta.flags)?;
+        let setup = if shell.without_intl {
+            "delete globalThis.Intl"
+        } else {
+            shell.setup
+        };
+        missing = skipped_checks_with(meta.body, &meta.flags, setup)?;
+        // Only an explicit count of successful harness assertions can
+        // replace this static warning. Guard and method vetoes still apply.
+        if shell.counted == missing.as_deref() && !shell.check.is_empty() {
+            missing = None;
+        }
     }
     let asynchronous = meta.flags.contains(&"async");
     let mode = match (meta.flags.contains(&"module"), asynchronous) {
         (true, true) => "async-module",
         (true, false) => "module",
         (false, true) => "async-script",
+        (false, false) if shell.without_intl => "script-no-intl",
         (false, false) => "script",
     };
     let can_block = if meta.flags.contains(&"CanBlockIsTrue") {
@@ -231,7 +417,7 @@ fn execute(
         "default"
     };
     let name = path.rsplit('/').next().ok_or("missing test basename")?;
-    let mut context = vec![name.as_bytes(), can_block.as_bytes()];
+    let mut context = vec![can_block.as_bytes()];
     if !meta.flags.contains(&"raw") {
         let mut prelude = vec!["assert.js", "sta.js"];
         if asynchronous {
@@ -244,11 +430,45 @@ fn execute(
             context.extend([file.as_bytes(), bytes.as_slice()]);
         }
     }
+    shell.install(&mut context);
     if let Some(directory) = directory {
         for (file, bytes) in &directory.fixtures {
             context.extend([file.as_bytes(), bytes.as_slice()]);
         }
+        if path == "language/module-code/instn-iee-err-circular-as.js" {
+            context.extend([
+                b"./instn-iee-err-circular.js".as_slice(),
+                &harness[CIRCULAR],
+            ]);
+        }
         context.extend([b"module-directory".as_slice(), directory.names.as_bytes()]);
+    }
+    // A Script may import the original file with the Module goal.
+    // The strict execution directive belongs to the Script only.
+    if meta.features.contains(&"dynamic-import") && !meta.flags.contains(&"module") {
+        context.extend([b"module-self".as_slice(), source.as_bytes()]);
+    }
+    // Test262 specifies relative files. These grammar and evaluation tests
+    // also stringify values as bare specifiers. Give them real, inert
+    // modules so discarded promises settle without hiding any rejection.
+    let bare: &[&str] = match path {
+        "language/expressions/dynamic-import/assignment-expression/unary-expr.js" => {
+            &["true", "undefined", "object", "NaN", "-1"]
+        }
+        "language/expressions/dynamic-import/import-attributes/2nd-param-evaluation-sequence.js" => {
+            &["1"]
+        }
+        "language/module-code/top-level-await/syntax/await-expr-dyn-import.js" => &["foo"],
+        _ if path.starts_with("language/expressions/dynamic-import/syntax/valid/") => {
+            &["", "[object Promise]"]
+        }
+        _ => &[],
+    };
+    for name in bare {
+        context.extend([b"module-empty".as_slice(), name.as_bytes()]);
+    }
+    if probe.is_some() {
+        context.extend([b"harness/marker.js".as_slice(), b"void '$rejected';"]);
     }
     for &variant in meta.variants() {
         let strict;
@@ -258,13 +478,50 @@ fn execute(
         } else {
             source
         };
-        let mut parts = vec![code.as_bytes()];
+        let mut parts = vec![code.as_bytes(), name.as_bytes()];
+        let replay;
+        let conflict = witness(path, variant, code)?;
+        let (mode, expected) = if let Some((control, count)) = &conflict {
+            if probe.is_some()
+                || !matches!(mode, "script" | "async-script")
+                || meta.expected != "ok"
+                || missing.is_some()
+            {
+                return Err("invalid conflict control".into());
+            }
+            parts.extend([control.as_bytes(), count.as_bytes()]);
+            (
+                if asynchronous {
+                    "async-witness"
+                } else {
+                    "witness"
+                },
+                "ok",
+            )
+        } else if let Some(probe) = &probe {
+            if !matches!(mode, "script" | "async-script")
+                || meta.expected != "ok"
+                || code.matches(&probe.needle).count() != 1
+            {
+                return Err("rejection probe no longer matches the pinned source".into());
+            }
+            replay = code.replace(&probe.needle, &probe.capture);
+            parts.extend([replay.as_bytes(), probe.check.as_bytes()]);
+            let mode = if asynchronous {
+                "async-rejection"
+            } else {
+                "rejection"
+            };
+            (mode, "ok checked-rejection")
+        } else {
+            (mode, meta.expected.as_str())
+        };
         parts.extend_from_slice(&context);
         suite.submit_checked(
             mode,
             &parts,
             format!("{path}:{variant}"),
-            &meta.expected,
+            expected,
             missing.as_deref(),
             meta.requirement(),
         )?;
@@ -286,6 +543,7 @@ fn run() -> Result<()> {
     }
 
     let test = root.join("test");
+    harness.insert(CIRCULAR.to_owned(), fs::read(test.join(CIRCULAR))?);
     let mut directories = BTreeMap::new();
     let mut programs = Vec::new();
     for path in files(&test)? {
@@ -317,7 +575,8 @@ fn run() -> Result<()> {
         fs::File::create(Path::new(&dir).join("support.tsv"))?,
         fs::File::create(Path::new(&dir).join("languages.tsv"))?,
     )?;
-    let mut suite = Ordered::sharded_with_disputes(16, DISPUTES)?;
+    let mut suite = Ordered::sharded(16)?;
+    let mut probes = Probe::inventory()?;
     for path in programs {
         let (dir, _) = path.rsplit_once('/').ok_or("missing test directory")?;
         let source = fs::read_to_string(test.join(&path))?;
@@ -328,8 +587,12 @@ fn run() -> Result<()> {
             &source,
             &harness,
             directories.get(dir),
+            probes.remove(path.as_str()),
         )
         .map_err(|error| format!("{path}: {error}"))?;
+    }
+    if !probes.is_empty() {
+        return Err("unknown rejection probe".into());
     }
     suite.finish()
 }

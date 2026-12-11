@@ -21,16 +21,16 @@ use jillclimb_utf16::Writer;
 // digits and a signed i32 related year, fields take at most
 // 10+21+4+21+23+4+4+4+6+16 units plus a zone label.
 // Date punctuation, a connector, and time punctuation take up to
-// 8+5+7 units. Appending a second uses up to 16 units for the hour
+// 8+10+7 units. Appending a second uses up to 16 units for the hour
 // suffix, label and parentheses. With no minute or style, the two
 // colons, four minute units and three connector units are spare.
-// Zone names have a generated bound. UTC and offsets need at most 26.
+// Zone names have a generated bound. UTC and offsets need at most 27.
 const MAX_PARTS: usize = 21;
-const MAX_UNITS: usize = 140
-    + if jillclimb_zone_label::WIDTH > 26 {
+const MAX_UNITS: usize = 145
+    + if jillclimb_zone_label::WIDTH > 27 {
         jillclimb_zone_label::WIDTH
     } else {
-        26
+        27
     };
 
 #[derive(Clone, Copy)]
@@ -333,7 +333,11 @@ impl Buffer {
         if early_period && let Some(label) = period {
             self.separator(connector)?;
             self.push(Part::Period, format_args!("{label}"))?;
-            separator = "";
+            separator = if language == Language::Korean {
+                " "
+            } else {
+                ""
+            };
         }
         let appended = f.hour.is_some() && f.minute.is_none() && f.second.is_some();
         if let Some(width) = f.hour {
@@ -403,6 +407,12 @@ impl Buffer {
                 },
             )?;
             self.push(Part::Period, format_args!("{label}"))?;
+        }
+        if language == Language::Hindi
+            && matches!(settings.date_style, Some(Style::Full | Style::Long))
+            && settings.time_style.is_some()
+        {
+            self.separator(" बजे")?;
         }
         Ok(())
     }

@@ -33,7 +33,7 @@ fn inventory() {
         primaries.insert(primary.name());
     }
     assert_eq!(names.iter().map(|n| n.len()).max(), Some(Zone::WIDTH));
-    assert_eq!(primaries.len(), 450);
+    assert_eq!(primaries.len(), 446);
     assert!(primaries.into_iter().eq(primary_names().iter().copied()));
     assert_eq!(Zone::from_token(Zone::VERSION, 598), None);
     assert_eq!(Zone::from_token(Zone::VERSION, u16::MAX), None);

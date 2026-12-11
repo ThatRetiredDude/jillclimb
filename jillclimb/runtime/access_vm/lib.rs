@@ -95,6 +95,7 @@ enum Prepared {
 /// Whether a key staged in a heap batch escapes through a guest call
 /// or must be published atomically with an own data property.
 enum Decision {
+    Revoked,
     Step(CallStep<Resume>),
     Publish(CallStep<Resume>),
     Write(ObjectId, Partial, Value, bool),
@@ -285,6 +286,10 @@ impl Reference {
             return Err(stop.fault());
         }
         let step = match decision {
+            Decision::Revoked => {
+                drop(batch);
+                return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await;
+            }
             Decision::Step(step) => step,
             Decision::Publish(step) => {
                 batch.commit();
@@ -500,7 +505,7 @@ impl Reference {
         H: HeapHost,
     {
         if matches!(heap.kind(owner)?, ObjectKind::Proxy { slots: None, .. }) {
-            return Ok(Decision::Step(CallStep::Complete(TYPE_ERROR)));
+            return Ok(Decision::Revoked);
         }
         Ok(Decision::Publish(self.reflect(heap, owner, name)?))
     }
@@ -679,6 +684,7 @@ where
     let decision = reference.selected(host, budget, heap, key, &prepared)?;
     budget.check(host)?;
     let (object, update, value, strict) = match decision {
+        Decision::Revoked => return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await,
         Decision::Step(step) | Decision::Publish(step) => return Ok(step),
         Decision::Delete(id, strict) => {
             let deleted = heap.delete(host, budget, id, key)?;

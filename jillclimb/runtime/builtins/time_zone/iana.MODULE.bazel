@@ -1,4 +1,4 @@
-# IANA tzdb release 2026f. Only plain-text data files. See LICENSE.
+# IANA tzdb release 2026f with the 2026b backward links. Only plain-text data files. See LICENSE.
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
 IANADATA = "https://raw.githubusercontent.com/eggert/tz/a6cb1a1cebcc96269a02b25323c1a9424e3349a8/"
@@ -31,11 +31,13 @@ http_file(
     url = IANADATA + "australasia",
 )
 
+# The changes since 2026b turn four US city links into separate POSIX
+# histories. Temporal retains the links in intl402/Temporal/ZonedDateTime/links.js.
 http_file(
     name = "iana_backward",
     downloaded_file_path = "backward",
-    sha256 = "b8296b9ef1ece72d813878132c0f17e2c52b26af6004eeb9c37d049b64cd9401",
-    url = IANADATA + "backward",
+    sha256 = "d2f4c8953f204982ddf4dc0c2debf41b2464de376dad7d546d0fc70f889fa706",
+    url = "https://raw.githubusercontent.com/eggert/tz/48c25a1ba86cb602990c0573aba7795417931bb4/backward",
 )
 
 http_file(

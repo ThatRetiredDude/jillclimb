@@ -364,6 +364,11 @@ where
         let error = pin!(Diagnostic::Type(reason).create(host, budget, heap)).await?;
         return Ok(BuiltinStep::Throw(Value::Object(error)));
     };
+    if op == BinaryOp::Exponentiate && integers.get(rhs)?.negative() {
+        let error =
+            pin!(Diagnostic::Range("Exponent must be positive").create(host, budget, heap)).await?;
+        return Ok(BuiltinStep::Throw(Value::Object(error)));
+    }
     pin!(jillclimb_bigint_ops::binary(
         host, budget, integers, op, id, rhs
     ))

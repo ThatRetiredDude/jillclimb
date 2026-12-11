@@ -27,6 +27,15 @@ pub trait ModuleLoader: Sync {
     /// `SyntaxError`. A recognized key grants no access to any module.
     const STATIC_IMPORT_ATTRIBUTES: &'static [&'static str] = &[];
 
+    /// Opt into sharing the live bindings of this module across graphs.
+    /// The same identity must always select the same source and dependencies
+    /// within the realm, including after restore. Choose distinct identities
+    /// for distinct modules, even if their source bytes match. A fresh
+    /// resolution still precedes each reuse.
+    fn identity(&self, _key: ModuleKey) -> Option<jillclimb_value::ModuleIdentity> {
+        None
+    }
+
     fn module_buffer(
         &self,
         slots: usize,
@@ -89,6 +98,7 @@ pub struct DynamicRequest<'a> {
     referrer: Program<&'a [u8]>,
     referrer_id: Option<ReferrerId>,
     specifier: &'a [u16],
+    module_type: Option<&'a [u16]>,
 }
 
 impl<'a> DynamicRequest<'a> {
@@ -97,7 +107,17 @@ impl<'a> DynamicRequest<'a> {
             referrer,
             referrer_id: None,
             specifier,
+            module_type: None,
         }
+    }
+
+    pub const fn with_type(mut self, value: &'a [u16]) -> Self {
+        self.module_type = Some(value);
+        self
+    }
+
+    pub const fn module_type(&self) -> Option<&[u16]> {
+        self.module_type
     }
 
     pub const fn referrer(&self) -> &Program<&[u8]> {
@@ -234,6 +254,7 @@ impl<'a> Dependency<'a> {
 /// Suspend between graph entries. The table holds the per-module cursors
 /// and parent links used by the depth-first walk.
 struct Traversal {
+    open: Option<ModuleKey>,
     current: Option<ModuleKey>,
     head: Option<ModuleKey>,
     tail: Option<ModuleKey>,
@@ -244,6 +265,7 @@ impl Traversal {
     const fn new(root: ModuleKey) -> Self {
         Self {
             current: Some(root),
+            open: None,
             head: None,
             tail: None,
             count: 0,
@@ -265,26 +287,50 @@ impl Traversal {
         while let Some(key) = self.current {
             memory.charge_fuel(host, 1).await?;
             if !table.node(key)?.active {
-                let program = table.program(key)?;
-                if program.options().goal != Goal::Module {
-                    return Err(Fault::InvalidState);
-                }
-                program.admit(host, memory)?;
                 self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
-                // Validate the reachable prefix before the next resolver call.
-                // Instantiation charges for each retained module.
-                drop(memory.reserve(host, Resource::Modules, self.count)?);
-                let bytes = program.byte_len();
-                pin!(memory.memory(host, bytes))
-                    .await
-                    .map_err(Stop::fault)?;
-                memory.grow(host, bytes)?;
-                table.node_mut(key)?.active = true;
+                if table.node(key)?.instance.is_none() {
+                    // Admit the reachable prefix before the next resolver
+                    // call. Evaluation reuses the installed instances.
+                    let program = table.program(key)?;
+                    if program.options().goal != Goal::Module {
+                        return Err(Fault::InvalidState);
+                    }
+                    program.admit(host, memory)?;
+                    drop(memory.reserve(host, Resource::Modules, self.count)?);
+                    let bytes = program.byte_len();
+                    pin!(memory.memory(host, bytes))
+                        .await
+                        .map_err(Stop::fault)?;
+                    memory.grow(host, bytes)?;
+                }
+                let node = table.node_mut(key)?;
+                node.depth = self.count;
+                node.ancestor = self.count;
+                node.previous = self.open;
+                node.active = true;
+                self.open = Some(key);
             }
 
             let node = table.node(key)?;
             if node.cursor == node.entries {
-                self.current = node.previous;
+                self.current = node.parent;
+                if node.depth == node.ancestor {
+                    // Every open descendant belongs to this component.
+                    loop {
+                        memory.charge_fuel(host, 1).await?;
+                        let member = self.open.ok_or(Fault::InvalidState)?;
+                        let item = table.node_mut(member)?;
+                        self.open = item.previous.take();
+                        item.cycle = Some(key);
+                        if member == key {
+                            break;
+                        }
+                    }
+                } else {
+                    let ancestor = node.ancestor;
+                    let parent = table.node_mut(self.current.ok_or(Fault::InvalidState)?)?;
+                    parent.ancestor = parent.ancestor.min(ancestor);
+                }
                 if let Some(last) = self.tail {
                     table.node_mut(last)?.next = Some(key);
                 } else {
@@ -318,8 +364,12 @@ impl Traversal {
         table.row_mut(at)?.target = Some(target);
         table.node_mut(at.key)?.request = Some(target);
         if !table.node(target)?.active {
-            table.node_mut(target)?.previous = Some(at.key);
+            table.node_mut(target)?.parent = Some(at.key);
             self.current = Some(target);
+        } else if table.node(target)?.cycle.is_none() {
+            let ancestor = table.node(target)?.ancestor;
+            let parent = table.node_mut(at.key)?;
+            parent.ancestor = parent.ancestor.min(ancestor);
         }
         Ok(())
     }
@@ -407,6 +457,31 @@ where
         }
     }
     traversal.head.ok_or(LinkError::Fault(Fault::InvalidState))
+}
+
+/// Recompute DFS using the granted edges. A module with a previous
+/// evaluation has its cursor at the end and acts as a leaf.
+pub async fn revisit<H, B>(
+    table: &mut Table<'_, H, B>,
+    memory: &mut Reservation<'_>,
+    root: ModuleKey,
+) -> Result<ModuleKey, Fault<H::Error>>
+where
+    H: Host,
+    B: AsRef<[u8]>,
+{
+    let mut traversal = Traversal::new(root);
+    loop {
+        let step = pin!(traversal.advance(table, memory)).await?;
+        let Some((at, entry)) = step else {
+            break;
+        };
+        if matches!(entry, ModuleEntry::Request { .. }) {
+            let target = table.target(at)?;
+            traversal.record(table, at, target)?;
+        }
+    }
+    traversal.head.ok_or(Fault::InvalidState)
 }
 
 /// Select the same dependency for equivalent requests from one referrer,

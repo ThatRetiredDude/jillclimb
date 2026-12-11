@@ -2,7 +2,7 @@
 #![cfg(test)]
 #![forbid(unsafe_code)]
 
-use jillclimb_call::{BuiltinStep, Call, ErrorKind};
+use jillclimb_call::{BuiltinStep, Call};
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_host::{Local, run};
 use jillclimb_intrinsic::{Builtin, FunctionMethod, Intrinsic, ProxyMethod, WellKnownSymbol};
@@ -48,17 +48,20 @@ fn eligibility_and_revocation() {
             new_target: None,
             args: &[Value::Object(target), Value::Object(handler)],
         };
+        let BuiltinStep::Throw(Value::Object(error)) = run(jillclimb_proxy_builtin::create(
+            &Local,
+            &mut budget,
+            &mut heap,
+            &programs,
+            ProxyMethod::Constructor,
+            call,
+        ))
+        .unwrap() else {
+            panic!("missing constructor error")
+        };
         assert_eq!(
-            run(jillclimb_proxy_builtin::create(
-                &Local,
-                &mut budget,
-                &mut heap,
-                &programs,
-                ProxyMethod::Constructor,
-                call
-            ))
-            .unwrap(),
-            BuiltinStep::Error(ErrorKind::Type)
+            heap.prototype(error).unwrap(),
+            Some(heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
         );
         let BuiltinStep::Return(Value::Object(pair)) = run(jillclimb_proxy_builtin::create(
             &Local,
@@ -180,10 +183,12 @@ fn atomic_pair() {
         create(&mut budget, Value::Object(ObjectId::new(count))),
         Err(Fault::InvalidState)
     ));
-    assert_eq!(
-        create(&mut budget, Value::Null).unwrap(),
-        BuiltinStep::Error(ErrorKind::Type)
-    );
+    // No TypeError prototype was installed. Diagnostic creation must fail
+    // without publishing a partial object or aliasing the next valid ID.
+    assert!(matches!(
+        create(&mut budget, Value::Null),
+        Err(Fault::InvalidState)
+    ));
     for fuel in 0..512 {
         let mut policy = Policy::permissive();
         policy.set(Resource::Fuel, Limit::Finite(fuel));

@@ -110,6 +110,7 @@ macro_rules! builtins {
                     | Role::ConstructorWithoutPrototype { function } => Some(function),
                     Role::FunctionPrototype => Some(Intrinsic::FunctionPrototype),
                     Role::ThrowTypeError => Some(Intrinsic::ThrowTypeError),
+                    Role::LegacyGetter => Some(self.definition().owner),
                     Role::Method if matches!(self, Self::Array(ArrayMethod::Values)) => {
                         Some(Intrinsic::ArrayValues)
                     }
@@ -168,6 +169,9 @@ macro_rules! builtins {
     (@member prototype) => {
         (Role::FunctionPrototype, Key::String("prototype"), "")
     };
+    (@member legacy $name:literal) => {
+        (Role::LegacyGetter, Key::String($name), concat!("get ", $name))
+    };
     (@member thrower) => {
         (Role::ThrowTypeError, Key::String("caller"), "")
     };
@@ -196,6 +200,7 @@ pub enum Role {
     Setter,
     FunctionPrototype,
     ThrowTypeError,
+    LegacyGetter,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -403,6 +408,8 @@ intrinsics! {
     169 ListFormatPrototype => ObjectPrototype;
     170 RelativeTimeFormat => FunctionPrototype;
     171 RelativeTimeFormatPrototype => ObjectPrototype;
+    172 LegacyCaller => FunctionPrototype;
+    173 LegacyArguments => FunctionPrototype;
 }
 
 symbols! {
@@ -483,6 +490,12 @@ builtins! {
             105 ToString(0, "toString");
             106 HasInstance(1, [HasInstance]);
             107 ThrowTypeError(0, thrower);
+        }
+        LegacyCaller {
+            109 Caller(0, legacy "caller");
+        }
+        LegacyArguments {
+            110 Arguments(0, legacy "arguments");
         }
     }
     Iterator(IteratorMethod) {

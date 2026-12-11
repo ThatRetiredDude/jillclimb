@@ -13,6 +13,7 @@ use jillclimb_heap::Strings;
 use jillclimb_lower::LowerAccess;
 use jillclimb_parser::{GrammarSyntax, Kind, Node, ParseError, ParseHost, Tree};
 use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop};
+use jillclimb_utf16::{SourceEncoding, SourceText};
 use jillclimb_value::Value;
 
 pub use jillclimb_guest_source::{DynamicHost, SourceAccess};
@@ -109,11 +110,13 @@ impl Source<'_> {
             move |budget, name| Ok(eval && private(budget, name)?)
         ))
         .await;
-        let mut cause = None;
+        let mut rejection = Rejection::Syntax(None);
         let tree = match parsed {
             Ok(tree) => Some(tree),
-            Err(ParseError::Grammar { cause: reason, .. }) => {
-                cause = Some(reason);
+            Err(ParseError::Grammar { cause, offset }) => {
+                rejection = self
+                    .grammar_error(host, &mut memory, source, offset, cause)
+                    .map_err(Fault::widen)?;
                 None
             }
             Err(ParseError::Syntax(_) | ParseError::Literal { .. } | ParseError::RegExp { .. }) => {
@@ -129,10 +132,21 @@ impl Source<'_> {
                 if let Err(fault) = authorize(host, &mut memory) {
                     return Err(fault.widen());
                 }
-                return Ok(Err(Rejection::Syntax(cause)));
+                return Ok(Err(rejection));
             }
             Err(fault) => return Err(fault.widen()),
         };
+        if host
+            .compilation_depth_limit()
+            .is_some_and(|limit| syntax.peak_frames > limit)
+        {
+            // syntax reclaimed the tree's entire storage reservation.
+            // Rejection releases it and must still honor a revoked grant.
+            drop(tree);
+            drop(buffer);
+            authorize(host, &mut memory).map_err(Fault::widen)?;
+            return Ok(Err(Rejection::Depth));
+        }
         let code = pin!(jillclimb_lower::lower(
             host,
             &mut memory,
@@ -167,10 +181,17 @@ impl Source<'_> {
         budget: &mut Budget,
     ) -> Result<Option<Size>, Fault<Infallible>> {
         authorize(host, budget)?;
-        let Some(size) = self.encode(host, budget, None)? else {
+        let Some(mut size) = self.encode(host, budget, SourceEncoding::Utf8, None)? else {
             authorize(host, budget)?;
             return Ok(None);
         };
+        if size.encoding == SourceEncoding::Surrogates {
+            // Real private-use scalars before the first surrogate also need
+            // escaping. Recount the whole framed source with that fixed mode.
+            size = self
+                .encode(host, budget, size.encoding, None)?
+                .ok_or(Fault::InvalidState)?;
+        }
         budget
             .projected(host, Resource::ParseWork, size.len)
             .map_err(Stop::fault)?;
@@ -184,11 +205,14 @@ impl Source<'_> {
         budget: &mut Budget,
         size: Size,
         bytes: &'s mut [u8],
-    ) -> Result<&'s str, Fault<Infallible>> {
-        if bytes.len() != size.len || self.encode(host, budget, Some(bytes))? != Some(size) {
+    ) -> Result<SourceText<'s>, Fault<Infallible>> {
+        if bytes.len() != size.len
+            || self.encode(host, budget, size.encoding, Some(bytes))? != Some(size)
+        {
             return Err(Fault::Capacity);
         }
-        core::str::from_utf8(bytes).map_err(|_| Fault::InvalidState)
+        let text = core::str::from_utf8(bytes).map_err(|_| Fault::InvalidState)?;
+        Ok(size.encoding.text(text))
     }
 
     // Reclaim the parser's transferred charge before taking a fresh view.
@@ -228,6 +252,7 @@ impl Source<'_> {
         };
         Ok(Some(Syntax {
             tree_bytes,
+            peak_frames: tree.peak_frames(),
             nodes,
             options,
         }))
@@ -264,18 +289,57 @@ impl Source<'_> {
         Ok(entry)
     }
 
+    // A Script or eval has one original guest string. The constructor
+    // wrapper joins several arguments and has no such string to index.
+    fn grammar_error<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        text: SourceText<'_>,
+        offset: usize,
+        cause: GrammarSyntax,
+    ) -> Result<Rejection, Fault<Infallible>>
+    where
+        H: Cancellation,
+    {
+        if let GrammarSyntax::EscapedKeyword { bytes } = cause
+            && matches!(self, Self::Script(_) | Self::Eval { .. })
+        {
+            // Escaped spellings of ASCII keywords consist of ASCII
+            // characters. Only the prefix needs conversion to code units.
+            let prefix = text.spelling.get(..offset).ok_or(Fault::InvalidState)?;
+            let mut start = 0u32;
+            for _ in text.encoding.text(prefix).units() {
+                budget
+                    .spend(host, Resource::ParseWork, 1)
+                    .map_err(Stop::fault)?;
+                start = start.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+            return Ok(Rejection::EscapedKeyword {
+                start,
+                length: bytes,
+            });
+        }
+        Ok(Rejection::Syntax(Some(cause)))
+    }
+
     // Measure and write using the same primitive spellings and separators.
     // Any effectful coercion must have finished in the VM before either pass.
     fn encode<H>(
         self,
         host: &H,
         budget: &mut Budget,
+        encoding: SourceEncoding,
         output: Option<&mut [u8]>,
     ) -> Result<Option<Size>, Fault<Infallible>>
     where
         H: Cancellation,
     {
-        let mut writer = Writer { output, len: 0 };
+        let mut writer = Writer {
+            output,
+            len: 0,
+            encoding,
+        };
         let mut parameters_end = 0;
         match self {
             Self::Script(units) | Self::Eval { units, .. } => writer.units(host, budget, units)?,
@@ -315,6 +379,7 @@ impl Source<'_> {
             }
         }
         Ok(Some(Size {
+            encoding: writer.encoding,
             len: writer.len,
             parameters_end,
         }))
@@ -334,6 +399,8 @@ type Compilation<'b, B, E> = Result<Result<Compiled<'b, B>, Rejection>, Fault<E>
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Rejection {
     ArgumentType,
+    Depth,
+    EscapedKeyword { start: u32, length: u32 },
     Syntax(Option<GrammarSyntax>),
 }
 
@@ -341,6 +408,10 @@ impl fmt::Display for Rejection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ArgumentType => f.write_str("invalid function argument"),
+            Self::Depth => f.write_str("dynamic program exceeds the host's grammar depth limit"),
+            Self::EscapedKeyword { length, .. } => {
+                GrammarSyntax::EscapedKeyword { bytes: *length }.fmt(f)
+            }
             Self::Syntax(None) => f.write_str("invalid dynamic source"),
             Self::Syntax(Some(cause)) => cause.fmt(f),
         }
@@ -350,7 +421,9 @@ impl fmt::Display for Rejection {
 impl core::error::Error for Rejection {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::ArgumentType | Self::Syntax(None) => None,
+            Self::ArgumentType | Self::Depth | Self::EscapedKeyword { .. } | Self::Syntax(None) => {
+                None
+            }
             Self::Syntax(Some(cause)) => Some(cause),
         }
     }
@@ -396,12 +469,14 @@ impl Constructor {
 
 struct Syntax<'a> {
     tree_bytes: usize,
+    peak_frames: usize,
     nodes: &'a [Node],
     options: CompileOptions,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 struct Size {
+    encoding: SourceEncoding,
     len: usize,
     parameters_end: usize,
 }
@@ -435,6 +510,7 @@ impl Size {
 }
 
 struct Writer<'a> {
+    encoding: SourceEncoding,
     output: Option<&'a mut [u8]>,
     len: usize,
 }
@@ -455,13 +531,27 @@ impl Writer<'_> {
             .map_err(Stop::fault)?;
         for ch in char::decode_utf16(units.iter().copied()) {
             budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
-            // TODO(anp) Preserve raw lone surrogates when the source format
-            // can represent them. Replacement would change literals and eval.
-            let ch = ch.map_err(|_| Fault::Unsupported)?;
-            let mut utf8 = [0; 4];
-            self.append(ch.encode_utf8(&mut utf8).as_bytes())?;
+            match ch {
+                Ok(scalar) if self.encoding.point(scalar) == u32::from(scalar) => {
+                    self.append(scalar.encode_utf8(&mut [0; 4]).as_bytes())?;
+                }
+                Ok(scalar) => {
+                    for &unit in scalar.encode_utf16(&mut [0; 2]).iter() {
+                        self.surrogate(unit)?;
+                    }
+                }
+                Err(lone) => {
+                    self.encoding = SourceEncoding::Surrogates;
+                    self.surrogate(lone.unpaired_surrogate())?;
+                }
+            }
         }
         Ok(())
+    }
+
+    fn surrogate(&mut self, unit: u16) -> Result<(), Fault<Infallible>> {
+        let scalar = SourceEncoding::marker(unit).ok_or(Fault::InvalidState)?;
+        self.append(scalar.encode_utf8(&mut [0; 4]).as_bytes())
     }
 
     fn append(&mut self, bytes: &[u8]) -> Result<(), Fault<Infallible>> {

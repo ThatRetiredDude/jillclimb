@@ -32,6 +32,7 @@ use jillclimb_module_graph::{
     DynamicRequest, Evaluation, LinkError, ModuleKey, ModuleLoader, Plan, Root,
 };
 use jillclimb_module_jobs::{Dispatch, ModuleResult};
+use jillclimb_module_state::{ModuleStateHost, Modules, Prior, Readiness, Stage};
 use jillclimb_modules::Instance;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Policy, Resource};
 use jillclimb_programs::{CodeId, Pending, ProgramHost, Programs};
@@ -43,7 +44,7 @@ use jillclimb_snapshot::{
 };
 use jillclimb_suspension::{SuspensionAccess, Suspensions};
 use jillclimb_value::{BigIntId, ObjectId, RealmId, StringId, Value};
-use jillclimb_vm_call::{Activation, Async, CallArgs, Calls, Flow, Generator};
+use jillclimb_vm_call::{Activation, Async, CallArgs, Calls, Flow, Generator, GuestError};
 use jillclimb_vm_dynamic::DynamicCompiler;
 use jillclimb_vm_flow::{Step, write};
 use jillclimb_vm_step::Action;
@@ -60,6 +61,7 @@ pub trait Runtime:
     + StackHost<Activation, StackError = <Self as Host>::Error>
     + SuspensionAccess<Activation>
     + ProgramHost
+    + ModuleStateHost
     + JobHost
     + BigIntHost
     + BufferHost
@@ -203,6 +205,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
             heap,
             environments,
             programs,
+            modules,
             jobs,
             integers,
             buffers,
@@ -223,6 +226,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
             return Err(Fault::InvalidState.into());
         }
         environments.write_snapshot(&mut out)?;
+        if budget.used(Resource::Modules) != 0 {
+            modules.write_snapshot(&mut out)?;
+        }
         if !suspensions.is_empty() {
             jillclimb_activation_snapshot::Links {
                 jobs,
@@ -724,9 +730,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         state.finish(self.host, changes, result).await
     }
 
-    /// Link a fresh, explicitly authorized graph of source-text modules.
-    /// Identities are local to this call. A later call creates new bindings
-    /// and cannot replace modules captured by earlier evaluations.
+    /// Link an explicitly authorized graph of source-text modules. Bindings
+    /// are local to this call unless the loader grants shared identities.
+    /// Reusing an identity requires identical code and dependency grants.
     /// A synchronous graph succeeds with undefined. An asynchronous graph
     /// returns its evaluation promise. Advance jobs and check `promise_result`
     /// for fulfillment or rejection, even when the job queue is empty.
@@ -771,15 +777,208 @@ impl<'h, H: Runtime> Realm<'h, H> {
     where
         S: AsRef<[jillclimb_module_graph::ModuleSlot]> + Send,
     {
+        let host = self.host;
+        let linked = modules.linked().is_some();
+        if linked {
+            pin!(
+                state
+                    .modules
+                    .register(host, &mut state.budget, &state.programs, &mut modules)
+            )
+            .await?;
+        }
         let mut result = Ok(Value::Undefined);
-        while let Some(instance) = modules.next_module(self.host, &mut state.budget)? {
-            result = pin!(self.drive(state, Entry::Module(instance), changes)).await;
-            if result.is_err() {
+        while let Some((key, instance)) = modules.next_module(host, &mut state.budget)? {
+            if linked {
+                let dependency = instance.code() != modules.entry().code();
+                let cycle = modules.cycle(key)?;
+                result = pin!(self.visit_module(state, instance, cycle, dependency, changes)).await;
+            } else {
+                result = pin!(self.drive(state, Entry::Module(instance), changes)).await;
+            }
+            if let Err(error) = &result {
+                if linked && let ExecutionError::Exception(reason) = error {
+                    // An abrupt DFS exit also fails intermediate cycle
+                    // roots. Unvisited siblings remain available for import.
+                    let mut parent = modules.node(key)?.parent;
+                    while let Some(key) = parent {
+                        state.budget.charge(host, Resource::Fuel, 1)?;
+                        let node = modules.node(key)?;
+                        parent = node.parent;
+                        let code = node.code;
+                        let prior = state.modules.begin(
+                            host,
+                            &mut state.budget,
+                            code,
+                            modules.cycle(key)?,
+                            parent.is_some(),
+                        )?;
+                        if matches!(prior, Stage::Linked) {
+                            state.modules.update(
+                                host,
+                                &mut state.budget,
+                                code,
+                                Stage::Failed(*reason),
+                            )?;
+                            state.programs.evaluated(code, Err(*reason))?;
+                        }
+                    }
+                }
                 break;
             }
         }
         modules.finish(&mut state.budget)?;
         result
+    }
+
+    /// Siblings start in DFS order. Only modules with pending dependencies
+    /// defer their bodies. A back edge in the same cycle is never a wait.
+    async fn visit_module(
+        &self,
+        state: &mut State<H>,
+        instance: Instance,
+        cycle: CodeId,
+        dependency: bool,
+        changes: &mut Changes,
+    ) -> Result<Value, ExecutionError<H::Error>> {
+        let host = self.host;
+        let code = instance.code();
+        let stage = state
+            .modules
+            .begin(host, &mut state.budget, code, cycle, dependency)?;
+        if !matches!(stage, Stage::Linked) {
+            let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+            return match state.modules.prior(
+                host,
+                &mut state.budget,
+                code,
+                heap,
+                &state.environments,
+                dependency,
+            )? {
+                Prior::Throw(reason) => Err(ExecutionError::Exception(reason)),
+                Prior::Return(id) => Ok(id.map_or(Value::Undefined, Value::Object)),
+            };
+        }
+        let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
+        let readiness =
+            state
+                .modules
+                .dependencies(host, &mut state.budget, code, heap, &state.environments)?;
+        let (stage, result) = match readiness {
+            Readiness::Waiting => {
+                let id = pin!(jillclimb_module_state::defer(
+                    host,
+                    &mut state.budget,
+                    heap,
+                    &mut state.environments,
+                    instance
+                ))
+                .await?;
+                (Stage::Waiting, Ok(Value::Object(id)))
+            }
+            Readiness::Rejected(reason) => (Stage::Failed(reason), Err(reason)),
+            Readiness::Ready => {
+                match pin!(self.drive(state, Entry::Module(instance), changes)).await {
+                    Ok(value @ Value::Object(_)) => (Stage::Running, Ok(value)),
+                    Ok(Value::Undefined) => (Stage::Done, Ok(Value::Undefined)),
+                    Ok(_) => return Err(Fault::InvalidState.into()),
+                    Err(ExecutionError::Exception(reason)) => (Stage::Failed(reason), Err(reason)),
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        state.modules.update(host, &mut state.budget, code, stage)?;
+        state.programs.evaluated(code, result.map(|_| ()))?;
+        result.map_err(ExecutionError::Exception)
+    }
+
+    /// The dependency's completion reaction releases ready parents in the
+    /// same turn. A parent's own await can still suspend independently.
+    async fn advance_modules(
+        &self,
+        state: &mut State<H>,
+        changes: &mut Changes,
+    ) -> Result<(), ExecutionError<H::Error>> {
+        let host = self.host;
+        let mut index = 0;
+        while let Some(jillclimb_module_state::Active {
+            code,
+            stage,
+            internal,
+        }) = state.modules.next(host, &mut state.budget, &mut index)?
+        {
+            let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+            let id = state
+                .environments
+                .module_evaluation(code.0, || state.budget.charge(host, Resource::Fuel, 1))?
+                .ok_or(Fault::InvalidState)?;
+            if matches!(stage, Stage::Running) {
+                if jillclimb_module_state::promise(heap, id)?
+                    .result()
+                    .is_some()
+                {
+                    if internal {
+                        jillclimb_module_state::observe(
+                            state.heap.as_mut().ok_or(Fault::InvalidState)?,
+                            id,
+                        )?;
+                    }
+                    state
+                        .modules
+                        .update(host, &mut state.budget, code, Stage::Done)?;
+                }
+                continue;
+            }
+            let completion = match state.modules.dependencies(
+                host,
+                &mut state.budget,
+                code,
+                heap,
+                &state.environments,
+            )? {
+                Readiness::Waiting => continue,
+                Readiness::Rejected(reason) => Err(reason),
+                Readiness::Ready => {
+                    let instance = Instance::existing(
+                        host,
+                        &mut state.budget,
+                        &state.environments,
+                        &state.programs,
+                        code,
+                    )?;
+                    let outcome = pin!(self.drive(state, Entry::Module(instance), changes)).await;
+                    match outcome {
+                        Ok(Value::Object(top)) if top == id => {
+                            state
+                                .modules
+                                .update(host, &mut state.budget, code, Stage::Running)?;
+                            continue;
+                        }
+                        Ok(Value::Undefined) => Ok(()),
+                        Ok(_) => return Err(Fault::InvalidState.into()),
+                        Err(ExecutionError::Exception(reason)) => Err(reason),
+                        Err(error) => return Err(error),
+                    }
+                }
+            };
+            let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
+            jillclimb_module_state::settle(
+                host,
+                &mut state.budget,
+                heap,
+                &mut state.jobs,
+                id,
+                completion,
+            )?;
+            if internal {
+                jillclimb_module_state::observe(heap, id)?;
+            }
+            state
+                .modules
+                .update(host, &mut state.budget, code, Stage::Done)?;
+        }
+        Ok(())
     }
 
     async fn link_modules<B, L>(
@@ -990,7 +1189,10 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let resolved = pin!(jillclimb_module_jobs::resolve(
             host,
             &mut state.budget,
-            &state.programs,
+            jillclimb_module_jobs::Registry {
+                programs: &state.programs,
+                modules: &state.modules
+            },
             heap,
             import,
             programs,
@@ -1017,13 +1219,21 @@ impl<'h, H: Runtime> Realm<'h, H> {
         }
         let result = match action {
             Dispatch::Cached(load) => {
-                let evaluation = state.environments.module_evaluation(load.code.0, || {
-                    state.budget.charge(host, Resource::Fuel, 1)
-                })?;
-                load.result.map(|namespace| ModuleResult {
-                    namespace,
-                    evaluation,
-                })
+                let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+                match state.modules.prior(
+                    host,
+                    &mut state.budget,
+                    load.code,
+                    heap,
+                    &state.environments,
+                    false,
+                )? {
+                    Prior::Throw(reason) => Err(reason),
+                    Prior::Return(evaluation) => load.result.map(|namespace| ModuleResult {
+                        namespace,
+                        evaluation,
+                    }),
+                }
             }
             Dispatch::Reject(kind) => {
                 let heap = state.heap.as_mut().ok_or(Fault::InvalidState)?;
@@ -1054,14 +1264,16 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     Err(ExecutionError::Exception(value)) => Err(value),
                     Err(error) => return Err(error),
                 };
-                state.programs.record_load(
-                    host,
-                    &mut state.budget,
-                    CodeId(program),
-                    CodeId(import.referrer),
-                    import.specifier,
-                    result.map(|module| module.namespace),
-                )?;
+                if state.programs.shared(CodeId(program))?.is_none() {
+                    state.programs.record_load(
+                        host,
+                        &mut state.budget,
+                        CodeId(program),
+                        CodeId(import.referrer),
+                        import.name,
+                        result.map(|module| module.namespace),
+                    )?;
+                }
                 result
             }
         };
@@ -1139,6 +1351,9 @@ impl<'h, H: Runtime> Realm<'h, H> {
         }
         state.budget.enter(self.host).await?;
         let result = pin!(self.drive(state, Entry::Job, changes)).await;
+        if result.is_ok() {
+            pin!(self.advance_modules(state, changes)).await?;
+        }
         state.finish(self.host, changes, result).await.map(|_| true)
     }
 
@@ -1235,13 +1450,8 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     };
                     pin!(call.run(host, &mut stack, heap, stores.environments, code)).await
                 }
-                Flow::Error(kind) => {
-                    let budget = stack.budget();
-                    let heap = pin!(self.heap(budget, stores.heap)).await?;
-                    changes.mark();
-                    let value =
-                        pin!(jillclimb_bootstrap::guest_error(host, budget, heap, kind)).await?;
-                    Ok(Flow::Complete(None, Err(value)))
+                Flow::Error(error) => {
+                    pin!(self.throw(stack.budget(), stores.heap, changes, error)).await
                 }
                 Flow::Complete(dst, result) => {
                     if stack.is_empty() {
@@ -1266,6 +1476,35 @@ impl<'h, H: Runtime> Realm<'h, H> {
             flow = next?;
         }
     }
+
+    async fn throw(
+        &self,
+        budget: &mut Budget,
+        heap: &mut Option<Heap<H>>,
+        changes: &mut Changes,
+        error: GuestError,
+    ) -> Result<Flow, Fault<H::Error>> {
+        let host = self.host;
+        let heap = pin!(self.heap(budget, heap)).await?;
+        changes.mark();
+        let value = match error {
+            GuestError::Kind(kind) => {
+                pin!(jillclimb_bootstrap::guest_error(host, budget, heap, kind)).await?
+            }
+            GuestError::Type(message) => {
+                let diagnostic = jillclimb_error_object::Diagnostic::Type(message);
+                Value::Object(pin!(diagnostic.create(host, budget, heap)).await?)
+            }
+            GuestError::StackOverflow(prototype) => Value::Object(
+                pin!(jillclimb_error_object::stack_overflow(
+                    host, budget, heap, prototype
+                ))
+                .await?,
+            ),
+        };
+        Ok(Flow::Complete(None, Err(value)))
+    }
+
     async fn guest(
         &self,
         stack: &mut Stack<'_, H, Activation>,
@@ -1403,7 +1642,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     context.pc = target;
                     continue;
                 }
-                Step::Error(kind) => return Ok(Flow::Error(kind)),
+                Step::Error(kind) => return Ok(Flow::error(kind)),
                 Step::Throw(reason) => return Ok(Flow::Complete(None, Err(reason))),
                 Step::Return(value) => return finish_guest(host, stack, stores, Ok(value)),
                 Step::Call(target, args) => {
@@ -1508,8 +1747,15 @@ impl Entry<'_> {
             Arguments::Values(&[])
         ))
         .await?;
-        if matches!(self, Self::Module(module) if module.has_tla()) {
-            Ok(Flow::Async(Async::Start))
+        if let Self::Module(module) = self
+            && module.has_tla()
+        {
+            let jillclimb_environment::ScopeKind::Module(binding) =
+                stores.environments.kind(module.scope())?
+            else {
+                return Err(Fault::InvalidState);
+            };
+            Ok(Flow::Async(Async::Start(binding.evaluation())))
         } else {
             Ok(Flow::Run)
         }
@@ -1542,6 +1788,18 @@ impl Entry<'_> {
             let Value::Object(promise) = value else {
                 return Err(Fault::InvalidState.into());
             };
+            let jillclimb_environment::ScopeKind::Module(binding) =
+                stores.environments.kind(module.scope())?
+            else {
+                return Err(Fault::InvalidState.into());
+            };
+            if let Some(existing) = binding.evaluation() {
+                return if existing == promise {
+                    Ok(value)
+                } else {
+                    Err(Fault::InvalidState.into())
+                };
+            }
             stores.environments.start_module(
                 host,
                 budget,
@@ -1571,6 +1829,7 @@ struct State<H: Runtime> {
     heap: Option<Heap<H>>,
     environments: Environments<H>,
     programs: Programs<H>,
+    modules: Modules<H>,
     jobs: Jobs<H>,
     suspensions: Suspensions<H, Activation>,
     integers: BigInts<H>,
@@ -1585,6 +1844,7 @@ impl<H: Runtime> State<H> {
             heap: None,
             environments: Environments::<H>::new(),
             programs: Programs::new(),
+            modules: Modules::new(),
             jobs: Jobs::new(),
             suspensions: Suspensions::<H, Activation>::new(),
             integers: BigInts::new(),
@@ -1842,11 +2102,35 @@ impl<H: Runtime> State<H> {
         if remaining_modules != 0 {
             return Err(SnapshotError::Invalid);
         }
+        if input.expected(Resource::Modules) != 0 {
+            self.modules = pin!(Modules::read_snapshot(host, &mut self.budget, input)).await?;
+            self.modules.validate(
+                input,
+                programs,
+                heap.ok_or(SnapshotError::Invalid)?,
+                &self.environments,
+                valid_value,
+            )?;
+        }
         self.environments
             .check_realm_scopes(input, |input, binding| {
+                let code = CodeId(binding.program());
+                if self.modules.stage(code, || input.check())?.is_some() {
+                    return Ok(());
+                }
+                if programs.shared(code)?.is_some() {
+                    return Err(SnapshotError::Invalid);
+                }
                 jillclimb_modules::check_evaluation(input, programs, binding)
             })?;
-        jillclimb_module_jobs::check_links(input, programs, &self.environments, &self.jobs, heap)?;
+        jillclimb_module_jobs::check_links(
+            input,
+            programs,
+            &self.environments,
+            &self.modules,
+            &self.jobs,
+            heap,
+        )?;
         // Captures can refer forward to bindings decoded after the heap.
         // Check scope IDs only after both tables exist, before publication.
         if let Some(heap) = heap {
@@ -2273,7 +2557,7 @@ where
             // caller, which can be a foreign builtin or a super call.
             let heap = stores.heap.as_mut().ok_or(Fault::InvalidState)?;
             stack.top()?.context.activate(heap, stores.environments)?;
-            Ok(Flow::Error(kind))
+            Ok(Flow::error(kind))
         }
     }
 }

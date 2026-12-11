@@ -21,6 +21,7 @@ const PLAIN_UNITS: usize = "length".len() + "name".len();
 const PROTOTYPE_SLOTS: usize = PLAIN_SLOTS + 3;
 const PROTOTYPE_UNITS: usize = PLAIN_UNITS + "prototype".len();
 const CONSTRUCTOR_UNITS: usize = PROTOTYPE_UNITS + "constructor".len();
+const LEGACY_UNITS: usize = CONSTRUCTOR_UNITS + "caller".len() + "arguments".len();
 
 /// A retained code reference and the lexical environment at creation.
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +66,10 @@ impl Closure {
     /// Slot and UTF-16 unit bounds for staging this function and its
     /// properties in an outer transaction. A nonempty name is pre-interned.
     pub const fn capacity(kind: FunctionKind) -> (usize, usize) {
+        if matches!(kind, FunctionKind::Normal) {
+            // Two additional own accessors and their keys on sloppy functions.
+            return (PROTOTYPE_SLOTS + 6, LEGACY_UNITS);
+        }
         match Prototypes::for_kind(kind) {
             Prototypes::Plain(_) => (PLAIN_SLOTS, PLAIN_UNITS),
             Prototypes::Generator(_, _) => (PROTOTYPE_SLOTS, PROTOTYPE_UNITS),
@@ -126,6 +131,24 @@ impl Closure {
                 },
             };
             define(host, budget, batch, object, key, descriptor)?;
+        }
+        if meta.kind == FunctionKind::Normal && !meta.strict {
+            // ECMA-262 §17 permits these own properties only on ordinary
+            // non-strict functions. Function.prototype keeps its throwers.
+            for (key, getter) in [
+                ("arguments", Intrinsic::LegacyArguments),
+                ("caller", Intrinsic::LegacyCaller),
+            ] {
+                let descriptor = Descriptor {
+                    configurable: false,
+                    enumerable: false,
+                    kind: Kind::Accessor {
+                        get: Some(batch.intrinsic(getter)?),
+                        set: None,
+                    },
+                };
+                define(host, budget, batch, object, key, descriptor)?;
+            }
         }
         if !matches!(prototypes, Prototypes::Plain(_)) {
             let prototype = batch.create_object(host, budget, ObjectKind::Ordinary, root)?;

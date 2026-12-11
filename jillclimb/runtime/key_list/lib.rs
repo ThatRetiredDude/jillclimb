@@ -127,6 +127,26 @@ impl Array {
         self.length
     }
 
+    /// Search all captured keys, independently of descriptor traversal.
+    pub fn contains<H>(
+        mut self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+        key: PropertyKey,
+    ) -> Result<bool, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        self.next = 0;
+        while let Some(candidate) = self.next(host, budget, heap)? {
+            if candidate == key {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Acquire the same temporary list used for ordinary own properties.
     /// The caller owns the returned frame and must release or transfer it.
     pub async fn capture<H>(

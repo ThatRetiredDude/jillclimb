@@ -95,7 +95,12 @@ impl<'a> Sources<'a> {
         if target == name || target.starts_with("Etc/") {
             return target;
         }
-        let region = self.country[name];
+        // CLDR lists the legacy POSIX names without a territory.
+        // Geographic links still require a known country.
+        let Some(&region) = self.country.get(name) else {
+            assert!(!name.contains('/') && name.bytes().any(|b| b.is_ascii_digit()));
+            return target;
+        };
         let local = &self.territories[region];
         if local.contains(name) {
             return name;

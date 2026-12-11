@@ -106,13 +106,13 @@ impl Span {
                         target: scratch,
                         output: Output::Local { original, bytes },
                     };
-                    writes.copy(budget, source, overlap, backwards)
+                    writes.copy(budget, source, false, backwards)
                 })
             )
             .await;
         }
         pin!(target.edit(host, budget, buffers, |writes, budget| {
-            writes.copy(budget, source, overlap, backwards)
+            writes.copy(budget, source, same && overlap != Overlap::Clone, backwards)
         }))
         .await
     }
@@ -277,8 +277,8 @@ impl<H: BufferHost> Writes<'_, H> {
         let mut indices = 0..self.target.count()?;
         budget.charge(self.host, Resource::Fuel, indices.len())?;
         while let (Some(lower), Some(upper)) = (indices.next(), indices.next_back()) {
-            self.read(self.target, lower, Overlap::Forward, left)?;
-            self.read(self.target, upper, Overlap::Forward, right)?;
+            self.read(self.target, lower, true, left)?;
+            self.read(self.target, upper, true, right)?;
             self.write(budget, lower, right)?;
             self.write(budget, upper, left)?;
         }
@@ -289,7 +289,7 @@ impl<H: BufferHost> Writes<'_, H> {
         &mut self,
         budget: &mut Budget,
         source: Span,
-        overlap: Overlap,
+        read_edits: bool,
         backwards: bool,
     ) -> Result<(), Fault<H::Error>> {
         let mut indices = 0..self.target.count()?;
@@ -303,7 +303,7 @@ impl<H: BufferHost> Writes<'_, H> {
         } else {
             indices.next()
         } {
-            self.read(source, index, overlap, raw)?;
+            self.read(source, index, read_edits, raw)?;
             if source.element == self.target.element {
                 self.write(budget, index, raw)?;
             } else {
@@ -321,19 +321,28 @@ impl<H: BufferHost> Writes<'_, H> {
         &self,
         source: Span,
         index: usize,
-        overlap: Overlap,
+        read_edits: bool,
         out: &mut [u8],
     ) -> Result<(), Fault<H::Error>> {
         let range = source.at(index)?;
         match &self.output {
-            Output::Local { bytes, .. }
-                if source.id == self.target.id && overlap != Overlap::Clone =>
-            {
-                let data = bytes.get(range).ok_or(Fault::Capacity)?;
-                if data.len() != out.len() {
+            Output::Local { original, bytes } if read_edits => {
+                if range.len() != out.len() {
                     return Err(Fault::InvalidState);
                 }
-                out.copy_from_slice(data);
+                // A shorter destination wrapper stages only its prefix.
+                // Read any untouched suffix from the source's own extent.
+                if range.end > bytes.len() {
+                    original.read(self.host, source.id, range.clone(), out)?;
+                }
+                if range.start < bytes.len() {
+                    let data = bytes
+                        .get(range.start..range.end.min(bytes.len()))
+                        .ok_or(Fault::Capacity)?;
+                    out.get_mut(..data.len())
+                        .ok_or(Fault::InvalidState)?
+                        .copy_from_slice(data);
+                }
                 Ok(())
             }
             Output::Local { original, .. } => original.read(self.host, source.id, range, out),

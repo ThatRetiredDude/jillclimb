@@ -23,5 +23,6 @@ interpreter_library(
         "//jillclimb/compiler/syntax",
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/utf16",
     ],
 )

@@ -461,6 +461,7 @@ impl Tailoring {
     pub const FINNISH: Self = Self(u16::MAX - 28);
     pub const TRADITIONAL_FINNISH: Self = Self(u16::MAX - 29);
     pub const NORWEGIAN: Self = Self(u16::MAX - 30);
+    pub const CLDR: Self = Self(u16::MAX - 31);
 
     pub const fn root(self) -> u16 {
         self.0

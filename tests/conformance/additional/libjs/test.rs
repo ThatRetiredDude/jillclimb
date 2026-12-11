@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use jillclimb_observations::{Outcome, Result};
-use jillclimb_subject::{Code, CompileOptions, Grants, Observed, Subject};
+use jillclimb_subject::{Code, CompileOptions, Grants, Observed, Session, Subject};
 
 const INVENTORY: &str = include_str!("assertions.tsv");
 const RECORDER: &str = include_str!("recorder.js");
@@ -77,6 +77,7 @@ impl Script {
             ..Grants::default()
         };
         let run = subject.run(grants, |session| {
+            install_shell(session)?;
             let Observed::Object(close) = session.execute(setup)? else {
                 return Err(jillclimb_subject::Error::Setup(
                     "missing LibJS recorder".into(),
@@ -225,8 +226,25 @@ impl Record<'_> {
     }
 }
 
+fn install_shell(session: &Session<'_>) -> std::result::Result<(), jillclimb_subject::Error> {
+    // Use a real error subclass for the shell's stack exhaustion. A
+    // RangeError from another operation cannot satisfy its matcher.
+    let Observed::Object(prototype) = session.script(
+        "class InternalError extends Error {}\n\
+         Object.defineProperty(InternalError.prototype, 'name', {value:'InternalError', writable:true, configurable:true});"
+    )? else {
+        return Err(jillclimb_subject::Error::Setup("missing stack error prototype".into()));
+    };
+    session.limit_calls(1024, Some(&prototype))?;
+    session.install_iterator_shell()
+}
+
 fn check(subject: &Subject, probe: &str) -> Option<Outcome> {
-    match subject.script(probe) {
+    let run = subject.run(Grants::default(), |session| {
+        install_shell(session)?;
+        session.script(probe)
+    });
+    match run.result {
         Ok(Observed::Boolean(true)) => None,
         Ok(other) => Some(Outcome::Unsupported(format!(
             "prerequisite {probe:?} returned {other:?}"
@@ -239,11 +257,25 @@ fn check(subject: &Subject, probe: &str) -> Option<Outcome> {
 fn extra_probe(guard: &str) -> Result<Option<&'static str>> {
     let probe = match guard {
         "-" => return Ok(None),
-        "jobs" => "typeof runQueuedPromiseJobs === 'function'",
-        "jobs+detach" => {
-            "typeof runQueuedPromiseJobs === 'function' && typeof detachArrayBuffer === 'function'"
+        "jobs" => {
+            r"(() => {
+            let count = 0;
+            Promise.resolve().then(() => ++count).then(() => ++count);
+            runQueuedPromiseJobs();
+            return count === 2;
+        })()"
         }
-        "InternalError" => "typeof InternalError === 'function'",
+        "jobs+detach" => {
+            r"(() => {
+                const bytes = new ArrayBuffer(1);
+                Promise.resolve().then(() => detachArrayBuffer(bytes));
+                runQueuedPromiseJobs();
+                return bytes.detached;
+            })()"
+        }
+        "InternalError" => {
+            "new InternalError() instanceof Error && !(new RangeError() instanceof InternalError)"
+        }
         "computed access" => {
             r"(() => {
             const sentinel = {};
@@ -510,6 +542,11 @@ fn terminal_jobs() -> Result<()> {
         [Outcome::Pass(_)]
     ));
     script.tests[0].extra = extra_probe("jobs")?;
+    assert!(matches!(
+        script.evaluate(&subject, &setup).as_slice(),
+        [Outcome::Pass(_)]
+    ));
+    script.tests[0].extra = Some("typeof ungrantedShellHelper === 'function'");
     assert!(matches!(
         script.evaluate(&subject, &setup).as_slice(),
         [Outcome::Unsupported(_)]

@@ -4,6 +4,7 @@
 use core::pin::pin;
 
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
+use jillclimb_error_object::{Diagnostic, TypeMessage};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind, ProxyKind, ProxySlots};
 use jillclimb_intrinsic::{Intrinsic, ProxyMethod};
 use jillclimb_policy::{Budget, Fault};
@@ -25,11 +26,33 @@ where
     H: HeapHost + ProgramHost,
 {
     budget.charge_fuel(host, 1).await?;
-    if call.new_target.is_some() != (method == ProxyMethod::Constructor) {
+    if call.new_target.is_none() && method == ProxyMethod::Constructor {
+        let message = Diagnostic::Type("Proxy constructor must be called with 'new'");
+        let id = pin!(message.create(host, budget, heap)).await?;
+        return Ok(BuiltinStep::Throw(Value::Object(id)));
+    }
+    if call.new_target.is_some() && method == ProxyMethod::Revocable {
         return Ok(BuiltinStep::Error(ErrorKind::Type));
     }
     let (Value::Object(target), Value::Object(handler)) = (call.arg(0), call.arg(1)) else {
-        return Ok(BuiltinStep::Error(ErrorKind::Type));
+        let (before, value) = if matches!(call.arg(0), Value::Object(_)) {
+            (
+                "Expected handler argument of Proxy constructor to be object, got ",
+                call.arg(1),
+            )
+        } else {
+            (
+                "Expected target argument of Proxy constructor to be object, got ",
+                call.arg(0),
+            )
+        };
+        let message = TypeMessage {
+            before,
+            value,
+            after: "",
+        };
+        let id = pin!(message.create(host, budget, heap)).await?;
+        return Ok(BuiltinStep::Throw(Value::Object(id)));
     };
     heap.kind(handler)?;
     let kind = if !heap.kind(target)?.is_callable() {

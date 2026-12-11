@@ -11,5 +11,6 @@ interpreter_library(
         "//jillclimb/runtime/builtins/regexp",
         "//jillclimb/runtime/builtins/regexp/regexp_text",
         "//jillclimb/runtime/policy",
+        "//jillclimb/runtime/utf16",
     ],
 )

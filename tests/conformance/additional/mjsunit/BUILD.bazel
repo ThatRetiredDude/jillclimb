@@ -1,3 +1,4 @@
+load("//tests/conformance:exceptions.bzl", "exception")
 load("//tests/conformance/additional:suite.bzl", "additional_suite")
 
 additional_suite(
@@ -9,8 +10,13 @@ additional_suite(
     ],
     count = 22,
     digest = "941d1f002e96ff7c0dbfdb901e9541f8bb063b5152577cff7c2400c90695af63",
-    known_failures = [
-        "es6/iteration-semantics",
-        "es6/iterator-prototype",
-    ],
+    exceptions = {
+        "es6/iterator-prototype": exception(
+            kind = "CONFLICT",
+            observation = '"Fixture threw. Verified 16 iterator names vs 14, 28 assertions."',
+            reason = "Test262 built-ins/Iterator/prototype and LibJS cover the current methods, including chunks and windows. The V8 fixture pins an earlier count.",
+        ),
+    },
+    fixtures = "@additional_mjsunit",
+    title = "V8 mjsunit",
 )

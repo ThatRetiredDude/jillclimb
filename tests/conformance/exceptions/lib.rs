@@ -1,0 +1,116 @@
+//! Exact, reasoned exceptions shared by the conformance graders.
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::env;
+use std::error::Error;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+/// The supervisor owns the declarations. Only a completed, supported
+/// mismatch is eligible. Nothing in this table skips guest execution.
+pub struct Exceptions(BTreeMap<String, Entry>);
+
+impl Exceptions {
+    pub fn load() -> Result<Self> {
+        let table = fs::read_to_string(env::var("SUITE_EXCEPTIONS")?)?;
+        let mut cases = BTreeMap::new();
+        for row in table.split_terminator('\n') {
+            let mut fields = row.split('\t');
+            let (Some(id), Some(kind), Some(observation), Some(reason), None) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
+                return Err(format!("invalid exception row {row:?}").into());
+            };
+            if id == "*"
+                || id.starts_with('!')
+                || [id, observation, reason].iter().any(|s| {
+                    s.trim().is_empty()
+                        || s.chars()
+                            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+                })
+            {
+                return Err(format!("invalid exception for {id:?}").into());
+            }
+            let verdict = match kind {
+                "CONFLICT" => "CONFLICT",
+                "EXCEPTION" => "EXCEPTION",
+                _ => return Err(format!("unknown exception kind {kind:?}").into()),
+            };
+            let entry = Entry {
+                verdict,
+                observation: observation.to_owned(),
+                reason: reason.to_owned(),
+                matched: false,
+            };
+            if cases.insert(id.to_owned(), entry).is_some() {
+                return Err(format!("duplicate exception {id:?}").into());
+            }
+        }
+        Ok(Self(cases))
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+
+    /// Each shard checks the full inventory, even for unassigned IDs.
+    pub fn validate(&self, contains: impl Fn(&str) -> bool) -> Result<()> {
+        for id in self.0.keys() {
+            if !contains(id) {
+                return Err(format!("unknown exception {id:?}").into());
+            }
+        }
+        Ok(())
+    }
+
+    pub fn mismatch(&mut self, id: &str, observation: &str) -> Option<&'static str> {
+        let entry = self.0.get_mut(id)?;
+        if entry.observation != observation {
+            return None;
+        }
+        entry.matched = true;
+        Some(entry.verdict)
+    }
+
+    /// Record only matches owned by this shard. The raw report already
+    /// counts each case once and retains the actual observation.
+    pub fn report(&self) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
+        let mut file = BufWriter::new(File::create(Path::new(&dir).join("exceptions.tsv"))?);
+        writeln!(file, "case\tverdict\tobservation\treason")?;
+        let mut counts = BTreeMap::new();
+        for (id, entry) in &self.0 {
+            if entry.matched {
+                writeln!(
+                    file,
+                    "{id}\t{}\t{}\t{}",
+                    entry.verdict, entry.observation, entry.reason
+                )?;
+                *counts.entry(entry.verdict).or_insert(0usize) += 1;
+            }
+        }
+        file.flush()?;
+        for (verdict, count) in counts {
+            println!("{verdict}={count} (excluded from PASS)");
+        }
+        Ok(())
+    }
+}
+
+struct Entry {
+    verdict: &'static str,
+    observation: String,
+    reason: String,
+    matched: bool,
+}

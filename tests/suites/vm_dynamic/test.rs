@@ -37,6 +37,34 @@ fn eval(realm: &Realm<'_, Local>, source: &str) -> Value {
     run(std::pin::pin!(realm.execute(&code))).unwrap_or_else(|error| panic!("{source}: {error}"))
 }
 
+/// Legacy access is invocation-local. Eval frames do not become callers,
+/// and borrowing a getter cannot expose a strict function's activation.
+#[test]
+fn legacy_function_access() {
+    let realm = Realm::new(&Local, &Policy::default());
+    let source = r#"
+        function inner(n) {
+            if (n === 1 && !inner(2)) return false;
+            let args = inner.arguments;
+            if (args.length !== 1 || args[0] !== n) return false;
+            args[0] = 8;
+            return inner.caller === (n === 2 ? inner : outer) && inner.arguments[0] === n;
+        }
+        function outer() { return eval("inner(1)"); }
+        function read() { return read.caller; }
+        function strict() { "use strict"; let caller = read(); return caller; }
+        function throws(getter, target) {
+            try { getter.call(target); return false; }
+            catch (e) { return e instanceof TypeError; }
+        }
+        let get = Object.getOwnPropertyDescriptor(inner, "arguments").get;
+        outer() && inner.caller === null && inner.arguments === null &&
+            strict() === null && throws(get, strict) && throws(get, () => 1) &&
+            throws(get, Object) && throws(get, 0)
+    "#;
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+}
+
 /// Direct eval requires both an identifier reference and intrinsic identity.
 /// Parentheses and escapes preserve it. Optional calls and aliases do not.
 #[test]
@@ -539,6 +567,41 @@ fn dynamic_target_prototype() {
     }
 }
 
+/// Revocation blocks a fallback to the new target's realm. An explicit
+/// prototype needs no realm lookup, even if its getter revokes the proxy.
+#[test]
+fn revoked_dynamic_target() {
+    let source = r"
+        for (const value of [null, {}]) {
+            const proxy = Proxy.revocable(function(){}, {
+                get(_, name) {
+                    if (name !== 'prototype') throw 1;
+                    proxy.revoke();
+                    return value;
+                }
+            });
+            const make = () => Reflect.construct(Function, ['return 42'], proxy.proxy);
+            if (value === null) {
+                try { make(); throw 2; }
+                catch (e) { if (!(e instanceof TypeError)) throw e; }
+            } else {
+                const fn = make();
+                if (Object.getPrototypeOf(fn) !== value || fn() !== 42) throw 3;
+            }
+            try { make(); throw 4; }
+            catch (e) { if (!(e instanceof TypeError)) throw e; }
+        }
+        const pair = Proxy.revocable(function(){}, {});
+        const bound = pair.proxy.bind(null);
+        pair.revoke();
+        try { Reflect.construct(Function, [], bound); throw 5; }
+        catch (e) { if (!(e instanceof TypeError)) throw e; }
+        Function('return 7')() === 7
+    ";
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(eval(&realm, source), Value::Boolean(true));
+}
+
 /// Recursive prototype getters can construct and run more functions.
 /// Each caller receives its own verified image and original source.
 #[test]
@@ -889,4 +952,26 @@ fn grammar_failure_cost() {
             }
         }
     }
+}
+
+/// Escaped keyword diagnostics translate UTF-8 parser positions into
+/// guest UTF-16 offsets and retain only the offending token.
+#[test]
+fn escaped_keyword_location() {
+    let policy = Policy::default();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(
+        eval(
+            &realm,
+            r#"
+        const token = 'th\\u{69}s';
+        const text = '/* secret π🪻\ud800 */ [' + token + '] = []';
+        try { eval(text); false }
+        catch (e) {
+            e instanceof SyntaxError &&
+            e.message === "Unexpected escaped characters in keyword token: '" + token + "'"
+        }"#
+        ),
+        Value::Boolean(true)
+    );
 }

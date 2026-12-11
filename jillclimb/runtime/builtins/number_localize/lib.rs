@@ -381,12 +381,8 @@ impl<'a> Localized<'a> {
         &self,
         emit: &mut impl FnMut(&'static str, &str) -> Result<(), Fault<E>>,
     ) -> Result<(), Fault<E>> {
-        let text = if matches!(self.options.system, System::Arab | System::Arabext) {
-            "٪"
-        } else {
-            "%"
-        };
-        sign("percentSign", text, &self.symbols().percent, emit)
+        let symbols = self.symbols();
+        sign("percentSign", symbols.percent_sign, &symbols.percent, emit)
     }
 
     pub const fn approximately_sign(&self) -> &'static str {

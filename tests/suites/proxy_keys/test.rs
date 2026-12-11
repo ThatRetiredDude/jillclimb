@@ -172,11 +172,14 @@ impl Test {
     }
 }
 
-fn type_error(step: CallStep<Resume>) {
-    assert!(matches!(
-        step,
-        CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
-    ));
+fn diagnostic(test: &Test, step: CallStep<Resume>) {
+    let CallStep::Complete(BuiltinStep::Throw(Value::Object(id))) = step else {
+        panic!("expected a diagnosed TypeError, got {step:?}");
+    };
+    assert_eq!(
+        test.heap.prototype(id).unwrap(),
+        Some(test.heap.intrinsic(Intrinsic::TypeErrorPrototype).unwrap())
+    );
 }
 
 /// An invalid element stops immediately even when the reported length is
@@ -187,7 +190,8 @@ fn invalid_results() {
     let name = test.text("a");
     let step = test.length(f64::INFINITY);
     let token = test.read(step, 0);
-    type_error(test.next(token, Ok(Value::Null)));
+    let step = test.next(token, Ok(Value::Null));
+    diagnostic(&test, step);
     assert!(!test.heap.has_work());
     for last in [Ok(name), Err(test.array)] {
         let mut step = test.length(3.0);
@@ -198,7 +202,10 @@ fn invalid_results() {
         let token = test.read(step, 2);
         let step = test.next(token, last);
         if last.is_ok() {
-            type_error(step);
+            assert!(matches!(
+                step,
+                CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))
+            ));
         } else {
             assert!(matches!(step,CallStep::Complete(BuiltinStep::Throw(v)) if v==test.array));
         }
@@ -227,10 +234,11 @@ fn exact_and_required_keys() {
         if configurable {
             test.finish(step, &[sym]);
         } else {
-            type_error(step);
+            diagnostic(&test, step);
         }
     }
-    type_error(test.report(&[name], false, &[]));
+    let step = test.report(&[name], false, &[]);
+    diagnostic(&test, step);
     assert!(!test.heap.has_work());
 }
 
@@ -252,8 +260,8 @@ fn later_throw() {
     assert!(!test.heap.has_work());
 }
 
-/// A malformed isExtensible reply releases only the inner key list. Neither
-/// an out-of-order nor an expired continuation may release another list.
+/// A malformed isExtensible reply releases only the inner key list.
+/// Early, out-of-order and expired continuations leave the outer list alone.
 #[test]
 fn nested_list_ownership() {
     for policy in [Policy::default(), Policy::permissive()] {
@@ -266,6 +274,11 @@ fn nested_list_ownership() {
         let step = test.next(token, Ok(a));
         let outer = test.request(step, Intrinsic::ReflectIsExtensible, &target);
         assert!(test.budget.used(Resource::MemoryBytes) > bytes);
+
+        let step = ready(begin(&Local, &mut test.budget, &mut test.heap, test.slots)).unwrap();
+        let early = test.request(step, Intrinsic::Object, &target);
+        early.abandon(&mut test.budget, &mut test.heap).unwrap();
+        assert!(test.heap.has_work());
 
         let step = test.length(1.0);
         let token = test.read(step, 0);

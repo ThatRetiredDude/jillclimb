@@ -10,6 +10,7 @@ _DEPS = {
     "anyhow": _pin("1.0.105", ["std"]),
     "clap": _pin("4.6.10", ["error-context", "help", "std", "string", "suggestions", "usage"]),
     "miniz_oxide": _pin("0.8.9", ["with-alloc"]),
+    "serde_json": _pin("1.0.157", ["std"]),
     "tokio": _pin("1.54.1", ["fs", "io-std", "io-util", "rt"]),
     "wasmparser": _pin("0.264.0", ["features", "simd", "std", "validate"]),
     "wast": _pin("264.0.0", ["wasm-module"]),

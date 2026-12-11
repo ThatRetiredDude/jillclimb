@@ -104,6 +104,27 @@ fn live_join_getter() {
     );
 }
 
+/// Nullish receivers fail before locale access. Replacing the global
+/// `TypeError` binding cannot change the error's intrinsic prototype.
+#[test]
+fn nullish_locale_receiver() {
+    check(
+        r#"
+        const Type = TypeError, convert = Array.prototype.toLocaleString;
+        const locale = new Proxy({}, {get() {throw 1}});
+        TypeError = null;
+        for (const receiver of [null, undefined]) {
+            try { convert.call(receiver, locale); throw 2 }
+            catch (e) {
+                if (!(e instanceof Type) || !e.message.includes("'this' is null or undefined"))
+                    throw e;
+            }
+        }
+        true
+    "#,
+    );
+}
+
 /// Locale result coercion runs before the next indexed read, even when both
 /// ordinary conversion methods are needed to produce a primitive.
 #[test]

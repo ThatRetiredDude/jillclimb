@@ -8,12 +8,13 @@ use std::fs;
 use std::path::Path;
 
 use jillclimb_observations::{Outcome, Result, Sha256};
-use jillclimb_subject::{CompileOptions, Error, Kind, Subject};
+use jillclimb_subject::{CompileOptions, Error, Kind, PatternGrammar, Subject, SyntaxFeatures};
 
 const ROW_DIGEST: &str = "b9f0bef5e88beb33a5d8024988ba75469890a7154f464a944c1f3f1952f758cd";
 const CONFLICTS: &str = include_str!("conflicts.tsv");
 
 struct Case {
+    grammar: PatternGrammar,
     literal: String,
     expected: Expected,
     detail: String,
@@ -125,6 +126,8 @@ impl Inventory {
             self.rows.push((
                 id,
                 Case {
+                    grammar: PatternGrammar::new(edition, !strict)
+                        .ok_or("unsupported pattern edition")?,
                     literal,
                     expected,
                     detail,
@@ -257,6 +260,27 @@ fn profile() -> Result<()> {
     }
     jillclimb_observations::run(cases, |case| {
         let outcome = match observe(&subject, &case.literal) {
+            Ok(Reading::Literal) => {
+                // Only after both modern entry points accept the exact
+                // literal can an edition-specific rejection earn credit.
+                let features = SyntaxFeatures {
+                    patterns: case.grammar,
+                    ..SyntaxFeatures::CURRENT
+                };
+                let source = format!("(\n{}\n);", case.literal);
+                match subject.parse_with_features(&source, CompileOptions::default(), features) {
+                    Ok(_) => verdict(case.expected, Reading::Literal, missing.as_deref()),
+                    Err(Error::Syntax(offset)) => {
+                        let expected = match case.expected {
+                            Expected::HistoricalError(_) => Expected::Error,
+                            other => other,
+                        };
+                        verdict(expected, Reading::Syntax(offset), missing.as_deref())
+                            .with_detail("modern=Literal")
+                    }
+                    Err(error) => error.into(),
+                }
+            }
             Ok(reading) => verdict(case.expected, reading, missing.as_deref()),
             Err(failure) => failure,
         };

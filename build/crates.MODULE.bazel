@@ -23,6 +23,10 @@ crate.annotation(
     crate = "miniz_oxide",
     visibility = ["//tests/benchmarks:__pkg__"],
 )
+crate.annotation(
+    crate = "serde_json",
+    visibility = ["//tests/conformance/report:__pkg__"],
+)
 crate.from_cargo(
     name = "crates",
     allow_git_cli = False,

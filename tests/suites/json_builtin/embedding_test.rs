@@ -15,6 +15,31 @@ fn evaluate(source: &str) -> Value {
     run(Realm::new(&Local, &policy).execute(&program)).unwrap()
 }
 
+/// JSON syntax messages count consumed bytes including supplementary
+/// characters and isolated surrogates. Cycles report a distinct `TypeError`.
+#[test]
+fn diagnostics() {
+    assert_eq!(
+        evaluate(
+            r#"
+        function offset(source, expected) {
+            try { JSON.parse(source); }
+            catch (e) {
+                return e instanceof SyntaxError && e.message === 'invalid json (at offset ' + expected + ')';
+            }
+            return false;
+        }
+        var obj = {}, cyclic = false;
+        obj.self = obj;
+        try { JSON.stringify(obj); }
+        catch (e) { cyclic = e instanceof TypeError && /cyclic/i.test(e.message); }
+        cyclic && offset('', 0) && offset('"🐛" x', 7) && offset('["\ud800";]', 7)
+    "#
+        ),
+        Value::Boolean(true)
+    );
+}
+
 /// Revivers see the last source for duplicate names and the holder's live
 /// values. Source text is omitted when the value no longer matches.
 #[test]

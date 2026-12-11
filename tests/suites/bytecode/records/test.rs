@@ -34,7 +34,7 @@ fn all_instruction_encodings() {
         assert_eq!(encoded, bytes);
         count += 1;
     }
-    assert_eq!(count, 159);
+    assert_eq!(count, 164);
 }
 
 /// Every function kind preserves its name, strictness, entry and source range.

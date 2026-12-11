@@ -141,7 +141,27 @@ fn main() {
             .flat_map(|n| select(n, "defaultNumberingSystem"))
             .find(|s| s.attr("alt").is_none())
             .unwrap();
-        assert_eq!(default.text(), locale.system(None).name());
+        let default = default.text();
+        assert_eq!(default, locale.system(None).name());
+        let mut systems = vec![default];
+        for key in ["native", "traditional", "finance"] {
+            let preferred = numbers
+                .iter()
+                .flat_map(|n| select(n, "otherNumberingSystems"))
+                .find_map(|group| group.field(key, "alt", None));
+            // LDML also lists algorithmic systems outside ECMA-402's
+            // decimal inventory. Only advertise systems we can render.
+            if let Some(name) = preferred
+                && !systems.contains(&name)
+                && jillclimb_numbering_system::System::parse(
+                    &name.encode_utf16().collect::<Vec<_>>(),
+                )
+                .is_some()
+            {
+                systems.push(name);
+            }
+        }
+        println!("systems: &{systems:?},");
         jillclimb_layout_source::emit(&numbers);
         let named = currencies(&numbers, &digits);
         if field == "en" {

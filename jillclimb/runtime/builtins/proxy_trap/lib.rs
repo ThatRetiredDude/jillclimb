@@ -494,3 +494,21 @@ where
         Err(Fault::InvalidState)
     }
 }
+
+/// Revocation fails before any trap or target operation. The message
+/// must not consult the receiver or retain a scratch property name.
+pub async fn revoked<H, R>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+) -> Result<CallStep<R>, Fault<H::Error>>
+where
+    H: HeapHost,
+    R: Copy,
+{
+    let message = jillclimb_error_object::Diagnostic::Type(
+        "An operation was performed on a revoked Proxy object",
+    );
+    let id = pin!(message.create(host, budget, heap)).await?;
+    Ok(CallStep::Complete(BuiltinStep::Throw(Value::Object(id))))
+}

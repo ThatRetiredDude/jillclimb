@@ -482,6 +482,12 @@ pub enum GrammarSyntax {
     AsyncForOf,
     InvalidForTarget,
     ShorthandInitializer,
+    InvalidPatternTarget,
+    ArrayRestInitializer,
+    ArrayRestComma,
+    StrictEval { shorthand_initializer: bool },
+    StrictArguments { shorthand_initializer: bool },
+    EscapedKeyword { bytes: u32 },
 }
 
 impl GrammarSyntax {
@@ -490,6 +496,26 @@ impl GrammarSyntax {
             Self::AsyncForOf => "The left-hand side of a for-of loop may not be 'async'.",
             Self::InvalidForTarget => "Invalid left-hand side in for-loop",
             Self::ShorthandInitializer => "Invalid shorthand property initializer",
+            Self::InvalidPatternTarget => "Invalid destructuring assignment target.",
+            Self::ArrayRestInitializer => {
+                "Unexpected token '='. Expected a closing ']' following a rest element destructuring pattern."
+            }
+            Self::ArrayRestComma => {
+                "Unexpected token ','. Expected a closing ']' following a rest element destructuring pattern."
+            }
+            Self::StrictEval {
+                shorthand_initializer: false,
+            } => "Cannot modify 'eval' in strict mode.",
+            Self::StrictEval {
+                shorthand_initializer: true,
+            } => "Unexpected token '='. Expected a ':' following the property name 'eval'.",
+            Self::StrictArguments {
+                shorthand_initializer: false,
+            } => "Cannot modify 'arguments' in strict mode.",
+            Self::StrictArguments {
+                shorthand_initializer: true,
+            } => "Unexpected token '='. Expected a ':' following the property name 'arguments'.",
+            Self::EscapedKeyword { .. } => "Unexpected escaped characters in keyword token",
         }
     }
 }

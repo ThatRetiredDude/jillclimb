@@ -11,6 +11,7 @@ use std::time::SystemTime;
 
 use jillclimb_case_worker::Worker;
 use jillclimb_disputed_matches::DisputedMatches;
+use jillclimb_exceptions::Exceptions;
 use jillclimb_worker_limits::Workers;
 
 pub use jillclimb_disputed_matches::Dispute;
@@ -25,6 +26,9 @@ pub struct Suite {
     report: BufWriter<File>,
     baseline: Baseline,
     disputed: DisputedMatches,
+    exceptions: Exceptions,
+    excepted: usize,
+    eligible: bool,
     seen: BTreeSet<String>,
     proposals: Proposals,
     requests: Requests,
@@ -48,6 +52,7 @@ impl Suite {
         let count = limits.count();
         let disputed = DisputedMatches::new(disputes)?;
         let baseline = Baseline::parse(&fs::read_to_string(env::var("BASELINE")?)?)?;
+        let exceptions = Exceptions::load()?;
         let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR")?;
         let mut report = BufWriter::new(File::create(Path::new(&dir).join("results.tsv"))?);
         writeln!(report, "case\tverdict\tobservation")?;
@@ -65,6 +70,9 @@ impl Suite {
             report,
             baseline,
             disputed,
+            exceptions,
+            excepted: 0,
+            eligible: true,
             seen: BTreeSet::new(),
             proposals: Proposals::default(),
             requests: Requests::None,
@@ -88,6 +96,9 @@ impl Suite {
     fn receive(&mut self, lane: usize, mode: &str) -> Result<String> {
         let reply = self.workers[lane].receive()?;
         self.requests = self.requests.observe(&reply);
+        // A generic failure can stand for an incomplete or faulted
+        // execution. Neither it nor a missing prerequisite is evidence.
+        self.eligible &= reply != "failure";
         // The plain greeting has no language semantics, including for negatives.
         self.unsupported |=
             reply == "unsupported" || (reply == "hello world" && mode != "greeting");
@@ -106,10 +117,21 @@ impl Suite {
         let withheld = self.disputed.withhold(id, passed, observation)?;
         let passed = passed && !withheld;
         let (verdict, count) = match (expectation, passed) {
+            (Expectation::Exception, false)
+                if self.requests == Requests::Complete
+                    && self.eligible
+                    && !self.unsupported
+                    && !withheld =>
+            {
+                match self.exceptions.mismatch(id, observation) {
+                    Some(verdict) => (verdict, &mut self.excepted),
+                    None => ("FAIL", &mut self.failed),
+                }
+            }
             (Expectation::Pass, true) => ("PASS", &mut self.passed),
-            (Expectation::Pass, false) => ("FAIL", &mut self.failed),
+            (Expectation::Pass | Expectation::Exception, false) => ("FAIL", &mut self.failed),
             (Expectation::Fail, false) => ("XFAIL", &mut self.xfailed),
-            (Expectation::Fail, true) => ("XPASS", &mut self.xpassed),
+            (Expectation::Fail | Expectation::Exception, true) => ("XPASS", &mut self.xpassed),
             (Expectation::Proposal, true) => ("PROPOSAL_PASS", &mut self.proposals.passed),
             (Expectation::Proposal, false) if self.requests == Requests::Complete => {
                 ("PROPOSAL_FAIL", &mut self.proposals.failed)
@@ -124,6 +146,7 @@ impl Suite {
         self.timeouts += usize::from(self.requests == Requests::TimedOut);
         self.requests = Requests::None;
         self.unsupported = false;
+        self.eligible = true;
         writeln!(self.report, "{id}\t{verdict}\t{observation}")?;
         Ok(())
     }
@@ -134,7 +157,15 @@ impl Suite {
         if !valid_id(id) || !self.seen.insert(id.to_owned()) {
             return Err(format!("invalid or duplicate case {id:?}").into());
         }
-        if self.proposals.ids.contains(id) {
+        if self.exceptions.contains(id) {
+            if self.proposals.ids.contains(id)
+                || self.disputed.contains(id)
+                || self.baseline.expects_failure(id)
+            {
+                return Err(format!("overlapping exception: {id}").into());
+            }
+            Ok(Expectation::Exception)
+        } else if self.proposals.ids.contains(id) {
             if self.baseline.exceptions.contains(id) {
                 return Err(format!("proposal in required baseline: {id}").into());
             }
@@ -162,6 +193,7 @@ impl Suite {
         let expected = env::var("CASE_COUNT")?.parse::<usize>()?;
         let recorded = self.passed
             + self.xfailed
+            + self.excepted
             + self.xpassed
             + self.failed
             + self.proposals.passed
@@ -193,9 +225,11 @@ impl Suite {
             return Err(format!("unknown case in baseline: {stale}").into());
         }
         self.disputed.validate(|id| self.seen.contains(id))?;
+        self.exceptions.validate(|id| self.seen.contains(id))?;
+        self.exceptions.report()?;
         self.proposals.finish()?;
         if self.failed != 0 || self.xpassed != 0 {
-            return Err("results differ from known_failures.bzl".into());
+            return Err("results differ from suite expectations".into());
         }
         match env::var("JILLCLIMB_STRICT") {
             Err(env::VarError::NotPresent) => Ok(()),
@@ -210,6 +244,7 @@ enum Expectation {
     Pass,
     Fail,
     Proposal,
+    Exception,
 }
 
 /// Both kinds run in the same worker. The host alone assigns credit.
@@ -374,9 +409,10 @@ impl Ordered {
             .suite
             .receive(case.lane, case.mode)
             .map_err(|error| format!("{}: {error}", case.id))?;
+        self.suite.eligible &= case.missing.is_none();
         let mut passed = result == case.expected;
         if passed
-            && (result == "ok" || result.starts_with("throw "))
+            && (result == "ok" || result.starts_with("ok ") || result.starts_with("throw "))
             && let Some(missing) = case.missing
         {
             // Retain both the raw runtime reply and its reason for zero

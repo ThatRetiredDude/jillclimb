@@ -3,119 +3,119 @@ http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_
 
 BASE = "https://raw.githubusercontent.com/unicode-org/unicodetools/dab2709cbea876ec702b6cb150921e8e611e4891/unicodetools/data/"
 
-UCD = BASE + "ucd/18.0.0/"
+UCD = BASE + "ucd/17.0.0/"
 
-EMOJI = BASE + "emoji/18.0/"
+EMOJI = BASE + "emoji/17.0/"
 
 http_file(
     name = "uca_allkeys",
     downloaded_file_path = "allkeys.txt",
-    sha256 = "9b7539f54715e9b9f6686eee87fd846185e689eef7f182ac23fd5eae1eca5814",
-    url = BASE + "uca/18.0.0/allkeys.txt",
+    sha256 = "2503d09367c2639a4fb8fd55e81aaacb0d9fb4ea26600333329bd12456b99ecd",
+    url = BASE + "uca/17.0.0/allkeys.txt",
 )
 
 http_file(
     name = "ucd_case_folding",
     downloaded_file_path = "CaseFolding.txt",
-    sha256 = "a004797658a457bec4dc11683e39f69249ea3b595b752dbea6721c4c9f587b0d",
+    sha256 = "ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183",
     url = UCD + "CaseFolding.txt",
 )
 
 http_file(
     name = "ucd_derived_core_properties",
     downloaded_file_path = "DerivedCoreProperties.txt",
-    sha256 = "09c928886a178fcafd93c29e4bd59073a058e5a100b716d425cb563ab50f68c9",
+    sha256 = "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08",
     url = UCD + "DerivedCoreProperties.txt",
 )
 
 http_file(
     name = "ucd_derived_normalization_props",
     downloaded_file_path = "DerivedNormalizationProps.txt",
-    sha256 = "98ac7f67d985fe781e317f6182e885e94cabb0c314769e6dd73e48b226931ccd",
+    sha256 = "71fd6a206a2c0cdd41feb6b7f656aa31091db45e9cedc926985d718397f9e488",
     url = UCD + "DerivedNormalizationProps.txt",
 )
 
 http_file(
     name = "ucd_emoji_data",
     downloaded_file_path = "emoji-data.txt",
-    sha256 = "80d00f8e616a0ef27fd6b8de3b758c06383b5d917e2977709578e68baf733bf1",
+    sha256 = "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b",
     url = UCD + "emoji/emoji-data.txt",
 )
 
 http_file(
     name = "ucd_emoji_sequences",
     downloaded_file_path = "emoji-sequences.txt",
-    sha256 = "1823dce71f3dd9cb0ad1976797baee4ffbdc1909756f43af8ce4c57f732843a4",
+    sha256 = "12cc8267dc33cbd11ed32bcf6fc5dc2ad9c7a77bae1bdfba2f41b1b9b3ead8dd",
     url = EMOJI + "emoji-sequences.txt",
 )
 
 http_file(
     name = "ucd_emoji_zwj_sequences",
     downloaded_file_path = "emoji-zwj-sequences.txt",
-    sha256 = "f61b5213bdf85a57741a9f903cb38d0f39a3d13be6ff4aca3b39857e859a9191",
+    sha256 = "5b25441daed2322b068c5e70cda522946a4f0274df864445a1965a92e5fc5cad",
     url = EMOJI + "emoji-zwj-sequences.txt",
 )
 
 http_file(
     name = "ucd_grapheme_break_property",
     downloaded_file_path = "GraphemeBreakProperty.txt",
-    sha256 = "0839dcb79e4ac639ecd538b1abf7c9d22e3f9dd265b7e182d33627aa4d75b45a",
+    sha256 = "d6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89",
     url = UCD + "auxiliary/GraphemeBreakProperty.txt",
 )
 
 http_file(
     name = "ucd_prop_list",
     downloaded_file_path = "PropList.txt",
-    sha256 = "f438f532e8737bb8a2702126cdf9c4af5e357c58c7acf9d9eb2fc7c1a1d955d6",
+    sha256 = "130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd",
     url = UCD + "PropList.txt",
 )
 
 http_file(
     name = "ucd_property_value_aliases",
     downloaded_file_path = "PropertyValueAliases.txt",
-    sha256 = "06c4c8eaf7b0bf34abe73b113da1215bd784ac254d4c223600b90267caa4bbbd",
+    sha256 = "64e9a5f76f7a1e8b5a47d6a1f9a26522a251208f5276bdfa1559dac7cf2e827a",
     url = UCD + "PropertyValueAliases.txt",
 )
 
 http_file(
     name = "ucd_script_extensions",
     downloaded_file_path = "ScriptExtensions.txt",
-    sha256 = "5c9d34a922f687726f2a8bcf57d49f905987e51f1b21b58c95a00fbe255cec23",
+    sha256 = "ec2107e58825a1586acee8e0911ce18260394ac8b87e535ca325f1ccbeb06bc6",
     url = UCD + "ScriptExtensions.txt",
 )
 
 http_file(
     name = "ucd_scripts",
     downloaded_file_path = "Scripts.txt",
-    sha256 = "0071fd81b6aeae25f6e8bce8efec3066a6476a91b49bdb2f52dc76e817862a6a",
+    sha256 = "9f5e50d3abaee7d6ce09480f325c706f485ae3240912527e651954d2d6b035bf",
     url = UCD + "Scripts.txt",
 )
 
 http_file(
     name = "ucd_sentence_break_property",
     downloaded_file_path = "SentenceBreakProperty.txt",
-    sha256 = "0ac10c9d6dca3b33ac695ff0968f26356465a51626950c463b3dce8fa07e61cc",
+    sha256 = "871c0c985ad95125e25b302414065a10839d068970bceb383ecec138f22a0a18",
     url = UCD + "auxiliary/SentenceBreakProperty.txt",
 )
 
 http_file(
     name = "ucd_special_casing",
     downloaded_file_path = "SpecialCasing.txt",
-    sha256 = "8538dea57c184f1ef3783885ea79677b10f6efa06423717157e63712f14d1ad2",
+    sha256 = "efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588",
     url = UCD + "SpecialCasing.txt",
 )
 
 http_file(
     name = "ucd_unicode_data",
     downloaded_file_path = "UnicodeData.txt",
-    sha256 = "0736451de439ae7baf1425136617da495e09ee5afbe6e394374db7009ea08950",
+    sha256 = "2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c",
     url = UCD + "UnicodeData.txt",
 )
 
 http_file(
     name = "ucd_word_break_property",
     downloaded_file_path = "WordBreakProperty.txt",
-    sha256 = "8dbfa17063e11084201f33c3e76d485d3b9166930c71db8e39ed1c9234171aec",
+    sha256 = "72274cac1e6b919507db35655c3e175aa27274668a1ece95c28d2069f2ad9852",
     url = UCD + "auxiliary/WordBreakProperty.txt",
 )
 
@@ -128,28 +128,8 @@ http_archive(
 exports_files([
     "LICENSE",
     "common/bcp47/timezone.xml",
-    "common/collation/ar.xml",
-    "common/collation/da.xml",
-    "common/collation/de.xml",
-    "common/collation/es.xml",
-    "common/collation/fi.xml",
-    "common/collation/fr.xml",
-    "common/collation/it.xml",
-    "common/collation/ja.xml",
-    "common/collation/ko.xml",
-    "common/collation/ln.xml",
-    "common/collation/mt.xml",
-    "common/collation/nb.xml",
-    "common/collation/nn.xml",
-    "common/collation/no.xml",
-    "common/collation/root.xml",
-    "common/collation/si.xml",
-    "common/collation/sv.xml",
-    "common/collation/th.xml",
-    "common/collation/tr.xml",
-    "common/collation/zh.xml",
-    "common/collation/zh_Hant.xml",
     "common/main/ar.xml",
+    "common/main/ar_SA.xml",
     "common/main/ar_SS.xml",
     "common/main/de.xml",
     "common/main/de_AT.xml",
@@ -158,6 +138,8 @@ exports_files([
     "common/main/en_IN.xml",
     "common/main/es.xml",
     "common/main/fr.xml",
+    "common/main/hi.xml",
+    "common/main/it.xml",
     "common/main/ja.xml",
     "common/main/ko.xml",
     "common/main/pl.xml",
@@ -178,10 +160,6 @@ exports_files([
     "common/supplemental/plurals.xml",
     "common/supplemental/supplementalData.xml",
     "common/supplemental/supplementalMetadata.xml",
-    "common/uca/CollationTest_CLDR_NON_IGNORABLE.txt",
-    "common/uca/CollationTest_CLDR_SHIFTED.txt",
-    "common/uca/FractionalUCA.txt",
-    "common/uca/allkeys_CLDR.txt",
 ])
 filegroup(
     name = "bcp47",
@@ -191,4 +169,41 @@ filegroup(
 """,
     sha256 = "78403d8d6fb1fed6e208bf9001bf5be00bb5abfd9f8110dae062bf49309d6a89",
     url = "https://github.com/unicode-org/cldr/releases/download/release-49/cldr-common-49.zip",
+)
+
+# CLDR 48.2 tailors the Unicode 17 root collation order.
+upstream_files = use_repo_rule("//build:upstream_files.bzl", "upstream_files")
+
+upstream_files(
+    name = "cldr_collation",
+    files = {
+        "LICENSE": "b49d0e9f8ead51ca8b7df6fec89cc3ae6809198b4b9d43c74216da0118f23f5b",
+        "common/collation/ar.xml": "1dd856614c1d8cdf91c03692c4c5c6944c30f0bd5c721e312255739af4b2cc95",
+        "common/collation/da.xml": "80894c9e6343878d55d4eb710a71d32c8fcbaa9245f731235f5e9cc09dcfd780",
+        "common/collation/de.xml": "81c4992984f284f771c449a761926bf15e90e1f133b47a1a695df8096cb7871e",
+        "common/collation/es.xml": "ab7b5b8066379ed64830805a231eac31f306c949f30d4ab39c665ab86b9b89cf",
+        "common/collation/fi.xml": "166567cb2e0b126972b64721b638dafd3476ef873e90656ee6bfd643d6235393",
+        "common/collation/fr.xml": "83b3845b05f085437f86eeecbcf4a0dd714877f30fb38893b4aad7d10fa0241d",
+        "common/collation/it.xml": "761d0da3191f4668c00879e4cb2d37feb9f55e682bc39870dc88d9cd45be2555",
+        "common/collation/ja.xml": "a43b2ca5956e2ce84b20d943af9b5ce07563ec8a3beb4176b2b3d386fa11ab04",
+        "common/collation/ko.xml": "d4c35933a28bd6712138e92528f4c6fe0e2d150b296dcaaa0fdde10c7ba8ca34",
+        "common/collation/ln.xml": "4d820f1e53d2449fa5eeb017f23717f7edbc4538a90e8478ced2ce9528ff3a85",
+        "common/collation/mt.xml": "fa64f0be7953fb8b3a3b3f56db793d9320fe180dd5a34e2491e661d8799c4386",
+        "common/collation/nb.xml": "25b6c7f1c595dccde9e4d29b0db8f341c0b1c04b5a16be9441b068fd2889eb89",
+        "common/collation/nn.xml": "f50b78856b7f46dbf0bf8cf26cc0695207297bbeb9c2a2b42b2ab3f70e5fa5d3",
+        "common/collation/no.xml": "63925030342304241e4894e01dc6024c0660e12eb91ad28edc07db43deef0dfd",
+        "common/collation/root.xml": "af6784292b2ec2576efcfdc5e1073f272edc1265a2dc5286ba9bd16b2d7a1ed9",
+        "common/collation/si.xml": "afdc3daadf2dabaf3c9ef9268e53154ffb39a48d9f0de2990dd983d4e3696e46",
+        "common/collation/sv.xml": "e1f1ba79ec79ee120f462e3883c995db6e45720cb3f77d3806fee0d6b8455ec5",
+        "common/collation/th.xml": "56787e3232786e42cc24870fa189d8714bc1f5b94c17d1440f90559a8b4c83fd",
+        "common/collation/tr.xml": "bff7380d10e9bbdce5b2bd2eb6cfcf9653c6d91b747a6f20c7beba77af1429a0",
+        "common/collation/zh.xml": "55890bb4b1f8779b9868f8afb805a1db3af0da8f9d6456f756cc25de85e3bb1e",
+        "common/collation/zh_Hant.xml": "db87af4b53541ec2874fbbd2d485165cff94c70627d63175e61f7566c6bbc054",
+        "common/uca/CollationTest_CLDR_NON_IGNORABLE.txt": "a409a9253563c2062cf7df0834b8afe18e4c1d68ee30990ce30fc3723b7a8b43",
+        "common/uca/CollationTest_CLDR_SHIFTED.txt": "6909b49ac8a3e74f7ea8027941f5c16f7ee97a4300e99b72099b881f3128dad5",
+        "common/uca/FractionalUCA.txt": "591153cea3a1c33d69cf6ebefd3a7cd667bfb86a59ad2b5597b88c666bd6d521",
+        "common/uca/allkeys_CLDR.txt": "f6f8961f6c51373bdc00b09fb61cc8c07bec4122bc4b8bcb50ff71c4b0901ab5",
+    },
+    project = "unicode-org/cldr",
+    revision = "11299982335beb974c1c63c45265184e759c0f41",
 )

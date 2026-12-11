@@ -4,6 +4,11 @@ def format(target):
     options = build_options(target)
     if options["//command_line_option:is exec configuration"]:
         return ""
+
+    # The panic link validates a separate, uninstrumented copy of the
+    # libraries. Only the copies measured by the test binaries belong here.
+    if options.get("//build/panic_check:checking", False):
+        return ""
     if "jillclimb_source_coverage" not in options["//command_line_option:features"]:
         fail("expected --config=source_coverage")
     ps = providers(target)

@@ -94,6 +94,21 @@ fn arguments_survive_yield_between_heritage_and_literal_evaluation() {
         if (!last.done || log !== "ppxats") throw 6;
         last.value
     "#;
+    check_pinned(source, Value::Number(42.0));
+}
+
+/// Compact search, reindexing, append and repeated integer lookup
+/// must all fit the same native poll stack, even with multi-limb values.
+#[test]
+fn bigint_growth() {
+    check_pinned(
+        "let n = 0x100000000n; for (let i = 0; i < 96; ++i) n += 1n;\
+         n === 0x100000060n && n - 8n === 0x100000058n",
+        Value::Boolean(true),
+    );
+}
+
+fn check_pinned(source: &str, expected: Value) {
     let program = run(compile(
         &Local,
         source,
@@ -113,6 +128,6 @@ fn arguments_survive_yield_between_heritage_and_literal_evaluation() {
                 .join()
                 .unwrap()
         });
-        assert_eq!(result.unwrap(), Value::Number(42.0));
+        assert_eq!(result.unwrap(), expected);
     }
 }

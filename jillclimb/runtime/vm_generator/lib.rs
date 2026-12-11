@@ -50,7 +50,7 @@ where
             Generator::Resume(target, request) => {
                 let receiver = match pin!(self.validate(stack.budget(), target)).await {
                     Ok(Validation::Ready(receiver)) => receiver,
-                    Ok(Validation::Incompatible) => return Ok(Flow::Error(ErrorKind::Type)),
+                    Ok(Validation::Incompatible) => return Ok(Flow::error(ErrorKind::Type)),
                     Ok(Validation::Rejected(error)) => {
                         return Ok(Flow::Complete(None, Err(Value::Object(error))));
                     }

@@ -13,7 +13,7 @@ pub struct Zone(&'static Identity);
 impl Zone {
     /// Revision of both tzdb and the token mapping. Increment when either
     /// changes. Snapshots must save this revision with the token.
-    pub const VERSION: u32 = 1;
+    pub const VERSION: u32 = 2;
     pub const UTC: Self = TABLES.utc;
     /// Maximum length of any available identifier in ASCII or UTF-16 units.
     pub const WIDTH: usize = TABLES.width;

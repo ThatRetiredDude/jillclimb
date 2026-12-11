@@ -9,10 +9,11 @@ use core::slice::SliceIndex;
 
 use jillclimb_parse_core::{Action, Context, Cursor, Error, Reader, Rule};
 use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Resource, Stop};
+use jillclimb_utf16::SourceText;
 
 pub use jillclimb_parse_context::EvalScope;
 pub use jillclimb_parse_core::{GrammarSyntax, LiteralSyntax, ParseError, RegExpSyntax};
-pub use jillclimb_parse_regexp::{PatternAccess, PatternHost, PatternSlot};
+pub use jillclimb_parse_regexp::{PatternAccess, PatternGrammar, PatternHost, PatternSlot};
 pub use jillclimb_syntax::{Id, Kind, Legacy, Node, NodeHost, Span};
 
 /// Scratch for the iterative grammar. Both views must expose the same
@@ -64,10 +65,26 @@ impl<H> ParseHost for H where
 {
 }
 
+/// Optional syntax restrictions for tools checking earlier editions.
+/// Unrelated productions, evaluation and bytecode always use current semantics.
+#[derive(Clone, Copy, Debug)]
+pub struct SyntaxFeatures {
+    pub class_fields: bool,
+    pub patterns: PatternGrammar,
+}
+
+impl SyntaxFeatures {
+    pub const CURRENT: Self = Self {
+        class_fields: true,
+        patterns: PatternGrammar::CURRENT,
+    };
+}
+
 pub struct Tree<B> {
     buffer: B,
     used: usize,
     bytes: usize,
+    peak_frames: usize,
 }
 
 impl<B: AsRef<[Node]>> Tree<B> {
@@ -83,6 +100,12 @@ impl<B: AsRef<[Node]>> Tree<B> {
     /// Live bytes charged to the caller, including unused capacity.
     pub const fn storage_bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Greatest number of live grammar frames, independent of the
+    /// allocation growth factor and of the native caller stack.
+    pub const fn peak_frames(&self) -> usize {
+        self.peak_frames
     }
 
     /// Check the immutable view that the regular expression pass will read.
@@ -271,6 +294,7 @@ impl<B> Scratch<B> {
 struct Forest<B> {
     nodes: Scratch<B>,
     used: usize,
+    peak_frames: usize,
     patterns: bool,
 }
 
@@ -295,6 +319,7 @@ where
         let mut forest = Self {
             nodes: pin!(Scratch::new(host, memory, initial, nodes)).await?,
             used: 0,
+            peak_frames: 0,
             patterns: false,
         };
         let mut frames = pin!(Scratch::new(host, memory, initial, stack)).await?;
@@ -313,6 +338,7 @@ where
                 depth = frames
                     .append(host, memory, depth, ParseFrame::new(rule, context))
                     .map_err(Fault::widen)?;
+                forest.peak_frames = forest.peak_frames.max(depth);
             }
             let Some(index) = depth.checked_sub(1) else {
                 break;
@@ -402,22 +428,44 @@ pub fn parse<H>(
 where
     H: ParseHost,
 {
-    parse_in(
+    parse_with_features(
         host,
         budget,
         source,
         module,
         strict,
-        EvalScope::Global,
+        SyntaxFeatures::CURRENT,
+    )
+}
+
+/// Restrict class and pattern grammar without changing the source or goal.
+pub fn parse_with_features<H>(
+    host: &H,
+    budget: &mut Budget,
+    source: &str,
+    module: bool,
+    strict: bool,
+    features: SyntaxFeatures,
+) -> impl Future<Output = Result<Tree<H::ParseNodes>, ParseError<H::GrammarError>>> + Send
+where
+    H: ParseHost,
+{
+    parse_in(
+        host,
+        budget,
+        source.into(),
+        module,
+        strict,
+        (EvalScope::Global, features),
         |_, _| Ok(false),
     )
 }
 
 /// Eval always parses a Script. Only direct eval inherits lexical context.
-pub fn parse_eval<H>(
+pub fn parse_eval<'s, H>(
     host: &H,
     budget: &mut Budget,
-    source: &str,
+    source: impl Into<SourceText<'s>>,
     strict: bool,
     eval: EvalScope,
     private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::GrammarError>> + Send,
@@ -425,21 +473,30 @@ pub fn parse_eval<H>(
 where
     H: ParseHost,
 {
-    parse_in(host, budget, source, false, strict, eval, private)
+    parse_in(
+        host,
+        budget,
+        source.into(),
+        false,
+        strict,
+        (eval, SyntaxFeatures::CURRENT),
+        private,
+    )
 }
 
 async fn parse_in<H>(
     host: &H,
     budget: &mut Budget,
-    source: &str,
+    text: SourceText<'_>,
     module: bool,
     strict: bool,
-    eval: EvalScope,
+    (eval, features): (EvalScope, SyntaxFeatures),
     private: impl Fn(&mut Budget, &str) -> Result<bool, Fault<H::GrammarError>> + Send,
 ) -> Result<Tree<H::ParseNodes>, ParseError<H::GrammarError>>
 where
     H: ParseHost,
 {
+    let source = text.spelling;
     budget.spend(host, Resource::ParseWork, source.len())?;
     u32::try_from(source.len()).map_err(|_| Fault::Overflow)?;
     let mut memory = budget.reserve_live(host, Resource::MemoryBytes, 0)?;
@@ -448,17 +505,31 @@ where
     let tree = Tree {
         buffer: forest.nodes.buffer,
         used: forest.used,
+        peak_frames: forest.peak_frames,
         bytes: memory.storage_bytes().ok_or(Fault::InvalidState)?,
     };
     let syntax = tree
         .syntax(host, &mut memory, module)
         .map_err(Fault::widen)?;
+    if !features.class_fields {
+        for node in syntax {
+            memory.spend(host, Resource::ParseWork, 1)?;
+            if matches!(
+                node.kind,
+                Kind::Field | Kind::PrivateIdentifier | Kind::StaticBlock
+            ) {
+                let offset = usize::try_from(node.span.start).map_err(|_| Fault::Overflow)?;
+                return Err(ParseError::Syntax(offset));
+            }
+        }
+    }
     if forest.patterns {
-        pin!(jillclimb_parse_regexp::check(
+        pin!(jillclimb_parse_regexp::check_in(
             host,
             &mut memory,
-            source,
-            syntax
+            text,
+            syntax,
+            features.patterns
         ))
         .await?;
     }

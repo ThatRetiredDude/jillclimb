@@ -125,11 +125,14 @@ fn marks(numbers: &[&str], system: &str, standard: &str, accounting: &str, scale
     };
     let plus = symbol("plusSign");
     let minus = symbol("minusSign");
-    let percent = if system == "latn" { '%' } else { '٪' };
+    let percent = symbol("percentSign");
+    // Saudi Arabic uses the Arabic percent sign even with Latin digits.
+    let percent_sign = percent.chars().find(|&c| !directional(c)).unwrap();
     println!("{system}: Symbols {{");
     println!("plus: {},", sign(&plus, '+'));
     println!("minus: {},", sign(&minus, '-'));
-    println!("percent: {},", sign(&symbol("percentSign"), percent));
+    println!("percent: {},", sign(&percent, percent_sign));
+    println!("percent_sign: {:?},", percent_sign.to_string());
     println!("exponential: {:?},", symbol("exponential"));
     currency("standard", standard, &plus, &minus);
     currency("accounting", accounting, &plus, &minus);

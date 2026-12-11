@@ -154,7 +154,9 @@ fn stress() -> Result<()> {
             cases.push((path.to_owned(), script));
         }
     }
-    let subject = Subject::new()?;
+    // This shell reports a catchable range error for deeply nested eval.
+    // Apply the same admission limit to every script in the profile.
+    let subject = Subject::with_compilation_depth(8192)?;
     run(cases, |script| script.observe(&subject))
 }
 

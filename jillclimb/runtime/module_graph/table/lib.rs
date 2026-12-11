@@ -8,7 +8,7 @@ use jillclimb_bytecode::{Constant, ConstantId, ModuleEntry, ModuleEntryId, Progr
 use jillclimb_call::ErrorKind;
 use jillclimb_modules::Instance;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
-use jillclimb_value::ObjectId;
+use jillclimb_value::{ModuleIdentity, ObjectId};
 
 /// An index into the immutable program list supplied for one evaluation.
 /// Different keys denote different modules even when they share source text.
@@ -204,13 +204,23 @@ pub struct Node {
     offset: usize,
     pub entries: u32,
     pub active: bool,
+    /// Discovery order and low link of each open component.
+    pub depth: usize,
+    pub ancestor: usize,
+    /// Keep the DFS parent through evaluation to unwind a synchronous throw.
+    pub parent: Option<ModuleKey>,
+    pub cycle: Option<ModuleKey>,
     pub cursor: u32,
-    /// DFS parent during loading. Reused for the pending star exports.
+    /// Stack of open components, then pending star exports during linking.
     pub previous: Option<ModuleKey>,
     /// Next module in evaluation order.
     pub next: Option<ModuleKey>,
+    /// Registration checks every authorized edge, even under a cached entry.
+    pub linked_next: Option<ModuleKey>,
     pub request: Option<ModuleKey>,
     pub seen: usize,
+    pub identity: Option<ModuleIdentity>,
+    pub reused: bool,
     pub instance: Option<Instance>,
     pub namespace: Option<ObjectId>,
     pub pending_namespace: Option<ModuleKey>,
@@ -256,6 +266,25 @@ pub const fn attribute(slot: &ModuleSlot) -> Option<(ConstantId, ConstantId)> {
         return None;
     };
     row.attribute
+}
+
+pub fn retained(slots: &[ModuleSlot], key: ModuleKey) -> Option<&Node> {
+    let Slot::Node(node) = &slots.get(usize::try_from(key.0).ok()?)?.0 else {
+        return None;
+    };
+    Some(node)
+}
+
+pub fn dependency(slots: &[ModuleSlot], key: ModuleKey, index: u32) -> Option<ModuleKey> {
+    let node = retained(slots, key)?;
+    if index >= node.entries {
+        return None;
+    }
+    let offset = node.offset.checked_add(usize::try_from(index).ok()?)?;
+    let Slot::Row(row) = &slots.get(offset)?.0 else {
+        return None;
+    };
+    row.target
 }
 
 pub fn instance(slot: &ModuleSlot) -> Option<(Instance, Option<ModuleKey>)> {

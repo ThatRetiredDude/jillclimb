@@ -125,6 +125,7 @@ fn restored_names() {
             return new Intl.DisplayNames('en-u-ca-hebrew', { type: type, style: style });
         }
         var lang = names('language'), reg = names('region'), cur = names('currency');
+        var us = new Intl.DisplayNames('EN-us-u-ca-hebrew', { type: 'language' });
         var cal = names('calendar'), script = names('script');
         var field = names('dateTimeField', 'narrow');
         var saved = { field: field, lang: lang, of: reg.of };
@@ -136,6 +137,7 @@ fn restored_names() {
     let later = compile_script(
         r"
         saved.lang === lang && saved.field === field && saved.of === reg.of &&
+        us.resolvedOptions().locale === 'en-US' && us.of('fr') === 'French' &&
         lang.resolvedOptions().locale === 'en' && lang.of('iw') === 'Hebrew' &&
         reg.of(419) === 'Latin America' && reg.of('Qx') === 'QX' &&
         cal.of('GREGORY') === 'Gregorian Calendar' && script.of('latn') === 'Latin' &&

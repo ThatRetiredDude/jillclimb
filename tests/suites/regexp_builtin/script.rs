@@ -32,6 +32,50 @@ fn symbol_methods() {
     }
 }
 
+/// A replacement of 2^32 code units fails before reserving its output.
+/// Native and observable exec both retain their completed match effects.
+#[test]
+fn unrepresentable_replacement() {
+    let policy = Policy::permissive();
+    let script = r"
+        const text = 'a'.repeat(65536), template = '$&'.repeat(65536);
+        const native = /(a+)/g, custom = /(a+)/g;
+        custom.exec = function(s) { return RegExp.prototype.exec.call(this, s); };
+        function tooLong(search) {
+            try { text.replace(search, template); }
+            catch (error) { return error instanceof RangeError; }
+            return false;
+        }
+        native.lastIndex = 7;
+        tooLong(native) && native.lastIndex === 0 && RegExp.$1 === text &&
+            tooLong(custom) && custom.lastIndex === 0 &&
+            tooLong(text) && 'a'.replace(/a/, '$&$&') === 'aa'
+    ";
+    let program = run(compile(&Local, script, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
+/// Property escapes, identifiers, normalization and casing share Unicode 17.
+#[test]
+fn unicode_data_version() {
+    let policy = Policy::default();
+    let script = r"
+        let rejected = false;
+        try { eval('var \u{2b81e}'); }
+        catch (error) { rejected = error instanceof SyntaxError; }
+        rejected && /^\p{ID_Start}$/u.test('\u{2b81d}') &&
+            !/^\p{ID_Start}$/u.test('\u{2b81e}') &&
+            /^\p{Assigned}$/u.test('\u20c1') &&
+            /^\p{Unassigned}$/v.test('\u0558') &&
+            '\u0558'.normalize('NFKC') === '\u0558' &&
+            '\u0277'.toUpperCase() === '\u0277'
+    ";
+    let program = run(compile(&Local, script, CompileOptions::default(), &policy)).unwrap();
+    let realm = Realm::new(&Local, &policy);
+    assert_eq!(run(realm.execute(&program)).unwrap(), Value::Boolean(true));
+}
+
 /// Both surrogate units select the same character for Unicode assertions.
 /// Global search advances by that character. Unicode sets fold both
 /// property escapes and single-character string alternatives before negation.

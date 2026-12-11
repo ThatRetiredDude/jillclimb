@@ -9,5 +9,6 @@ interpreter_library(
         "//jillclimb/runtime/bytecode/sections",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/snapshot",
+        "//jillclimb/runtime/utf16",
     ],
 )

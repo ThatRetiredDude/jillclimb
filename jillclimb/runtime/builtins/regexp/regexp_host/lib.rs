@@ -11,6 +11,7 @@ use core::pin::pin;
 use jillclimb_policy::{Budget, Cancellation, Fault, Reservation, Stop};
 use jillclimb_regexp::{Error, Flags, capacity};
 use jillclimb_regexp_text::Cursor;
+use jillclimb_utf16::SourceText;
 
 pub use jillclimb_regexp::Slot as PatternSlot;
 
@@ -61,11 +62,12 @@ impl PatternExtent {
         Ok(Self(slots))
     }
 
-    pub fn for_literal(
-        text: &str,
+    pub fn for_literal<'s>(
+        text: impl Into<SourceText<'s>>,
         step: impl FnMut() -> Result<(), Stop>,
     ) -> Result<Self, Fault<Infallible>> {
-        Self::measure(text.len(), Cursor::literal(text), step)
+        let text = text.into();
+        Self::measure(text.spelling.len(), Cursor::literal(text), step)
     }
 
     pub fn for_encoded(

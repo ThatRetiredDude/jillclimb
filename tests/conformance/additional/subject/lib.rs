@@ -4,7 +4,7 @@
 
 use std::collections::TryReserveError;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use jillclimb_fixtures::Fixtures;
@@ -15,12 +15,26 @@ use jillclimb_interpreter::{
 };
 
 pub use jillclimb_interpreter::{
-    Capability, CompileError, CompileOptions, ErrorKind, Fault, Goal, Kind, Node, RegExpSyntax,
-    Resource, SyntaxCause, Tree,
+    Capability, CompileError, CompileOptions, ErrorKind, Fault, Goal, Kind, Node, PatternGrammar,
+    RegExpSyntax, Resource, SyntaxCause, SyntaxFeatures, Tree,
 };
 
 const WRITE: ExtensionId = ExtensionId::new(0);
 const ASSERT: ExtensionId = ExtensionId::new(1);
+const DRAIN: ExtensionId = ExtensionId::new(2);
+const DETACH: ExtensionId = ExtensionId::new(3);
+const CREATE_REALM: ExtensionId = ExtensionId::new(4);
+const EVALUATE: ExtensionId = ExtensionId::new(5);
+const CHILD: jillclimb_interpreter::RealmSetup = jillclimb_interpreter::RealmSetup::new(
+    None,
+    &[(
+        "$evalScript",
+        HostBinding::Function {
+            arity: 1,
+            service: EVALUATE,
+        },
+    )],
+);
 const MAX_OUTPUT_UNITS: usize = 1 << 20;
 
 // Convert each argument in the guest, including observable object coercions.
@@ -45,6 +59,8 @@ pub type Code = Program<Vec<u8>>;
 
 /// Share only pristine intrinsics between sessions.
 pub struct Subject {
+    legacy_json: bool,
+    compilation_depth: Option<usize>,
     policy: Policy,
     timeout: Duration,
     template: Pristine<Services>,
@@ -54,6 +70,27 @@ impl Subject {
     /// Use the same permissive policy as the original upstream suites.
     pub fn new() -> Result<Self, Error> {
         Self::initialize(conformance_policy())
+    }
+
+    /// Duktape's shell uses finite nesting and HTML-safe line separators.
+    pub fn with_legacy_json() -> Result<Self, Error> {
+        let mut subject = Self::new()?;
+        subject.legacy_json = true;
+        Ok(subject)
+    }
+
+    /// Admit dynamically compiled programs up to the given grammar depth.
+    pub fn with_compilation_depth(depth: usize) -> Result<Self, Error> {
+        let mut subject = Self::new()?;
+        subject.compilation_depth = Some(depth);
+        Ok(subject)
+    }
+
+    /// Hosts without ECMA-402 use decimal numeric locale strings.
+    pub fn without_intl() -> Result<Self, Error> {
+        let policy = conformance_policy();
+        let template = run(Pristine::without_intl(&Services::default(), &policy))?;
+        Ok(Self::with_template(policy, template))
     }
 
     /// Retain finite defaults and set the fuel ceiling for first-party controls.
@@ -80,16 +117,39 @@ impl Subject {
 
     fn initialize(policy: Policy) -> Result<Self, Error> {
         let template = run(Pristine::new(&Services::default(), &policy))?;
-        Ok(Self {
+        Ok(Self::with_template(policy, template))
+    }
+
+    fn with_template(policy: Policy, template: Pristine<Services>) -> Self {
+        Self {
             policy,
+            legacy_json: false,
+            compilation_depth: None,
             timeout: Deadline::TIMEOUT,
             template,
-        })
+        }
     }
 
     pub fn parse(&self, source: &str, options: CompileOptions) -> Result<Tree<Vec<Node>>, Error> {
         supervise(Deadline::new(self.timeout), |host| {
             Ok(run(parse(host, source, options, &self.policy))?)
+        })
+    }
+
+    pub fn parse_with_features(
+        &self,
+        source: &str,
+        options: CompileOptions,
+        features: SyntaxFeatures,
+    ) -> Result<Tree<Vec<Node>>, Error> {
+        supervise(Deadline::new(self.timeout), |host| {
+            Ok(run(jillclimb_interpreter::parse_with_features(
+                host,
+                source,
+                options,
+                features,
+                &self.policy,
+            ))?)
         })
     }
 
@@ -114,13 +174,18 @@ impl Subject {
     ) -> Run<T> {
         let deadline = Deadline::new(self.timeout);
         let services = Services {
+            legacy_json: self.legacy_json,
+            compilation_depth: self.compilation_depth,
             deadline,
             grants,
+            call_limit: OnceLock::new(),
+            realm_factory: OnceLock::new(),
             cancelled: std::sync::atomic::AtomicBool::new(false),
             capture: Mutex::default(),
         };
         let session = Session {
             subject: self,
+            services: &services,
             deadline,
             scope: Arc::new(()),
             realm: Realm::from_template(&services, &self.policy, &self.template),
@@ -178,6 +243,7 @@ pub struct Grants {
 /// immediately. Object IDs may be used only inside the originating session.
 pub struct Session<'a> {
     subject: &'a Subject,
+    services: &'a Services,
     deadline: Deadline,
     scope: Arc<()>,
     realm: Realm<'a, Services>,
@@ -289,6 +355,55 @@ impl Session<'_> {
         };
         self.outcome(run(self.realm.install(None, "assert", binding)))?;
         Ok(())
+    }
+
+    /// Grant only the local queue and detachable buffers. This installs
+    /// no timer, agent or loader for guest-requested checkpoints.
+    pub fn install_iterator_shell(&self) -> Result<(), Error> {
+        for (name, arity, service) in [
+            ("runQueuedPromiseJobs", 0, DRAIN),
+            ("detachArrayBuffer", 1, DETACH),
+        ] {
+            self.outcome(run(self.realm.install(
+                None,
+                name,
+                HostBinding::Function { arity, service },
+            )))?;
+        }
+        Ok(())
+    }
+
+    /// Grant a fresh global and intrinsics for scripts on this agent.
+    /// The returned global can run source. It cannot read any files.
+    pub fn install_realm_factory(&self) -> Result<(), Error> {
+        if !self.services.grants.eval {
+            return Err(Error::Setup(
+                "realm factory requires script compilation".into(),
+            ));
+        }
+        self.services
+            .realm_factory
+            .set(())
+            .map_err(|()| Error::Setup("duplicate realm factory".into()))?;
+        self.outcome(run(self.realm.install(
+            None,
+            "$newRealm",
+            HostBinding::Function {
+                arity: 0,
+                service: CREATE_REALM,
+            },
+        )))?;
+        Ok(())
+    }
+
+    /// Select a host stack bound and an optional local error prototype.
+    /// The grant is immutable and cannot borrow another session's handle.
+    pub fn limit_calls(&self, depth: usize, prototype: Option<&ObjectId>) -> Result<(), Error> {
+        let prototype = prototype.map(|id| self.local(id)).transpose()?;
+        self.services
+            .call_limit
+            .set(jillclimb_interpreter::CallLimit { depth, prototype })
+            .map_err(|_| Error::Setup("duplicate call limit".into()))
     }
 
     /// Opt into a shell that publishes each argument immediately, even
@@ -556,6 +671,10 @@ impl std::error::Error for Error {
 
 #[derive(Default)]
 struct Services {
+    compilation_depth: Option<usize>,
+    call_limit: OnceLock<jillclimb_interpreter::CallLimit>,
+    realm_factory: OnceLock<()>,
+    legacy_json: bool,
     deadline: Deadline,
     grants: Grants,
     capture: Mutex<Capture>,
@@ -567,6 +686,18 @@ impl jillclimb_interpreter::StringCompilationHost for Services {
 
     fn string_compilation(&self) -> &Self::Compilation {
         Self::Compilation::select(self.grants.eval)
+    }
+
+    fn compilation_depth_limit(&self) -> Option<usize> {
+        self.compilation_depth
+    }
+}
+
+impl jillclimb_interpreter::SecondaryRealmHost for Services {
+    type Realms = jillclimb_host::ChildGrant;
+
+    fn secondary_realms(&self) -> &Self::Realms {
+        Self::Realms::select(self.realm_factory.get().is_some())
     }
 }
 
@@ -601,6 +732,30 @@ impl ExtensionHost for Services {
         service: ExtensionId,
         call: HostCall<'_, Self>,
     ) -> Result<Option<HostResult>, Self::Error> {
+        if self.realm_factory.get().is_some() {
+            if service == CREATE_REALM {
+                return Ok(Some(HostResult::CreateRealm(&CHILD)));
+            }
+            if service == EVALUATE {
+                return Ok(Some(match call.arguments().first() {
+                    Some(Value::String(source)) => HostResult::EvaluateScript(*source),
+                    _ => HostResult::Error(ErrorKind::Type),
+                }));
+            }
+        }
+        if service == DRAIN {
+            return Ok(Some(HostResult::RunPromiseJobs));
+        }
+        if service == DETACH {
+            return Ok(Some(HostResult::DetachArrayBuffer {
+                buffer: call
+                    .arguments()
+                    .first()
+                    .copied()
+                    .unwrap_or(Value::Undefined),
+                key: call.arguments().get(1).copied(),
+            }));
+        }
         if service == ASSERT {
             let valid = matches!(call.arguments(), [Value::Boolean(true)]);
             let Ok(mut capture) = self.capture.lock() else {
@@ -645,7 +800,42 @@ impl ExtensionHost for Services {
     }
 }
 
-jillclimb_host::implement_storage!(Services; scripts);
+// The shell can address a 32-bit bit index inside an arithmetic result.
+// Scratch and retained storage still use the ordinary host allocator.
+impl jillclimb_interpreter::BigIntHost for Services {
+    const MAX_RESULT_LIMBS: usize = 1 << 27;
+    jillclimb_host::implement_storage!(BigIntBuffer, bigint_buffer, u32);
+}
+
+impl jillclimb_interpreter::JsonHost for Services {
+    fn max_json_depth(&self) -> usize {
+        if self.legacy_json { 1024 } else { usize::MAX }
+    }
+
+    fn json_quoting(&self) -> jillclimb_interpreter::JsonQuoting {
+        if self.legacy_json {
+            jillclimb_interpreter::JsonQuoting::Legacy
+        } else {
+            jillclimb_interpreter::JsonQuoting::Standard
+        }
+    }
+
+    jillclimb_host::implement_storage!(JsonBuffer, json_buffer, jillclimb_interpreter::JsonRecord);
+}
+
+impl<C: Copy + Send> jillclimb_interpreter::StackHost<C> for Services {
+    type Callers = Self;
+
+    fn frame_provider(&self) -> &Self::Callers {
+        self
+    }
+
+    fn call_limit(&self) -> Option<jillclimb_interpreter::CallLimit> {
+        self.call_limit.get().copied()
+    }
+}
+
+jillclimb_host::implement_storage!(Services; scripts, realms, bigints, json, callers);
 
 #[derive(Default)]
 struct Capture {

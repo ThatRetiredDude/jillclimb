@@ -1,0 +1,32 @@
+built-ins/Promise/all/capability-resolve-throws-no-close.js	prefix	Promise.all.call(P, iter);	reason.constructor === Test262Error && reason.message === ""
+built-ins/Promise/all/invoke-resolve-error-close.js	prefix	Promise.all(iterDoneSpy);	reason.constructor === Test262Error && reason.message === ""
+built-ins/Promise/all/invoke-resolve-get-once-multiple-calls.js	prefix	Promise.all([p1, p2, p3, p4]);	reason === 1
+built-ins/Promise/all/invoke-then-error-close.js	prefix	Promise.all(iter);	reason.constructor === Test262Error && reason.message === ""
+built-ins/Promise/all/invoke-then-get-error-close.js	prefix	Promise.all(iter);	reason.constructor === Test262Error && reason.message === ""
+built-ins/Promise/all/iter-next-val-err-no-close.js	prefix	Promise.all(iterNextValThrows);	reason === error
+built-ins/Promise/all/iter-step-err-no-close.js	prefix	Promise.all(iterStepThrows);	reason === error
+built-ins/Promise/allSettled/capability-resolve-throws-no-close.js	prefix	Promise.allSettled.call(P, iter);	reason.constructor === Test262Error && reason.message === ""
+built-ins/Promise/allSettled/invoke-resolve-error-close.js	prefix	Promise.allSettled(iterDoneSpy);	reason.constructor === Error && reason.message === ""
+built-ins/Promise/allSettled/invoke-then-error-close.js	prefix	Promise.allSettled(iter);	reason.constructor === Test262Error && reason.message === ""
+built-ins/Promise/allSettled/invoke-then-get-error-close.js	prefix	Promise.allSettled(iter);	reason.constructor === Test262Error && reason.message === ""
+built-ins/Promise/allSettled/iter-next-val-err-no-close.js	prefix	Promise.allSettled(iterNextValThrows);	reason === error
+built-ins/Promise/allSettled/iter-step-err-no-close.js	prefix	Promise.allSettled(iterStepThrows);	reason === error
+built-ins/Promise/any/ctx-ctor.js	prefix	Promise.any.call(SubPromise, []);	reason.constructor === AggregateError && reason.errors.length === 0
+built-ins/Promise/any/returns-promise.js	prefix	Promise.any([]);	reason.constructor === AggregateError && reason.errors.length === 0
+built-ins/Promise/prototype/finally/subclass-species-constructor-reject-count.js	prefix	Promise.reject().finally(() => FooPromise.reject());	reason === undefined
+built-ins/Promise/prototype/then/rxn-handler-fulfilled-next-abrupt.js	prefix	promise.then(function() {\n  fulfilledCallCount	reason.constructor === Error && reason.message === ""
+built-ins/Promise/prototype/then/rxn-handler-rejected-next-abrupt.js	prefix	promise.then(function() {\n  fulfilledCallCount	reason.constructor === Error && reason.message === ""
+built-ins/Promise/race/invoke-resolve-error-close.js	prefix	Promise.race(iterDoneSpy);	reason.constructor === ReferenceError
+built-ins/Promise/race/invoke-then-error-close.js	prefix	Promise.race(iter);	reason.constructor === Test262Error && reason.message === ""
+built-ins/Promise/race/invoke-then-get-error-close.js	prefix	Promise.race(iter);	reason.constructor === Test262Error && reason.message === ""
+built-ins/Promise/race/iter-next-val-err-no-close.js	prefix	Promise.race(iterNextValThrows);	reason === error
+built-ins/Promise/race/iter-step-err-no-close.js	prefix	Promise.race(iterStepThrows);	reason === error
+built-ins/Promise/reject/ctx-ctor.js	prefix	Promise.reject.call(SubPromise);	reason === undefined
+built-ins/Promise/resolve/arg-uniq-ctor.js	prefix	Promise.resolve(promise1);	reason.constructor === TypeError
+language/expressions/optional-chaining/member-expression-async-identifier.js	expression	Promise.reject(undefined)	reason === undefined
+language/statements/async-function/evaluation-body.js	prefix	foo();	reason.constructor === TypeError
+staging/explicit-resource-management/await-using-mixed-throws-suppressed-error-from-sync-and-async-disposals.js	await	 TestTwoDisposeMethodsThrow();	reason.constructor === SuppressedError
+staging/explicit-resource-management/await-using-mixed-throws-suppressed-error.js	await	 TestTwoDisposeMethodsThrow();	reason.constructor === SuppressedError
+staging/explicit-resource-management/await-using-throws-suppressed-error-from-disposals.js	await	 TestTwoDisposeMethodsThrow();	reason.constructor === SuppressedError
+staging/explicit-resource-management/await-using-throws-suppressed-error-from-try-and-disposal.js	await	 TestDisposeMethodAndUserCodeThrow();	reason.constructor === SuppressedError
+staging/explicit-resource-management/await-using-throws-suppressed-error-of-undefined.js	await	 TestTwoDisposeMethodsThrowUndefined();	reason.constructor === SuppressedError

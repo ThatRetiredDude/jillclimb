@@ -98,10 +98,15 @@ impl Arguments {
             pass.charge(token.len())?;
             let literal = jillclimb_literal::scan(token).map_err(|_| Fault::InvalidState)?;
             let cooked = match literal.cooked() {
-                Some(units) => pass.string(units)?,
+                Some(units) => pass.string(units.with_encoding(pass.encoding()))?,
                 None => pass.constant(Constant::Undefined)?,
             };
-            pass.string(literal.template_raw().ok_or(Fault::InvalidState)?)?;
+            pass.string(
+                literal
+                    .template_raw()
+                    .ok_or(Fault::InvalidState)?
+                    .with_encoding(pass.encoding()),
+            )?;
             if first.is_none() {
                 first = Some(cooked);
                 self.next = node.next;

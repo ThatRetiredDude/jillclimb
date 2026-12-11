@@ -7,9 +7,10 @@ use jillclimb_records::{
     CONSTANT_BYTES, ConstantId, FUNCTION_BYTES, FunctionId, INSTRUCTION_BYTES, Limbs,
     MODULE_ENTRY_BYTES, ModuleEntryId, Target, Text,
 };
+use jillclimb_utf16::SourceEncoding;
 
 /// Format of packed program images and typed bytecode cache records.
-pub const BYTECODE_VERSION: u32 = 18;
+pub const BYTECODE_VERSION: u32 = 22;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CompileOptions {
@@ -60,6 +61,7 @@ pub struct Image {
     pub layout: Layout,
     pub sections: Sections,
     pub source: usize,
+    pub encoding: SourceEncoding,
     constants: usize,
     functions: usize,
     module_entries: usize,
@@ -90,6 +92,7 @@ impl Image {
         Some(Self {
             layout,
             source,
+            encoding: SourceEncoding::Utf8,
             sections,
             constants: pool_end,
             functions: constants_end,
@@ -116,6 +119,10 @@ impl Image {
     /// A program has a nonempty entry region and one region per function.
     pub const fn valid_for(&self, goal: Goal) -> bool {
         self.layout.registers != 0
+            && !matches!(
+                (goal, self.encoding),
+                (Goal::Module, SourceEncoding::Surrogates)
+            )
             && self.sections.functions < self.layout.instructions
             && (self.sections.module_entries == 0 || matches!(goal, Goal::Module))
     }

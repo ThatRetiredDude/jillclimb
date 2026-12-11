@@ -90,6 +90,7 @@ storage! {
     js::BigIntHost { bigint_buffer, BigIntBuffer, u32; }
     js::CollectionHost => Error { collection_buffer, CollectionBuffer, js::CollectionSlot; }
     js::EnvironmentHost => Error { environment_buffer, EnvironmentBuffer, js::EnvironmentSlot; }
+    js::ModuleStateHost { module_state_buffer, ModuleStateBuffer, js::ModuleStateSlot; }
     js::ProgramHost { program_buffer, ProgramBuffer, js::ProgramSlot<Buffer<u8>>; }
     js::JobHost { job_buffer, JobBuffer, js::JobSlot; }
     js::JsonHost { json_buffer, JsonBuffer, js::JsonRecord; }

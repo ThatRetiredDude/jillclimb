@@ -185,3 +185,76 @@ fn generator_return_in_nested_pattern() {
     };
     assert!(inner.0 > outer.0);
 }
+
+/// Name a static key losslessly. Failed coercion must not evaluate
+/// a computed name, an assignment target or its default.
+#[test]
+fn nullish_pattern_diagnostics() {
+    expect(
+        r#"let n = 0, x;
+        try { ({ "\ud800": x = ++n } = null); throw 1 }
+        catch(e) {
+            if (!(e instanceof TypeError) ||
+                e.message !== "Cannot destructure property '\ud800' from null or undefined value")
+                throw e;
+        }
+        try { ({ [++n]: x = ++n } = undefined); throw 2 }
+        catch(e) {
+            if (!(e instanceof TypeError) ||
+                e.message !== "Cannot destructure null or undefined value") throw e;
+        }
+        n"#,
+        0.0,
+    );
+}
+
+/// Empty patterns don't call next. A missing next carries the actual
+/// source span of the nonempty pattern and cannot trigger a second close.
+#[test]
+fn missing_pattern_next() {
+    expect(
+        r#"let closes = 0, reads = 0, a, π;
+        const it = { [Symbol.iterator]() { return this; },
+            get next() { ++reads; }, return() { ++closes; return {}; } };
+        [] = it;
+        try { [a, π] = it; throw 1 }
+        catch(e) {
+            if (!(e instanceof TypeError) ||
+                e.message !== "undefined is not a function (near '...[a, π]...')") throw e;
+        }
+        10 * reads + closes"#,
+        21.0,
+    );
+}
+
+/// A primitive next result marks the iterator done. A primitive return
+/// result fails after assignment or break. An earlier throw takes precedence.
+#[test]
+fn invalid_pattern_results() {
+    expect(
+        r#"let closes = 0, x = 0;
+        const it = { [Symbol.iterator]() { return this; },
+            next() { return 1n }, return() { ++closes; return null } };
+        try { [x] = it; throw 1 }
+        catch(e) {
+            if (!(e instanceof TypeError) || closes !== 0 || x !== 0 ||
+                e.message !== "Iterator result interface is not an object.") throw e;
+        }
+        it.next = () => ({value: 7});
+        try { [x] = it; throw 2 }
+        catch(e) {
+            if (!(e instanceof TypeError) || closes !== 1 || x !== 7 ||
+                e.message !== "Iterator result interface is not an object.") throw e;
+        }
+        const marker = {}, obj = {set p(_) { throw marker }};
+        try { [obj.p] = it; throw 3 }
+        catch(e) { if (e !== marker) throw e }
+        try { for (x of it) break; throw 4 }
+        catch(e) {
+            if (!(e instanceof TypeError) ||
+                e.message !== "iterator.return() did not return an object") throw e;
+        }
+        closes"#,
+        3.0,
+    );
+}

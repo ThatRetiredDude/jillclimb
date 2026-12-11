@@ -67,39 +67,39 @@ filegroup(
     url = "https://codeload.github.com/nst/JSONTestSuite/tar.gz/1ef36fa01286573e846ac449e8683f8833c5b26a",
 )
 
-UCD = "https://raw.githubusercontent.com/unicode-org/unicodetools/dab2709cbea876ec702b6cb150921e8e611e4891/unicodetools/data/ucd/18.0.0/"
+UCD = "https://raw.githubusercontent.com/unicode-org/unicodetools/dab2709cbea876ec702b6cb150921e8e611e4891/unicodetools/data/ucd/17.0.0/"
 
 http_file(
     name = "unicode_data",
     downloaded_file_path = "UnicodeData.txt",
-    sha256 = "0736451de439ae7baf1425136617da495e09ee5afbe6e394374db7009ea08950",
+    sha256 = "2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c",
     url = UCD + "UnicodeData.txt",
 )
 
 http_file(
     name = "normalization",
     downloaded_file_path = "NormalizationTest.txt",
-    sha256 = "25a50d816764b04abfb4a646d3eb2b2a803284c3873d9a06757b94fe4513dde3",
+    sha256 = "5019ffd530751a741900c849c0e010332f142a3612234639bd200b82138a87db",
     url = UCD + "NormalizationTest.txt",
 )
 
 http_file(
     name = "grapheme",
     downloaded_file_path = "GraphemeBreakTest.txt",
-    sha256 = "b0cf047ee94485bbdc846de2b902f5f8a815f6b674f9d04223cddadd91c9df31",
+    sha256 = "e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec",
     url = UCD + "auxiliary/GraphemeBreakTest.txt",
 )
 
 http_file(
     name = "word",
     downloaded_file_path = "WordBreakTest.txt",
-    sha256 = "3dd70c071781276067c680d87303f60434adce7b067bd063194af374edad86a5",
+    sha256 = "1de23a75f37904abc7d206239ee8d34f8fdf0fb4ab32a7174dfbabbde25419b2",
     url = UCD + "auxiliary/WordBreakTest.txt",
 )
 
 http_file(
     name = "sentence",
     downloaded_file_path = "SentenceBreakTest.txt",
-    sha256 = "84ca7516e7bd1203ab7e8d888ae77f0a0af0a254d10e09a2847000588848885c",
+    sha256 = "12cb47d028ded0c1cb8a28558f95479cbcd24559c46977015c82f3b50a1cc6e4",
     url = UCD + "auxiliary/SentenceBreakTest.txt",
 )

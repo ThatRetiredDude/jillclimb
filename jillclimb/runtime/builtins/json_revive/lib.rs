@@ -5,7 +5,7 @@
 
 use core::pin::pin;
 
-use jillclimb_call::{Arguments, BuiltinStep, CallStep};
+use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, ObjectKind};
 use jillclimb_intrinsic::{Intrinsic, ReflectMethod};
 use jillclimb_json_output::Member;
@@ -136,6 +136,7 @@ where
     };
     let (holder, name) = jillclimb_json_work::holder(host, budget, heap, root.value.initial)?;
     let visit = Visit {
+        depth: 0,
         holder,
         name,
         value: Value::Undefined,
@@ -317,6 +318,11 @@ where
                 }
             }
             if let Value::Object(object) = value {
+                // Revivers can replace a later member with a new
+                // container that was absent during parse preflight.
+                if visit.depth >= host.max_json_depth() {
+                    return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range)));
+                }
                 let step = pin!(jillclimb_json_children::begin(
                     host, budget, heap, work, object, None
                 ))
@@ -374,6 +380,7 @@ where
         };
         let original = state.original_child(host, budget, work, visit.original, name)?;
         let child = Visit {
+            depth: visit.depth.checked_add(1).ok_or(Fault::Overflow)?,
             holder,
             name,
             value: Value::Undefined,

@@ -12,6 +12,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/language_tag",
         "//jillclimb/runtime/builtins/locale_data",
         "//jillclimb/runtime/builtins/locale_options",
+        "//jillclimb/runtime/builtins/number_data",
         "//jillclimb/runtime/builtins/number_locale",
         "//jillclimb/runtime/builtins/time_zone",
         "//jillclimb/runtime/heap",

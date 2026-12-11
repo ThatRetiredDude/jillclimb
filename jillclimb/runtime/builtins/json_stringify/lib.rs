@@ -8,7 +8,7 @@ use jillclimb_call::{BuiltinStep, Call, CallStep, ErrorKind};
 use jillclimb_heap::{Heap, HeapHost, Strings};
 use jillclimb_json_output::{Children, Content, Frame, Member, Part, Scalar, Walk};
 use jillclimb_json_value::Item;
-use jillclimb_json_work::{Context, Entry, JsonHost, JsonRecord, Work};
+use jillclimb_json_work::{Context, Entry, JsonHost, JsonQuoting, JsonRecord, Work};
 use jillclimb_policy::{Budget, Fault, Resource};
 use jillclimb_value::{ObjectId, Value};
 
@@ -149,8 +149,30 @@ impl<H: JsonHost> Plan<'_, H> {
                     children
                 } else {
                     if self.cyclic(host, budget, object)? {
+                        let result = if self.work.callbacks() {
+                            let error = pin!(
+                                jillclimb_error_object::Diagnostic::Type("Cyclic object value")
+                                    .create(host, budget, heap)
+                            )
+                            .await?;
+                            BuiltinStep::Throw(Value::Object(error))
+                        } else {
+                            BuiltinStep::Error(ErrorKind::Type)
+                        };
+                        return Ok(Some(CallStep::Complete(result)));
+                    }
+                    let depth = match self.walk.parent {
+                        None => 0,
+                        Some(parent) => self
+                            .frame(parent)?
+                            .0
+                            .depth
+                            .checked_add(1)
+                            .ok_or(Fault::Overflow)?,
+                    };
+                    if depth >= host.max_json_depth() {
                         return Ok(Some(CallStep::Complete(BuiltinStep::Error(
-                            ErrorKind::Type,
+                            ErrorKind::Range,
                         ))));
                     }
                     let options = self.walk.options;
@@ -247,11 +269,31 @@ impl<H: JsonHost> Plan<'_, H> {
         heap: &mut Heap<H>,
     ) -> Result<BuiltinStep, Fault<H::Error>> {
         let gap = self.walk.options.gap.units()?;
-        let len = render(host, budget, self.parts()?, gap, heap.strings()?, None)?;
+        let quoting = host.json_quoting();
+        let len = render(
+            host,
+            budget,
+            self.parts()?,
+            gap,
+            heap.strings()?,
+            quoting,
+            None,
+        )?;
+        if u32::try_from(len).is_err() {
+            return Ok(BuiltinStep::Error(ErrorKind::Range));
+        }
         pin!(heap.reserve(host, budget, 1, len)).await?;
         let mut batch = heap.batch();
         let result = batch.create_string(host, budget, len, |strings, output, budget| {
-            render(host, budget, self.parts()?, gap, strings, Some(output))
+            render(
+                host,
+                budget,
+                self.parts()?,
+                gap,
+                strings,
+                quoting,
+                Some(output),
+            )
         })?;
         self.work.truncate(budget, self.walk.options.base)?;
         budget.check(host)?;
@@ -323,6 +365,7 @@ fn render<H>(
     parts: &[JsonRecord],
     gap: &[u16],
     strings: Strings<'_>,
+    quoting: JsonQuoting,
     mut output: Option<&mut [u16]>,
 ) -> Result<usize, Fault<H::Error>>
 where
@@ -338,7 +381,7 @@ where
         let Entry::Part(part) = entry else {
             return Err(Fault::InvalidState);
         };
-        part.write(gap, strings, |unit| {
+        part.write(gap, strings, quoting, |unit| {
             budget.charge(host, Resource::Fuel, 1)?;
             if let Some(ref mut output) = output {
                 *output.get_mut(written).ok_or(Fault::Capacity)? = unit;

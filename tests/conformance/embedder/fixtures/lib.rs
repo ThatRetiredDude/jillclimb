@@ -4,14 +4,13 @@
 use std::collections::TryReserveError;
 use std::io;
 use std::pin::pin;
-use std::sync::OnceLock;
 
 use jillclimb_host::{Deadline, JsonScratch, run};
 use jillclimb_interpreter::bytecode::{Constant, ModuleEntry, ModuleEntryId};
 use jillclimb_interpreter::{
     Budget, CompileError, CompileOptions, DynamicRequest, ErrorKind, ExecutionError, Fault, Goal,
-    JsonModule, JsonModuleError, ModuleError, ModuleKey, ModuleLoader, ModuleRequest,
-    ModuleResolution, ModuleSlot, Policy, Program, Realm, ReferrerId, Resource, Runtime,
+    JsonModule, JsonModuleError, ModuleError, ModuleIdentity, ModuleKey, ModuleLoader,
+    ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, Realm, Resource, Runtime,
     TextModule, Value, compile, module_specifier,
 };
 
@@ -53,6 +52,7 @@ impl<'a> Fixtures<'a> {
         self.files.push(File {
             name,
             bytes,
+            bare: false,
             resolution: None,
             text: None,
             json: None,
@@ -76,6 +76,47 @@ impl<'a> Fixtures<'a> {
             return Err(io::Error::other("incomplete fixture directory"));
         }
         self.directory = Some(directory);
+        Ok(())
+    }
+
+    /// A Script can import its own file as a Module. The two goals must
+    /// have separate instances even when the original source is identical.
+    pub fn script_source(&mut self, source: &'a str) -> io::Result<()> {
+        if self.files.iter().any(|file| file.name == self.root) {
+            return Err(io::Error::other("duplicate script root"));
+        }
+        self.files.try_reserve(1).map_err(io::Error::other)?;
+        self.files.push(File {
+            name: self.root,
+            bytes: source.as_bytes(),
+            bare: false,
+            resolution: None,
+            text: None,
+            json: None,
+        });
+        Ok(())
+    }
+
+    /// A host can grant an empty source module under an exact bare
+    /// specifier. It is never a sibling path or a source of file bytes.
+    pub fn empty_module(&mut self, bytes: &'a [u8]) -> io::Result<()> {
+        let name = str::from_utf8(bytes).map_err(io::Error::other)?;
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_ []".contains(b))
+            || self.files.iter().any(|file| file.bare && file.name == name)
+        {
+            return Err(io::Error::other("invalid or duplicate bare specifier"));
+        }
+        self.files.try_reserve(1).map_err(io::Error::other)?;
+        self.files.push(File {
+            name,
+            bytes: &[],
+            bare: true,
+            resolution: None,
+            text: None,
+            json: None,
+        });
         Ok(())
     }
 
@@ -135,15 +176,13 @@ impl<H: Runtime<Error = TryReserveError>> Requests<'_, '_, H> {
     async fn ready_jobs(&mut self) -> Result<(), ExecutionError<TryReserveError>> {
         let registry = &mut self.registry;
         loop {
-            let pending = self.realm.pending_module(|request| {
-                registry.target(request.specifier().iter().copied(), Format::Source)
-            })?;
+            let pending = self
+                .realm
+                .pending_module(|request| registry.dynamic(&request))?;
             if let Some(target) = pending {
-                if let Target::File(index) = target {
-                    let start = registry.programs.len();
-                    registry.prepare(index)?;
-                    registry.discover(start)?;
-                }
+                let start = registry.programs.len();
+                registry.prepare_target(target)?;
+                registry.discover(start)?;
                 if !pin!(self.realm.run_next_module_job(&registry.programs, registry)).await? {
                     return Err(Fault::InvalidState.into());
                 }
@@ -160,7 +199,6 @@ struct Registry<'a> {
     root_key: Option<ModuleKey>,
     root_text: Option<ModuleResolution>,
     programs: Vec<Program<Vec<u8>>>,
-    owners: Vec<OnceLock<Graph>>,
     budget: Budget,
 }
 
@@ -172,7 +210,6 @@ impl<'a> Registry<'a> {
             root_key: None,
             root_text: None,
             programs: Vec::new(),
-            owners: Vec::new(),
             budget: Budget::new(policy),
         }
     }
@@ -193,10 +230,6 @@ impl<'a> Registry<'a> {
         }
         let start = self.programs.len();
         let key = self.retain(root)?;
-        self.owner(key)
-            .ok_or(Fault::InvalidState)?
-            .set(Graph::Entry)
-            .map_err(|_| Fault::InvalidState)?;
         self.root_key = Some(key);
         self.discover(start)?;
         run(pin!(realm.execute_module(key, &self.programs, self)))
@@ -220,7 +253,7 @@ impl<'a> Registry<'a> {
             };
         }
         for (index, file) in self.fixtures.files.iter().enumerate() {
-            if matches(name.clone(), file.name) {
+            if !file.bare && matches(name.clone(), file.name) {
                 return match format {
                     Format::Source => file.resolution.map_or(Target::File(index), Target::Ready),
                     Format::Text => file
@@ -249,23 +282,51 @@ impl<'a> Registry<'a> {
                 let Some(format) = Format::declared(program, row) else {
                     continue;
                 };
-                match self.target(name, format) {
-                    Target::File(index) => self.prepare(index)?,
-                    Target::Text(origin) => self.prepare_text(origin)?,
-                    Target::Json(index) => self.prepare_json(index)?,
-                    Target::Ready(_) | Target::Unlisted => {}
-                }
+                let target = self.target(name, format);
+                self.prepare_target(target)?;
             }
             index += 1;
         }
         Ok(())
     }
 
+    fn dynamic(&self, request: &DynamicRequest<'_>) -> Target {
+        if request.module_type().is_none() {
+            for (index, file) in self.fixtures.files.iter().enumerate() {
+                if file.bare
+                    && file
+                        .name
+                        .encode_utf16()
+                        .eq(request.specifier().iter().copied())
+                {
+                    return file.resolution.map_or(Target::File(index), Target::Ready);
+                }
+            }
+        }
+        let format = match request.module_type() {
+            None => Format::Source,
+            Some(value) => match Format::typed("type".encode_utf16(), value.iter().copied()) {
+                Some(format) => format,
+                None => return Target::Ready(ModuleResolution::Rejected(ErrorKind::Type)),
+            },
+        };
+        self.target(request.specifier().iter().copied(), format)
+    }
+
+    fn prepare_target(&mut self, target: Target) -> Result<(), Fault<TryReserveError>> {
+        match target {
+            Target::File(index) => self.prepare(index),
+            Target::Text(origin) => self.prepare_text(origin),
+            Target::Json(index) => self.prepare_json(index),
+            Target::Ready(_) | Target::Unlisted => Ok(()),
+        }
+    }
+
     fn prepare(&mut self, index: usize) -> Result<(), Fault<TryReserveError>> {
         let file = &self.fixtures.files[index];
         let source_module = match self.scope {
             Scope::Static => !file.name.ends_with(".json"),
-            Scope::Test262 => file.name.ends_with(".js"),
+            Scope::Test262 => file.bare || file.name.ends_with(".js"),
         };
         let resolution = if !source_module {
             ModuleResolution::Denied
@@ -342,7 +403,6 @@ impl<'a> Registry<'a> {
         let bytes = program
             .byte_len()
             .checked_add(size_of_val(&program))
-            .and_then(|n| n.checked_add(size_of::<OnceLock<Graph>>()))
             .ok_or(Fault::Overflow)?;
         let mut modules = self
             .budget
@@ -350,31 +410,10 @@ impl<'a> Registry<'a> {
         let memory = modules.reserve(&self.fixtures.deadline, Resource::MemoryBytes, bytes)?;
         let key = u32::try_from(self.programs.len()).map_err(|_| Fault::Overflow)?;
         self.programs.try_reserve(1).map_err(Fault::Host)?;
-        self.owners.try_reserve(1).map_err(Fault::Host)?;
         self.programs.push(program);
-        self.owners.push(OnceLock::new());
         memory.keep();
         modules.keep();
         Ok(ModuleKey(key))
-    }
-
-    fn owner(&self, key: ModuleKey) -> Option<&OnceLock<Graph>> {
-        self.owners.get(usize::try_from(key.0).ok()?)
-    }
-
-    /// The interpreter shares static cycles inside one graph and memoizes
-    /// a dynamic root for one referrer. Across graphs a second evaluation
-    /// could duplicate effects. Claim only when the loader is actually called.
-    fn claim(&self, key: ModuleKey, graph: Graph) -> ModuleResolution {
-        let Some(owner) = self.owner(key) else {
-            return ModuleResolution::Denied;
-        };
-        // TODO(anp) Allow shared keys when the interpreter can reuse static
-        // dependencies and dynamic targets across separately linked graphs.
-        if *owner.get_or_init(|| graph) != graph {
-            return ModuleResolution::Denied;
-        }
-        ModuleResolution::Module(key)
     }
 }
 
@@ -385,6 +424,12 @@ impl ModuleLoader for Registry<'_> {
     // Reserve data-module requests for the resolver. Their missing grant
     // must remain distinct from a SyntaxError for an unknown key.
     const STATIC_IMPORT_ATTRIBUTES: &'static [&'static str] = &["type"];
+
+    // This registry lives for the complete Test262 execution. Each
+    // (file, type) is assigned a distinct append-only index.
+    fn identity(&self, key: ModuleKey) -> Option<ModuleIdentity> {
+        matches!(self.scope, Scope::Test262).then_some(ModuleIdentity(u64::from(key.0)))
+    }
 
     async fn module_buffer(&self, count: usize) -> Result<Self::ModuleBuffer, Self::Error> {
         jillclimb_host::storage(count)
@@ -401,42 +446,29 @@ impl ModuleLoader for Registry<'_> {
         let Some(name) = request.specifier() else {
             return Ok(ModuleResolution::Denied);
         };
-        let Some(&graph) = self.owner(referrer).and_then(OnceLock::get) else {
+        if self.programs.get(referrer.0 as usize).is_none() {
             return Ok(ModuleResolution::Denied);
-        };
-        let resolution = self.target(name, format).grant();
-        let ModuleResolution::Module(key) = resolution else {
-            return Ok(resolution);
-        };
-        Ok(self.claim(key, graph))
+        }
+        Ok(self.target(name, format).grant())
     }
 
     async fn resolve_dynamic(
         &self,
         request: DynamicRequest<'_>,
     ) -> Result<ModuleResolution, Self::Error> {
-        let (Scope::Test262, Some(referrer)) = (self.scope, request.referrer_id()) else {
+        let (Scope::Test262, Some(_)) = (self.scope, request.referrer_id()) else {
             return Ok(ModuleResolution::Denied);
         };
         let name = request.specifier();
-        let target = self.target(name.iter().copied(), Format::Source);
+        let target = self.dynamic(&request);
         if let Target::Unlisted = target
+            && request.module_type().is_none()
             && let Some(directory) = &self.fixtures.directory
             && directory.absent_script(name)
         {
             return Ok(ModuleResolution::Rejected(ErrorKind::Type));
         }
-        let resolution = target.grant();
-        let ModuleResolution::Module(key) = resolution else {
-            return Ok(resolution);
-        };
-        Ok(self.claim(
-            key,
-            Graph::Import {
-                root: key,
-                referrer,
-            },
-        ))
+        Ok(target.grant())
     }
 }
 
@@ -444,15 +476,6 @@ impl ModuleLoader for Registry<'_> {
 enum Scope {
     Static,
     Test262,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Graph {
-    Entry,
-    Import {
-        root: ModuleKey,
-        referrer: ReferrerId,
-    },
 }
 
 enum Target {
@@ -542,6 +565,7 @@ impl Format {
 struct File<'a> {
     name: &'a str,
     bytes: &'a [u8],
+    bare: bool,
     resolution: Option<ModuleResolution>,
     text: Option<ModuleResolution>,
     json: Option<ModuleResolution>,

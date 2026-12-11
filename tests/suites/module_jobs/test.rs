@@ -105,6 +105,7 @@ impl Host for Services {
 
 impl ExtensionHost for Services {}
 impl jillclimb_interpreter::ImportHost for Services {
+    const IMPORT_TYPE: bool = true;
     type Imports = jillclimb_host::Imports;
 
     fn imports(&self) -> &Self::Imports {
@@ -120,6 +121,7 @@ jillclimb_host::implement_storage!(Services => storage; imports, scripts);
 
 #[derive(Default)]
 struct Loader {
+    shared: bool,
     calls: AtomicUsize,
     referrer: Mutex<Option<ReferrerId>>,
     links: AtomicUsize,
@@ -130,6 +132,11 @@ struct Loader {
 }
 
 impl ModuleLoader for Loader {
+    fn identity(&self, key: ModuleKey) -> Option<jillclimb_interpreter::ModuleIdentity> {
+        self.shared
+            .then_some(jillclimb_interpreter::ModuleIdentity(u64::from(key.0)))
+    }
+    const STATIC_IMPORT_ATTRIBUTES: &'static [&'static str] = &["type", "mode"];
     type Error = Diagnostic;
     type ModuleBuffer = Vec<ModuleSlot>;
 
@@ -145,7 +152,9 @@ impl ModuleLoader for Loader {
         self.links.fetch_add(1, Relaxed);
         pause(&self.suspend_link).await;
         let name = request.specifier().unwrap();
-        if name.clone().eq("self".encode_utf16()) {
+        if name.clone().eq("self".encode_utf16())
+            || (self.shared && name.clone().eq("dep".encode_utf16()))
+        {
             Ok(ModuleResolution::Module(ModuleKey(0)))
         } else if name.eq("leaf".encode_utf16()) {
             Ok(ModuleResolution::Module(ModuleKey(1)))
@@ -177,6 +186,77 @@ impl ModuleLoader for Loader {
         } else {
             Ok(ModuleResolution::Rejected(ErrorKind::Syntax))
         }
+    }
+}
+
+/// Ordinary import permission without opt-in for the type attribute.
+struct Untyped;
+
+impl Untyped {
+    // Keep the second restore and its future off the typed host's call stack.
+    fn check(policy: &Policy, checkpoint: &Checkpoint, image: &Output, typed: bool) {
+        let plain = run(pin!(Realm::restore(
+            &Self,
+            policy,
+            checkpoint,
+            &mut image.input()
+        )))
+        .unwrap();
+        if typed {
+            assert!(matches!(
+                plain.pending_module(|_| panic!("typed request exposed")),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::ModuleLoader
+                )))
+            ));
+        } else {
+            assert_eq!(
+                plain.pending_module(|r| r.module_type().is_none()).unwrap(),
+                Some(true)
+            );
+        }
+    }
+}
+
+impl Host for Untyped {
+    type Error = TryReserveError;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+impl ExtensionHost for Untyped {}
+impl jillclimb_interpreter::ImportHost for Untyped {
+    type Imports = jillclimb_host::AllowImports;
+
+    fn imports(&self) -> &Self::Imports {
+        &jillclimb_host::AllowImports
+    }
+}
+jillclimb_host::implement_storage!(Untyped; imports);
+
+impl ModuleLoader for Untyped {
+    type Error = Diagnostic;
+    type ModuleBuffer = Vec<ModuleSlot>;
+
+    async fn module_buffer(&self, _: usize) -> Result<Self::ModuleBuffer, Self::Error> {
+        panic!("typed graph reached the untyped loader")
+    }
+
+    async fn resolve(
+        &self,
+        _: ModuleKey,
+        _: ModuleRequest<'_>,
+    ) -> Result<ModuleResolution, Self::Error> {
+        panic!("typed graph reached the untyped loader")
+    }
+
+    async fn resolve_dynamic(
+        &self,
+        _: DynamicRequest<'_>,
+    ) -> Result<ModuleResolution, Self::Error> {
+        panic!("typed request reached the untyped loader")
     }
 }
 
@@ -845,7 +925,7 @@ fn module_limit_counts_reachable_programs() {
 fn run_load(
     realm: &Realm<'_, Services>,
     programs: &[Program<Vec<u8>>],
-    loader: &Loader,
+    loader: &impl ModuleLoader<Error = Diagnostic>,
 ) -> Result<bool, ExecutionError<Diagnostic>> {
     run(pin!(realm.run_next_module_job(programs, loader)))
 }
@@ -1681,5 +1761,275 @@ fn settled_imports_require_their_evaluation_shape() {
                 );
             }
         }
+    }
+}
+
+/// Type and specifier jointly identify an import. On restore, both the
+/// host and the loader must opt in before seeing a fresh or cached request.
+/// A resolver returning script code cannot consume the request either.
+#[test]
+fn typed_import_snapshots() {
+    let registry = [program(Goal::Module, "export default {}")];
+    let wrong_goal = [program(Goal::Script, "throw 42")];
+    let body = r"
+        let result;
+        Promise.all([
+            import('dep', {with:{type:'\uD800'}}),
+            import('dep'),
+            import('dep', {with:{type:'\uD800'}})
+        ]).then(([a,b,c]) => {result = a !== b && a === c;});
+    ";
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let policy = Policy::default();
+        let host = Services::new();
+        let loader = Loader::default();
+        let mut realm = Realm::new(&host, &policy);
+        script(&realm, body);
+        for typed in [true, false, true] {
+            let mut image = Output::new(encoding);
+            let checkpoint = realm.snapshot(&mut image).unwrap();
+            Untyped::check(&policy, &checkpoint, &image, typed);
+            realm = run(pin!(Realm::restore(
+                &host,
+                &policy,
+                &checkpoint,
+                &mut image.input()
+            )))
+            .unwrap();
+            host.enabled.set(false);
+            assert!(matches!(
+                realm.pending_module(|_| ()),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::ModuleLoader
+                )))
+            ));
+            host.enabled.set(true);
+            if typed {
+                assert!(matches!(
+                    run_load(&realm, &wrong_goal, &Loader::default()),
+                    Err(ExecutionError::Fault(Fault::InvalidState))
+                ));
+                assert!(matches!(
+                    run_load(&realm, &registry, &Untyped),
+                    Err(ExecutionError::Fault(Fault::MissingCapability(
+                        Capability::ModuleLoader
+                    )))
+                ));
+            }
+            assert_eq!(
+                realm
+                    .pending_module(|request| request.module_type().map(<[u16]>::to_vec))
+                    .unwrap(),
+                Some(typed.then_some(vec![0xd800]))
+            );
+            assert!(run_load(&realm, &registry, &loader).unwrap());
+        }
+        drain(&realm, &registry, &loader);
+        assert_eq!(script(&realm, "result"), Value::Boolean(true));
+        assert_eq!(loader.calls.load(Relaxed), 3);
+    }
+}
+
+/// A resolver can identify the same module in two graphs. Reuse preserves
+/// the original live cells across restore, and needs a grant for that image.
+#[test]
+fn shared_graph_snapshots() {
+    let registry = [
+        program(
+            Goal::Module,
+            "globalThis.loads++; export let x=1; export function inc(){x++}",
+        ),
+        program(
+            Goal::Module,
+            "import * as ns from 'self'; globalThis.ns=ns;",
+        ),
+    ];
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let host = Services::new();
+        let policy = Policy::default();
+        let realm = Realm::new(&host, &policy);
+        let loader = Loader {
+            shared: true,
+            ..Loader::default()
+        };
+        script(&realm, "globalThis.loads=0");
+        run(pin!(realm.execute_module(ModuleKey(1), &registry, &loader))).unwrap();
+        script(
+            &realm,
+            "import('dep').then(m => {m.inc(); globalThis.same=m===ns})",
+        );
+        let mut image = Output::new(encoding);
+        let checkpoint = realm.snapshot(&mut image).unwrap();
+        let copy = run(pin!(Realm::restore(
+            &host,
+            &policy,
+            &checkpoint,
+            &mut image.input()
+        )))
+        .unwrap();
+        for r in [&realm, &copy] {
+            loader.deny.store(true, Relaxed);
+            assert!(matches!(
+                run_load(r, &registry, &loader),
+                Err(ExecutionError::Fault(Fault::MissingCapability(
+                    Capability::ModuleLoader
+                )))
+            ));
+            loader.deny.store(false, Relaxed);
+            let wrong = [program(Goal::Module, "globalThis.loads++")];
+            assert!(matches!(
+                run_load(r, &wrong, &loader),
+                Err(ExecutionError::Fault(Fault::InvalidState))
+            ));
+            drain(r, &registry, &loader);
+            assert_eq!(
+                script(r, "same && loads===1 && ns.x===2"),
+                Value::Boolean(true)
+            );
+        }
+    }
+}
+
+/// A static request and a later dynamic request with the same decoded
+/// name and type must resolve to the same identity, even after restore.
+/// A failed grant leaves the job available for the original resolver.
+#[test]
+fn granted_static_requests_retain_their_identity() {
+    let host = Services::new();
+    let policy = Policy::default();
+    let loader = Loader {
+        shared: true,
+        ..Loader::default()
+    };
+    let registry = [
+        program(Goal::Module, "globalThis.loads++; export let count=1;"),
+        program(Goal::Module, "export const other=2;"),
+        program(
+            Goal::Module,
+            r"
+            import 'leaf';
+            import 'dep' with { type:'text', mode:'one' };
+            import 'dep' with { mode:'text' };
+            import 'dep' with { type:'json' };
+            import * as original from 'dep';
+            import 'd\u0065p' with { type:'text' };
+            Promise.all([import('dep', {with: {type:'text'}}), import('dep')])
+                .then(([a,b]) => globalThis.same = a===original && b===original);",
+        ),
+    ];
+    let realm = Realm::new(&host, &policy);
+    script(&realm, "globalThis.loads=0");
+    for _ in 0..2 {
+        run(pin!(realm.execute_module(ModuleKey(2), &registry, &loader))).unwrap();
+    }
+    let mut image = Output::new(Encoding::Varint);
+    let checkpoint = realm.snapshot(&mut image).unwrap();
+    let copy = run(pin!(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut image.input()
+    )))
+    .unwrap();
+    for r in [&realm, &copy] {
+        let no_identity = Loader::default();
+        assert!(matches!(
+            run_load(r, &registry, &no_identity),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        assert_eq!(no_identity.calls.load(Relaxed), 1);
+        drain(r, &registry, &loader);
+        assert_eq!(script(r, "same && loads===1"), Value::Boolean(true));
+    }
+    assert_eq!(loader.calls.load(Relaxed), 4);
+}
+
+/// A shared synchronous failure survives a checkpoint. A new importer
+/// gets the original thrown object and cannot restart the failed body.
+#[test]
+fn failed_shared_modules_keep_the_reason() {
+    let registry = [
+        program(Goal::Module, "effects++; throw token;"),
+        program(Goal::Module, "import 'self'; effects+=10;"),
+    ];
+    let loader = Loader {
+        shared: true,
+        ..Loader::default()
+    };
+    let host = Services::new();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let token = script(&realm, "globalThis.effects=0; globalThis.token={}");
+    assert!(
+        matches!(run(pin!(realm.execute_module(ModuleKey(1), &registry, &loader))),
+        Err(jillclimb_interpreter::ModuleError::Execution(ExecutionError::Exception(v))) if v == token)
+    );
+    let mut image = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut image).unwrap();
+    let copy = run(pin!(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut image.input()
+    )))
+    .unwrap();
+    for r in [&realm, &copy] {
+        script(
+            r,
+            "import('dep').catch(error => { globalThis.caught=error; })",
+        );
+        drain(r, &registry, &loader);
+        assert!(
+            matches!(run(pin!(r.execute_module(ModuleKey(1), &registry, &loader))),
+            Err(jillclimb_interpreter::ModuleError::Execution(ExecutionError::Exception(v))) if v == token)
+        );
+        assert_eq!(
+            script(r, "caught===token && effects===1"),
+            Value::Boolean(true)
+        );
+    }
+}
+
+/// A dependency that already rejected stops the next import immediately.
+/// Its unvisited sibling can still run once on a separate request.
+#[test]
+fn rejected_async_dependency_precedes_later_siblings() {
+    let registry = [
+        program(Goal::Module, "await 0; effects++; throw token;"),
+        program(Goal::Module, "effects+=10;"),
+        program(Goal::Module, "import 'dep'; import 'leaf'; effects+=100;"),
+    ];
+    let loader = Loader {
+        shared: true,
+        ..Loader::default()
+    };
+    let host = Services::new();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    let token = script(&realm, "globalThis.effects=0; globalThis.token={}");
+    script(&realm, "import('dep').catch(e => { globalThis.caught=e; })");
+    drain(&realm, &registry, &loader);
+    let mut image = Output::new(Encoding::Fixed);
+    let checkpoint = realm.snapshot(&mut image).unwrap();
+    let copy = run(pin!(Realm::restore(
+        &host,
+        &policy,
+        &checkpoint,
+        &mut image.input()
+    )))
+    .unwrap();
+    for r in [&realm, &copy] {
+        assert!(matches!(
+            run(pin!(r.execute_module(ModuleKey(2), &registry, &loader))),
+            Err(jillclimb_interpreter::ModuleError::Execution(ExecutionError::Exception(v))) if v == token
+        ));
+        assert_eq!(
+            script(r, "caught===token && effects===1"),
+            Value::Boolean(true)
+        );
+        for _ in 0..2 {
+            run(pin!(r.execute_module(ModuleKey(1), &registry, &loader))).unwrap();
+        }
+        assert_eq!(script(r, "effects"), Value::Number(11.0));
     }
 }

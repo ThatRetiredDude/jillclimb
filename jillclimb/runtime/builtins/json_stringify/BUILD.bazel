@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/runtime/builtins/json_value",
         "//jillclimb/runtime/builtins/json_work",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/value",

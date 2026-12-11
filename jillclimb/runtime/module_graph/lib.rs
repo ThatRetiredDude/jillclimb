@@ -74,6 +74,14 @@ where
         ))
         .await?;
         let search = jillclimb_resolver::validate(&mut table, &mut memory, first)?;
+        let mut next = Some(first);
+        while let Some(key) = next {
+            memory.charge_fuel(host, 1).await?;
+            root.check(host)?;
+            let node = table.node_mut(key)?;
+            node.identity = loader.identity(key);
+            next = node.next;
+        }
         memory.check(host)?;
         Ok((
             Self {
@@ -105,9 +113,25 @@ where
             sources: self.sources,
             slots: self.slots.write()?,
         };
+        let mut persistent = false;
+        let mut revisit = false;
         let mut next = Some(self.first);
         while let Some(key) = next {
             memory.charge_fuel(host, 1).await?;
+            persistent |= table.node(key)?.identity.is_some();
+            if let Some(identity) = table.node(key)?.identity
+                && let Some((code, shared)) =
+                    programs.matching_module(host, &mut memory, identity, table.program(key)?)?
+            {
+                let module = Instance::existing(host, &mut memory, env, programs, code)?;
+                let node = table.node_mut(key)?;
+                node.reused = true;
+                node.instance = Some(module);
+                node.namespace = Some(shared.namespace);
+                revisit |= shared.outcome(code).is_some();
+                next = node.next;
+                continue;
+            }
             let code = pin!(programs.retain(host, &mut memory, table.program(key)?)).await?;
             let module = pin!(Instance::instantiate(
                 host,
@@ -118,11 +142,7 @@ where
                 code
             ))
             .await?;
-            // TODO(anp) Schedule asynchronous parents before accepting
-            // these graphs. Never start a partial graph.
-            if module.has_tla() && key != self.root.key() {
-                return Err(Fault::Unsupported);
-            }
+            persistent |= module.has_tla() && key != self.root.key();
             let node = table.node_mut(key)?;
             node.instance = Some(module);
             next = node.next;
@@ -141,6 +161,49 @@ where
             imported
         ))
         .await?;
+        let mut next = Some(self.first);
+        while let Some(key) = next {
+            memory.charge_fuel(host, 1).await?;
+            let node = table.node_mut(key)?;
+            let code = node.instance.ok_or(Fault::InvalidState)?.code();
+            if !node.reused
+                && let Some(identity) = node.identity
+            {
+                let namespace = node.namespace.ok_or(Fault::InvalidState)?;
+                programs.share(host, &mut memory, code, identity, namespace)?;
+            }
+            next = node.next;
+            node.linked_next = next;
+            if revisit {
+                node.active = false;
+                node.cycle = None;
+                node.parent = None;
+                node.next = None;
+                node.cursor = if programs
+                    .shared(code)?
+                    .and_then(|m| m.outcome(code))
+                    .is_some()
+                {
+                    node.entries
+                } else {
+                    0
+                };
+            }
+        }
+        let first = if revisit {
+            pin!(jillclimb_requests::revisit(
+                &mut table,
+                &mut memory,
+                self.root.key()
+            ))
+            .await?
+        } else {
+            self.first
+        };
+        let entry = table
+            .node(self.root.key())?
+            .instance
+            .ok_or(Fault::InvalidState)?;
         // Borrowed programs have no further use. Only the postorder and
         // the realm's own code copies remain live during evaluation.
         let bytes = core::mem::size_of_val(table.slots);
@@ -154,7 +217,9 @@ where
         memory.keep();
         Ok(Evaluation {
             slots: self.slots,
-            next: Some(self.first),
+            next: Some(first),
+            linked: persistent.then_some(self.first),
+            entry,
             namespace,
             bytes,
         })
@@ -166,6 +231,8 @@ where
 pub struct Evaluation<S> {
     slots: Storage<S>,
     next: Option<ModuleKey>,
+    linked: Option<ModuleKey>,
+    entry: Instance,
     namespace: Option<ObjectId>,
     bytes: usize,
 }
@@ -179,11 +246,50 @@ where
         self.namespace
     }
 
+    /// Synchronous graphs without shared identities need no durable edges.
+    pub const fn linked(&self) -> Option<ModuleKey> {
+        self.linked
+    }
+
+    pub fn node<E>(&self, key: ModuleKey) -> Result<Node, Fault<E>> {
+        let slots = self.slots.read()?;
+        let node = jillclimb_table::retained(slots, key).ok_or(Fault::InvalidState)?;
+        Ok(Node {
+            parent: node.parent,
+            linked_next: node.linked_next,
+            code: node.instance.ok_or(Fault::InvalidState)?.code(),
+            reused: node.reused,
+        })
+    }
+
+    pub fn cycle<E>(&self, key: ModuleKey) -> Result<jillclimb_programs::CodeId, Fault<E>> {
+        let slots = self.slots.read()?;
+        let node = jillclimb_table::retained(slots, key).ok_or(Fault::InvalidState)?;
+        let cycle = node.cycle.ok_or(Fault::InvalidState)?;
+        let root = jillclimb_table::retained(slots, cycle).ok_or(Fault::InvalidState)?;
+        Ok(root.instance.ok_or(Fault::InvalidState)?.code())
+    }
+
+    pub fn dependency<E>(
+        &self,
+        key: ModuleKey,
+        index: u32,
+    ) -> Result<jillclimb_programs::CodeId, Fault<E>> {
+        let slots = self.slots.read()?;
+        let target = jillclimb_table::dependency(slots, key, index).ok_or(Fault::InvalidState)?;
+        let module = jillclimb_table::retained(slots, target).ok_or(Fault::InvalidState)?;
+        Ok(module.instance.ok_or(Fault::InvalidState)?.code())
+    }
+
+    pub const fn entry(&self) -> Instance {
+        self.entry
+    }
+
     pub fn next_module<H>(
         &mut self,
         host: &H,
         budget: &mut Budget,
-    ) -> Result<Option<Instance>, Fault<H::Error>>
+    ) -> Result<Option<(ModuleKey, Instance)>, Fault<H::Error>>
     where
         H: Host,
     {
@@ -195,7 +301,7 @@ where
         let (module, next) = jillclimb_table::instance(node).ok_or(Fault::InvalidState)?;
         budget.charge(host, Resource::Fuel, 1)?;
         self.next = next;
-        Ok(Some(module))
+        Ok(Some((key, module)))
     }
 
     pub fn finish<E>(self, budget: &mut Budget) -> Result<(), Fault<E>> {
@@ -203,4 +309,12 @@ where
         drop(self);
         budget.release(Resource::MemoryBytes, bytes)
     }
+}
+
+/// Program identities in evaluation order, independent of registry keys.
+pub struct Node {
+    pub parent: Option<ModuleKey>,
+    pub linked_next: Option<ModuleKey>,
+    pub code: jillclimb_programs::CodeId,
+    pub reused: bool,
 }

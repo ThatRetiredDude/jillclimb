@@ -4,6 +4,7 @@ interpreter_library(
     name = "numbering_system",
     src = "lib.rs",
     visibility = [
+        "//build/generators/number_data:__pkg__",
         "//jillclimb:__subpackages__",
         "//tests/suites:__subpackages__",
     ],

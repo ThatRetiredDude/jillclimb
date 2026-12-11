@@ -7,7 +7,20 @@ use std::io;
 
 use jillclimb_host::{Local, conformance_policy, run};
 use jillclimb_interpreter::{CompileOptions, Limit, Policy, Realm, Resource, Value, compile};
-use jillclimb_support::{Support, frontmatter_lines, skipped_checks};
+use jillclimb_support::{Support, frontmatter_lines, skipped_checks, skipped_checks_with};
+
+/// Optional shell setup must actually make the probed predicate true.
+/// It cannot prove that a dormant assertion executed.
+#[test]
+fn granted_prerequisites() -> Result<(), Box<dyn Error>> {
+    let body = "if (typeof timeout == 'function') { assert.sameValue(timeout(), 1); }";
+    let setup = "function timeout() { return 1; }";
+    assert!(skipped_checks(body, &[])?.is_some());
+    assert!(skipped_checks_with(body, &[], "const timeout = 1;")?.is_some());
+    assert!(skipped_checks_with(body, &[], setup)?.is_none());
+    assert!(skipped_checks_with("function f() { assert.sameValue(0, 1); }", &[], setup)?.is_some());
+    Ok(())
+}
 
 /// Exact features, dotted clauses and prototype sections all reflect
 /// the same public observations. A similar prefix is not a requirement.

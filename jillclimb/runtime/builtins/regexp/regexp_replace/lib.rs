@@ -136,7 +136,10 @@ impl Instance {
                 budget.check(host)?;
                 return Ok(Plan::Matches(sequence));
             }
-            if size.matches != 0 || !matches!(args.subject, Value::String(_)) {
+            // A single string must fit the heap's u32 span. Executing
+            // the regexp still updates lastIndex and the legacy captures.
+            let fits = u32::try_from(size.len).is_ok();
+            if fits && (size.matches != 0 || !matches!(args.subject, Value::String(_))) {
                 pin!(heap.reserve(host, &mut live, 1, size.len)).await?;
             }
             // The synchronous string writer repeats the deterministic search.
@@ -144,19 +147,32 @@ impl Instance {
             if size.matches != 0 {
                 live.charge_fuel(host, size.steps).await?;
             }
-            let mut batch = heap.batch();
-            let result = if size.matches != 0 {
+            if !fits {
                 let frames = stack.frames(host, &mut live).map_err(Fault::widen)?;
-                batch.create_string(host, &mut live, size.len, |strings, output, budget| {
-                    let mut pass = replacement.start(strings)?;
-                    match pass.run(host, budget, frames, Some(output), &mut history, Some(size))? {
-                        Progress::Done(actual) if actual == size => Ok(size.len),
-                        Progress::Done(_) | Progress::Refill => Err(Fault::InvalidState),
-                        Progress::Grow(_) => Err(Fault::Capacity),
-                    }
-                })?
+                let mut pass = replacement.start(heap.strings()?)?;
+                pass.repeat(host, &mut live, frames, None, &mut history, size)?;
+            }
+            let mut batch = heap.batch();
+            let result = if !fits {
+                BuiltinStep::Error(ErrorKind::Range)
+            } else if size.matches != 0 {
+                let frames = stack.frames(host, &mut live).map_err(Fault::widen)?;
+                let text =
+                    batch.create_string(host, &mut live, size.len, |strings, output, budget| {
+                        replacement.start(strings)?.repeat(
+                            host,
+                            budget,
+                            frames,
+                            Some(output),
+                            &mut history,
+                            size,
+                        )
+                    })?;
+                BuiltinStep::Return(Value::String(text))
             } else {
-                args.input.intern(host, &mut live, &mut batch)?
+                BuiltinStep::Return(Value::String(
+                    args.input.intern(host, &mut live, &mut batch)?,
+                ))
             };
             (batch, result, update.then_some(size.next))
         };
@@ -169,7 +185,7 @@ impl Instance {
             None
         };
         batch.commit_regexp(host, budget, history.as_ref(), write, None)?;
-        Ok(Plan::Done(BuiltinStep::Return(Value::String(result))))
+        Ok(Plan::Done(result))
     }
 }
 
@@ -253,6 +269,25 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
+    fn repeat<H>(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        frames: &mut [MatchFrame],
+        output: Option<&mut [u16]>,
+        history: &mut Option<History>,
+        size: Size,
+    ) -> Result<usize, Fault<H::Error>>
+    where
+        H: Host,
+    {
+        match self.run(host, budget, frames, output, history, Some(size))? {
+            Progress::Done(actual) if actual == size => Ok(size.len),
+            Progress::Done(_) | Progress::Refill => Err(Fault::InvalidState),
+            Progress::Grow(_) => Err(Fault::Capacity),
+        }
+    }
+
     fn run<H>(
         &mut self,
         host: &H,

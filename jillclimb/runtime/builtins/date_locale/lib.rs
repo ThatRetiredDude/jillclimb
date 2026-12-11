@@ -234,12 +234,17 @@ impl Request {
             language: locale.language,
             calendar: locale.calendar.unwrap_or(Calendar::Gregory),
             hour_cycle: locale.hour_cycle.unwrap_or(match locale.language {
-                Language::English | Language::Arabic | Language::EgyptianArabic => HourCycle::H12,
+                Language::English
+                | Language::Arabic
+                | Language::EgyptianArabic
+                | Language::Hindi
+                | Language::Korean => HourCycle::H12,
                 Language::German
                 | Language::AustrianGerman
                 | Language::French
                 | Language::Japanese
-                | Language::Chinese => HourCycle::H23,
+                | Language::Chinese
+                | Language::Italian => HourCycle::H23,
             }),
             numbering_system: locale.numbering_system.unwrap_or(
                 if locale.language == Language::EgyptianArabic {

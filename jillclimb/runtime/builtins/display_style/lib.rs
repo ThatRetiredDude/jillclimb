@@ -28,13 +28,14 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Two locale bits preserve the original English snapshot encodings.
+    /// Each locale has two fallback groups of three eight-kind style groups.
     pub const fn token(self) -> u8 {
-        let locale = match self.locale {
+        let locale: u8 = match self.locale {
             Locale::English => 0,
-            Locale::Arabic => 64,
-            Locale::Spanish => 128,
-            Locale::French => 192,
+            Locale::Arabic => 48,
+            Locale::Spanish => 96,
+            Locale::French => 144,
+            Locale::AmericanEnglish => 192,
         };
         let kind = match self.kind {
             Kind::Language(LanguageDisplay::Dialect) => 0,
@@ -52,17 +53,19 @@ impl Settings {
         };
         let fallback = match self.fallback {
             Fallback::Code => 0,
-            Fallback::None => 32,
+            Fallback::None => 24,
         };
-        locale | kind | style | fallback
+        locale.saturating_add(fallback).saturating_add(style) | kind
     }
 
     pub const fn from_token(token: u8) -> Option<Self> {
-        let locale = match token >> 6 {
+        let locale = match token.div_euclid(48) {
             0 => Locale::English,
             1 => Locale::Arabic,
             2 => Locale::Spanish,
-            _ => Locale::French,
+            3 => Locale::French,
+            4 => Locale::AmericanEnglish,
+            _ => return None,
         };
         let kind = match token & 7 {
             0 => Kind::Language(LanguageDisplay::Dialect),
@@ -74,13 +77,12 @@ impl Settings {
             6 => Kind::DateTimeField,
             _ => return None,
         };
-        let style = match token & 24 {
-            0 => Style::Long,
-            8 => Style::Short,
-            16 => Style::Narrow,
-            _ => return None,
+        let style = match token.rem_euclid(24) {
+            0..=7 => Style::Long,
+            8..=15 => Style::Short,
+            _ => Style::Narrow,
         };
-        let fallback = if token & 32 == 0 {
+        let fallback = if token.rem_euclid(48) < 24 {
             Fallback::Code
         } else {
             Fallback::None
@@ -132,4 +134,4 @@ impl Kind {
 choices!(Style {Long => "long", Short => "short", Narrow => "narrow"});
 choices!(Fallback {Code => "code", None => "none"});
 choices!(LanguageDisplay {Dialect => "dialect", Standard => "standard"});
-choices!(Locale {English => "en", Arabic => "ar", Spanish => "es", French => "fr"});
+choices!(Locale {English => "en", AmericanEnglish => "en-US", Arabic => "ar", Spanish => "es", French => "fr"});

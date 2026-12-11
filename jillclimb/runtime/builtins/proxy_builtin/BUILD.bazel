@@ -15,6 +15,7 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/constructors",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/policy",

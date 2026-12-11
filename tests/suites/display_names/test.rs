@@ -301,3 +301,21 @@ fn translated_labels() {
         check(locale, kind, style, code, expected);
     }
 }
+
+/// All locale, kind, style and fallback combinations have a unique snapshot
+/// byte. Unused kind and locale codes cannot enter a restored service.
+#[test]
+fn snapshot_tokens() {
+    let mut count = 0;
+    for byte in 0..=u8::MAX {
+        let settings = Settings::from_token(byte);
+        assert_eq!(settings.is_some(), byte < 240 && byte & 7 != 7);
+        if let Some(value) = settings {
+            let styles = [Style::Long, Style::Short, Style::Narrow];
+            assert_eq!(value.style, styles[usize::from(byte / 8 % 3)]);
+            assert_eq!(value.token(), byte);
+            count += 1;
+        }
+    }
+    assert_eq!(count, 5 * 7 * 3 * 2);
+}

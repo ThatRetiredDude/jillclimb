@@ -295,10 +295,10 @@ fn live_accessors() {
     // A read is live, even after the initial length was captured.
     test.write(2, N(1.0));
     let step = test.reply(next, Ok(N(2.0)));
-    let next = test.request(step, Value::Undefined, &[N(2.0), N(1.0)]);
+    let next = test.request(step, Value::Undefined, &[N(1.0), N(2.0)]);
     let step = test.reply(next, Ok(result));
     let next = test.hint(step, result, "number");
-    let step = test.reply(next, Ok(N(1.0)));
+    let step = test.reply(next, Ok(N(-1.0)));
     let next = test.request(step, receiver, &[N(1.0)]);
     assert_eq!(test.own(src, 1), None);
     assert_eq!(test.own(src, 2), Some(N(1.0)));
@@ -400,14 +400,14 @@ fn abrupt_comparison() {
     test.write(2, N(1.0));
     let compare = [Value::Object(test.function)];
     let step = test.run(ArrayMethod::Sort, &compare);
-    let next = test.request(step, U, &[N(2.0), N(1.0)]);
+    let next = test.request(step, U, &[N(1.0), N(2.0)]);
     assert_eq!(
         done(test.reply(next, Err(N(7.0)))),
         BuiltinStep::Throw(N(7.0))
     );
     assert_eq!(test.own(src, 0), Some(U));
     let step = test.run(ArrayMethod::Sort, &compare);
-    let next = test.request(step, U, &[N(2.0), N(1.0)]);
+    let next = test.request(step, U, &[N(1.0), N(2.0)]);
     assert_eq!(
         done(test.reply(next, Ok(N(f64::NAN)))),
         BuiltinStep::Return(Value::Object(src))

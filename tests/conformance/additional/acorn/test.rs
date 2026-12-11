@@ -7,20 +7,10 @@
 
 use std::fs;
 
-use jillclimb_observations::{Dispute, Outcome, Result, Sha256};
-use jillclimb_subject::{CompileOptions, Error, Goal, Subject};
+use jillclimb_observations::{Outcome, Result, Sha256};
+use jillclimb_subject::{CompileOptions, Error, Goal, Subject, SyntaxFeatures};
 
 const FILE: &str = "tests-class-features-2022.js";
-
-// ECMA-262 §15.7 FieldDefinition passes the surrounding Await and Yield
-// parameters to the initializer. These Script cases instead reset them.
-const DISPUTES: &[Dispute] = &[Dispute {
-    reference: "https://github.com/tc39/ecma262/issues/3333",
-    cases: &[
-        "tests-class-features-2022.js:1398",
-        "tests-class-features-2022.js:1469",
-    ],
-}];
 
 // Require evidence of class syntax support before crediting a syntax error.
 // The unresolved base and the throw are intentional. No program may run.
@@ -50,6 +40,26 @@ impl Registration<'_> {
         };
         let detail = format!("{}\t{}\t{}", self.expectation(), self.options, self.source);
         match subject.compile(&self.source, options) {
+            Ok(_) if self.options == "ecmaVersion: 12" => {
+                let features = SyntaxFeatures {
+                    class_fields: false,
+                    ..SyntaxFeatures::CURRENT
+                };
+                match subject.parse_with_features(&self.source, options, features) {
+                    Ok(_) if self.reject => Outcome::Mismatch(format!("ES12 accepted\t{detail}")),
+                    Ok(_) => Outcome::Pass(detail),
+                    Err(Error::Syntax(offset)) if self.reject => {
+                        // Ensure that ordinary classes remain available.
+                        match subject.parse_with_features("class C { m() {} }", options, features) {
+                            Ok(_) => Outcome::Pass(format!(
+                                "ES12 syntax at {offset}, modern compiled\t{detail}"
+                            )),
+                            Err(error) => Outcome::from(error).with_detail("ES12 class control"),
+                        }
+                    }
+                    Err(error) => Outcome::from(error).with_detail(&detail),
+                }
+            }
             Ok(_) if self.reject => Outcome::Mismatch(format!("compiled\t{detail}")),
             Ok(_) => Outcome::Pass(format!("compiled\t{detail}")),
             Err(Error::Syntax(offset)) => {
@@ -141,7 +151,7 @@ fn registration(input: &str) -> Result<(Registration<'_>, &str)> {
         rest
     };
     // Missing ecmaVersion would mean ES5 in the driver. Require the original
-    // options verbatim and use the current grammar, including for ES12.
+    // options verbatim so ES12 negatives get both grammar checks.
     let (options, rest) = input
         .strip_prefix(',')
         .ok_or("missing options")?
@@ -232,7 +242,7 @@ fn profile() -> Result<()> {
     let file = fs::read_to_string(jillclimb_observations::upstream()?.join("test").join(FILE))?;
     let cases = inventory(&file)?;
     let subject = Subject::new()?;
-    jillclimb_observations::run_with_disputes(cases, DISPUTES, |case| case.evaluate(&subject))
+    jillclimb_observations::run(cases, |case| case.evaluate(&subject))
 }
 
 /// The fixture decoder preserves line terminators and guest Unicode escapes

@@ -177,7 +177,7 @@ where
         ReflectMethod::OwnKeys => {
             if let ObjectKind::Proxy { slots, .. } = kind {
                 let Some(slots) = slots else {
-                    return Ok(TYPE_ERROR);
+                    return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await;
                 };
                 return pin!(jillclimb_proxy_keys::begin(host, budget, heap, slots))
                     .await
@@ -490,7 +490,7 @@ where
                 return Err(Fault::InvalidState);
             };
             if slots.is_none() {
-                return Ok(TYPE_ERROR);
+                return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await;
             }
             let key = pin!(name.retain(host, budget, heap)).await?;
             return pin!(intercept(host, budget, heap, slots, chain.request(key))).await;

@@ -14,6 +14,9 @@ pub enum Language {
     Chinese,
     Arabic,
     EgyptianArabic,
+    Hindi,
+    Italian,
+    Korean,
 }
 
 impl Language {
@@ -26,6 +29,9 @@ impl Language {
         Self::Chinese,
         Self::Arabic,
         Self::EgyptianArabic,
+        Self::Hindi,
+        Self::Italian,
+        Self::Korean,
     ];
 
     pub const MAX_UNITS: usize = "de-AT".len();
@@ -40,6 +46,9 @@ impl Language {
             Self::Chinese => "zh",
             Self::Arabic => "ar",
             Self::EgyptianArabic => "ar-EG",
+            Self::Hindi => "hi",
+            Self::Italian => "it",
+            Self::Korean => "ko",
         }
     }
 
@@ -52,6 +61,6 @@ impl Language {
     }
 
     pub const fn year_first(self) -> bool {
-        matches!(self, Self::Japanese | Self::Chinese)
+        matches!(self, Self::Japanese | Self::Chinese | Self::Korean)
     }
 }

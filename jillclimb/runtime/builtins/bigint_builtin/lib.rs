@@ -344,28 +344,27 @@ where
         Value::BigInt(id) => Integer::Stored(id),
         Value::String(id) => {
             let units = heap.string(id)?;
-            let parsed = if let Some(Width { bits, signed }) = width {
-                pin!(jillclimb_bigint_ops::truncate_string(
+            if let Some(Width { bits, signed }) = width {
+                return pin!(jillclimb_bigint_ops::truncate_string(
                     host, budget, integers, units, bits, signed
                 ))
-                .await
-            } else {
-                pin!(jillclimb_bigint_ops::from_string(
-                    host, budget, integers, units
-                ))
-                .await
-            };
-            return Ok(parsed?.ok_or(ErrorKind::Syntax));
+                .await;
+            }
+            let parsed = pin!(jillclimb_bigint_ops::from_string(
+                host, budget, integers, units
+            ))
+            .await?;
+            return Ok(parsed.ok_or(ErrorKind::Syntax));
         }
         // Callers must complete ToPrimitive before entering this operation.
         Value::Object(_) => return Err(Fault::Unsupported),
     };
     let id = match (width, integer) {
         (Some(Width { bits, signed }), integer) => {
-            pin!(jillclimb_bigint_ops::truncate(
+            return pin!(jillclimb_bigint_ops::truncate(
                 host, budget, integers, integer, bits, signed
             ))
-            .await?
+            .await;
         }
         (None, Integer::Borrowed(value)) => pin!(integers.intern(host, budget, value)).await?,
         (None, Integer::Stored(id)) => {

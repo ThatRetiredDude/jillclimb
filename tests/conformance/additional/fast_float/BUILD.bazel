@@ -5,5 +5,7 @@ additional_suite(
     src = "test.rs",
     count = 119,
     digest = "e282972b9fbc1042c7d28563b7f61be4a1a8897328bb7e71c1bcc589fd3af7a4",
+    fixtures = "@additional_fast_float",
     known_failures = [],
+    title = "fast_float",
 )

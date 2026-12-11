@@ -238,7 +238,10 @@ where
             return Err(Fault::InvalidState);
         };
         let mut dormant = promise.dormant();
-        if body.callbacks.reject.index() >= evaluation.index()
+        // A parent waiting for a dependency allocates its result before
+        // the body. Otherwise the result follows both body callbacks.
+        if (source.index() <= evaluation.index()
+            && body.callbacks.reject.index() >= evaluation.index())
             || promise.result().is_some()
             || dormant.count() != 1
         {
@@ -258,7 +261,11 @@ where
         };
         let pair = self.heap.original_pair(callbacks)?;
         // Claim a local copy. The live result must still accept this pair.
-        if promise != source || pair.promise() != evaluation || !top.claim(pair) {
+        if callbacks.resolve.index() <= body.callbacks.reject.index()
+            || promise != source
+            || pair.promise() != evaluation
+            || !top.claim(pair)
+        {
             return Err(Fault::InvalidState);
         }
         Ok(())

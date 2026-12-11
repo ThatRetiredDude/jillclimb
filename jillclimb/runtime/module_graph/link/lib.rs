@@ -178,7 +178,12 @@ where
     while let Some(key) = next {
         linker.budget.charge_fuel(host, 1).await?;
         next = linker.table.node(key)?.next;
-        pin!(linker.imports(key)).await?;
+        if !linker.table.node(key)?.reused {
+            pin!(linker.imports(key)).await?;
+            if linker.table.node(key)?.identity.is_some() {
+                pin!(linker.shell(key)).await?;
+            }
+        }
     }
     let namespace = if let Some(root) = dynamic {
         Some(pin!(linker.shell(root)).await?)

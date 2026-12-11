@@ -158,7 +158,7 @@ fn segmentation(suite: &mut Suite, kind: &str) -> Result<()> {
 /// diverge from UAX #29, even for the undetermined language tag.
 #[test]
 fn run() -> Result<()> {
-    match env::var("SUITE")?.as_str() {
+    match env::var("SUITE_MODE")?.as_str() {
         "normalization" => {
             let mut suite = Ordered::sharded(4)?;
             normalization(&mut suite)?;

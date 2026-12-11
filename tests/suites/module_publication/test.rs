@@ -17,6 +17,7 @@ use jillclimb_snapshot_examples::{Encoding, Output};
 
 #[derive(Default)]
 struct Services {
+    shared: bool,
     cancel_at: AtomicUsize,
     checks: AtomicUsize,
     loads: AtomicUsize,
@@ -45,6 +46,11 @@ jillclimb_host::implement_storage!(Services; imports);
 impl ModuleLoader for Services {
     type Error = TryReserveError;
     type ModuleBuffer = Vec<ModuleSlot>;
+
+    fn identity(&self, key: ModuleKey) -> Option<jillclimb_interpreter::ModuleIdentity> {
+        self.shared
+            .then_some(jillclimb_interpreter::ModuleIdentity(u64::from(key.0)))
+    }
 
     async fn module_buffer(&self, count: usize) -> Result<Self::ModuleBuffer, Self::Error> {
         jillclimb_host::storage(count)
@@ -77,6 +83,7 @@ impl ModuleLoader for Services {
 enum Load {
     Sync,
     Await,
+    SharedAwait,
     Throw,
     Rejected,
     LinkError,
@@ -95,6 +102,7 @@ impl Fixture {
         let source = match load {
             Load::Sync | Load::Rejected => "effects++; export const n = 5",
             Load::Await => "effects++; export const n = await 5",
+            Load::SharedAwait => "import {only} from 'leaf'; effects++; export const n = only",
             Load::Throw => "effects++; throw 17",
             Load::LinkError => "import {missing} from 'leaf'; effects++",
         };
@@ -110,7 +118,14 @@ impl Fixture {
             effects: program(Goal::Script, "effects"),
             registry: [
                 program(Goal::Module, source),
-                program(Goal::Module, "export const only = 3"),
+                program(
+                    Goal::Module,
+                    if matches!(load, Load::SharedAwait) {
+                        "export const only = await 3"
+                    } else {
+                        "export const only = 3"
+                    },
+                ),
             ],
         }
     }
@@ -124,7 +139,7 @@ impl Fixture {
         let settled = realm.promise_result(id);
         let effects = run(pin!(realm.execute(&self.effects))).unwrap();
         match self.load {
-            Load::Sync | Load::Await => {
+            Load::Sync | Load::Await | Load::SharedAwait => {
                 assert_eq!(effects, Value::Number(1.0));
                 let value = settled.unwrap().unwrap();
                 assert!(matches!(value, Value::Object(_)));
@@ -164,8 +179,15 @@ impl Fixture {
         (object(realm, &self.again), Some(settled))
     }
 
+    fn host(&self) -> Services {
+        Services {
+            shared: matches!(self.load, Load::SharedAwait),
+            ..Services::default()
+        }
+    }
+
     fn control(&self, policy: &Policy, template: &Pristine<Services>, cached: bool) -> usize {
-        let host = Services::default();
+        let host = self.host();
         let realm = Realm::from_template(&host, policy, template);
         let (id, previous) = self.queue(&host, &realm, cached);
         host.cancel_at.store(usize::MAX, Relaxed);
@@ -183,7 +205,7 @@ impl Fixture {
         let checks = self.control(policy, template, cached);
         let mut first_retired = None;
         for cut in 1..=checks {
-            let host = Services::default();
+            let host = self.host();
             let realm = Realm::from_template(&host, policy, template);
             let (id, _) = self.queue(&host, &realm, cached);
             let deliver = || run(pin!(realm.run_next_module_job(&self.registry, &host)));
@@ -359,12 +381,14 @@ fn inspection_after_restore() {
 }
 
 /// A one-shot cancellation latches before mutation and retires the realm
-/// once state may have changed. No intermediate delivery can be saved.
+/// once state may have changed. No intermediate delivery can be saved,
+/// including when an importer waits for a shared async dependency.
 #[test]
 fn cancellation_withholds_every_delivery_path() {
     let fixtures = [
         Load::Sync,
         Load::Await,
+        Load::SharedAwait,
         Load::Throw,
         Load::Rejected,
         Load::LinkError,
@@ -374,7 +398,10 @@ fn cancellation_withholds_every_delivery_path() {
         let template = run(Pristine::new(&Services::default(), &policy)).unwrap();
         for fixture in &fixtures {
             fixture.exercise(&policy, &template, false);
-            if matches!(fixture.load, Load::Sync | Load::Await | Load::Throw) {
+            if matches!(
+                fixture.load,
+                Load::Sync | Load::Await | Load::SharedAwait | Load::Throw
+            ) {
                 fixture.exercise(&policy, &template, true);
             }
         }

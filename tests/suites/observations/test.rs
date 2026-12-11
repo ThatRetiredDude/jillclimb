@@ -29,6 +29,7 @@ impl Probe {
         let dir = PathBuf::from(env::var("TEST_TMPDIR").unwrap()).join(id.to_string());
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("baseline"), baseline).unwrap();
+        fs::write(dir.join("exceptions"), "").unwrap();
         let mut peer = Command::new(env::var("PEER").unwrap());
         peer.env("CASE_COUNT", "3")
             .env("CASE_DIGEST", DIGEST)
@@ -37,6 +38,7 @@ impl Probe {
             .env("ADDITIONAL_STRICT", "0")
             .env("TEST_UNDECLARED_OUTPUTS_DIR", &dir)
             .env("BASELINE", dir.join("baseline"))
+            .env("SUITE_EXCEPTIONS", dir.join("exceptions"))
             .env("PROBE", mode)
             .env_remove("JILLCLIMB_STRICT");
         Self { dir, peer }
@@ -112,6 +114,52 @@ fn verdicts() {
         let mut probe = Probe::new("batch", baseline);
         probe.run(false);
         assert_eq!(probe.report(), expected);
+    }
+}
+
+/// Both modes keep deliberate mismatches in the denominator. No other
+/// observation, timeout, stale ID, or bare assertion of a conflict qualifies.
+#[test]
+fn exact_exceptions() {
+    let row = "b\tEXCEPTION\t\"Boolean(false)\\npartial\\toutput\\\\end\"\tDeliberate mismatch\n";
+    for kind in ["EXCEPTION", "CONFLICT"] {
+        let row = row.replace("EXCEPTION", kind);
+        for strict in ["0", "1"] {
+            let mut probe = Probe::new("single", "");
+            probe.peer.env("ADDITIONAL_STRICT", strict);
+            fs::write(probe.dir.join("exceptions"), &row).unwrap();
+            assert!(probe.run(true).contains("PASS=2 XPASS=0"));
+            assert!(probe.report().contains(&format!("\tb\t{kind}\tmismatch\t")));
+            let evidence = fs::read_to_string(probe.dir.join("exceptions.tsv")).unwrap();
+            assert!(evidence.ends_with(&row));
+        }
+    }
+    for (mode, baseline, rows) in [
+        ("single", "b\n", row.to_owned()),
+        ("disputes", "", row.to_owned()),
+        ("single", "", row.repeat(2)),
+        ("single", "", row.replacen('b', "stale", 1)),
+        ("single", "", row.replace("EXCEPTION", "PASS")),
+        ("single", "", row.replace("Deliberate mismatch", "  ")),
+        ("single", "", row.replacen('b', "*", 1)),
+    ] {
+        let mut probe = Probe::new(mode, baseline);
+        fs::write(probe.dir.join("exceptions"), rows).unwrap();
+        assert!(!probe.run(false).contains("evaluating"));
+    }
+    for (mode, rows, verdict) in [
+        ("single", row.replace("false", "true"), "b\tFAIL"),
+        ("single", row.replacen('b', "a", 1), "a\tXPASS"),
+        (
+            "reported-timeout",
+            "b\tEXCEPTION\t\"Timeout\"\tTest\n".into(),
+            "b\tFAIL\ttimeout",
+        ),
+    ] {
+        let mut probe = Probe::new(mode, "");
+        fs::write(probe.dir.join("exceptions"), rows).unwrap();
+        probe.run(false);
+        assert!(probe.report().contains(verdict));
     }
 }
 
@@ -388,15 +436,25 @@ fn queued_callback_withholds_a_match() {
     );
 }
 
-/// Impossible `BigInt` widths exercise a representation bound. It cannot
-/// match a guest error. Invalid state, capacity and cancellation stay fatal.
+/// An impossible `BigInt` result throws a guest `RangeError`. A host
+/// representation fault cannot match it or turn into a guest value.
 #[test]
 fn bound_is_distinct_from_host_failure() {
     let s = Subject::new().unwrap();
     let result = s.script("BigInt.asUintN(9007199254740991, -1n)");
-    assert!(matches!(result, Err(Error::Fault(Fault::Overflow))));
-    assert_eq!(
+    assert!(matches!(
+        result,
+        Err(Error::Throw(
+            Some(jillclimb_interpreter::ErrorKind::Range),
+            _
+        ))
+    ));
+    assert!(matches!(
         Outcome::compare(result, &Observed::Undefined),
+        Outcome::Mismatch(_)
+    ));
+    assert_eq!(
+        Outcome::compare(Err(Error::Fault(Fault::Overflow)), &Observed::Undefined),
         Outcome::Unsupported("Fault(Overflow): representation bound exceeded".into())
     );
     for fault in [Fault::Capacity, Fault::InvalidState, Fault::Cancelled] {
@@ -527,6 +585,32 @@ fn batch_final_checks() {
         ),
         "{replies:?}"
     );
+}
+
+/// Only a completed mismatch can qualify for a reviewed exception.
+/// A failed setup or rejection scan must withhold mismatches as well as matches.
+#[test]
+fn unsettled_mismatches() {
+    let subject = Subject::new().unwrap();
+    let setup = call_batch(
+        &subject,
+        &[1, 2],
+        |s| s.script("throw 1"),
+        |_, _, _| panic!("setup threw"),
+    );
+    assert_eq!(setup.len(), 2);
+    for reply in setup {
+        assert!(matches!(reply, Outcome::Ambiguous(raw)
+            if raw.contains("Throw") && raw.contains("setup")));
+    }
+    for script in [
+        "n => { if (n === 2) Promise.reject(1); return 0; }",
+        "n => { if (n === 2) { Promise.reject(1); throw 1; } return 0; }",
+    ] {
+        let replies = three_calls(&subject, script);
+        assert!(matches!(replies.first(), Some(Outcome::Ambiguous(raw))
+            if raw.contains("Mismatch") && raw.contains("UnhandledRejection")));
+    }
 }
 
 /// A shared setup error accounts for each row without retrying. Batch

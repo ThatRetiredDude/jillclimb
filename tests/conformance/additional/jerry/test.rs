@@ -7,7 +7,7 @@
 use std::fs;
 
 use jillclimb_observations::Outcome;
-use jillclimb_subject::{Grants, Observed, Subject};
+use jillclimb_subject::{Error, Grants, Observed, Subject};
 
 // Count calls on the upstream success paths, excluding assert(false).
 // The descriptor loop makes 7 x 4 calls. The web compatibility helper checks
@@ -85,6 +85,38 @@ fn evaluate(subject: &Subject, source: &str, expected: usize, check: Check) -> O
     let count = format!("assertions={}/{expected}", run.assertions);
     let result = match run.result {
         Ok(result) => result,
+        Err(Error::Assertion)
+            if matches!(check, Check::Match) && run.assertions == 9 && expected == 12 =>
+        {
+            // Keep the original failure. The replay checks the last three
+            // assertions against the result of the current flags algorithm.
+            const BEFORE: &str = "assert(result.length === 1);\nassert(typeof result[0] === \"string\");\nassert(result[0] === \"3.14\");";
+            const AFTER: &str = "assert(result.length === undefined);\nassert(typeof result[0] === \"number\");\nassert(result[0] === 3.14);";
+            if source.matches(BEFORE).count() != 1 {
+                return Outcome::Mismatch(count);
+            }
+            let control = subject.run(check.grants(), |session| {
+                session.install_assert()?;
+                session.script(&source.replace(BEFORE, AFTER))?;
+                session.script(
+                    check
+                        .probe()
+                        .ok_or_else(|| Error::Setup("missing match probe".into()))?,
+                )
+            });
+            return match control.result {
+                Ok(Observed::Boolean(true)) if control.assertions == expected => {
+                    Outcome::Mismatch(format!(
+                        "Assertion {count}. Verified original exec result, numeric 3.14 and no length."
+                    ))
+                }
+                Ok(value) => Outcome::Mismatch(format!(
+                    "{count}, replay {value:?}, checks={}",
+                    control.assertions
+                )),
+                Err(error) => Outcome::from(error).with_detail(&count),
+            };
+        }
         Err(error) => return Outcome::from(error).with_detail(&count),
     };
     let detail = format!("normal {result:?} {count}");

@@ -850,8 +850,8 @@ fn signed_percent_ranges() {
     );
 }
 
-/// Scaling precedes rounding. A carry into a higher scale must resolve
-/// precision again without adding an unrequested fractional zero.
+/// Scaling precedes rounding. A carry preserves two compact percent
+/// digits unless an explicit digit or trailing-zero option takes precedence.
 #[test]
 fn percent_scale_carries() {
     expect_true(
@@ -860,10 +860,14 @@ fn percent_scale_carries() {
         const fixed = new Intl.NumberFormat('en',{
             notation:'compact',style:'percent',minimumFractionDigits:1,maximumFractionDigits:1
         });
+        const strip = new Intl.NumberFormat('en',{
+            notation:'compact',style:'percent',trailingZeroDisplay:'stripIfInteger'
+        });
         n.format('9.99499999999999999999999') === '999%' &&
-            n.format('9.99500000000000000000001') === n.format(10) &&
+            n.format('9.99500000000000000000001') === '1.0K%' &&
+            strip.format('9.995') === '1K%' &&
             n.format(10) === '1K%' &&
-            n.format('-9999.9999999999999999999') === '-1M%' &&
+            n.format('-9999.9999999999999999999') === '-1.0M%' &&
             fixed.format(10) === '1.0K%';
         ",
     );

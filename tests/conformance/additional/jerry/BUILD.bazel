@@ -1,3 +1,4 @@
+load("//tests/conformance:exceptions.bzl", "exception")
 load("//tests/conformance/additional:suite.bzl", "additional_suite")
 
 additional_suite(
@@ -5,7 +6,14 @@ additional_suite(
     src = "test.rs",
     count = 20,
     digest = "3180c7b037ce6f4e37c119e427a02a079b228191d712b499118caa167fccf5f3",
-    # ECMA-262 22.2.6.8 steps 4-5. The final receiver has no flags
-    # property, so match returns its exec result with no length and a numeric 0th element.
-    known_failures = ["tests/jerry/regexp-prototype-match.js"],
+    exceptions = {
+        "tests/jerry/regexp-prototype-match.js": exception(
+            kind = "CONFLICT",
+            observation = '"Assertion assertions=9/12. Verified original exec result, numeric 3.14 and no length."',
+            reason = "Test262 built-ins/RegExp/prototype/Symbol.match/get-flags-err.js and ECMA-262 require reading flags. The final receiver supplies only global, so match returns its custom exec result.",
+        ),
+    },
+    fixtures = "@additional_jerry",
+    known_failures = [],
+    title = "JerryScript",
 )

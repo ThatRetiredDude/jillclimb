@@ -10,6 +10,7 @@ interpreter_library(
     deps = [
         "//jillclimb/runtime/builtins/display_names",
         "//jillclimb/runtime/builtins/display_style",
+        "//jillclimb/runtime/builtins/intl_available",
         "//jillclimb/runtime/builtins/intl_option",
         "//jillclimb/runtime/builtins/intl_record",
         "//jillclimb/runtime/builtins/locale_list",

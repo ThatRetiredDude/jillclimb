@@ -178,7 +178,6 @@ fn identifier_contexts() {
         ("function f() { var await; }", false, true),
         ("function f() { var await; }", true, false),
         (r"function f() { var aw\u0061it; }", true, false),
-        (r"var \u{00000000000069}nstanceof;", false, false),
         (r"obj.\u0069nstanceof;", false, true),
         (
             r"function impl\u0065ments() { 'use strict'; }",
@@ -941,7 +940,9 @@ fn script_declarations() {
 /// if a var there would be valid and would not replace a formal parameter.
 #[test]
 fn block_function_bindings() {
-    use jillclimb_parser::Legacy::{BodyVar, ExistingVar, GlobalVar, None, RepeatedFunction};
+    use jillclimb_parser::Legacy::{
+        BodyVar, ExistingVar, GlobalVar, None, RepeatedFunction, RepeatedVar,
+    };
 
     let host = Storage::default();
     for (source, expected) in [
@@ -960,9 +961,13 @@ fn block_function_bindings() {
         ("{function f() {} {function f() {}}}", &[GlobalVar, None]),
         (
             "{function f() {} function f() {}}",
+            &[GlobalVar, RepeatedVar],
+        ),
+        (
+            "let f; {function f() {} function f() {}}",
             &[None, RepeatedFunction],
         ),
-        ("{label: function f() {}}", &[None]),
+        ("{label: function f() {}}", &[GlobalVar]),
         ("try {} catch(f) {{function f() {}}}", &[GlobalVar]),
         ("try {} catch({f}) {{function f() {}}}", &[None]),
         ("for(let f of xs) {function f() {}}", &[None]),
@@ -1615,16 +1620,10 @@ fn cover_grammar_errors() {
         "({m(){}} = o)",
         "({...{x}} = o)",
         "({...o.x}) => 0",
-        "[...x,] = a",
-        "[...x, y] = a",
-        "[...x = y] = a",
         "([(x)]) => 0",
         "([x]) = a",
         "[x] += a",
-        "[x()] = a",
         "a?.b.c = 1",
-        "(arguments)++",
-        r"({x: \u0065val} = o)",
     ] {
         let mut budget = Budget::new(&Policy::default());
         assert!(
@@ -1672,6 +1671,49 @@ fn typed_early_errors() {
     }
 }
 
+/// Pattern errors identify the actual rejected form. Escaped keywords
+/// retain their byte range without storing the source in the error.
+#[test]
+fn pattern_errors() {
+    let host = Storage::default();
+    for (source, offset, cause) in [
+        ("[...x,] = a", 1, GrammarSyntax::ArrayRestComma),
+        ("[...x, y] = a", 1, GrammarSyntax::ArrayRestComma),
+        ("[...x = y] = a", 4, GrammarSyntax::ArrayRestInitializer),
+        ("[x()] = a", 1, GrammarSyntax::InvalidPatternTarget),
+        (
+            "(arguments)++",
+            1,
+            GrammarSyntax::StrictArguments {
+                shorthand_initializer: false,
+            },
+        ),
+        (
+            r"({x: \u0065val} = o)",
+            5,
+            GrammarSyntax::StrictEval {
+                shorthand_initializer: false,
+            },
+        ),
+        (
+            r"var \u{00000000000069}nstanceof;",
+            4,
+            GrammarSyntax::EscapedKeyword { bytes: 27 },
+        ),
+    ] {
+        let mut budget = Budget::new(&Policy::default());
+        let error = run(parse(&host, &mut budget, source, false, true))
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, ParseError::Grammar {offset: actual, cause: reason}
+            if actual == offset && reason == cause),
+            "{source} {error:?}"
+        );
+        assert_eq!(budget.used(Resource::MemoryBytes), 0);
+    }
+}
+
 /// A well-formed yield operand cannot make yield an assignment target.
 /// Nested and delegated yield remain invalid after checking the operand.
 #[test]
@@ -1690,7 +1732,7 @@ fn yield_is_not_a_target() {
                 .err()
                 .unwrap();
             assert!(
-                matches!(error, ParseError::Syntax(offset) if Some(offset) == source.find("yield")),
+                matches!(error, ParseError::Grammar {offset, cause: GrammarSyntax::InvalidPatternTarget } if Some(offset) == source.find("yield")),
                 "{source:?} {error:?}"
             );
             assert_eq!(budget.used(Resource::MemoryBytes), 0);

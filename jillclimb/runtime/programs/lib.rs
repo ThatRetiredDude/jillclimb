@@ -10,7 +10,7 @@ use jillclimb_bytecode::{CodeHost, Function, FunctionId, Goal, Program};
 use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, SnapshotRecordError, Writer};
-use jillclimb_value::{ObjectId, StringId, Value};
+use jillclimb_value::{ModuleIdentity, ModuleName, ObjectId, StringId, Value};
 
 /// Return exclusively owned, initialized slots. Both slice views must expose
 /// the same stable storage. A pending request must release storage on drop.
@@ -53,12 +53,9 @@ impl<H: ProgramHost> Programs<H> {
         if program.options().goal != Goal::Module {
             return Err(Fault::InvalidState);
         }
-        if let Some(history) = slot.load {
-            history.check_root(id, slot.origin, Goal::Module)?;
-        }
         Ok(Module {
             program,
-            result: slot.load.map(|history| history.result),
+            result: slot.outcome(id)?.map(|load| load.result),
         })
     }
 
@@ -81,17 +78,17 @@ impl<H: ProgramHost> Programs<H> {
     }
 
     /// A completed load belongs to a specific referrer and interned
-    /// specifier. The host must still authorize the retained target.
+    /// name. The host must still authorize the retained target.
     pub fn loaded(
         &self,
         host: &H,
         budget: &mut Budget,
         referrer: CodeId,
-        specifier: StringId,
+        name: impl Into<ModuleName>,
     ) -> Result<Option<Load>, Fault<H::Error>> {
         let slots = self.occupied()?;
         Origin::require_source(referrer, slots)?;
-        let found = History::find(slots, referrer, specifier, || {
+        let found = History::find(slots, referrer, name.into(), || {
             budget.charge(host, Resource::Fuel, 1)
         })?;
         let Some(index) = found else {
@@ -121,10 +118,11 @@ impl<H: ProgramHost> Programs<H> {
         budget: &mut Budget,
         code: CodeId,
         referrer: CodeId,
-        specifier: StringId,
+        name: impl Into<ModuleName>,
         result: Result<ObjectId, Value>,
     ) -> Result<(), Fault<H::Error>> {
-        if code.0 >= self.count || self.loaded(host, budget, referrer, specifier)?.is_some() {
+        let name = name.into();
+        if code.0 >= self.count || self.loaded(host, budget, referrer, name)?.is_some() {
             return Err(Fault::InvalidState);
         }
         let index = usize::try_from(code.0).map_err(|_| Fault::Overflow)?;
@@ -134,12 +132,94 @@ impl<H: ProgramHost> Programs<H> {
         }
         let history = History {
             referrer,
-            specifier,
+            name,
             result,
         };
         history.check_root(code, slot.origin, slot.borrowed()?.options().goal)?;
         budget.charge(host, Resource::Fuel, 1)?;
-        slot.load = Some(history);
+        slot.load = Some(Recorded::Local(history));
+        Ok(())
+    }
+
+    pub fn shared(&self, code: CodeId) -> Result<Option<Shared>, Fault<H::Error>> {
+        Ok(match self.slot(code)?.load {
+            Some(Recorded::Shared(shared)) => Some(shared),
+            Some(Recorded::Local(_)) | None => None,
+        })
+    }
+
+    /// Reuse requires both the granted identity and the entire verified
+    /// program, including its source, version and compilation options.
+    pub fn matching_module<B>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        identity: ModuleIdentity,
+        target: &Program<B>,
+    ) -> Result<Option<(CodeId, Shared)>, Fault<H::Error>>
+    where
+        B: AsRef<[u8]>,
+    {
+        let found = Shared::find(self.occupied()?, identity, || {
+            budget.charge(host, Resource::Fuel, 1)
+        })?;
+        let Some((index, module)) = found else {
+            return Ok(None);
+        };
+        let code = CodeId(u32::try_from(index).map_err(|_| Fault::Overflow)?);
+        target.admit(host, budget)?;
+        let current = target.borrowed().ok_or(Fault::Capacity)?;
+        if !self.borrowed(code)?.identical(host, budget, &current)? {
+            return Err(Fault::InvalidState);
+        }
+        Ok(Some((code, module)))
+    }
+
+    pub fn share(
+        &mut self,
+        host: &H,
+        budget: &mut Budget,
+        code: CodeId,
+        identity: ModuleIdentity,
+        namespace: ObjectId,
+    ) -> Result<(), Fault<H::Error>> {
+        if self.borrowed(code)?.options().goal != Goal::Module
+            || Shared::find(self.occupied()?, identity, || {
+                budget.charge(host, Resource::Fuel, 1)
+            })?
+            .is_some()
+        {
+            return Err(Fault::InvalidState);
+        }
+        let index = usize::try_from(code.0).map_err(|_| Fault::Overflow)?;
+        let slot = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
+        if slot.load.is_some() || !matches!(slot.origin, Origin::Source) {
+            return Err(Fault::InvalidState);
+        }
+        slot.load = Some(Recorded::Shared(Shared {
+            identity,
+            namespace,
+            completion: None,
+        }));
+        Ok(())
+    }
+
+    pub fn evaluated(
+        &mut self,
+        code: CodeId,
+        result: Result<(), Value>,
+    ) -> Result<(), Fault<H::Error>> {
+        if code.0 >= self.count {
+            return Err(Fault::InvalidState);
+        }
+        let index = usize::try_from(code.0).map_err(|_| Fault::Overflow)?;
+        let slot = self.slots.write()?.get_mut(index).ok_or(Fault::Capacity)?;
+        if let Some(Recorded::Shared(shared)) = &mut slot.load {
+            if shared.completion.is_some() {
+                return Err(Fault::InvalidState);
+            }
+            shared.completion = Some(result);
+        }
         Ok(())
     }
 
@@ -328,7 +408,7 @@ impl<H: ProgramHost> Programs<H> {
     pub fn check_loads<R>(
         &self,
         input: &mut Decoder<'_, H, R>,
-        valid: impl Fn(StringId, Load) -> Result<bool, Fault<H::Error>>,
+        valid: impl Fn(Option<StringId>, Load) -> Result<bool, Fault<H::Error>>,
     ) -> Result<(), SnapshotError<H::Error, R::Error>>
     where
         R: Reader,
@@ -339,14 +419,36 @@ impl<H: ProgramHost> Programs<H> {
         let slots = self.occupied()?;
         for (index, slot) in slots.iter().enumerate() {
             input.check()?;
-            if let Some(history) = slot.load {
+            if let Some(Recorded::Shared(shared)) = slot.load {
+                let code = CodeId(u32::try_from(index).map_err(|_| SnapshotError::Invalid)?);
+                SnapshotError::require_link(valid(
+                    None,
+                    Load {
+                        code,
+                        result: Ok(shared.namespace),
+                    },
+                ))?;
+                if let Some(Err(reason)) = shared.completion {
+                    SnapshotError::require_link(valid(
+                        None,
+                        Load {
+                            code,
+                            result: Err(reason),
+                        },
+                    ))?;
+                }
+            }
+            if let Some(Recorded::Local(history)) = slot.load {
                 let code = CodeId(u32::try_from(index).map_err(|_| SnapshotError::Invalid)?);
                 Origin::require_source(history.referrer, slots).map_err(SnapshotError::link)?;
                 let load = slot
                     .outcome(code)
                     .map_err(SnapshotError::link)?
                     .ok_or(SnapshotError::Invalid)?;
-                SnapshotError::require_link(valid(history.specifier, load))?;
+                SnapshotError::require_link(valid(Some(history.name.specifier), load))?;
+                if let Some(t) = history.name.module_type {
+                    SnapshotError::require_link(valid(Some(t), load))?;
+                }
             }
         }
         Ok(())
@@ -379,10 +481,30 @@ impl<H: ProgramHost> Programs<H> {
                 if let Some(meta) = slot.meta {
                     encoder.u32(meta.index())?;
                 }
-                encoder.flag(slot.load.is_some())?;
-                if let Some(history) = slot.load {
+                encoder.u8(match slot.load {
+                    None => 0,
+                    Some(Recorded::Local(history)) if history.name.module_type.is_some() => 2,
+                    Some(Recorded::Local(_)) => 1,
+                    Some(Recorded::Shared(_)) => 3,
+                })?;
+                if let Some(Recorded::Shared(shared)) = slot.load {
+                    encoder.u64(shared.identity.0)?;
+                    encoder.u32(shared.namespace.index())?;
+                    match shared.completion {
+                        None => encoder.u8(0)?,
+                        Some(Ok(())) => encoder.u8(1)?,
+                        Some(Err(reason)) => {
+                            encoder.u8(2)?;
+                            encoder.value(reason)?;
+                        }
+                    }
+                }
+                if let Some(Recorded::Local(history)) = slot.load {
                     encoder.u32(history.referrer.0)?;
-                    encoder.u32(history.specifier.index())?;
+                    encoder.u32(history.name.specifier.index())?;
+                    if let Some(t) = history.name.module_type {
+                        encoder.u32(t.index())?;
+                    }
                     encoder.flag(history.result.is_ok())?;
                     match history.result {
                         Ok(namespace) => encoder.u32(namespace.index())?,
@@ -465,9 +587,37 @@ impl<H: ProgramHost> Programs<H> {
                 expected = expected
                     .checked_sub(1)
                     .ok_or(SnapshotRecordError::Usage(Resource::Modules))?;
-                if decoder.flag()? {
-                    load = Some(History::read(decoder, id, origin, prior)?);
-                }
+                load = match decoder.u8()? {
+                    0 => None,
+                    tag @ (1 | 2) => Some(Recorded::Local(History::read(
+                        decoder,
+                        id,
+                        origin,
+                        prior,
+                        tag == 2,
+                    )?)),
+                    3 => {
+                        let identity = ModuleIdentity(decoder.u64()?);
+                        if !matches!(origin, Origin::Source)
+                            || Shared::find(prior, identity, || decoder.check())?.is_some()
+                        {
+                            return Err(SnapshotError::Invalid);
+                        }
+                        let namespace = ObjectId::new(decoder.u32()?);
+                        let completion = match decoder.u8()? {
+                            0 => None,
+                            1 => Some(Ok(())),
+                            2 => Some(Err(decoder.value()?)),
+                            _ => return Err(SnapshotError::Invalid),
+                        };
+                        Some(Recorded::Shared(Shared {
+                            identity,
+                            namespace,
+                            completion,
+                        }))
+                    }
+                    _ => return Err(SnapshotRecordError::Flag.into()),
+                };
             }
             guard.keep();
             memory.reclaim_storage(code.byte_len())?;
@@ -584,7 +734,7 @@ pub struct ProgramSlot<B> {
     origin: Origin,
     code: Option<Program<B>>,
     meta: Option<ObjectId>,
-    load: Option<History>,
+    load: Option<Recorded>,
 }
 
 impl<B: AsRef<[u8]>> ProgramSlot<B> {
@@ -606,8 +756,10 @@ impl<B: AsRef<[u8]>> ProgramSlot<B> {
     }
 
     fn outcome<E>(&self, code: CodeId) -> Result<Option<Load>, Fault<E>> {
-        let Some(history) = self.load else {
-            return Ok(None);
+        let history = match self.load {
+            Some(Recorded::Local(history)) => history,
+            Some(Recorded::Shared(shared)) => return Ok(shared.outcome(code)),
+            None => return Ok(None),
         };
         history.check_root(code, self.origin, self.borrowed()?.options().goal)?;
         Ok(Some(Load {
@@ -677,9 +829,49 @@ impl Origin {
 }
 
 #[derive(Clone, Copy)]
+enum Recorded {
+    Local(History),
+    Shared(Shared),
+}
+
+/// A linked module can still be unevaluated when an earlier dependency
+/// throws. A later import may evaluate it without recreating its bindings.
+#[derive(Clone, Copy)]
+pub struct Shared {
+    pub identity: ModuleIdentity,
+    pub namespace: ObjectId,
+    completion: Option<Result<(), Value>>,
+}
+
+impl Shared {
+    pub fn outcome(self, code: CodeId) -> Option<Load> {
+        Some(Load {
+            code,
+            result: self.completion?.map(|()| self.namespace),
+        })
+    }
+
+    fn find<B, E>(
+        slots: &[ProgramSlot<B>],
+        identity: ModuleIdentity,
+        mut work: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<(usize, Self)>, E> {
+        for (index, slot) in slots.iter().enumerate() {
+            work()?;
+            if let Some(Recorded::Shared(shared)) = slot.load
+                && shared.identity == identity
+            {
+                return Ok(Some((index, shared)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct History {
     referrer: CodeId,
-    specifier: StringId,
+    name: ModuleName,
     result: Result<ObjectId, Value>,
 }
 
@@ -694,14 +886,14 @@ impl History {
     fn find<B, E>(
         slots: &[ProgramSlot<B>],
         referrer: CodeId,
-        specifier: StringId,
+        name: ModuleName,
         mut work: impl FnMut() -> Result<(), E>,
     ) -> Result<Option<usize>, E> {
         for (index, slot) in slots.iter().enumerate() {
             work()?;
-            if let Some(history) = slot.load
+            if let Some(Recorded::Local(history)) = slot.load
                 && history.referrer == referrer
-                && history.specifier == specifier
+                && history.name == name
             {
                 return Ok(Some(index));
             }
@@ -714,13 +906,17 @@ impl History {
         id: CodeId,
         origin: Origin,
         prior: &[ProgramSlot<H::BytecodeBuffer>],
+        typed: bool,
     ) -> Result<Self, SnapshotError<H::Error, R::Error>>
     where
         H: ProgramHost,
         R: Reader,
     {
         let referrer = CodeId(input.u32()?);
-        let specifier = StringId::new(input.u32()?);
+        let mut name = ModuleName::source(StringId::new(input.u32()?));
+        if typed {
+            name.module_type = Some(StringId::new(input.u32()?));
+        }
         let result = if input.flag()? {
             Ok(ObjectId::new(input.u32()?))
         } else {
@@ -728,14 +924,14 @@ impl History {
         };
         let history = Self {
             referrer,
-            specifier,
+            name,
             result,
         };
         history
             .check_root(id, origin, Goal::Module)
             .map_err(SnapshotError::link)?;
         Origin::require_source(referrer, prior).map_err(SnapshotError::link)?;
-        if Self::find(prior, referrer, specifier, || input.check())?.is_some() {
+        if Self::find(prior, referrer, name, || input.check())?.is_some() {
             return Err(SnapshotError::Invalid);
         }
         Ok(history)

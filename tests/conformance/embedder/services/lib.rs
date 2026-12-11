@@ -3,8 +3,8 @@
 
 use std::collections::TryReserveError;
 use std::pin::{Pin, pin};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use jillclimb_agents::{Agent, ElapsedClock, Task};
@@ -58,6 +58,8 @@ const EVALUATE: ExtensionId = ExtensionId::new(3);
 const DETACH: ExtensionId = ExtensionId::new(4);
 const GC: ExtensionId = ExtensionId::new(5);
 const CREATE_REALM: ExtensionId = ExtensionId::new(6);
+const TIMEOUT: ExtensionId = ExtensionId::new(7);
+const SHARE: ExtensionId = ExtensionId::new(8);
 
 const GLOBALS: &[(&str, HostBinding)] = &[("print", function(1, PRINT))];
 const GROUP: &[(&str, HostBinding)] = &[
@@ -81,11 +83,32 @@ const CHILD: RealmSetup = RealmSetup::new(Some("$262"), GROUP)
     .with_globals(GLOBALS)
     .with_children(&[("agent", AGENT)]);
 
+/// Optional shell capabilities are local to a single request. Ordinary
+/// subjects and their child realms never receive the native entry points.
+pub enum ShellGrant {
+    LimitedStack,
+    Timeout,
+    Share,
+}
+
+impl ShellGrant {
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            b"limited-stack" => Some(Self::LimitedStack),
+            b"timeout" => Some(Self::Timeout),
+            b"share" => Some(Self::Share),
+            _ => None,
+        }
+    }
+}
+
 /// All realms of a request share these services. Each request starts
 /// with fresh state and no authority to create secondary realms.
 #[derive(Default)]
 pub struct Services<'a, 'b> {
     deadline: Deadline,
+    guest_timeout: OnceLock<Mutex<(f64, Deadline)>>,
+    limited_stack: AtomicBool,
     agent: Option<Agent<'a, 'b>>,
     signal: Mutex<Signal>,
     fault: Mutex<Option<Fault<TryReserveError>>>,
@@ -115,8 +138,22 @@ impl<'a, 'b> Services<'a, 'b> {
         }
     }
 
-    pub const fn deadline(&self) -> Deadline {
-        self.deadline
+    /// A guest timeout can only shorten the host request deadline.
+    ///
+    /// # Panics
+    /// Panics if a test host thread poisoned the timer lock.
+    pub fn deadline(&self) -> Deadline {
+        match self.guest_timeout.get() {
+            None => self.deadline,
+            Some(timer) => {
+                let (_, guest) = *timer.lock().unwrap();
+                if guest.remaining() < self.deadline.remaining() {
+                    guest
+                } else {
+                    self.deadline
+                }
+            }
+        }
     }
 
     fn clustered(agent: Agent<'a, 'b>, deadline: Deadline) -> Self {
@@ -270,6 +307,48 @@ impl<'a, 'b> Services<'a, 'b> {
         Ok(global)
     }
 
+    pub async fn install_shell(
+        &self,
+        realm: &Realm<'_, Self>,
+        grant: ShellGrant,
+    ) -> Result<(), ExecutionError<TryReserveError>> {
+        let (name, binding) = match grant {
+            ShellGrant::LimitedStack => {
+                self.limited_stack.store(true, Ordering::Release);
+                return Ok(());
+            }
+            ShellGrant::Timeout => ("$guestTimeout", function(1, TIMEOUT)),
+            ShellGrant::Share => ("$share", function(2, SHARE)),
+        };
+        pin!(realm.install(None, name, binding)).await?;
+        Ok(())
+    }
+
+    fn timeout(&self, arguments: &[Value]) -> HostResult {
+        let timer = self
+            .guest_timeout
+            .get_or_init(|| Mutex::new((-1.0, self.deadline)));
+        let mut timer = timer.lock().unwrap();
+        match arguments {
+            [] => HostResult::Return(Value::Number(timer.0)),
+            [Value::Number(seconds)] if seconds.is_finite() => {
+                if *seconds < 0.0 {
+                    *timer = (-1.0, self.deadline);
+                } else {
+                    let Ok(timeout) = Duration::try_from_secs_f64(*seconds) else {
+                        return HostResult::Error(ErrorKind::Range);
+                    };
+                    *timer = (
+                        *seconds,
+                        Deadline::new(timeout.min(self.deadline.remaining())),
+                    );
+                }
+                HostResult::Return(Value::Undefined)
+            }
+            _ => HostResult::Error(ErrorKind::Type),
+        }
+    }
+
     /// Allow requests after harness setup. Each load still requires a
     /// separate grant from this subject's in-memory fixture registry.
     pub fn enable_module_requests(&self) {
@@ -341,7 +420,7 @@ impl Host for Services<'_, '_> {
         // Checking the local clock first would bypass both during realm setup.
         let stopped = match &self.agent {
             Some(agent) => agent.cancelled(),
-            None => self.deadline.cancelled(),
+            None => self.deadline().cancelled(),
         };
         stopped || self.cancelled.load(Ordering::Acquire)
     }
@@ -441,8 +520,19 @@ impl ExtensionHost for Services<'_, '_> {
                 buffer: first,
                 key: call.arguments().get(1).copied(),
             },
-            // Test262 requires an exception when forced collection is unavailable.
-            GC => HostResult::Error(ErrorKind::Error),
+            GC => HostResult::CollectGarbage,
+            TIMEOUT => self.timeout(call.arguments()),
+            SHARE => match call.arguments() {
+                [Value::Object(_)] => HostResult::AliasLocalShared {
+                    previous: None,
+                    next: 0,
+                },
+                [Value::Object(_), Value::Object(_)] => HostResult::AliasLocalShared {
+                    previous: Some(0),
+                    next: 1,
+                },
+                _ => HostResult::Error(ErrorKind::Type),
+            },
             PRINT => {
                 // TODO(anp) Request guest ToString for non-string arguments.
                 let Value::String(id) = first else {
@@ -471,13 +561,31 @@ impl ExtensionHost for Services<'_, '_> {
 
 impl jillclimb_interpreter::ImportHost for Services<'_, '_> {
     type Imports = jillclimb_host::Imports;
+    const IMPORT_TYPE: bool = true;
 
     fn imports(&self) -> &Self::Imports {
         &self.module_requests
     }
 }
 
-jillclimb_host::implement_storage!(Services<'_, '_> => storage, jillclimb_host::Local::ADDRESSABLE_BYTES; entropy, clock, imports, realms, scripts);
+impl<C: Copy + Send> jillclimb_interpreter::StackHost<C> for Services<'_, '_> {
+    type Callers = Self;
+
+    fn frame_provider(&self) -> &Self::Callers {
+        self
+    }
+
+    fn call_limit(&self) -> Option<jillclimb_interpreter::CallLimit> {
+        self.limited_stack
+            .load(Ordering::Acquire)
+            .then_some(jillclimb_interpreter::CallLimit {
+                depth: 1024,
+                prototype: None,
+            })
+    }
+}
+
+jillclimb_host::implement_storage!(Services<'_, '_> => storage, jillclimb_host::Local::ADDRESSABLE_BYTES; entropy, clock, imports, realms, scripts, callers);
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub enum Signal {

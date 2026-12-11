@@ -302,10 +302,21 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
             }
             let Some(outer) = self.env.outer(scope)? else {
                 let object = self.global_object(scope)?;
-                let found = self
-                    .heap
-                    .lookup(self.host, self.budget, object, PropertyKey::String(name))?
-                    .is_some();
+                let found = match jillclimb_access::select(
+                    self.host,
+                    self.budget,
+                    self.heap,
+                    object,
+                    PropertyKey::String(name),
+                )? {
+                    jillclimb_access::Selection::Absent => false,
+                    jillclimb_access::Selection::Own(_) => true,
+                    jillclimb_access::Selection::Proxy(_)
+                    | jillclimb_access::Selection::Indexed(..)
+                    | jillclimb_access::Selection::Namespace(_) => {
+                        return Ok(Candidate::Global(r, object));
+                    }
+                };
                 return Ok(Candidate::Done(Reference {
                     name,
                     target: found.then_some(scope),
@@ -318,9 +329,33 @@ impl<H: HeapHost + EnvironmentAccess<EnvironmentError = <H as Host>::Error>> Bin
     fn resolve(&mut self, name: StringId) -> Result<Reference, Fault<H::Error>> {
         match self.resolve_from(self.scope, name)? {
             Candidate::Done(r) => Ok(r),
-            // Only the VM can run an unscopables getter.
-            Candidate::With(..) => Err(Fault::Unsupported),
+            // Only the VM can run a proxy trap or an unscopables getter.
+            Candidate::With(..) | Candidate::Global(..) => Err(Fault::Unsupported),
         }
+    }
+
+    /// Object environment operations can invoke guest code. A global
+    /// lexical binding takes precedence over the realm's object record.
+    pub fn object_environment(
+        &mut self,
+        reference: Reference,
+    ) -> Result<Option<ObjectId>, Fault<H::Error>> {
+        let Some(scope) = reference.target else {
+            return Ok(None);
+        };
+        if self.env.is_global(scope)?
+            && self
+                .env
+                .own(self.host, self.budget, scope, reference.name)?
+                .is_none()
+        {
+            return self.global_object(scope).map(Some);
+        }
+        self.env.with_object(scope)
+    }
+
+    pub fn global(&self) -> Result<ObjectId, Fault<H::Error>> {
+        self.global_object(self.scope)
     }
 
     /// Only an object environment introduced by with supplies a receiver
@@ -820,6 +855,7 @@ impl Reference {
 pub enum Candidate {
     Done(Reference),
     With(Reference, ObjectId),
+    Global(Reference, ObjectId),
 }
 
 enum Location {

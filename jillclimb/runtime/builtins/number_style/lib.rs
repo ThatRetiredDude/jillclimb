@@ -162,6 +162,13 @@ pub enum Precision {
     Less { fraction: Range, significant: Range },
 }
 
+impl Precision {
+    pub const COMPACT: Self = Self::More {
+        fraction: Range { min: 0, max: 0 },
+        significant: Range { min: 1, max: 2 },
+    };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Range {
     pub min: u8,

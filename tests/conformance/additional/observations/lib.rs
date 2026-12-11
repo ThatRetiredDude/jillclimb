@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use jillclimb_disputed_matches::DisputedMatches;
+use jillclimb_exceptions::Exceptions;
 use jillclimb_profile_worker::{Failure, Supervisor, Worker};
 use jillclimb_subject::{Error, Fault, Grants, Observed, Session, Subject};
 
@@ -77,15 +78,15 @@ impl Outcome {
         }
     }
 
-    // Keep raw observations. A later failed call leaves earlier matches
-    // unsettled. A failed final scan applies to the entire session.
+    // An interrupted session cannot establish a pass or a reviewed
+    // exception. Keep the original comparison in the failure detail.
     fn withhold_batch(&mut self, failure: &Self, complete: bool) {
-        if complete && (matches!(self, Self::Pass(_)) || matches!(failure, Self::Infrastructure(_)))
-        {
+        let compared = matches!(self, Self::Pass(_) | Self::Mismatch(_));
+        if complete && (compared || matches!(failure, Self::Infrastructure(_))) {
             *self = failure
                 .clone()
                 .with_detail(&format!("batch final check\nraw {self:?}"));
-        } else if matches!(self, Self::Pass(_)) {
+        } else if compared {
             *self = Self::Ambiguous(format!("later call failed with {failure:?}\nraw {self:?}"));
         } else {
             self.parts()
@@ -150,6 +151,7 @@ struct Inventory {
     strict: bool,
     expected_failure: Vec<bool>,
     disputed: DisputedMatches,
+    exceptions: Exceptions,
     assigned: Range<usize>,
 }
 
@@ -165,7 +167,8 @@ impl Inventory {
         }
         let baseline = fs::read_to_string(env::var("BASELINE")?)?;
         let disputed = DisputedMatches::new(disputes)?;
-        let expected_failure = validate(cases, &digest, &baseline, &disputed)?;
+        let exceptions = Exceptions::load()?;
+        let expected_failure = validate(cases, &digest, &baseline, &disputed, &exceptions)?;
         if !is_worker() {
             println!("{suite} count={count} digest={digest} ordinals={assigned:?} strict={strict}");
         }
@@ -173,6 +176,7 @@ impl Inventory {
             strict,
             expected_failure,
             disputed,
+            exceptions,
             assigned,
         })
     }
@@ -184,6 +188,7 @@ struct Report {
     next: usize,
     passes: usize,
     failures: usize,
+    excepted: usize,
     unexpected_passes: usize,
     unexpected_failures: usize,
     errors: usize,
@@ -202,6 +207,7 @@ impl Report {
             inventory,
             passes: 0,
             failures: 0,
+            excepted: 0,
             unexpected_passes: 0,
             unexpected_failures: 0,
             errors: 0,
@@ -225,10 +231,23 @@ impl Report {
             result = Outcome::Ambiguous(std::mem::take(detail));
         }
         let expected = self.inventory.expected_failure[index];
+        let declared = self.inventory.exceptions.contains(id);
         let (verdict, count) = match &result {
-            Outcome::Pass(_) if expected => ("XPASS", &mut self.unexpected_passes),
+            Outcome::Pass(_) if expected || declared => ("XPASS", &mut self.unexpected_passes),
             Outcome::Pass(_) => ("PASS", &mut self.passes),
             Outcome::Infrastructure(_) => ("ERROR", &mut self.errors),
+            // Match the exact escaped observation printed in results.tsv.
+            // Unsupported, incomplete and interrupted work is ineligible.
+            Outcome::Mismatch(detail) if declared => {
+                match self
+                    .inventory
+                    .exceptions
+                    .mismatch(id, &format!("{detail:?}"))
+                {
+                    Some(verdict) => (verdict, &mut self.excepted),
+                    None => ("FAIL", &mut self.unexpected_failures),
+                }
+            }
             Outcome::Mismatch(_)
             | Outcome::Unsupported(_)
             | Outcome::Ambiguous(_)
@@ -251,6 +270,7 @@ impl Report {
 
     fn finish(mut self) -> Result<()> {
         self.file.flush()?;
+        self.inventory.exceptions.report()?;
         println!(
             "PASS={} XPASS={} XFAIL={} FAIL={} ERROR={} outcomes={:?}",
             self.passes,
@@ -260,11 +280,20 @@ impl Report {
             self.errors,
             self.outcomes,
         );
-        if self.next != self.inventory.assigned.end || self.errors != 0 {
+        let recorded = self.passes
+            + self.failures
+            + self.excepted
+            + self.unexpected_passes
+            + self.unexpected_failures
+            + self.errors;
+        if self.next != self.inventory.assigned.end
+            || recorded != self.inventory.assigned.len()
+            || self.errors != 0
+        {
             return Err("missing or invalid observations".into());
         }
         if self.unexpected_passes != 0 || self.unexpected_failures != 0 {
-            return Err("observations differ from known failures".into());
+            return Err("observations differ from suite expectations".into());
         }
         if self.inventory.strict && self.failures != 0 {
             return Err("known failures remain".into());
@@ -347,6 +376,11 @@ pub fn call_batch<T, F>(
             failure = failure.with_detail(&detail);
         }
         if !prepared {
+            // No case ran. A guest throw during setup cannot give every
+            // remaining row an independently observed mismatch.
+            if let Outcome::Mismatch(detail) = failure {
+                failure = Outcome::Ambiguous(detail);
+            }
             replies.resize(rows.len(), failure.with_detail("shared batch setup failed"));
             break;
         }
@@ -540,6 +574,7 @@ fn validate<T>(
     digest: &str,
     baseline: &str,
     disputed: &DisputedMatches,
+    declared: &Exceptions,
 ) -> Result<Vec<bool>> {
     if !baseline.is_empty() && !baseline.ends_with('\n') {
         return Err("unterminated baseline entry".into());
@@ -568,12 +603,17 @@ fn validate<T>(
         }
         hash.update(id.as_bytes());
         hash.update(b"\n");
-        expected.push(default_failure != exceptions.remove(id.as_str()));
+        let failure = default_failure != exceptions.remove(id.as_str());
+        if declared.contains(id) && (failure || disputed.contains(id)) {
+            return Err(format!("overlapping exception: {id}").into());
+        }
+        expected.push(failure);
     }
     if let Some(id) = exceptions.first() {
         return Err(format!("unknown case in baseline {id:?}").into());
     }
     disputed.validate(|id| seen.contains(id))?;
+    declared.validate(|id| seen.contains(id))?;
     let actual = hash.finish();
     if actual != digest {
         return Err(format!("inventory digest {actual} differs from {digest}").into());

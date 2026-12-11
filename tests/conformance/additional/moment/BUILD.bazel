@@ -5,6 +5,8 @@ additional_suite(
     src = "test.rs",
     count = 431870,
     digest = "58310518f0924f840243a36139c619fef938424730440ce5e800dc067e5955d8",
+    fixtures = "@additional_moment",
     known_failures = [],
     shards = 16,
+    title = "Moment Timezone",
 )

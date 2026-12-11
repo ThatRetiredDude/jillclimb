@@ -119,6 +119,11 @@ impl Sort {
     {
         Ok(match step {
             jillclimb_array_compare::Step::Compared(order) => {
+                let order = if self.input.comparator.is_some() {
+                    order.reverse()
+                } else {
+                    order
+                };
                 Work::Merge(self, merge.accept(host, budget, registers, order)?)
             }
             jillclimb_array_compare::Step::Invoke(step) => {
@@ -236,14 +241,22 @@ impl Work {
                         resume,
                     },
                 ) => {
+                    // Ask whether the incoming value precedes the earlier
+                    // one. Ties still take the earlier run. Default string
+                    // conversions keep their left-to-right effect order.
+                    let (first, second) = if sort.input.comparator.is_some() {
+                        (right, left)
+                    } else {
+                        (left, right)
+                    };
                     let step = pin!(jillclimb_array_compare::begin(
                         host,
                         budget,
                         heap,
                         integers,
                         sort.input.comparator,
-                        left,
-                        right
+                        first,
+                        second
                     ))
                     .await?;
                     sort.compared(host, budget, registers, resume, step)?

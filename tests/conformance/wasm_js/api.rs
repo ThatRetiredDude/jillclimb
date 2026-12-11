@@ -180,4 +180,6 @@ fn api() {
     }
     assert_eq!(failed, 0, "WebAssembly JS API scripts failed");
     println!("{passed} WebAssembly JS API subtests passed");
+    let dir = env::var("TEST_UNDECLARED_OUTPUTS_DIR").unwrap();
+    fs::write(Path::new(&dir).join("subtests"), passed.to_string()).unwrap();
 }

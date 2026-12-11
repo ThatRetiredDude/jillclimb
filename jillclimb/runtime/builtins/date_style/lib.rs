@@ -90,7 +90,12 @@ impl Options {
                     && self.request.calendar == Calendar::Gregory
                     && matches!(
                         self.request.language,
-                        Language::English | Language::German | Language::AustrianGerman
+                        Language::English
+                            | Language::German
+                            | Language::AustrianGerman
+                            | Language::Italian
+                            | Language::Hindi
+                            | Language::Korean
                     )
                 {
                     Digits::Two
@@ -109,9 +114,13 @@ impl Options {
                     Language::German | Language::AustrianGerman | Language::Japanese,
                     Style::Short | Style::Medium
                 ) | (Language::Arabic | Language::EgyptianArabic, Style::Medium)
+                    | (Language::Italian, Style::Short)
             ) {
                 fields.month = Some(Month::Two);
                 fields.day = Some(Digits::Two);
+            }
+            if self.request.language == Language::Korean && style == Style::Medium {
+                fields.month = Some(Month::Numeric);
             }
             if style == Style::Full {
                 fields.weekday = Some(Name::Long);
@@ -334,7 +343,7 @@ impl Fields {
     fn match_widths(&mut self, settings: Settings) {
         let calendar = settings.calendar;
         let language = settings.language;
-        if language == Language::French
+        if matches!(language, Language::French | Language::Italian)
             && calendar == Calendar::Gregory
             && matches!(self.month, Some(Month::Numeric | Month::Two))
             && (self.day.is_some() || self.year.is_some())
@@ -345,9 +354,12 @@ impl Fields {
             }
         }
         if self.hour.is_some() && !settings.hour_cycle.is_twelve_hour() {
-            if language != Language::Japanese
-                && !(language == Language::Chinese && self.minute.is_none())
-            {
+            let standalone = self.minute.is_none()
+                && matches!(
+                    language,
+                    Language::Chinese | Language::Italian | Language::Korean
+                );
+            if language != Language::Japanese && !standalone {
                 self.hour = Some(Digits::Two);
             }
             self.day_period = None;

@@ -174,12 +174,11 @@ where
     if matches!(kind, Kind::ObjectBinding | Kind::ObjectPattern) {
         let node = pass.take(id)?;
         // RequireObjectCoercible precedes all key evaluations, even in {}.
-        let valid = pass.forward(Forward::Branch {
-            test: src,
-            when: Condition::NotNullish,
-        })?;
-        pass.emit(Instruction::RequireObject { src })?;
-        pass.patch(valid, pass.current())?;
+        let property = match first_property(pass, node)? {
+            Some(name) => pass.name(name)?,
+            None => pass.constant(Constant::Undefined)?,
+        };
+        pass.emit(Instruction::RequireCoercible { src, property })?;
         if let Some(item) = node.first_child {
             // In postorder the node before this pattern is its last child.
             // Only a rest property needs an exclusion list of saved keys.
@@ -198,8 +197,9 @@ where
         return Ok(());
     }
     if matches!(kind, Kind::ArrayBinding | Kind::ArrayPattern) {
-        let item = pass.take(id)?.first_child;
-        let elements = Elements::open(pass, src)?;
+        let node = pass.take(id)?;
+        let item = node.first_child;
+        let elements = Elements::open(pass, src, node.span.start, node.span.end)?;
         return pass.push(
             src,
             Step(Stage::Array {
@@ -477,4 +477,32 @@ where
         pass.push(dst, init)?;
     }
     Ok(())
+}
+
+// A diagnostic can name a static property without evaluating a
+// computed key, default, assignment reference or rest target.
+fn first_property<W, F>(
+    pass: &Pass<'_, W, F>,
+    node: Node,
+) -> Result<Option<Node>, Fault<Infallible>>
+where
+    W: Emitter,
+    F: Slot<Task>,
+{
+    let Some(first) = node.first_child else {
+        return Ok(None);
+    };
+    let property = pass.node(first)?;
+    if !matches!(property.kind, Kind::Property | Kind::Shorthand) {
+        return Ok(None);
+    }
+    let mut key = pass.node(property.first_child.ok_or(Fault::InvalidState)?)?;
+    if key.kind == Kind::DefaultValue {
+        key = pass.node(key.first_child.ok_or(Fault::InvalidState)?)?;
+    }
+    Ok(matches!(
+        key.kind,
+        Kind::PropertyName | Kind::String | Kind::Identifier | Kind::BindingIdentifier
+    )
+    .then_some(key))
 }

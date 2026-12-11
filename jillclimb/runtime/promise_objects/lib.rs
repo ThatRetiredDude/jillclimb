@@ -22,6 +22,32 @@ pub struct Capability {
 }
 
 impl Capability {
+    /// Install callbacks on the private, still-open evaluation promise of
+    /// a module whose dependencies have finished.
+    pub async fn module<H>(
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        promise: ObjectId,
+    ) -> Result<Self, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let ObjectKind::Promise(mut state) = heap.kind(promise)? else {
+            return Err(Fault::InvalidState);
+        };
+        let pair = Promise::new(promise).1;
+        if !state.claim(pair) {
+            return Err(Fault::InvalidState);
+        }
+        pin!(heap.reserve(host, budget, 9, 10)).await?;
+        let mut batch = heap.batch();
+        let callbacks = Functions::new(host, budget, &mut batch)?.callbacks(pair)?;
+        budget.check(host)?;
+        batch.commit();
+        Ok(Self { promise, callbacks })
+    }
+
     /// Reserve and publish an intrinsic promise and both resolving
     /// functions together when no other objects need staging.
     pub async fn intrinsic<H>(

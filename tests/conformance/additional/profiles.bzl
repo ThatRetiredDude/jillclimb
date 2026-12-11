@@ -26,3 +26,5 @@ PROFILES = [
     "instant_addition",
     "moment",
 ]
+
+STRICT_PROFILES = ["//tests/conformance/additional/%s:%s_strict" % (name, name) for name in PROFILES]

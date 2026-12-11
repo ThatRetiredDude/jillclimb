@@ -108,7 +108,7 @@ impl Scope {
                     entered = true;
                 }
                 if function {
-                    if statement.legacy != Legacy::RepeatedFunction {
+                    if !statement.legacy.repeated() {
                         let name = declared_name(pass, statement)?;
                         let kind = if self == Self::Script {
                             // Keep script declarations and their name constants
@@ -217,7 +217,7 @@ impl Scope {
                 jillclimb_lower_function::declaration(pass, src, statement, name)?;
                 let store = if self == Self::Script {
                     Instruction::StoreScriptFunction { name, src }
-                } else if self == Self::Block && statement.legacy != Legacy::RepeatedFunction {
+                } else if self == Self::Block && !statement.legacy.repeated() {
                     Instruction::Initialize { name, src }
                 } else {
                     Instruction::StoreName {
@@ -313,7 +313,7 @@ where
 {
     if matches!(
         node.legacy,
-        Legacy::GlobalVar | Legacy::BodyVar | Legacy::ExistingVar
+        Legacy::GlobalVar | Legacy::BodyVar | Legacy::ExistingVar | Legacy::RepeatedVar
     ) {
         let name = declared_name(pass, node)?;
         let src = pass.after(dst)?;

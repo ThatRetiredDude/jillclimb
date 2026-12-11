@@ -31,12 +31,22 @@ Each test or shard writes `test.outputs/results.tsv` under its directory in `baz
 
 - The fields are a zero-based ordinal, case ID, verdict, outcome and escaped observation. Combine a profile’s shards in ordinal order with one header. Compare both runs byte for byte.
 - Check every ordinal once, with no gaps. Each package’s `BUILD.bazel` pins the count and the SHA-256 of the ordered UTF-8 IDs, each followed by one newline. Each test validates the whole inventory and its baseline before running the assigned cases.
-- Start a new profile with `*` to expect failures. Use an explicit list of failing IDs or `*` followed by `!id` entries for the passing cases. An empty list expects every case to pass.
+- New profiles expect every case to pass. List exact bug IDs in `known_failures`. A legacy baseline can use `*` followed by `!id` entries for passing cases.
 - `PASS` and `XPASS` record an observed pass. `XFAIL` and `FAIL` record a failed comparison, unsupported or ambiguous result, quota exhaustion or timeout. `XPASS` and `FAIL` fail both targets until the baseline is reviewed. Strict also fails on `XFAIL`. `ERROR` means infrastructure failure. Errors, crashes, skipped tests and missing observations invalidate the run.
-- Review unexpected results against the original assertion. Preserve modern semantics and count conflicts as failures. A matching exception from a missing feature earns no credit.
+- [Reviewed exceptions](../../../README.md#reviewed-conformance-exceptions) identify an exact mismatch and a reason in the Bazel declaration. Both modes record `EXCEPTION` and `CONFLICT` as raw misses and include their reasons in `exceptions.tsv`. An unsupported or interrupted observation cannot match a declaration.
 - Shards with a disputed expectation also write `disputes.tsv`, keyed by case ID. It records the escaped observation, a reference and whether the dispute withheld a supported match. `results.tsv` already counts each dispute once. A withheld match is ambiguous. An existing miss or error retains its outcome.
 
-This rule also applies to Test262. The [class field grammar](https://tc39.es/ecma262/multipage/ecmascript-language-functions-and-classes.html#prod-FieldDefinition) passes the enclosing `Yield` and `Await` parameters to both the name and the initializer. Some Acorn and Test262 expectations give the initializer ordinary function grammar. See [the open specification question](https://github.com/tc39/ecma262/issues/3333) and [Jillclimb's behavior tests](../../suites/lower_class/test.rs).
+Acorn and Test262 agree about `await` and `yield` in class field initializers. Both profiles check their original expectations. See [the open specification question](https://github.com/tc39/ecma262/issues/3333) and [Jillclimb's behavior tests](../../suites/lower_class/test.rs). The SpiderMonkey profile likewise checks the original match and index assertions for [a search starting inside a surrogate pair](https://github.com/tc39/ecma262/issues/128).
+
+The [subject host](subject/lib.rs) bounds a single BigInt result at 2²⁷
+32-bit limbs. Individual shells select additional guest-visible bounds.
+[JavaScriptCore](jsc/test.rs) permits up to 8,192 live grammar frames in
+dynamic code. [Duktape](duktape/test.rs) uses a JSON nesting limit of 1,024
+and legacy quoting. [LibJS](libjs/test.rs) uses a bounded guest call stack
+with its own error prototype. These bounds produce catchable guest errors.
+Host allocation failure and incomplete execution still earn no credit.
+
+When an Acorn or regexpp negative specifies an older grammar for syntax supported today, the profile requires both rejection under the requested grammar and modern acceptance.
 
 ## Inventory
 
@@ -62,7 +72,7 @@ The linked manifests pin upstream revisions, file digests and notices. See each 
 | 16 | [`testfloat`](testfloat/pins.MODULE.bazel) | 139,392 | Berkeley TestFloat generated comparison, level 1 binary64 addition, multiplication and division |
 | 17 | [`go_big`](go_big/pins.MODULE.bazel) | 182 | Go math/big truncating division and bit operations |
 | 18 | [`cldr`](cldr/pins.MODULE.bazel) | 5,489 | CLDR locale canonicalization, maximization and region-favoring minimization |
-| 19 | [`uca`](uca/pins.MODULE.bazel) | 424,130 | Unicode 18 DUCET identical-strength order, non-ignorable and shifted |
+| 19 | [`uca`](uca/pins.MODULE.bazel) | 437,928 | Unicode 17 DUCET identical-strength order, non-ignorable and shifted |
 | 20 | [`icu4c`](icu4c/pins.MODULE.bazel) | 6 | ICU4C lowercase and uppercase casing records |
 | 21 | [`icu4x`](icu4x/pins.MODULE.bazel) | 8 | ICU4X plural categories and ECMA-402 ordering |
 | 22 | [`formatjs`](formatjs/pins.MODULE.bazel) | 19 | FormatJS notation composition, with unscored sign-display comparisons |

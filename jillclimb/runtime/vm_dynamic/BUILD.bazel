@@ -9,6 +9,7 @@ interpreter_library(
         "//jillclimb/runtime/bytecode",
         "//jillclimb/runtime/call",
         "//jillclimb/runtime/compile_permission",
+        "//jillclimb/runtime/constructor_prototype",
         "//jillclimb/runtime/cursor",
         "//jillclimb/runtime/dynamic",
         "//jillclimb/runtime/environment",
@@ -21,7 +22,6 @@ interpreter_library(
         "//jillclimb/runtime/policy",
         "//jillclimb/runtime/programs",
         "//jillclimb/runtime/text_primitive",
-        "//jillclimb/runtime/to_object",
         "//jillclimb/runtime/value",
     ],
 )

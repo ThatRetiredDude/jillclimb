@@ -125,6 +125,16 @@ where
         let places = count.saturating_sub(span.exponent).saturating_sub(1).max(0);
         let fraction = if places == 0 && options.trailing == TrailingZero::StripIfInteger {
             0
+        } else if power > 0
+            && base.exponent < 0
+            && span.exponent == 0
+            && options.style == Style::Percent
+            && matches!(options.notation, Notation::Compact(_))
+            && options.digits.precision() == Precision::COMPACT
+        {
+            // A percent coefficient that rounded up to the new compact
+            // unit keeps both significant digits (999.5% becomes 1.0K%).
+            places.max(1)
         } else {
             places.max(span.minimum)
         };

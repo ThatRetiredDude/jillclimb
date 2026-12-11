@@ -148,7 +148,7 @@ fn latin_letters() {
             }
             if order.usage() == Usage::Search {
                 check(settings, "각", "가ᄀ", Ordering::Equal);
-                check(settings, "l", "l·", Ordering::Less);
+                check(settings, "l", "l·", Ordering::Equal);
             }
         }
     }
@@ -281,7 +281,7 @@ fn japanese_contexts() {
 }
 
 /// Every adjacent pair must have the same order, including ties, as the keys in
-/// both CLDR 49 inventories. ECMA-402 stops before the fourth level.
+/// both CLDR 48.2 inventories. ECMA-402 stops before the fourth level.
 #[test]
 fn cldr_order() {
     for (name, ignore_punctuation) in [("NON_IGNORABLE", false), ("SHIFTED", true)] {
@@ -321,7 +321,7 @@ fn cldr_order() {
             previous_key = key;
             count += 1;
         }
-        assert_eq!(count, 210_186);
+        assert_eq!(count, if name == "SHIFTED" { 227_809 } else { 206_298 });
     }
 }
 
@@ -382,10 +382,16 @@ fn mappings() {
     check(base, "и\u{327}\u{306}", "и", Ordering::Greater);
     check(base, "и\u{301}\u{306}", "и", Ordering::Equal);
     check(base, "l·", "l", Ordering::Equal);
+    // CLDR 48.2 root search inherits the secondary weight of L + middle dot.
+    let search = Settings {
+        order: Order::search(Locale::English),
+        ..base
+    };
+    check(search, "l·", "l", Ordering::Equal);
     check(
         Settings {
-            order: Order::search(Locale::English),
-            ..base
+            sensitivity: Sensitivity::Accent,
+            ..search
         },
         "l·",
         "l",
@@ -592,9 +598,9 @@ fn numbers() {
         Ordering::Less,
     );
     check(Settings::default(), "file9", "file10", Ordering::Greater);
-    // Unicode 18 places the Omani rial just before the decimal digits.
-    check(settings, "\u{20c4}", "1", Ordering::Less);
-    check(Settings::default(), "\u{20c4}", "1", Ordering::Less);
+    // Unicode 17 places the Saudi riyal just before the decimal digits.
+    check(settings, "\u{20c1}", "1", Ordering::Less);
+    check(Settings::default(), "\u{20c1}", "1", Ordering::Less);
 }
 
 /// Sinhala special groups precede its reordered scripts. Search and the
@@ -715,8 +721,8 @@ fn korean_readings() {
 fn chinese_orders() {
     let xml = fs::read_to_string(env::var_os("CHINESE").unwrap()).unwrap();
     for (collation, count) in [
-        (Collation::Pinyin, 44_669),
-        (Collation::Stroke, 102_038),
+        (Collation::Pinyin, 44_470),
+        (Collation::Stroke, 102_037),
         (Collation::Zhuyin, 41_309),
     ] {
         let settings = Settings {
@@ -821,7 +827,7 @@ fn unihan_order() {
         }
         assert!(!range);
     }
-    assert_eq!(points.len(), 101_997);
+    assert_eq!(points.len(), 101_996);
     let settings = Settings {
         order: Order::new(Locale::Korean, Usage::SortBy(Collation::Unihan)).unwrap(),
         sensitivity: Sensitivity::Base,

@@ -320,10 +320,18 @@ pub fn frontmatter_lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().flat_map(|line| line.split('\r'))
 }
 
-/// Withhold credit for unobserved checks in positive tests. In this
-/// pin the compared globals are the same with and without the prelude.
-/// Probe any prerequisite apart from the unchanged subject.
+/// Withhold credit for unobserved checks in ordinary positive tests.
 pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<dyn Error>> {
+    skipped_checks_with(body, flags, "")
+}
+
+/// Probe prerequisites independently of the subject, with exactly the
+/// same optional shell globals. Setup alone never proves an assertion ran.
+pub fn skipped_checks_with(
+    body: &str,
+    flags: &[&str],
+    setup: &str,
+) -> Result<Option<String>, Box<dyn Error>> {
     let start = body.trim_start();
     let global = (start.starts_with("if")
         || (start.starts_with("function") && body.contains("&&")))
@@ -352,8 +360,16 @@ pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<
     let host = Probe(Deadline::default());
     let tree = run(parse(&host.0, body, options, &policy))?;
     let nodes = tree.nodes().ok_or("missing prerequisite syntax tree")?;
-    if methods && let Some(names) = declared_methods(body, nodes) {
+    let probe_realm = || -> Result<_, Box<dyn Error>> {
         let realm = Realm::new(&host, &policy);
+        if !setup.is_empty() {
+            let code = run(compile(&host.0, setup, options, &policy))?;
+            run(realm.execute(&code))?;
+        }
+        Ok(realm)
+    };
+    if methods && let Some(names) = declared_methods(body, nodes) {
+        let realm = probe_realm()?;
         let mut missing = Vec::new();
         for name in names {
             if !boolean_probe(&host, &realm, &policy, &Function(&name).source())? {
@@ -380,7 +396,7 @@ pub fn skipped_checks(body: &str, flags: &[&str]) -> Result<Option<String>, Box<
         return Ok(None);
     };
     let probe = format!("{prefix}\nif ({condition}) true; else false;");
-    let realm = Realm::new(&host, &policy);
+    let realm = probe_realm()?;
     if boolean_probe(&host, &realm, &policy, &probe)? {
         Ok(None)
     } else {

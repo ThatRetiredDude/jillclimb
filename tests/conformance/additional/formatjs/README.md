@@ -25,14 +25,9 @@ The host reads the expected strings from the fixture, including nonbreaking spac
 
 Each affix comparison constructs both standard and compact formatters. Each result needs a nonempty integer, NaN or infinity part according to the input, exactly one nonempty percent part and appropriate sign parts under [GetNumberFormatPattern](https://tc39.es/ecma402/#sec-getnumberformatpattern). Both formatters must report the requested locale, percent style, notation and sign option. If either resolves `ar-SS` to `ar`, the profile records even a matching pair as unsupported because the regional defaults can differ.
 
-## Compact rounding conflicts
+## Compact percent rounding
 
-With the English K and M patterns, two upstream expectations keep a redundant fractional digit. The compact [digit defaults](https://tc39.es/ecma402/#sec-setnumberformatdigitoptions) permit one significant digit. After percent scaling and the [carry to the next exponent](https://tc39.es/ecma402/#sec-computeexponent), [ToRawPrecision](https://tc39.es/ecma402/#sec-torawprecision) removes the optional zero. Jillclimb and the pinned Node and Bun produce the same shorter strings. Both IDs remain failures in the full denominator.
-
-| Case | Pinned expectation | Observed |
-| --- | --- | --- |
-| `notation-composition/round-9.995` | `1.0K%` | `1K%` |
-| `notation-composition/round-9999.5` | `1.0M%` | `1M%` |
+A carry to the next compact percent scale retains two significant digits under the default precision. For example, 999.5% becomes 1.0K%, while an exact 1000% becomes 1K%. This follows the pinned FormatJS examples. Explicit fraction or significant digit options and `trailingZeroDisplay` remain effective.
 
 ## Unscored zh-TW comparisons
 

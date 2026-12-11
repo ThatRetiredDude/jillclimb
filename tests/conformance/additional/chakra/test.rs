@@ -11,9 +11,23 @@ use std::collections::BTreeMap;
 use std::fs;
 
 use jillclimb_observations::{Outcome, Result, Sha256};
-use jillclimb_subject::{Error, Grants, Observed, Subject};
+use jillclimb_subject::{Error, ErrorKind, Grants, Observed, Subject};
 
 const SHELL: &str = "var WScript = { Echo: print, Arguments: [] }, console = { log: print };";
+const LOAD_SCRIPT: &str = r"
+    WScript.LoadScript = function (source, mode) {
+        if (typeof source !== 'string' || mode !== 'samethread') throw new TypeError();
+        const child = $newRealm();
+        if (child === globalThis || child.Array === Array) throw new Error();
+        child.$evalScript(source);
+        return child;
+    };
+";
+const SHIFT_STATE: &str = r"
+    Array.isArray(arr) && arr.length === 10 && !Object.hasOwn(arr, 0) &&
+    arr[0] === 'hello world' && arr[1] === 123 && arr[9] === 'p9' &&
+    Object.getOwnPropertyDescriptor(Object.prototype, '0').set === undefined
+";
 
 struct Script {
     source: String,
@@ -24,13 +38,21 @@ struct Script {
 impl Script {
     fn run(&self, subject: &Subject, framework: &str) -> Outcome {
         let grants = Grants {
-            eval: matches!(self.requirement, Requirement::Eval),
+            eval: matches!(
+                self.requirement,
+                Requirement::Eval | Requirement::SameThreadRealm
+            ),
             ..Grants::default()
         };
         let mut phase = "setup";
+        let mut read_only_shift = false;
         let run = subject.run(grants, |session| {
             session.install_streaming_print()?;
             session.script(SHELL)?;
+            if matches!(self.requirement, Requirement::SameThreadRealm) {
+                session.install_realm_factory()?;
+                session.script(LOAD_SCRIPT)?;
+            }
             if matches!(self.requirement, Requirement::Framework) {
                 // The script guards LoadScriptFile. Preload the real assertions
                 // in the same realm without granting a filesystem loader.
@@ -38,15 +60,19 @@ impl Script {
                 session.script(framework)?;
             }
             phase = "script";
-            session.script(&self.source)
+            let result = session.script(&self.source);
+            if matches!(self.requirement, Requirement::InheritedShift)
+                && matches!(&result, Err(Error::Throw(Some(ErrorKind::Type), _)))
+            {
+                read_only_shift = matches!(session.script(SHIFT_STATE)?, Observed::Boolean(true));
+            }
+            result
         });
         let outcome = match run.result {
-            // TODO(anp) Supply a distinct same-thread realm for LoadScript
-            // once the public host can grant it. Never substitute this realm.
-            result @ (Ok(_) | Err(Error::Throw(..)))
-                if matches!(self.requirement, Requirement::SameThreadRealm) =>
+            Err(Error::Throw(Some(ErrorKind::Type), _))
+                if read_only_shift && self.shift_prefix(&run.output) =>
             {
-                Outcome::Unsupported(format!("no WScript.LoadScript grant, result {result:?}"))
+                Outcome::Mismatch("TypeError writing inherited index 0 in case 8".into())
             }
             Err(error) => Outcome::from(error),
             Ok(completion) => {
@@ -55,7 +81,12 @@ impl Script {
                 let actual = lines(run.output.iter().copied().filter(|u| *u != 0));
                 let expected = lines(self.expected.encode_utf16());
                 let normal = format!("normal {completion:?}");
-                if actual != expected {
+                if actual != expected
+                    && matches!(completion, Observed::Object(_))
+                    && self.locale_length(&actual)
+                {
+                    Outcome::Mismatch("normal object, borrowed toLocaleString used length 4".into())
+                } else if actual != expected {
                     Outcome::Mismatch(format!("{normal}, expected {:?}", self.expected))
                 } else if matches!(self.requirement, Requirement::SpliceApply) {
                     // A missing apply could itself produce the expected TypeError
@@ -77,6 +108,30 @@ impl Script {
             jillclimb_observations::text(&run.output)
         ))
     }
+
+    fn shift_prefix(&self, actual: &[u16]) -> bool {
+        let expected = self.expected.replace("\r\n", "\n");
+        let Some((before, _)) = expected.split_once("Test case 8\n") else {
+            return false;
+        };
+        actual
+            .iter()
+            .copied()
+            .eq(before.encode_utf16().chain("Test case 8\n".encode_utf16()))
+    }
+
+    fn locale_length(&self, actual: &[u16]) -> bool {
+        if !matches!(self.requirement, Requirement::TypedLocale) {
+            return false;
+        }
+        let expected = self.expected.replace("\r\n", "\n");
+        let slot = "\n0.00,31.00\n";
+        expected.matches(slot).count() == 1
+            && actual
+                .iter()
+                .copied()
+                .eq(expected.replace(slot, "\n0,31,,\n").encode_utf16())
+    }
 }
 
 enum Requirement {
@@ -85,6 +140,8 @@ enum Requirement {
     Framework,
     SameThreadRealm,
     SpliceApply,
+    InheritedShift,
+    TypedLocale,
 }
 
 // test/runtests.py replaces CR+LF by LF on both streams. Bare CR, empty
@@ -202,6 +259,8 @@ fn profile() -> Result<()> {
             "array_init.js" | "array_init2.js" => Requirement::Eval,
             "array_splice_515632.js" => Requirement::Framework,
             "shift_unshift.js" => Requirement::SameThreadRealm,
+            "protoLookupWithGetters.js" => Requirement::InheritedShift,
+            "toLocaleString.js" => Requirement::TypedLocale,
             "array_splice.js" | "array_splice_double.js" => Requirement::SpliceApply,
             _ => Requirement::None,
         };
@@ -214,6 +273,34 @@ fn profile() -> Result<()> {
     }
     let subject = Subject::new()?;
     jillclimb_observations::run(cases, |case| case.run(&subject, &framework))
+}
+
+/// Only the explicit same-thread grant can create a global, run a script,
+/// and preserve lexical bindings without leaking them into its parent.
+#[test]
+fn load_script() -> Result<()> {
+    let subject = Subject::new()?;
+    let script = Script {
+        source: r#"
+            const child = WScript.LoadScript("'use strict'; let x = 6; var y = 7;", 'samethread');
+            WScript.Echo(child.eval("x * y"), child.y, typeof x, typeof y);
+            const other = WScript.LoadScript("", 'samethread');
+            WScript.Echo(other.Array !== child.Array, other.eval('typeof x'));
+            try { WScript.LoadScript("", 'otherthread'); }
+            catch (e) { WScript.Echo(e instanceof TypeError); }
+        "#
+        .into(),
+        expected: "42 7 undefined undefined\ntrue undefined\ntrue\n".into(),
+        requirement: Requirement::SameThreadRealm,
+    };
+    let outcome = script.run(&subject, "");
+    assert!(matches!(outcome, Outcome::Pass(_)), "{outcome:?}");
+    let run = subject.run(Grants::default(), |session| {
+        assert!(session.install_realm_factory().is_err());
+        session.script("typeof $newRealm === 'undefined'")
+    });
+    assert!(matches!(run.result, Ok(Observed::Boolean(true))));
+    Ok(())
 }
 
 /// Echo preserves blank lines, ordered string-hint conversion and partial output.
@@ -259,6 +346,46 @@ fn incomplete_or_different_output() -> Result<()> {
         let outcome = script.run(&subject, "");
         assert!(matches!(outcome, Outcome::Mismatch(_)), "{outcome:?}");
     }
+    Ok(())
+}
+
+/// The original shift throws in case 8. Run the rest separately, catching
+/// each case 11 `TypeError` so later operations can observe partial writes.
+/// V8 and `JavaScriptCore` agree on this transcript, including seven throws.
+#[test]
+fn inherited_writes_after_shift() -> Result<()> {
+    let path = jillclimb_observations::upstream()?.join("test/Array/protoLookupWithGetters.js");
+    let script = fs::read_to_string(path)?;
+    let (_, tail) = script
+        .split_once("write(\"Test case 9\");")
+        .ok_or("missing case 9")?;
+    let mut source = String::from("function write(value) { print(value); }\n");
+    let mut guard = false;
+    let mut operations = 0;
+    for line in tail.lines() {
+        guard |= line == "write(\"Test case 11\");";
+        if guard && line.starts_with("arr.") {
+            source.push_str("try { ");
+            source.push_str(line);
+            source.push_str(
+                " } catch (e) { if (!(e instanceof TypeError)) throw e; write('TypeError'); }",
+            );
+            operations += 1;
+        } else {
+            source.push_str(line);
+        }
+        source.push('\n');
+    }
+    assert_eq!(operations, 9);
+    let run = Subject::new()?.run(Grants::default(), |session| {
+        session.install_streaming_print()?;
+        session.script(&source)
+    });
+    assert!(run.result.is_ok(), "{:?}", run.result);
+    assert_eq!(
+        String::from_utf16(&run.output)?,
+        include_str!("inherited.txt")
+    );
     Ok(())
 }
 

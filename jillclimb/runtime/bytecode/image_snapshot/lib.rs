@@ -7,6 +7,7 @@ use jillclimb_errors::BytecodeError;
 use jillclimb_policy::{Budget, Fault, Host, Limit, Resource};
 use jillclimb_sections::{BYTECODE_VERSION, CompileOptions, Goal, Image, Layout, Sections};
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
+use jillclimb_utf16::SourceEncoding;
 
 /// Holds the declared verification cost separately from the recomputed one.
 pub struct Header {
@@ -26,8 +27,9 @@ impl Header {
         if decoder.u32()? != BYTECODE_VERSION {
             return Err(SnapshotError::Version);
         }
+        let format = decoder.u8()?;
         let options = CompileOptions {
-            goal: match decoder.u8()? {
+            goal: match format & 0x7f {
                 0 => Goal::Script,
                 1 => Goal::Module,
                 2 => Goal::Eval,
@@ -47,8 +49,11 @@ impl Header {
             module_entries: decoder.u32()?,
         };
         let work = decoder.size()?;
-        let image =
+        let mut image =
             Image::new(source, layout, sections).ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
+        if format & 0x80 != 0 {
+            image.encoding = SourceEncoding::Surrogates;
+        }
         if !image.valid_for(options.goal) {
             return Err(Fault::Bytecode(BytecodeError::Encoding).into());
         }
@@ -115,11 +120,16 @@ where
 {
     let bytes = image.view(bytes).ok_or(Fault::Capacity)?;
     encoder.u32(BYTECODE_VERSION)?;
-    encoder.u8(match options.goal {
-        Goal::Script => 0,
-        Goal::Module => 1,
-        Goal::Eval => 2,
-    })?;
+    let format = match image.encoding {
+        SourceEncoding::Utf8 => 0,
+        SourceEncoding::Surrogates => 0x80,
+    };
+    encoder.u8(format
+        | match options.goal {
+            Goal::Script => 0,
+            Goal::Module => 1,
+            Goal::Eval => 2,
+        })?;
     encoder.flag(options.strict)?;
     encoder.size(image.source)?;
     encoder.u32(image.layout.registers)?;

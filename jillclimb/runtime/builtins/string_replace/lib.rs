@@ -154,6 +154,11 @@ impl Replace<'_> {
             };
         }
         self.render(host, budget, strings, &mut plan, None, None)?;
+        if u32::try_from(plan.written).is_err() {
+            return Ok(WorkStep::Run(CallStep::Complete(BuiltinStep::Error(
+                ErrorKind::Range,
+            ))));
+        }
         pin!(heap.reserve(host, budget, 1, plan.written)).await?;
         // A string writer cannot suspend. Pay for its measured repeat searches
         // before entering it and check the count even if a storage view changes.

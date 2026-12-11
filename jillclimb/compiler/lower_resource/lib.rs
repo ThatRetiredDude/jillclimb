@@ -119,7 +119,10 @@ impl Records {
                 when: Condition::Nullish,
             })?
         };
-        pass.emit(Instruction::RequireObject { src })?;
+        pass.emit(Instruction::RequireObject {
+            src,
+            kind: jillclimb_lower_core::ObjectCheck::Object,
+        })?;
         let temp = pass.after(Register(self.body.0.max(src.0)))?;
         get_method(pass, temp, src, asynchronous)?;
         if let Some(fallback) = record.fallback {

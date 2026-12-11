@@ -83,8 +83,8 @@ impl Ideographs {
             assert!(contexts.insert(key, vec![first, second]).is_none());
         }
         let counts = match kind {
-            "pinyin" => (44_669, 26),
-            "stroke" => (102_038, 53),
+            "pinyin" => (44_470, 26),
+            "stroke" => (102_037, 53),
             "zhuyin" => (41_309, 36),
             _ => panic!("Unknown CLDR Chinese order"),
         };
@@ -139,7 +139,7 @@ impl Ideographs {
             }
         }
         assert!(resets.next().is_none());
-        assert_eq!((points.len(), contexts.len()), (101_997, 214));
+        assert_eq!((points.len(), contexts.len()), (101_996, 214));
         Self {
             points,
             contexts,

@@ -17,6 +17,32 @@ fn script(source: &str) -> Program<Vec<u8>> {
     .unwrap()
 }
 
+/// Fold pure Number addition even in a labelled statement. Preserve
+/// grouping, the original source and observable operand coercions.
+#[test]
+fn fold_number_addition() {
+    let source = "() => { tag: 0x5 + 0b11; }";
+    let program = script(source);
+    assert_eq!(program.source(), Some(source));
+    let bounds = program.bounds(Some(FunctionId(0))).unwrap();
+    let mut folded = false;
+    for pc in bounds.start.0..bounds.end.0 {
+        let op = program.instruction(Target(pc)).unwrap();
+        assert!(!matches!(op, Instruction::Binary { .. }));
+        if let Instruction::LoadConstant { constant, .. } = op {
+            folded |= matches!(program.constant(constant), Some(Constant::Number(8.0)));
+        }
+    }
+    assert!(folded);
+    let code = script(
+        "let n = 0, obj = { valueOf() { ++n; return 'a'; } };\
+         1 + 2 + obj === '3a' && 1 + (2 + obj) === '12a' && n === 2 &&\
+         0.1 + 0.2 === 0.30000000000000004 && 1e308 + 1e308 === Infinity",
+    );
+    let realm = Realm::new(&Local, &Policy::default());
+    assert_eq!(run(realm.execute(&code)).unwrap(), Value::Boolean(true));
+}
+
 /// Sparse indices, shorthand reads, computed keys and prototype inheritance
 /// are observable through ordinary property access in a fresh realm.
 #[test]

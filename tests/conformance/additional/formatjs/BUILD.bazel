@@ -5,8 +5,7 @@ additional_suite(
     src = "test.rs",
     count = 19,
     digest = "c81f7ac4d3cba706b6c3d787719990d5a343ae6cff0f51f75d79bc2ec3d9a755",
-    known_failures = [
-        "notation-composition/round-9.995",
-        "notation-composition/round-9999.5",
-    ],
+    fixtures = "@additional_formatjs",
+    known_failures = [],
+    title = "FormatJS NumberFormat",
 )

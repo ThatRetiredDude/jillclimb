@@ -240,9 +240,24 @@ impl Verifier<'_> {
                 error: left,
                 suppressed: right,
             } => register(dst) && register(left) && register(right),
+            Instruction::RequireCoercible { src, property } => {
+                register(src)
+                    && matches!(
+                        self.constant(property),
+                        Some(Constant::Undefined | Constant::String(_))
+                    )
+            }
+            Instruction::PatternNext { src, start, end } => {
+                register(src)
+                    && start < end
+                    && self
+                        .bytes
+                        .get(..self.image.source)
+                        .is_some_and(|source| valid_span(start, end, source))
+            }
             Instruction::RequireCallable { src }
             | Instruction::BindThis { src }
-            | Instruction::RequireObject { src }
+            | Instruction::RequireObject { src, .. }
             | Instruction::Throw { src } => register(src),
             Instruction::Return { src } => {
                 if region.in_generator_prelude() {
@@ -590,7 +605,7 @@ where
     for slot in functions {
         budget.poll(host).map_err(Stop::fault)?;
         let function = Function::decode(slot).ok_or(Fault::Bytecode(BytecodeError::Encoding))?;
-        if !valid_span(function, source)
+        if !valid_span(function.source_start, function.source_end, source)
             || (function.kind.is_class() && !function.strict)
             || (function.kind == FunctionKind::Initializer
                 && (!function.strict || function.length != 0 || function.name.is_some()))
@@ -620,7 +635,7 @@ where
     Ok(verifier.analysis)
 }
 
-fn valid_span(function: Function, source: &[u8]) -> bool {
+fn valid_span(start: u32, end: u32, source: &[u8]) -> bool {
     // Source was copied from a str. Only the two endpoints can split
     // a UTF-8 sequence; scanning overlapping bodies would be quadratic.
     let boundary = |pos: u32| {
@@ -632,9 +647,7 @@ fn valid_span(function: Function, source: &[u8]) -> bool {
                 .get(offset)
                 .is_some_and(|byte| !matches!(byte, 0x80..=0xbf))
     };
-    function.source_start <= function.source_end
-        && boundary(function.source_start)
-        && boundary(function.source_end)
+    start <= end && boundary(start) && boundary(end)
 }
 
 /// Bytecode and a restored private definition must agree on anonymity,

@@ -35,7 +35,7 @@ const CTOR: ObjectId = ObjectId::new(5);
 const LOAD: Import = Import {
     promise: A,
     referrer: 0,
-    specifier: StringId::new(0),
+    name: jillclimb_value::ModuleName::source(StringId::new(0)),
 };
 
 #[derive(Default)]
@@ -1086,7 +1086,7 @@ fn pending_imports(host: &Store, policy: &Policy) -> Instance {
         let load = Import {
             promise: id,
             referrer: 5,
-            specifier,
+            name: jillclimb_value::ModuleName::source(specifier),
         };
         ready(instance.jobs.reserve(host, &mut instance.budget)).unwrap();
         instance

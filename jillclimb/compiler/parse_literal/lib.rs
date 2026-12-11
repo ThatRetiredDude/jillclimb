@@ -291,7 +291,16 @@ impl<H: Cancellation> Resolver<'_, H> {
             item = child.next;
             if matches!(child.kind, Kind::Spread | Kind::Rest) {
                 if item.is_some() || node.trailing_comma {
+                    if node.kind == Kind::ArrayPattern {
+                        return Err(diagnostic(child, GrammarSyntax::ArrayRestComma).into());
+                    }
                     return Err(invalid(child).into());
+                }
+                if node.kind == Kind::ArrayPattern {
+                    let target = self.node(first(child)?)?;
+                    if target.kind == Kind::Assignment && self.token(target)? == "=" {
+                        return Err(diagnostic(target, GrammarSyntax::ArrayRestInitializer).into());
+                    }
                 }
                 self.classify(id, Kind::Rest)?;
                 // Object rest requires a single name or simple reference.
@@ -365,8 +374,8 @@ impl<H: Cancellation> Resolver<'_, H> {
             }
             (_, Kind::Member) => return Ok(()),
             (_, Kind::Identifier) => {
-                if node.strict && (self.name(node, "eval")? || self.name(node, "arguments")?) {
-                    return Err(invalid(node).into());
+                if node.strict {
+                    self.strict_target(node)?;
                 }
                 return Ok(());
             }
@@ -381,10 +390,37 @@ impl<H: Cancellation> Resolver<'_, H> {
                 return Ok(());
             }
             _ if iteration => return Err(diagnostic(node, GrammarSyntax::InvalidForTarget).into()),
+            (Target::Pattern, _) => {
+                return Err(diagnostic(node, GrammarSyntax::InvalidPatternTarget).into());
+            }
             _ => return Err(invalid(node).into()),
         };
         self.classify(id, kind)?;
         Ok(())
+    }
+
+    fn strict_target(&mut self, node: Node) -> Result<(), ParseError<Infallible>> {
+        let eval = self.name(node, "eval")?;
+        if !eval && !self.name(node, "arguments")? {
+            return Ok(());
+        }
+        let shorthand_initializer = if let Some(parent) = node.parent {
+            let parent = self.node(parent)?;
+            parent.kind == Kind::DefaultValue
+                && self.node(parent.parent.ok_or(Error::InvalidState)?)?.kind == Kind::Shorthand
+        } else {
+            false
+        };
+        let cause = if eval {
+            GrammarSyntax::StrictEval {
+                shorthand_initializer,
+            }
+        } else {
+            GrammarSyntax::StrictArguments {
+                shorthand_initializer,
+            }
+        };
+        Err(diagnostic(node, cause).into())
     }
 }
 
@@ -429,7 +465,10 @@ where
         if let Some(rejected) = &resolver.invalid_yield
             && index <= rejected.first
         {
-            return Err(ParseError::Syntax(rejected.offset));
+            return Err(ParseError::Grammar {
+                offset: rejected.offset,
+                cause: GrammarSyntax::InvalidPatternTarget,
+            });
         }
     }
     Ok(())

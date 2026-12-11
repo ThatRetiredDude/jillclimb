@@ -18,10 +18,17 @@ pub struct Elements {
     iterator: Register,
     done: Register,
     handler: Handler,
+    start: u32,
+    end: u32,
 }
 
 impl Elements {
-    pub fn open<W, F>(pass: &mut Pass<'_, W, F>, src: Register) -> Result<Self, Fault<Infallible>>
+    pub fn open<W, F>(
+        pass: &mut Pass<'_, W, F>,
+        src: Register,
+        start: u32,
+        end: u32,
+    ) -> Result<Self, Fault<Infallible>>
     where
         W: Emitter,
         F: Slot<Task>,
@@ -31,7 +38,7 @@ impl Elements {
         let done = pass.after(next)?;
         let scratch = pass.after(done)?;
         pass.emit(Instruction::Move { dst: iterator, src })?;
-        Protocol::new(pass, iterator, scratch)?.open()?;
+        Protocol::new(pass, iterator, scratch)?.pattern().open()?;
         pass.load(done, Constant::Boolean(false))?;
         let scopes = pass.scopes()?;
         let handler = pass.handler(scratch, scopes)?;
@@ -39,6 +46,8 @@ impl Elements {
             iterator,
             done,
             handler,
+            start,
+            end,
         })
     }
 
@@ -120,7 +129,9 @@ impl Elements {
         })?;
         pass.patch(normal, pass.current())?;
         let skip = self.if_done(pass)?;
-        Protocol::new(pass, self.iterator, self.scratch())?.close()?;
+        Protocol::new(pass, self.iterator, self.scratch())?
+            .pattern()
+            .close()?;
         pass.patch(skip, pass.current())
     }
 
@@ -139,7 +150,9 @@ impl Elements {
         let skip = self.if_done(pass)?;
         pass.load(self.done, Constant::Boolean(true))?;
         let callee = pass.after(pending)?;
-        Protocol::new(pass, self.iterator, callee)?.close()?;
+        Protocol::new(pass, self.iterator, callee)?
+            .pattern()
+            .close()?;
         pass.patch(skip, pass.current())
     }
 
@@ -157,7 +170,15 @@ impl Elements {
         let result = value.unwrap_or_else(|| self.scratch());
         let callee = pass.after(result)?;
         pass.load(self.done, Constant::Boolean(true))?;
-        let mut protocol = Protocol::new(pass, self.iterator, callee)?;
+        // Empty patterns acquire and close without checking next. After
+        // this point a failed step must not close the iterator again.
+        let src = pass.after(self.iterator)?;
+        pass.emit(Instruction::PatternNext {
+            src,
+            start: self.start,
+            end: self.end,
+        })?;
+        let mut protocol = Protocol::new(pass, self.iterator, callee)?.pattern();
         let exhausted = protocol.advance(result)?;
         if value.is_some() {
             protocol.value(result)?;

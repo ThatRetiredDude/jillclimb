@@ -7,6 +7,7 @@ use jillclimb_array_length::Step;
 use jillclimb_call::BuiltinStep::{Error, Return, Throw};
 use jillclimb_call::CallStep::Complete;
 use jillclimb_call::{Arguments, CallStep, ErrorKind};
+use jillclimb_error_object::{Diagnostic, TypeMessage};
 use jillclimb_heap::{Heap, HeapHost, KeyBuilder, Keys, ProxySlots};
 use jillclimb_intrinsic::ReflectMethod;
 use jillclimb_key_list::{Array, List};
@@ -100,21 +101,27 @@ impl Phase {
             }
             Self::Target(report, extensible) => {
                 let keys = Array::new(heap, value)?;
-                let count = usize::try_from(keys.length()).map_err(|_| Fault::Overflow)?;
-                let valid = extensible || count == report.list.length();
                 let check = Check {
                     report,
                     keys,
                     extensible,
-                    valid,
+                    missing: None,
                 };
                 pin!(check.next(host, budget, heap)).await
             }
             Self::Descriptor(mut check, key) => {
                 let descriptor = jillclimb_proxy_trap::descriptor(host, budget, heap, value)?;
-                let required = !check.extensible || descriptor.is_some_and(|d| !d.configurable);
-                if required && !check.report.list.contains(host, budget, heap, key)? {
-                    check.valid = false;
+                let fixed = descriptor.is_some_and(|d| !d.configurable);
+                if (fixed || !check.extensible)
+                    && !check.report.list.contains(host, budget, heap, key)?
+                {
+                    // §10.5.11 checks all non-configurable keys first,
+                    // preserving the original order within both groups.
+                    if fixed && !matches!(check.missing, Some(Missing::Fixed(_))) {
+                        check.missing = Some(Missing::Fixed(key));
+                    } else if check.missing.is_none() {
+                        check.missing = Some(Missing::Configurable(key));
+                    }
                 }
                 pin!(check.next(host, budget, heap)).await
             }
@@ -190,7 +197,11 @@ impl Read {
         if let Some(value) = returned {
             // CreateListFromArrayLike rejects the first non-key immediately.
             let Some(key) = PropertyKey::from_value(value) else {
-                return Ok(TYPE_ERROR);
+                let message = Diagnostic::Type(
+                    "Proxy handler's ownKeys trap violates invariant: the type of each result list element is either String or Symbol",
+                );
+                let id = pin!(message.create(host, budget, heap)).await?;
+                return Ok(Complete(Throw(Value::Object(id))));
             };
             pin!(self.builder.push(host, budget, heap, key)).await?;
             self.index = self.index.checked_add(1).ok_or(Fault::Overflow)?;
@@ -234,7 +245,13 @@ struct Check {
     report: Report,
     keys: Array,
     extensible: bool,
-    valid: bool,
+    missing: Option<Missing>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Missing {
+    Fixed(PropertyKey),
+    Configurable(PropertyKey),
 }
 
 impl Check {
@@ -257,11 +274,66 @@ impl Check {
                 Resume(Phase::Descriptor(self, key)),
             );
         }
-        if !self.valid {
-            return Ok(TYPE_ERROR);
+        if let Some(message) = self.violation(host, budget, heap)? {
+            // A target key can be a private symbol. Its description is
+            // not an identifier and must not escape through a diagnostic.
+            let id = if matches!(message.value, Value::Symbol(_)) {
+                let detail = Diagnostic::Type(
+                    "Proxy handler's ownKeys trap violates invariant for a Symbol key",
+                );
+                pin!(detail.create(host, budget, heap)).await?
+            } else {
+                pin!(message.create(host, budget, heap)).await?
+            };
+            return Ok(Complete(Throw(Value::Object(id))));
         }
         let array = pin!(self.report.list.publish(host, budget, heap)).await?;
         Ok(Complete(Return(Value::Object(array))))
+    }
+
+    fn violation<H>(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &Heap<H>,
+    ) -> Result<Option<TypeMessage>, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let after = "' of non-extensible object";
+        match self.missing {
+            Some(Missing::Fixed(key)) => {
+                return Ok(Some(TypeMessage {
+                    before: "Proxy handler's ownKeys trap violates invariant: cannot skip non-configurable property '",
+                    value: key.value(),
+                    after: "'",
+                }));
+            }
+            Some(Missing::Configurable(key)) => {
+                return Ok(Some(TypeMessage {
+                    before: "Proxy handler's ownKeys trap violates invariant: cannot skip property '",
+                    value: key.value(),
+                    after,
+                }));
+            }
+            None => {}
+        }
+        let count = usize::try_from(self.keys.length()).map_err(|_| Fault::Overflow)?;
+        if self.extensible || count == self.report.list.length() {
+            return Ok(None);
+        }
+        // On the error path only, find the first extra key in trap order.
+        let mut keys = self.report.list.keys();
+        while let Some(key) = keys.next(host, budget, heap)? {
+            if !self.keys.contains(host, budget, heap, key)? {
+                return Ok(Some(TypeMessage {
+                    before: "Proxy handler's ownKeys trap violates invariant: cannot report new property '",
+                    value: key.value(),
+                    after,
+                }));
+            }
+        }
+        Err(Fault::InvalidState)
     }
 }
 

@@ -51,8 +51,17 @@ pub enum Legacy {
     BodyVar,
     /// Use the lexical binding already created for an earlier block function.
     RepeatedFunction,
+    /// The block also has a legacy var. Assign it on each declaration
+    /// that actually runs, including in separate switch clauses.
+    RepeatedVar,
     /// A later var-scoped function replaces this one, even in strict code.
     Overridden,
+}
+
+impl Legacy {
+    pub const fn repeated(self) -> bool {
+        matches!(self, Self::RepeatedFunction | Self::RepeatedVar)
+    }
 }
 
 /// One-based internally to keep optional syntax links four bytes wide.

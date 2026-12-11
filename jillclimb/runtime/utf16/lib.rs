@@ -4,6 +4,92 @@
 
 use core::fmt::{self, Write};
 use core::slice;
+use core::str::Chars;
+
+/// The lexer needs scalar text and stable byte offsets. For guest source
+/// containing lone surrogates, reserve 2048 supplementary private-use
+/// scalars. Like surrogates, none can form an identifier or delimiter.
+/// Encode a genuine scalar in that range as its two surrogate code units.
+/// Only raw source uses this mapping. Unicode escapes retain their value.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SourceEncoding {
+    #[default]
+    Utf8,
+    Surrogates,
+}
+
+impl SourceEncoding {
+    pub fn marker(unit: u16) -> Option<char> {
+        match unit {
+            0xd800..=0xdfff => char::from_u32(0xf_0000 | u32::from(unit & 0x7ff)),
+            _ => None,
+        }
+    }
+
+    pub fn point(self, scalar: char) -> u32 {
+        let value = u32::from(scalar);
+        match (self, value) {
+            (Self::Surrogates, 0xf_0000..=0xf_07ff) => 0xd800 | (value & 0x7ff),
+            _ => value,
+        }
+    }
+
+    pub const fn text(self, spelling: &str) -> SourceText<'_> {
+        SourceText {
+            spelling,
+            encoding: self,
+        }
+    }
+}
+
+/// A lexer's byte view together with the interpretation of its raw scalars.
+#[derive(Clone, Copy)]
+pub struct SourceText<'a> {
+    pub spelling: &'a str,
+    pub encoding: SourceEncoding,
+}
+
+impl<'a> SourceText<'a> {
+    pub fn units(self) -> SourceUnits<'a> {
+        SourceUnits {
+            chars: self.spelling.chars(),
+            encoding: self.encoding,
+            pending: None,
+        }
+    }
+}
+
+impl<'a, T: AsRef<str> + ?Sized> From<&'a T> for SourceText<'a> {
+    fn from(text: &'a T) -> Self {
+        SourceEncoding::Utf8.text(text.as_ref())
+    }
+}
+
+#[derive(Clone)]
+pub struct SourceUnits<'a> {
+    chars: Chars<'a>,
+    encoding: SourceEncoding,
+    pending: Option<u16>,
+}
+
+impl Iterator for SourceUnits<'_> {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(low) = self.pending.take() {
+            return Some(low);
+        }
+        let scalar = self.chars.next()?;
+        if let Ok(unit) = u16::try_from(self.encoding.point(scalar)) {
+            return Some(unit);
+        }
+        let mut pair = [0; 2];
+        scalar.encode_utf16(&mut pair);
+        let [high, low] = pair;
+        self.pending = Some(low);
+        Some(high)
+    }
+}
 
 /// A Unicode code point, including surrogate code points.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

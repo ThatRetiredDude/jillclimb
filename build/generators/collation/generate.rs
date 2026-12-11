@@ -24,13 +24,13 @@ struct Table {
 
 impl Table {
     fn parse(allkeys: &str) -> Self {
-        assert!(allkeys.lines().any(|line| line == "@version 18.0.0"));
+        assert!(allkeys.lines().any(|line| line == "@version 17.0.0"));
         let mut entries = BTreeMap::new();
         for line in allkeys.lines() {
             let line = line.split('#').next().unwrap().trim();
             // The runtime derives implicit weights for the assigned points
             // in each siniform range according to UTS #10 table 16.
-            if line.is_empty() || line == "@version 18.0.0" || line.starts_with("@implicitweights ")
+            if line.is_empty() || line == "@version 17.0.0" || line.starts_with("@implicitweights ")
             {
                 continue;
             }
@@ -70,12 +70,32 @@ impl Table {
         }
     }
 
-    /// Share the untailored trie and its order-preserving ranks only if
-    /// both sources have the same keys and significant weights. A few
-    /// DUCET musical symbols have extra, completely ignorable elements.
-    fn share_ducet(&mut self, ducet: Self) {
+    /// CLDR adds Tibetan contractions and two noncharacters to DUCET.
+    /// Keep whole prefixes for those overrides so longest-match lookup
+    /// sees every alternative. Verify all shared significant weights.
+    fn share_ducet(&mut self, ducet: Self) -> Self {
+        let prefixes: BTreeSet<_> = self
+            .entries
+            .keys()
+            .filter(|k| !ducet.entries.contains_key(*k))
+            .map(|k| k[0])
+            .collect();
+        let mut overrides = Self::default();
+        self.entries.retain(|key, entry| {
+            if prefixes.contains(&key[0]) {
+                overrides.entries.insert(key.clone(), entry.clone());
+                ducet.entries.contains_key(key)
+            } else {
+                true
+            }
+        });
         assert_eq!(self.entries.len(), ducet.entries.len());
         for (key, weights) in ducet.entries {
+            // DUCET maps the three-point Tibetan contractions without
+            // assigning separate weights to their two-point prefixes.
+            for end in 2..key.len() {
+                self.entries.entry(key[..end].to_vec()).or_default();
+            }
             let mut entries = weights.into_iter();
             for cldr in self.entries.get_mut(&key).unwrap() {
                 let entry = entries.next().unwrap();
@@ -91,6 +111,7 @@ impl Table {
                 assert!(!extra.variable);
             }
         }
+        overrides
     }
 
     fn tailor(&self, rules: &str) -> Self {
@@ -528,7 +549,7 @@ impl Table {
             // immediately before U+00A4, the first currency primary.
             let mut weights = self.entries[&[0xa4][..]].clone();
             assert_eq!(weights.len(), 1);
-            assert_eq!(weights[0].primary, Rank(0x223e, 0));
+            assert_eq!(weights[0].primary, Rank(0x21af, 0));
             weights[0].primary.0 -= 1;
             return weights;
         }
@@ -659,7 +680,10 @@ impl Table {
             let end = u16::try_from(elements.len()).unwrap();
             if id == end {
                 assert!(!prefix.is_empty());
-                assert!(root == Tailoring::EMOJI || root == Tailoring::JAPANESE);
+                assert!(matches!(
+                    root,
+                    Tailoring::ROOT | Tailoring::EMOJI | Tailoring::JAPANESE
+                ));
                 // Keep the empty span's id unique for outgoing edges.
                 elements.push(Element::default());
             }
@@ -821,19 +845,19 @@ fn main() {
     // First primaries after FractionalUCA script boundaries. Deva through
     // Mlym form one contiguous group in the requested Sinhala order.
     let groups = [
-        ("latin", 0x61, 0x2485),
-        ("greek", 0x391, 0x2865),
-        ("arabic", 0x621, 0x2bad),
-        ("syriac", 0x710, 0x2c9e),
-        ("devanagari", 0x950, 0x2f49),
-        ("sinhala", 0xd85, 0x31c4),
-        ("meetei", 0xabc0, 0x3212),
-        ("thai", 0xe01, 0x3815),
-        ("lao", 0xede, 0x3855),
-        ("hangul", 0x1100, 0x484b),
-        ("kana", 0x3041, 0x49b0),
-        ("bopomofo", 0x3105, 0x4b04),
-        ("yi", 0xa000, 0x4b3c),
+        ("latin", 0x61, 0x23ec),
+        ("greek", 0x391, 0x278d),
+        ("arabic", 0x621, 0x2ad5),
+        ("syriac", 0x710, 0x2bc6),
+        ("devanagari", 0x950, 0x2e71),
+        ("sinhala", 0xd85, 0x30ea),
+        ("meetei", 0xabc0, 0x3138),
+        ("thai", 0xe01, 0x373b),
+        ("lao", 0xede, 0x377b),
+        ("hangul", 0x1100, 0x4771),
+        ("kana", 0x3041, 0x48d6),
+        ("bopomofo", 0x3105, 0x4a28),
+        ("yi", 0xa000, 0x4a60),
     ];
     for (_, cp, primary) in groups {
         assert_eq!(table.entries[&[cp][..]][0].primary, Rank(primary, 0));
@@ -885,7 +909,7 @@ fn main() {
             assert!(digit <= 9 && digits.insert(point, digit).is_none());
             let weights = &table.entries[[point].as_slice()];
             assert_eq!(weights.len(), 1);
-            assert_eq!(weights[0].primary, Rank(0x2278 + u16::from(digit), 0));
+            assert_eq!(weights[0].primary, Rank(0x21e6 + u16::from(digit), 0));
             assert!(!weights[0].variable);
         }
     }
@@ -953,9 +977,10 @@ fn main() {
             matches!(key[0], 0x32ff | 0x337b..=0x337e)
         );
     }
-    table.share_ducet(Table::parse(&ducet));
+    let cldr = table.share_ducet(Table::parse(&ducet));
     let tables = [
         (Tailoring::ROOT, table),
+        (Tailoring::CLDR, cldr),
         (Tailoring::SEARCH, search),
         (Tailoring::EMOJI, emoji),
         (Tailoring::EOR, eor),
@@ -1011,7 +1036,7 @@ fn main() {
     let secondaries = ranks(&elements, |e| e.secondary);
     let tertiaries = ranks(&elements, |e| e.tertiary);
     // Implicit weights and numeric runs are synthesized by the interpreter.
-    let numeric = primaries[&Rank(0x2278, 0)].checked_sub(1).unwrap();
+    let numeric = primaries[&Rank(0x21e6, 0)].checked_sub(1).unwrap();
     let secondary = secondaries[&COMMON_SECONDARY];
     let tertiary = u8::try_from(tertiaries[&COMMON_TERTIARY]).unwrap();
     let mut anchors =

@@ -20,7 +20,7 @@ const ZHUYIN: &[[u8; 6]] = include_bytes!("zhuyin.bin").as_chunks::<6>().0;
 const UNIHAN: &[[u8; 6]] = include_bytes!("unihan.bin").as_chunks::<6>().0;
 const ANCHORS: Anchors = include!("anchors.in");
 
-/// Unicode 18 Default Unicode Collation Element Table at identical strength.
+/// Unicode 17 Default Unicode Collation Element Table at identical strength.
 /// This order is independent of locale selection and `Intl.Collator`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ducet {
@@ -178,6 +178,7 @@ struct Tables {
     local: Option<Tailoring>,
     imported: Option<Tailoring>,
     scripts: Option<Tailoring>,
+    base: Option<Tailoring>,
 }
 
 impl Tables {
@@ -185,6 +186,7 @@ impl Tables {
         local: None,
         imported: None,
         scripts: None,
+        base: None,
     };
 
     fn new(order: Order) -> Self {
@@ -212,11 +214,12 @@ impl Tables {
             local,
             imported,
             scripts,
+            base: Some(Tailoring::CLDR),
         }
     }
 
     fn first(self, point: CodePoint) -> Option<Node> {
-        for table in [self.local, self.imported].into_iter().flatten() {
+        for table in [self.local, self.imported, self.base].into_iter().flatten() {
             if let Some(node) = Node::get(table.root(), point) {
                 return Some(node);
             }

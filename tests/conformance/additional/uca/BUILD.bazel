@@ -3,9 +3,11 @@ load("//tests/conformance/additional:suite.bzl", "additional_suite")
 additional_suite(
     name = "uca",
     src = "test.rs",
-    count = 424130,
-    digest = "8018f79f8b4b62ac91ec8acacdbfe5bff0eb5ab58da721d89df8afc42597c438",
+    count = 437928,
+    digest = "1c2cdf7b5bee45ef5481d474b2994d64dd2416df44f208f6848f9c16fa0f2f73",
+    fixtures = "@additional_uca",
     known_failures = [],
+    title = "Unicode Collation Algorithm",
     deps = [
         "//jillclimb",
         "//tests/conformance/host",

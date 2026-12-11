@@ -167,14 +167,15 @@ fn legacy_assignment_order() {
     )));
 }
 
-/// Formal parameters prevent an Annex B store. The special arguments name
-/// allows a store but no new hoisted var, even with an escaped spelling.
+/// Only an explicit parameter prevents the Annex B store. An implicit
+/// arguments binding needs no new hoisted var, even with an escaped name.
 #[test]
 fn body_projection() {
     for (source, stores, variables) in [
         ("(function(p=0){{function p(){}}})", 0, 0),
         ("(function(p=0){{function q(){}}})", 1, 1),
         (r"(function(p=0){{function \u0061rguments(){}}})", 1, 0),
+        ("(function(arguments){{function arguments(){}}})", 0, 0),
     ] {
         let code = instructions(source);
         assert_eq!(
@@ -247,14 +248,41 @@ fn check(sources: &[&str]) {
 fn lexical_functions() {
     check(&[
         "'use strict'; let r; switch (4) { case f(): r=8; break; default: function f(){return 4} } r===8",
-        "let r; {r=f(); function f(){return 1} function f(){return 2}} r===2 && typeof f==='undefined'",
+        "let r; {r=f(); function f(){return 1} function f(){return 2}} r===2 && f()===2",
+        "let f=3; {function f(){} function f(){}} f===3",
         "a: b: function f(){return 3} f()===3",
-        "let r; {r=f(); label: function f(){return 5}} r===5 && typeof f==='undefined'",
+        "let r; {r=f(); label: function f(){return 5}} r===5 && f()===5",
+        "switch (2) {case 1: function f(){} case 2: function f(){return 4}} f()===4",
         "let f=6; if(true) function f(){} f===6",
         "function outer({f}) { {function f(){}} return f } outer({f:7})===7",
         r"function outer([\u0066]) { {function f(){}} return f } outer([7])===7",
         "function outer(f){ {function f(){}} return f } outer(7)===7",
     ]);
+}
+
+/// Inherited traps see the global receiver. Global lexical bindings shadow
+/// the object record and @@unscopables applies only to with environments.
+#[test]
+fn inherited_global_traps() {
+    check(&[r#"
+        let log = "", own = 10;
+        Object.setPrototypeOf(globalThis, new Proxy({}, {
+            has(t, key) { return key === "viaProxy" || key === "own"; },
+            get(t, key, receiver) {
+                if (key !== "viaProxy" || receiver !== globalThis) throw 0;
+                log += "g";
+                return 5;
+            },
+            set(t, key, value, receiver) {
+                if (receiver !== globalThis) throw 0;
+                log += key + value;
+                return true;
+            }
+        }));
+        viaProxy += 2;
+        missing = 3;
+        own === 10 && typeof unknown === "undefined" && log === "gviaProxy7missing3"
+    "#]);
 }
 
 /// Hoisting introduces an undefined var. Control flow and the current
@@ -275,6 +303,7 @@ fn legacy_functions() {
         "function g(r=10){{function f(){'use strict';return r}} return f()} g()===10",
         "var arguments=1; (()=>{let v=arguments; {function arguments(){return 2}} return v===1 && arguments()===2})() && arguments===1",
         "function g(read=()=>arguments){{function arguments(){return 3}} return arguments()===3 && read().length===0} g()",
+        "function g(arguments){{function arguments(){}} return arguments} g(42)===42",
     ]);
 }
 

@@ -4,7 +4,7 @@
 use core::pin::pin;
 
 use jillclimb_bytecode::{Function, FunctionId, FunctionKind, Program, Register};
-use jillclimb_call::{Arguments, BuiltinStep, CallStep, ErrorKind};
+use jillclimb_call::{BuiltinStep, CallStep, ErrorKind};
 use jillclimb_compile_permission::{StringCompilationHost, authorize};
 use jillclimb_cursor::Cursor;
 use jillclimb_dynamic::{Compiled, Entry, EvalScope, Rejection, Source};
@@ -19,7 +19,6 @@ use jillclimb_intrinsic::Intrinsic;
 use jillclimb_lexical::Bindings;
 use jillclimb_policy::{Budget, Fault, Host, Reservation, Resource};
 use jillclimb_programs::{CodeId, Pending, PendingId, ProgramHost, Programs};
-use jillclimb_to_object::{Prototype, prototype, prototype_value};
 use jillclimb_value::{ObjectId, StringId, Value};
 
 pub use jillclimb_dynamic::{Constructor, DynamicCompiler};
@@ -123,8 +122,8 @@ impl Eval {
             Argument::Script(_) => Entry::Script,
             Argument::Eval(_) => Entry::Eval,
         };
-        let (caller, source) = match self.input(host, budget, heap, env, programs) {
-            Ok(Input::Source(caller, text)) => (caller, text),
+        let (caller, source, original) = match self.input(host, budget, heap, env, programs) {
+            Ok(Input::Source(caller, text, original)) => (caller, text, original),
             Ok(Input::Value(value)) => return Ok(Outcome::Value(destination, value)),
             Err(fault) => return Err(fault),
         };
@@ -136,7 +135,7 @@ impl Eval {
             entry,
         } = match pin!(source.compile_in(host, budget, private)).await {
             Ok(Ok(compiled)) => compiled,
-            Ok(Err(error)) => return Ok(Outcome::CompileError(error)),
+            Ok(Err(error)) => return Ok(Outcome::CompileError(error, original)),
             Err(fault) => return Err(fault),
         };
         let Ok(registers) = usize::try_from(code.layout().registers) else {
@@ -225,28 +224,31 @@ impl Eval {
                 strict: false,
             }
         };
-        let source = match self.argument {
+        let (source, original) = match self.argument {
             Argument::Script(id) => {
                 authorize(host, budget).map_err(Fault::widen)?;
-                Source::Script(heap.string(id)?)
+                (Source::Script(heap.string(id)?), id)
             }
             Argument::Eval(Value::String(id)) => {
                 authorize(host, budget).map_err(Fault::widen)?;
-                Source::Eval {
-                    units: heap.string(id)?,
-                    strict: caller.strict,
-                    scope: caller.scope(host, budget, heap, env, programs)?,
-                }
+                (
+                    Source::Eval {
+                        units: heap.string(id)?,
+                        strict: caller.strict,
+                        scope: caller.scope(host, budget, heap, env, programs)?,
+                    },
+                    id,
+                )
             }
             Argument::Eval(value) => return Ok(Input::Value(value)),
         };
-        Ok(Input::Source(caller, source))
+        Ok(Input::Source(caller, source, original))
     }
 }
 
 enum Input<'s> {
     Value(Value),
-    Source(EvalCaller, Source<'s>),
+    Source(EvalCaller, Source<'s>, StringId),
 }
 
 struct EvalCaller {
@@ -331,7 +333,7 @@ enum Argument {
 pub enum Outcome {
     Value(Option<Register>, Value),
     /// Stay independent of the guest heap until the caller selects the reporting realm.
-    CompileError(Rejection),
+    CompileError(Rejection, StringId),
     Error(ErrorKind),
     Enter(Cursor, usize),
 }
@@ -381,7 +383,7 @@ impl FunctionCall {
             Ok(Err(rejection)) => rejection,
             Err(fault) => return Err(fault),
         };
-        let failure = pin!(reject(host, frame.budget, heap, rejection)).await?;
+        let failure = pin!(reject(host, frame.budget, heap, rejection, None)).await?;
         Ok(CallStep::Complete(failure))
     }
 
@@ -479,6 +481,7 @@ enum Stage {
 struct AfterPrototype {
     image: PendingId,
     function: FunctionId,
+    target: ObjectId,
     default: Intrinsic,
 }
 
@@ -529,10 +532,24 @@ where
             let Entry::Function(function) = entry else {
                 return Err(Fault::InvalidState);
             };
-            match prototype(host, &mut memory, heap, target, default) {
+            let step = pin!(jillclimb_constructor_prototype::begin(
+                host,
+                &mut memory,
+                heap,
+                target,
+                default
+            ))
+            .await;
+            match step {
                 Err(fault) => return Err(fault),
-                Ok(Prototype::Ready(parent)) => (code, memory, function, parent),
-                Ok(Prototype::Getter(callee)) => {
+                Ok(jillclimb_constructor_prototype::Step::Ready(parent)) => {
+                    (code, memory, function, parent)
+                }
+                Ok(jillclimb_constructor_prototype::Step::Invoke(CallStep::Complete(done))) => {
+                    authorize(host, &mut memory).map_err(Fault::widen)?;
+                    return Ok(Ok(CallStep::Complete(done)));
+                }
+                Ok(jillclimb_constructor_prototype::Step::Invoke(step)) => {
                     let image = match pin!(staged.push(host, code, memory)).await {
                         Ok(image) => image,
                         Err(fault) => return Err(fault),
@@ -540,16 +557,14 @@ where
                     if let Err(fault) = authorize(host, budget) {
                         return Err(fault.widen());
                     }
-                    return Ok(Ok(CallStep::Call {
-                        callee,
-                        receiver: Value::Object(target),
-                        args: Arguments::None,
-                        resume: Resume(Stage::Prototype(AfterPrototype {
+                    return Ok(Ok(step.map_resume(|()| {
+                        Resume(Stage::Prototype(AfterPrototype {
                             image,
                             function,
+                            target,
                             default,
-                        })),
-                    }));
+                        }))
+                    })));
                 }
             }
         }
@@ -569,7 +584,17 @@ where
             if let Err(fault) = authorize(host, &mut memory) {
                 return Err(fault.widen());
             }
-            let parent = prototype_value(heap, value, next.default)?;
+            let Some(parent) = jillclimb_constructor_prototype::finish(
+                host,
+                &mut memory,
+                heap,
+                next.target,
+                value,
+                next.default,
+            )?
+            else {
+                return Ok(Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Type))));
+            };
             (code, memory, next.function, parent)
         }
     };
@@ -621,12 +646,26 @@ pub async fn reject<H>(
     budget: &mut Budget,
     heap: &mut Heap<H>,
     rejection: Rejection,
+    original: Option<StringId>,
 ) -> Result<BuiltinStep, Fault<H::Error>>
 where
     H: HeapHost + StringCompilationHost,
 {
     match rejection {
         Rejection::ArgumentType => Ok(BuiltinStep::Error(ErrorKind::Type)),
+        Rejection::Depth => Ok(BuiltinStep::Error(ErrorKind::Range)),
+        Rejection::EscapedKeyword { start, length } => {
+            let source = original.ok_or(Fault::InvalidState)?;
+            let start = usize::try_from(start).map_err(|_| Fault::Overflow)?;
+            let length = usize::try_from(length).map_err(|_| Fault::Overflow)?;
+            let end = start.checked_add(length).ok_or(Fault::Overflow)?;
+            let diagnostic =
+                Diagnostic::Syntax("Unexpected escaped characters in keyword token: '");
+            let error =
+                pin!(diagnostic.with_slice(host, budget, heap, source, start..end, "'")).await?;
+            authorize(host, budget).map_err(Fault::widen)?;
+            Ok(BuiltinStep::Throw(Value::Object(error)))
+        }
         Rejection::Syntax(None) => Ok(BuiltinStep::Error(ErrorKind::Syntax)),
         Rejection::Syntax(Some(cause)) => {
             let diagnostic = Diagnostic::Syntax(cause.message());

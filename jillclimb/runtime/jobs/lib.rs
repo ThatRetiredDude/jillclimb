@@ -11,7 +11,7 @@ use jillclimb_heap_storage::Storage;
 use jillclimb_policy::{Budget, Fault, Host, Resource};
 use jillclimb_promise_elements::Element;
 use jillclimb_snapshot::{Decoder, Encoder, Reader, SnapshotError, Writer};
-use jillclimb_value::{ObjectId, RealmId, StringId, Value};
+use jillclimb_value::{ModuleName, ObjectId, RealmId, Value};
 
 pub trait JobHost: Host {
     type JobBuffer: AsRef<[JobSlot]> + AsMut<[JobSlot]> + Send + Sync;
@@ -667,6 +667,16 @@ impl Promise {
         }
     }
 
+    /// Internal module evaluation consumes the result of a dependency.
+    /// It has no guest handler and schedules no extra promise reaction.
+    pub const fn observe(&mut self) -> bool {
+        let State::Settled { handled, .. } = &mut self.state else {
+            return false;
+        };
+        *handled = true;
+        true
+    }
+
     pub const fn handled(self) -> bool {
         match self.state {
             State::Pending { handled, .. }
@@ -1153,7 +1163,7 @@ impl Resolver {
 pub struct Import {
     pub promise: ObjectId,
     pub referrer: u32,
-    pub specifier: StringId,
+    pub name: ModuleName,
 }
 
 /// One import waiting for a module's shared evaluation. The resolving
@@ -1477,12 +1487,12 @@ impl<H: JobHost> Restore<'_, H> {
         &mut self,
         source: &mut Promise,
         referrer: u32,
-        specifier: StringId,
+        name: ModuleName,
     ) -> Result<(), SnapshotError<H::Error, C>> {
         let job = Job::Import(Import {
             promise: source.pair.promise,
             referrer,
-            specifier,
+            name,
         });
         self.queued(source, Owner::Import, Queued::primary(job))
     }

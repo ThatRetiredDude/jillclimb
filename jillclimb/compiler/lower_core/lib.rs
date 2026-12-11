@@ -10,12 +10,13 @@ use jillclimb_policy::{Budget, Cancellation, Fault, Resource, Stop};
 use jillclimb_records::{Limbs, Text};
 use jillclimb_sections::{Layout, Sections};
 use jillclimb_syntax::{Id, Kind, Node};
+use jillclimb_utf16::{SourceEncoding, SourceText};
 
 pub use jillclimb_patches::Forward;
 pub use jillclimb_records::{
     BinaryOp, CallKind, Condition, Constant, ConstantId, Cursor, Declaration, Function, FunctionId,
-    FunctionKind, ImportPhase, Instruction, MethodKind, ModuleEntry, PrivateMethodKind, Register,
-    Target, UnaryOp,
+    FunctionKind, ImportPhase, Instruction, MethodKind, ModuleEntry, ObjectCheck,
+    PrivateMethodKind, Register, Target, UnaryOp,
 };
 
 /// Sizing and emission use checked writes to already reserved storage.
@@ -41,7 +42,7 @@ pub trait Slot<T>: Copy {
 pub struct Pass<'a, W: Emitter, F: Slot<Task>> {
     host: &'a W::Host,
     budget: &'a mut Budget,
-    source: &'a str,
+    source: SourceText<'a>,
     nodes: &'a [Node],
     remaining: usize,
     frames: &'a mut [F],
@@ -60,7 +61,7 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
     pub fn new(
         host: &'a W::Host,
         budget: &'a mut Budget,
-        source: &'a str,
+        source: SourceText<'a>,
         strict_program: bool,
         nodes: &'a [Node],
         frames: &'a mut [F],
@@ -138,8 +139,14 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
         Ok(node)
     }
 
+    pub const fn encoding(&self) -> SourceEncoding {
+        self.source.encoding
+    }
+
     pub fn token(&self, node: Node) -> Result<&'a str, Fault<Infallible>> {
-        node.token.text(self.source).ok_or(Fault::InvalidState)
+        node.token
+            .text(self.source.spelling)
+            .ok_or(Fault::InvalidState)
     }
 
     /// Consume a node. The node count bounds traversal even with unlimited quotas.
@@ -446,7 +453,12 @@ impl<'a, W: Emitter, F: Slot<Task>> Pass<'a, W, F> {
         self.charge(raw.len())?;
         if node.kind == Kind::TemplatePart || raw.starts_with(['\'', '"']) {
             let scanned = jillclimb_literal::scan(raw).map_err(|_| Fault::InvalidState)?;
-            return self.string(scanned.cooked().ok_or(Fault::InvalidState)?);
+            return self.string(
+                scanned
+                    .cooked()
+                    .ok_or(Fault::InvalidState)?
+                    .with_encoding(self.encoding()),
+            );
         }
         let units = jillclimb_lexer::identifier_chars(raw).flat_map(|ch| {
             let mut pair = [0; 2];

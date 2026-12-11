@@ -128,7 +128,7 @@ fn assignment_names() {
 /// Deep concise bodies use disjoint regions and independent register counts.
 #[test]
 fn nested_arrow_regions() {
-    let source = format!("{}1 + 2", "() => ".repeat(1024));
+    let source = format!("{}1 - 2", "() => ".repeat(1024));
     let program = run(compile(
         &Local,
         &source,

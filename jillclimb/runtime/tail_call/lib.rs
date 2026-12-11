@@ -87,6 +87,8 @@ pub const fn local_until_return(instruction: &Instruction) -> bool {
             | Instruction::RegExp { .. }
             | Instruction::IteratorKey { .. }
             | Instruction::RequireObject { .. }
+            | Instruction::RequireCoercible { .. }
+            | Instruction::PatternNext { .. }
             | Instruction::ToString { .. }
             | Instruction::ForInStart { .. }
             | Instruction::ForInNext { .. }

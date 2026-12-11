@@ -207,7 +207,7 @@ records! {
     30 => SetPrototype { object: Register, value: Register },
     31 => RegExp { dst: Register, pattern: ConstantId, flags: ConstantId },
     32 => IteratorKey { dst: Register },
-    33 => RequireObject { src: Register },
+    33 => RequireObject { src: Register; kind: ObjectCheck },
     34 => DeleteProperty { dst: Register, object: Register, key: Register; strict: bool },
     35 => DeleteName { dst: Register, name: ConstantId },
     36 => ToString { dst: Register, src: Register },
@@ -279,6 +279,8 @@ records! {
     83 => DefinePrivateMethod { class: Register, name: ConstantId, function: FunctionId;
                                 kind: PrivateMethodKind },
     84 => StaticInitializer { dst: Register, class: Register, function: FunctionId },
+    89 => RequireCoercible { src: Register, property: ConstantId },
+    90 => PatternNext { src: Register, start: u32, end: u32 },
 }
 
 trait Selector: Sized {
@@ -317,6 +319,7 @@ operators!(BinaryOp {
 });
 operators!(CallKind { Call = 0, Eval = 1, StrictEval = 2, Construct = 3, Super = 4 });
 operators!(ImportPhase { Evaluation = 0, Source = 1, Deferred = 2 });
+operators!(ObjectCheck { Object = 0, Iterator = 1, Close = 2, Pattern = 3 });
 operators!(Condition { Truthy = 0, Falsy = 1, Nullish = 2, NotNullish = 3 });
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

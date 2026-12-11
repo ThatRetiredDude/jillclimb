@@ -158,6 +158,7 @@ impl<C: Send> SuspensionAccess<C> for Parking<'_> {
 struct Services {
     stack: Providers,
     tables: Tables,
+    max_depth: Option<usize>,
 }
 
 impl Host for Services {
@@ -181,6 +182,14 @@ impl<C: Copy + Send> StackHost<C> for Services {
     fn frame_provider(&self) -> &Callers {
         StackHost::<C>::frame_provider(&self.stack)
     }
+
+    fn call_limit(&self) -> Option<jillclimb_interpreter::CallLimit> {
+        self.max_depth
+            .map(|depth| jillclimb_interpreter::CallLimit {
+                depth,
+                prototype: None,
+            })
+    }
 }
 
 impl<C: Send> SuspensionAccess<C> for Services {
@@ -200,6 +209,36 @@ where
     F: Future + Send,
 {
     jillclimb_host::run(future)
+}
+
+/// A language-level limit rejects only calls that grow the stack.
+/// The caller can catch the error, unwind, and make another call.
+#[test]
+fn language_call_limit() {
+    let policy = Policy::default();
+    let script = |src| run(compile(&Local, src, CompileOptions::default(), &policy)).unwrap();
+    let nested = script(
+        "function add(n) {return n ? 1 + add(n - 1) : 0;}\
+                         try { add(8) } catch (e) { e instanceof RangeError && e.message === 'Call stack size limit exceeded' }",
+    );
+    let tail =
+        script("'use strict'; function tail(n) {if (n) return tail(n - 1); return 42} tail(30)");
+    for max_depth in [Some(0), Some(2), Some(usize::MAX), None] {
+        let host = Services {
+            max_depth,
+            ..Services::default()
+        };
+        let realm = Realm::new(&host, &policy);
+        let expected = if matches!(max_depth, Some(0 | 2)) {
+            Value::Boolean(true)
+        } else {
+            Value::Number(8.0)
+        };
+        assert_eq!(run(realm.execute(&nested)).unwrap(), expected);
+        if max_depth != Some(0) {
+            assert_eq!(run(realm.execute(&tail)).unwrap(), Value::Number(42.0));
+        }
+    }
 }
 
 /// The standalone stack selects no provider before admission and preserves

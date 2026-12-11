@@ -51,8 +51,8 @@ pub type Collections<H> = KeyedTables<
 
 /// Flat storage shared by the realm's collections. The heap owns objects,
 /// interned strings and symbols. The integer store interns `BigInt` values.
-// TODO(anp) compact deleted and cleared entries when the realm can reclaim
-// object slots and update cursors. Weak keys must not mark their referents.
+// Strong entries pin insertion order for cursors. Weak entries have no
+// cursors and the collector can relocate them beyond the last pinned slot.
 pub struct KeyedTables<B, E> {
     buffer: Storage<B>,
     used: usize,
@@ -69,6 +69,81 @@ where
             used: 0,
             error: PhantomData,
         }
+    }
+
+    /// Tables and strong cursors address stable slots. After the last
+    /// such slot, deleted weak entries can be discarded and live entries
+    /// packed. Rebuild their search links in private storage before commit.
+    pub async fn collect<H>(&mut self, host: &H, budget: &mut Budget) -> Result<(), Fault<E>>
+    where
+        H: CollectionAccess<CollectionError = E, Tables: CollectionHost<CollectionBuffer = B>>,
+    {
+        let mut pinned = self.used;
+        let mut count = self.used;
+        while let Some(index) = pinned.checked_sub(1) {
+            budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
+            let Slot::Item(item) = self.slot(u32::try_from(index).map_err(|_| Fault::Overflow)?)?
+            else {
+                break;
+            };
+            if !self.kind(item.owner)?.is_weak() {
+                break;
+            }
+            pinned = index;
+            if item.value.is_none() {
+                count = count.checked_sub(1).ok_or(Fault::InvalidState)?;
+            }
+        }
+        if count == self.used {
+            return Ok(());
+        }
+        let old = self
+            .buffer
+            .capacity()
+            .checked_mul(size_of::<CollectionSlot>())
+            .ok_or(Fault::Overflow)?;
+        let (buffer, mut guard) = pin!(Self::request(host, budget, count)).await?;
+        let mut fresh = Self {
+            buffer: Storage::accepted(buffer, count),
+            ..Self::new()
+        };
+        for index in 0..self.used {
+            guard.spend(host, Resource::Fuel, 1).map_err(Stop::fault)?;
+            let slot = self.slot(u32::try_from(index).map_err(|_| Fault::Overflow)?)?;
+            let retained = match slot {
+                Slot::Table(t) if t.kind.is_weak() => Slot::Table(Table::new(t.owner, t.kind)),
+                Slot::Item(item) if self.kind(item.owner)?.is_weak() => {
+                    if index < pinned || item.value.is_some() {
+                        let found = fresh.lookup(host, &mut guard, item.owner, item.key)?;
+                        fresh
+                            .append(host, &mut guard, item.owner, &found, item.key, item.value)
+                            .map_err(Fault::widen)?;
+                    }
+                    continue;
+                }
+                Slot::Table(_) | Slot::Cleared(_) | Slot::Item(_) => slot,
+                Slot::Empty => return Err(Fault::InvalidState),
+            };
+            if fresh.used != index {
+                return Err(Fault::InvalidState);
+            }
+            fresh
+                .buffer
+                .write()?
+                .get_mut(index)
+                .ok_or(Fault::Capacity)?
+                .0 = retained;
+            fresh.used = index.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        if fresh.used != count {
+            return Err(Fault::InvalidState);
+        }
+        guard.poll(host).map_err(Stop::fault)?;
+        *self = fresh;
+        let retired = guard.release(Resource::MemoryBytes, old);
+        guard.keep();
+        retired?;
+        budget.poll(host).map_err(Stop::fault)
     }
 
     /// Reserve additional entries, charging both buffers throughout growth.

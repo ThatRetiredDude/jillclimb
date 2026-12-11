@@ -18,6 +18,7 @@ pub const CANONICAL_CURRENCIES: &[&str] = TABLES.canonical;
 
 pub struct Table {
     pub plural: &'static [u16],
+    pub systems: &'static [&'static str],
     pub decimal: &'static str,
     pub group: &'static str,
     pub nan: &'static str,
@@ -119,6 +120,7 @@ pub struct Symbols {
     pub minus: Label,
     pub plus: Label,
     pub percent: Label,
+    pub percent_sign: &'static str,
     pub exponential: &'static str,
     pub standard: &'static CurrencyPattern,
     pub accounting: &'static CurrencyPattern,

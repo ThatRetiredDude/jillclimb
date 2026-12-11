@@ -260,7 +260,7 @@ pub enum Diagnostic<'a> {
     Syntax(&'a str),
 }
 
-impl Diagnostic<'_> {
+impl<'a> Diagnostic<'a> {
     /// Commit a fresh intrinsic error and its own message atomically.
     pub async fn create<H>(
         self,
@@ -272,11 +272,7 @@ impl Diagnostic<'_> {
         H: HeapHost,
     {
         budget.check(host)?;
-        let (intrinsic, detail) = match self {
-            Self::Type(detail) => (Intrinsic::TypeErrorPrototype, detail),
-            Self::Range(detail) => (Intrinsic::RangeErrorPrototype, detail),
-            Self::Syntax(detail) => (Intrinsic::SyntaxErrorPrototype, detail),
-        };
+        let (intrinsic, detail) = self.parts();
         let prototype = heap.intrinsic(intrinsic)?;
         pin!(Details::Cause(None).publish(
             host,
@@ -288,11 +284,247 @@ impl Diagnostic<'_> {
         ))
         .await
     }
+    /// Preserve code units from immutable source or a bytecode literal.
+    /// No intermediate guest string or observable conversion is needed.
+    pub async fn with_units<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        middle: impl Iterator<Item = u16> + Clone,
+        after: &str,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (intrinsic, before) = self.parts();
+        let prototype = heap.intrinsic(intrinsic)?;
+        let units = before
+            .encode_utf16()
+            .chain(middle)
+            .chain(after.encode_utf16());
+        let mut length = 0usize;
+        for _ in units.clone() {
+            budget.charge_fuel(host, 1).await?;
+            length = length.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        pin!(publish_text(
+            host,
+            budget,
+            heap,
+            prototype,
+            length,
+            |_, output, budget| { copy_text(host, budget, output, units) }
+        ))
+        .await
+    }
+
+    /// Retain only a validated handle and offsets across the reservation.
+    /// The guest source may move when the underlying string storage grows.
+    pub async fn with_slice<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        source: jillclimb_value::StringId,
+        range: core::ops::Range<usize>,
+        after: &str,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        let (intrinsic, before) = self.parts();
+        let prototype = heap.intrinsic(intrinsic)?;
+        let mut length = heap
+            .string(source)?
+            .get(range.clone())
+            .ok_or(Fault::InvalidState)?
+            .len();
+        for _ in before.encode_utf16().chain(after.encode_utf16()) {
+            length = length.checked_add(1).ok_or(Fault::Overflow)?;
+        }
+        pin!(publish_text(
+            host,
+            budget,
+            heap,
+            prototype,
+            length,
+            |strings, output, budget| {
+                let middle = strings
+                    .get(source)
+                    .and_then(|s| s.get(range))
+                    .ok_or(Fault::InvalidState)?;
+                let units = before
+                    .encode_utf16()
+                    .chain(middle.iter().copied())
+                    .chain(after.encode_utf16());
+                copy_text(host, budget, output, units)
+            }
+        ))
+        .await
+    }
+
+    const fn parts(self) -> (Intrinsic, &'a str) {
+        match self {
+            Self::Type(detail) => (Intrinsic::TypeErrorPrototype, detail),
+            Self::Range(detail) => (Intrinsic::RangeErrorPrototype, detail),
+            Self::Syntax(detail) => (Intrinsic::SyntaxErrorPrototype, detail),
+        }
+    }
+}
+
+/// A diagnostic names a key or primitive without invoking user code.
+/// Keep handles across reservation. Keys retain every UTF-16 code unit.
+pub struct TypeMessage {
+    pub before: &'static str,
+    pub value: Value,
+    pub after: &'static str,
+}
+
+impl TypeMessage {
+    pub async fn create<H>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+    ) -> Result<ObjectId, Fault<H::Error>>
+    where
+        H: HeapHost,
+    {
+        heap.check_value(self.value)?;
+        let (open, text, close) = match self.value {
+            Value::Symbol(id) => {
+                let description = heap
+                    .symbol(id)?
+                    .map(|id| Text::converted(Value::String(id)))
+                    .transpose()?;
+                ("Symbol(", description, ")")
+            }
+            Value::Object(_) => ("object", None, ""),
+            Value::BigInt(_) => ("BigInt", None, ""),
+            Value::Null
+            | Value::Undefined
+            | Value::Boolean(_)
+            | Value::String(_)
+            | Value::Number(_) => ("", Some(Text::converted(self.value)?), ""),
+        };
+        let mut length = match &text {
+            Some(text) => text.units(heap.strings()?)?.len(),
+            None => 0,
+        };
+        for part in [self.before, open, close, self.after] {
+            for _ in part.encode_utf16() {
+                length = length.checked_add(1).ok_or(Fault::Overflow)?;
+            }
+        }
+        let prototype = heap.intrinsic(Intrinsic::TypeErrorPrototype)?;
+        pin!(publish_text(
+            host,
+            budget,
+            heap,
+            prototype,
+            length,
+            |strings, output, budget| {
+                let middle = match &text {
+                    Some(text) => text.units(strings)?,
+                    None => &[],
+                };
+                let units = self
+                    .before
+                    .encode_utf16()
+                    .chain(open.encode_utf16())
+                    .chain(middle.iter().copied())
+                    .chain(close.encode_utf16())
+                    .chain(self.after.encode_utf16());
+                copy_text(host, budget, output, units)
+            }
+        ))
+        .await
+    }
 }
 
 enum Message<'a, T> {
     Guest(T),
     Diagnostic(&'a str),
+}
+
+async fn publish_text<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    prototype: ObjectId,
+    length: usize,
+    write: impl FnOnce(
+        jillclimb_heap::Strings<'_>,
+        &mut [u16],
+        &mut Budget,
+    ) -> Result<usize, Fault<H::Error>>,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let units = length.checked_add("message".len()).ok_or(Fault::Overflow)?;
+    budget.charge_fuel(host, length).await?;
+    pin!(heap.reserve(host, budget, 4, units)).await?;
+    let mut batch = heap.batch();
+    let message = batch.create_string(host, budget, length, write)?;
+    let object = batch.create_object(host, budget, ObjectKind::Error, Some(prototype))?;
+    define(
+        host,
+        budget,
+        &mut batch,
+        object,
+        "message",
+        Value::String(message),
+    )?;
+    budget.check(host)?;
+    batch.commit();
+    Ok(object)
+}
+
+fn copy_text<H>(
+    host: &H,
+    budget: &mut Budget,
+    output: &mut [u16],
+    units: impl Iterator<Item = u16>,
+) -> Result<usize, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let mut slots = output.iter_mut();
+    for unit in units {
+        budget.check(host)?;
+        *slots.next().ok_or(Fault::Capacity)? = unit;
+    }
+    if slots.len() != 0 {
+        return Err(Fault::InvalidState);
+    }
+    Ok(output.len())
+}
+
+/// No property lookup or guest call is safe at the call-depth boundary.
+/// Capture and check a configured prototype before reserving the error.
+pub async fn stack_overflow<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    prototype: Option<ObjectId>,
+) -> Result<ObjectId, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let prototype = match prototype {
+        Some(id) => {
+            if heap.realm_of(id)? != heap.realm() || !matches!(heap.kind(id)?, ObjectKind::Ordinary)
+            {
+                return Err(Fault::InvalidState);
+            }
+            id
+        }
+        None => heap.intrinsic(Intrinsic::RangeErrorPrototype)?,
+    };
+    let message = Message::Diagnostic("Call stack size limit exceeded");
+    pin!(Details::Cause(None).publish(host, budget, heap, prototype, Some(message), None)).await
 }
 
 /// Disposal may combine two throws even if guest code replaced the

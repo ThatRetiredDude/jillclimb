@@ -636,7 +636,7 @@ fn mismatched_lists_leave_both_queues_intact() {
         let load = Import {
             promise: other,
             referrer: 0,
-            specifier: StringId::new(0),
+            name: jillclimb_value::ModuleName::source(StringId::new(0)),
         };
         let (mut import, _) = Promise::new(other);
         queue
@@ -950,7 +950,7 @@ fn import_completion_owns_the_initial_pair() {
         let load = Import {
             promise: id,
             referrer: 2,
-            specifier: StringId::new(1),
+            name: jillclimb_value::ModuleName::source(StringId::new(1)),
         };
         reserve(&mut jobs, &host, &mut budget).unwrap();
         jobs.import(&host, &mut budget, &mut promise, load).unwrap();
@@ -1042,7 +1042,7 @@ fn import_quota_at_each_transfer() {
             let request = Import {
                 promise: id,
                 referrer: 0,
-                specifier: StringId::new(0),
+                name: jillclimb_value::ModuleName::source(StringId::new(0)),
             };
             let (mut promise, _) = Promise::new(id);
             reserve(&mut jobs, &host, &mut budget).unwrap();
@@ -1086,7 +1086,7 @@ fn import_resolution_rejects_incompatible_evaluations() {
     let request = Import {
         promise: id,
         referrer: 0,
-        specifier: StringId::new(0),
+        name: jillclimb_value::ModuleName::source(StringId::new(0)),
     };
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Store::default();
@@ -1146,7 +1146,7 @@ fn retry_mixed_import_reactions() {
         let request = Import {
             promise: ObjectId::new(1),
             referrer: 0,
-            specifier: StringId::new(0),
+            name: jillclimb_value::ModuleName::source(StringId::new(0)),
         };
         let (mut import, pair) = Promise::new(request.promise);
         reserve(&mut jobs, &host, &mut budget).unwrap();

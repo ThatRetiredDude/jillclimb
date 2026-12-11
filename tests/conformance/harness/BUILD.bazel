@@ -7,6 +7,7 @@ host_library(
     visibility = ["//tests/conformance:__pkg__"],
     deps = [
         "//tests/conformance/disputed_matches",
+        "//tests/conformance/exceptions",
         "//tests/conformance/harness/case_worker",
         "//tests/conformance/worker_limits",
     ],
@@ -37,6 +38,7 @@ host_test(
         "JILLCLIMB_WORKER_CAPACITY": "$(rootpath //tests/conformance:capacity)",
         "JILLCLIMB_WORKER_MEMORY_MIB": "12288",
         "SUITE": "transport_test",
+        "SUITE_EXCEPTIONS": "$(rootpath empty.txt)",
     },
     deps = [
         ":harness",

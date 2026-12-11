@@ -6,6 +6,8 @@
 use core::fmt;
 use core::str::Chars;
 
+use jillclimb_utf16::SourceEncoding;
+
 /// One complete literal token, including its delimiters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Token<'a> {
@@ -60,6 +62,7 @@ impl<'a> Token<'a> {
             chars,
             raw,
             pending: None,
+            encoding: SourceEncoding::Utf8,
         }
     }
 }
@@ -85,6 +88,14 @@ pub struct Units<'a> {
     chars: Chars<'a>,
     raw: bool,
     pending: Option<u16>,
+    encoding: SourceEncoding,
+}
+
+impl Units<'_> {
+    pub const fn with_encoding(mut self, encoding: SourceEncoding) -> Self {
+        self.encoding = encoding;
+        self
+    }
 }
 
 impl Iterator for Units<'_> {
@@ -96,7 +107,7 @@ impl Iterator for Units<'_> {
         }
         while let Some(c) = self.chars.next() {
             let point = match c {
-                '\\' if !self.raw => match escape(&mut self.chars)? {
+                '\\' if !self.raw => match escape(&mut self.chars, self.encoding)? {
                     Escape::Continuation => continue,
                     Escape::Point(p) | Escape::Legacy(p) => p,
                 },
@@ -104,7 +115,7 @@ impl Iterator for Units<'_> {
                     eat(&mut self.chars, '\n');
                     u32::from('\n')
                 }
-                _ => u32::from(c),
+                _ => self.encoding.point(c),
             };
             if let Ok(unit) = u16::try_from(point) {
                 return Some(unit);
@@ -172,7 +183,7 @@ pub fn scan(source: &str) -> Result<Token<'_>, Error> {
             }
             c if !template && c == open => break Kind::String,
             '\r' | '\n' if !template => return Err(Error::Unterminated),
-            '\\' => match escape(&mut chars) {
+            '\\' => match escape(&mut chars, SourceEncoding::Utf8) {
                 Some(Escape::Legacy(_)) | None if template => escapes = Escapes::Invalid,
                 Some(Escape::Legacy(_)) => escapes = Escapes::Legacy,
                 None => return Err(Error::Escape),
@@ -205,7 +216,7 @@ pub fn unicode_escape(chars: &mut Chars<'_>) -> Option<u32> {
     eat(chars, '}').then_some(value)
 }
 
-fn escape(chars: &mut Chars<'_>) -> Option<Escape> {
+fn escape(chars: &mut Chars<'_>, encoding: SourceEncoding) -> Option<Escape> {
     let point = match chars.next()? {
         '\r' => {
             eat(chars, '\n');
@@ -231,7 +242,7 @@ fn escape(chars: &mut Chars<'_>) -> Option<Escape> {
             return Some(Escape::Legacy(value));
         }
         c @ ('8' | '9') => return Some(Escape::Legacy(u32::from(c))),
-        c => u32::from(c),
+        c => encoding.point(c),
     };
     Some(Escape::Point(point))
 }

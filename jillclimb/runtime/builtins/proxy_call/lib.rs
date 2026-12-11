@@ -38,7 +38,7 @@ where
 {
     budget.charge_fuel(host, 1).await?;
     let Some(slots) = slots else {
-        return Ok(TYPE_ERROR);
+        return pin!(jillclimb_proxy_trap::revoked(host, budget, heap)).await;
     };
     let method = if call.new_target.is_some() {
         ReflectMethod::Construct

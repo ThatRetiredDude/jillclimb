@@ -493,11 +493,7 @@ impl Digits {
             && !has_frac
             && matches!(options.notation, Notation::Compact(_))
         {
-            let precision = Precision::More {
-                fraction: Range { min: 0, max: 0 },
-                significant: Range { min: 1, max: 2 },
-            };
-            return self.finish(options, precision);
+            return self.finish(options, Precision::COMPACT);
         }
         Ok(Request::Bound(Bound::MinFraction, self.fmin.value()))
     }

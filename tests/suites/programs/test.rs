@@ -946,7 +946,7 @@ fn invalid_load_records() {
         );
         for (index, atom) in [
             (root_offset, Atom::U8(1)),
-            (last, Atom::U8(2)),
+            (last, Atom::U8(255)),
             (last + 1, Atom::U32(child.0)),
             (last + 1, Atom::U32(detached.0)),
             (last + 1, Atom::U32(root.0)),

@@ -15,6 +15,7 @@ use jillclimb_lower_function::{InferredName, Name};
 use jillclimb_lower_ref::ResultUse;
 use jillclimb_policy::{Budget, Fault};
 use jillclimb_syntax::{Id, Kind, Legacy, Node};
+use jillclimb_utf16::SourceText;
 
 /// Each lowering crate owns its steps. Store the destination in the same
 /// variant so wide aligned steps do not add padding to every frame.
@@ -98,16 +99,17 @@ steps! {
 }
 
 /// Lower the parser's postorder tree. The program retains no syntax nodes.
-pub async fn lower<H>(
+pub async fn lower<'s, H>(
     host: &H,
     budget: &mut Budget,
-    source: &str,
+    source: impl Into<SourceText<'s>> + Send,
     options: CompileOptions,
     nodes: &[Node],
 ) -> Result<Program<H::BytecodeBuffer>, Fault<H::CodeError>>
 where
     H: LowerAccess,
 {
+    let source = source.into();
     let Some((root, children)) = nodes.split_last() else {
         return Err(Fault::InvalidState);
     };

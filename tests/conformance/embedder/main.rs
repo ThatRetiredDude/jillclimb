@@ -7,11 +7,14 @@ use std::io::{self, BufRead, Read, Write};
 
 use jillclimb_fixtures::Fixtures;
 use jillclimb_host::{Deadline, Local, conformance_policy, run};
+use jillclimb_interpreter::bytecode::{Constant, FunctionId, Instruction, Target};
 use jillclimb_interpreter::{
     CompileError, CompileOptions, ErrorKind, ExecutionError, Fault, Goal, ModuleError, ObjectId,
     Policy, Pristine, Program, Realm, UnhandledRejections, Value, compile, parse,
 };
-use jillclimb_services::{AgentError, AgentGrant, HarnessError, Services, Signal, with_agents};
+use jillclimb_services::{
+    AgentError, AgentGrant, HarnessError, Services, ShellGrant, Signal, with_agents,
+};
 
 /// Limit retained helper images across cases. A full cache still allows
 /// every helper to compile and execute under the same guest policy.
@@ -67,6 +70,8 @@ impl Helpers {
 enum Reply {
     Greeting,
     Ok,
+    CheckedRejection,
+    WitnessedFailure(&'static str),
     Parsed(u64),
     Promises,
     SyntaxError,
@@ -170,6 +175,8 @@ impl fmt::Display for Reply {
             ) => f.write_str("host-resource"),
             Self::Greeting => f.write_str("hello world"),
             Self::Ok => f.write_str("ok"),
+            Self::CheckedRejection => f.write_str("ok checked-rejection"),
+            Self::WitnessedFailure(raw) => write!(f, "verified {raw}"),
             Self::Parsed(hash) => write!(f, "ok {hash:016x}"),
             Self::Promises => f.write_str("ok promises"),
             Self::SyntaxError => f.write_str("parse SyntaxError"),
@@ -290,6 +297,7 @@ struct Prepared<'a> {
     program: Program<Vec<u8>>,
     modules: Fixtures<'a>,
     files: Parts<'a>,
+    postlude: Option<&'a str>,
 }
 
 struct Subject<'a> {
@@ -329,12 +337,23 @@ impl<'a> Parts<'a> {
             return Ok(None);
         };
         let path = str::from_utf8(path).map_err(|_| invalid())?;
-        if !path.starts_with("harness/") && !path.starts_with("./") && path != "module-directory" {
+        if !path.starts_with("harness/")
+            && !path.starts_with("./")
+            && !matches!(
+                path,
+                "module-directory" | "module-self" | "module-empty" | "postlude" | "shell"
+            )
+        {
             return Err(invalid());
         }
         let content = self.next()?.ok_or_else(invalid)?;
         Ok(Some((path, content)))
     }
+}
+
+enum Shell {
+    Native(ShellGrant),
+    Listing,
 }
 
 fn invalid() -> io::Error {
@@ -501,7 +520,12 @@ fn request<'a, 'b>(
             let source = str::from_utf8(code).map_err(|_| invalid())?;
             Ok(promises(services, realm, policy, source))
         }
-        ("script" | "module" | "async-script" | "async-module", Some(code), Some(name)) => {
+        (
+            "script" | "script-no-intl" | "module" | "async-script" | "async-module" | "rejection"
+            | "async-rejection" | "witness" | "async-witness",
+            Some(code),
+            Some(name),
+        ) => {
             let subject = Subject {
                 name: str::from_utf8(name).map_err(|_| invalid())?,
                 source: str::from_utf8(code).map_err(|_| invalid())?,
@@ -510,12 +534,252 @@ fn request<'a, 'b>(
                 } else {
                     Goal::Script
                 },
-                asynchronous: matches!(mode, "async-script" | "async-module"),
+                asynchronous: matches!(
+                    mode,
+                    "async-script" | "async-module" | "async-rejection" | "async-witness"
+                ),
             };
-            test262(realm, policy, subject, parts, helpers, services)
+            if mode == "script-no-intl" {
+                let template = match run(Pristine::without_intl(services, policy)) {
+                    Ok(template) => template,
+                    Err(error) => return Ok(Reply::fault(error)),
+                };
+                let local = Realm::from_template(services, policy, &template);
+                test262(&local, policy, subject, parts, helpers, services)
+            } else if matches!(mode, "rejection" | "async-rejection") {
+                rejection(realm, policy, subject, parts, helpers, services)
+            } else if matches!(mode, "witness" | "async-witness") {
+                witness(realm, policy, subject, parts, helpers, services)
+            } else {
+                test262(realm, policy, subject, parts, helpers, services)
+            }
         }
         _ => Err(invalid()),
     }
+}
+
+/// A verified disagreement is still a failed original test. Require a
+/// clean replay that checks the opposing expectation at every disputed
+/// assertion. Infrastructure errors and incomplete replays never qualify.
+fn witness<'a, 'b, 'src>(
+    realm: &Realm<'_, Services<'a, 'b>>,
+    policy: &Policy,
+    subject: Subject<'src>,
+    mut parts: Parts<'src>,
+    helpers: &mut Helpers,
+    services: &Services<'a, 'b>,
+) -> io::Result<Reply> {
+    let mut part = || str::from_utf8(parts.next()?.ok_or_else(invalid)?).map_err(|_| invalid());
+    let control = Subject {
+        source: part()?,
+        ..subject
+    };
+    let count: std::num::NonZeroU32 = part()?.parse().map_err(|_| invalid())?;
+    let raw = test262(realm, policy, subject, parts.clone(), helpers, services)?;
+    let observed = match raw {
+        Reply::HarnessError => "throw Test262Error",
+        Reply::Withheld(Completion::Normal, PostError::Rejection) => {
+            match realm.unhandled_rejections() {
+                Ok(UnhandledRejections::One(_)) => "single unhandled rejection",
+                Ok(UnhandledRejections::Multiple) => "multiple unhandled rejections",
+                Ok(UnhandledRejections::None) => return Ok(raw),
+                Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
+            }
+        }
+        _ => return Ok(raw),
+    };
+    let replay = Services::new(services.deadline());
+    let other = Realm::new(&replay, policy);
+    let result = test262(&other, policy, control, parts, helpers, &replay)?;
+    let reply = match result {
+        Reply::Ok => match expression(&other, &replay, policy, "globalThis.$witnesses") {
+            Ok(Value::Number(n)) if n == f64::from(count.get()) => {
+                Reply::WitnessedFailure(observed)
+            }
+            Ok(_) => raw,
+            Err(error) => error,
+        },
+        failure => failure,
+    };
+    Ok(replay.take_fault().map_or(reply, Reply::Terminal))
+}
+
+/// First run the original bytes. Only a single rejection after an otherwise
+/// successful run is eligible. In a fresh realm, retain the specified call
+/// result, verify its rejection and require a clean queue after observing it.
+fn rejection<'a, 'b, 'src>(
+    realm: &Realm<'_, Services<'a, 'b>>,
+    policy: &Policy,
+    subject: Subject<'src>,
+    mut parts: Parts<'src>,
+    helpers: &mut Helpers,
+    services: &Services<'a, 'b>,
+) -> io::Result<Reply> {
+    let mut part = || str::from_utf8(parts.next()?.ok_or_else(invalid)?).map_err(|_| invalid());
+    let control = Subject {
+        source: part()?,
+        ..subject
+    };
+    let check = part()?;
+    let raw = test262(realm, policy, subject, parts.clone(), helpers, services)?;
+    if !matches!(
+        raw,
+        Reply::Withheld(Completion::Normal, PostError::Rejection)
+    ) {
+        return Ok(raw);
+    }
+    let id = match realm.unhandled_rejections() {
+        Ok(UnhandledRejections::One(id)) => id,
+        Ok(UnhandledRejections::None | UnhandledRejections::Multiple) => return Ok(raw),
+        Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
+    };
+    if let Err(error) = check_rejection(realm, services, policy, check, id) {
+        return Ok(error);
+    }
+    let replay = Services::new(services.deadline());
+    let other = Realm::new(&replay, policy);
+    let result = test262(&other, policy, control, parts, helpers, &replay)?;
+    let verified = match result {
+        Reply::Withheld(Completion::Normal, PostError::Rejection) | Reply::Ok => {
+            verify_rejection(&other, &replay, policy, check, id)
+        }
+        reply => Err(reply),
+    };
+    Ok(match replay.take_fault() {
+        Some(error) => Reply::Terminal(error),
+        None => verified.map_or_else(|reply| reply, |()| Reply::CheckedRejection),
+    })
+}
+
+fn expression<'a, 'b>(
+    realm: &Realm<'_, Services<'a, 'b>>,
+    services: &Services<'a, 'b>,
+    policy: &Policy,
+    source: &str,
+) -> Result<Value, Reply> {
+    let program = run(compile(services, source, CompileOptions::default(), policy))
+        .map_err(|error| Reply::compilation(error).setup())?;
+    services
+        .execute(realm, &program)
+        .map_err(|error| Reply::execution(realm, Err(error)).setup())
+}
+
+fn verify_rejection<'a, 'b>(
+    realm: &Realm<'_, Services<'a, 'b>>,
+    services: &Services<'a, 'b>,
+    policy: &Policy,
+    check: &str,
+    original: ObjectId,
+) -> Result<(), Reply> {
+    let failure = |error| Reply::execution(realm, Err(error)).setup();
+    let Value::Object(id) = expression(realm, services, policy, "globalThis.$rejected")? else {
+        return Err(Reply::Failure);
+    };
+    // Both preludes intern the marker. Retaining a call result must
+    // preserve its allocation ordinal. Never pass a value across realms.
+    if id.index() != original.index() {
+        return Err(Reply::Failure);
+    }
+    match realm.unhandled_rejections().map_err(failure)? {
+        UnhandledRejections::One(detached) if detached == id => {}
+        // An await in the replay can exercise an otherwise dormant catch.
+        UnhandledRejections::None => {}
+        _ => return Err(Reply::Failure),
+    }
+    check_rejection(realm, services, policy, check, id)
+}
+
+fn check_rejection<'a, 'b>(
+    realm: &Realm<'_, Services<'a, 'b>>,
+    services: &Services<'a, 'b>,
+    policy: &Policy,
+    check: &str,
+    id: ObjectId,
+) -> Result<(), Reply> {
+    let failure = |error| Reply::execution(realm, Err(error)).setup();
+    match realm.promise_result(id) {
+        Err(ExecutionError::Exception(_)) => {}
+        Err(error) => return Err(failure(error)),
+        Ok(_) => return Err(Reply::Failure),
+    }
+    let Value::Object(observer) = expression(realm, services, policy, check)? else {
+        return Err(Reply::Failure);
+    };
+    let result =
+        run(realm.call(observer, Value::Undefined, &[Value::Object(id)])).map_err(failure)?;
+    let Value::Object(verified) = result else {
+        return Err(Reply::Failure);
+    };
+    services.drain(realm).map_err(failure)?;
+    if !matches!(
+        realm.promise_result(verified).map_err(failure)?,
+        Some(Value::Boolean(true))
+    ) || realm.has_unhandled_rejection().map_err(failure)?
+        || services.signal() == Signal::Failed
+    {
+        return Err(Reply::Failure);
+    }
+    Ok(())
+}
+
+/// Only list the actual subject image. Require a unique source span for
+/// each function; a matching name alone can't identify its instructions.
+fn listing(program: &Program<Vec<u8>>) -> Option<String> {
+    use std::fmt::Write as _;
+
+    fn quoted(out: &mut String, text: &str) -> Option<()> {
+        out.push('"');
+        for unit in text.encode_utf16() {
+            write!(out, "\\u{unit:04x}").ok()?;
+        }
+        out.push('"');
+        Some(())
+    }
+
+    let mut setup = String::from("const $instructions = (() => { const images = new Map();");
+    let source = program.source()?;
+    let mut seen = std::collections::BTreeSet::new();
+    for i in 0..program.sections().functions {
+        let id = FunctionId(i);
+        let function = program.function(id)?;
+        let text = source.get(function.source_start as usize..function.source_end as usize)?;
+        if !seen.insert(text) {
+            return None;
+        }
+        let mut code = String::new();
+        let bounds = program.bounds(Some(id))?;
+        for pc in bounds.start.0..bounds.end.0 {
+            let instruction = program.instruction(Target(pc))?;
+            write!(code, "{pc} {instruction:?}").ok()?;
+            if let Instruction::LoadConstant { constant, .. } = instruction {
+                match program.constant(constant)? {
+                    Constant::Number(n) => {
+                        write!(code, " Number {n}").ok()?;
+                        // The SM shell names small integer immediates Int8.
+                        if let Ok(byte) = n.to_string().parse::<i8>()
+                            && f64::from(byte).to_bits() == n.to_bits()
+                        {
+                            write!(code, " (Int8 {byte})").ok()?;
+                        }
+                    }
+                    Constant::String(s) => {
+                        let string =
+                            String::from_utf16(&program.text(s)?.collect::<Vec<_>>()).ok()?;
+                        write!(code, " String {string:?}").ok()?;
+                    }
+                    other => write!(code, " {other:?}").ok()?,
+                }
+            }
+            code.push('\n');
+        }
+        setup.push_str("images.set(");
+        quoted(&mut setup, text)?;
+        setup.push(',');
+        quoted(&mut setup, &code)?;
+        setup.push_str(");");
+    }
+    setup.push_str("return fn => { const key = Function.prototype.toString.call(fn); if (!images.has(key)) throw new TypeError('Unknown function'); return images.get(key); }; })();");
+    Some(setup)
 }
 
 fn test262<'a, 'b, 'src>(
@@ -534,7 +798,24 @@ fn test262<'a, 'b, 'src>(
     let mut modules = Fixtures::new(subject.name)?.with_deadline(services.deadline());
     let files = parts.clone();
     let mut agents = false;
+    let mut shell = None;
+    let mut postlude = None;
     while let Some((path, bytes)) = parts.file()? {
+        if path == "shell" {
+            let grant = match bytes {
+                b"disassemble" => Shell::Listing,
+                _ => Shell::Native(ShellGrant::parse(bytes).ok_or_else(invalid)?),
+            };
+            if shell.replace(grant).is_some() {
+                return Err(invalid());
+            }
+        }
+        if path == "postlude" {
+            let script = str::from_utf8(bytes).map_err(|_| invalid())?;
+            if script.trim().is_empty() || postlude.replace(script).is_some() {
+                return Err(invalid());
+            }
+        }
         if path == "harness/atomicsHelper.js" {
             agents = true;
         }
@@ -545,6 +826,17 @@ fn test262<'a, 'b, 'src>(
             modules.add(name, bytes)?;
         } else if path == "module-directory" {
             modules.close_directory(bytes)?;
+        } else if path == "module-empty" {
+            modules.empty_module(bytes)?;
+        } else if path == "module-self" {
+            let source = str::from_utf8(bytes).map_err(|_| invalid())?;
+            if subject.goal != Goal::Script
+                || (source != subject.source
+                    && subject.source.strip_prefix("\"use strict\";\n") != Some(source))
+            {
+                return Err(invalid());
+            }
+            modules.script_source(source)?;
         }
     }
     let grant = if agents {
@@ -558,7 +850,7 @@ fn test262<'a, 'b, 'src>(
     };
     // The synchronous fixture loader cannot drive suspended agent calls.
     // Unavailable modes cannot supply a phase of a negative test.
-    if grant.is_some() && (subject.goal == Goal::Module || modules.has_files()) {
+    if grant.is_some() && (subject.goal == Goal::Module || modules.has_files() || shell.is_some()) {
         return Ok(Reply::Unsupported);
     }
     let options = CompileOptions {
@@ -576,6 +868,7 @@ fn test262<'a, 'b, 'src>(
         program,
         modules,
         files,
+        postlude,
     };
     let mut parent = None;
     if let Some(grant) = grant {
@@ -595,6 +888,23 @@ fn test262<'a, 'b, 'src>(
         Ok(global) => global,
         Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
     };
+    match shell {
+        Some(Shell::Listing) => {
+            let Some(setup) = listing(&case.program) else {
+                return Ok(Reply::Unsupported);
+            };
+            match helpers.execute(services, realm, &setup, policy) {
+                Reply::Ok => {}
+                other => return Ok(other.setup()),
+            }
+        }
+        Some(Shell::Native(grant)) => {
+            if let Err(error) = run(services.install_shell(realm, grant)) {
+                return Ok(Reply::execution(realm, Err(error)).setup());
+            }
+        }
+        None => {}
+    }
     evaluate(services, realm, global, policy, helpers, case, &mut parent)
 }
 
@@ -612,6 +922,7 @@ fn evaluate<'a, 'b>(
         program,
         modules,
         mut files,
+        postlude,
     } = case;
     while let Some((path, bytes)) = files.file()? {
         if path.starts_with("harness/") {
@@ -711,6 +1022,19 @@ fn evaluate<'a, 'b>(
             },
         },
     };
+    let reply = completion.finish(realm, services, subject.asynchronous, rejected_root);
+    let Some(check) = postlude.filter(|_| matches!(reply, Reply::Ok)) else {
+        return Ok(reply);
+    };
+    // A control may veto success. It cannot supply a missing completion,
+    // catch a discarded rejection, or turn a helper error into a negative.
+    match helpers.execute(services, realm, check, policy) {
+        Reply::Ok => {}
+        other => return Ok(other.setup()),
+    }
+    if let Err(error) = services.drain(realm) {
+        return Ok(Reply::execution(realm, Err(error)).setup());
+    }
     Ok(completion.finish(realm, services, subject.asynchronous, rejected_root))
 }
 

@@ -131,6 +131,11 @@ impl CacheReader for Export<'_> {
 
     fn next_record(&mut self) -> Result<Option<CacheRecord<'_>>, Self::Error> {
         let program = self.program.as_ref().ok_or(Fault::Capacity)?;
+        // Cache import verifies host-supplied UTF-8. Guest source with lone
+        // surrogates belongs in a realm snapshot, which retains its encoding.
+        if program.source_encoding() != jillclimb_bytecode::SourceEncoding::Utf8 {
+            return Err(Fault::Unsupported);
+        }
         let record = if let Some(header) = self.header.take() {
             CacheRecord::Header(header)
         } else if self.source {

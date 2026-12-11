@@ -11,6 +11,7 @@ interpreter_library(
         "//jillclimb/runtime/access",
         "//jillclimb/runtime/builtins/typed_index",
         "//jillclimb/runtime/call",
+        "//jillclimb/runtime/error_object",
         "//jillclimb/runtime/heap",
         "//jillclimb/runtime/intrinsic",
         "//jillclimb/runtime/length",

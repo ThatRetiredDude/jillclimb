@@ -1,4 +1,4 @@
-//! [Unicode 18.0 boundaries](https://www.unicode.org/reports/tr29/tr29-49.html)
+//! [Unicode 17.0 boundaries](https://www.unicode.org/reports/tr29/tr29-47.html)
 //! and CLDR locale tailoring.
 
 #![no_std]
@@ -213,7 +213,7 @@ enum State {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct Grapheme {
     previous: Gb,
-    linker: bool,
+    indic: Conjunct,
     pictographic: bool,
     odd_regional: bool,
 }
@@ -235,14 +235,19 @@ impl Grapheme {
                 | (Gb::Lvt | Gb::T, Gb::T)
                 | (_, Gb::Extend | Gb::Zwj | Gb::SpacingMark)
                 | (Gb::Prepend, _)
-        ) || (self.linker && conjunct == Conjunct::Consonant)
+        ) || (self.indic == Conjunct::Linker && conjunct == Conjunct::Consonant)
             || (self.pictographic && self.previous == Gb::Zwj && pictographic)
             || (self.odd_regional && current == Gb::RegionalIndicator)
     }
 
     fn advance(&mut self, current: Gb, conjunct: Conjunct, pictographic: bool) {
-        // GB9c in Unicode 18 starts at a linker, even without a preceding consonant.
-        self.linker = conjunct == Conjunct::Linker || (self.linker && conjunct == Conjunct::Extend);
+        // GB9c requires a consonant followed by at least one linker.
+        // An intervening extend retains the prefix already recognized.
+        self.indic = match conjunct {
+            Conjunct::Extend => self.indic,
+            Conjunct::Linker if self.indic == Conjunct::Other => Conjunct::Other,
+            Conjunct::Linker | Conjunct::Other | Conjunct::Consonant => conjunct,
+        };
         // GB11 tracks a pictograph followed by Extend* and optionally a single ZWJ.
         self.pictographic = pictographic
             || (self.pictographic

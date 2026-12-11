@@ -513,10 +513,11 @@ fn malformed_member_operands() {
 }
 
 /// Every insufficient work limit must unwind sizing or emission of a
-/// grouped optional receiver, spread arguments and nested template calls.
+/// grouped optional receiver, spread arguments and both raw and cooked
+/// template strings. The raw spelling of the escape must survive lowering.
 #[test]
 fn interrupted_call_lowering() {
-    let source = r#"("x"?.padStart)(...[2, String.raw`${"π"}`]) === "πx""#;
+    let source = r#"("x"?.padStart)(...[4, String.raw`\n${"π"}`]) === "\\nπx""#;
     let options = CompileOptions::default();
     let mut policy = Policy::permissive();
     let tree = run(parse(&Local, source, options, &policy)).unwrap();

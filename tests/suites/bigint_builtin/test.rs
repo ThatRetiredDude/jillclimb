@@ -306,7 +306,10 @@ fn truncate() {
         new_target: None,
         args: &[wide, negative],
     };
-    assert_eq!(r.invoke(BigIntMethod::AsUintN, frame), Err(Fault::Overflow));
+    assert_eq!(
+        r.invoke(BigIntMethod::AsUintN, frame),
+        Ok(BuiltinStep::Error(ErrorKind::Range))
+    );
 }
 
 /// Validate the receiver before converting the radix. A boxed integer's

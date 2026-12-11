@@ -5,7 +5,7 @@
 use core::convert::Infallible;
 
 use jillclimb_lexer::identifier_chars;
-use jillclimb_parse_core::{Context, Error, FunctionKind, ParseError, reserved};
+use jillclimb_parse_core::{Context, Error, FunctionKind, GrammarSyntax, ParseError, reserved};
 use jillclimb_policy::{Budget, Cancellation, Resource};
 use jillclimb_syntax::{Id, Kind, Node};
 
@@ -91,6 +91,14 @@ where
                     return Ok(true);
                 }
                 Usage::Arguments
+            }
+            _ if reserved(name) && raw != name => {
+                let offset = usize::try_from(node.token.start).map_err(|_| Error::Overflow)?;
+                let bytes = u32::try_from(raw.len()).map_err(|_| Error::Overflow)?;
+                return Err(ParseError::Grammar {
+                    offset,
+                    cause: GrammarSyntax::EscapedKeyword { bytes },
+                });
             }
             _ => return Ok(!reserved(name)),
         };

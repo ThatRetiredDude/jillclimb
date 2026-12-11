@@ -252,11 +252,24 @@ pub struct Pristine<H: HeapHost> {
 }
 
 impl<H: HeapHost> Pristine<H> {
-    pub async fn new(host: &H, policy: &Policy) -> Result<Self, Fault<H::Error>> {
+    pub fn new(host: &H, policy: &Policy) -> impl Future<Output = Result<Self, Fault<H::Error>>> {
+        Self::prepare(host, policy, Heap::new())
+    }
+
+    /// Omit the Intl namespace. Arrays and numeric values use the
+    /// ECMA-262 toLocaleString algorithms, including in secondary realms.
+    pub fn without_intl(
+        host: &H,
+        policy: &Policy,
+    ) -> impl Future<Output = Result<Self, Fault<H::Error>>> {
+        Self::prepare(host, policy, Heap::without_intl())
+    }
+
+    async fn prepare(host: &H, policy: &Policy, heap: Heap<H>) -> Result<Self, Fault<H::Error>> {
         let mut budget = Budget::new(policy);
         budget.start_execution();
         let mut setup = budget.host_setup();
-        let heap = pin!(initialize(host, setup.budget())).await?;
+        let heap = pin!(initialize_heap(host, setup.budget(), heap)).await?;
         Ok(Self { heap })
     }
 
@@ -376,6 +389,9 @@ impl<'a, H: HeapHost> Installer<'a, H> {
             self.install(method)?;
         }
         for &(root, name) in GLOBALS {
+            if root == Intrinsic::Intl && !self.heap.has_intl() {
+                continue;
+            }
             let object = self.heap.intrinsic(root)?;
             self.data(
                 Intrinsic::Global,
@@ -458,7 +474,7 @@ impl<'a, H: HeapHost> Installer<'a, H> {
         self.define(id, self.name, metadata(Value::String(name)).into())?;
         let value = Value::Object(id);
         let descriptor = match def.role {
-            Role::FunctionPrototype => return Ok(()),
+            Role::FunctionPrototype | Role::LegacyGetter => return Ok(()),
             Role::ThrowTypeError => {
                 self.heap.prevent_extensions(self.host, self.budget, id)?;
                 let restricted = Descriptor {
@@ -709,14 +725,27 @@ where
 }
 
 /// Return the entire populated heap or release both buffers and their charges.
-pub async fn initialize<H>(host: &H, budget: &mut Budget) -> Result<Heap<H>, Fault<H::Error>>
+pub fn initialize<H>(
+    host: &H,
+    budget: &mut Budget,
+) -> impl Future<Output = Result<Heap<H>, Fault<H::Error>>>
+where
+    H: HeapHost,
+{
+    initialize_heap(host, budget, Heap::new())
+}
+
+async fn initialize_heap<H>(
+    host: &H,
+    budget: &mut Budget,
+    mut heap: Heap<H>,
+) -> Result<Heap<H>, Fault<H::Error>>
 where
     H: HeapHost,
 {
     budget.check(host)?;
     let before = budget.used(Resource::MemoryBytes);
     let capacity = Capacity::realm().ok_or(Fault::Overflow)?;
-    let mut heap = Heap::new();
     pin!(heap.reserve(host, budget, capacity.slots, capacity.units)).await?;
     let result =
         Installer::new(host, budget, &mut heap).and_then(|mut installer| installer.populate());

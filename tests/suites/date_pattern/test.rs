@@ -413,3 +413,107 @@ fn interval_preserves_each_endpoints_digits() {
         assert_eq!(end.varying(start, other), varying);
     }
 }
+
+/// Day order, clock, day period and calendar labels come from the same
+/// language as the requested service, including Korean date suffixes.
+#[test]
+fn regional_date_and_time() {
+    use jillclimb_date_style::Language;
+    for (language, hour_cycle, date, full) in [
+        (
+            Language::Hindi,
+            HourCycle::H12,
+            "1/1/1970",
+            "गुरुवार, 1 जनवरी 1970 को 12:00 am बजे",
+        ),
+        (
+            Language::Italian,
+            HourCycle::H23,
+            "01/01/1970",
+            "giovedì 1 gennaio 1970 alle ore 00:00",
+        ),
+        (
+            Language::Korean,
+            HourCycle::H12,
+            "1970. 1. 1.",
+            "1970년 1월 1일 목요일 오전 12:00",
+        ),
+    ] {
+        let mut settings = Settings {
+            language,
+            hour_cycle,
+            ..Settings::default()
+        };
+        assert_eq!(render(0, settings, Mode::Constructor), date);
+        if language == Language::Korean {
+            settings.date_style = Some(Style::Medium);
+            assert_eq!(render(0, settings, Mode::Constructor), date);
+        }
+        settings.date_style = Some(Style::Full);
+        settings.time_style = Some(Style::Short);
+        assert_eq!(render(0, settings, Mode::Constructor), full);
+    }
+}
+
+/// Partial dates retain Korean field suffixes. Without a minute, each
+/// language labels the second, as in V8 and `JavaScriptCore` at UTC epoch.
+#[test]
+fn regional_partial_fields() {
+    use jillclimb_date_style::Language;
+    for (fields, expected) in [
+        (
+            Fields {
+                era: Some(Name::Short),
+                year: Some(Digits::Numeric),
+                ..Fields::default()
+            },
+            "AD 1970년",
+        ),
+        (
+            Fields {
+                month: Some(Month::Numeric),
+                ..Fields::default()
+            },
+            "1월",
+        ),
+        (
+            Fields {
+                day: Some(Digits::Numeric),
+                ..Fields::default()
+            },
+            "1일",
+        ),
+        (
+            Fields {
+                weekday: Some(Name::Short),
+                ..Fields::default()
+            },
+            "목",
+        ),
+    ] {
+        let settings = Settings {
+            language: Language::Korean,
+            fields,
+            ..Settings::default()
+        };
+        assert_eq!(render(0, settings, Mode::Constructor), expected);
+    }
+    for (language, hour_cycle, expected) in [
+        (Language::Korean, HourCycle::H12, "오전 12시 (초: 0)"),
+        (Language::Korean, HourCycle::H23, "0시 (초: 0)"),
+        (Language::Italian, HourCycle::H23, "0 (secondo: 0)"),
+        (Language::Hindi, HourCycle::H12, "12 am (सेकंड: 0)"),
+    ] {
+        let settings = Settings {
+            language,
+            hour_cycle,
+            fields: Fields {
+                hour: Some(Digits::Numeric),
+                second: Some(Digits::Numeric),
+                ..Fields::default()
+            },
+            ..Settings::default()
+        };
+        assert_eq!(render(0, settings, Mode::Constructor), expected);
+    }
+}

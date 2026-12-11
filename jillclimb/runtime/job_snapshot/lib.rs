@@ -102,7 +102,7 @@ impl Chains {
 enum Ready {
     Reaction,
     Thenable,
-    Import,
+    Import { typed: bool },
     Imported,
     ImportReaction,
 }
@@ -132,7 +132,8 @@ impl Ready {
         let kind = match tag {
             0 => Self::Reaction,
             1 => Self::Thenable,
-            2 => Self::Import,
+            2 => Self::Import { typed: false },
+            5 => Self::Import { typed: true },
             3 => Self::Imported,
             4 => Self::ImportReaction,
             _ => return Err(SnapshotError::Invalid),
@@ -165,11 +166,15 @@ impl Ready {
                 [resolver.promise().index(), thenable.index(), then.index()],
             ),
             Job::Import(request) => (
-                2,
+                if request.name.module_type.is_some() {
+                    5
+                } else {
+                    2
+                },
                 [
                     request.promise.index(),
                     request.referrer,
-                    request.specifier.index(),
+                    request.name.specifier.index(),
                 ],
             ),
             Job::Imported { promise, result } => {
@@ -193,6 +198,11 @@ impl Ready {
         out.u8(tag)?;
         for field in fields {
             out.u32(field)?;
+        }
+        if let Job::Import(request) = job
+            && let Some(t) = request.name.module_type
+        {
+            out.u32(t.index())?;
         }
         Ok(())
     }
@@ -486,8 +496,10 @@ where
     let (tag, realm) = Ready::read(input, heap)?;
     let id = ObjectId::new(input.u32()?);
     let mut promise = source(heap, id)?;
-    if matches!(tag, Ready::Import | Ready::Imported | Ready::ImportReaction)
-        && (realm != RealmId::PRIMARY || heap.realm_of(id)? != RealmId::PRIMARY)
+    if matches!(
+        tag,
+        Ready::Import { .. } | Ready::Imported | Ready::ImportReaction
+    ) && (realm != RealmId::PRIMARY || heap.realm_of(id)? != RealmId::PRIMARY)
     {
         return Err(SnapshotError::Invalid);
     }
@@ -509,12 +521,18 @@ where
             let then = Callback { function, realm };
             jobs.thenable(&mut promise, thenable, then)?;
         }
-        Ready::Import => {
+        Ready::Import { typed } => {
             // The VM verifies the referrer against its retained programs.
             let referrer = input.u32()?;
             let specifier = StringId::new(input.u32()?);
             heap.string(specifier).map_err(SnapshotError::link)?;
-            jobs.import(&mut promise, referrer, specifier)?;
+            let mut name = jillclimb_value::ModuleName::source(specifier);
+            if typed {
+                let value = StringId::new(input.u32()?);
+                heap.string(value).map_err(SnapshotError::link)?;
+                name.module_type = Some(value);
+            }
+            jobs.import(&mut promise, referrer, name)?;
         }
         Ready::Imported => {
             let result = if input.flag()? {

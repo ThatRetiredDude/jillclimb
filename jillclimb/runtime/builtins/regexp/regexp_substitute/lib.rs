@@ -99,21 +99,26 @@ impl Subject {
         Ok(length)
     }
 
+    /// A result longer than a single heap span produces a guest range
+    /// error. A refused reservation for a valid string remains a host fault.
     pub async fn finish<H>(
         self,
         host: &H,
         budget: &mut Budget,
         heap: &mut Heap<H>,
         records: &[Value],
-    ) -> Result<StringId, Fault<H::Error>>
+    ) -> Result<Option<StringId>, Fault<H::Error>>
     where
         H: HeapHost,
     {
         budget.check(host)?;
         if records.is_empty() {
-            return Ok(self.input);
+            return Ok(Some(self.input));
         }
         let len = self.render(host, budget, heap.strings()?, records, None)?;
+        if u32::try_from(len).is_err() {
+            return Ok(None);
+        }
         pin!(heap.reserve(host, budget, 1, len)).await?;
         let mut batch = heap.batch();
         let id = batch.create_string(host, budget, len, |strings, output, budget| {
@@ -125,7 +130,7 @@ impl Subject {
         })?;
         budget.check(host)?;
         batch.commit();
-        Ok(id)
+        Ok(Some(id))
     }
 
     fn render<H>(

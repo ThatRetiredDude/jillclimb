@@ -1,4 +1,14 @@
 load("//build:rust.bzl", "host_test")
+load("//tests/conformance:catalog.bzl", "describe")
+
+describe(
+    name = "core",
+    count_files = [
+        "assertions",
+        "cached-assertions",
+    ],
+    title = "WebAssembly Core",
+)
 
 host_test(
     name = "core",

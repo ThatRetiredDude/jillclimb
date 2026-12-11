@@ -14,6 +14,17 @@ pub trait Slot<T>: From<Record<T>> {
     fn parsed_mut(&mut self) -> Option<&mut Record<T>>;
 }
 
+/// Quoting selected once for the length and output passes of a stringify.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum JsonQuoting {
+    /// Well-formed ECMAScript JSON.
+    #[default]
+    Standard,
+    /// Pre-2019 script literals escape line separators and retain lone
+    /// UTF-16 surrogates. The result may have no lossless UTF-8 encoding.
+    Legacy,
+}
+
 /// One value in source order, including overwritten duplicate properties.
 /// `T` reserves space beside the parse record for the corresponding guest value.
 #[derive(Clone, Copy, Debug, Default)]
@@ -332,7 +343,7 @@ impl<'a, E, F: FnMut() -> Result<(), E>> Reader<'a, F> {
     }
 
     fn require(&mut self, expected: u8) -> Result<(), ParseError<E>> {
-        if self.eat(expected)? {
+        if self.read()? == u16::from(expected) {
             Ok(())
         } else {
             Err(self.invalid())
@@ -371,7 +382,17 @@ pub fn measure<E>(
     source: &[u16],
     charge: impl FnMut() -> Result<(), E>,
 ) -> Result<usize, ParseError<E>> {
+    Ok(measure_depth(source, charge)?.0)
+}
+
+/// Count records and the greatest number of enclosing containers in
+/// the same scan. Quoted brackets never contribute to nesting.
+pub fn measure_depth<E>(
+    source: &[u16],
+    charge: impl FnMut() -> Result<(), E>,
+) -> Result<(usize, usize), ParseError<E>> {
     let mut reader = Reader::new(source, charge);
+    let mut deepest = 0;
     let mut count = 1usize;
     let mut depth = 0usize;
     reader.space()?;
@@ -387,6 +408,7 @@ pub fn measure<E>(
                 reader.read()?;
                 reader.space()?;
                 depth = depth.checked_add(1).ok_or(ParseError::Overflow)?;
+                deepest = deepest.max(depth);
                 if !matches!(reader.peek(), Some(b'}' | b']')) {
                     count = count.checked_add(1).ok_or(ParseError::Overflow)?;
                 }
@@ -410,7 +432,7 @@ pub fn measure<E>(
     if depth != 0 {
         return Err(reader.invalid());
     }
-    Ok(count)
+    Ok((count, deepest))
 }
 
 /// On error discard the unpublished records. Each consumed input code unit
@@ -438,7 +460,15 @@ pub fn raw<E>(source: &[u16], charge: impl FnMut() -> Result<(), E>) -> Result<(
 
 /// ECMA-262 `QuoteJSONString`. Charge each output unit in the supplied sink.
 /// All input units produce output, including both halves of a surrogate pair.
-pub fn quote<E>(input: &[u16], mut write: impl FnMut(u16) -> Result<(), E>) -> Result<(), E> {
+pub fn quote<E>(input: &[u16], write: impl FnMut(u16) -> Result<(), E>) -> Result<(), E> {
+    quote_with(input, JsonQuoting::Standard, write)
+}
+
+pub fn quote_with<E>(
+    input: &[u16],
+    quoting: JsonQuoting,
+    mut write: impl FnMut(u16) -> Result<(), E>,
+) -> Result<(), E> {
     write(u16::from(b'"'))?;
     let mut remaining = input;
     while let Some((&unit, rest)) = remaining.split_first() {
@@ -459,7 +489,9 @@ pub fn quote<E>(input: &[u16], mut write: impl FnMut(u16) -> Result<(), E>) -> R
             13 => b'r',
             0x22 => b'"',
             0x5c => b'\\',
-            0..=0x1f | 0xd800..=0xdfff => b'u',
+            0..=0x1f => b'u',
+            0xd800..=0xdfff if quoting == JsonQuoting::Standard => b'u',
+            0x2028 | 0x2029 if quoting == JsonQuoting::Legacy => b'u',
             _ => {
                 write(unit)?;
                 continue;

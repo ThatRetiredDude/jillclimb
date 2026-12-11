@@ -137,6 +137,9 @@ impl Names {
             Language::AustrianGerman => &DE_AT,
             Language::French => &FR,
             Language::Japanese => &JA,
+            Language::Hindi => &HI,
+            Language::Italian => &IT,
+            Language::Korean => &KO,
             Language::Chinese => &ZH,
             Language::Arabic | Language::EgyptianArabic => &AR,
         }

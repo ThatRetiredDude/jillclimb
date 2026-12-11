@@ -8,4 +8,5 @@ interpreter_library(
         "//jillclimb/runtime/builtins/regexp:__subpackages__",
         "//tests/suites/regexp/regexp_text:__pkg__",
     ],
+    deps = ["//jillclimb/runtime/utf16"],
 )

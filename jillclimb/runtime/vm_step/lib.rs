@@ -8,7 +8,7 @@ use jillclimb_bigint_store::{BigIntHost, BigInts};
 use jillclimb_buffers::{BufferHost, Buffers};
 use jillclimb_bytecode::{
     BinaryOp, BytecodeError, CallKind, Condition, Constant, ConstantId, FunctionId, ImportPhase,
-    Instruction, Limbs, MethodKind, Program, Register, Target, Text, UnaryOp,
+    Instruction, Limbs, MethodKind, ObjectCheck, Program, Register, Target, Text, UnaryOp,
 };
 use jillclimb_call::ErrorKind;
 use jillclimb_cursor::{Block, Cursor};
@@ -74,11 +74,11 @@ impl<'a> Action<'a> {
         if let Instruction::Branch { test, when, target } = instruction {
             return Self::branch(slots, heap, test, when, target);
         }
-        if let Instruction::RequireObject { src } | Instruction::RequireCallable { src } =
-            instruction
-        {
-            let callable = matches!(instruction, Instruction::RequireCallable { .. });
-            return Self::require(slots, heap, src, callable);
+        if let Instruction::RequireObject { src, kind } = instruction {
+            return Self::require(slots, heap, src, Some(kind));
+        }
+        if let Instruction::RequireCallable { src } = instruction {
+            return Self::require(slots, heap, src, None);
         }
         Self::immediate(instruction, slots, args, program, heap.is_some()).map_err(Fault::widen)
     }
@@ -96,6 +96,27 @@ impl<'a> Action<'a> {
         B: AsRef<[u8]>,
     {
         let action = match instruction {
+            Instruction::RequireCoercible { src, property } => {
+                if matches!(read(slots, src)?, Value::Null | Value::Undefined) {
+                    let issue = match program.constant(property) {
+                        Some(Constant::String(name)) => Issue::Destructure(name),
+                        Some(Constant::Undefined) => {
+                            Issue::Type("Cannot destructure null or undefined value")
+                        }
+                        _ => return Err(Fault::InvalidState),
+                    };
+                    Self::Heap(HeapAction::Issue(issue))
+                } else {
+                    Self::Direct(Step::Next)
+                }
+            }
+            Instruction::PatternNext { src, start, end } => {
+                if matches!(read(slots, src)?, Value::Undefined) {
+                    Self::Heap(HeapAction::Issue(Issue::MissingNext(start, end)))
+                } else {
+                    Self::Direct(Step::Next)
+                }
+            }
             Instruction::Await { src, .. } => Self::Await(read(slots, src)?),
             Instruction::GeneratorStart
             | Instruction::Yield { .. }
@@ -428,18 +449,30 @@ impl<'a> Action<'a> {
         slots: &[Value],
         heap: Option<&Heap<H>>,
         src: Register,
-        callable: bool,
+        check: Option<ObjectCheck>,
     ) -> Result<Self, Fault<H::Error>>
     where
         H: HeapHost,
     {
-        if let Value::Object(id) = read(slots, src)? {
+        let value = read(slots, src)?;
+        if let Value::Object(id) = value {
             let kind = heap.ok_or(Fault::InvalidState)?.kind(id)?;
-            if !callable || kind.is_callable() {
+            if check.is_some() || kind.is_callable() {
                 return Ok(Self::Direct(Step::Next));
             }
         }
-        Ok(Self::Direct(Step::Error(ErrorKind::Type)))
+        let issue = match check {
+            None | Some(ObjectCheck::Object) => {
+                return Ok(Self::Direct(Step::Error(ErrorKind::Type)));
+            }
+            Some(ObjectCheck::Iterator) => Issue::Iterator(value),
+            Some(ObjectCheck::Close) => Issue::Type("iterator.return() did not return an object"),
+            Some(ObjectCheck::Pattern) => {
+                Issue::Type("Iterator result interface is not an object.")
+            }
+            Some(_) => return Err(Fault::InvalidState),
+        };
+        Ok(Self::Heap(HeapAction::Issue(issue)))
     }
 
     fn protocol(instruction: Instruction, slots: &[Value]) -> Result<Self, Fault<Infallible>> {
@@ -746,6 +779,7 @@ impl Scope {
 }
 
 pub enum HeapAction<'a> {
+    Issue(Issue),
     Context(ContextAction),
     Binding(Binding<'a>),
     Property(PropertySource),
@@ -827,6 +861,7 @@ impl HeapAction<'_> {
         let programs = code.retained;
         let context = code.context;
         match self {
+            Self::Issue(issue) => pin!(issue.throw(host, budget, heap, program)).await,
             Self::Context(action) => finish(pin!(action.run(bindings, context, program)).await),
             Self::Super(op, slots) => pin!(op.run(&mut bindings, slots, integers, buffers)).await,
             Self::Binding(op) => pin!(op.run(bindings, program, context)).await,
@@ -900,6 +935,69 @@ impl ContextAction {
                 },
             ),
         }
+    }
+}
+
+/// Diagnostics run only after the corresponding protocol check has failed.
+/// Source ranges refer to the active, verified program, including eval code.
+pub enum Issue {
+    Type(&'static str),
+    Iterator(Value),
+    Destructure(Text),
+    MissingNext(u32, u32),
+}
+
+impl Issue {
+    async fn throw<H, B>(
+        self,
+        host: &H,
+        budget: &mut Budget,
+        heap: &mut Heap<H>,
+        program: &Program<B>,
+    ) -> Result<Step, Fault<H::Error>>
+    where
+        H: HeapHost,
+        B: AsRef<[u8]>,
+    {
+        let id = match self {
+            Self::Type(message) => {
+                pin!(Diagnostic::Type(message).create(host, budget, heap)).await?
+            }
+            Self::Iterator(value) => {
+                let message = jillclimb_error_object::TypeMessage {
+                    before: "Iterator result ",
+                    value,
+                    after: " is not an object",
+                };
+                pin!(message.create(host, budget, heap)).await?
+            }
+            Self::Destructure(key) => {
+                let units = program.text(key).ok_or(Fault::InvalidState)?;
+                let message = Diagnostic::Type("Cannot destructure property '");
+                pin!(message.with_units(
+                    host,
+                    budget,
+                    heap,
+                    units,
+                    "' from null or undefined value"
+                ))
+                .await?
+            }
+            Self::MissingNext(start, end) => {
+                let start = usize::try_from(start).map_err(|_| Fault::Overflow)?;
+                let end = usize::try_from(end).map_err(|_| Fault::Overflow)?;
+                let bytes = program
+                    .encoded_source_bytes()
+                    .and_then(|b| b.get(start..end))
+                    .ok_or(Fault::InvalidState)?;
+                budget.charge_fuel(host, bytes.len()).await?;
+                let text = str::from_utf8(bytes).map_err(|_| Fault::InvalidState)?;
+                let units = program.source_encoding().text(text).units();
+                let message = Diagnostic::Type("undefined is not a function (near '...");
+                pin!(message.with_units(host, budget, heap, units, "...')")).await?
+            }
+        };
+        Ok(Step::Throw(Value::Object(id)))
     }
 }
 

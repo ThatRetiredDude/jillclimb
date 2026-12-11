@@ -263,6 +263,37 @@ fn private_error_sources() {
     assert!(fault.source().unwrap().is::<std::io::Error>());
 }
 
+/// Embedders can distinguish bad framing, versions and links without
+/// including any part of the saved guest program in a diagnostic.
+#[test]
+fn snapshot_diagnostics() {
+    type Failure = SnapshotError<Infallible, Infallible>;
+    for (failure, message) in [
+        (Failure::Busy, "instance is busy"),
+        (Failure::Version, "incompatible snapshot version"),
+        (Failure::Incomplete, "incomplete snapshot"),
+        (Failure::Trailing, "trailing snapshot data"),
+        (Failure::Invalid, "invalid snapshot data"),
+        (Failure::Unbound, "unbound snapshot capability"),
+    ] {
+        assert_eq!(failure.to_string(), message);
+        assert!(failure.source().is_none());
+    }
+    for reason in [
+        SnapshotRecordError::FieldType,
+        SnapshotRecordError::Flag,
+        SnapshotRecordError::ValueTag,
+        SnapshotRecordError::Size,
+        SnapshotRecordError::Usage(Resource::Modules),
+        SnapshotRecordError::RealmFlag,
+        SnapshotRecordError::Reference,
+    ] {
+        let failure = Failure::from(reason);
+        assert_eq!(failure.to_string(), reason.to_string());
+        assert_eq!(failure.source().unwrap().downcast_ref(), Some(&reason));
+    }
+}
+
 /// Unaccounted frames block export. Codec errors keep their
 /// type, and cancellation is polled even in the permissive preset.
 #[test]

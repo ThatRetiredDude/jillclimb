@@ -54,7 +54,7 @@ where
                 };
                 pin!(generators.run(stack, step)).await
             }
-            Async::Start => pin!(self.start(stack)).await,
+            Async::Start(top) => pin!(self.start(stack, top)).await,
             Async::Value(value) => {
                 let step = CallStep::Call {
                     callee: self.heap.intrinsic(Intrinsic::PromiseResolve)?,
@@ -103,6 +103,7 @@ where
     async fn start(
         &mut self,
         stack: &mut Stack<'_, H, Activation>,
+        top: Option<ObjectId>,
     ) -> Result<Flow, Fault<H::Error>> {
         let cap = pin!(jillclimb_promise_objects::Capability::intrinsic(
             self.host,
@@ -118,10 +119,20 @@ where
         );
         let promise = if module {
             let budget = stack.budget();
-            let top = pin!(jillclimb_promise_objects::Capability::intrinsic(
-                self.host, budget, self.heap
-            ))
-            .await?;
+            let top = match top {
+                Some(promise) => {
+                    pin!(jillclimb_promise_objects::Capability::module(
+                        self.host, budget, self.heap, promise
+                    ))
+                    .await?
+                }
+                None => {
+                    pin!(jillclimb_promise_objects::Capability::intrinsic(
+                        self.host, budget, self.heap
+                    ))
+                    .await?
+                }
+            };
             pin!(self.jobs.reserve(self.host, budget)).await?;
             jillclimb_promise_objects::attach(
                 self.host,

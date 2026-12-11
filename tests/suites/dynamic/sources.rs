@@ -452,3 +452,40 @@ fn cancellation_on_source_release() {
         }
     }
 }
+
+/// Raw surrogates and genuine private-use scalars keep their meanings and
+/// source spans through eval, function construction and both snapshot codecs.
+#[test]
+fn arbitrary_source_units() {
+    let host = Services::default();
+    let policy = Policy::permissive();
+    let realm = Realm::new(&host, &policy);
+    let compile =
+        |text: &str| run(compile(&host, text, CompileOptions::default(), &policy)).unwrap();
+    let setup = compile(
+        r#"
+        let scalar = "\u{F0000}", high = "\uD800", low = "\uDFFF";
+        let text = "function f(){return '" + scalar + high + "\\u{F0000}' }";
+        let saved = eval("(" + text + ")");
+        let make = Function("return String.raw`" + low + "\\uD800`");
+        let re = eval("/[" + high + "-\\uDFFF]/u");
+        let escaped = eval("'\\" + low + "'");
+    "#,
+    );
+    let check = compile(
+        r#"
+        saved.toString() === text && saved() === scalar + high + scalar &&
+        make() === low + "\\uD800" && make.toString().includes(low) &&
+        re.test(high) && re.test(low) && !re.test(scalar) &&
+        re.source === "[" + high + "-\\uDFFF]" && escaped === low
+    "#,
+    );
+    run(realm.execute(&setup)).unwrap();
+    assert_eq!(run(realm.execute(&check)).unwrap(), Value::Boolean(true));
+    for encoding in [Encoding::Fixed, Encoding::Varint] {
+        let mut out = Output::new(encoding);
+        let saved = realm.snapshot(&mut out).unwrap();
+        let restored = run(Realm::restore(&host, &policy, &saved, &mut out.input())).unwrap();
+        assert_eq!(run(restored.execute(&check)).unwrap(), Value::Boolean(true));
+    }
+}

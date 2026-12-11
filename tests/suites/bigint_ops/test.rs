@@ -39,6 +39,23 @@ impl BigIntHost for Runtime {
     }
 }
 
+struct Narrow<const WORDS: usize>;
+
+impl<const WORDS: usize> Host for Narrow<WORDS> {
+    type Error = fmt::Error;
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+impl<const WORDS: usize> BigIntHost for Narrow<WORDS> {
+    const MAX_RESULT_LIMBS: usize = WORDS;
+    type BigIntBuffer = Vec<u32>;
+    async fn bigint_buffer(&self, count: usize) -> Result<Vec<u32>, fmt::Error> {
+        Runtime.bigint_buffer(count).await
+    }
+}
+
 /// Park once before granting a single unit. No grants can mask a later
 /// operation that runs ahead of its credit or repeats completed work.
 struct OneUnit;
@@ -106,7 +123,9 @@ fn dispatch() {
         [255].into_iter(),
     ))
     .unwrap();
-    let minus_one = finish(truncate(&Runtime, &mut meter, &mut store, value, 8, true)).unwrap();
+    let minus_one = finish(truncate(&Runtime, &mut meter, &mut store, value, 8, true))
+        .unwrap()
+        .unwrap();
     let zero = BigIntId::new(0);
     for (op, input, expected) in [
         (UnaryOp::BitNot, minus_one, zero),
@@ -123,6 +142,7 @@ fn dispatch() {
         finish(truncate(
             &Runtime, &mut meter, &mut store, minus_one, 8, false
         ))
+        .unwrap()
         .unwrap(),
         value
     );
@@ -247,7 +267,7 @@ fn maximum_width() {
             usize::MAX,
             false
         )),
-        Err(Fault::Overflow)
+        Ok(Err(ErrorKind::Range))
     );
     assert_eq!(
         finish(truncate(
@@ -258,7 +278,7 @@ fn maximum_width() {
             usize::MAX,
             true
         )),
-        Ok(minus)
+        Ok(Ok(minus))
     );
     assert_eq!(
         finish(truncate(
@@ -269,7 +289,7 @@ fn maximum_width() {
             usize::MAX,
             false
         )),
-        Ok(plus)
+        Ok(Ok(plus))
     );
 }
 
@@ -303,7 +323,9 @@ fn borrowed_width_and_representation() {
     let mut budget = Budget::new(&Policy::permissive());
     let mut store = BigInts::new();
     let input = jillclimb_bigint::BigInt::new(false, &[0x1ff]).unwrap();
-    let id = finish(truncate(&Runtime, &mut budget, &mut store, input, 8, true)).unwrap();
+    let id = finish(truncate(&Runtime, &mut budget, &mut store, input, 8, true))
+        .unwrap()
+        .unwrap();
     assert_eq!(id.index(), 1);
     assert_eq!(store.bits64(id).unwrap(), u64::MAX);
     assert_eq!(budget.used(Resource::MemoryBytes), 8);
@@ -357,7 +379,7 @@ fn temporary_string() {
             0,
             true
         )),
-        Ok(None)
+        Ok(Err(ErrorKind::Syntax))
     );
     let id = finish(jillclimb_bigint_ops::truncate_string(
         &Runtime,
@@ -374,8 +396,56 @@ fn temporary_string() {
     assert_eq!(budget.used(Resource::MemoryBytes), 8);
 }
 
-/// Exponentiation distinguishes a guest range error from an impossible
-/// representation and from uncatchable fuel exhaustion before publication.
+/// A narrow result can use larger scratch. Only the exact result width
+/// decides whether arithmetic succeeds, including a zero-width host.
+#[test]
+fn result_width() {
+    let mut budget = Budget::new(&Policy::permissive());
+    let mut store = BigInts::new();
+    let host = Narrow::<1>;
+    let max = finish(store.intern64(&host, &mut budget, u64::from(u32::MAX), false)).unwrap();
+    let zero = BigIntId::new(0);
+    let before = budget.used(Resource::MemoryBytes);
+    let add = finish(binary(
+        &host,
+        &mut budget,
+        &mut store,
+        BinaryOp::Add,
+        max,
+        zero,
+    ))
+    .unwrap();
+    assert_eq!(returned(add), max);
+    assert_eq!(
+        finish(unary(
+            &host,
+            &mut budget,
+            &mut store,
+            UnaryOp::Increment,
+            max
+        )),
+        Ok(BuiltinStep::Error(ErrorKind::Range))
+    );
+    assert_eq!(budget.used(Resource::MemoryBytes), before);
+    let mut empty = BigInts::new();
+    let host = Narrow::<0>;
+    let step = finish(unary(&host, &mut budget, &mut empty, UnaryOp::Minus, zero)).unwrap();
+    assert_eq!(returned(step), zero);
+    assert_eq!(
+        finish(unary(
+            &host,
+            &mut budget,
+            &mut empty,
+            UnaryOp::Increment,
+            zero
+        )),
+        Ok(BuiltinStep::Error(ErrorKind::Range))
+    );
+    assert!(!empty.contains(BigIntId::new(1)));
+}
+
+/// Negative exponents and oversized powers throw before publication.
+/// Fuel exhaustion remains a terminal fault for the standalone operation.
 #[test]
 fn powers() {
     let mut policy = Policy::permissive();
@@ -417,7 +487,7 @@ fn powers() {
             base,
             huge
         )),
-        Err(Fault::Overflow)
+        Ok(BuiltinStep::Error(ErrorKind::Range))
     );
     assert_eq!(
         finish(binary(
@@ -665,8 +735,14 @@ fn high_words_control_truthiness_and_shift_bounds() {
                 BinaryOp::RightShift,
                 Ok(BuiltinStep::Return(Value::BigInt(zero))),
             ),
-            (BinaryOp::LeftShift, Err(Fault::Overflow)),
-            (BinaryOp::Exponentiate, Err(Fault::Overflow)),
+            (
+                BinaryOp::LeftShift,
+                Ok(BuiltinStep::Error(ErrorKind::Range)),
+            ),
+            (
+                BinaryOp::Exponentiate,
+                Ok(BuiltinStep::Error(ErrorKind::Range)),
+            ),
         ] {
             assert_eq!(
                 finish(binary(&Runtime, &mut budget, &mut store, op, high, high)),

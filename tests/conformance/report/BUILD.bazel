@@ -1,0 +1,39 @@
+load("//build:rust.bzl", "host_binary", "host_library", "host_test")
+load("//tests/conformance:catalog.bzl", "catalog")
+
+catalog(name = "catalog")
+
+host_library(
+    name = "report",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = ["page.css"],
+    deps = [
+        "@crates//anyhow",
+        "@crates//serde_json",
+    ],
+)
+
+host_binary(
+    name = "generate",
+    testonly = True,
+    src = "main.rs",
+    compile_data = [":catalog"],
+    visibility = ["//tests/conformance:__pkg__"],
+    deps = [
+        ":report",
+        "@crates//anyhow",
+        "@crates//clap",
+    ],
+)
+
+host_test(
+    name = "report_test",
+    size = "small",
+    src = "test.rs",
+    deps = [
+        ":report",
+        "@crates//anyhow",
+        "@crates//serde_json",
+    ],
+)

@@ -4,7 +4,8 @@
 
 use core::error;
 use core::fmt;
-use core::str::EncodeUtf16;
+
+use jillclimb_utf16::{SourceText, SourceUnits};
 
 const INDICES: u8 = 1;
 const GLOBAL: u8 = 2;
@@ -112,8 +113,9 @@ impl<'a> Cursor<'a> {
     }
 
     /// Expects one lexically complete `RegularExpressionLiteral`.
-    pub fn literal(text: &'a str) -> Option<(Self, Flags)> {
-        let body = text.strip_prefix('/')?;
+    pub fn literal(text: impl Into<SourceText<'a>>) -> Option<(Self, Flags)> {
+        let text = text.into();
+        let body = text.spelling.strip_prefix('/')?;
         let mut flags = Flags::default();
         // Reject invalid flags immediately, including a duplicate or the
         // ninth flag. Even an unterminated input entails bounded scanning.
@@ -123,7 +125,10 @@ impl<'a> Cursor<'a> {
                 if pattern.is_empty() {
                     return None;
                 }
-                return Some((Self::new(Source::Literal(pattern.encode_utf16())), flags));
+                return Some((
+                    Self::new(Source::Literal(text.encoding.text(pattern).units())),
+                    flags,
+                ));
             }
             flags.add(byte)?;
         }
@@ -334,7 +339,19 @@ impl<'a> Cursor<'a> {
         captures: Captures,
         step: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Escape, Error<E>> {
+        self.escape_in(flags, context, captures, true, step)
+    }
+
+    pub fn escape_in<E>(
+        &mut self,
+        flags: Flags,
+        context: Context,
+        captures: Captures,
+        annex_b: bool,
+        step: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Escape, Error<E>> {
         let unicode = flags.full_unicode();
+        let legacy = annex_b && !unicode;
         let Some(ch) = self.ascii() else {
             if unicode {
                 return Err(Error::Syntax(Syntax::Pattern));
@@ -348,13 +365,13 @@ impl<'a> Cursor<'a> {
             if let Some(n) = self.decimal_reference(captures.count) {
                 return Ok(Escape::Backref(n));
             }
-            if unicode {
+            if !legacy {
                 return Err(Error::Syntax(Syntax::Backreference));
             }
         }
         if ch == b'c' {
             return self
-                .control(context, unicode)
+                .control(context, !legacy)
                 .map(Escape::Point)
                 .ok_or(Error::Syntax(Syntax::Pattern));
         }
@@ -382,15 +399,16 @@ impl<'a> Cursor<'a> {
             b'r' => 13,
             b't' => 9,
             b'v' => 11,
-            b'0'..=b'7' if !unicode => self.octal(ch),
+            b'0'..=b'7' if legacy => self.octal(ch),
             b'0' if !matches!(self.ascii(), Some(b'0'..=b'9')) => 0,
             b'x' => match self.hex(2) {
                 Some(value) => u32::from(value),
-                None if !unicode => u32::from(ch),
+                None if legacy => u32::from(ch),
                 None => return Err(Error::Syntax(Syntax::Pattern)),
             },
-            b'u' => self.unicode_escape(unicode, step)?,
-            _ if !unicode
+            b'u' => self.unicode_escape(unicode, legacy, step)?,
+            _ if legacy
+                || (!unicode && !ch.is_ascii_alphanumeric() && ch != b'_')
                 || b"^$\\.*+?()[]{}|/".contains(&ch)
                 || (context != Context::Atom
                     && (ch == b'-'
@@ -425,7 +443,7 @@ impl<'a> Cursor<'a> {
             if !self.eat(b'u') {
                 return Err(Error::Syntax(Syntax::Pattern));
             }
-            self.unicode_escape(true, step)?
+            self.unicode_escape(true, false, step)?
         } else {
             self.point(true).ok_or(Error::Syntax(Syntax::Pattern))?
         };
@@ -490,6 +508,7 @@ impl<'a> Cursor<'a> {
     fn unicode_escape<E>(
         &mut self,
         unicode: bool,
+        legacy: bool,
         step: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<u32, Error<E>> {
         if unicode && self.eat(b'{') {
@@ -511,7 +530,7 @@ impl<'a> Cursor<'a> {
             }
         }
         let Some(first) = self.hex(4) else {
-            if unicode {
+            if !legacy {
                 return Err(Error::Syntax(Syntax::Pattern));
             }
             return Ok(u32::from(b'u'));
@@ -535,7 +554,7 @@ impl<'a> Cursor<'a> {
 enum Source<'a> {
     Units(&'a [u16]),
     Encoded(&'a [[u8; 2]]),
-    Literal(EncodeUtf16<'a>),
+    Literal(SourceUnits<'a>),
 }
 
 #[derive(Clone, Copy, Debug, Default)]

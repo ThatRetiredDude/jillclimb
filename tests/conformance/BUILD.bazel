@@ -1,5 +1,14 @@
+load(":catalog.bzl", "PRIMARY")
+load(":exceptions.bzl", "exception")
+load(":known_failures.bzl", "KNOWN_FAILURES")
 load(":resources.bzl", "upstream_capacity")
 load(":suite.bzl", "suite")
+
+alias(
+    name = "report",
+    testonly = True,
+    actual = "//tests/conformance/report:generate",
+)
 
 upstream_capacity(
     name = "capacity",
@@ -10,13 +19,28 @@ upstream_capacity(
 suite(
     name = "harness_test",
     src = "harness_test.rs",
-    count = 4,
-    digest = "8b889d4a32b6c779",
+    count = 8,
+    digest = "3216fde5f8dc793a",
+    exceptions = {
+        "conflict": exception(
+            "hello world",
+            "Opposing expectations",
+            kind = "CONFLICT",
+        ),
+        "drift": exception("other", "Deliberately stale observation"),
+        "excepted": exception("hello world", "Deliberate fixture error"),
+        "resolved": exception("hello world", "Deliberately stale exception"),
+    },
     known_failures = [
         "*",
+        "!conflict",
+        "!drift",
+        "!excepted",
         "!good",
         "!regressed",
+        "!resolved",
     ],
+    upstream = False,
 )
 
 suite(
@@ -25,18 +49,24 @@ suite(
     count = 318,
     data = ["@json_data//:suite"],
     digest = "5c7ac20c3527dda2",
+    known_failures = KNOWN_FAILURES["json"],
     paths = {"LICENSE": "@json_data//:LICENSE"},
+    title = "JSONTestSuite",
 )
 
 suite(
     name = "normalization",
     src = "unicode.rs",
-    count = 315406,
-    digest = "137081c00be57436",
+    count = 302330,
+    digest = "77f55aa4ce83fb3c",
+    known_failures = KNOWN_FAILURES["normalization"],
+    mode = "normalization",
     paths = {
         "NORMALIZATION": "@normalization//file",
         "UNICODE_DATA": "@unicode_data//file",
     },
+    shards = 4,
+    title = "Unicode normalization",
 )
 
 suite(
@@ -45,7 +75,10 @@ suite(
     count = 3380,
     data = ["@parser_data//:suite"],
     digest = "8ceeb05e89237ee5",
+    exceptions = "parser_conflicts.tsv",
+    known_failures = KNOWN_FAILURES["parser"],
     paths = {"LICENSE": "@parser_data//:licenses.md"},
+    title = "TC39 parser",
 )
 
 suite(
@@ -55,42 +88,45 @@ suite(
     count = 872,
     data = ["@promises_data//:suite"],
     digest = "ef9211914b2467bc",
+    known_failures = KNOWN_FAILURES["promises"],
     paths = {"LICENSE": "@promises_data//:LICENSE.txt"},
+    shards = 4,
+    title = "Promises/A+",
 )
 
 suite(
     name = "segmentation",
     src = "unicode.rs",
-    count = 3309,
-    digest = "9e22b6a9966d09a3",
+    count = 3222,
+    digest = "c45395fc7403f8a5",
+    known_failures = KNOWN_FAILURES["segmentation"],
+    mode = "segmentation",
     paths = {
         "GRAPHEME": "@grapheme//file",
         "SENTENCE": "@sentence//file",
         "WORD": "@word//file",
     },
+    title = "Unicode segmentation",
 )
 
 suite(
     name = "test262",
     src = "test262.rs",
+    compile_data = ["rejection_probes.tsv"] + glob(["shell/*.js"]),
     count = 103416,
     data = ["@test262_data//:suite"],
     digest = "58e9dbafeeadeb02",
+    exceptions = "test262_conflicts.tsv",
+    known_failures = KNOWN_FAILURES["test262"],
     paths = {"LICENSE": "@test262_data//:LICENSE"},
     proposal_inventory = (1481, "93892a421e5c7ee0"),
+    shards = 16,
+    title = "Test262",
+    deps = ["//tests/conformance/support"],
 )
 
 test_suite(
     name = "all_suites",
-    tests = [
-        ":json",
-        ":normalization",
-        ":parser",
-        ":promises",
-        ":segmentation",
-        ":test262",
-        "//tests/conformance/wasm:core",
-        "//tests/conformance/wasm_js:api",
-    ],
+    tests = PRIMARY,
     visibility = ["//conformance:__pkg__"],
 )

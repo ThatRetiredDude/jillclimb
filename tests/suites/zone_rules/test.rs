@@ -141,7 +141,7 @@ fn endpoints() {
     );
 }
 
-/// Every offset change in tzdb 2026f, including Links and the entire first
+/// Every offset change in the pinned tzdb, including Links and the entire first
 /// recurring cycle, is strictly ordered and resolves its own local boundary.
 #[test]
 fn every_change() {
@@ -188,5 +188,5 @@ fn every_change() {
             previous = Some(t);
         }
     }
-    assert_eq!((names, history, recurring), (598, 63_454, 152_000));
+    assert_eq!((names, history, recurring), (598, 63_674, 152_000));
 }

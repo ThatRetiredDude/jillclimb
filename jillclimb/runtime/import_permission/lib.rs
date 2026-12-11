@@ -14,6 +14,10 @@ pub trait ImportPermission: Sync {
 pub trait ImportHost: Sync {
     type Imports: ImportPermission;
 
+    /// Recognize the dynamic `type` key. Each value still needs a
+    /// resolver grant, including after a job is restored.
+    const IMPORT_TYPE: bool = false;
+
     fn imports(&self) -> &Self::Imports;
 }
 

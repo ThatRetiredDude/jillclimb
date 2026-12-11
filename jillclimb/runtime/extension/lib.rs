@@ -408,6 +408,12 @@ impl<H: ExtensionHost> HostCall<'_, H> {
 pub enum HostResult {
     Return(Value),
     Throw(Value),
+    /// Request a conservative moving collection under the active budget.
+    /// Every published guest handle remains a root.
+    CollectGarbage,
+    /// Drain ready Promise jobs on the active guest stack. This never
+    /// performs an import, polls an agent or re-enters the interpreter.
+    RunPromiseJobs,
     /// Throw a new intrinsic error in the running realm.
     Error(ErrorKind),
     /// Evaluate a script in the existing global environment. Requires the
@@ -616,7 +622,10 @@ where
         .ok_or(Fault::MissingCapability(Capability::Extension))?;
     match result {
         HostResult::Return(value) | HostResult::Throw(value) => check_value(value)?,
-        HostResult::Error(_) | HostResult::CreateRealm(_) => {}
+        HostResult::Error(_)
+        | HostResult::CreateRealm(_)
+        | HostResult::CollectGarbage
+        | HostResult::RunPromiseJobs => {}
         HostResult::BindShared(request) => {
             // A cached response cannot authorize a later call. Publication
             // rechecks the argument and the current backing separately.

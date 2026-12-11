@@ -11,7 +11,7 @@ use jillclimb_bytecode::{
     Declaration, Function, FunctionId, FunctionKind, ImageHost, ImportPhase, Instruction, Layout,
     Limbs, MethodKind, Register, Sections, Target, Text, UnaryOp, VerificationHost,
 };
-use jillclimb_bytecode::{Forward, Goal, ModuleEntry, ModuleEntryId, Program};
+use jillclimb_bytecode::{Forward, Goal, ModuleEntry, ModuleEntryId, Program, SourceEncoding};
 use jillclimb_policy::{Budget, Fault, Host, Limit, Policy, Resource};
 use jillclimb_records::{Encoding, INSTRUCTION_BYTES};
 
@@ -299,6 +299,40 @@ fn reject_module_rows() {
         module(&[request], Goal::Script, &mut budget),
         Err(Fault::Bytecode(BytecodeError::Layout))
     ));
+}
+
+/// Module images must reject the guest script encoding before requesting
+/// storage. A literal private-use character in UTF-8 remains valid.
+#[test]
+fn module_source_encoding_precedes_storage() {
+    let mut policy = Policy::default();
+    policy.set(Resource::MemoryBytes, Limit::Finite(0));
+    let layout = Layout {
+        registers: 1,
+        constants: 0,
+        instructions: 1,
+    };
+    for goal in [Goal::Script, Goal::Module] {
+        for encoding in [SourceEncoding::Utf8, SourceEncoding::Surrogates] {
+            let mut budget = Budget::new(&policy);
+            let error = ready(Builder::with_sections(
+                &Storage,
+                &mut budget,
+                encoding.text("/*\u{f0000}*/"),
+                CompileOptions { goal, strict: true },
+                layout,
+                Sections::default(),
+            ))
+            .err()
+            .expect("a zero memory budget cannot admit the image");
+            if goal == Goal::Module && encoding == SourceEncoding::Surrogates {
+                assert!(matches!(error, Fault::Bytecode(BytecodeError::Layout)));
+            } else {
+                assert!(matches!(error, Fault::Exhausted(Resource::MemoryBytes)));
+            }
+            assert_eq!(budget.used(Resource::MemoryBytes), 0);
+        }
+    }
 }
 
 /// Dynamic verification work remains part of the sealed program's admission
@@ -2398,5 +2432,51 @@ fn super_call_windows() {
                 }
             }
         }
+    }
+}
+
+/// Pattern diagnostics cannot read out of bounds or split a source
+/// character. A property name must refer to a string or an absent name.
+#[test]
+fn pattern_locations() {
+    let src = Register(0);
+    let verify = |instruction| {
+        let layout = Layout {
+            registers: 1,
+            constants: 1,
+            instructions: 2,
+        };
+        let mut budget = Budget::new(&Policy::default());
+        let (mut code, mut guard) = ready(Builder::with_sections(
+            &Storage,
+            &mut budget,
+            "[π]",
+            CompileOptions::default(),
+            layout,
+            Sections::default(),
+        ))
+        .unwrap();
+        code.constant(Constant::Number(0.0)).unwrap();
+        code.emit(instruction).unwrap();
+        code.emit(Instruction::Return { src }).unwrap();
+        ready(code.finish(&Storage, &mut guard))
+    };
+    verify(Instruction::PatternNext {
+        src,
+        start: 0,
+        end: 4,
+    })
+    .unwrap();
+    for (start, end) in [(0, 0), (0, 2), (2, 4), (3, 1), (1, u32::MAX)] {
+        assert!(matches!(
+            verify(Instruction::PatternNext { src, start, end }),
+            Err(Fault::Bytecode(BytecodeError::Operand))
+        ));
+    }
+    for property in [ConstantId(0), ConstantId(1)] {
+        assert!(matches!(
+            verify(Instruction::RequireCoercible { src, property }),
+            Err(Fault::Bytecode(BytecodeError::Operand))
+        ));
     }
 }

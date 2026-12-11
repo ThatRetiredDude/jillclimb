@@ -3,7 +3,7 @@
 
 use core::pin::pin;
 
-use jillclimb_bytecode::{Goal, ModuleEntry, ModuleEntryId, Program};
+use jillclimb_bytecode::{Constant, Goal, ModuleEntry, ModuleEntryId, Program};
 use jillclimb_call::ErrorKind;
 use jillclimb_environment::{EnvironmentArena, ScopeBuffer};
 use jillclimb_heap::{Heap, HeapHost, ObjectKind};
@@ -12,6 +12,7 @@ use jillclimb_jobs::{Import, Job, JobHost, Jobs};
 use jillclimb_module_graph::{
     DynamicRequest, ModuleKey, ModuleLoader, ModuleResolution, module_specifier,
 };
+use jillclimb_module_state::{ModuleStateHost, Modules};
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
 use jillclimb_programs::{CodeId, Load, ProgramHost, Programs};
 use jillclimb_snapshot::{Decoder, Reader, SnapshotError};
@@ -31,6 +32,15 @@ pub enum Dispatch<M> {
 pub struct ModuleResult {
     pub namespace: ObjectId,
     pub evaluation: Option<ObjectId>,
+}
+
+/// Executable code and the resolved edges for this live instance.
+pub struct Registry<'a, H>
+where
+    H: ProgramHost + ModuleStateHost,
+{
+    pub programs: &'a Programs<H>,
+    pub modules: &'a Modules<H>,
 }
 
 /// Inspect only the head of the FIFO. A loader grant is scoped to the
@@ -67,7 +77,14 @@ where
     if heap.realm_of(import.promise)? != RealmId::PRIMARY || programs.source_of(id)? != Some(id) {
         return Err(Fault::InvalidState);
     }
-    let mut request = DynamicRequest::new(programs.borrowed(id)?, heap.string(import.specifier)?);
+    let mut request =
+        DynamicRequest::new(programs.borrowed(id)?, heap.string(import.name.specifier)?);
+    if let Some(id) = import.name.module_type {
+        if !H::IMPORT_TYPE {
+            return Err(Fault::MissingCapability(Capability::ModuleLoader));
+        }
+        request = request.with_type(heap.string(id)?);
+    }
     jillclimb_module_graph::identify_referrer(&mut request, id.0);
     Ok(request)
 }
@@ -77,19 +94,30 @@ where
 pub async fn resolve<H, B, L>(
     host: &H,
     budget: &mut Budget,
-    programs: &Programs<H>,
+    retained: Registry<'_, H>,
     heap: &Heap<H>,
     import: Import,
     registry: &[Program<B>],
     loader: &L,
 ) -> Result<Dispatch<ModuleKey>, Fault<H::Error>>
 where
-    H: HeapHost + ProgramHost + ImportHost,
+    H: HeapHost + ProgramHost + ImportHost + ModuleStateHost,
     B: AsRef<[u8]> + Sync,
     L: ModuleLoader<Error = H::Error>,
 {
+    let Registry { modules, programs } = retained;
     let request = request(host, programs, heap, import)?;
-    check_static(host, budget, &request)?;
+    if request.module_type().is_some() && !L::STATIC_IMPORT_ATTRIBUTES.contains(&"type") {
+        return Err(Fault::MissingCapability(Capability::ModuleLoader));
+    }
+    let expected = if let Some(row) = static_request(host, budget, &request)? {
+        let code = modules
+            .edge(host, budget, CodeId(import.referrer), row)?
+            .ok_or(Fault::Unsupported)?;
+        Some(programs.shared(code)?.ok_or(Fault::Unsupported)?.identity)
+    } else {
+        None
+    };
     jillclimb_import_permission::require(host.imports())?;
     let resolution = pin!(budget.host_call(host, || loader.resolve_dynamic(request))).await?;
     jillclimb_import_permission::require(host.imports())?;
@@ -103,8 +131,20 @@ where
     if target.options().goal != Goal::Module {
         return Err(Fault::InvalidState);
     }
-    let Some(load) = programs.loaded(host, budget, CodeId(import.referrer), import.specifier)?
-    else {
+    let identity = loader.identity(key);
+    if expected.is_some() && identity != expected {
+        return Err(Fault::InvalidState);
+    }
+    if let Some(identity) = identity {
+        let found = programs.matching_module(host, budget, identity, target)?;
+        if let Some((code, shared)) = found
+            && let Some(load) = shared.outcome(code)
+        {
+            return Ok(Dispatch::Cached(load));
+        }
+        return Ok(Dispatch::Load(key));
+    }
+    let Some(load) = programs.loaded(host, budget, CodeId(import.referrer), import.name)? else {
         return Ok(Dispatch::Load(key));
     };
     target.admit(host, budget)?;
@@ -116,43 +156,84 @@ where
     Ok(Dispatch::Cached(load))
 }
 
-/// A static request from this referrer has already selected a module.
-/// TODO(anp) Retain static edges and reuse the existing evaluation here.
-fn check_static<H>(
+/// Match the whole static request, including its decoded attribute. The
+/// resolver must grant the identity originally linked to this request.
+fn static_request<H>(
     host: &H,
     budget: &mut Budget,
     request: &DynamicRequest<'_>,
-) -> Result<(), Fault<H::Error>>
+) -> Result<Option<u32>, Fault<H::Error>>
 where
     H: Host,
 {
     let source = request.referrer();
-    for index in 0..source.sections().module_entries {
+    for row in 0..source.sections().module_entries {
         budget.charge(host, Resource::Fuel, 1)?;
-        let Some(name) = module_specifier(source, index) else {
+        let Some(name) = module_specifier(source, row) else {
             continue;
         };
-        let next = ModuleEntryId(index.checked_add(1).ok_or(Fault::Overflow)?);
-        if matches!(
-            source.module_entry(next),
-            Some(ModuleEntry::Attribute { .. })
-        ) || name.len() != request.specifier().len()
-        {
+        if !same_text(host, budget, name, request.specifier())? {
             continue;
         }
-        let mut matches = true;
-        for (a, &b) in name.zip(request.specifier()) {
-            budget.charge(host, Resource::Fuel, 1)?;
-            if a != b {
-                matches = false;
-                break;
+        let next = row.checked_add(1).ok_or(Fault::Overflow)?;
+        if let Some(ModuleEntry::Attribute { key, value }) =
+            source.module_entry(ModuleEntryId(next))
+        {
+            let Some(wanted) = request.module_type() else {
+                continue;
+            };
+            let more = next.checked_add(1).ok_or(Fault::Overflow)?;
+            if matches!(
+                source.module_entry(ModuleEntryId(more)),
+                Some(ModuleEntry::Attribute { .. })
+            ) {
+                continue;
             }
+            let (Some(Constant::String(a)), Some(Constant::String(b))) =
+                (source.constant(key), source.constant(value))
+            else {
+                return Err(Fault::InvalidState);
+            };
+            if !same_text(
+                host,
+                budget,
+                source.text(a).ok_or(Fault::InvalidState)?,
+                &b"type".map(u16::from),
+            )? || !same_text(
+                host,
+                budget,
+                source.text(b).ok_or(Fault::InvalidState)?,
+                wanted,
+            )? {
+                continue;
+            }
+        } else if request.module_type().is_some() {
+            continue;
         }
-        if matches {
-            return Err(Fault::Unsupported);
+        return Ok(Some(row));
+    }
+    Ok(None)
+}
+
+fn same_text<H>(
+    host: &H,
+    budget: &mut Budget,
+    units: impl ExactSizeIterator<Item = u16>,
+    expected: &[u16],
+) -> Result<bool, Fault<H::Error>>
+where
+    H: Host,
+{
+    if units.len() != expected.len() {
+        return Ok(false);
+    }
+    for (a, &b) in units.zip(expected) {
+        budget.charge(host, Resource::Fuel, 1)?;
+        if a != b {
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Defer resolution until the evaluation reaction. In particular, read a
@@ -208,11 +289,12 @@ pub fn check_links<H, R>(
     input: &mut Decoder<'_, H, R>,
     programs: &Programs<H>,
     environments: &EnvironmentArena<impl ScopeBuffer, H::Error>,
+    modules: &jillclimb_module_state::Modules<H>,
     jobs: &Jobs<H>,
     heap: Option<&Heap<H>>,
 ) -> Result<(), SnapshotError<H::Error, R::Error>>
 where
-    H: HeapHost + ProgramHost + JobHost,
+    H: HeapHost + ProgramHost + JobHost + jillclimb_module_state::ModuleStateHost,
     R: Reader,
 {
     jobs.check_snapshot(input, |input, job| {
@@ -239,7 +321,8 @@ where
             return Err(SnapshotError::Invalid);
         };
         SnapshotError::require_link(programs.owns_namespace(CodeId(program), namespace))?;
-        if environments.module_evaluation(program, || input.check())? != expected {
+        let code = modules.cycle(CodeId(program), || input.check())?;
+        if environments.module_evaluation(code.0, || input.check())? != expected {
             return Err(SnapshotError::Invalid);
         }
         Ok(())

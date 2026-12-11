@@ -12,7 +12,7 @@ use jillclimb_intrinsic::Intrinsic;
 use jillclimb_jobs::{Import, JobHost, Jobs, Promise};
 use jillclimb_own_properties::Properties;
 use jillclimb_policy::{Budget, Capability, Fault, Resource};
-use jillclimb_value::{ObjectId, StringId, Value};
+use jillclimb_value::{ModuleName, ObjectId, PropertyKey, StringId, Value};
 
 /// Resolve the caller before any conversion can run guest code. The
 /// caller's identity never grants permission to load a module.
@@ -48,7 +48,7 @@ enum Next {
     Options(Value, Value),
     Attributes(StringId, Value),
     Collected(StringId, Value),
-    Request(StringId),
+    Request(ModuleName),
     Step(CallStep<Conversion>),
 }
 
@@ -185,7 +185,7 @@ where
         budget.charge_fuel(host, 1).await?;
         next = match next {
             Next::Options(Value::String(name), Value::Undefined)
-            | Next::Attributes(name, Value::Undefined) => Next::Request(name),
+            | Next::Attributes(name, Value::Undefined) => Next::Request(name.into()),
             Next::Options(Value::String(name), Value::Object(options)) => {
                 let step = pin!(jillclimb_proxy_trap::read_named(
                     host,
@@ -215,11 +215,10 @@ where
                 let ObjectKind::Array { length, .. } = heap.kind(object)? else {
                     return Err(Fault::InvalidState);
                 };
-                // HostGetSupportedImportAttributes defaults to the empty list.
-                if length == 0 {
-                    Next::Request(name)
-                } else {
-                    Next::invalid()
+                match length {
+                    0 => Next::Request(name.into()),
+                    1 if H::IMPORT_TYPE => typed_request(host, budget, heap, name, object)?,
+                    _ => Next::invalid(),
                 }
             }
             Next::Options(..) | Next::Collected(..) => return Err(Fault::InvalidState),
@@ -229,7 +228,7 @@ where
                 return Err(Fault::Unsupported);
             }
             Next::Request(name) => {
-                heap.string(name)?;
+                heap.string(name.specifier)?;
                 let Some(referrer) = caller.referrer else {
                     return Err(Fault::MissingCapability(Capability::ModuleLoader));
                 };
@@ -249,7 +248,7 @@ where
                 let request = Import {
                     promise,
                     referrer,
-                    specifier: name,
+                    name,
                 };
                 jillclimb_import_permission::require(host.imports())?;
                 caller.jobs.import(host, budget, &mut state, request)?;
@@ -285,4 +284,47 @@ where
     Ok(CallStep::Complete(BuiltinStep::Return(Value::Object(
         promise,
     ))))
+}
+
+/// Entries are private arrays of own data properties. Reading them must
+/// never revisit an attribute getter or consult Array.prototype.
+fn typed_request<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &Heap<H>,
+    specifier: StringId,
+    entries: ObjectId,
+) -> Result<Next, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let mut entry = |object, index| {
+        let key = heap
+            .find_index(host, budget, index)?
+            .ok_or(Fault::InvalidState)?;
+        let descriptor = heap
+            .own(host, budget, object, PropertyKey::String(key))?
+            .ok_or(Fault::InvalidState)?;
+        match descriptor.kind {
+            jillclimb_property::Kind::Data { value, .. } => Ok(value),
+            jillclimb_property::Kind::Accessor { .. } => Err(Fault::InvalidState),
+        }
+    };
+    let Value::Object(pair) = entry(entries, 0)? else {
+        return Err(Fault::InvalidState);
+    };
+    let Value::String(key) = entry(pair, 0)? else {
+        return Err(Fault::InvalidState);
+    };
+    let Value::String(value) = entry(pair, 1)? else {
+        return Ok(Next::invalid());
+    };
+    if heap.string(key)? != b"type".map(u16::from) {
+        return Ok(Next::invalid());
+    }
+    heap.string(value)?;
+    Ok(Next::Request(ModuleName {
+        specifier,
+        module_type: Some(value),
+    }))
 }

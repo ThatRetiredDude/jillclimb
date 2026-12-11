@@ -314,8 +314,8 @@ impl<'a, H: Cancellation> Scopes<'a, H> {
                         return self.store(slot, id);
                     }
                     if kind == Binding::LegacyFunction {
-                        // Replacing any one of these functions by a var
-                        // would conflict with another lexical declaration.
+                        // They share one binding. Only the first declaration
+                        // needs to instantiate it.
                         self.annotate(node.parent.ok_or_else(invalid)?, Legacy::RepeatedFunction)?;
                         return self.store(slot, id);
                     }
@@ -392,14 +392,15 @@ impl<'a, H: Cancellation> Scopes<'a, H> {
     /// Annex B.3.2 tests whether replacing this direct declaration by a var
     /// would be free of early errors. B.3.3 supplies a block for an if clause.
     fn block_function(&mut self, id: Id, node: Node) -> Result<(), NameError> {
-        let parent = self.node(node.parent.ok_or_else(invalid)?)?;
-        if parent.strict
-            || node.legacy == Legacy::RepeatedFunction
-            || !matches!(parent.kind, Kind::Block | Kind::Case | Kind::Default)
-        {
+        let mut parent = self.node(node.parent.ok_or_else(invalid)?)?;
+        while parent.kind == Kind::Label {
+            parent = self.node(parent.parent.ok_or_else(invalid)?)?;
+        }
+        if parent.strict || !matches!(parent.kind, Kind::Block | Kind::Case | Kind::Default) {
             return Ok(());
         }
-        let mut scope = self.scope(id)?;
+        let block = self.scope(id)?;
+        let mut scope = block;
         if parent.kind == Kind::Block && is_body(self.node(scope)?.kind) {
             return Ok(());
         }
@@ -408,18 +409,21 @@ impl<'a, H: Cancellation> Scopes<'a, H> {
         let name = self.name(key)?;
         loop {
             let entry = self.entry(scope, name, None)?;
-            if let Entry::Occupied(slot, kind) = entry
+            if let Entry::Occupied(_, kind) = entry
                 && !matches!(
                     kind,
                     Binding::SimpleCatch | Binding::VarFunction | Binding::Var
                 )
-                && self.node(slot)?.scratch != Some(binding)
+                && !(scope == block && kind == Binding::LegacyFunction)
             {
                 // This also excludes formal parameters (§10.2.11).
                 return Ok(());
             }
             let container = self.node(scope)?.kind;
             if container == Kind::Script {
+                if node.legacy.repeated() {
+                    return self.annotate(id, Legacy::RepeatedVar);
+                }
                 if matches!(entry, Entry::Occupied(..)) {
                     return self.annotate(id, Legacy::ExistingVar);
                 }
@@ -427,7 +431,12 @@ impl<'a, H: Cancellation> Scopes<'a, H> {
                 return self.annotate(id, Legacy::GlobalVar);
             }
             if container.is_function() {
-                return self.annotate(id, Legacy::BodyVar);
+                let legacy = if node.legacy.repeated() {
+                    Legacy::RepeatedVar
+                } else {
+                    Legacy::BodyVar
+                };
+                return self.annotate(id, legacy);
             }
             scope = self.scope(scope)?;
         }

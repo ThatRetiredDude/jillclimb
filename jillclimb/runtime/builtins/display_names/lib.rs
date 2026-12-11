@@ -30,7 +30,7 @@ struct Labels {
 impl Labels {
     const fn tables(&self, locale: Locale) -> &Tables {
         match locale {
-            Locale::English => &self.en,
+            Locale::English | Locale::AmericanEnglish => &self.en,
             Locale::Arabic => &self.ar,
             Locale::Spanish => &self.es,
             Locale::French => &self.fr,
@@ -268,7 +268,7 @@ pub fn of<E>(
                 return Ok(Name::InvalidCode);
             };
             let code = currency.code().ok_or(Error::Overflow)?;
-            if settings.locale == Locale::English {
+            if matches!(settings.locale, Locale::English | Locale::AmericanEnglish) {
                 jillclimb_number_data::Currency::get(code).and_then(|currency| currency.display)
             } else {
                 let rows = labels.currencies;

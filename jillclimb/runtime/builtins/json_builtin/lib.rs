@@ -16,7 +16,7 @@ use jillclimb_primitive::Hint;
 use jillclimb_property::Descriptor;
 use jillclimb_value::{PropertyKey, StringId, Value};
 
-pub use jillclimb_json_work::{Context, JsonHost, JsonRecord, Work, WorkScope};
+pub use jillclimb_json_work::{Context, JsonHost, JsonQuoting, JsonRecord, Work, WorkScope};
 
 const RAW: &str = "rawJSON";
 
@@ -382,10 +382,15 @@ async fn parse<H>(
 where
     H: JsonHost,
 {
-    let count = match jillclimb_json::measure(source.units(heap.strings()?)?, || {
+    let callbacks = work.callbacks();
+    let count = match jillclimb_json::measure_depth(source.units(heap.strings()?)?, || {
         budget.charge(host, Resource::Fuel, 1)
     }) {
-        Ok(count) => count,
+        Ok((count, depth)) if depth <= host.max_json_depth() => count,
+        Ok(_) => return Ok(CallStep::Complete(BuiltinStep::Error(ErrorKind::Range))),
+        Err(ParseError::Syntax(at)) if callbacks => {
+            return pin!(syntax_error(host, budget, heap, source, at)).await;
+        }
         Err(error) => return Ok(CallStep::Complete(parse_error(error)?)),
     };
     let range = pin!(work.extend(host, budget, count)).await?;
@@ -395,6 +400,9 @@ where
     }) {
         Ok(parsed) if parsed == count => {}
         Ok(_) => return Err(Fault::InvalidState),
+        Err(ParseError::Syntax(at)) if callbacks => {
+            return pin!(syntax_error(host, budget, heap, source, at)).await;
+        }
         Err(error) => return Ok(CallStep::Complete(parse_error(error)?)),
     }
     let mut layout = Layout::measure(host, budget, records)?;
@@ -593,6 +601,55 @@ where
     budget.check(host)?;
     batch.commit();
     Ok(BuiltinStep::Return(Value::Object(object)))
+}
+
+/// The reader reports consumed UTF-16 units. Guest diagnostics count
+/// encoded bytes, including three bytes for an isolated surrogate.
+async fn syntax_error<H>(
+    host: &H,
+    budget: &mut Budget,
+    heap: &mut Heap<H>,
+    source: &Source,
+    at: usize,
+) -> Result<CallStep<Next>, Fault<H::Error>>
+where
+    H: HeapHost,
+{
+    let units = source
+        .units(heap.strings()?)?
+        .get(..at)
+        .ok_or(Fault::InvalidState)?;
+    budget.charge_fuel(host, at).await?;
+    let mut bytes = 0_usize;
+    for scalar in char::decode_utf16(units.iter().copied()) {
+        budget.check(host)?;
+        bytes = bytes
+            .checked_add(scalar.map_or(3, char::len_utf8))
+            .ok_or(Fault::Overflow)?;
+    }
+    // At most 20 decimal digits are needed for a 64-bit byte count.
+    let mut buffer = [0; 45];
+    let message = offset_message(&mut buffer, bytes).ok_or(Fault::Capacity)?;
+    let id = pin!(jillclimb_error_object::Diagnostic::Syntax(message).create(host, budget, heap))
+        .await?;
+    Ok(CallStep::Complete(BuiltinStep::Throw(Value::Object(id))))
+}
+
+fn offset_message(buffer: &mut [u8], mut bytes: usize) -> Option<&str> {
+    let prefix = b"invalid json (at offset ";
+    let mut end = buffer.len().checked_sub(1)?;
+    *buffer.get_mut(end)? = b')';
+    loop {
+        end = end.checked_sub(1)?;
+        *buffer.get_mut(end)? = b'0'.checked_add(u8::try_from(bytes.checked_rem(10)?).ok()?)?;
+        bytes = bytes.checked_div(10)?;
+        if bytes == 0 {
+            break;
+        }
+    }
+    let start = end.checked_sub(prefix.len())?;
+    buffer.get_mut(start..end)?.copy_from_slice(prefix);
+    core::str::from_utf8(buffer.get(start..)?).ok()
 }
 
 fn parse_error<E>(error: ParseError<Fault<E>>) -> Result<BuiltinStep, Fault<E>> {

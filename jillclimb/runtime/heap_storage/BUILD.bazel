@@ -19,6 +19,7 @@ interpreter_library(
         "//jillclimb/runtime/heap:__pkg__",
         "//jillclimb/runtime/jobs:__pkg__",
         "//jillclimb/runtime/module_graph:__pkg__",
+        "//jillclimb/runtime/module_state:__pkg__",
         "//jillclimb/runtime/programs:__pkg__",
         "//jillclimb/runtime/suspension:__pkg__",
     ],

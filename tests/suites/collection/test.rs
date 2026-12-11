@@ -283,6 +283,68 @@ where
     id.unwrap()
 }
 
+/// Collection reclaims deleted weak slots through a moving copy. Strong
+/// cursors, surviving weak keys and accounting survive refusal and restore.
+#[test]
+fn collect_weak_records_beyond_a_live_cursor() {
+    let host = Store::default();
+    let policy = Policy::default();
+    let mut budget = Budget::new(&policy);
+    let mut tables = KeyedTables::new();
+    let weak = create(&mut tables, &host, &mut budget, Kind::WeakMap, 0);
+    // The handle pins the empty table even before the first weak entry.
+    let bytes = budget.used(Resource::MemoryBytes);
+    ready(tables.collect(&host, &mut budget)).unwrap();
+    assert_eq!(budget.used(Resource::MemoryBytes), bytes);
+    assert_eq!(tables.owner(weak).unwrap(), ObjectId::new(0));
+    let obj = |i| Value::Object(ObjectId::new(i));
+    ready(tables.set(&host, &mut budget, weak, obj(9), obj(0))).unwrap();
+    let map = create(&mut tables, &host, &mut budget, Kind::Map, 1);
+    for n in 0..2 {
+        ready(tables.set(&host, &mut budget, map, obj(n), obj(n))).unwrap();
+    }
+    let mut cursor = CollectionIterator::new(map, Mode::Keys);
+    assert_eq!(
+        tables.next(&host, &mut budget, &mut cursor).unwrap(),
+        Some((obj(0), obj(0)))
+    );
+    for n in 10..42 {
+        ready(tables.set(&host, &mut budget, weak, obj(n), obj(0))).unwrap();
+    }
+    for n in (10..42).step_by(2) {
+        assert!(tables.delete(&host, &mut budget, weak, obj(n)).unwrap());
+    }
+    let old = budget.used(Resource::MemoryBytes);
+    for response in [Response::Short, Response::Long, Response::Refused] {
+        *host.response.lock().unwrap() = response;
+        assert!(ready(tables.collect(&host, &mut budget)).is_err());
+        assert_eq!(budget.used(Resource::MemoryBytes), old);
+        assert_eq!(
+            tables.get(&host, &mut budget, weak, obj(41)).unwrap(),
+            Some(obj(0))
+        );
+    }
+    *host.response.lock().unwrap() = Response::Exact;
+    ready(tables.collect(&host, &mut budget)).unwrap();
+    assert!(budget.used(Resource::MemoryBytes) + 16 * size_of::<CollectionSlot>() <= old);
+    let (checkpoint, mut fields) = save(&host, &budget, &tables, cursor);
+    let (mut input, mut resumed) =
+        Decoder::new(&host, &mut fields, &checkpoint, &policy, 1).unwrap();
+    let restored = ready(KeyedTables::read_snapshot(&host, &mut resumed, &mut input)).unwrap();
+    let mut cursor = CollectionIterator::read_snapshot(&mut input).unwrap();
+    input.finish().unwrap();
+    assert_eq!(
+        restored.next(&host, &mut resumed, &mut cursor).unwrap(),
+        Some((obj(1), obj(1)))
+    );
+    for n in 9..42 {
+        assert_eq!(
+            restored.get(&host, &mut resumed, weak, obj(n)).unwrap(),
+            (n % 2 == 1).then_some(obj(0))
+        );
+    }
+}
+
 /// Key equality distinguishes types and identities while equating all NaN
 /// payloads and both zeros. Map values retain their own signed zero.
 #[test]

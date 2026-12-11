@@ -10,6 +10,130 @@ use jillclimb_subject::{
     Capability, CompileOptions, Error, ErrorKind, Fault, Grants, Observed, Resource, Subject,
 };
 
+/// A shell checkpoint runs ready reactions, including new reactions, in
+/// FIFO order on the current stack. It cannot hide detached rejections.
+#[test]
+fn granted_job_checkpoint() {
+    let engine = Subject::new().unwrap();
+    let eval = |text: &str| {
+        engine
+            .run(Grants::default(), |realm| {
+                realm.install_iterator_shell()?;
+                realm.script(text)
+            })
+            .result
+    };
+    assert!(matches!(
+        eval(
+            r"
+        const log = [];
+        let buffer = new ArrayBuffer(1);
+        Promise.resolve().then(() => { log.push(1); detachArrayBuffer(buffer); })
+            .then(() => log.push(3));
+        Promise.resolve().then(() => log.push(2));
+        if (buffer.byteLength !== 1 || log.length) throw 0;
+        runQueuedPromiseJobs();
+        runQueuedPromiseJobs();
+        log.join() === '1,2,3' && buffer.byteLength === 0
+    "
+        ),
+        Ok(Observed::Boolean(true))
+    ));
+    assert!(matches!(
+        eval("Promise.resolve().then(() => { throw 1 }); runQueuedPromiseJobs()"),
+        Err(Error::UnhandledRejection)
+    ));
+    assert!(matches!(engine.script("typeof runQueuedPromiseJobs === 'undefined' && typeof detachArrayBuffer === 'undefined'"), Ok(Observed::Boolean(true))));
+}
+
+/// Only the captured local class can be used for a custom stack error.
+/// Every rejection constructs an independent object even after rebinding.
+#[test]
+fn stack_error_identity() {
+    let engine = Subject::new().unwrap();
+    let Observed::Object(other) = engine.script("({})").unwrap() else {
+        panic!()
+    };
+    let check = engine.run(Grants::default(), |realm| {
+        assert!(realm.limit_calls(8, Some(&other)).is_err());
+        let Observed::Object(prototype) =
+            realm.script("class InternalError extends Error {}; InternalError.prototype")?
+        else {
+            panic!()
+        };
+        realm.limit_calls(8, Some(&prototype))?;
+        assert!(realm.limit_calls(16, None).is_err());
+        realm.script(
+            r"
+            const Original = InternalError;
+            InternalError = RangeError;
+            function recurse() { return 1 + recurse(); }
+            function take() { try { recurse(); } catch (error) { return error; } }
+            const a = take(), b = take();
+            a !== b && a instanceof Original && b instanceof Original &&
+                !(a instanceof RangeError) && a.message === 'Call stack size limit exceeded'
+        ",
+        )
+    });
+    assert!(
+        matches!(check.result, Ok(Observed::Boolean(true))),
+        "{check:?}"
+    );
+}
+
+/// Spread calls and native calls respect the same host limit. A limit
+/// error unwinds the frame and leaves the enclosing script running.
+#[test]
+fn bounded_call_forms() {
+    let engine = Subject::new().unwrap();
+    for depth in [0, 1, usize::MAX] {
+        let report = engine.run(Grants::default(), |realm| {
+            realm.limit_calls(depth, None)?;
+            realm.script(
+                r"
+                function f(x) { return x; }
+                let count = 0;
+                try { f(...[1]); } catch (e) { if (!(e instanceof RangeError)) throw e; count++; }
+                try { Number(1); } catch (e) { if (!(e instanceof RangeError)) throw e; count++; }
+                count
+            ",
+            )
+        });
+        let expected = if depth == usize::MAX { 0.0 } else { 2.0 };
+        assert!(
+            matches!(report.result, Ok(Observed::Number(n)) if n == expected),
+            "{depth}: {report:?}"
+        );
+    }
+}
+
+/// Dynamic depth bounds apply after syntax checking. The guest can
+/// catch each rejection without changing the host's compilation grant.
+#[test]
+fn bounded_dynamic_sources() {
+    let guest = r"
+        try { eval('let ='); throw 1; }
+        catch (e) { if (!(e instanceof SyntaxError)) throw e; }
+        let bounded = 0;
+        try { eval('let [x] = [1]'); } catch(e) { if (!(e instanceof RangeError)) throw e; bounded++; }
+        try { Function('return 4'); } catch(e) { if (!(e instanceof RangeError)) throw e; bounded++; }
+        bounded
+    ";
+    for (depth, expected) in [(0, 2.0), (usize::MAX, 0.0)] {
+        let report = Subject::with_compilation_depth(depth).unwrap().run(
+            Grants {
+                eval: true,
+                print: false,
+            },
+            |r| r.script(guest),
+        );
+        assert!(
+            matches!(report.result, Ok(Observed::Number(n)) if n == expected),
+            "{depth}: {report:?}"
+        );
+    }
+}
+
 /// Compilation alone never invokes code. A single session shares declarations,
 /// and subsequent cases never inherit globals or a previous evaluation grant.
 #[test]

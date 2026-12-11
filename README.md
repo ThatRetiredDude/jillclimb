@@ -278,7 +278,13 @@ still save their bytes.
   If it returns `Ok(false)`, call `Realm::run_next_job`.
   `ModuleLoader::resolve_dynamic` must authorize each load, even for
   repeated requests or after restore. Keep referrer IDs local to the running
-  instance and registry.
+  instance and registry. To share live bindings and evaluation across graphs,
+  return a stable [module identity](jillclimb/runtime/module_graph/requests/lib.rs)
+  for each resolved module. It must still name the same source and
+  dependencies after restore. Distinct modules can have identical source.
+  A failed evaluation can leave linked siblings unvisited. Importing
+  one later starts its own depth-first walk. A checkpoint retains both
+  the shared bindings and the order of pending evaluations.
 - **Sharing.** Agents are isolated by default. [Bind a shared buffer](tests/suites/shared_store/test.rs)
   with `Realm::bind_shared` or [authorize attachment during a host call](tests/suites/shared_effect/test.rs).
   Attachment replaces the local bytes and preserves aliases. Never redirect a
@@ -309,6 +315,14 @@ still save their bytes.
   sizes and must bound any decoding or decompression. Each async service
   can limit concurrency across all realms it serves. Hold any permit
   until completion or cancellation and release it on drop.
+  Hosts can also select guest-visible limits with `StackHost::call_limit`,
+  `StringCompilationHost::compilation_depth_limit`, `JsonHost::max_json_depth`
+  and `BigIntHost::MAX_RESULT_LIMBS`. The compilation limit checks the
+  peak number of grammar frames after parsing and before lowering. Keep
+  separate work and memory budgets for the parser.
+- **Explicit collection.** [`HostResult::CollectGarbage`](jillclimb/runtime/extension/lib.rs)
+  compacts storage and releases spare capacity. All published handles stay
+  rooted. It does not reclaim arbitrary unreachable objects or cycles.
 - **Caches.** [Export and import](tests/suites/cache/cache_test.rs) use typed
   records. Import checks the exact source, options and script or module goal.
   It accepts only the current version and verifies every program under the
@@ -377,6 +391,28 @@ lint cannot bound an entire call chain.
 
 ## Run conformance and coverage
 
+To generate an offline HTML table of the pinned profiles, run
+
+```sh
+bazel run //tests/conformance:report
+```
+
+The target runs the optimized strict tests with Bazel on your PATH and
+writes `conformance.html` in the directory where you ran the command.
+Bazel may reuse cached test results. To rerun every shard and choose a
+destination, use
+
+```sh
+bazel run //tests/conformance:report -- --fresh --output /tmp/conformance.html
+```
+
+The table separates the strict grade from the raw rate. Expand a profile's
+misses to see the case IDs, observations and review reasons. Unfinished
+proposals have their own totals. The report records the Bazel invocation
+and cache use. A complete run with failing grades writes the table and
+exits with an error. If results are missing or inconsistent, the command
+fails and leaves any previous file intact.
+
 The JavaScript conformance workers use `Policy::permissive()` for fuel
 and storage. Run them with external process supervision. Bazel sets a
 timeout on each shard. The [Core](tests/conformance/wasm/core.rs) and
@@ -401,10 +437,17 @@ qualify despite their labels in the pinned feature list. Other profiles
 keep their full inventories. Engine-specific tests do not consistently
 declare proposals and may exercise nonstandard behavior.
 
+Keep the [Unicode data](build/generators/ucd/ucd.MODULE.bazel) aligned with
+the pinned Test262 property and casing tests. Unicode 17 supplies the
+normalization, segmentation and collation inventories. Review their counts
+and digests together when changing versions. The [time-zone tables](jillclimb/runtime/builtins/time_zone/iana.MODULE.bazel)
+use 2026f transitions and the 2026b backward links to preserve the aliases
+required by Test262.
+
 Ordinary mode checks each required result against the
 [expected failures](tests/conformance/known_failures.bzl) and the
 [additional profiles](tests/conformance/additional). Strict mode also
-fails on an expected miss. To rerun both modes without cached results, use
+fails on known bugs (`XFAIL`). To rerun both modes without cached results, use
 
 ```sh
 bazel test -c opt --keep_going --nocache_test_results \
@@ -418,3 +461,39 @@ missing cases do not count as passes. Some profiles overlap. Passing
 ordinary mode establishes neither full conformance nor security.
 See the [coverage workflow](build/coverage/README.md) and
 [project requirements](AGENTS.md).
+
+### Reviewed conformance exceptions
+
+Both `suite` and `additional_suite` accept an `exceptions` dictionary.
+Use the exact case ID and copy the observation field from `results.tsv`,
+including any quotes and escapes. Give a reason that another reviewer can
+verify. For conflicting requirements, name the opposing test or standard.
+
+```starlark
+load("//tests/conformance:exceptions.bzl", "exception")
+
+# Inside suite(...) or additional_suite(...)
+exceptions = {
+    "early/12a74c60f52a60de.js": exception(
+        kind = "CONFLICT",
+        observation = "ok 8a476f462c9a630f",
+        reason = "Test262 annexB/language/function-code/function-redeclaration-block.js permits this sloppy redeclaration.",
+    ),
+},
+```
+
+For a longer list, pass a label such as `exceptions = "parser_conflicts.tsv"`.
+Each row contains the case ID, kind, observation and reason, separated by
+tabs, with no header. The default kind is `EXCEPTION`. Use `CONFLICT` for
+verified disagreements. Keep outstanding engine bugs in `known_failures`.
+
+Every case still runs. Both modes accept the declared mismatch only after
+a supported evaluation. Changed observations, unexpected passes, missing
+IDs, duplicate or overlapping entries, and blank reasons fail the check.
+Each shard writes the matched declarations and their reasons to
+`exceptions.tsv`. Both verdicts remain **misses** in `results.tsv` and
+in the raw denominator. A green strict run can therefore have raw misses.
+The [TC39 parser table](tests/conformance/parser_conflicts.tsv) separates
+syntax conflicts from pairs with different program structure.
+The [Test262 controls](tests/conformance/test262.rs) check the opposing
+behavior separately after the original test fails.
