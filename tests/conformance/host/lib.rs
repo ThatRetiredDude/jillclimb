@@ -33,7 +33,7 @@ macro_rules! grant {
     };
 }
 
-/// Revocable per-instance permission, independent of any loader or storage.
+/// Permission for new and restored realms. Changing it never affects a live realm.
 #[derive(Default)]
 pub struct Imports(AtomicBool);
 

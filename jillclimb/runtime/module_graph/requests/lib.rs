@@ -10,7 +10,6 @@ use jillclimb_bytecode::{
     BytecodeError, Constant, ConstantId, Goal, ModuleEntry, ModuleEntryId, Program,
 };
 use jillclimb_call::ErrorKind;
-use jillclimb_import_permission::ImportHost;
 use jillclimb_policy::{Budget, Capability, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_table::{LinkError, ModuleKey, ModuleSlot, Position, Table, attribute};
 
@@ -69,7 +68,7 @@ pub enum ModuleResolution {
     Rejected(ErrorKind),
 }
 
-/// Every dependency inherits the root's admission requirements.
+/// Only a dynamic load requires a namespace for the entry itself.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Root {
     Entry(ModuleKey),
@@ -80,13 +79,6 @@ impl Root {
     pub const fn key(self) -> ModuleKey {
         match self {
             Self::Entry(key) | Self::Import(key) => key,
-        }
-    }
-
-    pub fn check<E>(self, host: &impl ImportHost) -> Result<(), Fault<E>> {
-        match self {
-            Self::Entry(_) => Ok(()),
-            Self::Import(_) => jillclimb_import_permission::require(host.imports()),
         }
     }
 }
@@ -218,13 +210,12 @@ impl<'a> Dependency<'a> {
     async fn prepare<H, B>(
         table: &'a mut Table<'_, H, B>,
         memory: &mut Budget,
-        root: Root,
         at: Position,
         specifier: ConstantId,
         supported: &[&str],
     ) -> Result<Self, LinkError<H::Error>>
     where
-        H: Host + ImportHost,
+        H: Host,
         B: AsRef<[u8]>,
     {
         pin!(attributes(table, memory, at)).await?;
@@ -236,13 +227,11 @@ impl<'a> Dependency<'a> {
         // InnerModuleLoading checks supported keys before reusing an
         // existing request or asking the host to load a dependency.
         if !pin!(request.attributes_supported(table.host, memory, supported)).await? {
-            root.check(table.host)?;
             return Err(LinkError::Guest(ErrorKind::Syntax));
         }
         if let Some(key) = pin!(previous(table, memory, at, specifier)).await? {
             return Ok(Self::Loaded(key));
         }
-        root.check(table.host)?;
         Ok(Self::Resolve(request))
     }
 }
@@ -403,7 +392,7 @@ pub async fn load<H, B, L>(
     loader: &L,
 ) -> Result<ModuleKey, LinkError<H::Error>>
 where
-    H: Host + ImportHost,
+    H: Host,
     B: AsRef<[u8]>,
     L: ModuleLoader<Error = H::Error>,
 {
@@ -419,7 +408,6 @@ where
             let input = pin!(Dependency::prepare(
                 table,
                 memory,
-                root,
                 at,
                 specifier,
                 L::STATIC_IMPORT_ATTRIBUTES
@@ -430,7 +418,6 @@ where
                 Dependency::Resolve(request) => {
                     let resolution =
                         pin!(memory.host_call(host, || loader.resolve(key, request))).await?;
-                    root.check(host)?;
                     match resolution {
                         ModuleResolution::Module(key) => key,
                         ModuleResolution::Denied => {

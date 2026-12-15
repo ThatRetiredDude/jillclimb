@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
+use std::cell::LazyCell;
 use std::collections::TryReserveError;
 use std::env;
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};
+use std::ops::Deref;
 
 use jillclimb_fixtures::Fixtures;
 use jillclimb_host::{Deadline, Local, conformance_policy, run};
@@ -295,7 +297,7 @@ impl fmt::Display for PostError {
 struct Prepared<'a> {
     subject: Subject<'a>,
     program: Program<Vec<u8>>,
-    modules: Fixtures<'a>,
+    modules: Option<Fixtures<'a>>,
     files: Parts<'a>,
     postlude: Option<&'a str>,
 }
@@ -461,8 +463,7 @@ fn run_cases(mut ordinal: u64, stride: u64, supervised: bool) -> io::Result<()> 
                 Err(error) => return Err(io::Error::other(error)),
             }
         };
-        let realm = Realm::from_template(&services, &policy, pristine);
-        let mut reply = match request(&payload, &realm, &policy, &mut helpers, &services) {
+        let mut reply = match request(&payload, pristine, &policy, &mut helpers, &services) {
             Ok(reply) => reply,
             Err(error) => Reply::Terminal(Fault::Host(error.downcast::<TryReserveError>()?)),
         };
@@ -488,11 +489,14 @@ fn diagnostic(ordinal: u64, message: impl fmt::Display) -> io::Result<()> {
 /// concatenated parts. Source bytes can contain LF or invalid UTF-8.
 fn request<'a, 'b>(
     payload: &[u8],
-    realm: &Realm<'_, Services<'a, 'b>>,
+    pristine: &Pristine<Services<'a, 'b>>,
     policy: &Policy,
     helpers: &mut Helpers,
     services: &Services<'a, 'b>,
 ) -> io::Result<Reply> {
+    // Test262 selects import permission from the decoded fixtures. A realm
+    // takes that permission at construction, including on a control replay.
+    let realm = &LazyCell::new(|| Realm::from_template(services, policy, pristine));
     let mut lines = payload.splitn(2, |byte| *byte == b'\n');
     let header = lines.next().ok_or_else(invalid)?;
     let body = lines.next().ok_or_else(invalid)?;
@@ -544,7 +548,7 @@ fn request<'a, 'b>(
                     Ok(template) => template,
                     Err(error) => return Ok(Reply::fault(error)),
                 };
-                let local = Realm::from_template(services, policy, &template);
+                let local = LazyCell::new(|| Realm::from_template(services, policy, &template));
                 test262(&local, policy, subject, parts, helpers, services)
             } else if matches!(mode, "rejection" | "async-rejection") {
                 rejection(realm, policy, subject, parts, helpers, services)
@@ -561,13 +565,13 @@ fn request<'a, 'b>(
 /// A verified disagreement is still a failed original test. Require a
 /// clean replay that checks the opposing expectation at every disputed
 /// assertion. Infrastructure errors and incomplete replays never qualify.
-fn witness<'a, 'b, 'src>(
-    realm: &Realm<'_, Services<'a, 'b>>,
+fn witness<'a, 'b, 'src, 'h>(
+    realm: &impl Deref<Target = Realm<'h, Services<'a, 'b>>>,
     policy: &Policy,
     subject: Subject<'src>,
     mut parts: Parts<'src>,
     helpers: &mut Helpers,
-    services: &Services<'a, 'b>,
+    services: &'h Services<'a, 'b>,
 ) -> io::Result<Reply> {
     let mut part = || str::from_utf8(parts.next()?.ok_or_else(invalid)?).map_err(|_| invalid());
     let control = Subject {
@@ -589,7 +593,7 @@ fn witness<'a, 'b, 'src>(
         _ => return Ok(raw),
     };
     let replay = Services::new(services.deadline());
-    let other = Realm::new(&replay, policy);
+    let other = LazyCell::new(|| Realm::new(&replay, policy));
     let result = test262(&other, policy, control, parts, helpers, &replay)?;
     let reply = match result {
         Reply::Ok => match expression(&other, &replay, policy, "globalThis.$witnesses") {
@@ -607,13 +611,13 @@ fn witness<'a, 'b, 'src>(
 /// First run the original bytes. Only a single rejection after an otherwise
 /// successful run is eligible. In a fresh realm, retain the specified call
 /// result, verify its rejection and require a clean queue after observing it.
-fn rejection<'a, 'b, 'src>(
-    realm: &Realm<'_, Services<'a, 'b>>,
+fn rejection<'a, 'b, 'src, 'h>(
+    realm: &impl Deref<Target = Realm<'h, Services<'a, 'b>>>,
     policy: &Policy,
     subject: Subject<'src>,
     mut parts: Parts<'src>,
     helpers: &mut Helpers,
-    services: &Services<'a, 'b>,
+    services: &'h Services<'a, 'b>,
 ) -> io::Result<Reply> {
     let mut part = || str::from_utf8(parts.next()?.ok_or_else(invalid)?).map_err(|_| invalid());
     let control = Subject {
@@ -637,7 +641,7 @@ fn rejection<'a, 'b, 'src>(
         return Ok(error);
     }
     let replay = Services::new(services.deadline());
-    let other = Realm::new(&replay, policy);
+    let other = LazyCell::new(|| Realm::new(&replay, policy));
     let result = test262(&other, policy, control, parts, helpers, &replay)?;
     let verified = match result {
         Reply::Withheld(Completion::Normal, PostError::Rejection) | Reply::Ok => {
@@ -782,13 +786,13 @@ fn listing(program: &Program<Vec<u8>>) -> Option<String> {
     Some(setup)
 }
 
-fn test262<'a, 'b, 'src>(
-    realm: &Realm<'_, Services<'a, 'b>>,
+fn test262<'a, 'b, 'src, 'h>(
+    realm: &impl Deref<Target = Realm<'h, Services<'a, 'b>>>,
     policy: &Policy,
     subject: Subject<'src>,
     mut parts: Parts<'src>,
     helpers: &mut Helpers,
-    services: &Services<'a, 'b>,
+    services: &'h Services<'a, 'b>,
 ) -> io::Result<Reply> {
     let can_block = parts.next()?.ok_or_else(invalid)?;
     if !matches!(can_block, b"default" | b"true" | b"false") {
@@ -850,7 +854,8 @@ fn test262<'a, 'b, 'src>(
     };
     // The synchronous fixture loader cannot drive suspended agent calls.
     // Unavailable modes cannot supply a phase of a negative test.
-    if grant.is_some() && (subject.goal == Goal::Module || modules.has_files() || shell.is_some()) {
+    let modules = (subject.goal == Goal::Module || modules.has_files()).then_some(modules);
+    if grant.is_some() && (modules.is_some() || shell.is_some()) {
         return Ok(Reply::Unsupported);
     }
     let options = CompileOptions {
@@ -884,6 +889,10 @@ fn test262<'a, 'b, 'src>(
             Err(error) => Ok(Reply::Agent(error, parent)),
         };
     }
+    if case.modules.is_some() {
+        services.enable_module_requests();
+    }
+    let realm: &Realm<'_, _> = realm;
     let global = match run(services.install(realm)) {
         Ok(global) => global,
         Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
@@ -943,12 +952,7 @@ fn evaluate<'a, 'b>(
         Ok(class) => class,
         Err(error) => return Ok(Reply::execution(realm, Err(error)).setup()),
     };
-    let mut requests = if subject.goal == Goal::Module || modules.has_files() {
-        services.enable_module_requests();
-        Some(modules.requests(realm, policy))
-    } else {
-        None
-    };
+    let mut requests = modules.map(|fixtures| fixtures.requests(realm, policy));
     let result = match (subject.goal, &mut requests) {
         (Goal::Module, Some(modules)) => modules.execute(program),
         (Goal::Script, _) => services

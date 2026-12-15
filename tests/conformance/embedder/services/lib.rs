@@ -349,7 +349,7 @@ impl<'a, 'b> Services<'a, 'b> {
         }
     }
 
-    /// Allow requests after harness setup. Each load still requires a
+    /// Allow requests in the next realm. Each load still requires a
     /// separate grant from this subject's in-memory fixture registry.
     pub fn enable_module_requests(&self) {
         self.module_requests.set(true);

@@ -81,6 +81,7 @@ pub trait Runtime:
 /// slots from different instances. Keep these values with their issuer.
 pub struct Realm<'h, H: Runtime> {
     host: &'h H,
+    imports: bool,
     agent: Option<Agent<'h>>,
     template: Option<&'h Pristine<H>>,
     restored_slots: u32,
@@ -96,6 +97,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         state.budget.start_execution();
         Self {
             host,
+            imports: host.imports().granted(),
             template: None,
             agent: None,
             restored_slots: 0,
@@ -1115,7 +1117,6 @@ impl<'h, H: Runtime> Realm<'h, H> {
             loader
         ))
         .await?;
-        root.check(host)?;
         changes.mark();
         let heap = pin!(self.heap(&mut memory, &mut state.heap)).await?;
         Ok(pin!(plan.instantiate(
@@ -1266,11 +1267,11 @@ impl<'h, H: Runtime> Realm<'h, H> {
         };
         let (state, _) = lease.edit().ok_or(Fault::InvalidState)?;
         state.budget.check(self.host)?;
-        let Some(import) = jillclimb_module_jobs::pending(&state.jobs)? else {
+        let Some(import) = jillclimb_module_jobs::pending(&state.jobs, self.imports)? else {
             return Ok(None);
         };
         let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
-        let request = jillclimb_module_jobs::request(self.host, &state.programs, heap, import)?;
+        let request = jillclimb_module_jobs::request(&state.programs, heap, import)?;
         let result = read(request);
         state.budget.check(self.host)?;
         Ok(Some(result))
@@ -1294,7 +1295,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
         let (state, changes) = lease.edit().ok_or(Fault::InvalidState)?;
         let host = self.host;
         state.budget.check(host)?;
-        let Some(import) = jillclimb_module_jobs::pending(&state.jobs)? else {
+        let Some(import) = jillclimb_module_jobs::pending(&state.jobs, self.imports)? else {
             return Ok(false);
         };
         let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
@@ -1325,7 +1326,6 @@ impl<'h, H: Runtime> Realm<'h, H> {
                 }
             }
         };
-        jillclimb_import_permission::require(host.imports())?;
         changes.mark();
         if state.jobs.pop(host, &mut state.budget)? != Some(Job::Import(import)) {
             return Err(Fault::InvalidState.into());
@@ -1714,7 +1714,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                                 | Instruction::DefineMethod { .. }
                                 | Instruction::Template { .. }
                         ) || (matches!(instruction, Instruction::ImportCall { .. })
-                            && host.imports().granted()))
+                            && self.imports))
                     {
                         let original = root.ok_or(Fault::InvalidState)?;
                         context.code = Some(pin!(programs.retain(host, budget, original)).await?);
@@ -1730,6 +1730,7 @@ impl<'h, H: Runtime> Realm<'h, H> {
                     // Forward large results here and at the call and suspension
                     // exits below without extra copies on the native poll stack.
                     let code = jillclimb_vm_step::Code {
+                        imports: self.imports,
                         active: &program,
                         retained: programs,
                         context,

@@ -13,10 +13,10 @@ use std::thread;
 
 use jillclimb_host::{Local, RealmSlot, Wakes, poll, run};
 use jillclimb_interpreter::{
-    Capability, CompileOptions, DynamicRequest, ExecutionError, ExtensionHost, ExtensionId, Fault,
-    FuelPump, FuelState, Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleKey,
-    ModuleLoader, ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm,
-    Request, Resource, SnapshotError, Value, compile,
+    CompileOptions, DynamicRequest, ExecutionError, ExtensionHost, ExtensionId, Fault, FuelPump,
+    FuelState, Goal, Host, HostBinding, HostCall, HostResult, Limit, ModuleKey, ModuleLoader,
+    ModuleRequest, ModuleResolution, ModuleSlot, Policy, Program, PumpError, Realm, Request,
+    Resource, SnapshotError, Value, compile,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -641,8 +641,8 @@ fn competing_calls_have_one_owner() {
     }
 }
 
-/// Dropping a transferred import or revoking its grant in either the resolver
-/// or graph reservation keeps the job pending. Retry must authorize it anew.
+/// Dropping a transferred import in the resolver or graph reservation
+/// keeps the job pending. Retry must authorize it anew.
 #[test]
 fn transfer_suspended_import() {
     let enqueue = program(IMPORT, Goal::Script);
@@ -650,41 +650,29 @@ fn transfer_suspended_import() {
     let modules = [program("count += 1; export const step = 41", Goal::Module)];
     for policy in [Policy::default(), Policy::permissive()] {
         let host = Agent::default();
-        let realm = Realm::new(&host, &policy);
         host.allow_import.set(true);
+        let realm = Realm::new(&host, &policy);
         assert_eq!(
             run(pin!(realm.execute(&enqueue))).unwrap(),
             Value::Number(0.0)
         );
         for at_storage in [false, true] {
-            for revoke in [false, true] {
-                {
-                    let mut job = pin!(realm.run_next_module_job(&modules, &host));
+            {
+                let mut job = pin!(realm.run_next_module_job(&modules, &host));
+                start(job.as_mut());
+                if at_storage {
                     start(job.as_mut());
-                    if at_storage {
-                        start(job.as_mut());
-                    }
-                    busy(&realm, &read);
-                    if revoke {
-                        host.allow_import.set(false);
-                        assert!(matches!(
-                            run(job),
-                            Err(ExecutionError::Fault(Fault::MissingCapability(
-                                Capability::ModuleLoader
-                            )))
-                        ));
-                        host.allow_import.set(true);
-                    }
                 }
-                assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
-                assert_eq!(run(pin!(realm.execute(&read))).unwrap(), Value::Number(0.0));
+                busy(&realm, &read);
             }
+            assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
+            assert_eq!(run(pin!(realm.execute(&read))).unwrap(), Value::Number(0.0));
         }
         let mut job = pin!(realm.run_next_module_job(&modules, &host));
         start(job.as_mut());
         start(job.as_mut());
         assert!(run(job).unwrap());
-        assert_eq!(host.resolutions.load(SeqCst), 5);
+        assert_eq!(host.resolutions.load(SeqCst), 3);
         assert_eq!(run(pin!(realm.execute(&read))).unwrap(), Value::Number(1.0));
         // Resolve the import with its namespace, then run the user reaction.
         assert!(run(pin!(realm.run_next_job())).unwrap());
@@ -707,8 +695,8 @@ fn cancel_transferred_import() {
     for policy in [Policy::default(), Policy::permissive()] {
         for at_storage in [false, true] {
             let host = Agent::default();
-            let realm = Realm::new(&host, &policy);
             host.allow_import.set(true);
+            let realm = Realm::new(&host, &policy);
             assert_eq!(
                 run(pin!(realm.execute(&enqueue))).unwrap(),
                 Value::Number(0.0)

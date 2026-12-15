@@ -279,8 +279,9 @@ still save their bytes.
   graph, advance jobs and check the returned promise with `Realm::promise_result`.
   It can still be pending when the job queue is empty. To service
   [dynamic imports](tests/suites/module_jobs/test.rs), select
-  a live [permission provider](jillclimb/runtime/import_permission/lib.rs)
-  through `ImportHost::imports`. Use `NoImports` for denial. On each turn,
+  a [permission provider](jillclimb/runtime/import_permission/lib.rs)
+  through `ImportHost::imports`. Each realm samples it once at creation or
+  restore. Use `NoImports` for denial. On each turn,
   try `Realm::run_next_module_job`.
   If it returns `Ok(false)`, call `Realm::run_next_job`.
   `ModuleLoader::resolve_dynamic` must authorize each load, even for

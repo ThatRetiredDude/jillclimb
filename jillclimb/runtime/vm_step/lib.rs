@@ -16,7 +16,7 @@ use jillclimb_environment::{EnvironmentAccess, Environments};
 use jillclimb_error_object::Diagnostic;
 use jillclimb_functions::{Heritage, Invocation};
 use jillclimb_heap::{ArgumentList, Heap, HeapHost};
-use jillclimb_import_permission::{ImportHost, ImportPermission};
+use jillclimb_import_permission::ImportHost;
 use jillclimb_intrinsic::{Intrinsic, WellKnownSymbol};
 use jillclimb_jobs::{JobHost, Jobs};
 use jillclimb_lexical::Bindings;
@@ -794,6 +794,7 @@ pub enum HeapAction<'a> {
 
 /// Current code and the retained programs of callable guest objects.
 pub struct Code<'a, H: ProgramHost, B> {
+    pub imports: bool,
     pub active: &'a Program<B>,
     pub retained: &'a Programs<H>,
     pub context: &'a mut Cursor,
@@ -873,7 +874,7 @@ impl HeapAction<'_> {
             Self::Expression(dst, op) => {
                 let referrer = if matches!(op, Expression::Import(..))
                     && heap.realm() == jillclimb_value::RealmId::PRIMARY
-                    && host.imports().granted()
+                    && code.imports
                     && let Some(id) = context.code
                 {
                     programs.source_of(id)?.map(|source| source.0)
