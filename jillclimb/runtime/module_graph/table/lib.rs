@@ -168,13 +168,13 @@ impl<'a, H: Host, B: AsRef<[u8]>> Table<'a, H, B> {
 
     /// Compare actual UTF-16 units, including escaped names from other
     /// programs. Constant IDs alone only have meaning in one program.
-    pub fn compare(
+    pub async fn compare(
         &self,
         budget: &mut Budget,
         a: Name,
         b: Name,
     ) -> Result<Ordering, Fault<H::Error>> {
-        budget.charge(self.host, Resource::Fuel, 1)?;
+        budget.charge_fuel(self.host, 1).await?;
         if a == b {
             return Ok(Ordering::Equal);
         }
@@ -182,7 +182,7 @@ impl<'a, H: Host, B: AsRef<[u8]>> Table<'a, H, B> {
         let right = self.units(b)?;
         let length = left.len().cmp(&right.len());
         for (x, y) in left.zip(right) {
-            budget.charge(self.host, Resource::Fuel, 1)?;
+            budget.charge_fuel(self.host, 1).await?;
             if x != y {
                 return Ok(x.cmp(&y));
             }

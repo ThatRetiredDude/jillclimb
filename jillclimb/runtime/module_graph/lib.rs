@@ -73,7 +73,7 @@ where
             loader
         ))
         .await?;
-        let search = jillclimb_resolver::validate(&mut table, &mut memory, first)?;
+        let search = pin!(jillclimb_resolver::validate(&mut table, &mut memory, first)).await?;
         let mut next = Some(first);
         while let Some(key) = next {
             memory.charge_fuel(host, 1).await?;

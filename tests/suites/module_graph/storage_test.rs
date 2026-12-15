@@ -473,6 +473,50 @@ fn grant_each_reachable_program() {
     assert_eq!(script(&realm, "next(); read()"), Value::Number(41.0));
 }
 
+/// A late missing export must not let the linker scan every name on credit.
+/// Single-step validation preserves the resolver's grant and releases scratch.
+#[test]
+fn named_imports_suspend_during_validation() {
+    let names = (0..32)
+        .map(|i| format!("shared_prefix_{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let programs = [
+        format!("import {{{names},missing}} from '1';"),
+        format!("export let {names};"),
+    ]
+    .map(|text| {
+        let options = CompileOptions {
+            goal: Goal::Module,
+            strict: false,
+        };
+        run(compile(&Local, &text, options, &Policy::default())).unwrap()
+    });
+    let host = Loader::default();
+    let mut policy = Policy::default();
+    policy.set(Resource::Fuel, Limit::Finite(0));
+    let realm = Realm::new(&host, &policy);
+    let mut task = pin!(realm.execute_module(ROOT, &programs, &host));
+    loop {
+        if let Poll::Ready(result) = poll(task.as_mut()) {
+            assert!(matches!(result, Err(ModuleError::Link(ErrorKind::Syntax))));
+            break;
+        }
+        let ticket = host.pump.request().unwrap();
+        let request = ticket.request();
+        assert_eq!(request.resource, Resource::Fuel);
+        if host.visits.load(Relaxed) == 2 {
+            assert_eq!(request.minimum.get(), 1, "linker ran past its last grant");
+        }
+        ticket.grant(request.minimum).unwrap();
+    }
+    assert_eq!(host.visits.load(Relaxed), 2);
+    assert!(!host.live.load(Relaxed));
+    for resource in [Resource::MemoryBytes, Resource::Modules] {
+        assert_eq!(realm.used(resource).unwrap(), 0);
+    }
+}
+
 /// A zero allowance parks or rejects the turn before invoking either service.
 #[test]
 fn zero_limits() {
