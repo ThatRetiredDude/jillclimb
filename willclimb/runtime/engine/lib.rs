@@ -919,13 +919,23 @@ impl<'a, H: Host> Store<'a, H> {
         pin!(self.link(module, resolve, true)).await
     }
 
-    fn check_module(&self, module: &Module<H>) -> Result<(), Error> {
+    /// Check hard bounds before changing the store. Adapters can report
+    /// these rejections to the guest without masking a later, fatal failure.
+    pub fn check_module(&self, module: &Module<H>) -> Result<(), Error> {
         if !module.admitted(self.task.host) {
             return Err(Error::Limit(Resource::Modules));
         }
         if !module.fits_instance(self.task.host) {
             return Err(Error::Limit(Resource::MemoryBytes));
         }
+        self.task
+            .bound(Resource::Modules, add(self.modules.count(), 1)?)?;
+        let memory = mul(extent(module.defined_memory_pages())?, PAGE)?;
+        let elements = extent(module.defined_table_elements())?;
+        let tables = mul(elements, size_of::<Value>())?;
+        add(self.live(), add(memory, tables)?)?;
+        let work = add(module.view().bytes.len(), add(memory, elements)?)?;
+        add(self.spent(), work)?;
         Ok(())
     }
 
@@ -1027,7 +1037,6 @@ impl<'a, H: Host> Store<'a, H> {
     async fn register(&mut self, module: &'a Module<H>) -> Result<usize, Error> {
         let v = module.view();
         let owner = self.modules.count();
-        self.task.bound(Resource::Modules, add(owner, 1)?)?;
         self.task.charge(v.bytes.len()).await?;
         let base = self.addresses.count();
         let types = self.identities.count();

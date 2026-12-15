@@ -147,6 +147,32 @@ fn parse_admission() {
     }
 }
 
+/// A hard instance limit is a catchable bounds error. Neither the realm
+/// nor earlier instances should be lost when another constructor fails.
+#[test]
+fn instance_admission() {
+    let policy = conformance_policy();
+    let wasm = Wasm::with_limits(extension_wasm::WEB_LIMITS);
+    let mut credit = policy.clone();
+    // One instance for JSTag, one for the guest.
+    credit.set(Resource::Modules, Limit::Finite(2));
+    let host = Javascript::new(&wasm, credit, Limits::default());
+    let realm = run(extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+    let bytes = wat(r#"(module (func (export "read") (result i32) i32.const 42))"#);
+    let test = program(&format!(
+        r#"
+        const m = new WebAssembly.Module(new Uint8Array({bytes:?}));
+        const first = new WebAssembly.Instance(m);
+        for (const create of [() => new WebAssembly.Instance(m),
+                              () => new WebAssembly.Global({{value: "i32"}})]) {{
+            try {{ create(); throw 1; }} catch (e) {{ if (!(e instanceof RangeError)) throw e; }}
+        }}
+        first.exports.read()
+        "#
+    ));
+    assert_eq!(run(realm.execute(&test)).unwrap(), Value::Number(42.0));
+}
+
 /// The JS profile counts repeated locals plus parameters, enforces runtime
 /// growth limits inside guest code and accepts multiple memories.
 #[test]

@@ -95,6 +95,9 @@ See [one module in two stores](tests/suites/willclimb/example.rs) and the
   each import to an explicitly granted host key or an export in the same
   store. Handles and external reference IDs must stay with their store.
   A store retains instances, objects and exceptions until dropped.
+  If a new instance exceeds the instance count or its initial memory or
+  table size cannot fit in a host byte count, the store rejects it before
+  registration. Existing instances remain callable and can be saved.
 * Instantiation and invocation take exclusive access to the store.
   Resume the same future after granting fuel or live storage. A trap ends
   the call and preserves completed writes. Dropping an unfinished operation

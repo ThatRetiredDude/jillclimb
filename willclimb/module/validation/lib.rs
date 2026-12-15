@@ -24,6 +24,11 @@ pub struct Extents {
     pub declared_memory_pages: u64,
     pub initial_memory_pages: u64,
     pub initial_table_elements: u64,
+    // Imports alias existing storage. Keep totals for definitions so that
+    // instantiation can check its byte counts without a second module walk.
+    // A saturated count cannot fit once converted to pages or value slots.
+    pub defined_pages: u64,
+    pub defined_elements: u64,
 }
 
 // Block signatures have either an inline result or a borrowed vector.
@@ -100,16 +105,25 @@ where
             let (params, _) = v.signature(f.ty)?;
             sizes.locals = sizes.locals.max(params.len());
         }
-        for &b in v.memories {
+        let mut imported_memories = 0usize;
+        let mut imported_tables = 0usize;
+        for import in v.imports {
+            self.meter.charge(1).await?;
+            let count = match import.item {
+                Item::Memory(_) => &mut imported_memories,
+                Item::Table(_) => &mut imported_tables,
+                Item::Func(_) | Item::Tag(_) | Item::Global(_) => continue,
+            };
+            *count = count.checked_add(1).ok_or(Error::Capacity)?;
+        }
+        for (i, &b) in v.memories.iter().enumerate() {
             limits(b, if b.wide { 1 << 48 } else { 1 << 16 })?;
             sizes.initial_memory_pages = sizes.initial_memory_pages.max(b.min);
             sizes.declared_memory_pages = sizes.declared_memory_pages.max(b.max.unwrap_or(b.min));
+            if i >= imported_memories {
+                sizes.defined_pages = sizes.defined_pages.saturating_add(b.min);
+            }
         }
-        let imported_tables = v
-            .imports
-            .iter()
-            .filter(|i| matches!(i.item, Item::Table(_)))
-            .count();
         let imported_globals = v.globals.iter().take_while(|g| g.init.is_none()).count();
         for (i, t) in v.tables.iter().enumerate() {
             check_value(ValType::Ref(t.ty), v.types.len())?;
@@ -122,6 +136,9 @@ where
                 },
             )?;
             sizes.initial_table_elements = sizes.initial_table_elements.max(t.bounds.min);
+            if i >= imported_tables {
+                sizes.defined_elements = sizes.defined_elements.saturating_add(t.bounds.min);
+            }
             if let Some(pc) = t.init {
                 self.constant(pc, ValType::Ref(t.ty), imported_globals)
                     .await?;

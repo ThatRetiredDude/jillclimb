@@ -12,7 +12,8 @@ use willclimb_interpreter::{
     SnapshotReader, SnapshotWriter, Store, Value, module,
 };
 
-pub const SNAPSHOT_VERSION: u32 = 3;
+// The retained byte count includes the module's cached allocation totals.
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 /// Fallible, in-memory storage for immutable modules. References must
 /// remain stable until the store is dropped. No I/O.

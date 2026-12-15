@@ -37,6 +37,12 @@ where
     pub const fn max_fixed_array(&self) -> u32 {
         self.image.max_fixed_array
     }
+    pub const fn defined_memory_pages(&self) -> u64 {
+        self.sizes.defined_pages
+    }
+    pub const fn defined_table_elements(&self) -> u64 {
+        self.sizes.defined_elements
+    }
     pub fn view(&self) -> View<'_> {
         self.image.view()
     }

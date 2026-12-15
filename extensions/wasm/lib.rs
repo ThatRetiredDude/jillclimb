@@ -225,6 +225,9 @@ impl<'a, H: Modules> Bridge<'a, H> {
         J: ExtensionHost,
     {
         let args = call.arguments();
+        if matches!(op, 12 | 39) && self.store.check_module(self.module(at(args, 1)?)?).is_err() {
+            return Ok(-5.0);
+        }
         match op {
             0 | 1 => {
                 let bytes = call
@@ -332,9 +335,6 @@ impl<'a, H: Modules> Bridge<'a, H> {
                 let module = self.module(at(args, 1)?)?;
                 let bindings = args.get(2..).ok_or(Error::Argument)?;
                 let view = module.view();
-                if !module.fits_instance(self.host) {
-                    return Ok(-5.0);
-                }
                 let imports = view.imports;
                 if bindings.len() != imports.len() {
                     return Err(Error::Unlinkable);
