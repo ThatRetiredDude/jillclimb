@@ -65,8 +65,8 @@ runtime tables. The data files are not vendored. Their notices are in:
 ECMAScript specifications
 -------------------------
 
-Several regular expression tests in jillclimb use the same patterns and
-inputs as examples in ECMA-262, with the expected results expressed as Rust
+Some regular expression patterns and inputs appear in both jillclimb’s
+tests and ECMA-262 examples. The tests express expected results as Rust
 assertions. The regular expression generator encodes Unicode property names
 and aliases specified in ECMA-262. The runtime encodes measurement units and
 numbering system digit mappings specified in ECMA-402.
