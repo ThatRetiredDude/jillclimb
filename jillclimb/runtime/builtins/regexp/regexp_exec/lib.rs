@@ -128,10 +128,11 @@ impl Search {
         let mut history = None;
         let finished = {
             let (original, mut slots, mut guard) = pin!(original.reserve(host, budget)).await?;
-            let pattern = match original.parse_original(host, &mut guard, slots.as_mut()) {
-                Ok(pattern) => pattern,
-                Err(error) => return Err(error.widen()),
-            };
+            let pattern =
+                match pin!(original.parse_original(host, &mut guard, slots.as_mut())).await {
+                    Ok(pattern) => pattern,
+                    Err(error) => return Err(error.widen()),
+                };
             let update = pattern.flags().global() || pattern.flags().sticky();
             let mut stack = MatchStack::empty();
             let text = Text::converted(input)?;

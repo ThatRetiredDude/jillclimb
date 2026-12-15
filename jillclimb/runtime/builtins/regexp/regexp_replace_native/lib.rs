@@ -98,7 +98,8 @@ impl Cursor {
         let mut history = None;
         let batch = {
             let (original, mut slots, mut live) = pin!(original.reserve(host, budget)).await?;
-            let pattern = match original.parse_original(host, &mut live, slots.as_mut()) {
+            let pattern = match pin!(original.parse_original(host, &mut live, slots.as_mut())).await
+            {
                 Ok(pattern) => pattern,
                 Err(error) => return Err(error.widen()),
             };

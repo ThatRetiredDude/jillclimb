@@ -123,6 +123,29 @@ fn names_and_disjunctions() {
     }
 }
 
+/// Each pair of consecutive occurrences may be separated by a different
+/// disjunction. Leaving that disjunction makes its captures reachable again.
+#[test]
+fn nested_duplicate_names() {
+    for valid in [
+        "/(?<x>a)|(?:(?<x>b)|(?<x>c))/",
+        "/(?:(?<x>a)|(?<x>b))|(?<x>c)/",
+        "/(?<x>a)|(?<x>b)|(?<x>c)/",
+    ] {
+        assert_eq!(syntax(valid), Ok(()), "{valid}");
+    }
+    for invalid in [
+        "/(?:(?<x>a)|(?:(?<x>b)|(?<x>c)))(?<x>d)/",
+        "/(?:(?<x>a)|(?<x>b))|(?<x>c)(?<x>d)/",
+    ] {
+        assert_eq!(
+            syntax(invalid),
+            Err(Error::Syntax(Syntax::Pattern)),
+            "{invalid}"
+        );
+    }
+}
+
 /// Class operators follow the v grammar and propagate `MayContainStrings`,
 /// including a zero-length alternative and an intersection with a singleton.
 #[test]

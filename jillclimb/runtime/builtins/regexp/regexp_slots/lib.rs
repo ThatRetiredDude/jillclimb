@@ -12,7 +12,7 @@ use jillclimb_intrinsic::Intrinsic;
 use jillclimb_length::Length;
 use jillclimb_policy::{Budget, Cancellation, Fault, Host, Reservation, Resource, Stop};
 use jillclimb_property::{Descriptor, Kind};
-use jillclimb_regexp::{Error, Flags, Pattern, Syntax};
+use jillclimb_regexp::{Error, Flags, Pattern, Syntax, Work};
 use jillclimb_regexp_host::{PatternAccess, PatternBuffer, PatternExtent, PatternSlot, fault};
 use jillclimb_value::{ObjectId, PropertyKey, StringId, Value};
 
@@ -90,7 +90,7 @@ pub struct Prepared<'a> {
 }
 
 impl Prepared<'_> {
-    pub fn parse_original<'n, H>(
+    pub async fn parse_original<'n, H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -99,11 +99,13 @@ impl Prepared<'_> {
     where
         H: Cancellation,
     {
-        self.parse(host, budget, slots)?.ok_or(Fault::InvalidState)
+        pin!(self.parse(host, budget, slots))
+            .await?
+            .ok_or(Fault::InvalidState)
     }
 
     /// Only a syntax error returns `None`. All other failures are terminal.
-    pub fn parse<'n, H>(
+    pub async fn parse<'n, H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -112,10 +114,10 @@ impl Prepared<'_> {
     where
         H: Cancellation,
     {
-        Ok(self.check(host, budget, slots)?.ok())
+        Ok(pin!(self.check(host, budget, slots)).await?.ok())
     }
 
-    fn check<'n, H>(
+    async fn check<'n, H>(
         self,
         host: &H,
         budget: &mut Budget,
@@ -128,13 +130,38 @@ impl Prepared<'_> {
         // The host supplied a new mutable view after reserve checked the
         // buffer. The pattern borrows this exact view for its whole lifetime.
         let slots = self.extent.view(slots)?;
-        match jillclimb_regexp::parse(self.source.units, self.source.flags, slots, || {
-            budget.spend(host, Resource::Fuel, 1).map_err(Stop::fault)
-        }) {
+        let work = Fuel { host, budget };
+        match pin!(jillclimb_regexp::parse_runtime(
+            self.source.units,
+            self.source.flags,
+            slots,
+            work
+        ))
+        .await
+        {
             Ok(pattern) => Ok(Ok(pattern)),
             Err(Error::Syntax(cause)) => Ok(Err(cause)),
             Err(error) => Err(fault(error)),
         }
+    }
+}
+
+struct Fuel<'a, H> {
+    host: &'a H,
+    budget: &'a mut Budget,
+}
+
+impl<H: Cancellation> Work for Fuel<'_, H> {
+    type Error = Fault<Infallible>;
+
+    fn tick(&mut self) -> Result<(), Fault<Infallible>> {
+        self.budget
+            .spend(self.host, Resource::Fuel, 1)
+            .map_err(Stop::fault)
+    }
+
+    async fn step(&mut self) -> Result<(), Fault<Infallible>> {
+        self.budget.fuel(self.host, 1).await.map_err(Stop::fault)
     }
 }
 
@@ -244,7 +271,7 @@ impl Target {
         let syntax = if let Some(text) = PatternSource::new(source.units(heap)?, flags.units(heap)?)
         {
             let (text, mut storage, mut guard) = pin!(text.reserve(host, budget)).await?;
-            match text.check(host, &mut guard, storage.as_mut()) {
+            match pin!(text.check(host, &mut guard, storage.as_mut())).await {
                 Ok(result) => result.err(),
                 Err(error) => return Err(error.widen()),
             }
