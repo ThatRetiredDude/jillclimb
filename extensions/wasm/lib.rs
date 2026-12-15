@@ -14,7 +14,7 @@ use jillclimb_interpreter::{
 use willclimb_interpreter::module::ValType;
 use willclimb_interpreter::{
     Buffer, Error, Extern, Limits, Module, ParseError, Policy, Reference, Resource, SnapshotReader,
-    SnapshotWriter, Step, Store, Value, module,
+    SnapshotWriter, Step, Store, Value,
 };
 
 pub use extension_snapshot::{Checkpoint, Modules, SNAPSHOT_VERSION};
@@ -198,15 +198,7 @@ impl<'a, H: Modules> Bridge<'a, H> {
 
     async fn parse(&mut self, bytes: &[u8], validate: bool) -> Result<f64, Error> {
         let mut remaining = self.limits;
-        let parsed =
-            module::parse_metered(self.host, bytes, &mut remaining, &module::Layout::default());
-        let work = self
-            .limits
-            .work
-            .checked_sub(remaining.work)
-            .ok_or(Error::InvalidState)?;
-        self.store.charge(work_units(work)?, 0).await?;
-        let module = match parsed {
+        let module = match pin!(self.store.parse(bytes, &mut remaining)).await? {
             Ok(m) => m,
             Err(ParseError::Invalid | ParseError::Malformed | ParseError::Disallowed) => {
                 return Ok(if validate { 0.0 } else { -1.0 });

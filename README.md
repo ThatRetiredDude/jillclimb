@@ -79,7 +79,9 @@ See [one module in two stores](tests/suites/willclimb/example.rs) and the
 * Implement `Storage` for exclusive, stable, fallible in-memory buffers.
   Only `reserve` may allocate. The host accounts for allocator overhead.
   Supply per-parse work and storage bounds in `Limits`. Its default
-  permits every representable size. A `Module` owns
+  permits every representable size. The JS extension also asks the store
+  for fuel and scratch space during parsing, including validation-only
+  requests. Standalone parsing needs no store credit. A `Module` owns
   its original binary and validated section and branch indices. The engine
   interprets the binary through its typed view. Each store borrows the code.
 * Optionally return `EmbeddingLimits` from `Storage::limits` to bound

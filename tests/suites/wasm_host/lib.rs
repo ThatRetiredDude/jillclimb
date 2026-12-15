@@ -4,8 +4,8 @@
 use std::future::{Future, poll_fn};
 use std::num::NonZeroUsize;
 use std::pin::pin;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
 use wast::Wat;
@@ -19,6 +19,7 @@ pub struct Local {
     pub pump: FuelPump<Slot>,
     pub cancelled: AtomicBool,
     pub calls: AtomicUsize,
+    pub reservations: Arc<AtomicUsize>,
     pub capacity_bytes: usize,
 }
 
@@ -28,6 +29,7 @@ impl Default for Local {
             pump: FuelPump::new(),
             cancelled: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
+            reservations: Arc::default(),
             // Guests can request far more address space than test workers have.
             capacity_bytes: 64 * 1024 * 1024,
         }
@@ -43,6 +45,7 @@ impl Storage for Local {
     {
         Slots {
             values: Vec::new(),
+            reservations: Arc::clone(&self.reservations),
             capacity_bytes: self.capacity_bytes,
         }
     }
@@ -104,6 +107,7 @@ impl FuelLock for Slot {
 
 pub struct Slots<T> {
     values: Vec<T>,
+    reservations: Arc<AtomicUsize>,
     capacity_bytes: usize,
 }
 
@@ -121,6 +125,7 @@ impl<T> AsMut<[T]> for Slots<T> {
 
 impl<T: Send + Sync> Buffer<T> for Slots<T> {
     fn reserve(&mut self, capacity: usize) -> Result<(), Allocation> {
+        self.reservations.fetch_add(1, SeqCst);
         if capacity.checked_mul(size_of::<T>()).ok_or(Allocation)? > self.capacity_bytes {
             return Err(Allocation);
         }

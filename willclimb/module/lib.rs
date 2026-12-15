@@ -2,11 +2,15 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+use core::future::{Future, ready};
+use core::pin::pin;
+use core::task::{Context, Poll, Waker};
+
 use willclimb_sections::{Image, Meter};
 use willclimb_storage::Storage;
 
 pub use willclimb_decode::{Reader, decode};
-pub use willclimb_sections::{Layout, Limits};
+pub use willclimb_sections::{Funding, Layout, Limits};
 pub use willclimb_types::{
     Block, Bounds, Catch, Composite, Control, Data, Element, Error, Export, Field, Func, Global,
     HeapType, Immediate, Import, Init, Instruction, Item, Local, MemArg, Mode, Packed, RefType,
@@ -77,6 +81,14 @@ where
     }
 }
 
+struct Standalone;
+
+impl Funding for Standalone {
+    fn fund(&mut self, _: usize, _: usize) -> impl Future<Output = Result<(), Error>> + Send {
+        ready(Ok(()))
+    }
+}
+
 pub fn parse_sized<H>(
     host: &H,
     bytes: &[u8],
@@ -100,6 +112,28 @@ pub fn parse_metered<H>(
 where
     H: Storage,
 {
+    // Only the credit provider can suspend. Standalone compilation has
+    // the full allowance up front and requires no executor.
+    let mut credit = Standalone;
+    let task = pin!(parse_funded(host, bytes, remaining, layout, &mut credit));
+    match task.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result,
+        Poll::Pending => Err(Error::Cancelled),
+    }
+}
+
+/// Check both the per-parse limits and the owning store's credit before
+/// doing work. Resume at the exact charge, without replaying the prefix.
+pub async fn parse_funded<H>(
+    host: &H,
+    bytes: &[u8],
+    remaining: &mut Limits,
+    layout: &Layout,
+    funding: &mut impl Funding,
+) -> Result<Module<H>, Error>
+where
+    H: Storage,
+{
     if host
         .limits()
         .is_some_and(|limit| bytes.len() > limit.module_bytes)
@@ -109,17 +143,18 @@ where
     if !layout.fits(bytes.len()) {
         return Err(Error::Capacity);
     }
-    let mut meter = Meter::new(host, *remaining);
-    let result = (|| {
-        let mut image = Image::read(&mut meter, bytes, layout)?;
-        let sizes = willclimb_validation::validate(&mut meter, &mut image)?;
+    let mut meter = Meter::new(host, *remaining, funding);
+    let result = async {
+        let mut image = Image::read(&mut meter, bytes, layout).await?;
+        let sizes = willclimb_validation::validate(&mut meter, &mut image).await?;
         let module = Module { image, sizes };
         if !module.admitted(host) {
             return Err(Error::Disallowed);
         }
-        meter.charge(0)?;
+        meter.charge(0).await?;
         Ok(module)
-    })();
+    }
+    .await;
     *remaining = meter.remaining();
     result
 }

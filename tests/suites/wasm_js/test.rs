@@ -4,11 +4,12 @@
 
 use std::future::Future;
 use std::pin::pin;
+use std::sync::atomic::Ordering::Relaxed;
 use std::task::{Context, Poll, Waker};
 
 use jillclimb_host::{Local, conformance_policy, run};
 use jillclimb_interpreter::{CompileOptions, Program, Realm, Value, compile};
-use jillclimb_wasm_host::wat;
+use jillclimb_wasm_host::{Stream, wat};
 use jillclimb_wasm_js_host::{Javascript, SERVICE, Wasm};
 use willclimb_interpreter::{Limit, Limits, Resource};
 
@@ -82,6 +83,68 @@ fn roundtrip() {
         fund(&wasm, realm.execute(&test)).unwrap(),
         Value::Boolean(true)
     );
+}
+
+/// One dispatch unit must not start reading the module. Validation also
+/// needs scratch credit even though it will not retain the result.
+#[test]
+fn parse_admission() {
+    use willclimb_interpreter::module::{Layout, parse_metered};
+
+    let exports: String = (0..128)
+        .map(|i| format!(r#"(export "e{i:03}" (func 0))"#))
+        .collect();
+    let bytes = wat(&format!("(module (func) {exports})"));
+    let test = program(&format!("WebAssembly.validate(new Uint8Array({bytes:?}))"));
+    for resource in [Resource::Fuel, Resource::MemoryBytes] {
+        let policy = conformance_policy();
+        let wasm = Wasm::with_limits(extension_wasm::WEB_LIMITS);
+        let mut credit = policy.clone();
+        credit.set(resource, Limit::Finite(0));
+        let host = Javascript::new(&wasm, credit, Limits::default());
+        let realm = fund(&wasm, extension_wasm::realm(&host, &policy, SERVICE)).unwrap();
+        let snapshot = || {
+            host.bridge
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .snapshot(&mut Stream::default())
+                .unwrap()
+                .store
+        };
+        let mut remaining = Limits::default();
+        let start = wasm.local.reservations.load(Relaxed);
+        drop(parse_metered(&wasm, &bytes, &mut remaining, &Layout::default()).unwrap());
+        let before = wasm.local.reservations.load(Relaxed);
+        let initial = snapshot();
+        let mut task = pin!(realm.execute(&test));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(task.as_mut().poll(&mut cx).is_pending(), "{resource:?}");
+        if resource == Resource::Fuel {
+            let ticket = wasm.local.pump.request().unwrap();
+            ticket.grant(std::num::NonZeroUsize::MIN).unwrap();
+            assert!(task.as_mut().poll(&mut cx).is_pending());
+        }
+        assert_eq!(
+            wasm.local.reservations.load(Relaxed),
+            before,
+            "{resource:?}"
+        );
+        let ticket = wasm.local.pump.request().unwrap();
+        assert_eq!(ticket.request().resource, resource);
+        ticket.grant(ticket.request().minimum).unwrap();
+        assert_eq!(fund(&wasm, task).unwrap(), Value::Boolean(true));
+        // The bridge adds one dispatch unit. All parser work and allocation
+        // requests must be identical to one fully funded parse.
+        let after = snapshot();
+        assert_eq!(after.memory, initial.memory);
+        assert_eq!(after.fuel - initial.fuel - 1, usize::MAX - remaining.work);
+        assert_eq!(
+            wasm.local.reservations.load(Relaxed) - before,
+            before - start
+        );
+    }
 }
 
 /// The JS profile counts repeated locals plus parameters, enforces runtime

@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use willclimb_decode::Reader;
-use willclimb_sections::{Array, Image, Meter};
+use willclimb_sections::{Array, Funding, Image, Meter};
 use willclimb_storage::Storage;
 use willclimb_types::{
     Block, Bounds, Composite, Error, Field, Func, HeapType, Immediate, Init, Instruction, Item,
@@ -61,8 +61,8 @@ enum Slot {
     Reference,
 }
 
-struct Validator<'a, 'h, 'm, H: Storage> {
-    meter: &'m mut Meter<'h, H>,
+struct Validator<'a, 'h, 'm, H: Storage, F> {
+    meter: &'m mut Meter<'h, H, F>,
     view: View<'a>,
     stack: Array<H, Slot>,
     labels: Array<H, Label<'a>>,
@@ -72,11 +72,12 @@ struct Validator<'a, 'h, 'm, H: Storage> {
     results: &'a [ValType],
 }
 
-impl<'a, 'h, 'm, H> Validator<'a, 'h, 'm, H>
+impl<'a, 'h, 'm, H, F> Validator<'a, 'h, 'm, H, F>
 where
     H: Storage,
+    F: Funding,
 {
-    fn new(meter: &'m mut Meter<'h, H>, view: &View<'a>) -> Self {
+    fn new(meter: &'m mut Meter<'h, H, F>, view: &View<'a>) -> Self {
         let host = meter.host;
         Self {
             meter,
@@ -90,7 +91,7 @@ where
         }
     }
 
-    fn module(&mut self, sizes: &mut Extents) -> Result<(), Error> {
+    async fn module(&mut self, sizes: &mut Extents) -> Result<(), Error> {
         let v = self.view;
         for &tag in v.tags {
             check(v.signature(tag)?.1.is_empty())?;
@@ -122,7 +123,8 @@ where
             )?;
             sizes.initial_table_elements = sizes.initial_table_elements.max(t.bounds.min);
             if let Some(pc) = t.init {
-                self.constant(pc, ValType::Ref(t.ty), imported_globals)?;
+                self.constant(pc, ValType::Ref(t.ty), imported_globals)
+                    .await?;
             } else {
                 check(i < imported_tables || t.ty.nullable)?;
             }
@@ -130,12 +132,13 @@ where
         for (idx, g) in v.globals.iter().enumerate() {
             check_value(g.ty, v.types.len())?;
             if let Some(pc) = g.init {
-                self.constant(pc, g.ty, idx)?;
+                self.constant(pc, g.ty, idx).await?;
             }
         }
         for d in v.data {
             if let Mode::Active { index, offset } = d.mode {
-                self.constant(offset, get(v.memories, index)?.address(), v.globals.len())?;
+                self.constant(offset, get(v.memories, index)?.address(), v.globals.len())
+                    .await?;
             }
         }
         for e in v.elements {
@@ -144,16 +147,20 @@ where
             check_value(ty, v.types.len())?;
             if let Mode::Active { index, offset } = e.mode {
                 let table = get(v.tables, index)?;
-                self.sub(ty, ValType::Ref(table.ty))?;
-                self.constant(offset, table.bounds.address(), v.globals.len())?;
+                self.sub(ty, ValType::Ref(table.ty)).await?;
+                self.constant(offset, table.bounds.address(), v.globals.len())
+                    .await?;
             }
             for &item in v.items(e.items)? {
                 match item {
-                    Init::Expr(pc) => self.constant(pc, ty, v.globals.len())?,
-                    Init::Func(i) => self.sub(
-                        ValType::reference(false, HeapType::Type(get(v.funcs, i)?.ty)),
-                        ty,
-                    )?,
+                    Init::Expr(pc) => self.constant(pc, ty, v.globals.len()).await?,
+                    Init::Func(i) => {
+                        self.sub(
+                            ValType::reference(false, HeapType::Type(get(v.funcs, i)?.ty)),
+                            ty,
+                        )
+                        .await?
+                    }
                 }
             }
         }
@@ -181,22 +188,22 @@ where
             }
             let name = e.name.slice(v.bytes)?;
             for other in v.exports.get(..n).ok_or(Error::Capacity)? {
-                self.meter.charge(1)?;
+                self.meter.charge(1).await?;
                 if name.len() == other.name.len {
-                    self.meter.charge(name.len())?;
+                    self.meter.charge(name.len()).await?;
                     check(name != other.name.slice(v.bytes)?)?;
                 }
             }
         }
         for &f in v.funcs {
             if let Some(pc) = f.body {
-                self.function(f, pc, sizes)?;
+                self.function(f, pc, sizes).await?;
             }
         }
         Ok(())
     }
 
-    fn function(&mut self, f: Func, pc: usize, sizes: &mut Extents) -> Result<(), Error> {
+    async fn function(&mut self, f: Func, pc: usize, sizes: &mut Extents) -> Result<(), Error> {
         (self.params, self.results) = self.view.signature(f.ty)?;
         self.locals = self.view.locals(f.locals)?;
         let mut locals = self.params.len();
@@ -205,14 +212,14 @@ where
             locals = locals.checked_add(size(l.count)?).ok_or(Error::Capacity)?;
         }
         sizes.locals = sizes.locals.max(locals);
-        self.expression(pc, Types::Many(self.results), None)
+        self.expression(pc, Types::Many(self.results), None).await
     }
 
-    fn constant(&mut self, pc: usize, ty: ValType, globals: usize) -> Result<(), Error> {
-        self.expression(pc, Types::One(ty), Some(globals))
+    async fn constant(&mut self, pc: usize, ty: ValType, globals: usize) -> Result<(), Error> {
+        self.expression(pc, Types::One(ty), Some(globals)).await
     }
 
-    fn expression(
+    async fn expression(
         &mut self,
         pc: usize,
         result: Types<'a>,
@@ -226,10 +233,10 @@ where
             initialized: 0,
             dead: false,
         };
-        self.labels.push(self.meter, root)?;
+        self.labels.push(self.meter, root).await?;
         let mut r = Reader::new(self.view.bytes, pc);
         while !self.labels.slice().is_empty() {
-            self.meter.charge(1)?;
+            self.meter.charge(1).await?;
             let instr = r.instruction()?;
             if let Some(n) = constant {
                 match (instr.op, instr.arg) {
@@ -253,19 +260,19 @@ where
                     _ => return Err(Error::Invalid),
                 }
             }
-            self.instruction(instr)?;
+            self.instruction(instr).await?;
         }
         Ok(())
     }
 
-    fn sub(&mut self, actual: ValType, required: ValType) -> Result<(), Error> {
-        subtype(self.meter, &self.view, actual, required)
+    async fn sub(&mut self, actual: ValType, required: ValType) -> Result<(), Error> {
+        subtype(self.meter, &self.view, actual, required).await
     }
-    fn compatible(&mut self, s: Slot, required: ValType) -> Result<(), Error> {
+    async fn compatible(&mut self, s: Slot, required: ValType) -> Result<(), Error> {
         match s {
             Slot::Unknown => Ok(()),
             Slot::Reference => check(matches!(required, ValType::Ref(_))),
-            Slot::Value(t) => self.sub(t, required),
+            Slot::Value(t) => self.sub(t, required).await,
         }
     }
     fn top(&self) -> Result<Label<'a>, Error> {
@@ -288,17 +295,17 @@ where
             label.outputs
         })
     }
-    fn push(&mut self, ty: ValType) -> Result<(), Error> {
-        self.stack.push(self.meter, Slot::Value(ty))
+    async fn push(&mut self, ty: ValType) -> Result<(), Error> {
+        self.stack.push(self.meter, Slot::Value(ty)).await
     }
-    fn push_all(&mut self, types: &[ValType]) -> Result<(), Error> {
+    async fn push_all(&mut self, types: &[ValType]) -> Result<(), Error> {
         for &t in types {
-            self.push(t)?;
+            self.push(t).await?;
         }
         Ok(())
     }
-    fn pop(&mut self) -> Result<Slot, Error> {
-        self.meter.charge(1)?;
+    async fn pop(&mut self) -> Result<Slot, Error> {
+        self.meter.charge(1).await?;
         let label = self.top()?;
         if self.stack.slice().len() == label.height {
             check(label.dead)?;
@@ -306,19 +313,19 @@ where
         }
         self.stack.pop().ok_or(Error::Invalid)
     }
-    fn need(&mut self, ty: ValType) -> Result<(), Error> {
-        let actual = self.pop()?;
-        self.compatible(actual, ty)
+    async fn need(&mut self, ty: ValType) -> Result<(), Error> {
+        let actual = self.pop().await?;
+        self.compatible(actual, ty).await
     }
-    fn need_all(&mut self, types: &[ValType]) -> Result<(), Error> {
+    async fn need_all(&mut self, types: &[ValType]) -> Result<(), Error> {
         for &t in types.iter().rev() {
-            self.need(t)?;
+            self.need(t).await?;
         }
         Ok(())
     }
-    fn apply(&mut self, inputs: &[ValType], result: ValType) -> Result<(), Error> {
-        self.need_all(inputs)?;
-        self.push(result)
+    async fn apply(&mut self, inputs: &[ValType], result: ValType) -> Result<(), Error> {
+        self.need_all(inputs).await?;
+        self.push(result).await
     }
     fn diverge(&mut self) -> Result<(), Error> {
         let l = self.labels.edit().last_mut().ok_or(Error::Invalid)?;
@@ -326,9 +333,9 @@ where
         l.dead = true;
         Ok(())
     }
-    fn block(&mut self, op: u32, bt: Block) -> Result<(), Error> {
+    async fn block(&mut self, op: u32, bt: Block) -> Result<(), Error> {
         if op == 4 {
-            self.need(ValType::I32)?;
+            self.need(ValType::I32).await?;
         }
         let (inputs, outputs): (&[ValType], Types<'_>) = match bt {
             Block::Type(i) => {
@@ -341,7 +348,7 @@ where
                 (&[], Types::One(t))
             }
         };
-        self.need_all(inputs)?;
+        self.need_all(inputs).await?;
         let label = Label {
             op,
             inputs,
@@ -350,44 +357,47 @@ where
             initialized: self.initialized.slice().len(),
             dead: false,
         };
-        self.labels.push(self.meter, label)?;
-        self.push_all(inputs)
+        self.labels.push(self.meter, label).await?;
+        self.push_all(inputs).await
     }
-    fn finish(&mut self, arm: Option<(u32, &'a [ValType])>) -> Result<(), Error> {
+    async fn finish(&mut self, arm: Option<(u32, &'a [ValType])>) -> Result<(), Error> {
         let l = self.top()?;
-        self.need_all(l.outputs.slice())?;
+        self.need_all(l.outputs.slice()).await?;
         check(self.stack.slice().len() == l.height)?;
         self.initialized.truncate(l.initialized);
         self.labels.pop().ok_or(Error::Invalid)?;
         if let Some((op, inputs)) = arm {
-            self.labels.push(
-                self.meter,
-                Label {
-                    op,
-                    dead: false,
-                    ..l
-                },
-            )?;
-            return self.push_all(inputs);
+            self.labels
+                .push(
+                    self.meter,
+                    Label {
+                        op,
+                        dead: false,
+                        ..l
+                    },
+                )
+                .await?;
+            return self.push_all(inputs).await;
         }
         if l.op == 4 {
             // An omitted else arm passes through the block inputs.
-            sub_list(self.meter, &self.view, l.inputs, l.outputs.slice())?;
+            sub_list(self.meter, &self.view, l.inputs, l.outputs.slice()).await?;
         }
         if !self.labels.slice().is_empty() {
-            self.push_all(l.outputs.slice())?;
+            self.push_all(l.outputs.slice()).await?;
         }
         Ok(())
     }
-    fn catches(&mut self, pc: usize, count: u32) -> Result<(), Error> {
+    async fn catches(&mut self, pc: usize, count: u32) -> Result<(), Error> {
         let mut r = Reader::new(self.view.bytes, pc);
         for _ in 0..count {
-            self.meter.charge(1)?;
+            self.meter.charge(1).await?;
             let c = r.catch()?;
             let ts = self.label(c.target)?;
             let target = if c.reference {
                 let (&last, rest) = ts.slice().split_last().ok_or(Error::Invalid)?;
-                self.sub(ValType::reference(false, HeapType::Exn), last)?;
+                self.sub(ValType::reference(false, HeapType::Exn), last)
+                    .await?;
                 rest
             } else {
                 ts.slice()
@@ -397,112 +407,115 @@ where
             } else {
                 &[]
             };
-            sub_list(self.meter, &self.view, args, target)?;
+            sub_list(self.meter, &self.view, args, target).await?;
         }
         Ok(())
     }
-    fn branch_table(&mut self, pc: usize, count: u32) -> Result<(), Error> {
-        self.need(ValType::I32)?;
+    async fn branch_table(&mut self, pc: usize, count: u32) -> Result<(), Error> {
+        self.need(ValType::I32).await?;
         let mut r = Reader::new(self.view.bytes, pc);
         let top = self.top()?;
         let mut arity = None;
         for _ in 0..count {
-            self.meter.charge(1)?;
+            self.meter.charge(1).await?;
             let ts = self.label(r.u32()?)?;
             check(*arity.get_or_insert_with(|| ts.slice().len()) == ts.slice().len())?;
             let mut height = self.stack.slice().len();
             for &ty in ts.slice().iter().rev() {
-                self.meter.charge(1)?;
+                self.meter.charge(1).await?;
                 if height == top.height {
                     check(top.dead)?;
                     break;
                 }
                 height = height.checked_sub(1).ok_or(Error::Invalid)?;
-                self.compatible(*self.stack.slice().get(height).ok_or(Error::Invalid)?, ty)?;
+                self.compatible(*self.stack.slice().get(height).ok_or(Error::Invalid)?, ty)
+                    .await?;
             }
         }
         self.diverge()
     }
 
-    fn call(&mut self, op: u32, arg: Immediate) -> Result<(), Error> {
+    async fn call(&mut self, op: u32, arg: Immediate) -> Result<(), Error> {
         let ty = match (op, arg) {
             (0x10 | 0x12, Immediate::U32(i)) => get(self.view.funcs, i)?.ty,
             (0x11 | 0x13, Immediate::Pair(ty, i)) => {
                 let t = get(self.view.tables, i)?;
-                self.sub(ValType::Ref(t.ty), ValType::reference(true, HeapType::Func))?;
-                self.need(t.bounds.address())?;
+                self.sub(ValType::Ref(t.ty), ValType::reference(true, HeapType::Func))
+                    .await?;
+                self.need(t.bounds.address()).await?;
                 ty
             }
             (0x14 | 0x15, Immediate::U32(ty)) => {
-                self.need(ValType::reference(true, HeapType::Type(ty)))?;
+                self.need(ValType::reference(true, HeapType::Type(ty)))
+                    .await?;
                 ty
             }
             _ => return Err(Error::Invalid),
         };
         let (params, results) = self.view.signature(ty)?;
-        self.need_all(params)?;
+        self.need_all(params).await?;
         if matches!(op, 0x12 | 0x13 | 0x15) {
-            sub_list(self.meter, &self.view, results, self.results)?;
+            sub_list(self.meter, &self.view, results, self.results).await?;
             self.diverge()
         } else {
-            self.push_all(results)
+            self.push_all(results).await
         }
     }
-    fn select(&mut self) -> Result<(), Error> {
-        self.need(ValType::I32)?;
-        let b = self.pop()?;
-        let a = self.pop()?;
+    async fn select(&mut self) -> Result<(), Error> {
+        self.need(ValType::I32).await?;
+        let b = self.pop().await?;
+        let a = self.pop().await?;
         match (a, b) {
             (Slot::Reference | Slot::Value(ValType::Ref(_)), _)
             | (_, Slot::Reference | Slot::Value(ValType::Ref(_))) => Err(Error::Invalid),
-            (Slot::Unknown, b) => self.stack.push(self.meter, b),
+            (Slot::Unknown, b) => self.stack.push(self.meter, b).await,
             (Slot::Value(t), b) => {
-                self.compatible(b, t)?;
-                self.push(t)
+                self.compatible(b, t).await?;
+                self.push(t).await
             }
         }
     }
-    fn local(&mut self, i: u32) -> Result<(ValType, bool), Error> {
+    async fn local(&mut self, i: u32) -> Result<(ValType, bool), Error> {
         let mut n = size(i)?;
         if let Some(&t) = self.params.get(n) {
             return Ok((t, true));
         }
         n = n.checked_sub(self.params.len()).ok_or(Error::Invalid)?;
         for l in self.locals {
-            self.meter.charge(1)?;
+            self.meter.charge(1).await?;
             let Some(next) = n.checked_sub(size(l.count)?) else {
                 if l.ty.defaultable() {
                     return Ok((l.ty, true));
                 }
-                self.meter.charge(self.initialized.slice().len())?;
+                self.meter.charge(self.initialized.slice().len()).await?;
                 return Ok((l.ty, self.initialized.slice().contains(&i)));
             };
             n = next;
         }
         Err(Error::Invalid)
     }
-    fn non_null(&mut self) -> Result<Slot, Error> {
-        match self.pop()? {
+    async fn non_null(&mut self) -> Result<Slot, Error> {
+        match self.pop().await? {
             Slot::Unknown | Slot::Reference => Ok(Slot::Reference),
             Slot::Value(ValType::Ref(t)) => Ok(Slot::Value(ValType::reference(false, t.heap))),
             Slot::Value(_) => Err(Error::Invalid),
         }
     }
-    fn branch_ref(&mut self, op: u32, i: u32) -> Result<(), Error> {
+    async fn branch_ref(&mut self, op: u32, i: u32) -> Result<(), Error> {
         let args = self.label(i)?;
-        let val = self.non_null()?;
+        let val = self.non_null().await?;
         if op == 0xd5 {
-            self.need_all(args.slice())?;
-            self.push_all(args.slice())?;
-            self.stack.push(self.meter, val)
+            self.need_all(args.slice()).await?;
+            self.push_all(args.slice()).await?;
+            self.stack.push(self.meter, val).await
         } else {
             let (&last, args) = args.slice().split_last().ok_or(Error::Invalid)?;
-            self.compatible(val, last)?;
-            self.need_all(args)?;
-            self.push_all(args)
+            self.compatible(val, last).await?;
+            self.need_all(args).await?;
+            self.push_all(args).await
         }
     }
-    fn branch_cast(
+    async fn branch_cast(
         &mut self,
         op: u32,
         target: u32,
@@ -516,154 +529,160 @@ where
         let dest = ValType::Ref(to);
         check_value(source, self.view.types.len())?;
         check_value(dest, self.view.types.len())?;
-        self.sub(dest, source)?;
+        self.sub(dest, source).await?;
         let (taken, next) = if op == 0xfb18 {
             (dest, diff)
         } else {
             (diff, dest)
         };
-        self.sub(taken, last)?;
-        self.need(source)?;
-        self.need_all(args)?;
-        self.push_all(args)?;
-        self.push(next)
+        self.sub(taken, last).await?;
+        self.need(source).await?;
+        self.need_all(args).await?;
+        self.push_all(args).await?;
+        self.push(next).await
     }
 
-    fn control(&mut self, i: Instruction) -> Result<(), Error> {
+    async fn control(&mut self, i: Instruction) -> Result<(), Error> {
         let op = i.op;
         let view = self.view;
         match (op, i.arg) {
             (0, _) => self.diverge(),
             (1, _) => Ok(()),
-            (2..=4 | 6, Immediate::Block(bt)) => self.block(op, bt),
-            (5, _) => self.finish(Some((op, self.top()?.inputs))),
+            (2..=4 | 6, Immediate::Block(bt)) => self.block(op, bt).await,
+            (5, _) => self.finish(Some((op, self.top()?.inputs))).await,
             (7, Immediate::U32(tag)) => {
                 self.finish(Some((op, view.signature(get(view.tags, tag)?)?.0)))
+                    .await
             }
             (9, Immediate::U32(depth)) => {
                 check(matches!(self.enclosing(depth)?.op, 7 | 0x19))?;
                 self.diverge()
             }
-            (0x0b, _) => self.finish(None),
+            (0x0b, _) => self.finish(None).await,
             (0x18, Immediate::U32(depth)) => {
-                self.finish(None)?;
+                self.finish(None).await?;
                 self.enclosing(depth)?;
                 Ok(())
             }
-            (0x19, _) => self.finish(Some((op, &[]))),
+            (0x19, _) => self.finish(Some((op, &[]))).await,
             (8, Immediate::U32(tag)) => {
-                self.need_all(view.signature(get(view.tags, tag)?)?.0)?;
+                self.need_all(view.signature(get(view.tags, tag)?)?.0)
+                    .await?;
                 self.diverge()
             }
             (0x0a, _) => {
-                self.need(ValType::reference(true, HeapType::Exn))?;
+                self.need(ValType::reference(true, HeapType::Exn)).await?;
                 self.diverge()
             }
             (0x0c, Immediate::U32(i)) => {
-                self.need_all(self.label(i)?.slice())?;
+                self.need_all(self.label(i)?.slice()).await?;
                 self.diverge()
             }
             (0x0d, Immediate::U32(i)) => {
-                self.need(ValType::I32)?;
+                self.need(ValType::I32).await?;
                 let args = self.label(i)?;
-                self.need_all(args.slice())?;
-                self.push_all(args.slice())
+                self.need_all(args.slice()).await?;
+                self.push_all(args.slice()).await
             }
-            (0x0e, Immediate::List { start, count }) => self.branch_table(start, count),
+            (0x0e, Immediate::List { start, count }) => self.branch_table(start, count).await,
             (0x0f, _) => {
-                self.need_all(self.results)?;
+                self.need_all(self.results).await?;
                 self.diverge()
             }
             _ => Err(Error::Invalid),
         }
     }
 
-    fn instruction(&mut self, i: Instruction) -> Result<(), Error> {
+    async fn instruction(&mut self, i: Instruction) -> Result<(), Error> {
         let op = i.op;
         let view = self.view;
         match (op, i.arg) {
-            (0..=0x0f | 0x18 | 0x19, _) => self.control(i),
-            (0x10..=0x15, arg) => self.call(op, arg),
+            (0..=0x0f | 0x18 | 0x19, _) => self.control(i).await,
+            (0x10..=0x15, arg) => self.call(op, arg).await,
             (0x1a, _) => {
-                self.pop()?;
+                self.pop().await?;
                 Ok(())
             }
-            (0x1b, _) => self.select(),
+            (0x1b, _) => self.select().await,
             (0x1c, Immediate::List { start, count }) => {
                 check(count == 1)?;
                 let t = Reader::new(view.bytes, start).valtype()?;
                 check_value(t, view.types.len())?;
-                self.apply(&[t, t, ValType::I32], t)
+                self.apply(&[t, t, ValType::I32], t).await
             }
             (0x1f, Immediate::Try(bt, pc, n)) => {
-                self.catches(pc, n)?;
-                self.block(op, bt)
+                self.catches(pc, n).await?;
+                self.block(op, bt).await
             }
             (0x20..=0x22, Immediate::U32(i)) => {
-                let (t, set) = self.local(i)?;
+                let (t, set) = self.local(i).await?;
                 if op == 0x20 {
                     check(set)?;
                 } else {
-                    self.need(t)?;
+                    self.need(t).await?;
                     if !set {
-                        self.initialized.push(self.meter, i)?;
+                        self.initialized.push(self.meter, i).await?;
                     }
                 }
                 if op != 0x21 {
-                    self.push(t)?;
+                    self.push(t).await?;
                 }
                 Ok(())
             }
-            (0x23, Immediate::U32(i)) => self.push(get(view.globals, i)?.ty),
+            (0x23, Immediate::U32(i)) => self.push(get(view.globals, i)?.ty).await,
             (0x24, Immediate::U32(i)) => {
                 let g = get(view.globals, i)?;
                 check(g.mutable)?;
-                self.need(g.ty)
+                self.need(g.ty).await
             }
             (0x25 | 0x26 | 0xfc0f..=0xfc11, Immediate::U32(i)) => {
                 let t = get(view.tables, i)?;
                 let addr = t.bounds.address();
                 let e = ValType::Ref(t.ty);
                 match op {
-                    0x25 => self.apply(&[addr], e),
-                    0x26 => self.need_all(&[addr, e]),
-                    0xfc0f => self.apply(&[e, addr], addr),
-                    0xfc10 => self.push(addr),
-                    _ => self.need_all(&[addr, e, addr]),
+                    0x25 => self.apply(&[addr], e).await,
+                    0x26 => self.need_all(&[addr, e]).await,
+                    0xfc0f => self.apply(&[e, addr], addr).await,
+                    0xfc10 => self.push(addr).await,
+                    _ => self.need_all(&[addr, e, addr]).await,
                 }
             }
             (0xff03, _) => Ok(()),
-            (_, Immediate::Mem(arg)) => self.memory(op, arg),
+            (_, Immediate::Mem(arg)) => self.memory(op, arg).await,
             (0x3f | 0x40 | 0xfc0b, Immediate::U32(i)) => {
                 let addr = get(view.memories, i)?.address();
                 match op {
-                    0x3f => self.push(addr),
-                    0x40 => self.apply(&[addr], addr),
-                    _ => self.need_all(&[addr, ValType::I32, addr]),
+                    0x3f => self.push(addr).await,
+                    0x40 => self.apply(&[addr], addr).await,
+                    _ => self.need_all(&[addr, ValType::I32, addr]).await,
                 }
             }
-            (0x41..=0xc4 | 0xfc00..=0xfc07, _) => self.number(op),
+            (0x41..=0xc4 | 0xfc00..=0xfc07, _) => self.number(op).await,
             (0xd0, Immediate::Heap(h)) => {
                 let t = ValType::reference(true, h);
                 check_value(t, view.types.len())?;
-                self.push(t)
+                self.push(t).await
             }
             (0xd1, _) => {
-                self.non_null()?;
-                self.push(ValType::I32)
+                self.non_null().await?;
+                self.push(ValType::I32).await
             }
             (0xd2, Immediate::U32(idx)) => {
                 let func = get(view.funcs, idx)?;
                 check(func.declared)?;
                 self.push(ValType::reference(false, HeapType::Type(func.ty)))
+                    .await
             }
-            (0xd3, _) => self.apply(&[ValType::reference(true, HeapType::Eq); 2], ValType::I32),
+            (0xd3, _) => {
+                self.apply(&[ValType::reference(true, HeapType::Eq); 2], ValType::I32)
+                    .await
+            }
             (0xd4, _) => {
-                let s = self.non_null()?;
-                self.stack.push(self.meter, s)
+                let s = self.non_null().await?;
+                self.stack.push(self.meter, s).await
             }
-            (0xd5 | 0xd6, Immediate::U32(idx)) => self.branch_ref(op, idx),
-            (0xfb00..=0xfb1e, arg) => self.gc(op, arg),
+            (0xd5 | 0xd6, Immediate::U32(idx)) => self.branch_ref(op, idx).await,
+            (0xfb00..=0xfb1e, arg) => self.gc(op, arg).await,
             (0xfc08 | 0xfc0c, Immediate::Pair(src, dst)) => {
                 let addr = if op == 0xfc08 {
                     get(view.data, src)?;
@@ -673,10 +692,11 @@ where
                     self.sub(
                         ValType::Ref(get(view.elements, src)?.ty),
                         ValType::Ref(t.ty),
-                    )?;
+                    )
+                    .await?;
                     t.bounds.address()
                 };
-                self.need_all(&[addr, ValType::I32, ValType::I32])
+                self.need_all(&[addr, ValType::I32, ValType::I32]).await
             }
             (0xfc09, Immediate::U32(i)) => {
                 get(view.data, i)?;
@@ -692,7 +712,7 @@ where
                 } else {
                     let t = get(view.tables, dst)?;
                     let s = get(view.tables, src)?;
-                    self.sub(ValType::Ref(s.ty), ValType::Ref(t.ty))?;
+                    self.sub(ValType::Ref(s.ty), ValType::Ref(t.ty)).await?;
                     (t.bounds, s.bounds)
                 };
                 self.need_all(&[
@@ -704,14 +724,15 @@ where
                         ValType::I32
                     },
                 ])
+                .await
             }
-            (0xfd0c, Immediate::V128(_)) => self.push(ValType::V128),
+            (0xfd0c, Immediate::V128(_)) => self.push(ValType::V128).await,
             (0xfd0d, Immediate::V128(mask)) => {
                 check(mask.iter().all(|&i| i < 32))?;
-                self.apply(&[ValType::V128; 2], ValType::V128)
+                self.apply(&[ValType::V128; 2], ValType::V128).await
             }
-            (0xfd15..=0xfd22, Immediate::U32(i)) => self.lane(op, i),
-            (0xfd0e..=0xfd14 | 0xfd23..=0xfe13, Immediate::None) => self.vector(op),
+            (0xfd15..=0xfd22, Immediate::U32(i)) => self.lane(op, i).await,
+            (0xfd0e..=0xfd14 | 0xfd23..=0xfe13, Immediate::None) => self.vector(op).await,
             _ => Err(Error::Invalid),
         }
     }
@@ -728,7 +749,7 @@ where
         };
         Ok(f)
     }
-    fn gc(&mut self, op: u32, arg: Immediate) -> Result<(), Error> {
+    async fn gc(&mut self, op: u32, arg: Immediate) -> Result<(), Error> {
         let v = self.view;
         let i32t = ValType::I32;
         let object = |i| ValType::reference(true, HeapType::Type(i));
@@ -736,34 +757,34 @@ where
         match (op, arg) {
             (0xfb00 | 0xfb01, Immediate::U32(i)) => {
                 for f in self.structure(i)?.iter().rev() {
-                    self.meter.charge(1)?;
+                    self.meter.charge(1).await?;
                     if op == 0xfb00 {
-                        self.need(f.ty.unpack())?;
+                        self.need(f.ty.unpack()).await?;
                     } else {
                         check(f.ty.unpack().defaultable())?;
                     }
                 }
-                self.push(new(i))
+                self.push(new(i)).await
             }
             (0xfb02..=0xfb05, Immediate::Pair(i, idx)) => {
                 let field = get(self.structure(i)?, idx)?;
                 if op == 0xfb05 {
                     check(field.mutable)?;
-                    self.need_all(&[object(i), field.ty.unpack()])
+                    self.need_all(&[object(i), field.ty.unpack()]).await
                 } else {
                     check((op == 0xfb02) == matches!(field.ty, Packed::Value(_)))?;
-                    self.apply(&[object(i)], field.ty.unpack())
+                    self.apply(&[object(i)], field.ty.unpack()).await
                 }
             }
             (0xfb06 | 0xfb07, Immediate::U32(i)) => {
                 let t = self.array(i)?.ty.unpack();
-                self.need(i32t)?;
+                self.need(i32t).await?;
                 if op == 0xfb06 {
-                    self.need(t)?;
+                    self.need(t).await?;
                 } else {
                     check(t.defaultable())?;
                 }
-                self.push(new(i))
+                self.push(new(i)).await
             }
             (0xfb08, Immediate::Pair(i, n)) => {
                 let t = self.array(i)?.ty.unpack();
@@ -772,9 +793,9 @@ where
                     if self.stack.slice().len() == label.height && label.dead {
                         break;
                     }
-                    self.need(t)?;
+                    self.need(t).await?;
                 }
-                self.push(new(i))
+                self.push(new(i)).await
             }
             (0xfb09 | 0xfb0a | 0xfb12 | 0xfb13, Immediate::Pair(i, segment)) => {
                 let f = self.array(i)?;
@@ -783,63 +804,78 @@ where
                     get(v.data, segment)?;
                     check(!matches!(ty, ValType::Ref(_)))?;
                 } else {
-                    self.sub(ValType::Ref(get(v.elements, segment)?.ty), ty)?;
+                    self.sub(ValType::Ref(get(v.elements, segment)?.ty), ty)
+                        .await?;
                 }
                 if op >= 0xfb12 {
                     check(f.mutable)?;
-                    self.need_all(&[object(i), i32t, i32t, i32t])
+                    self.need_all(&[object(i), i32t, i32t, i32t]).await
                 } else {
-                    self.apply(&[i32t, i32t], new(i))
+                    self.apply(&[i32t, i32t], new(i)).await
                 }
             }
             (0xfb0b..=0xfb0d, Immediate::U32(i)) => {
                 let f = self.array(i)?;
                 check((op == 0xfb0b) == matches!(f.ty, Packed::Value(_)))?;
-                self.apply(&[object(i), i32t], f.ty.unpack())
+                self.apply(&[object(i), i32t], f.ty.unpack()).await
             }
             (0xfb0e | 0xfb10, Immediate::U32(i)) => {
                 let f = self.array(i)?;
                 check(f.mutable)?;
                 if op == 0xfb10 {
-                    self.need(i32t)?;
+                    self.need(i32t).await?;
                 }
-                self.need_all(&[object(i), i32t, f.ty.unpack()])
+                self.need_all(&[object(i), i32t, f.ty.unpack()]).await
             }
-            (0xfb0f, _) => self.apply(&[ValType::reference(true, HeapType::Array)], i32t),
+            (0xfb0f, _) => {
+                self.apply(&[ValType::reference(true, HeapType::Array)], i32t)
+                    .await
+            }
             (0xfb11, Immediate::Pair(i, j)) => {
                 let dest = self.array(i)?;
                 let src = self.array(j)?;
                 check(dest.mutable)?;
-                packed_sub(self.meter, &v, src.ty, dest.ty)?;
+                packed_sub(self.meter, &v, src.ty, dest.ty).await?;
                 self.need_all(&[object(i), i32t, object(j), i32t, i32t])
+                    .await
             }
             (0xfb14..=0xfb17, Immediate::Heap(h)) => {
-                self.need(ValType::reference(true, v.top(h)?))?;
+                self.need(ValType::reference(true, v.top(h)?)).await?;
                 self.push(if op < 0xfb16 {
                     i32t
                 } else {
                     ValType::reference(op == 0xfb17, h)
                 })
+                .await
             }
-            (_, Immediate::Cast { target, from, to }) => self.branch_cast(op, target, from, to),
+            (_, Immediate::Cast { target, from, to }) => {
+                self.branch_cast(op, target, from, to).await
+            }
             (0xfb1a | 0xfb1b, _) => {
                 let (source, target) = if op == 0xfb1a {
                     (HeapType::Extern, HeapType::Any)
                 } else {
                     (HeapType::Any, HeapType::Extern)
                 };
-                let arg = self.pop()?;
-                self.compatible(arg, ValType::reference(true, source))?;
+                let arg = self.pop().await?;
+                self.compatible(arg, ValType::reference(true, source))
+                    .await?;
                 let nullable = matches!(arg,Slot::Value(ValType::Ref(t)) if t.nullable);
-                self.push(ValType::reference(nullable, target))
+                self.push(ValType::reference(nullable, target)).await
             }
-            (0xfb1c, _) => self.apply(&[i32t], ValType::reference(false, HeapType::I31)),
-            (0xfb1d | 0xfb1e, _) => self.apply(&[ValType::reference(true, HeapType::I31)], i32t),
+            (0xfb1c, _) => {
+                self.apply(&[i32t], ValType::reference(false, HeapType::I31))
+                    .await
+            }
+            (0xfb1d | 0xfb1e, _) => {
+                self.apply(&[ValType::reference(true, HeapType::I31)], i32t)
+                    .await
+            }
             _ => Err(Error::Invalid),
         }
     }
 
-    fn memory(&mut self, op: u32, arg: MemArg) -> Result<(), Error> {
+    async fn memory(&mut self, op: u32, arg: MemArg) -> Result<(), Error> {
         let m = get(self.view.memories, arg.memory)?;
         let addr = m.address();
         check(m.wide || u32::try_from(arg.offset).is_ok())?;
@@ -848,17 +884,17 @@ where
             check(arg.align == atomic.align)?;
             let ty = atomic.ty;
             return match atomic.kind {
-                AtomicKind::Wait => self.apply(&[addr, ty, ValType::I64], ValType::I32),
-                AtomicKind::Load => self.apply(&[addr], ty),
-                AtomicKind::Store => self.need_all(&[addr, ty]),
-                AtomicKind::CompareExchange => self.apply(&[addr, ty, ty], ty),
+                AtomicKind::Wait => self.apply(&[addr, ty, ValType::I64], ValType::I32).await,
+                AtomicKind::Load => self.apply(&[addr], ty).await,
+                AtomicKind::Store => self.need_all(&[addr, ty]).await,
+                AtomicKind::CompareExchange => self.apply(&[addr, ty, ty], ty).await,
                 AtomicKind::Notify
                 | AtomicKind::Add
                 | AtomicKind::Sub
                 | AtomicKind::And
                 | AtomicKind::Or
                 | AtomicKind::Xor
-                | AtomicKind::Exchange => self.apply(&[addr, ty], ty),
+                | AtomicKind::Exchange => self.apply(&[addr, ty], ty).await,
             };
         }
         let natural = match op {
@@ -881,26 +917,26 @@ where
             _ => ValType::V128,
         };
         match op {
-            0x36..=0x3e | 0xfd0b | 0xfd58..=0xfd5b => self.need_all(&[addr, ty]),
-            0xfd54..=0xfd57 => self.apply(&[addr, ty], ty),
-            _ => self.apply(&[addr], ty),
+            0x36..=0x3e | 0xfd0b | 0xfd58..=0xfd5b => self.need_all(&[addr, ty]).await,
+            0xfd54..=0xfd57 => self.apply(&[addr, ty], ty).await,
+            _ => self.apply(&[addr], ty).await,
         }
     }
 
-    fn number(&mut self, op: u32) -> Result<(), Error> {
+    async fn number(&mut self, op: u32) -> Result<(), Error> {
         use willclimb_types::ValType::{F32, F64, I32, I64};
         let (arg, out) = match op {
-            0x41 => return self.push(I32),
-            0x42 => return self.push(I64),
-            0x43 => return self.push(F32),
-            0x44 => return self.push(F64),
-            0x46..=0x4f | 0x6a..=0x78 => return self.apply(&[I32; 2], I32),
-            0x51..=0x5a => return self.apply(&[I64; 2], I32),
-            0x5b..=0x60 => return self.apply(&[F32; 2], I32),
-            0x61..=0x66 => return self.apply(&[F64; 2], I32),
-            0x7c..=0x8a => return self.apply(&[I64; 2], I64),
-            0x92..=0x98 => return self.apply(&[F32; 2], F32),
-            0xa0..=0xa6 => return self.apply(&[F64; 2], F64),
+            0x41 => return self.push(I32).await,
+            0x42 => return self.push(I64).await,
+            0x43 => return self.push(F32).await,
+            0x44 => return self.push(F64).await,
+            0x46..=0x4f | 0x6a..=0x78 => return self.apply(&[I32; 2], I32).await,
+            0x51..=0x5a => return self.apply(&[I64; 2], I32).await,
+            0x5b..=0x60 => return self.apply(&[F32; 2], I32).await,
+            0x61..=0x66 => return self.apply(&[F64; 2], I32).await,
+            0x7c..=0x8a => return self.apply(&[I64; 2], I64).await,
+            0x92..=0x98 => return self.apply(&[F32; 2], F32).await,
+            0xa0..=0xa6 => return self.apply(&[F64; 2], F64).await,
             0x45 | 0x67..=0x69 | 0xc0 | 0xc1 => (I32, I32),
             0x79..=0x7b | 0xc2..=0xc4 => (I64, I64),
             0x8b..=0x91 => (F32, F32),
@@ -919,10 +955,10 @@ where
             0xbb => (F32, F64),
             _ => return Err(Error::Invalid),
         };
-        self.apply(&[arg], out)
+        self.apply(&[arg], out).await
     }
 
-    fn lane(&mut self, op: u32, i: u32) -> Result<(), Error> {
+    async fn lane(&mut self, op: u32, i: u32) -> Result<(), Error> {
         use willclimb_types::ValType::{F32, F64, I32, I64, V128};
         let (lanes, scalar) = match op {
             0xfd15..=0xfd17 => (16, I32),
@@ -934,25 +970,25 @@ where
         };
         check(i < lanes)?;
         if matches!(op, 0xfd17 | 0xfd1a | 0xfd1c | 0xfd1e | 0xfd20 | 0xfd22) {
-            self.apply(&[V128, scalar], V128)
+            self.apply(&[V128, scalar], V128).await
         } else {
-            self.apply(&[V128], scalar)
+            self.apply(&[V128], scalar).await
         }
     }
 
-    fn vector(&mut self, op: u32) -> Result<(), Error> {
+    async fn vector(&mut self, op: u32) -> Result<(), Error> {
         use willclimb_types::ValType::{F32, F64, I32, I64, V128};
         match op {
-            0xfd0f..=0xfd11 => self.apply(&[I32], V128),
-            0xfd12 => self.apply(&[I64], V128),
-            0xfd13 => self.apply(&[F32], V128),
-            0xfd14 => self.apply(&[F64], V128),
+            0xfd0f..=0xfd11 => self.apply(&[I32], V128).await,
+            0xfd12 => self.apply(&[I64], V128).await,
+            0xfd13 => self.apply(&[F32], V128).await,
+            0xfd14 => self.apply(&[F64], V128).await,
             0xfd53 | 0xfd63 | 0xfd64 | 0xfd83 | 0xfd84 | 0xfda3 | 0xfda4 | 0xfdc3 | 0xfdc4 => {
-                self.apply(&[V128], I32)
+                self.apply(&[V128], I32).await
             }
-            0xfd52 | 0xfe05..=0xfe0c | 0xfe13 => self.apply(&[V128; 3], V128),
+            0xfd52 | 0xfe05..=0xfe0c | 0xfe13 => self.apply(&[V128; 3], V128).await,
             0xfd6b..=0xfd6d | 0xfd8b..=0xfd8d | 0xfdab..=0xfdad | 0xfdcb..=0xfdcd => {
-                self.apply(&[V128, I32], V128)
+                self.apply(&[V128, I32], V128).await
             }
             0xfd4d
             | 0xfd5e..=0xfd62
@@ -976,13 +1012,16 @@ where
             | 0xfded
             | 0xfdef
             | 0xfdf8..=0xfdff
-            | 0xfe01..=0xfe04 => self.apply(&[V128], V128),
-            _ => self.apply(&[V128; 2], V128),
+            | 0xfe01..=0xfe04 => self.apply(&[V128], V128).await,
+            _ => self.apply(&[V128; 2], V128).await,
         }
     }
 }
 
-pub fn validate<H>(meter: &mut Meter<'_, H>, image: &mut Image<H>) -> Result<Extents, Error>
+pub async fn validate<H>(
+    meter: &mut Meter<'_, H, impl Funding>,
+    image: &mut Image<H>,
+) -> Result<Extents, Error>
 where
     H: Storage,
 {
@@ -992,17 +1031,19 @@ where
     while let Some(t) = image.types.slice().get(start) {
         let group = t.group;
         check(group.start == start && group.len != 0)?;
-        types(meter, image, group, &mut sizes)?;
+        types(meter, image, group, &mut sizes).await?;
         start = group.end()?;
     }
-    Validator::new(meter, &image.view()).module(&mut sizes)?;
+    Validator::new(meter, &image.view())
+        .module(&mut sizes)
+        .await?;
     Ok(sizes)
 }
 
 /// Recursive groups are closed over earlier groups and their own binders.
 /// Intern the group before comparing any of its members to supertypes.
-fn types<H>(
-    meter: &mut Meter<'_, H>,
+async fn types<H>(
+    meter: &mut Meter<'_, H, impl Funding>,
     image: &mut Image<H>,
     group: Span,
     sizes: &mut Extents,
@@ -1012,7 +1053,7 @@ where
 {
     let end = group.end()?;
     for i in group.start..end {
-        meter.charge(1)?;
+        meter.charge(1).await?;
         let v = image.view();
         let t = v.types.get(i).ok_or(Error::Invalid)?;
         match t.kind {
@@ -1045,7 +1086,7 @@ where
     while prior < group.start {
         let v = image.view();
         let prev = v.types.get(prior).ok_or(Error::Invalid)?.group;
-        meter.charge(v.group_cost(group)?)?;
+        meter.charge(v.group_cost(group)?).await?;
         if v.group_matches(group, v, prev, |i, j| v.equivalent(i, j))? {
             for (i, j) in (group.start..end).zip(prev.start..prev.end()?) {
                 image
@@ -1062,14 +1103,14 @@ where
     let v = image.view();
     for t in group.slice(v.types)? {
         if let Some(i) = t.supertype {
-            composite_sub(meter, &v, t.kind, get(v.types, i)?.kind)?;
+            composite_sub(meter, &v, t.kind, get(v.types, i)?.kind).await?;
         }
     }
     Ok(())
 }
 
-fn composite_sub<H>(
-    meter: &mut Meter<'_, H>,
+async fn composite_sub<H>(
+    meter: &mut Meter<'_, H, impl Funding>,
     view: &View<'_>,
     child: Composite,
     parent: Composite,
@@ -1078,11 +1119,11 @@ where
     H: Storage,
 {
     match (child, parent) {
-        (Composite::Array(f), Composite::Array(g)) => field_sub(meter, view, f, g),
+        (Composite::Array(f), Composite::Array(g)) => field_sub(meter, view, f, g).await,
         (Composite::Struct(f), Composite::Struct(g)) => {
             check(f.len >= g.len)?;
             for (&x, &y) in view.fields(f)?.iter().zip(view.fields(g)?) {
-                field_sub(meter, view, x, y)?;
+                field_sub(meter, view, x, y).await?;
             }
             Ok(())
         }
@@ -1096,37 +1137,52 @@ where
                 results: s,
             },
         ) => {
-            sub_list(meter, view, view.values(q)?, view.values(p)?)?;
-            sub_list(meter, view, view.values(r)?, view.values(s)?)
+            sub_list(meter, view, view.values(q)?, view.values(p)?).await?;
+            sub_list(meter, view, view.values(r)?, view.values(s)?).await
         }
         _ => Err(Error::Invalid),
     }
 }
 
-fn field_sub<H>(m: &mut Meter<'_, H>, v: &View<'_>, a: Field, b: Field) -> Result<(), Error>
+async fn field_sub<H>(
+    m: &mut Meter<'_, H, impl Funding>,
+    v: &View<'_>,
+    a: Field,
+    b: Field,
+) -> Result<(), Error>
 where
     H: Storage,
 {
     check(a.mutable == b.mutable)?;
-    packed_sub(m, v, a.ty, b.ty)?;
+    packed_sub(m, v, a.ty, b.ty).await?;
     if a.mutable {
-        packed_sub(m, v, b.ty, a.ty)?;
+        packed_sub(m, v, b.ty, a.ty).await?;
     }
     Ok(())
 }
 
-fn packed_sub<H>(m: &mut Meter<'_, H>, v: &View<'_>, a: Packed, b: Packed) -> Result<(), Error>
+async fn packed_sub<H>(
+    m: &mut Meter<'_, H, impl Funding>,
+    v: &View<'_>,
+    a: Packed,
+    b: Packed,
+) -> Result<(), Error>
 where
     H: Storage,
 {
     if let (Packed::Value(x), Packed::Value(y)) = (a, b) {
-        return subtype(m, v, x, y);
+        return subtype(m, v, x, y).await;
     }
-    m.charge(1)?;
+    m.charge(1).await?;
     check(a == b)
 }
 
-fn subtype<H>(m: &mut Meter<'_, H>, v: &View<'_>, a: ValType, b: ValType) -> Result<(), Error>
+async fn subtype<H>(
+    m: &mut Meter<'_, H, impl Funding>,
+    v: &View<'_>,
+    a: ValType,
+    b: ValType,
+) -> Result<(), Error>
 where
     H: Storage,
 {
@@ -1135,15 +1191,15 @@ where
         ..
     }) = a
     {
-        m.charge(get(v.types, i)?.depth)?;
+        m.charge(get(v.types, i)?.depth).await?;
     } else {
-        m.charge(1)?;
+        m.charge(1).await?;
     }
     check(v.matches(a, b)?)
 }
 
-fn sub_list<H>(
-    m: &mut Meter<'_, H>,
+async fn sub_list<H>(
+    m: &mut Meter<'_, H, impl Funding>,
     v: &View<'_>,
     a: &[ValType],
     b: &[ValType],
@@ -1153,7 +1209,7 @@ where
 {
     check(a.len() == b.len())?;
     for (&x, &y) in a.iter().zip(b) {
-        subtype(m, v, x, y)?;
+        subtype(m, v, x, y).await?;
     }
     Ok(())
 }

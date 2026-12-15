@@ -9,7 +9,7 @@ use climb_credit::{Policy, Resource};
 use willclimb_aggregate::{Context, Heap, Object};
 use willclimb_decode::{Reader, decode};
 use willclimb_memory::{Modified, PAGE, access, address, range, size, zero};
-use willclimb_module::Module;
+use willclimb_module::{self as module, Error as ParseError, Layout, Limits, Module};
 use willclimb_numeric::numeric;
 use willclimb_snapshot::{
     Checkpoint, Input, Output, Record, SNAPSHOT_VERSION, SnapshotReader, SnapshotWriter,
@@ -141,6 +141,33 @@ impl<'a, H: Host> Store<'a, H> {
     /// Portion of live storage supplied by an adapter through `charge`.
     pub const fn retained(&self) -> usize {
         self.retained
+    }
+    /// Charge a guest-initiated parse against this store as well as its
+    /// per-parse limits. The adapter must charge any retained result before
+    /// starting another operation. A store failure is not a validation error.
+    pub async fn parse(
+        &mut self,
+        bytes: &[u8],
+        remaining: &mut Limits,
+    ) -> Result<Result<Module<H>, ParseError>, Error> {
+        self.check()?;
+        let host = self.task.host;
+        let mut credit = ParseCredit {
+            task: &mut self.task,
+            failure: None,
+        };
+        let result = pin!(module::parse_funded(
+            host,
+            bytes,
+            remaining,
+            &Layout::default(),
+            &mut credit
+        ))
+        .await;
+        if let Some(error) = credit.failure {
+            return Err(error);
+        }
+        Ok(result)
     }
     /// Meter work and storage retained by an adapter for the store's lifetime.
     /// The adapter snapshots the corresponding objects alongside this store.
@@ -2288,6 +2315,21 @@ struct Table<H: Host> {
 struct Exception {
     tag: usize,
     payload: Span,
+}
+
+struct ParseCredit<'s, 'h, H> {
+    task: &'s mut Task<'h, H>,
+    failure: Option<Error>,
+}
+
+impl<H: Host> module::Funding for ParseCredit<'_, '_, H> {
+    async fn fund(&mut self, work: usize, peak: usize) -> Result<(), ParseError> {
+        self.task.charge_scratch(work, peak).await.map_err(|error| {
+            // Stop the parser, but preserve the original host error.
+            self.failure = Some(error);
+            ParseError::Cancelled
+        })
+    }
 }
 
 async fn save_exception<H>(
