@@ -26,6 +26,7 @@ Declare and pin Rust dependencies in Starlark. Refresh generated locks with `mis
   * `//tests/conformance`: external conformance suites
   * `//tests/oracles`: Bazel config for downloading other JS runtimes.
   * `//tests/suites`: integration tests for both interpreters.
+* Keep vendored code and data under `vendor/` or `external/` directories with adjacent upstream license text and an entry in the root `NOTICE`.
 
 ## Rust
 

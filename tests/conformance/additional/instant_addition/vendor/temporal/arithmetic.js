@@ -1,4 +1,4 @@
-// Projection of polyfill/test/thorough/instantaddition.mjs. See Temporal.LICENSE.
+// Adapted from polyfill/test/thorough/{instantaddition,support}.mjs. See LICENSE.
 "use strict";
 
 function arithmetic(instant, duration, operation, inverse) {

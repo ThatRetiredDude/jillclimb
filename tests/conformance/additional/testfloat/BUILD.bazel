@@ -6,8 +6,8 @@ genrule(
     name = "vectors",
     testonly = True,
     srcs = [
-        "NOTICE",
-        "level1.txt.gz",
+        "vendor/berkeley/NOTICE",
+        "vendor/berkeley/level1.txt.gz",
         "@additional_testfloat//:COPYING.txt",
         "@additional_testfloat_extra//:COPYING.txt",
     ],
@@ -16,15 +16,15 @@ genrule(
         {
             cat $(location @additional_testfloat//:COPYING.txt) $(location @additional_testfloat_extra//:COPYING.txt)
             echo 'Jillclimb uses the generated vectors only. See //build/testfloat:regenerate.'
-        } | cmp - $(location NOTICE)
-        data=$(location level1.txt.gz)
+        } | cmp - $(location vendor/berkeley/NOTICE)
+        data=$(location vendor/berkeley/level1.txt.gz)
         expected=c408b580120c76346fe9ae8b7df1826c76762b1f6463ef5b9d8a4f4cba456bff
         if command -v sha256sum >/dev/null; then
             echo "$$expected  $$data" | sha256sum -c -
         else
             echo "$$expected  $$data" | shasum -a 256 -c -
         fi
-        gzip -dc $(location level1.txt.gz) > $@
+        gzip -dc "$$data" > $@
     """,
 )
 

@@ -9,7 +9,7 @@ use std::path::Path;
 use jillclimb_observations::{Outcome, Result};
 use jillclimb_subject::{Code, CompileOptions, Grants, Observed, Session, Subject};
 
-const INVENTORY: &str = include_str!("assertions.tsv");
+const INVENTORY: &str = include_str!("vendor/ladybird/assertions.tsv");
 const RECORDER: &str = include_str!("recorder.js");
 // The 16 original matchers used by the profile, with their four helpers.
 // Their order and complete method bodies come from pinned test-common.js.

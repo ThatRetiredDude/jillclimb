@@ -4,8 +4,8 @@ additional_suite(
     name = "libjs",
     src = "test.rs",
     compile_data = [
-        "assertions.tsv",
         "recorder.js",
+        "vendor/ladybird/assertions.tsv",
     ],
     count = 362,
     digest = "2ad90689e491ffc25680e69aa7d1a7f9e7ae5d9bb70ce634f9f239b68d927dcd",

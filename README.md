@@ -512,3 +512,9 @@ The [TC39 parser table](tests/conformance/parser_conflicts.tsv) separates
 syntax conflicts from pairs with different program structure.
 The [Test262 controls](tests/conformance/test262.rs) check the opposing
 behavior separately after the original test fails.
+
+## License
+
+jillclimb is licensed under the [Apache License 2.0](LICENSE).
+See [NOTICE](NOTICE) for the inventory of vendored code and data, their
+attributions, and the license files in each `vendor/` directory.

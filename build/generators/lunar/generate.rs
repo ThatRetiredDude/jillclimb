@@ -1,7 +1,7 @@
 //! Validate and pack numerical year records from Unicode ICU4X 2.4.
 //! Inputs come from the `east_asian_traditional` and `hijri` data tables
 //! at <https://github.com/unicode-org/icu4x/tree/icu@2.4.0/components/calendar/src/cal>.
-//! See `years.txt` for source hashes. No ICU code is built or run.
+//! See `vendor/icu4x/years.txt` in the lunar builtin for source hashes. No ICU code is built or run.
 
 #![forbid(unsafe_code)]
 

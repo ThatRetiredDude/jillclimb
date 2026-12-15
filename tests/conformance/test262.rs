@@ -119,7 +119,7 @@ struct Probe {
 impl Probe {
     fn inventory() -> Result<BTreeMap<&'static str, Self>> {
         let mut probes = BTreeMap::new();
-        for row in include_str!("rejection_probes.tsv").lines() {
+        for row in include_str!("vendor/test262/rejection_probes.tsv").lines() {
             let mut columns = row.split('\t');
             let (Some(id), Some(operation), Some(needle), Some(check), None) = (
                 columns.next(),

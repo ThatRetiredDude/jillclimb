@@ -360,15 +360,7 @@ fn requires_both_observations() {
 /// changed zone, arbitrary offset expression or extra operation is invalid.
 #[test]
 fn rejects_damaged_fixtures() {
-    let file = r#""use strict";
-        var helpers = require("../helpers/helpers");
-        exports["UTC"] = {
-            "guess:by:offset" : helpers.makeTestGuess("UTC", { offset: true }),
-            "guess:by:abbr" : helpers.makeTestGuess("UTC", { abbr: true }),
-            "2001" : helpers.makeTestYear("UTC", [
-                ["2001-01-01T00:00:00+00:00", "00:00:00", "UTC", 0]
-            ])
-        };"#;
+    let file = include_str!("vendor/moment-timezone/utc.js");
     let path = "tests/zones/utc.js";
     let mut rows = Vec::new();
     assert_eq!(add_file(path, file, &mut rows), Some(1));

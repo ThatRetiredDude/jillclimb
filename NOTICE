@@ -1,0 +1,63 @@
+jillclimb
+Copyright 2026 OpenAI
+
+Licensed under the Apache License, Version 2.0. See LICENSE.
+
+Vendored code and data
+----------------------
+
+The following files contain third-party material. Each directory contains
+the license text for that material. The test packages pin their sources
+in pins.MODULE.bazel, except for Test262 (tests/conformance/upstreams.MODULE.bazel)
+and wast (build/Cargo.lock).
+
+Unicode ICU4X 2.4.0 — Unicode License v3
+  jillclimb/runtime/builtins/lunar/vendor/icu4x/
+  years.txt contains calendar records from the Qing, Chinese, Korean and
+  Umm al-Qura tables. See its header for source hashes and LICENSE for
+  the Unicode and IBM notices.
+
+TC39 Test262 — BSD 3-Clause
+  tests/conformance/vendor/test262/
+  rejection_probes.tsv pairs excerpts from Promise rejection tests with
+  jillclimb checks. See LICENSE and NOTICE for the individual copyrights.
+
+Bytecode Alliance wasm-tools, wast 264.0.0 — Apache License 2.0
+  tests/conformance/wasm/vendor/wast/
+  hex-escape.patch includes context from src/lexer.rs around jillclimb's
+  change to reject consecutive underscores. See LICENSE-APACHE.
+
+TC39 Temporal polyfill — ISC
+  tests/conformance/additional/instant_addition/vendor/temporal/
+  arithmetic.js adapts instantaddition.mjs and support.mjs. inputs.tsv
+  maps source lines to snapshot labels. See LICENSE.
+
+JerryScript — Apache License 2.0
+  Copyright JS Foundation and other contributors, http://js.foundation
+  tests/conformance/additional/jerry/vendor/jerryscript/
+  match-assertions.js contains the last three assertions from
+  tests/jerry/regexp-prototype-match.js. See LICENSE.
+
+Ladybird LibJS — BSD 2-Clause
+  tests/conformance/additional/libjs/vendor/ladybird/
+  assertions.tsv pairs upstream test names with jillclimb's assertion
+  counts and checks. See LICENSE.
+
+Moment Timezone — MIT
+  tests/conformance/additional/moment/vendor/moment-timezone/
+  utc.js adapts tests/zones/utc.js for a parser test. See LICENSE.
+
+Berkeley TestFloat and SoftFloat Release 3e — BSD 3-Clause
+  tests/conformance/additional/testfloat/vendor/berkeley/
+  level1.txt.gz contains generated binary64 test vectors, not generator
+  source. NOTICE contains both licenses.
+
+Build-time data
+---------------
+
+Bazel downloads the Unicode and time-zone data used to generate other
+runtime tables. The data files are not vendored. Their notices are in:
+
+  build/generators/ucd/LICENSE
+  build/generators/ucd/CLDR_LICENSE
+  jillclimb/runtime/builtins/time_zone/LICENSE

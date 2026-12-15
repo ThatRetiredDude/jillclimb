@@ -2,7 +2,7 @@
 //! duration the upstream filter accepts (154 of 348). Its exclusions are
 //! one blank and 193 durations with nonzero years, months, weeks or days.
 //! Each snapshot key is a case, in file order. The driver, its clock,
-//! polyfill and snapshot update machinery are never run. See Temporal.LICENSE.
+//! polyfill and snapshot update machinery are never run. See `vendor/temporal/LICENSE`.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 
@@ -12,8 +12,8 @@ use std::fs;
 use jillclimb_observations::{Outcome, Result, Sha256};
 use jillclimb_subject::{Error, ErrorKind, Observed, Subject};
 
-const DRIVER: &str = include_str!("arithmetic.js");
-const LABELS: &str = include_str!("inputs.tsv");
+const DRIVER: &str = include_str!("vendor/temporal/arithmetic.js");
+const LABELS: &str = include_str!("vendor/temporal/inputs.tsv");
 
 struct Case<'a> {
     epoch: &'a str,

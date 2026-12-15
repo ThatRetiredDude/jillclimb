@@ -1,12 +1,12 @@
 load("//build:rust.bzl", "interpreter_library")
 
-exports_files(["LICENSE"])
+exports_files(["vendor/icu4x/LICENSE"])
 
 genrule(
     name = "tables",
-    srcs = ["years.txt"],
+    srcs = ["vendor/icu4x/years.txt"],
     outs = ["tables.in"],
-    cmd = "$(location //build/generators/lunar:generate) $(location years.txt) > $@",
+    cmd = "$(location //build/generators/lunar:generate) $(location vendor/icu4x/years.txt) > $@",
     tools = ["//build/generators/lunar:generate"],
 )
 

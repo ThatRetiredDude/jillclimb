@@ -90,7 +90,8 @@ fn evaluate(subject: &Subject, source: &str, expected: usize, check: Check) -> O
         {
             // Keep the original failure. The replay checks the last three
             // assertions against the result of the current flags algorithm.
-            const BEFORE: &str = "assert(result.length === 1);\nassert(typeof result[0] === \"string\");\nassert(result[0] === \"3.14\");";
+            const BEFORE: &str =
+                include_str!("vendor/jerryscript/match-assertions.js").trim_ascii_end();
             const AFTER: &str = "assert(result.length === undefined);\nassert(typeof result[0] === \"number\");\nassert(result[0] === 3.14);";
             if source.matches(BEFORE).count() != 1 {
                 return Outcome::Mismatch(count);

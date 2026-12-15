@@ -112,7 +112,7 @@ suite(
 suite(
     name = "test262",
     src = "test262.rs",
-    compile_data = ["rejection_probes.tsv"] + glob(["shell/*.js"]),
+    compile_data = ["vendor/test262/rejection_probes.tsv"] + glob(["shell/*.js"]),
     count = 103416,
     data = ["@test262_data//:suite"],
     digest = "58e9dbafeeadeb02",
