@@ -132,6 +132,7 @@ jillclimb_host::implement_storage!(Services => storage; imports, scripts);
 #[derive(Default)]
 struct Loader {
     shared: bool,
+    other: Option<ModuleResolution>,
     calls: AtomicUsize,
     referrer: Mutex<Option<ReferrerId>>,
     links: AtomicUsize,
@@ -166,6 +167,8 @@ impl ModuleLoader for Loader {
             || (self.shared && name.clone().eq("dep".encode_utf16()))
         {
             Ok(ModuleResolution::Module(ModuleKey(0)))
+        } else if name.clone().eq("other".encode_utf16()) {
+            Ok(self.other.unwrap_or(ModuleResolution::Denied))
         } else if name.eq("leaf".encode_utf16()) {
             Ok(ModuleResolution::Module(ModuleKey(1)))
         } else {
@@ -720,7 +723,7 @@ fn repeated_loads_share_live_bindings() {
         assert_eq!(loader.calls.load(Relaxed), 0);
         drain(&realm, &programs, &loader);
         assert_eq!(loader.calls.load(Relaxed), 2);
-        assert_eq!(loader.links.load(Relaxed), 2);
+        assert_eq!(loader.links.load(Relaxed), 4);
         assert_eq!(
             script(
                 &realm,
@@ -744,13 +747,134 @@ fn repeated_loads_share_live_bindings() {
         ));
         drain(&realm, &programs, &loader);
         assert_eq!(loader.calls.load(Relaxed), 5);
-        assert_eq!(loader.links.load(Relaxed), 2);
+        assert_eq!(loader.links.load(Relaxed), 6);
         assert_eq!(
             script(
                 &realm,
                 "c===a && c.advance()===42 && b.count===42 && effects===1"
             ),
             Value::Boolean(true)
+        );
+    }
+}
+
+/// A fresh grant for identical wrapper code must not expose a dependency
+/// from another graph. Rejection preserves the job for a consistent retry.
+#[test]
+fn cached_import_requires_the_original_dependencies() {
+    for shared in [false, true] {
+        let registry = [
+            program(Goal::Module, "export {x} from 'leaf'"),
+            program(Goal::Module, "effects++; export const x=41"),
+        ];
+        let changed = [
+            program(Goal::Module, "export {x} from 'leaf'"),
+            program(Goal::Module, "effects++; export const x=92"),
+        ];
+        let policy = Policy::default();
+        let host = Services::new();
+        let live = Realm::new(&host, &policy);
+        let loader = Loader {
+            shared,
+            ..Loader::default()
+        };
+        script(
+            &live,
+            "let effects=0, a, b; const load=()=>import('dep'); load().then(m=>a=m)",
+        );
+        drain(&live, &registry, &loader);
+        script(&live, "load().then(m=>b=m)");
+        let mut image = Output::new(Encoding::Varint);
+        let saved = live.snapshot(&mut image).unwrap();
+        let restored = run(pin!(Realm::restore(
+            &host,
+            &policy,
+            &saved,
+            &mut image.input()
+        )))
+        .unwrap();
+        for realm in [&live, &restored] {
+            assert!(matches!(
+                run_load(realm, &changed, &loader),
+                Err(ExecutionError::Fault(Fault::InvalidState))
+            ));
+            assert_eq!(realm.pending_module(|_| ()).unwrap(), Some(()));
+            drain(realm, &registry, &loader);
+            assert_eq!(
+                script(realm, "effects===1 && a===b && b.x===41"),
+                Value::Boolean(true)
+            );
+        }
+    }
+}
+
+/// A transitive dependency must grant the same image. A guest error
+/// from its resolver rejects only the new request, not the prior namespace.
+#[test]
+fn cached_import_rechecks_transitive_grants() {
+    let host = Services::new();
+    let realm = Realm::new(&host, &Policy::default());
+    let mut registry = [
+        program(Goal::Module, "export {x} from 'leaf'"),
+        program(Goal::Module, "export {x} from 'other'"),
+        program(Goal::Module, "export const x=41"),
+    ];
+    let mut loader = Loader {
+        other: Some(ModuleResolution::Module(ModuleKey(2))),
+        ..Loader::default()
+    };
+    script(
+        &realm,
+        "let a, failed; const load=()=>import('dep'); load().then(m=>a=m)",
+    );
+    drain(&realm, &registry, &loader);
+    script(&realm, "load().catch(e=>failed=e instanceof SyntaxError)");
+    registry[2] = program(Goal::Module, "export const x=92");
+    assert!(matches!(
+        run_load(&realm, &registry, &loader),
+        Err(ExecutionError::Fault(Fault::InvalidState))
+    ));
+    loader.other = Some(ModuleResolution::Rejected(ErrorKind::Syntax));
+    drain(&realm, &registry, &loader);
+    assert_eq!(script(&realm, "failed && a.x===41"), Value::Boolean(true));
+}
+
+/// A grant cannot merge distinct instances or split one instance in
+/// two, even if both leaf images match. A denial cannot expose the cache.
+#[test]
+fn cached_grants_preserve_dependency_aliases() {
+    let registry = [
+        program(Goal::Module, "import 'leaf'; import 'other'"),
+        program(Goal::Module, "effects++"),
+        program(Goal::Module, "effects++"),
+    ];
+    let select = |index| Loader {
+        other: Some(ModuleResolution::Module(ModuleKey(index))),
+        ..Loader::default()
+    };
+    let host = Services::new();
+    for (initial, changed) in [(1, 2), (2, 1)] {
+        let realm = Realm::new(&host, &Policy::default());
+        script(
+            &realm,
+            "let effects=0, a, b; const load=()=>import('dep'); load().then(m=>a=m)",
+        );
+        drain(&realm, &registry, &select(initial));
+        script(&realm, "load().then(m=>b=m)");
+        assert!(matches!(
+            run_load(&realm, &registry, &select(changed)),
+            Err(ExecutionError::Fault(Fault::InvalidState))
+        ));
+        assert!(matches!(
+            run_load(&realm, &registry, &Loader::default()),
+            Err(ExecutionError::Fault(Fault::MissingCapability(
+                Capability::ModuleLoader
+            )))
+        ));
+        drain(&realm, &registry, &select(initial));
+        assert_eq!(
+            script(&realm, "a===b && effects"),
+            Value::Number(f64::from(initial))
         );
     }
 }
@@ -1404,7 +1528,7 @@ fn restored_cyclic_imports() {
                 ));
                 assert!(run_load(instance, &programs, &loader).unwrap());
                 assert_eq!(loader.calls.load(Relaxed), 2);
-                assert_eq!(loader.links.load(Relaxed), 0);
+                assert_eq!(loader.links.load(Relaxed), 2);
 
                 assert!(!run_job(instance).unwrap());
                 assert_eq!(

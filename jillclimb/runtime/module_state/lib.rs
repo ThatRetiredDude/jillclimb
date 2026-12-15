@@ -48,7 +48,7 @@ impl<H: ModuleStateHost> Modules<H> {
         }
     }
 
-    /// Retain only graphs that share instances or have an async dependency.
+    /// Keep edges for dynamic imports, shared instances and async dependencies.
     /// Changed resolutions cannot silently replace an existing live cell.
     pub async fn register<S>(
         &mut self,
@@ -149,13 +149,15 @@ impl<H: ModuleStateHost> Modules<H> {
         self.slots.read()?.get(..self.len).ok_or(Fault::Capacity)
     }
 
-    /// Binary search the first record for a retained source. Each comparison
-    /// charges guest work during execution and checks cancellation on restore.
-    fn find<P>(
+    /// Search by code and request row. Reauthorizing every import must
+    /// not rescan all earlier edges on each request. The module header
+    /// sorts before its edges, which are recorded in source order.
+    fn lookup<P>(
         &self,
         code: CodeId,
+        row: Option<u32>,
         mut step: impl FnMut() -> Result<(), P>,
-    ) -> Result<Option<(usize, Node)>, P>
+    ) -> Result<Option<(usize, Record)>, P>
     where
         P: From<Fault<H::Error>>,
     {
@@ -164,24 +166,50 @@ impl<H: ModuleStateHost> Modules<H> {
         while low < high {
             step()?;
             let middle = usize::midpoint(low, high);
-            let record = &rows.get(middle).ok_or(Fault::InvalidState)?.record;
+            let record = rows.get(middle).ok_or(Fault::InvalidState)?.record;
             let found = match record {
-                Record::Module(node) => node.code,
-                Record::Edge { code, .. } => *code,
+                Record::Module(node) => (node.code.0, None),
+                Record::Edge { code, row, .. } => (code.0, Some(row)),
                 Record::Empty => return Err(Fault::InvalidState.into()),
             };
-            if found.0 < code.0 {
-                low = middle.checked_add(1).ok_or(Fault::Overflow)?;
-            } else {
-                high = middle;
+            match found.cmp(&(code.0, row)) {
+                core::cmp::Ordering::Less => low = middle.checked_add(1).ok_or(Fault::Overflow)?,
+                core::cmp::Ordering::Greater => high = middle,
+                core::cmp::Ordering::Equal => return Ok(Some((middle, record))),
             }
         }
-        if let Some(Record::Module(node)) = rows.get(low).map(|slot| &slot.record)
-            && node.code == code
-        {
-            return Ok(Some((low, *node)));
-        }
         Ok(None)
+    }
+
+    fn find<P>(
+        &self,
+        code: CodeId,
+        step: impl FnMut() -> Result<(), P>,
+    ) -> Result<Option<(usize, Node)>, P>
+    where
+        P: From<Fault<H::Error>>,
+    {
+        match self.lookup(code, None, step)? {
+            Some((index, Record::Module(node))) => Ok(Some((index, node))),
+            Some(_) => Err(Fault::InvalidState.into()),
+            None => Ok(None),
+        }
+    }
+
+    /// A cached leaf needs no resolver scratch or module reservation.
+    pub fn has_dependencies(
+        &self,
+        host: &H,
+        budget: &mut Budget,
+        code: CodeId,
+    ) -> Result<bool, Fault<H::Error>> {
+        let Some((index, _)) = self.find(code, || budget.charge(host, Resource::Fuel, 1))? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            self.edges(index)?.first().map(|slot| &slot.record),
+            Some(Record::Edge { .. })
+        ))
     }
 
     pub fn edge(
@@ -191,22 +219,11 @@ impl<H: ModuleStateHost> Modules<H> {
         code: CodeId,
         row: u32,
     ) -> Result<Option<CodeId>, Fault<H::Error>> {
-        let Some((index, _)) = self.find(code, || budget.charge(host, Resource::Fuel, 1))? else {
-            return Ok(None);
-        };
-        for entry in self.edges(index)? {
-            budget.charge(host, Resource::Fuel, 1)?;
-            let Record::Edge {
-                row: at, target, ..
-            } = entry.record
-            else {
-                break;
-            };
-            if at == row {
-                return Ok(Some(target));
-            }
+        match self.lookup(code, Some(row), || budget.charge(host, Resource::Fuel, 1))? {
+            Some((_, Record::Edge { target, .. })) => Ok(Some(target)),
+            Some(_) => Err(Fault::InvalidState),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     fn edges(&self, index: usize) -> Result<&[ModuleStateSlot], Fault<H::Error>> {
@@ -703,8 +720,10 @@ impl<H: ModuleStateHost> Modules<H> {
             let consistent = match node.stage {
                 Stage::Linked => evaluation.is_none() && program.result.is_none(),
                 Stage::Failed(reason) => {
-                    evaluation.is_none()
-                        && valid(reason)?
+                    // A synchronous throw cannot own a promise, including
+                    // when it bypasses an async root before it starts.
+                    SnapshotError::require_link(Ok(evaluation.is_none()))?;
+                    valid(reason)?
                         && program
                             .result
                             .is_none_or(|r| r.is_err_and(|v| v.same_value(reason)))

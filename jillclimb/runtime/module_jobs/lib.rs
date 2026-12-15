@@ -10,7 +10,7 @@ use jillclimb_heap::{Heap, HeapHost, ObjectKind};
 use jillclimb_import_permission::ImportHost;
 use jillclimb_jobs::{Import, Job, JobHost, Jobs};
 use jillclimb_module_graph::{
-    DynamicRequest, ModuleKey, ModuleLoader, ModuleResolution, module_specifier,
+    DynamicRequest, LinkError, ModuleKey, ModuleLoader, ModuleResolution, module_specifier,
 };
 use jillclimb_module_state::{ModuleStateHost, Modules};
 use jillclimb_policy::{Budget, Capability, Fault, Host, Resource};
@@ -135,25 +135,48 @@ where
     if expected.is_some() && identity != expected {
         return Err(Fault::InvalidState);
     }
-    if let Some(identity) = identity {
+    let load = if let Some(identity) = identity {
         let found = programs.matching_module(host, budget, identity, target)?;
-        if let Some((code, shared)) = found
-            && let Some(load) = shared.outcome(code)
+        let Some(load) = found.and_then(|(code, shared)| shared.outcome(code)) else {
+            return Ok(Dispatch::Load(key));
+        };
+        load
+    } else {
+        let Some(load) = programs.loaded(host, budget, CodeId(import.referrer), import.name)?
+        else {
+            return Ok(Dispatch::Load(key));
+        };
+        target.admit(host, budget)?;
+        let current = target.borrowed().ok_or(Fault::Capacity)?;
+        if !programs
+            .borrowed(load.code)?
+            .identical(host, budget, &current)?
         {
-            return Ok(Dispatch::Cached(load));
+            return Err(Fault::InvalidState);
         }
-        return Ok(Dispatch::Load(key));
-    }
-    let Some(load) = programs.loaded(host, budget, CodeId(import.referrer), import.name)? else {
-        return Ok(Dispatch::Load(key));
+        load
     };
-    target.admit(host, budget)?;
-    let current = target.borrowed().ok_or(Fault::Capacity)?;
-    let previous = programs.borrowed(load.code)?;
-    if !previous.identical(host, budget, &current)? {
-        return Err(Fault::InvalidState);
+    if !modules.has_dependencies(host, budget, load.code)? {
+        return Ok(Dispatch::Cached(load));
     }
-    Ok(Dispatch::Cached(load))
+    let checked = pin!(jillclimb_module_graph::check_dependencies(
+        host,
+        budget,
+        registry,
+        loader,
+        (key, load.code),
+        programs,
+        |budget, parent, row| modules
+            .edge(host, budget, parent, row)?
+            .ok_or(Fault::InvalidState)
+    ))
+    .await;
+    budget.check(host)?;
+    match checked {
+        Ok(()) => Ok(Dispatch::Cached(load)),
+        Err(LinkError::Guest(kind)) => Ok(Dispatch::Reject(kind)),
+        Err(LinkError::Fault(error)) => Err(error),
+    }
 }
 
 /// Match the whole static request, including its decoded attribute. The

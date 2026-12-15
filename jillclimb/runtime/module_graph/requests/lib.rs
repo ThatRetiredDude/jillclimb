@@ -238,7 +238,7 @@ impl<'a> Dependency<'a> {
 
 /// Suspend between graph entries. The table holds the per-module cursors
 /// and parent links used by the depth-first walk.
-struct Traversal {
+pub struct Traversal {
     open: Option<ModuleKey>,
     current: Option<ModuleKey>,
     head: Option<ModuleKey>,
@@ -247,7 +247,7 @@ struct Traversal {
 }
 
 impl Traversal {
-    const fn new(root: ModuleKey) -> Self {
+    pub const fn new(root: ModuleKey) -> Self {
         Self {
             current: Some(root),
             open: None,
@@ -273,7 +273,7 @@ impl Traversal {
             memory.charge_fuel(host, 1).await?;
             if !table.node(key)?.active {
                 self.count = self.count.checked_add(1).ok_or(Fault::Overflow)?;
-                if table.node(key)?.instance.is_none() {
+                if table.node(key)?.instance.is_none() && table.node(key)?.cached.is_none() {
                     // Admit the reachable prefix before the next resolver
                     // call. Evaluation reuses the installed instances.
                     let program = table.program(key)?;
@@ -358,6 +358,72 @@ impl Traversal {
         }
         Ok(())
     }
+
+    pub fn first<E>(&self) -> Result<ModuleKey, Fault<E>> {
+        self.head.ok_or(Fault::InvalidState)
+    }
+
+    /// Yield each granted request before traversing its target. A cached
+    /// graph must check the grant before exposing further requests.
+    pub async fn resolve_next<H, B, L>(
+        &mut self,
+        table: &mut Table<'_, H, B>,
+        memory: &mut Reservation<'_>,
+        loader: &L,
+    ) -> Result<Option<(Position, ModuleKey)>, LinkError<H::Error>>
+    where
+        H: Host,
+        B: AsRef<[u8]>,
+        L: ModuleLoader<Error = H::Error>,
+    {
+        let host = table.host;
+        loop {
+            let step = pin!(self.advance(table, memory)).await?;
+            let Some((at, entry)) = step else {
+                break;
+            };
+            let key = at.key;
+            if let ModuleEntry::Request { specifier } = entry {
+                let input = pin!(Dependency::prepare(
+                    table,
+                    memory,
+                    at,
+                    specifier,
+                    L::STATIC_IMPORT_ATTRIBUTES
+                ))
+                .await?;
+                let target = match input {
+                    Dependency::Loaded(key) => key,
+                    Dependency::Resolve(request) => {
+                        let resolution =
+                            pin!(memory.host_call(host, || loader.resolve(key, request))).await?;
+                        match resolution {
+                            ModuleResolution::Module(key) => key,
+                            ModuleResolution::Denied => {
+                                return Err(
+                                    Fault::MissingCapability(Capability::ModuleLoader).into()
+                                );
+                            }
+                            ModuleResolution::Rejected(kind) => return Err(LinkError::Guest(kind)),
+                        }
+                    }
+                };
+                self.record(table, at, target)?;
+                return Ok(Some((at, target)));
+            } else if matches!(
+                entry,
+                ModuleEntry::Import { .. }
+                    | ModuleEntry::ImportNamespace { .. }
+                    | ModuleEntry::ExportFrom { .. }
+                    | ModuleEntry::ExportNamespace { .. }
+                    | ModuleEntry::ExportStar
+            ) {
+                let target = table.node(key)?.request.ok_or(Fault::InvalidState)?;
+                table.row_mut(at)?.target = Some(target);
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// Attach the source index used by the instance's loaded-module table.
@@ -383,66 +449,6 @@ where
     program.text(text)
 }
 
-/// Discover dependencies in source order. Complete each DFS node once and
-/// record the postorder for synchronous evaluation, even across cycles.
-pub async fn load<H, B, L>(
-    table: &mut Table<'_, H, B>,
-    memory: &mut Reservation<'_>,
-    root: Root,
-    loader: &L,
-) -> Result<ModuleKey, LinkError<H::Error>>
-where
-    H: Host,
-    B: AsRef<[u8]>,
-    L: ModuleLoader<Error = H::Error>,
-{
-    let host = table.host;
-    let mut traversal = Traversal::new(root.key());
-    loop {
-        let step = pin!(traversal.advance(table, memory)).await?;
-        let Some((at, entry)) = step else {
-            break;
-        };
-        let key = at.key;
-        if let ModuleEntry::Request { specifier } = entry {
-            let input = pin!(Dependency::prepare(
-                table,
-                memory,
-                at,
-                specifier,
-                L::STATIC_IMPORT_ATTRIBUTES
-            ))
-            .await?;
-            let target = match input {
-                Dependency::Loaded(key) => key,
-                Dependency::Resolve(request) => {
-                    let resolution =
-                        pin!(memory.host_call(host, || loader.resolve(key, request))).await?;
-                    match resolution {
-                        ModuleResolution::Module(key) => key,
-                        ModuleResolution::Denied => {
-                            return Err(Fault::MissingCapability(Capability::ModuleLoader).into());
-                        }
-                        ModuleResolution::Rejected(kind) => return Err(LinkError::Guest(kind)),
-                    }
-                }
-            };
-            traversal.record(table, at, target)?;
-        } else if matches!(
-            entry,
-            ModuleEntry::Import { .. }
-                | ModuleEntry::ImportNamespace { .. }
-                | ModuleEntry::ExportFrom { .. }
-                | ModuleEntry::ExportNamespace { .. }
-                | ModuleEntry::ExportStar
-        ) {
-            let target = table.node(key)?.request.ok_or(Fault::InvalidState)?;
-            table.row_mut(at)?.target = Some(target);
-        }
-    }
-    traversal.head.ok_or(LinkError::Fault(Fault::InvalidState))
-}
-
 /// Recompute DFS using the granted edges. A module with a previous
 /// evaluation has its cursor at the end and acts as a leaf.
 pub async fn revisit<H, B>(
@@ -465,7 +471,7 @@ where
             traversal.record(table, at, target)?;
         }
     }
-    traversal.head.ok_or(Fault::InvalidState)
+    traversal.first()
 }
 
 /// Select the same dependency for equivalent requests from one referrer,

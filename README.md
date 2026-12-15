@@ -285,7 +285,9 @@ still save their bytes.
   try `Realm::run_next_module_job`.
   If it returns `Ok(false)`, call `Realm::run_next_job`.
   `ModuleLoader::resolve_dynamic` must authorize each load, even for
-  repeated requests or after restore. Keep referrer IDs local to the running
+  repeated requests or after restore. The loader must also grant the same
+  dependencies before reuse. Inconsistent grants fail with `InvalidState`
+  without replacing live bindings. Keep referrer IDs local to the running
   instance and registry. To share live bindings and evaluation across graphs,
   return a stable [module identity](jillclimb/runtime/module_graph/requests/lib.rs)
   for each resolved module. It must still name the same source and
