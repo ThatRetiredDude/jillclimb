@@ -56,7 +56,7 @@ struct Shell {
 impl Shell {
     fn parse() -> (Self, Input) {
         let mut cmd = Command::new("jillclimb")
-            .about("Run JavaScript in Jillclimb. With no input argument, read stdin or start a REPL on a terminal.")
+            .about("Run JavaScript in jillclimb. With no input argument, read stdin or start a REPL on a terminal.")
             .after_help("Only run trusted code without limits. Each quota accepts an inclusive count (including 0) or 'unlimited'.")
             .arg(Arg::new("file")
                 .value_name("FILE")

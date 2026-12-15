@@ -3,6 +3,7 @@
 
 use std::collections::TryReserveError;
 use std::future::poll_fn;
+use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -11,8 +12,9 @@ use std::task::{Context, Poll, Waker};
 use jillclimb_host::{Local, run};
 use jillclimb_interpreter::{
     BigIntId, Capability, CompileOptions, ErrorKind, ExecutionError, ExtensionHost, ExtensionId,
-    Fault, Host, HostBinding, HostCall, HostResult, Limit, ObjectId, OwnValue, Policy, Pristine,
-    Realm, Resource, StringId, SymbolId, Value, compile, export_cache, import_cache,
+    Fault, Host, HostBinding, HostCall, HostResult, Limit, ObjectId, ObjectPreview, OwnValue,
+    Policy, Pristine, Realm, Resource, StringId, SymbolId, Value, compile, export_cache,
+    import_cache,
 };
 use jillclimb_snapshot_examples::{Encoding, Output};
 
@@ -836,6 +838,65 @@ fn inspect_properties() {
             Err(ExecutionError::Fault(Fault::Cancelled))
         ));
     }
+}
+
+/// A preview excludes re-entry and honors the scan limit even when the
+/// first property is hidden. Cancellation must also stop a read-only walk.
+#[test]
+fn inspection_limits() {
+    let host = Services::default();
+    let policy = Policy::default();
+    let realm = Realm::new(&host, &policy);
+    realm
+        .inspect_bindings(|_, _, _| panic!("empty realm"))
+        .unwrap();
+    let code = run(compile(
+        &host,
+        "const o = { x: 1 }; Object.defineProperty(o, 'hidden', { value: 2 }); o",
+        CompileOptions::default(),
+        &policy,
+    ))
+    .unwrap();
+    let Value::Object(id) = run(realm.execute(&code)).unwrap() else {
+        panic!();
+    };
+    for limit in [0, 1] {
+        let result = realm
+            .preview_object(id, limit, |_, _| panic!("past limit"))
+            .unwrap();
+        assert_eq!(result, (ObjectPreview::Ordinary, true));
+    }
+    let mut names = Vec::new();
+    let result = realm
+        .preview_object(id, usize::MAX, |name, _| {
+            assert!(matches!(
+                realm.inspect_bindings(|_, _, _| unreachable!()),
+                Err(ExecutionError::Busy)
+            ));
+            names.push(String::from_utf16(name).unwrap());
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!(result, (ObjectPreview::Ordinary, false));
+    assert_eq!(names, ["x"]);
+    realm
+        .inspect_bindings(|_, _, _| {
+            assert!(matches!(
+                realm.preview_object(id, 1, |_, _| unreachable!()),
+                Err(ExecutionError::Busy)
+            ));
+            ControlFlow::Break(())
+        })
+        .unwrap();
+    host.cancelled.store(true, Relaxed);
+    assert!(matches!(
+        realm.inspect_bindings(|_, _, _| unreachable!()),
+        Err(ExecutionError::Fault(Fault::Cancelled))
+    ));
+    assert!(matches!(
+        realm.preview_object(id, 1, |_, _| unreachable!()),
+        Err(ExecutionError::Fault(Fault::Cancelled))
+    ));
 }
 
 /// Nested host-requested scripts use a single dispatch loop and consume guest frames.

@@ -1,6 +1,6 @@
 # Interpreter benchmarks
 
-These Bazel tests run fixed amounts of JavaScript and WebAssembly on Jillclimb and Willclimb. They share a [deterministic clock and random source](../conformance/embedder/services/lib.rs) and report time and resource use per workload. They do not calculate official browser scores or compare against another engine.
+These Bazel tests run fixed amounts of JavaScript and WebAssembly on jillclimb and Willclimb. They share a [deterministic clock and random source](../conformance/embedder/services/lib.rs) and report time and resource use per workload. They do not calculate official browser scores or compare against another engine.
 
 ## Run
 

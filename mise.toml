@@ -2,6 +2,22 @@
 bazel = "{{ read_file(path=config_root ~ '/.bazelversion') | trim }}"
 buildifier = "8.5.1"
 
+[tasks.web]
+description = "Build the time-travel REPL in target/web"
+dir = "{{config_root}}"
+tools = { "cargo:wasm-bindgen-cli" = "0.2.130", "aqua:WebAssembly/binaryen" = "134.a" }
+shell = "bash -euo pipefail -c"
+run = '''
+unset TMPDIR
+bazel build -c opt --platforms=@rules_rs//rs/platforms:wasm64-unknown-unknown //bin/web:engine
+wasm-bindgen --target web --no-typescript --remove-name-section \
+  --out-name engine --out-dir target/wasm64 bazel-bin/bin/web/jillclimb_bin_web_engine.wasm
+# Generate bindings for the original Rust ABI before narrowing memory and table indices.
+mkdir -p target/web
+wasm-opt target/wasm64/engine_bg.wasm --memory64-lowering -o target/web/engine_bg.wasm
+cp target/wasm64/engine.js bin/web/{index.html,style.css,ui.js,worker.js} target/web/
+'''
+
 [tasks.format]
 description = "Format Rust and Bazel sources throughout the checkout"
 dir = "{{config_root}}"

@@ -1,6 +1,6 @@
 # FormatJS NumberFormat
 
-This profile covers the complete [style and notation composition family](https://github.com/formatjs/formatjs/blob/62b73b7b1d9d43d3c90ab82f77ffa228b23616ea/packages/intl-numberformat/tests/notation-composition.test.ts). It checks Jillclimb’s native `Intl.NumberFormat` through the shared subject with the conformance policy and no grants. Locale data can differ from the polyfill’s data. Differences count as failures against the pinned expectations.
+This profile covers the complete [style and notation composition family](https://github.com/formatjs/formatjs/blob/62b73b7b1d9d43d3c90ab82f77ffa228b23616ea/packages/intl-numberformat/tests/notation-composition.test.ts). It checks jillclimb’s native `Intl.NumberFormat` through the shared subject with the conformance policy and no grants. Locale data can differ from the polyfill’s data. Differences count as failures against the pinned expectations.
 
 ```sh
 bazel test --nocache_test_results //tests/conformance/additional/formatjs:formatjs

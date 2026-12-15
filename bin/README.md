@@ -1,4 +1,4 @@
-# Jillclimb shell
+# jillclimb shell
 
 Use the [pinned toolchain](../AGENTS.md#build) from the checkout root.
 The shell and tests share [direct dependency pins and features](../build/crate_inputs.bzl).
@@ -57,3 +57,59 @@ standalone module. There is no filesystem loader, timer, clock, random
 source or shared memory service. Resource flags cannot grant those services.
 File and stdin reads respect the source and parser budgets. Guest memory
 accounting excludes host overhead such as input and output buffers.
+
+## Time-travel REPL
+
+From the checkout root, build the static site and serve it over HTTP:
+
+```sh
+mise run web
+python3 -m http.server 8754 --bind 127.0.0.1 --directory target/web
+```
+
+Open [the demo](http://127.0.0.1:8754/). The browser loads a wasm32 module
+in a dedicated worker. It does not need WebAssembly Memory64.
+
+Bazel's pinned `rules_rs` builds the `wasm64-unknown-unknown` sysroot from
+source. After `wasm-bindgen` generates the worker bindings, Binaryen lowers
+memory and table addresses to 32 bits. Rust's `usize` and the checkpoint
+format stay 64-bit. The linker caps linear memory at 256 MiB, including
+host allocations, independently of the guest budget.
+
+1. At checkpoint 03, open **Variables**. Both `gate` and `result` are pending.
+   Run `release(2)`. The console prints `42`: `gate` fulfilled with `2` and
+   `result` with `42`.
+2. Drag the timeline back to 03 or click that cell. The later cells stay
+   visible in gray. Click a gray cell to restore it, or stay at 03.
+3. At 03, run `release(60)`. The timeline splits. **Fork 1** prints `100`,
+   while **Main** still has `42`. Click a branch name to jump to its tip,
+   or a dot to restore that checkpoint. You can fork either branch again.
+4. On **Fork 1**, rewind to 03 and reload. Both promises are pending again.
+   Step forward to see `100`, then switch to **Main** to see `42`.
+
+Each turn runs as a script, drains ready jobs and saves the idle realm.
+Use Shift+Enter for a new line. The graphs track cumulative execution fuel
+and live guest memory. The worker uses the bounded policy and grants only
+`console.log`. If a turn runs out of credit, the previous checkpoint survives.
+
+The inspector shows global lexical bindings and enumerable global properties.
+Expand an array or plain object to see one level of its own enumerable
+string keys. Inspection does not invoke getters or proxy traps, run jobs,
+or charge the guest. Previews are limited to 48 bindings, 12 properties
+per object and 120 UTF-16 units per string. Older timelines gain previews
+when you restore a checkpoint, without rerunning the scripts.
+
+The worker saves every branch, the selected branch and the cursor in
+IndexedDB. Branches share snapshots up to the fork without replaying any
+scripts. Existing linear histories become **Main**. The demo never prunes
+old checkpoints. If browser storage is unavailable or full, unsaved changes
+last only until reload. **Reset** replaces all branches with the example.
+Treat the serving origin as trusted: its scripts can read or replace the
+saved data. The guest cannot access browser storage.
+
+To publish the standalone page, copy the contents of `target/web/` to a static
+directory such as `/jillclimb/`. Serve `.wasm` as `application/wasm` with compression.
+
+```html
+<a href="/jillclimb/">Try the time-travel JavaScript console</a>
+```

@@ -36,7 +36,7 @@ Each test or shard writes `test.outputs/results.tsv` under its directory in `baz
 - [Reviewed exceptions](../../../README.md#reviewed-conformance-exceptions) identify an exact mismatch and a reason in the Bazel declaration. Both modes record `EXCEPTION` and `CONFLICT` as raw misses and include their reasons in `exceptions.tsv`. An unsupported or interrupted observation cannot match a declaration.
 - Shards with a disputed expectation also write `disputes.tsv`, keyed by case ID. It records the escaped observation, a reference and whether the dispute withheld a supported match. `results.tsv` already counts each dispute once. A withheld match is ambiguous. An existing miss or error retains its outcome.
 
-Acorn and Test262 agree about `await` and `yield` in class field initializers. Both profiles check their original expectations. See [the open specification question](https://github.com/tc39/ecma262/issues/3333) and [Jillclimb's behavior tests](../../suites/lower_class/test.rs). The SpiderMonkey profile likewise checks the original match and index assertions for [a search starting inside a surrogate pair](https://github.com/tc39/ecma262/issues/128).
+Acorn and Test262 agree about `await` and `yield` in class field initializers. Both profiles check their original expectations. See [the open specification question](https://github.com/tc39/ecma262/issues/3333) and [jillclimb's behavior tests](../../suites/lower_class/test.rs). The SpiderMonkey profile likewise checks the original match and index assertions for [a search starting inside a surrogate pair](https://github.com/tc39/ecma262/issues/128).
 
 The [subject host](subject/lib.rs) bounds a single BigInt result at 2²⁷
 32-bit limbs. Individual shells select additional guest-visible bounds.

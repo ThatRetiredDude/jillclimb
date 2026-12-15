@@ -164,7 +164,7 @@ def check_invocations(ctx, target, prefix, core_root = None, tree = None):
         driver, source = args[command:command + 2]
         tool = "clippy-driver" if kind == "Clippy" else "rustc"
         if not driver.startswith(root + "/build/toolchains/jill_") or not driver.endswith("/bin/" + tool):
-            fail("%s %s bypasses the Jillclimb toolchain" % (label, kind))
+            fail("%s %s bypasses the jillclimb toolchain" % (label, kind))
         _check_coverage(ctx, label, args, driver)
         sysroot = driver.removesuffix("/bin/" + tool)
         expected = [

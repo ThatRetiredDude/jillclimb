@@ -5,7 +5,7 @@ This profile covers the portable language tests among the 16 top-level
 Each whole file counts once. [The upstream configuration](https://github.com/quickjs-ng/quickjs/blob/6ec23107805f2bec02cd06d70eceee037c6095b9/tests.conf),
 the [MIT license with all copyright notices](https://github.com/quickjs-ng/quickjs/blob/6ec23107805f2bec02cd06d70eceee037c6095b9/LICENSE),
 the four tests and both fixtures are pinned by SHA-256 in
-[pins.MODULE.bazel](pins.MODULE.bazel). Only Jillclimb runs the guest source.
+[pins.MODULE.bazel](pins.MODULE.bazel). Only jillclimb runs the guest source.
 
 | Case in upstream `tests/` | Goal | Grants or imports | Calls to `assert` |
 | --- | --- | --- | ---: |

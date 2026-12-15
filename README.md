@@ -1,6 +1,6 @@
-# Jillclimb
+# jillclimb
 
-Jillclimb is an in-process ECMAScript interpreter for 64-bit hosts. The
+jillclimb is an in-process ECMAScript interpreter for 64-bit hosts. The
 [`jillclimb_interpreter`](jillclimb/lib.rs) crate uses only `core` and first-party
 dependencies. Language and internationalization support are incomplete.
 [Willclimb](#willclimb) provides a separate WebAssembly interpreter.
@@ -9,6 +9,8 @@ dependencies. Language and internationalization support are incomplete.
 
 After setting up the toolchain below, run the [shell](bin/README.md) or the
 [benchmark suites](tests/benchmarks/README.md) from the checkout root.
+In the [browser demo](bin/README.md#time-travel-repl), inspect variables,
+rewind to a checkpoint and run new code to fork the timeline.
 
 ```sh
 bazel run -c opt //bin -- -e '6 * 7'
@@ -50,7 +52,7 @@ bazel test --nocache_test_results \
 
 [`//willclimb`](willclimb/lib.rs) is a standalone WebAssembly Core 3.0
 interpreter. It uses the same restricted Rust toolchain and host credit
-pump as Jillclimb. With the tools above installed, run
+pump as jillclimb. With the tools above installed, run
 
 ```sh
 bazel build //willclimb
@@ -332,10 +334,10 @@ still save their bytes.
   forward patches within the issuing `Builder::writer` callback. Finishing
   the builder still verifies the entire image.
 - **Snapshots.** [Snapshot between evaluations](tests/suites/snapshot_examples/round_trip.rs)
-  using a [host-selected encoding](tests/suites/snapshot_examples/lib.rs).
+  using a [host-selected encoding](bin/snapshot_codec/lib.rs).
   Snapshots can preserve live module namespaces and pending jobs.
   Discard partial output. Keep the checkpoint separate from the guest stream.
-  Authenticate the pair outside Jillclimb and prevent rollback. Restore
+  Authenticate the pair outside jillclimb and prevent rollback. Restore
   into a fresh realm under the tighter of saved and current limits. If
   the fuel limit is below the spent amount, restore preserves the count
   and leaves zero credit. Host functions start unbound. Save the trusted
@@ -372,7 +374,7 @@ and machine traps are outside its scope.
 The only Rust panic exceptions are `panic_const_async_fn_resumed` and
 `panic_const_async_fn_resumed_panic` in `core::panicking::panic_const`.
 These generated guards handle polling after completion or panic. The
-exception can hide an incorrect poll by Jillclimb itself. It applies
+exception can hide an incorrect poll by jillclimb itself. It applies
 only to the check and leaves runtime behavior unchanged.
 
 Run `bazel build //build/panic_check:controls` to verify the exceptions

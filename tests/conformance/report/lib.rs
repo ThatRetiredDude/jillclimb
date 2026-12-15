@@ -260,12 +260,12 @@ impl Run {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
-<title>Conformance results · Jillclimb</title>
+<title>Conformance results · jillclimb</title>
 <style>{css}</style>
 </head>
 <body>
 <main>
-<header><strong>Jillclimb</strong><time datetime="{started}">{when} UTC</time></header>
+<header><strong>jillclimb</strong><time datetime="{started}">{when} UTC</time></header>
 <h1>Conformance results</h1>
 <dl>
 <div><dt>Passed strict grading</dt><dd>{strict} <small>/ {n}</small></dd></div>
@@ -598,7 +598,7 @@ impl Score {
             if let Some(peers) = &d.peers {
                 write!(
                     html,
-                    "<p><b>Jillclimb</b>: <code>{}</code></p>",
+                    "<p><b>jillclimb</b>: <code>{}</code></p>",
                     escape(&d.observation)
                 )?;
                 for (name, result) in ["V8 (Node)", "JavaScriptCore (Bun)", "SpiderMonkey"]

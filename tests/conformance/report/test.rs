@@ -197,7 +197,7 @@ fn comparisons() -> Result<()> {
         assert!(html.contains(text));
     }
     for name in [
-        "Jillclimb",
+        "jillclimb",
         "V8 (Node)",
         "JavaScriptCore (Bun)",
         "SpiderMonkey",

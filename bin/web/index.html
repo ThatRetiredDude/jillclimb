@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>jillclimb · Time-travel JavaScript console</title>
+  <meta name="description" content="Run JavaScript in jillclimb, inspect variables at any checkpoint and rewind to change how a promise resolves.">
+  <link rel="stylesheet" href="./style.css">
+  <script type="module" src="./ui.js"></script>
+</head>
+<body>
+  <header>
+    <svg class="mark" viewBox="0 0 48 40" aria-hidden="true">
+      <path d="M2 36 16 14l5 8L32 6l15 30H2Z" fill="currentColor"/>
+      <path d="m9 36 7-12 3 5 12-16-5 13 3 1-8 9Z" fill="var(--surface)"/>
+      <path d="M31 9V1h11l-3 3 3 3h-9v2Z" fill="currentColor"/>
+    </svg>
+    <h1>jillclimb</h1>
+    <span class="subtitle">Time-travel REPL</span>
+    <div id="status" role="status">Loading…</div>
+    <button id="theme" class="icon" aria-label="Switch to dark mode" title="Switch to dark mode">
+      <svg class="moon" viewBox="0 0 24 24"><path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/></svg>
+      <svg class="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+    </button>
+    <button id="reset" disabled title="Reset to the example">
+      <svg viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7"/></svg>
+      Reset
+    </button>
+  </header>
+
+  <div id="views" role="group" aria-label="Workspace view">
+    <button aria-controls="console" aria-pressed="true">Console</button>
+    <button aria-controls="inspector" aria-pressed="false">Variables</button>
+  </div>
+  <main>
+    <section id="console" aria-label="Console">
+      <div class="bar">
+        <h2><svg viewBox="0 0 24 24"><path d="m4 5 7 7-7 7m9 0h7"/></svg>Console</h2>
+        <button id="shortcuts" title="Keyboard shortcuts">
+          <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.1m4 0h.1m4 0h.1m4 0h.1M6 12h.1m4 0h.1m4 0h.1m4 0h.1M9 15h6"/></svg>
+          Shortcuts
+        </button>
+      </div>
+      <section id="log" tabindex="0" aria-label="Console history">
+        <noscript>Enable JavaScript to run this demo.</noscript>
+      </section>
+      <div class="composer">
+        <form>
+          <svg viewBox="0 0 24 24"><path d="m8 5 7 7-7 7"/></svg>
+          <textarea id="input" rows="1" disabled aria-label="JavaScript input"
+                    placeholder="Enter JavaScript…" spellcheck="false" autocapitalize="off"
+                    autocomplete="off" title="Enter to run · Shift+Enter for a new line"></textarea>
+          <button id="run" disabled>
+            <svg viewBox="0 0 20 20"><path d="M5 3v14l12-7Z"/></svg>
+            <span>Run</span>
+          </button>
+        </form>
+        <div id="hint" aria-live="polite"></div>
+      </div>
+    </section>
+
+    <aside id="inspector" aria-label="Inspector">
+      <div class="bar">
+        <h2><svg viewBox="0 0 24 24"><path d="M9 3H8q-3 0-3 3v3q0 3-3 3 3 0 3 3v3q0 3 3 3h1m6-18h1q3 0 3 3v3q0 3 3 3-3 0-3 3v3q0 3-3 3h-1"/></svg>Variables <span id="count"></span></h2>
+        <span class="scope">Global scope</span>
+      </div>
+      <section id="variables" tabindex="0" aria-label="Global variables"></section>
+      <section id="runtime" aria-label="Runtime at selected checkpoint">
+        <h2><svg viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>Runtime</h2>
+        <div class="metrics">
+          <div id="fuel" title="Total execution fuel spent at this checkpoint">
+            Fuel used<strong>–</strong><svg viewBox="0 0 160 42" preserveAspectRatio="none" aria-hidden="true"></svg>
+          </div>
+          <div id="memory" title="Live guest memory reserved at this checkpoint">
+            Memory<strong>–</strong><svg viewBox="0 0 160 42" preserveAspectRatio="none" aria-hidden="true"></svg>
+          </div>
+        </div>
+      </section>
+    </aside>
+  </main>
+
+  <nav aria-label="Timeline">
+    <div class="transport">
+      <button id="back" disabled title="Previous checkpoint" aria-label="Previous checkpoint">
+        <svg viewBox="0 0 24 24"><path d="M5 5v14M19 5 9 12l10 7Z"/></svg>
+      </button>
+      <button id="next" disabled title="Next checkpoint" aria-label="Next checkpoint">
+        <svg viewBox="0 0 24 24"><path d="M19 5v14M5 5l10 7-10 7Z"/></svg>
+      </button>
+    </div>
+    <label for="scrub">
+      <span id="path">Checkpoint</span>
+      <span><strong id="position">–</strong> / <span id="total">–</span></span>
+    </label>
+    <div class="timeline">
+      <div id="tree">
+        <div id="rail">
+          <input id="scrub" disabled type="range" min="0" max="0" value="0"
+                 aria-label="Checkpoint">
+          <svg id="edges" preserveAspectRatio="none" aria-hidden="true"></svg>
+          <div id="points"></div>
+        </div>
+        <div id="branches" role="group" aria-label="Branches"></div>
+      </div>
+      <div id="ticks" aria-hidden="true"></div>
+      <div id="tip" hidden></div>
+    </div>
+  </nav>
+
+  <dialog aria-labelledby="confirm">
+    <p id="confirm"></p>
+    <form method="dialog">
+      <button value="cancel" autofocus>Cancel</button>
+      <button id="discard" value="discard"></button>
+    </form>
+  </dialog>
+
+  <dialog id="keys" aria-labelledby="keys-title">
+    <h2 id="keys-title">Keyboard shortcuts</h2>
+    <dl>
+      <div><dt>Run JavaScript</dt><dd><kbd>Enter</kbd></dd></div>
+      <div><dt>Insert a new line</dt><dd><kbd>Shift</kbd> <kbd>Enter</kbd></dd></div>
+      <div><dt>Recall a command</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div>
+      <div><dt>Step through the timeline</dt><dd><kbd>←</kbd> <kbd>→</kbd></dd></div>
+    </dl>
+    <form method="dialog"><button autofocus>Close</button></form>
+  </dialog>
+
+  <template id="example">
+    <code>let release;
+const gate = new Promise(r =&gt; release = r);</code>
+    <code>async function work() {
+  console.log("Waiting for release…");
+  return 40 + await gate;
+}</code>
+    <code>const result = work();
+void result.then(console.log);</code>
+  </template>
+</body>
+</html>

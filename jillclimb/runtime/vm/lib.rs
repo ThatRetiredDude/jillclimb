@@ -18,15 +18,15 @@ use jillclimb_bytecode::{FunctionId, FunctionKind, Goal, Instruction, Program, R
 use jillclimb_call::{BuiltinStep, Call, ErrorKind};
 use jillclimb_collection::{CollectionAccess, Collections};
 use jillclimb_cursor::Cursor;
-use jillclimb_environment::{EnvironmentAccess, Environments, SnapshotLink};
-use jillclimb_extension::{ExtensionHost, ExtensionId, HostBinding, OrdinaryProperty};
+use jillclimb_environment::{BindingKind, EnvironmentAccess, Environments, SnapshotLink};
+use jillclimb_extension::{ExtensionHost, ExtensionId, HostBinding, OrdinaryProperty, OwnValue};
 use jillclimb_frames::{Arguments, Stack, StackHost, View};
 use jillclimb_functions::Invocation;
 use jillclimb_handler::Handler;
 use jillclimb_heap::{Heap, ObjectKind, ProxyKind};
 use jillclimb_import_permission::{ImportHost, ImportPermission};
-use jillclimb_intrinsic::{Builtin, JsonMethod};
-use jillclimb_jobs::{Job, JobHost, Jobs, Settlement};
+use jillclimb_intrinsic::{Builtin, Intrinsic, JsonMethod};
+use jillclimb_jobs::{Function as PromiseFunction, Job, JobHost, Jobs, Settlement};
 use jillclimb_lexical::Bindings;
 use jillclimb_module_graph::{
     DynamicRequest, Evaluation, LinkError, ModuleKey, ModuleLoader, Plan, Root,
@@ -462,6 +462,53 @@ impl<'h, H: Runtime> Realm<'h, H> {
         Ok(read(integer.negative(), integer.limbs()))
     }
 
+    /// Visit the primary realm's script lexicals, then its own enumerable
+    /// string globals. A lexical can shadow a property of the same name.
+    /// `None` means an uninitialized lexical or an accessor, never a call
+    /// to the getter. Installed host properties and built-ins start hidden.
+    ///
+    /// Inspection spends no guest fuel. Return `Break` to stop early. The
+    /// realm stays busy until this call returns, including during callbacks.
+    pub fn inspect_bindings(
+        &self,
+        mut visit: impl FnMut(&[u16], GlobalBinding, Option<Value>) -> ControlFlow<()>,
+    ) -> Result<(), ExecutionError<H::Error>> {
+        let Some(lease) = ReadLease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
+        let state = lease.state().ok_or(Fault::InvalidState)?;
+        state.budget.status()?;
+        if self.host.cancelled() {
+            return Err(Fault::Cancelled.into());
+        }
+        let Some(heap) = &state.heap else {
+            return Ok(());
+        };
+        let flow = state.environments.visit_global(|name, kind, value| {
+            if self.host.cancelled() {
+                return Err(Fault::Cancelled);
+            }
+            let kind = match kind {
+                BindingKind::Mutable => GlobalBinding::Mutable,
+                BindingKind::Immutable => GlobalBinding::Immutable,
+                BindingKind::FunctionName | BindingKind::Import(_) | BindingKind::EvalVar => {
+                    return Err(Fault::InvalidState);
+                }
+            };
+            if let Some(value) = value {
+                heap.check_value(value)?;
+            }
+            Ok(visit(heap.string(name)?, kind, value))
+        })?;
+        if flow.is_continue() {
+            let global = heap.intrinsic_in(RealmId::PRIMARY, Intrinsic::Global)?;
+            heap.visit_enumerable(self.host, global, usize::MAX, |name, value| {
+                visit(name, GlobalBinding::Property, value)
+            })?;
+        }
+        Ok(())
+    }
+
     /// Check ownership before reading an ordinary object's own property.
     /// Any guest slots in the result belong to this instance.
     pub fn inspect_object(
@@ -598,6 +645,72 @@ impl<'h, H: Runtime> Realm<'h, H> {
             }
         }
         Ok(None)
+    }
+
+    /// Classify a realm-local object without running guest code or spending
+    /// guest fuel. Only ordinary objects and arrays expose properties: own,
+    /// enumerable string keys in reverse insertion order. An accessor is
+    /// reported as `OwnValue::Accessor`, never invoked.
+    ///
+    /// The second result is true when `max_slots` stopped the scan or the
+    /// callback returned `Break`. The realm is busy during the callback.
+    pub fn preview_object(
+        &self,
+        id: ObjectId,
+        max_slots: usize,
+        mut visit: impl FnMut(&[u16], OwnValue) -> ControlFlow<()>,
+    ) -> Result<(ObjectPreview, bool), ExecutionError<H::Error>> {
+        let Some(lease) = ReadLease::new(&self.state) else {
+            return Err(ExecutionError::Busy);
+        };
+        let state = lease.state().ok_or(Fault::InvalidState)?;
+        state.budget.status()?;
+        if self.host.cancelled() {
+            return Err(Fault::Cancelled.into());
+        }
+        let heap = state.heap.as_ref().ok_or(Fault::InvalidState)?;
+        let kind = heap.kind(id)?;
+        let preview = if let ObjectKind::Array { length, .. } = kind {
+            ObjectPreview::Array(length)
+        } else if matches!(kind, ObjectKind::Ordinary) {
+            ObjectPreview::Ordinary
+        } else if matches!(kind, ObjectKind::Proxy { .. }) {
+            ObjectPreview::Proxy
+        } else if matches!(kind, ObjectKind::Promise(_)) {
+            ObjectPreview::Promise
+        } else if matches!(
+            kind,
+            ObjectKind::PromiseFunction(PromiseFunction::Resolve(_))
+        ) {
+            ObjectPreview::Resolve
+        } else if matches!(
+            kind,
+            ObjectKind::PromiseFunction(PromiseFunction::Reject(_))
+        ) {
+            ObjectPreview::Reject
+        } else if let ObjectKind::Function {
+            program, function, ..
+        } = kind
+            && state
+                .programs
+                .function(CodeId(program), FunctionId(function))?
+                .kind
+                .is_async()
+        {
+            ObjectPreview::AsyncFunction
+        } else if kind.is_callable() {
+            ObjectPreview::Function
+        } else {
+            ObjectPreview::Opaque
+        };
+        let truncated = if matches!(preview, ObjectPreview::Ordinary | ObjectPreview::Array(_)) {
+            heap.visit_enumerable(self.host, id, max_slots, |name, value| {
+                visit(name, value.map_or(OwnValue::Accessor, OwnValue::Data))
+            })?
+        } else {
+            false
+        };
+        Ok((preview, truncated))
     }
 
     async fn heap<'a>(
@@ -1663,6 +1776,15 @@ impl<'h, H: Runtime> Realm<'h, H> {
     }
 }
 
+/// Where a script binding lives in the global environment record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GlobalBinding {
+    Mutable,
+    Immutable,
+    /// Includes global `var` and function declarations.
+    Property,
+}
+
 /// Current unhandled native promises. The identity is local to the
 /// observing realm and a later handler can change the result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2469,6 +2591,21 @@ impl<E: Error + 'static> Error for ModuleError<E> {
             Self::Execution(error) => Some(error),
         }
     }
+}
+
+/// Debugger-facing object categories. Use `Realm::promise_result` to inspect
+/// the settlement of a promise. Proxies are opaque even when callable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObjectPreview {
+    Ordinary,
+    Array(u32),
+    Function,
+    AsyncFunction,
+    Resolve,
+    Reject,
+    Promise,
+    Proxy,
+    Opaque,
 }
 
 #[derive(Debug)]

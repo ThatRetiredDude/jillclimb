@@ -535,7 +535,7 @@ fn replay_relay(
 
 fn compare(seed: u32, cases: Vec<Vec<String>>, name: &str) {
     let mut report =
-        String::from("seed\tcase\tsources\tphase\tjobs\tJILLCLIMB\tCACHED\tNODE\tBUN\tQJS\n");
+        String::from("seed\tcase\tsources\tphase\tjobs\tjillclimb\tCACHED\tNODE\tBUN\tQJS\n");
     let mut mismatches = 0;
     for (case, sources) in cases.into_iter().enumerate() {
         let directory = directory(&format!("{name}-{case}"), &sources);

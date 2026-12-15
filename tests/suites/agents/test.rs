@@ -1,4 +1,4 @@
-//! Cross-agent controls for the Test262 host through public Jillclimb.
+//! Cross-agent controls for the Test262 host through public jillclimb.
 #![forbid(unsafe_code)]
 #![cfg(test)]
 

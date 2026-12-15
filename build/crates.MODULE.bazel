@@ -25,7 +25,14 @@ crate.annotation(
 )
 crate.annotation(
     crate = "serde_json",
-    visibility = ["//tests/conformance/report:__subpackages__"],
+    visibility = [
+        "//bin/web:__pkg__",
+        "//tests/conformance/report:__subpackages__",
+    ],
+)
+crate.annotation(
+    crate = "wasm-bindgen",
+    visibility = ["//bin/web:__pkg__"],
 )
 crate.from_cargo(
     name = "crates",
@@ -37,6 +44,7 @@ crate.from_cargo(
     platform_triples = [
         "aarch64-apple-darwin",
         "aarch64-unknown-linux-gnu",
+        "wasm64-unknown-unknown",
         "x86_64-apple-darwin",
         "x86_64-unknown-linux-gnu",
     ],

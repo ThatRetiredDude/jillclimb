@@ -1,0 +1,408 @@
+//! A bounded script realm and its private, rewindable browser checkpoints.
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::fmt::Display;
+use std::io;
+use std::ops::ControlFlow;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use jillclimb_interpreter::{
+    Atom, BigInt, BigIntId, Budget, Checkpoint, CompileOptions, ExecutionError, ExtensionHost,
+    ExtensionId, GlobalBinding, Host, HostBinding, HostCall, HostResult, ObjectId, ObjectPreview,
+    OrdinaryProperty, OwnValue, Policy, Realm, Resource, SnapshotWriter, StringId, Value, compile,
+};
+use jillclimb_local_storage::implement_storage;
+use jillclimb_snapshot_codec::{Encoding, Input, Output};
+use serde_json::{Value as Json, json};
+
+// Each turn runs synchronously on one worker. Never capture this output in the
+// checkpoint: rewinding should restore guest state, not repeat console effects.
+thread_local! {
+    static CONSOLE: RefCell<String> = const { RefCell::new(String::new()) };
+}
+
+pub const MAX_SOURCE: usize = 64 * 1024;
+pub const MAX_SNAPSHOT: usize = 16 * 1024 * 1024;
+const MAX_OUTPUT: usize = 16 * 1024;
+const MAX_BINDINGS: usize = 48;
+const MAX_FIELDS: usize = 12;
+const MAX_PREVIEW: usize = 120;
+const LOG: ExtensionId = ExtensionId::new(1);
+const MAGIC: &[u8; 8] = b"JILLWEB1";
+const HEADER: usize = MAGIC.len() + 4 + 8 * (1 + Resource::ALL.len());
+
+pub struct Repl {
+    realm: Realm<'static, Browser>,
+    log: ObjectId,
+}
+
+impl Repl {
+    pub fn new() -> Result<Self, String> {
+        let realm = Realm::new(&Browser, &Policy::bounded());
+        let console = drive(realm.install(None, "console", HostBinding::Object))?;
+        let binding = HostBinding::Function {
+            arity: 1,
+            service: LOG,
+        };
+        let log = drive(realm.install(Some(console), "log", binding))?.id();
+        Ok(Self { realm, log })
+    }
+
+    /// Restore only records from this worker's trusted store. The envelope
+    /// authorizes both the spent counters and the original console method.
+    pub fn restore(mut bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() > MAX_SNAPSHOT || !bytes.starts_with(MAGIC) {
+            return Err("Invalid or incompatible browser checkpoint".into());
+        }
+        bytes = &bytes[MAGIC.len()..];
+        let log = ObjectId::new(u32::from_le_bytes(take(&mut bytes)?));
+        let extent = usize::from_le_bytes(take(&mut bytes)?);
+        let policy = Policy::bounded();
+        let mut budget = Budget::new(&policy);
+        for &resource in Resource::ALL {
+            let used = usize::from_le_bytes(take(&mut bytes)?);
+            budget.spend(&Browser, resource, used).map_err(message)?;
+        }
+        let checkpoint =
+            Checkpoint::from_trusted_parts(&Browser, &budget, extent).map_err(message)?;
+        let mut input = Input::new(Encoding::Varint, bytes);
+        let realm = drive(Realm::restore(&Browser, &policy, &checkpoint, &mut input))?;
+        // The guest may have deleted console.log but retained its function
+        // in a promise reaction. Rebind that identity, never a property lookup.
+        let method = realm.trusted_restored_object(log).map_err(message)?;
+        realm.bind_function(method, Some(LOG)).map_err(message)?;
+        Ok(Self { realm, log })
+    }
+
+    pub fn save(&self) -> Result<Vec<u8>, String> {
+        let mut stream = Bounded(Output::new(Encoding::Varint));
+        let checkpoint = self.realm.snapshot(&mut stream).map_err(message)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(HEADER + stream.0.bytes().len())
+            .map_err(message)?;
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&self.log.index().to_le_bytes());
+        bytes.extend_from_slice(&checkpoint.bytes().to_le_bytes());
+        for &resource in Resource::ALL {
+            bytes.extend_from_slice(&checkpoint.budget().used(resource).to_le_bytes());
+        }
+        bytes.extend_from_slice(stream.0.bytes());
+        Ok(bytes)
+    }
+
+    /// Guest errors are part of the transcript. On a host fault or exhausted
+    /// credit the caller discards this realm and keeps the last checkpoint.
+    pub fn run(&self, source: &str) -> Result<String, String> {
+        if source.len() > MAX_SOURCE {
+            return Err("Script exceeds 64 KiB".into());
+        }
+        let options = CompileOptions::default();
+        let program = match drive(compile(&Browser, source, options, &Policy::bounded())) {
+            Ok(program) => program,
+            Err(diagnostic) => return Ok(diagnostic),
+        };
+        CONSOLE.with_borrow_mut(String::clear);
+        drive(async {
+            let result = self.realm.execute(&program).await;
+            if let Err(error @ (ExecutionError::Busy | ExecutionError::Fault(_))) = result {
+                return Err(error);
+            }
+            while self.realm.run_next_job().await? {}
+            let mut text = CONSOLE.take();
+            if self.realm.has_unhandled_rejection()? {
+                append(&mut text, "Unhandled promise rejection\n");
+            }
+            match result {
+                Ok(Value::Undefined) => {
+                    if text.ends_with('\n') {
+                        text.pop();
+                    }
+                }
+                Err(ExecutionError::Exception(thrown)) => {
+                    append(&mut text, "Uncaught ");
+                    if let Some(kind) = self.realm.error_kind(thrown)? {
+                        append(&mut text, &kind.to_string());
+                    } else {
+                        append(&mut text, &self.display(thrown)?);
+                    }
+                }
+                value => append(&mut text, &self.display(value?)?),
+            }
+            Ok(text)
+        })
+    }
+
+    /// Cumulative execution fuel and currently reserved guest bytes.
+    pub fn stats(&self) -> Result<(usize, usize), String> {
+        let fuel = self.realm.used(Resource::Fuel).map_err(message)?;
+        let memory = self.realm.used(Resource::MemoryBytes).map_err(message)?;
+        Ok((fuel, memory))
+    }
+
+    /// Copy only presentation data out of the idle realm. Each visitor holds
+    /// the realm lease, so defer all other reads until after it returns.
+    pub fn variables(&self) -> Result<Json, String> {
+        let mut bindings = Vec::new();
+        let mut truncated = false;
+        self.realm
+            .inspect_bindings(|name, binding, value| {
+                if bindings.len() == MAX_BINDINGS {
+                    truncated = true;
+                    return ControlFlow::Break(());
+                }
+                bindings.push((preview_text(name), binding, value));
+                ControlFlow::Continue(())
+            })
+            .map_err(message)?;
+        let mut items = Vec::new();
+        for (name, binding, value) in bindings {
+            let mut item = match value {
+                Some(Value::Object(id)) => self.object(id).map_err(message)?,
+                Some(value) => self.leaf(value).map_err(message)?,
+                None if binding == GlobalBinding::Property => json!({"kind": "accessor"}),
+                None => json!({"kind": "uninitialized"}),
+            };
+            item["name"] = name.into();
+            item["binding"] = match binding {
+                GlobalBinding::Mutable => "let",
+                GlobalBinding::Immutable => "const",
+                GlobalBinding::Property => "global",
+            }
+            .into();
+            items.push(item);
+        }
+        Ok(json!({"items": items, "truncated": truncated}))
+    }
+
+    fn object(&self, id: ObjectId) -> Result<Json, ExecutionError<io::Error>> {
+        let mut properties = Vec::new();
+        let (kind, truncated) = self.realm.preview_object(id, 128, |key, value| {
+            if properties.len() == MAX_FIELDS {
+                return ControlFlow::Break(());
+            }
+            properties.push((preview_text(key), value));
+            ControlFlow::Continue(())
+        })?;
+        let mut item = match kind {
+            ObjectPreview::Promise => {
+                let (state, result) = match self.realm.promise_result(id) {
+                    Ok(None) => ("pending", None),
+                    Ok(Some(value)) => ("fulfilled", Some(self.leaf(value)?)),
+                    Err(ExecutionError::Exception(value)) => ("rejected", Some(self.leaf(value)?)),
+                    Err(error) => return Err(error),
+                };
+                json!({"kind": "promise", "state": state, "result": result})
+            }
+            ObjectPreview::Function | ObjectPreview::AsyncFunction => {
+                let name = self.realm.inspect_ordinary(id, &b"name".map(u16::from))?;
+                let name = match name.map(OrdinaryProperty::value) {
+                    Some(OwnValue::Data(Value::String(name))) => {
+                        self.realm.with_string(name, preview_text)?
+                    }
+                    _ => String::new(),
+                };
+                let prefix = if matches!(kind, ObjectPreview::AsyncFunction) {
+                    "async "
+                } else {
+                    ""
+                };
+                json!({"kind": "function", "value": format!("{prefix}{name}()")})
+            }
+            ObjectPreview::Resolve => json!({"kind": "function", "value": "resolve()"}),
+            ObjectPreview::Reject => json!({"kind": "function", "value": "reject()"}),
+            ObjectPreview::Array(length) => json!({"kind": "array", "length": length}),
+            ObjectPreview::Ordinary => json!({"kind": "object"}),
+            ObjectPreview::Opaque => json!({"kind": "opaque"}),
+            ObjectPreview::Proxy => json!({"kind": "proxy"}),
+        };
+        if matches!(kind, ObjectPreview::Array(_) | ObjectPreview::Ordinary) {
+            let mut fields = Vec::new();
+            // The property chain runs newest first. Don't follow object
+            // references here: the graph may be cyclic or arbitrarily deep.
+            for (name, value) in properties.into_iter().rev() {
+                let mut field = match value {
+                    OwnValue::Data(value) => self.leaf(value)?,
+                    OwnValue::Accessor => json!({"kind": "accessor"}),
+                    OwnValue::Absent => continue,
+                };
+                field["name"] = name.into();
+                fields.push(field);
+            }
+            item["fields"] = fields.into();
+            item["truncated"] = truncated.into();
+        }
+        Ok(item)
+    }
+
+    fn leaf(&self, value: Value) -> Result<Json, ExecutionError<io::Error>> {
+        let kind = match value {
+            Value::String(id) => {
+                let text = self.realm.with_string(id, preview_text)?;
+                return Ok(json!({"kind": "string", "value": text}));
+            }
+            Value::Undefined => "undefined",
+            Value::Null => "null",
+            Value::Boolean(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::BigInt(_) => "bigint",
+            Value::Symbol(_) => "symbol",
+            Value::Object(_) => "opaque",
+        };
+        let mut text = self.display(value)?;
+        if text.len() > MAX_PREVIEW {
+            text.truncate(text.floor_char_boundary(MAX_PREVIEW));
+            text.push('…');
+        }
+        Ok(json!({"kind": kind, "value": text}))
+    }
+
+    fn display(&self, value: Value) -> Result<String, ExecutionError<io::Error>> {
+        display(
+            value,
+            |id| self.realm.with_string(id, string),
+            |id| self.realm.with_bigint(id, integer),
+        )
+    }
+}
+
+struct Browser;
+
+impl Host for Browser {
+    type Error = io::Error;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+implement_storage!(Browser);
+
+impl ExtensionHost for Browser {
+    async fn extension(
+        &self,
+        service: ExtensionId,
+        call: HostCall<'_, Self>,
+    ) -> io::Result<Option<HostResult>> {
+        if service != LOG {
+            return Ok(None);
+        }
+        CONSOLE.with_borrow_mut(|text| {
+            for (index, &value) in call.arguments().iter().enumerate() {
+                if text.len() >= MAX_OUTPUT {
+                    break;
+                }
+                if index != 0 {
+                    append(text, " ");
+                }
+                let part = display(
+                    value,
+                    |id| call.string(id).map(string),
+                    |id| call.bigint(id).map(|n| integer(n.negative(), n.limbs())),
+                )
+                .map_err(io::Error::other)?;
+                append(text, &part);
+            }
+            append(text, "\n");
+            Ok(Some(HostResult::Return(Value::Undefined)))
+        })
+    }
+}
+
+struct Bounded(Output);
+
+impl SnapshotWriter for Bounded {
+    type Error = io::Error;
+
+    fn write(&mut self, atom: Atom) -> io::Result<()> {
+        // The codec reserves at most eleven bytes for one field.
+        if self.0.bytes().len() > MAX_SNAPSHOT - HEADER - 11 {
+            return Err(io::Error::other("Checkpoint exceeds 16 MiB"));
+        }
+        self.0.write(atom).map_err(Into::into)
+    }
+}
+
+fn take<const N: usize>(input: &mut &[u8]) -> Result<[u8; N], String> {
+    let (word, rest) = input
+        .split_first_chunk()
+        .ok_or("Truncated browser checkpoint")?;
+    *input = rest;
+    Ok(*word)
+}
+
+// All storage and logging are immediate. Only a request for more fuel or
+// memory parks the interpreter, and this host grants no extra credit.
+fn drive<T, E>(task: impl Future<Output = Result<T, E>>) -> Result<T, String>
+where
+    E: Display,
+{
+    match pin!(task).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(result) => result.map_err(message),
+        Poll::Pending => Err("Guest fuel or memory limit reached".into()),
+    }
+}
+
+fn message(error: impl Display) -> String {
+    error.to_string()
+}
+
+fn append(text: &mut String, part: &str) {
+    if text.len() > MAX_OUTPUT {
+        return;
+    }
+    let room = MAX_OUTPUT - text.len();
+    if part.len() <= room {
+        text.push_str(part);
+    } else {
+        text.push_str(&part[..part.floor_char_boundary(room)]);
+        text.push_str("… [output truncated]");
+    }
+}
+
+// Keep formatting bounded before allocating UTF-8 or hexadecimal expansions.
+fn preview_text(units: &[u16]) -> String {
+    let mut text = String::from_utf16_lossy(&units[..units.len().min(MAX_PREVIEW)]);
+    if units.len() > MAX_PREVIEW {
+        text.push('…');
+    }
+    text
+}
+
+fn string(units: &[u16]) -> String {
+    String::from_utf16_lossy(&units[..units.len().min(MAX_OUTPUT + 1)])
+}
+
+fn integer(negative: bool, limbs: &[u32]) -> String {
+    if let Some(n) = BigInt::new(negative, limbs).and_then(BigInt::as_i128) {
+        return format!("{n}n");
+    }
+    let mut text = String::from(if negative { "-0x" } else { "0x" });
+    for word in limbs.iter().rev().take(MAX_OUTPUT / 8 + 1) {
+        text.push_str(&format!("{word:08x}"));
+    }
+    text.push('n');
+    text
+}
+
+// As in the shell, displaying an object must never call guest code.
+fn display<E>(
+    value: Value,
+    string: impl FnOnce(StringId) -> Result<String, E>,
+    integer: impl FnOnce(BigIntId) -> Result<String, E>,
+) -> Result<String, E> {
+    Ok(match value {
+        Value::Undefined => "undefined".into(),
+        Value::Null => "null".into(),
+        Value::Boolean(b) => b.to_string(),
+        Value::Number(f64::INFINITY) => "Infinity".into(),
+        Value::Number(f64::NEG_INFINITY) => "-Infinity".into(),
+        Value::Number(n) => n.to_string(),
+        Value::String(id) => return string(id),
+        Value::BigInt(id) => return integer(id),
+        Value::Object(_) => "[object]".into(),
+        Value::Symbol(_) => "[symbol]".into(),
+    })
+}

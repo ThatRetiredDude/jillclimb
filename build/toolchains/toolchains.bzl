@@ -3,12 +3,13 @@
 load("@rules_rs//rs/toolchains:declare_rustc_toolchains.bzl", "declare_rustc_toolchains")
 load("@rules_rust//rust:rust_stdlib_filegroup.bzl", "rust_stdlib_filegroup")
 
-_TRIPLES = [
+_HOSTS = [
     "aarch64-apple-darwin",
     "aarch64-unknown-linux-gnu",
     "x86_64-apple-darwin",
     "x86_64-unknown-linux-gnu",
 ]
+_TARGETS = _HOSTS + ["wasm64-unknown-unknown"]
 
 def _filter_impl(ctx):
     files = []
@@ -21,12 +22,20 @@ def _filter_impl(ctx):
         if not selected:
             fail("missing sysroot crate: " + crate)
         for f in selected:
-            out = ctx.actions.declare_file("lib/rustlib/" + f.path.split("/lib/rustlib/")[1])
+            # Source-built standard libraries do not have the prebuilt
+            # archives' directory layout. Give both the same sysroot paths.
+            out = ctx.actions.declare_file("lib/rustlib/%s/lib/%s" % (ctx.attr.triple, f.basename))
             ctx.actions.symlink(output = out, target_file = f)
             files.append(out)
     return [DefaultInfo(files = depset(files))]
 
-_filter = rule(implementation = _filter_impl, attrs = {"std": attr.label(mandatory = True)})
+_filter = rule(
+    implementation = _filter_impl,
+    attrs = {
+        "std": attr.label(mandatory = True),
+        "triple": attr.string(mandatory = True),
+    },
+)
 
 def toolchains(version, branch_version):
     # Ask rules_rs for the release's target stdlib selector without registering
@@ -35,7 +44,7 @@ def toolchains(version, branch_version):
         name = "full",
         version = version,
         exec_triples = [],
-        target_triples = _TRIPLES,
+        target_triples = _TARGETS,
     )
     coverage_triples = ["x86_64-unknown-linux-gnu"]
     native.alias(
@@ -48,7 +57,11 @@ def toolchains(version, branch_version):
             no_match_error = "nightly rustc is reserved for --config=branch_coverage",
         ),
     )
-    _filter(name = "filtered", std = ":selected_std")
+    _filter(
+        name = "filtered",
+        std = ":selected_std",
+        triple = select({"@rules_rs//rs/platforms/config:" + t: t for t in _TARGETS}),
+    )
     rust_stdlib_filegroup(name = "restricted", srcs = [":filtered"])
     native.alias(
         name = "sysroot",
@@ -60,16 +73,16 @@ def toolchains(version, branch_version):
 
     # An interpreter dependency of a host tool may use the exec configuration.
     # Apply the same policy in both configurations, including Clippy.
-    for name, release, triples in [
-        ("jill", version, _TRIPLES),
-        ("jill_branch", branch_version, coverage_triples),
+    for name, release, hosts, triples in [
+        ("jill", version, _HOSTS, _TARGETS),
+        ("jill_branch", branch_version, coverage_triples, coverage_triples),
     ]:
         safety_flags = {triple: ["-Funsafe_code"] for triple in triples}
         declare_rustc_toolchains(
             name = name,
             version = release,
             edition = "2024",
-            exec_triples = triples,
+            exec_triples = hosts,
             target_triples = triples,
             rust_std = ":sysroot",
             extra_rustc_flags = safety_flags,

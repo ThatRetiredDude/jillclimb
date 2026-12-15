@@ -9,7 +9,7 @@ host_library(
         "//tests/oracles:__subpackages__",
         "//tests/suites:__subpackages__",
     ],
-    deps = ["//jillclimb"],
+    deps = ["//bin/snapshot_codec"],
 )
 
 host_test(

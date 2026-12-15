@@ -7,6 +7,7 @@ use core::error::Error;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::num::{NonZeroU8, NonZeroU32};
+use core::ops::ControlFlow;
 use core::pin::pin;
 
 use jillclimb_heap_storage::Storage;
@@ -187,6 +188,26 @@ where
 
     pub fn is_global(&self, id: EnvironmentId) -> Result<bool, Fault<E>> {
         Ok(self.scope(id)?.outer.is_none())
+    }
+
+    /// Walk the primary global's declarative record, not the local scopes
+    /// retained by closures or suspended functions in the same arena.
+    pub fn visit_global(
+        &self,
+        mut visit: impl FnMut(StringId, BindingKind, Option<Value>) -> Result<ControlFlow<()>, Fault<E>>,
+    ) -> Result<ControlFlow<()>, Fault<E>> {
+        let mut next = self.global.head;
+        while let Some(id) = next {
+            let binding = self.binding(id)?;
+            if !binding.belongs_to(EnvironmentId::GLOBAL, id) || binding.shared.is_some() {
+                return Err(Fault::InvalidState);
+            }
+            if visit(binding.name, binding.kind, binding.value)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+            next = binding.previous;
+        }
+        Ok(ControlFlow::Continue(()))
     }
 
     pub fn nest_checked(

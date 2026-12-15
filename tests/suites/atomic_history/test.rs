@@ -184,7 +184,7 @@ fn race(case: &Case, policy: &Policy, second_key: u64) -> History {
 }
 
 /// Every observed result and final byte must agree with one of the 70
-/// interleavings. Ordinary writes here also follow Jillclimb's stronger
+/// interleavings. Ordinary writes here also follow jillclimb's stronger
 /// ordering guarantee. A disjoint store must fail that shared history check.
 #[test]
 fn overlapping_histories() {

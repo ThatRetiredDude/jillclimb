@@ -3,6 +3,7 @@
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 load("@rules_rs//rs:rust_binary.bzl", "rust_binary")
 load("@rules_rs//rs:rust_library.bzl", "rust_library")
+load("@rules_rs//rs:rust_shared_library.bzl", "rust_shared_library")
 load("@rules_rs//rs:rust_test.bzl", "rust_test")
 load("@rules_rust//rust:defs.bzl", "rust_clippy_aspect", "rust_clippy_test", "rust_common", "rustfmt_aspect", "rustfmt_test")
 load("//build:inventory.bzl", "InterpreterTree", "check_invocations", "rust_inventory")
@@ -13,9 +14,16 @@ _Interpreter = provider(fields = {
     "services": "Host services reachable within the tree, keyed by canonical label.",
 })
 
-def _core_only_impl(_settings, _attr):
+def _core_only_impl(settings, _attr):
+    # The transition also runs between interpreter crates. Preserve wasm64
+    # on those edges without cross-compiling native code generators.
+    platforms = settings["//command_line_option:platforms"]
+    wasm = platforms and platforms[0] in [
+        Label("@rules_rs//rs/platforms:wasm64-unknown-unknown"),
+        Label("//build:wasm_interpreter"),
+    ]
     return {
-        "//command_line_option:platforms": ["//build:interpreter"],
+        "//command_line_option:platforms": ["//build:wasm_interpreter" if wasm else "//build:interpreter"],
         # "alloc" is the only enabled no_std mode in rules_rust. The
         # interpreter platform separately excludes alloc from the sysroot.
         "@rules_rust//rust/settings:no_std": "alloc",
@@ -23,7 +31,7 @@ def _core_only_impl(_settings, _attr):
 
 _core_only = transition(
     implementation = _core_only_impl,
-    inputs = [],
+    inputs = ["//command_line_option:platforms"],
     outputs = ["//command_line_option:platforms", "@rules_rust//rust/settings:no_std"],
 )
 
@@ -121,7 +129,7 @@ LC_ALL=C awk '
         tags = ["manual"],
     )
 
-def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
+def _crate(rule_fn, name, src, profile, compile_data = [], rustc_flags = [], **kwargs):
     tree = native.package_name().split("/")[0]
     if "/" in src or not src.endswith(".rs"):
         fail("crate root must be a local Rust source file")
@@ -161,7 +169,7 @@ def _crate(rule_fn, name, src, profile, compile_data = [], **kwargs):
         crate_root = src,
         edition = "2024",
         compile_data = compile_data + [":" + layout],
-        rustc_flags = ["@$(location :%s)" % layout] + instrumentation,
+        rustc_flags = ["@$(location :%s)" % layout] + instrumentation + rustc_flags,
         clippy_config = "//build:" + profile + "/clippy.toml",
         **kwargs
     )
@@ -251,6 +259,9 @@ def _host(rule_fn, name, src, **kwargs):
 
 def host_binary(name, src, **kwargs):
     _host(rust_binary, name, src, **kwargs)
+
+def host_shared_library(name, src, **kwargs):
+    _host(rust_shared_library, name, src, **kwargs)
 
 def host_test(name, src, **kwargs):
     kwargs.setdefault("testonly", True)

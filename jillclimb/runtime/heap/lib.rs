@@ -2437,6 +2437,57 @@ impl<H: HeapHost> Heap<H> {
             .map_err(Fault::widen)
     }
 
+    /// Inspect stored own enumerable string properties, newest first. Count
+    /// deleted and hidden slots too, so sparse output cannot bypass the
+    /// host's inspection limit. Accessors have no directly readable value.
+    pub fn visit_enumerable(
+        &self,
+        host: &H,
+        id: ObjectId,
+        max_slots: usize,
+        mut visit: impl FnMut(&[u16], Option<Value>) -> ControlFlow<()>,
+    ) -> Result<bool, Fault<H::Error>> {
+        let object = self.object(id)?;
+        if !matches!(object.kind, ObjectKind::Ordinary | ObjectKind::Array { .. }) {
+            return Err(Fault::Unsupported);
+        }
+        let mut next = object.last;
+        for _ in 0..max_slots {
+            let Some(index) = next else {
+                break;
+            };
+            if host.cancelled() {
+                return Err(Fault::Cancelled);
+            }
+            let Entry::Property(property) = self.slot(index)? else {
+                return Err(Fault::InvalidState);
+            };
+            next = property.previous_for(id, index)?;
+            let PropertyKey::String(name) = property.key else {
+                continue;
+            };
+            let Some(Descriptor {
+                enumerable: true,
+                kind,
+                ..
+            }) = property.descriptor
+            else {
+                continue;
+            };
+            let value = match kind {
+                Kind::Data { value, .. } => {
+                    self.check_value(value)?;
+                    Some(value)
+                }
+                Kind::Accessor { .. } => None,
+            };
+            if visit(self.string(name)?, value).is_break() {
+                return Ok(true);
+            }
+        }
+        Ok(next.is_some())
+    }
+
     /// Count all own keys without interning virtual names. This lets callers
     /// reserve their key snapshots before opening an unpublished batch.
     pub fn own_key_count(

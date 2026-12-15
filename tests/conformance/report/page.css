@@ -31,7 +31,7 @@
 body { margin: 0; }
 main { max-width: 65rem; margin: 0 auto; padding: 2.25rem clamp(1rem, 4vw, 3rem); }
 header, .heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: .25rem 1rem; }
-header strong { color: var(--pass); text-transform: uppercase; letter-spacing: .11em; }
+header strong { color: var(--pass); letter-spacing: .11em; }
 header, footer, dt, small { color: var(--dim); font-size: .875rem; }
 h1 { font-size: clamp(1.85rem, 5vw, 2.6rem); letter-spacing: -.04em; line-height: 1.12; margin: .8rem 0 1.5rem; }
 h2 { font-size: 1.25rem; letter-spacing: -.02em; margin: 0; }

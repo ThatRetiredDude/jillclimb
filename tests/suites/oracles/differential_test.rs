@@ -788,7 +788,7 @@ fn seeded_expressions() {
     let mut sources = programs(seed);
     let first_with_probe = sources.len();
     sources.extend(host_programs(seed));
-    let mut report = String::from("seed\tstrict\tindex\tsource\tJILLCLIMB\tNODE\tBUN\tQJS\n");
+    let mut report = String::from("seed\tstrict\tindex\tsource\tjillclimb\tNODE\tBUN\tQJS\n");
     let mut mismatches = 0;
     for strict in [false, true] {
         let [node, bun, qjs] = ENGINES.map(|engine| {
@@ -970,7 +970,7 @@ fn seeded_async_generators() {
 }
 
 fn check_suspensions(seed: u32, sources: &[String], filename: &str) {
-    let mut report = String::from("seed\tstrict\tsource\tJILLCLIMB\tNODE\tBUN\tQJS\n");
+    let mut report = String::from("seed\tstrict\tsource\tjillclimb\tNODE\tBUN\tQJS\n");
     let mut errors = 0;
     for strict in [false, true] {
         let [node, bun, qjs] = ENGINES.map(|name| oracle(name, sources, strict));

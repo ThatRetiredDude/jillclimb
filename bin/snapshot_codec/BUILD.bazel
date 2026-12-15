@@ -1,0 +1,11 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "snapshot_codec",
+    src = "lib.rs",
+    visibility = [
+        "//bin/web:__pkg__",
+        "//tests/suites/snapshot_examples:__pkg__",
+    ],
+    deps = ["//jillclimb"],
+)

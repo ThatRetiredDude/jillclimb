@@ -15,7 +15,7 @@ genrule(
     cmd = """
         {
             cat $(location @additional_testfloat//:COPYING.txt) $(location @additional_testfloat_extra//:COPYING.txt)
-            echo 'Jillclimb uses the generated vectors only. See //build/testfloat:regenerate.'
+            echo 'jillclimb uses the generated vectors only. See //build/testfloat:regenerate.'
         } | cmp - $(location vendor/berkeley/NOTICE)
         data=$(location vendor/berkeley/level1.txt.gz)
         expected=c408b580120c76346fe9ae8b7df1826c76762b1f6463ef5b9d8a4f4cba456bff

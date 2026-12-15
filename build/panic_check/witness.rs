@@ -401,6 +401,16 @@ pub fn vm_root(
     observe(realm.error_kind(receiver));
     observe(realm.inspect_ordinary(object.id(), inputs.key));
     observe(realm.inspect_object(object, inputs.key));
+    observe(realm.inspect_bindings(|name, kind, value| {
+        observe((name, kind, value));
+        core::ops::ControlFlow::Continue(())
+    }));
+    observe(
+        realm.preview_object(object.id(), bytes.len(), |key, value| {
+            observe((key, value));
+            core::ops::ControlFlow::Continue(())
+        }),
+    );
     observe(realm.with_string(inputs.string, |units| observe(units)));
     observe(realm.with_bigint(inputs.bigint, |sign, limbs| observe((sign, limbs))));
 }

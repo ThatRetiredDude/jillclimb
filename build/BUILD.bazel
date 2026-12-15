@@ -18,6 +18,12 @@ platform(
     parents = ["@platforms//host"],
 )
 
+platform(
+    name = "wasm_interpreter",
+    constraint_values = [":core_only"],
+    parents = ["@rules_rs//rs/platforms:wasm64-unknown-unknown"],
+)
+
 exports_files([
     "check_layout.sh",
     "upstream_memory.sh",

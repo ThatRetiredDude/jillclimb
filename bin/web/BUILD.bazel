@@ -1,0 +1,34 @@
+load("//build:rust.bzl", "host_library", "host_shared_library", "host_test")
+
+host_library(
+    name = "web",
+    src = "host.rs",
+    deps = [
+        "//bin/local_storage",
+        "//bin/snapshot_codec",
+        "//jillclimb",
+        "@crates//serde_json",
+    ],
+)
+
+host_test(
+    name = "web_test",
+    src = "test.rs",
+    deps = [":web"],
+)
+
+host_shared_library(
+    name = "engine",
+    src = "engine.rs",
+    # Binaryen narrows addresses to 32 bits. Leave room for the guest, its
+    # checkpoints and the host allocator, well below the 4 GiB boundary.
+    rustc_flags = select({
+        "@rules_rs//rs/platforms/config:wasm64-unknown-unknown": ["-Clink-arg=--max-memory=268435456"],
+        "//conditions:default": [],
+    }),
+    tags = ["manual"],
+    deps = [
+        ":web",
+        "@crates//wasm-bindgen",
+    ],
+)
