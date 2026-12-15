@@ -15,6 +15,9 @@ const PRIMARY: &str = "case\tverdict\tobservation";
 const SUPPLEMENTAL: &str = "ordinal\tcase\tverdict\toutcome\tobservation";
 const EXCEPTIONS: &str = "case\tverdict\tobservation\treason";
 
+/// Observations in V8, `JavaScriptCore`, `SpiderMonkey` order. Never grade these.
+pub type Comparisons = BTreeMap<String, BTreeMap<String, [String; 3]>>;
+
 /// A completed test invocation with every shard accounted for.
 pub struct Run {
     invocation: String,
@@ -147,6 +150,65 @@ impl Run {
         self.profiles.iter().all(|p| p.ok)
     }
 
+    /// Use only validated IDs. In particular, XPASS is a stale baseline, not a miss.
+    pub fn misses(&self) -> Vec<(&str, &str)> {
+        let mut cases = Vec::new();
+        for profile in &self.profiles {
+            for score in [&profile.required, &profile.proposals] {
+                for detail in &score.details {
+                    if detail.verdict != "XPASS" {
+                        cases.push((profile.label.as_str(), detail.id.as_str()));
+                    }
+                }
+            }
+        }
+        cases
+    }
+
+    /// Read only the replay action from this invocation, not stale files in testlogs.
+    pub fn attach_comparisons(&mut self, events: impl BufRead) -> Result<()> {
+        let mut results: Option<Comparisons> = None;
+        for line in events.lines() {
+            let event: Value = serde_json::from_str(&line?)?;
+            if let Some(result) = event.get("testResult") {
+                ensure!(
+                    results.is_none()
+                        && event["id"]["testResult"]["label"]
+                            == "//tests/conformance/report:compare"
+                        && result["status"] == "PASSED",
+                    "Unexpected comparison action"
+                );
+                results = Some(serde_json::from_str(&contents(
+                    &outputs(result)?,
+                    "peers.json",
+                )?)?);
+            }
+        }
+        let mut results = results.context("Missing comparison action")?;
+        for profile in &mut self.profiles {
+            for score in [&mut profile.required, &mut profile.proposals] {
+                for detail in &mut score.details {
+                    if detail.verdict != "XPASS" {
+                        let peers = results
+                            .get_mut(&profile.label)
+                            .and_then(|cases| cases.remove(&detail.id))
+                            .with_context(|| format!("Missing comparison for {}", detail.id))?;
+                        ensure!(
+                            peers.iter().all(|s| !s.trim().is_empty()),
+                            "Empty observation"
+                        );
+                        detail.peers = Some(peers);
+                    }
+                }
+            }
+        }
+        ensure!(
+            results.values().all(BTreeMap::is_empty),
+            "Unrequested comparison"
+        );
+        Ok(())
+    }
+
     /// Write a self-contained document. Guest-controlled text never becomes markup.
     pub fn write_html(&self, html: &mut impl Write) -> io::Result<()> {
         let n = self.profiles.len();
@@ -168,6 +230,20 @@ impl Run {
         );
         let other = quantity(other, "unreviewed miss", "unreviewed misses");
         let misses = digits(misses);
+        let mut details = self.profiles.iter().flat_map(|profile| {
+            profile
+                .required
+                .details
+                .iter()
+                .chain(&profile.proposals.details)
+        });
+        let comparisons = match details.find(|d| d.verdict != "XPASS") {
+            Some(d) if d.peers.is_some() => {
+                "<p>Expand a miss to compare Node 24.23.0 (V8), Bun 1.4.5 (JavaScriptCore) and SpiderMonkey 140.8.0. These are shell observations, not grades: some tests expect an error.</p>"
+            }
+            Some(_) => "<p>Other engines were not run.</p>",
+            None => "",
+        };
         let css = include_str!("page.css");
         let started = escape(&self.started);
         let when = started
@@ -198,6 +274,8 @@ impl Run {
 </dl>
 <p class="breakdown">{conflicts} · {exceptions} · {other}</p>
 <p>Reviewed mismatches pass strict grading but count as raw misses. Each profile uses its own units.</p>
+<p><strong>Test262 cutoff: Stage 4.</strong> Published standards and finished proposals count toward the required score. Tests tagged for unfinished proposals still run and appear separately below. Untagged tests, including Annex B and staging, stay required. <a href="https://github.com/tc39/proposals/tree/442c38c9d02aafadd1e2cb43416c777427adf121">Pinned TC39 registry</a></p>
+{comparisons}
 <section>
 <div class="heading">
 <h2 id="required">Required profiles</h2>
@@ -224,8 +302,9 @@ impl Run {
             if s.total > 0 {
                 write!(
                     html,
-                    "<section class=\"proposal\"><h2>Unfinished proposals · {name}</h2>\
+                    "<section class=\"proposal\"><h2>Unfinished proposals · {}</h2>\
                     <p><strong>{} / {} passed ({})</strong> · {} missed. These modes are outside the required score.</p>",
+                    p.source_link(),
                     digits(s.passed),
                     digits(s.total),
                     s.rate(),
@@ -249,6 +328,7 @@ type Files = BTreeMap<String, PathBuf>;
 
 struct Profile {
     title: String,
+    source: String,
     label: String,
     ok: bool,
     replays: usize,
@@ -261,8 +341,14 @@ impl Profile {
         let counts = spec["count_files"]
             .as_array()
             .context("Missing count file list")?;
+        let source = text(spec, "source")?;
+        ensure!(
+            source.starts_with("https://github.com/"),
+            "Invalid upstream source"
+        );
         let mut p = Self {
             title: text(spec, "title")?.to_owned(),
+            source: source.to_owned(),
             label: text(spec, "label")?.to_owned(),
             ok,
             replays: counts.len(),
@@ -398,14 +484,22 @@ impl Profile {
                 verdict: kind.to_owned(),
                 observation: observed.to_owned(),
                 reason: reason.to_owned(),
+                peers: None,
             });
         }
         ensure!(notes.is_empty(), "Exception without matching result");
         Ok(())
     }
 
+    fn source_link(&self) -> String {
+        format!(
+            r#"<a href="{}">{}</a>"#,
+            escape(&self.source),
+            escape(&self.title)
+        )
+    }
+
     fn row(&self, html: &mut impl Write) -> io::Result<()> {
-        let name = escape(&self.title);
         let score = &self.required;
         let class = if !self.ok {
             "failed"
@@ -418,8 +512,9 @@ impl Profile {
         write!(
             html,
             r#"<tbody class="{class}">
-<tr class="score"><th scope="row">{name}</th><td data-label="Passed / required">{} / {}</td>
+<tr class="score"><th scope="row">{}</th><td data-label="Passed / required">{} / {}</td>
 <td data-label="Raw rate">{}</td><td class="misses" data-label="Misses">{}</td><td class="grade" data-label="Strict">{grade}</td></tr>"#,
+            self.source_link(),
             digits(score.passed),
             digits(score.total),
             score.rate(),
@@ -434,7 +529,7 @@ impl Profile {
         }
         if !score.details.is_empty() {
             html.write_all(b"<tr><td colspan=\"5\" class=\"explain\">")?;
-            score.details(html, &name, &self.label)?;
+            score.details(html, &escape(&self.title), &self.label)?;
             html.write_all(b"</td></tr>")?;
         }
         html.write_all(b"</tbody>\n")
@@ -500,11 +595,30 @@ impl Score {
             if !d.reason.is_empty() {
                 write!(html, "<p>{}</p>", escape(&d.reason))?;
             }
-            write!(
-                html,
-                "<details><summary>Observation</summary><code>{}</code></details></li>",
-                escape(&d.observation)
-            )?;
+            if let Some(peers) = &d.peers {
+                write!(
+                    html,
+                    "<p><b>Jillclimb</b>: <code>{}</code></p>",
+                    escape(&d.observation)
+                )?;
+                for (name, result) in ["V8 (Node)", "JavaScriptCore (Bun)", "SpiderMonkey"]
+                    .iter()
+                    .zip(peers)
+                {
+                    write!(
+                        html,
+                        "<p><b>{name}</b>: <code>{}</code></p>",
+                        escape(result)
+                    )?;
+                }
+            } else {
+                write!(
+                    html,
+                    "<details><summary>Observation</summary><code>{}</code></details>",
+                    escape(&d.observation)
+                )?;
+            }
+            html.write_all(b"</li>")?;
         }
         html.write_all(b"</ul></details>")
     }
@@ -515,6 +629,7 @@ struct Detail {
     verdict: String,
     observation: String,
     reason: String,
+    peers: Option<[String; 3]>,
 }
 
 fn text<'a>(object: &'a Value, key: &str) -> Result<&'a str> {

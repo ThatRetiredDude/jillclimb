@@ -1,0 +1,13 @@
+load("//build:rust.bzl", "host_library")
+
+host_library(
+    name = "supplemental",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = ["observe.js"],
+    visibility = ["//tests/conformance/report:__subpackages__"],
+    deps = [
+        "@crates//anyhow",
+        "@crates//serde_json",
+    ],
+)

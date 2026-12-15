@@ -3,6 +3,14 @@ http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "ht
 
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
+comparison_requests = use_repo_rule("//tests/conformance/report:requests.bzl", "comparison_requests")
+
+comparison_requests(name = "comparison_requests")
+
+upstream_links = use_repo_rule("//tests/conformance/report:sources.bzl", "upstream_links")
+
+upstream_links(name = "conformance_sources")
+
 http_archive(
     name = "test262_data",
     build_file_content = """

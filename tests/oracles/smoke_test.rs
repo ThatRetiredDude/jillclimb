@@ -29,7 +29,7 @@ fn oracle_smoke_test() {
         writeln!(expected, "{state}").unwrap();
     }
 
-    for engine in ["NODE", "QJS", "BUN"] {
+    for engine in ["NODE", "QJS", "BUN", "SPIDERMONKEY"] {
         let output = Command::new(env::var_os(engine).unwrap())
             .env_clear()
             .args(["-e", &program])

@@ -34,7 +34,10 @@ impl Fixture {
             json!({"id":{"testSummary":id},"testSummary":{"overallStatus":"PASSED","totalRunCount":1}}),
             json!({"finished":{"exitCode":{"name":"SUCCESS"}}}),
         ];
-        let spec = json!({"title":"Demo", "label":"//demo:t", "shards":1, "count":count, "proposals":proposals, "count_files":[]});
+        let spec = json!({
+            "title":"Demo", "label":"//demo:t", "shards":1, "count":count, "proposals":proposals, "count_files":[],
+            "source":"https://github.com/tc39/test262/tree/b0f0d0972a66d8d35665c16edba725889faef15b/test",
+        });
         Ok(Self { dir, events, spec })
     }
 
@@ -83,8 +86,17 @@ fn reviewed_misses() -> Result<()> {
     let run = f.read()?;
     assert!(run.passed());
     let html = render(&run)?;
+    let upstream = format!(
+        r#"<a href="{}">Demo</a>"#,
+        f.spec["source"].as_str().unwrap()
+    );
+    assert_eq!(html.matches(&upstream).count(), 2);
     for text in [
         "1 / 3",
+        "Test262 cutoff: Stage 4",
+        "Other engines were not run",
+        "unfinished proposals still run",
+        "https://github.com/tc39/proposals/tree/442c38c9d02aafadd1e2cb43416c777427adf121",
         "33.33333%",
         "1 / 2 passed",
         "1 conflict · 1 exception",
@@ -102,6 +114,102 @@ fn reviewed_misses() -> Result<()> {
         f.file("exceptions.tsv", &bad)?;
         assert!(f.read().is_err());
     }
+    Ok(())
+}
+
+/// Every suite in the real report links to a commit, never a moving branch.
+#[test]
+fn pinned_catalog() -> Result<()> {
+    let entries: Vec<Value> = serde_json::from_str(include_str!("catalog.json"))?;
+    assert!(!entries.is_empty());
+    for entry in entries {
+        let url = entry["source"].as_str().unwrap();
+        let mut parts = url.strip_prefix("https://github.com/").unwrap().split('/');
+        assert!(matches!(parts.nth(2), Some("tree" | "blob")), "{url}");
+        let revision = parts.next().unwrap();
+        assert_eq!(revision.len(), 40, "{url}");
+        assert!(revision.bytes().all(|b| b.is_ascii_hexdigit()), "{url}");
+    }
+    Ok(())
+}
+
+/// Never treat an absent or executable URL as an upstream link.
+#[test]
+fn upstream_links() -> Result<()> {
+    let mut f = Fixture::new("upstream", 1, 0)?;
+    f.file("results.tsv", &format!("{PRIMARY}a\tPASS\tok\n"))?;
+    for bad in [Value::Null, json!("javascript:alert(1)"), json!("")] {
+        f.spec["source"] = bad;
+        assert!(f.read().is_err());
+    }
+    f.spec["source"] = json!("https://github.com/example/project/\"&");
+    let html = render(&f.read()?)?;
+    assert!(html.contains("project/&quot;&amp;"));
+    Ok(())
+}
+
+/// Review exceptions and proposal misses get separate observations. A stale
+/// baseline, a shell crash or guest markup cannot change the raw grades.
+#[test]
+fn comparisons() -> Result<()> {
+    let mut f = Fixture::new("compare", 5, 1)?;
+    f.file(
+        "results.tsv",
+        &format!(
+            "{PRIMARY}a\tPASS\tok\nb\tCONFLICT\tx\nc\tXPASS\tok\nd\tFAIL\ty\ne\tPROPOSAL_FAIL\tz\n"
+        ),
+    )?;
+    f.file(
+        "exceptions.tsv",
+        &format!("{EXCEPTIONS}b\tCONFLICT\tx\tconflict\n"),
+    )?;
+    f.fail();
+    let mut run = f.read()?;
+    assert_eq!(
+        run.misses(),
+        [("//demo:t", "b"), ("//demo:t", "d"), ("//demo:t", "e")]
+    );
+    let path = f.dir.join("peers.json");
+    let event = json!({
+        "id":{"testResult":{"label":"//tests/conformance/report:compare"}},
+        "testResult":{"status":"PASSED","testActionOutput":[
+            {"name":"test.outputs/peers.json","uri":format!("file://{}", path.display())}
+        ]}
+    })
+    .to_string();
+    let mut replies = json!({"//demo:t": {
+        "e": ["<script>", "timed out", "unhandled rejection"],
+        "b": ["accepted", "accepted", "accepted"],
+        "d": ["TypeError", "SyntaxError", "Unavailable: exit 1"]
+    }});
+    fs::write(&path, replies.to_string())?;
+    run.attach_comparisons(event.as_bytes())?;
+    assert!(!run.passed());
+    let html = render(&run)?;
+    for text in [
+        "2 / 4",
+        "0 / 1 passed",
+        "&lt;script&gt;",
+        "Unavailable: exit 1",
+        "shell observations, not grades",
+        "timed out",
+    ] {
+        assert!(html.contains(text));
+    }
+    for name in [
+        "Jillclimb",
+        "V8 (Node)",
+        "JavaScriptCore (Bun)",
+        "SpiderMonkey",
+    ] {
+        assert_eq!(html.matches(&format!("<b>{name}</b>")).count(), 3);
+    }
+    replies["//demo:t"]["a"] = replies["//demo:t"]["b"].clone();
+    fs::write(&path, replies.to_string())?;
+    f.read()?.attach_comparisons(event.as_bytes()).unwrap_err();
+    replies["//demo:t"].as_object_mut().unwrap().remove("b");
+    fs::write(&path, replies.to_string())?;
+    f.read()?.attach_comparisons(event.as_bytes()).unwrap_err();
     Ok(())
 }
 

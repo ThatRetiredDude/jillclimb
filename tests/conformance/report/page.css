@@ -36,6 +36,7 @@ header, footer, dt, small { color: var(--dim); font-size: .875rem; }
 h1 { font-size: clamp(1.85rem, 5vw, 2.6rem); letter-spacing: -.04em; line-height: 1.12; margin: .8rem 0 1.5rem; }
 h2 { font-size: 1.25rem; letter-spacing: -.02em; margin: 0; }
 p { color: var(--dim); margin: .35rem 0; }
+a { color: var(--link); }
 dl { display: grid; grid-template-columns: repeat(3, 1fr); padding: 1rem 0; margin: 0; border-block: 1px solid var(--rule); }
 dl div { display: flex; flex-direction: column-reverse; }
 dl div + div { border-left: 1px solid var(--rule); padding-left: clamp(.55rem, 3vw, 2rem); }

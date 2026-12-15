@@ -1,7 +1,12 @@
+load("@conformance_sources//:sources.bzl", "SOURCES")
 load("//build:rust.bzl", "host_binary", "host_library", "host_test")
 load("//tests/conformance:catalog.bzl", "catalog")
+load("//tests/oracles:engines.bzl", "BROWSER_ENGINES", "PLATFORMS")
 
-catalog(name = "catalog")
+catalog(
+    name = "catalog",
+    sources = SOURCES,
+)
 
 host_library(
     name = "report",
@@ -24,6 +29,43 @@ host_binary(
         ":report",
         "@crates//anyhow",
         "@crates//clap",
+        "@crates//serde_json",
+    ],
+)
+
+_INPUTS = dict(
+    BROWSER_ENGINES,
+    CASES = "@comparison_requests//:cases.json",
+    CHAKRA = "@additional_chakra//:manifest.tsv",
+    JERRY = "@additional_jerry//:manifest.tsv",
+    MJSUNIT = "@additional_mjsunit//:manifest.tsv",
+    PARSER_LICENSE = "@parser_data//:licenses.md",
+    TEST262_LICENSE = "@test262_data//:LICENSE",
+)
+
+host_test(
+    name = "compare",
+    size = "large",
+    timeout = "eternal",
+    src = "compare.rs",
+    compile_data = ["test262.js"],
+    data = _INPUTS.values() + [
+        "@additional_chakra//:files",
+        "@additional_jerry//:files",
+        "@additional_mjsunit//:files",
+        "@parser_data//:suite",
+        "@test262_data//:suite",
+    ],
+    env = {name: "$(rootpath %s)" % label for name, label in _INPUTS.items()},
+    tags = ["cpu:3"],
+    target_compatible_with = PLATFORMS,
+    deps = [
+        ":report",
+        "//tests/conformance/report/engine",
+        "//tests/conformance/report/parser_peer",
+        "//tests/conformance/report/supplemental",
+        "@crates//anyhow",
+        "@crates//serde_json",
     ],
 )
 
@@ -31,6 +73,7 @@ host_test(
     name = "report_test",
     size = "small",
     src = "test.rs",
+    compile_data = [":catalog"],
     deps = [
         ":report",
         "@crates//anyhow",

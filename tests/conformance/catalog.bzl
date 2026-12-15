@@ -58,7 +58,10 @@ def describe(name, title, count = 0, shards = 1, proposals = 0, count_files = []
     )
 
 def _catalog_impl(ctx):
-    entries = [target[_Profile].entry for target in ctx.attr.profiles]
+    entries = []
+    for target in ctx.attr.profiles:
+        entry = target[_Profile].entry
+        entries.append(dict(entry, source = ctx.attr.sources[entry["label"]]))
     output = ctx.actions.declare_file(ctx.label.name + ".json")
     ctx.actions.write(output, json.encode(entries))
     return [DefaultInfo(files = depset([output]))]
@@ -66,6 +69,7 @@ def _catalog_impl(ctx):
 catalog = rule(
     implementation = _catalog_impl,
     attrs = {
+        "sources": attr.string_dict(mandatory = True),
         "profiles": attr.label_list(
             default = [p + "_profile" for p in PRIMARY + STRICT_PROFILES],
             providers = [_Profile],

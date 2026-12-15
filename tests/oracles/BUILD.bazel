@@ -1,11 +1,16 @@
 load("//build:rust.bzl", "host_test")
-load("//tests/oracles:engines.bzl", "ENGINES", "PLATFORMS")
+load("//tests/oracles:engines.bzl", "BROWSER_ENGINES", "ENGINES", "PLATFORMS")
+
+_SMOKE_ENGINES = dict(
+    ENGINES,
+    SPIDERMONKEY = BROWSER_ENGINES["SPIDERMONKEY"],
+)
 
 host_test(
     name = "smoke_test",
     src = "smoke_test.rs",
-    data = ENGINES.values(),
-    env = {name: "$(rootpath %s)" % target for name, target in ENGINES.items()},
+    data = _SMOKE_ENGINES.values(),
+    env = {name: "$(rootpath %s)" % target for name, target in _SMOKE_ENGINES.items()},
     target_compatible_with = PLATFORMS,
     visibility = ["//oracles:__pkg__"],
 )

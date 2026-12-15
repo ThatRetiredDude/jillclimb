@@ -49,6 +49,12 @@ fn main() -> Result<ExitCode> {
                 .default_value("conformance.html"),
         )
         .arg(
+            Arg::new("no-comparisons")
+                .long("no-comparisons")
+                .action(ArgAction::SetTrue)
+                .help("Skip native JavaScript shell replays of missed cases"),
+        )
+        .arg(
             Arg::new("fresh")
                 .long("fresh")
                 .action(ArgAction::SetTrue)
@@ -63,7 +69,7 @@ fn main() -> Result<ExitCode> {
     let events = staging.0.join("events");
     let mut command = Command::new("bazel");
     command
-        .current_dir(root)
+        .current_dir(&root)
         .args([
             "test",
             "-c",
@@ -90,7 +96,7 @@ fn main() -> Result<ExitCode> {
         matches!(status.code(), Some(0 | 3)),
         "Conformance run incomplete ({status})"
     );
-    let run = Run::read(BufReader::new(fs::File::open(&events)?), CATALOG)?;
+    let mut run = Run::read(BufReader::new(fs::File::open(&events)?), CATALOG)?;
     ensure!(
         run.passed() == status.success(),
         "Bazel exit status differs from report"
@@ -99,6 +105,39 @@ fn main() -> Result<ExitCode> {
         !args.get_flag("fresh") || run.cached() == 0,
         "Fresh run contained cached shards"
     );
+    let cases = run.misses();
+    if !cases.is_empty()
+        && !args.get_flag("no-comparisons")
+        && cfg!(all(target_os = "linux", target_arch = "x86_64"))
+    {
+        // Keep native shells inside a separate Bazel test, including when the
+        // primary grades were cached. No guest source or observations cross over.
+        let peers = staging.0.join("peers");
+        let requests = staging.0.join("cases.json");
+        fs::write(&requests, serde_json::to_vec(&cases)?)?;
+        let mut replay = Command::new("bazel");
+        replay
+            .current_dir(root)
+            .env("JILLCLIMB_MISSES", &requests)
+            .args([
+                "test",
+                "-c",
+                "opt",
+                "--repo_env=JILLCLIMB_MISSES",
+                "--test_arg=--exact",
+                "--test_arg=replay",
+                "--nozip_undeclared_test_outputs",
+                "--nobuild_event_json_file_path_conversion",
+                "--build_event_json_file",
+            ])
+            .arg(&peers);
+        if args.get_flag("fresh") {
+            replay.arg("--nocache_test_results");
+        }
+        let status = replay.arg("//tests/conformance/report:compare").status()?;
+        ensure!(status.success(), "Engine comparison incomplete ({status})");
+        run.attach_comparisons(BufReader::new(fs::File::open(peers)?))?;
+    }
     let page = staging.0.join("report");
     let mut out = BufWriter::new(fs::File::create(&page)?);
     run.write_html(&mut out)?;

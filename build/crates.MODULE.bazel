@@ -25,7 +25,7 @@ crate.annotation(
 )
 crate.annotation(
     crate = "serde_json",
-    visibility = ["//tests/conformance/report:__pkg__"],
+    visibility = ["//tests/conformance/report:__subpackages__"],
 )
 crate.from_cargo(
     name = "crates",

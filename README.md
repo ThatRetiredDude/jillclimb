@@ -406,12 +406,27 @@ destination, use
 bazel run //tests/conformance:report -- --fresh --output /tmp/conformance.html
 ```
 
-The table separates the strict grade from the raw rate. Expand a profile's
+The table separates the strict grade from the raw rate. Each profile name
+links to its upstream tests at the revision Bazel pinned. Expand a profile's
 misses to see the case IDs, observations and review reasons. Unfinished
 proposals have their own totals. The report records the Bazel invocation
 and cache use. A complete run with failing grades writes the table and
 exits with an error. If results are missing or inconsistent, the command
 fails and leaves any previous file intact.
+
+On Linux x86-64 the report also replays raw misses, including reviewed
+exceptions and proposal misses, in a separate Bazel test. It uses the
+[pinned shells](tests/oracles/engines.MODULE.bazel): Node for V8, Bun
+for JavaScriptCore and the standalone SpiderMonkey shell. These are
+observations, not grades. For example, a syntax error may be the expected
+result. The TC39 parser comparison does not execute the inputs; only
+SpiderMonkey also exposes trees for the paired inputs.
+
+The adapters cover Test262, the TC39 parser and selected JerryScript,
+mjsunit and ChakraCore cases. Unsupported cases and host limitations
+are labeled, not counted as engine failures. The native shells have
+host access. Review the pinned inputs before running them, use an
+isolated environment, or pass `--no-comparisons` after `--` to skip them.
 
 The JavaScript conformance workers use `Policy::permissive()` for fuel
 and storage. Run them with external process supervision. Bazel sets a
@@ -420,7 +435,7 @@ timeout on each shard. The [Core](tests/conformance/wasm/core.rs) and
 set their own limits. Use [integration tests](tests/suites) to exercise
 finite credit, cancellation and host failures.
 
-The compatibility target is published standards and finished proposals.
+The compatibility target is published standards and finished (Stage 4) proposals.
 Test262 executes its entire [pinned inventory](tests/conformance/BUILD.bazel).
 The [runner](tests/conformance/test262.rs) puts modes tagged for unfinished
 TC39 proposals in a separate group. Each shard checks the count and ID

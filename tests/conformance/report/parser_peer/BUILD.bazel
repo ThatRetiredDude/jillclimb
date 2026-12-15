@@ -1,0 +1,35 @@
+load("//build:rust.bzl", "host_library", "host_test")
+load("//tests/oracles:engines.bzl", "BROWSER_ENGINES", "PLATFORMS")
+
+host_library(
+    name = "parser_peer",
+    testonly = True,
+    src = "lib.rs",
+    compile_data = ["observe.js"],
+    visibility = ["//tests/conformance/report:__subpackages__"],
+    deps = [
+        "//tests/conformance/report/engine",
+        "@crates//anyhow",
+        "@crates//serde_json",
+    ],
+)
+
+host_test(
+    name = "parser_peer_test",
+    size = "small",
+    src = "test.rs",
+    data = BROWSER_ENGINES.values() + [
+        "@parser_data//:licenses.md",
+        "@parser_data//:suite",
+    ],
+    env = dict(
+        {name: "$(rootpath %s)" % target for name, target in BROWSER_ENGINES.items()},
+        PARSER_LICENSE = "$(rootpath @parser_data//:licenses.md)",
+    ),
+    target_compatible_with = PLATFORMS,
+    deps = [
+        ":parser_peer",
+        "//tests/conformance/report/engine",
+        "@crates//anyhow",
+    ],
+)
